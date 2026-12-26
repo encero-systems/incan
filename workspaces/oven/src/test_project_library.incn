@@ -79,8 +79,8 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
         src.joinpath("test_reader.incn").0,
         src.joinpath("test_writer.incn").0,
     ]
-    description = linked.to_json()
-    assert description.get("project_library") is not None
+    # The record the compiler reads states the shared library too.
+    assert linked.record().project_library == Some("demo_app" + LIBRARY_SUFFIX)
     assert with_project_library(project_unit(root, "reader.incn"))?.project_library == None
     # A source root of tests and entry files alone has nothing to share.
     for name in ["reader.incn", "nested/shape.incn"]:

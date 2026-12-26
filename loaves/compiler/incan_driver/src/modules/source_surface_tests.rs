@@ -13,24 +13,18 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A program unit whose entry is `src/main.incn` under `project`, reaching no Loaf.
 pub(crate) fn unit(project: &Path) -> Result<UnitDescription, Box<dyn std::error::Error>> {
-    Ok(serde_json::from_value(serde_json::json!({
-        "schema": "incan.unit/1",
-        "source": project.join("src/main.incn"),
-        "project_root": project,
-        "source_root": project.join("src"),
-        "package": "app",
-        "version": "0.1.0",
-        "profile": "debug",
-        "declared_features": [],
-        "active_features": [],
-        "loaves": [],
-        "rust_crates": [],
-        "contract_models": [],
-        "c_headers": [],
-        "externs": [],
-        "search": [],
-        "rust_abi": [],
-    }))?)
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let record = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&project.join("src/main.incn")),
+        project_root: text(project),
+        source_root: text(&project.join("src")),
+        package: "app".into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        ..Default::default()
+    };
+    Ok(UnitDescription::from_record(record, &project.join("main.unit"))?)
 }
 
 /// The surface a collection recorded for the file named `name`.

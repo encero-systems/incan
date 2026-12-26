@@ -236,6 +236,8 @@ pub struct LoafIndex {
     package_keys: Arc<OnceLock<BTreeMap<String, Vec<String>>>>,
     /// Indexed providers whose own native archive the unit selected.
     native_links: BTreeSet<String>,
+    /// Keys of the Loaves whose source is a copy Oven admitted from a local directory.
+    admitted_copies: BTreeSet<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
     /// unit's.
     rust_abi_caches: Vec<rust_facts::BoundRustAbi>,
@@ -302,6 +304,7 @@ impl LoafIndex {
             entries: indexed,
             package_keys: Arc::default(),
             native_links: BTreeSet::new(),
+            admitted_copies: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
             bound_rust_crates: BTreeSet::new(),
@@ -329,6 +332,24 @@ impl LoafIndex {
                 (*artifact == indexed.dir.join(format!("lib{alias}.rlib")).as_path()).then(|| key.clone())
             })
             .collect();
+    }
+
+    /// Record which indexed Loaves the unit reads from a copy Oven admitted from a local directory.
+    pub fn bind_admitted_copies<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        self.admitted_copies = keys
+            .into_iter()
+            .filter(|key| self.entries.contains_key(*key))
+            .map(str::to_owned)
+            .collect();
+    }
+
+    /// The package name of the Loaf under `key` when the unit reads it from an admitted copy, which `oven update`
+    /// with that name admits again.
+    pub fn admitted_copy_name(&self, key: &str) -> Option<&str> {
+        if !self.admitted_copies.contains(key) {
+            return None;
+        }
+        self.entries.get(key).map(|indexed| indexed.name.as_str())
     }
 
     /// Whether this exact inventory entry supplies a native archive to the current unit.

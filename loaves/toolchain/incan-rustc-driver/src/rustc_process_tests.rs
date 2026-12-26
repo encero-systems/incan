@@ -39,7 +39,7 @@ fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dy
 
     let source = root.join("probe.incn");
     fs::write(&source, "def main() -> int:\n    return 0\n")?;
-    let description = root.join("probe.unit.json");
+    let description = root.join("probe.unit.comic");
     fs::write(
         &description,
         crate::adapter::tests::describe_native_fixture(&source, "release")?,

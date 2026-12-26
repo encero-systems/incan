@@ -1,0 +1,200 @@
+"""Print one typed compiler record and its nested record and enum models as COMIC, and read that text back."""
+
+from error_text import comic_text_result, crumb_result
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, admit
+from std.primitives.crumb.metadata_values import get
+from std.primitives.crumb.text_printer import print_comic
+from std.primitives.crumb.text_reader import read_comic_text
+from std.primitives.crumb.text_types import TextContext, TextDescription, TextDocument, TextRootValue
+from std.primitives.crumb.descriptions import StoredVariant
+from std.primitives.crumb.types import ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
+from std.primitives.crumb.values import Metadata, Value, ValueField
+from std.primitives.text import decode_utf8
+
+
+pub def render_record(models: list[tuple[bytes, str, Description]], root: Value) -> Result[str, str]:
+    """
+    Print one root value of the first model as a COMIC document that declares every model it may nest.
+
+    `models` names each model by its six-byte selector and its text path, a dotted COMIC name, beside its description;
+    the first is the root's.
+    """
+    mut budget = record_budget()?
+    context = crumb_result(TextContext.core(budget))?
+    document = record_document(models, root, context, budget)?
+    bytes = comic_text_result(print_comic(document, context, budget))?
+    valid, result = decode_utf8(bytes, false)
+    if not valid:
+        return Err("COMIC printer produced invalid UTF-8")
+    return Ok(result)
+
+
+pub def read_record(source: str, models: list[tuple[bytes, str, Description]]) -> Result[Value, str]:
+    """
+    Read the root value of a COMIC document `render_record` printed for the same models.
+
+    1. The standard reader reads the document; it holds one root value.
+    2. Text names fields, so each field takes its model's selector by name, through nested records.
+    3. The text must be the canonical print of that value under `models`, so its declarations are exactly these.
+    """
+    # 1. One root value.
+    mut budget = record_budget()?
+    context = crumb_result(TextContext.core(budget))?
+    document = comic_text_result(read_comic_text(source, context, budget))?
+    if len(document.values) != 1:
+        return Err("a record document holds exactly one value")
+
+    # 2. Selectors by field name.
+    ours = record_document(models, document.values[0].value, context, budget)?
+    root = restored(document.values[0].value, ours.values[0].storage_type, document.descriptions, ours.descriptions)?
+
+    # 3. Canonical text of these models only.
+    if render_record(models, root)? != source:
+        return Err("the text is not the canonical COMIC of this record model")
+    return Ok(root)
+
+
+def restored(
+    value: Value, slot: TypeNode, theirs: list[TextDescription], ours: list[TextDescription],
+) -> Result[Value, str]:
+    """
+    Give each record field and enum alternative of `value`, read under the text's declarations, the identity our model
+    declares.
+    """
+    match slot:
+        TypeNode.Nominal(_, path, _, _) =>
+            match value:
+                Value.Record(fields) =>
+                    their_model = declared(theirs, path)?
+                    return Ok(Value.Record(restored_fields(fields, their_model, declared(ours, path)?, theirs, ours)?))
+                Value.Enum(identity, payload) =>
+                    if len(payload) != 0:
+                        return Err(f"{path} alternatives carry no fields")
+                    alternative = restored_alternative(identity, declared(theirs, path)?, declared(ours, path)?)?
+                    return Ok(Value.Enum(alternative, []))
+                _ => pass
+        TypeNode.Container(ContainerKind.List, items) =>
+            if let Value.List(elements) = value:
+                return Ok(Value.List([restored(element, items[0], theirs, ours)? for element in elements]))
+        TypeNode.Container(ContainerKind.Option, items) =>
+            if let Value.Some(inside) = value:
+                return Ok(Value.Some([restored(element, items[0], theirs, ours)? for element in inside]))
+        _ => pass
+    return Ok(value)
+
+
+def restored_fields(
+    fields: list[ValueField],
+    their_model: TextDescription,
+    our_model: TextDescription,
+    theirs: list[TextDescription],
+    ours: list[TextDescription],
+) -> Result[list[ValueField], str]:
+    """Match each of our model's fields by name to the text's field of that name."""
+    if len(fields) != len(our_model.fields) or len(their_model.fields) != len(our_model.fields):
+        return Err(f"{our_model.path} has other fields in the text")
+    mut result: list[ValueField] = []
+    for field in our_model.fields:
+        match named_value(fields, their_model, field.name):
+            Some(stored) =>
+                result.append(ValueField(
+                    identity=field.identity, canonical=field.canonical, absent=field.absent,
+                    value=restored(stored, field.storage_type, theirs, ours)?,
+                ))
+            None => return Err(f"{our_model.path} lacks its field {field.name} in the text")
+    return Ok(result)
+
+
+def named_value(fields: list[ValueField], their_model: TextDescription, name: str) -> Option[Value]:
+    """The value of the field the text's model names `name`, if the text holds one."""
+    for their_field in their_model.fields:
+        if their_field.name == name:
+            for stored in fields:
+                if stored.identity == their_field.identity:
+                    return Some(stored.value)
+    return None
+
+
+def restored_alternative(
+    identity: bytes, their_model: TextDescription, our_model: TextDescription,
+) -> Result[bytes, str]:
+    """Our identity of the alternative the text's enum model names by `identity`, matched by its name."""
+    for their_variant in their_model.variants:
+        if their_variant.identity == identity:
+            for variant in our_model.variants:
+                if variant.name == their_variant.name:
+                    return Ok(variant.identity)
+            return Err(f"{our_model.path} has no alternative {their_variant.name}")
+    return Err(f"{their_model.path} declares no such alternative")
+
+
+def declared(descriptions: list[TextDescription], path: str) -> Result[TextDescription, str]:
+    """The one model declared at `path`."""
+    for description in descriptions:
+        if description.path == path:
+            return Ok(description)
+    return Err(f"the text declares no model {path}")
+
+
+def record_document(
+    models: list[tuple[bytes, str, Description]], root: Value, context: TextContext, mut budget: Budget,
+) -> Result[TextDocument, str]:
+    """Declare each model once, in the given order, and place the root under the first, which is a record model."""
+    if len(models) == 0:
+        return Err("a record document needs its root model")
+    paths = [(selector[:6], path) for selector, path, _ in models]
+    mut descriptions: list[TextDescription] = []
+    for selector, path, description in models:
+        checked = crumb_result(admit(description, context.kinds, budget))?
+        properties = crumb_result(get(description.metadata, "properties", budget))?
+        mut variants: list[VariantShape] = []
+        for variant in checked.variants:
+            variants.append(named_variant(variant, budget)?)
+        mut kind = "Record"
+        if checked.kind == NominalKind.Enum:
+            kind = "Enum"
+        descriptions.append(TextDescription(
+            path=path, kind=kind, shape=checked.kind, identity=Some(selector[:6]),
+            properties=properties, fields=[named_field(field.shape, paths) for field in checked.fields],
+            variants=variants,
+        ))
+    root_selector, root_path, _ = models[0]
+    value = TextRootValue(
+        storage_type=TypeNode.Nominal(NominalKind.Record, root_path, Some(root_selector[:6]), []), value=root,
+    )
+    return Ok(TextDocument(descriptions=descriptions, values=[value]))
+
+
+def named_variant(variant: StoredVariant, mut budget: Budget) -> Result[VariantShape, str]:
+    """A fieldless enum alternative under the name its model gives it."""
+    if len(variant.fields) != 0:
+        return Err("a record document's enum alternatives carry no fields")
+    match crumb_result(get(variant.metadata, "name", budget))?:
+        Metadata.Text(name) => return Ok(VariantShape(identity=variant.identity, fields=[], name=name, renamed_from=[]))
+        _ => return Err("an enum alternative needs its name")
+
+
+def named_field(field: FieldShape, paths: list[tuple[bytes, str]]) -> FieldShape:
+    """A field whose nested record types carry the path of the model their selector names."""
+    mut shape = field.clone()
+    shape.storage_type = named_type(field.storage_type, paths)
+    return shape
+
+
+def named_type(node: TypeNode, paths: list[tuple[bytes, str]]) -> TypeNode:
+    """Name each nested record selector by its model's path, through containers; other types stay as they are."""
+    match node:
+        TypeNode.Nominal(kind, path, identity, arguments) =>
+            if let Some(selector) = identity:
+                for known, named in paths:
+                    if known == selector:
+                        return TypeNode.Nominal(kind, named, identity, arguments)
+            return TypeNode.Nominal(kind, path, identity, arguments)
+        TypeNode.Container(kind, items) => return TypeNode.Container(kind, [named_type(item, paths) for item in items])
+        _ => return node
+
+
+def record_budget() -> Result[Budget, str]:
+    """The same bounds as the compiler facts view."""
+    return crumb_result(Budget.create(268435456, 4194304, 128))

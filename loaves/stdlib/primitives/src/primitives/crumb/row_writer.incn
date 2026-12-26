@@ -1,6 +1,7 @@
 """Write one finite, bounded Crumb row envelope with complete descriptions and an optional logical seal."""
 
 from rust::incan_std_primitives::crumb import (
+    RowWrite,
     RowWriteRequest,
     count_twin_row_write,
     row_envelope as native_row_envelope,
@@ -58,7 +59,48 @@ pub def write_encoded_rows(
         writer.append_record(records[index])
     bytes_left, elements_left = budget.codec_allowance()
     writer.native.allow(bytes_left, elements_left, budget.depth_allowance())
-    result = writer.native.write()
+    return written(writer.native.write(), budget)
+
+
+pub def write_item(
+    descriptions: list[Description], record: RowRecord, registry: KindRegistry, mut budget: Budget,
+) -> Result[bytes, CrumbError]:
+    """Admit the descriptions and write one record as a bare item, as `write_encoded_item` does."""
+    mut boundary = Budget.create(
+        bytes=9223372036854775807,
+        elements=9223372036854775807,
+        depth=9223372036854775807,
+    )?
+    mut encoded: list[tuple[bytes, bool]] = []
+    for description in descriptions:
+        encoded.append((encode(description.metadata, boundary)?, description.mode == DescriptionMode.Inline))
+    return write_encoded_item(encoded, record, registry, budget)
+
+
+pub def write_encoded_item(
+    descriptions: list[tuple[bytes, bool]], record: RowRecord, registry: KindRegistry, mut budget: Budget,
+) -> Result[bytes, CrumbError]:
+    """
+    Write one record as a bare item: the root's selector, the digest of the descriptions the root reaches, and its
+    typed cell, with no envelope and no description list.
+
+    The bytes name no dictionary slot, so they do not depend on the dictionary's order or on descriptions the root
+    cannot reach. `RowSet.item` reads them under an admission of the same descriptions and refuses a dictionary that
+    describes any reached description differently. An item is never sealed: whoever stores it names it by digest.
+    """
+    mut writer = RowValueWriter(native=RowWriteRequest.new(false))
+    for description in descriptions:
+        writer.native.description(description[0], description[1])
+    for registration in registry.registered():
+        writer.native.register(registration.kind, registration.shape == NominalKind.Record)
+    writer.append_record(record)
+    bytes_left, elements_left = budget.codec_allowance()
+    writer.native.allow(bytes_left, elements_left, budget.depth_allowance())
+    return written(writer.native.write_item(), budget)
+
+
+def written(result: RowWrite, mut budget: Budget) -> Result[bytes, CrumbError]:
+    """Charge what the native write used, then return its bytes or its refusal."""
     budget.charge_bytes(result.bytes_charged)?
     budget.charge_elements(result.elements_charged)?
     if result.category == "":

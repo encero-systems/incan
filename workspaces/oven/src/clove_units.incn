@@ -15,6 +15,7 @@ from request_environment import c_tool_search_path, get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from pub::internal_models.unit_document import UnitCloveConfigurationRecord, UnitCloveRecord
 from c_facet import (
     CFacet,
     CSourceKind,
@@ -82,12 +83,10 @@ pub model CloveConfigurationUnit:
     pub archive: str
     pub identity: str
 
-    pub def to_json(self) -> JsonValue:
-        """The configuration as the unit description spells it."""
-        return JsonValue.object(
-            {"name": JsonValue.string(self.name), "definitions": JsonValue.array(
-                [JsonValue.string(item) for item in self.definitions],
-            ), "archive": JsonValue.string(self.archive), "identity": JsonValue.string(self.identity)},
+    pub def record(self) -> UnitCloveConfigurationRecord:
+        """The configuration as the unit description holds it."""
+        return UnitCloveConfigurationRecord(
+            name=self.name, definitions=self.definitions, archive=self.archive, identity=self.identity,
         )
 
 
@@ -103,16 +102,17 @@ pub model CloveUnit:
     pub compiler: str
     pub configurations: list[CloveConfigurationUnit]
 
-    pub def to_json(self) -> JsonValue:
-        """The Clove as the unit description spells it."""
-        return JsonValue.object(
-            {"name": JsonValue.string(self.name), "root": JsonValue.string(self.root), "library": JsonValue.string(
-                self.library,
-            ), "public_headers": JsonValue.array([JsonValue.string(item) for item in self.public_headers]), "include": JsonValue.array(
-                [JsonValue.string(item) for item in self.include],
-            ), "cplusplus": JsonValue.bool(self.cplusplus), "compiler": JsonValue.string(self.compiler), "configurations": JsonValue.array(
-                [item.to_json() for item in self.configurations],
-            )},
+    pub def record(self) -> UnitCloveRecord:
+        """The Clove as the unit description holds it."""
+        return UnitCloveRecord(
+            name=self.name,
+            root=self.root,
+            library=self.library,
+            public_headers=self.public_headers,
+            include=self.include,
+            cplusplus=self.cplusplus,
+            compiler=self.compiler,
+            configurations=[item.record() for item in self.configurations],
         )
 
 

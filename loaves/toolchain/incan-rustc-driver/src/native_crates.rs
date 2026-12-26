@@ -345,6 +345,7 @@ mod tests {
             standard: false,
             toolchain_provided: false,
             source_root: None,
+            admitted_copy: false,
         }];
         let direct = [("models".to_owned(), models_rlib)];
         let requirements = NativeRequirements::default();

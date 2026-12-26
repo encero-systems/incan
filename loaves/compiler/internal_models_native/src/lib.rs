@@ -240,7 +240,9 @@ pub use source_value_records::{
 pub use store_record_source::{StoreRecordSource, encode_record_key, selected_record_bytes};
 pub use toolchain_search::{decode_search_paths, encode_search_paths};
 pub use unit_document::{
-    decode_unit_document, encode_unit_document, read_unit_document_bytes, unit_schema, unit_schema_fields,
+    UnitAccessRecord, UnitCapabilityRecord, UnitCloveConfigurationRecord, UnitCloveRecord, UnitCoverageRecord,
+    UnitLoafRecord, UnitNativeCrateRecord, UnitRecord, UnitRustRefusalRecord, UnitTargetRecord, decode_unit_document,
+    encode_unit_document, read_unit_document_bytes, read_unit_document_text, unit_document_text, unit_schema,
 };
 
 #[cfg(test)]

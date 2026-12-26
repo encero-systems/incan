@@ -25,12 +25,11 @@ from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_units import library_artifact, library_compile_arguments, rust_library_graph_key
 from rust_library_identity import rust_library_producer_key
 from unadmitted_rust import RustInputKind, UnadmittedReason, UnadmittedRust, input_kind
-from json_fields import required_items, required_text, string_value
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription
 from unit_compiler import crate_name, write_unit
-from unit_reading import selected_rust_cache
 from unit_transport import read_unit_document
+from pub::internal_models.unit_document import UnitRecord
 from rust_build import selected_toolchain
 from view_lock import read_existing_view_lock
 from pub::incan_platform.error_text import io_result
@@ -258,7 +257,7 @@ pub def write_metadata_unit(
     if reads_rust_facts and graph_reader:
         if let Some(cache) = admitted_record_set(unit)?:
             ready.graph_rust_cache = cache
-    description = write_unit(ready, name, Some(directory), typed=toolchain.typed_unit_descriptions())?
+    description = write_unit(ready, name, Some(directory), compiler=Some(toolchain))?
     if reads_rust_facts and not graph_reader:
         place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
     return Ok(description)
@@ -273,14 +272,14 @@ def admitted_record_set(unit: UnitDescription) -> Result[Option[str], str]:
     if not units.is_dir():
         return Ok(None)
     for entry in sorted([file.0 for file in io_result(units.iterdir())?]):
-        if not (entry.endswith(".unit.crumb") or entry.endswith(".unit.json")):
+        if not entry.endswith(".unit.crumb"):
             continue
         document = match read_unit_document(Path(entry)):
             Ok(value) => value
             Err(_) => continue
-        if let Ok(Some(cache)) = selected_rust_cache(document):
-            if required_text(document, "search_index").unwrap_or("") == selected.search_index:
-                if selected.extra_bindings(document)? is not None:
+        if let Some(cache) = document.graph_rust_demand:
+            if document.search_index.unwrap_or("") == selected.search_index:
+                if selected.extra_bindings(document) is not None:
                     return Ok(Some(cache))
     return Ok(None)
 
@@ -304,7 +303,7 @@ def place_admitted_facts(unit: UnitDescription, facts: Path) -> Result[None, str
     mut indexes: list[JsonValue] = []
     if units.is_dir():
         for entry in units.iterdir().map_err((error) => f"cannot {error.message()}")?:
-            if entry.0.endswith(".unit.crumb") or entry.0.endswith(".unit.json"):
+            if entry.0.endswith(".unit.crumb"):
                 if let Some(index) = selected.unit_facts(entry, unit.project_root)?:
                     indexes.append(index)
     # 2. The private file names immutable payloads. It never contains or copies the extracted facts themselves.
@@ -328,11 +327,9 @@ model FactBindings:
         document = match read_unit_document(description):
             Ok(value) => value
             Err(_) => return Ok(None)
-        if required_text(document, "search_index").unwrap_or("") != self.search_index:
+        if document.search_index.unwrap_or("") != self.search_index:
             return Ok(None)
-        bindings = match self.extra_bindings(document):
-            Ok(value) => value
-            Err(_) => return Ok(None)
+        bindings = self.extra_bindings(document)
         if let Some(extra) = bindings:
             refresh_rust_facts(bakery()?, directory, project_root)?
             index = directory.joinpath("index")
@@ -344,26 +341,25 @@ model FactBindings:
                 })))
         return Ok(None)
 
-    def extra_bindings(self, document: JsonValue) -> Result[Option[RetainedFactBindings], str]:
+    def extra_bindings(self, document: UnitRecord) -> Option[RetainedFactBindings]:
         """Check all current bindings and retain only the old inputs needed to authenticate the exact extraction."""
-        externs = required_items(document, "externs")?
         mut bindings: list[NativeCrate] = []
         mut extra: list[JsonValue] = []
-        for item in externs:
-            name = required_text(item, "name")?
-            if name in self.externs:
-                bindings.append(NativeCrate(name=name, path=required_text(item, "path")?))
+        for item in document.externs:
+            native = NativeCrate(name=item.name, path=item.path)
+            if item.name in self.externs:
+                bindings.append(native)
             else:
-                extra.append(item)
+                extra.append(native.to_json())
         bound = native_artifacts(bindings)
         for name in self.externs.keys():
             if sorted(bound.get(name).unwrap_or([])) != sorted(self.externs[name]):
-                return Ok(None)
-        recorded = set([string_value(path)? for path in required_items(document, "search")?])
+                return None
+        recorded = set(document.search)
         # A directory can be listed by the shared search index instead of the unit. The compiler checks the merged
         # search against the build's extraction key, so comparing the raw lists here would reject equivalent inputs.
         added = sorted([path for path in recorded if path not in self.search])
-        return Ok(Some(RetainedFactBindings(externs=extra, search=added)))
+        return Some(RetainedFactBindings(externs=extra, search=added))
 
 
 model RetainedFactBindings:

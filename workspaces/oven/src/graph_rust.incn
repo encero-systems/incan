@@ -283,7 +283,7 @@ def baked_mixed_graph(store: Path, fact: Fact, unit: UnitDescription, filename: 
 def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> Result[None, str]:
     """Run the mixed driver through analysis without materializing another executable or library."""
     compiled = crate_name(unit)
-    descriptor = write_unit(unit, compiled, rust_reader=Some(toolchain), typed=toolchain.typed_unit_descriptions())?
+    descriptor = write_unit(unit, compiled, rust_reader=Some(toolchain), compiler=Some(toolchain))?
     output = graph.parent().joinpath("analysis")
     arguments = ["--unit", descriptor.0, compiled, output.0, toolchain.sysroot, "--no-codegraph"]
     incan_graph = graph.parent().joinpath(MIXED_INCAN_GRAPH)

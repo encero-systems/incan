@@ -43,7 +43,7 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
     if not identifying and not publishing:
         return Err("expected identify UNIT, publish UNIT DIRECTORY, or codegraph UNIT DIRECTORY")
     path = Path(arguments[UNIT_ARGUMENT])
-    mut unit = read_unit(read_unit_document(path)?)?
+    mut unit = read_unit(read_unit_document(path)?)
     if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
         unit.kind = "metadata-only"
     unit.open_native_callables = open_callables

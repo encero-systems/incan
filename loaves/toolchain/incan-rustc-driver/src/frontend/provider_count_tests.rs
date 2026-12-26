@@ -143,26 +143,20 @@ pub(super) fn describe_provider(root: &Path, name: &str, source: &str) -> std::i
     let root = fs::canonicalize(root)?;
     let entry = root.join("lib.incn");
     fs::write(&entry, source)?;
-    let unit = root.join("provider.unit.json");
-    let document = serde_json::json!({
-        "schema": "incan.unit/1",
-        "kind": "library",
-        "source": entry,
-        "project_root": root,
-        "source_root": root,
-        "package": name,
-        "version": "0.1.0",
-        "profile": "debug",
-        "declared_features": [],
-        "active_features": [],
-        "loaves": [],
-        "rust_crates": [],
-        "contract_models": [],
-        "c_headers": [],
-        "externs": [],
-        "search": [],
-        "rust_abi": [],
-    });
-    fs::write(&unit, document.to_string())?;
+    let unit = root.join("provider.unit.crumb");
+    let document = internal_models_native::UnitRecord {
+        kind: "library".into(),
+        source: entry.to_string_lossy().into_owned(),
+        project_root: root.to_string_lossy().into_owned(),
+        source_root: root.to_string_lossy().into_owned(),
+        package: name.into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        ..Default::default()
+    };
+    fs::write(
+        &unit,
+        internal_models_native::encode_unit_document(&document).map_err(std::io::Error::other)?,
+    )?;
     Ok(unit)
 }

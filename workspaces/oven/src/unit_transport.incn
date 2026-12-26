@@ -1,28 +1,26 @@
-"""Publish one prepared unit in the selected compiler's private transport or its public JSON compatibility format."""
+"""Publish one prepared unit as the typed unit record the compiler reads, and read such a record back."""
 
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from pub::internal_models.unit_document import encode_unit_document, decode_unit_document
+from pub::internal_models.unit_document import (
+    UnitRecord, decode_unit_document, encode_unit_document, read_unit_document_text,
+)
 from pub::incan_platform.trace import Operation
-from files import read_bytes, read_json
+from files import read_bytes
 from jec import begin, record
 from observation import SourceReading
-from publication import publish, publish_binary
+from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
-from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
 
-pub def descriptor_path(directory: Path, stem: str, typed: bool) -> Path:
-    """Keep witnesses for different compiler transport generations at distinct paths."""
-    if typed:
-        return directory.joinpath(f"{stem}.unit.crumb")
-    return directory.joinpath(f"{stem}.unit.json")
+pub def descriptor_path(directory: Path, stem: str) -> Path:
+    """The path of a unit's record in `directory`."""
+    return directory.joinpath(f"{stem}.unit.crumb")
 
 
 pub model CompilerSourceCapture:
@@ -72,16 +70,20 @@ pub def captured_check_arguments(toolchain: Toolchain) -> list[str]:
     return []
 
 
-pub def publish_unit_document(path: Path, unit: UnitDescription, typed: bool) -> Result[None, str]:
-    """Send only the format advertised by this installed compiler."""
-    document = unit.to_json(typed)
-    if typed:
-        return publish_binary(path, encode_unit_document(document)?)
-    return publish(path, json_result(document.to_pretty_json())?)
+pub def publish_unit_document(path: Path, unit: UnitDescription, compiler: Option[Toolchain]) -> Result[None, str]:
+    """Publish the unit's record for `compiler`, refusing one that reads another unit schema: encoded once, read once."""
+    if let Some(selected) = compiler:
+        selected.require_unit_records()?
+    return publish_binary(path, encode_unit_document(unit.record())?)
 
 
-pub def read_unit_document(path: Path) -> Result[JsonValue, str]:
-    """Read the descriptor selected by the measured compiler generation."""
-    if path.name().endswith(".unit.crumb"):
-        return decode_unit_document(read_bytes(path)?)
-    return read_json(path)
+pub def read_unit_document(path: Path) -> Result[UnitRecord, str]:
+    """
+    Read a unit record: its bytes, as Oven publishes them, or its COMIC text, as `oven describe-unit` prints it and a
+    verification program writes one it derived from that text.
+    """
+    content = read_bytes(path)?
+    if content[:4] == b"CRMB":
+        return decode_unit_document(content)
+    text: str = io_result(path.read_text("utf-8", "strict"))?
+    return read_unit_document_text(text)

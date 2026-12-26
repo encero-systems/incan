@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::columns::Budget;
+use super::row_items::Closures;
 use super::rows::Stored;
 use crate::crumb::recorded_length;
 
@@ -43,6 +44,8 @@ impl Charge {
 pub(super) struct AdmittedSchema {
     pub(super) dictionary: Vec<Stored>,
     pub(super) entries: Vec<Vec<u8>>,
+    /// The closure digests of the roots items were written of under this dictionary.
+    pub(super) closures: Closures,
     admission: Charge,
     encoding: Charge,
     depth: u64,
@@ -99,6 +102,7 @@ pub(super) fn retain(
     let schema = Arc::new(AdmittedSchema {
         dictionary,
         entries,
+        closures: Closures::default(),
         admission,
         encoding,
         depth,

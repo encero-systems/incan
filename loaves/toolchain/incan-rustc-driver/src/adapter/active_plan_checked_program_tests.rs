@@ -280,7 +280,7 @@ fn installed_linker() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// Run exactly the declaration-first native consumer in the process selected by the harness.
 fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let identity = crate::identity::verify_loaded_test_sysroot()?;
-    let unit = UnitDescription::read(&directory.join("unit.json")).map_err(|why| why.message)?;
+    let unit = UnitDescription::read(&directory.join("unit.comic")).map_err(|why| why.message)?;
     let dependencies = crate::frontend::dependencies(&unit, &[])?;
     let (plan, headers, checked) = prepare_frames(directory, "program", &[])?;
     let roster = CheckedNativeRoster::new(plan, headers, &checked.local_types)?;
@@ -369,7 +369,7 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     let path = directory.path();
     issue_fixture(path, INITIAL)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
@@ -522,7 +522,7 @@ pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(),
     let path = directory.path();
     issue_fixture(path, source)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
@@ -536,7 +536,7 @@ fn failed_program_stderr(source: &str) -> Result<String, Box<dyn std::error::Err
     let path = directory.path();
     issue_fixture(path, source)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;
@@ -624,7 +624,7 @@ fn mutable_copy_arguments_reach_the_caller() -> Result<(), Box<dyn std::error::E
     let path = directory.path();
     issue_fixture(path, PROGRAM)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;
@@ -657,7 +657,7 @@ fn a_keyword_default_bound_runs_omitted_and_supplied_keywords() -> Result<(), Bo
     let path = directory.path();
     issue_fixture(path, PROGRAM)?;
     let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.json"), descriptor)?;
+    fs::write(path.join("unit.comic"), descriptor)?;
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;

@@ -1,6 +1,6 @@
 """Build native support once, the Rust runtime among its crates, and bind standard source units to that generation."""
 
-from rust::incan_loaf_names import native_crate_name
+from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::env import args
 from std.fs import Path
 from std.json import JsonValue
@@ -29,6 +29,7 @@ from toolchain import (
 )
 from unit import UnitDescription, describe
 from unit_rust import add_extern, add_rust_root, prepare_linked
+from unit_transport import descriptor_path, publish_unit_document
 from compiler_rust_records import bind_request_rust_records
 from vocabulary import stage_vocabulary
 from standard_native_publication import publish_prepared
@@ -129,8 +130,9 @@ pub def describe_standard(
     Describe one standard source unit without rebuilding the installed generation's Rust facets.
 
     1. Resolve the repository path before matching its native facets, then prepare the exact installed inputs.
-    2. Stage its vocabulary worker and emit the compiler's unit description. For a candidate build, include the
-       native crate name the candidate will publish.
+    2. Stage its vocabulary worker and publish the unit record in the caller's publication directory, printing its path;
+       for a candidate build, also print the native crate name the candidate will publish. Without a publication
+       directory, print the record's text.
     """
     # 1. Standard providers retain their admitted compiled dependencies.
     root = repository.resolve().map_err((error) => f"cannot {error.message()}")?
@@ -142,14 +144,15 @@ pub def describe_standard(
     ready = bind_request_rust_records(prepared_source_unit(project, stdlib, profile, toolchain)?, toolchain)?
     # 2. Only standard publication stages a vocabulary worker.
     stage_standard_worker(ready)?
-    unit = ready.to_json(toolchain.typed_unit_descriptions())
+    directory = get_or("SELFBUILD_LIBRARY_OUTPUT", "")
+    if directory == "":
+        ready.print_text()?
+        return Ok(None)
+    record = descriptor_path(Path(directory), artifact_stem(ready.package))
+    publish_unit_document(record, ready, Some(toolchain))?
+    println(record.0)
     if include_crate_name:
-        println(json_text(JsonValue.object({
-            "unit": unit,
-            "crate_name": JsonValue.string(native_crate_name(ready.package)),
-        }))?)
-    else:
-        println(json_text(unit)?)
+        println(native_crate_name(ready.package))
     return Ok(None)
 
 

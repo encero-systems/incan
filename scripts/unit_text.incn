@@ -1,0 +1,189 @@
+"""
+Read the facts a release script checks from a unit description, the unit record's COMIC text that
+`oven describe-unit` prints. Fields are read by name from the declarations the text carries. The contract runner
+reads the same text with its own copy of this reader (`workspaces/contracts/src/unit_text.incn`), which
+`check_launcher_copies.incn` keeps equal to this one after the imports.
+"""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.text_reader import read_comic_text
+from std.primitives.crumb.text_types import TextContext, TextDescription
+from std.primitives.crumb.types import TypeNode
+from std.primitives.crumb.values import Value, ValueField
+
+# The unit record's COMIC model names start with its model version (`UNIT_RECORD_PROFILE` in the compiler's
+# `unit_document.rs`) spelled as a COMIC name; the compiler's decoder refuses a text of any other version, and so does
+# this reader.
+pub const UNIT_RECORD_TEXT_PATH: str = "incan.compiler_unit.v4"
+# A toolchain built before the unit record stored its closed sets as enums prints `incan.compiler_unit.v3` text, whose
+# `kind` is text. A release reads the text of the bundle it pins, and a relink's census can start from a home built
+# before then, so this reader also accepts that one older version until the pinned bundle and every seed home write
+# v4; then this constant and its branch go.
+pub const SEED_ERA_UNIT_RECORD_TEXT_PATH: str = "incan.compiler_unit.v3"
+
+
+pub model DescribedLoaf:
+    """One Loaf the unit reaches, as the description names it."""
+
+    pub key: str
+    pub name: str
+    pub standard: bool
+    pub toolchain_provided: bool
+
+
+pub model DescribedUnit:
+    """The described unit's facts the release scripts and the contracts check."""
+
+    pub kind: str
+    pub profile: str
+    pub project_root: str
+    pub source: str
+    pub source_root: str
+    pub project_library: Option[str]
+    pub loaves: list[DescribedLoaf]
+    pub active_features: list[str]
+
+
+pub def read_described_unit(text: str) -> Result[DescribedUnit, str]:
+    """
+    The unit `text` describes. As the compiler's decoder does, it refuses text that is not one unit record of this
+    version, a Loaf that is not that version's Loaf record, and an optional field that holds neither `None` nor one
+    present value.
+    """
+    mut budget = Budget.create(268435456, 4194304, 128).map_err((error) => error.message())?
+    context = TextContext.core(budget).map_err((error) => error.message())?
+    document = read_comic_text(text, context, budget).map_err((error) => error.message())?
+    if len(document.values) != 1:
+        return Err("a unit description holds exactly one record")
+    root = document.values[0]
+    version = text_version(root.storage_type)
+    descriptor = versioned_path(version, "unit_descriptor")
+    unit = NamedRecord.of(root.value, root.storage_type, descriptor, document.descriptions)?
+    mut loaves: list[DescribedLoaf] = []
+    for item in unit.list("loaves")?:
+        loaf_model = versioned_path(version, "unit_loaf")
+        loaf = NamedRecord.of(item, unit.item_type("loaves")?, loaf_model, document.descriptions)?
+        loaves.append(DescribedLoaf(
+            key=loaf.text("key")?, name=loaf.text("name")?, standard=loaf.flag("standard")?,
+            toolchain_provided=loaf.flag("toolchain_provided")?,
+        ))
+    mut kind = ""
+    if version == SEED_ERA_UNIT_RECORD_TEXT_PATH:
+        kind = unit.text("kind")?
+    else:
+        kind = unit.alternative("kind", document.descriptions)?
+    return Ok(DescribedUnit(
+        kind=kind,
+        profile=unit.text("profile")?,
+        project_root=unit.text("project_root")?,
+        source=unit.text("source")?,
+        source_root=unit.text("source_root")?,
+        project_library=unit.optional_text("project_library")?,
+        loaves=loaves,
+        active_features=[text_of(item, "active_features")? for item in unit.list("active_features")?],
+    ))
+
+
+pub def model_path(kind: str) -> str:
+    """The COMIC name of one model of the unit record's version, as `oven describe-unit` declares it."""
+    return versioned_path(UNIT_RECORD_TEXT_PATH, kind)
+
+
+def versioned_path(version: str, kind: str) -> str:
+    """The COMIC name of one model of the unit record's text `version`."""
+    return f"{version}.{kind}"
+
+
+def text_version(slot: TypeNode) -> str:
+    """The record version the root model names: the seed-era version when it names that one, otherwise ours."""
+    if let TypeNode.Nominal(_, named, _, _) = slot:
+        if named.startswith(f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}."):
+            return SEED_ERA_UNIT_RECORD_TEXT_PATH
+    return UNIT_RECORD_TEXT_PATH
+
+
+model NamedRecord:
+    """One record value beside the declaration that names its fields."""
+
+    fields: list[ValueField]
+    model_of: TextDescription
+
+    @staticmethod
+    def of(
+        value: Value, slot: TypeNode, expected: str, descriptions: list[TextDescription],
+    ) -> Result[NamedRecord, str]:
+        """The record `value` holds under the declaration its slot names, which must be the model `expected`."""
+        mut path = ""
+        if let TypeNode.Nominal(_, named, _, _) = slot:
+            path = named
+        if path != expected:
+            return Err(f"the text holds {path}, not {expected}")
+        for description in descriptions:
+            if description.path == path:
+                if let Value.Record(fields) = value:
+                    return Ok(NamedRecord(fields=fields, model_of=description))
+                return Err(f"{path} is not a record value")
+        return Err(f"the text declares no record {path}")
+
+    def field(self, name: str) -> Result[Value, str]:
+        """The value of the field the declaration names `name`."""
+        for shape in self.model_of.fields:
+            if shape.name == name:
+                for field in self.fields:
+                    if field.identity == shape.identity:
+                        return Ok(field.value)
+        return Err(f"{self.model_of.path} has no field {name}")
+
+    def item_type(self, name: str) -> Result[TypeNode, str]:
+        """The element type of the list field named `name`."""
+        for shape in self.model_of.fields:
+            if shape.name == name:
+                if let TypeNode.Container(_, items) = shape.storage_type:
+                    return Ok(items[0])
+        return Err(f"{self.model_of.path} has no list field {name}")
+
+    def text(self, name: str) -> Result[str, str]:
+        """The text field named `name`."""
+        return text_of(self.field(name)?, name)
+
+    def alternative(self, name: str, descriptions: list[TextDescription]) -> Result[str, str]:
+        """The name of the enum alternative the field named `name` holds, as its declaration spells it."""
+        if let Value.Enum(identity, _) = self.field(name)?:
+            for shape in self.model_of.fields:
+                if shape.name == name:
+                    if let TypeNode.Nominal(_, path, _, _) = shape.storage_type:
+                        for description in descriptions:
+                            if description.path == path:
+                                for variant in description.variants:
+                                    if variant.identity == identity:
+                                        return Ok(variant.name)
+        return Err(f"{name} is not an alternative of its declared enum")
+
+    def flag(self, name: str) -> Result[bool, str]:
+        """The Boolean field named `name`."""
+        match self.field(name)?:
+            Value.Boolean(value) => return Ok(value)
+            _ => return Err(f"{name} is not a Boolean")
+
+    def optional_text(self, name: str) -> Result[Option[str], str]:
+        """The optional text field named `name`."""
+        match self.field(name)?:
+            Value.NoneValue => return Ok(None)
+            Value.Some(inside) =>
+                if len(inside) != 1:
+                    return Err(f"{name} is not an optional text")
+                return Ok(Some(text_of(inside[0], name)?))
+            _ => return Err(f"{name} is not an optional text")
+
+    def list(self, name: str) -> Result[list[Value], str]:
+        """The list field named `name`."""
+        match self.field(name)?:
+            Value.List(items) => return Ok(items)
+            _ => return Err(f"{name} is not a list")
+
+
+def text_of(value: Value, name: str) -> Result[str, str]:
+    """The text `value` holds."""
+    match value:
+        Value.Text(text) => return Ok(text)
+        _ => return Err(f"{name} is not text")

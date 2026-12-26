@@ -7,9 +7,8 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from api_markdown import api_markdown
-from error_text import json_result
+from pub::internal_models.unit_document import read_unit_document_text
 from files import json_text, make_directory, parse_json, read, write
-from graph_queries import text
 from json_fields import required_items
 from library_publication import read_library_header
 from lowering_record_fixtures import stop_example_engine
@@ -66,18 +65,16 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
     assert described.succeeded, described.errors
     # 2. The diagnostic remains visible both to the terminal and to the descriptor's reader.
     assert len([line for line in described.errors.split("\n") if line.startswith("error[INCAN-T0134]")]) == 1
-    descriptor = parse_json(described.output)?
-    assert text(descriptor, "trust_stop").startswith("error[INCAN-T0134]")
-    unprepared = required_items(descriptor, "not_prepared_loaves")?
-    assert len(unprepared) == 1
-    assert json_result(unprepared[0].expect_str())? == "words"
-    held = [item for item in required_items(descriptor, "loaves")? if text(item, "name") == "words"]
+    descriptor = read_unit_document_text(described.output.strip())?
+    assert descriptor.trust_stop.startswith("error[INCAN-T0134]")
+    assert descriptor.not_prepared_loaves == ["words"]
+    held = [item for item in descriptor.loaves if item.name == "words"]
     assert len(held) == 1
     # 3. A refused Loaf contributes no native input an unattended caller could select.
-    assert len([item for item in required_items(descriptor, "externs")? if text(item, "name") == "words"]) == 0
-    directory = text(held[0], "dir")
-    for path in required_items(descriptor, "search")?:
-        assert json_result(path.expect_str())? != directory
+    assert len([item for item in descriptor.externs if item.name == "words"]) == 0
+    directory = held[0].dir
+    for path in descriptor.search:
+        assert path != directory
     stop_engine(store)?
     return Ok(None)
 

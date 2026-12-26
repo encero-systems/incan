@@ -61,6 +61,7 @@ from shared_residents import shared_places
 from verification_gate_records import (
     VERIFICATION_SETUP, phase_timing_file, record_gate_pass, reused_gates_from_environment,
 )
+from unit_text import read_described_unit
 from verification_bakery_storage import (
     builder_bakery_retires, collect_retained_verification_bakery, collect_verification_bakery,
     owned_verification_builder, retire_read_builder_bakery, retire_used_builder_bakery,
@@ -956,7 +957,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     )
     template_source = evidence.joinpath("runtime-template.incn")
     _ = io_result(fixture.copy(template_source, true, true))?
-    runtime_unit = evidence.joinpath("runtime.unit.json")
+    runtime_unit = evidence.joinpath("runtime.unit.comic")
     describe_unit(installation, oven, template_source, runtime_unit)?
     runtime_program = evidence.joinpath("verify_runtime_requirements.incn")
     _ = io_result(
@@ -1008,7 +1009,7 @@ def run_driver_identity(
         identity_project.joinpath("src/main.incn"),
         "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
     )?
-    identity_unit = evidence.joinpath("identity.unit.json")
+    identity_unit = evidence.joinpath("identity.unit.comic")
     describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
     identity_program = evidence.joinpath("verify_identity.incn")
     _ = io_result(
@@ -1040,7 +1041,7 @@ pub def record_driver_identity_skip(log: Path, effective_user_id: str) -> Result
 
 
 def describe_unit(installation: Installation, oven: Path, source: Path, output: Path) -> Result[None, str]:
-    """Describe one source with the installed project command and retain a clean JSON unit document."""
+    """Describe one source with the installed project command and retain its unit record's text."""
     mut command = Command.new(oven.0)
     command
         .current_dir(installation.root.0)
@@ -1056,7 +1057,7 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
         diagnostic = RustString.from_utf8_lossy(result.stderr).into_owned()
         return Err(f"cannot describe {source.0}: {diagnostic}")
     source_text = RustString.from_utf8(result.stdout).map_err((error) => error.to_string())?
-    _ = JsonValue.parse(source_text).map_err((error) => f"invalid unit for {source.0}: {error.message()}")?
+    _ = read_described_unit(source_text).map_err((error) => f"invalid unit for {source.0}: {error}")?
     return write(output, source_text)
 
 

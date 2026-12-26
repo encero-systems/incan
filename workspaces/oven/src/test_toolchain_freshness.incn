@@ -104,7 +104,7 @@ pub def test_toolchain_change_rekeys_every_unit() -> Result[None, str]:
     first = compiler_fingerprint(setup.toolchain)?
     mut pinned = setup.unit.clone()
     pinned.selected_toolchain = Some(setup.toolchain)
-    assert json_text(pinned.to_json())? == json_text(setup.unit.to_json())?
+    assert pinned.record() == setup.unit.record()
     assert compiler_fingerprint(setup.toolchain)? == first
     write(Path(setup.toolchain.driver), "driver two, a longer compiler")?
     driver = compiler_fingerprint(setup.toolchain)?

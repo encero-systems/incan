@@ -417,7 +417,7 @@ pub(super) fn check_collected_modules(
     // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
     // program does.
     let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
-    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_records.is_some())
+    let rust_lookup_capture = (graph_body_output.is_some() && records && unit.graph_rust_demand.is_some())
         .then(incan_frontend::loaf_index::RustLookupCapture::default);
     let request = AttemptRequest {
         unit,

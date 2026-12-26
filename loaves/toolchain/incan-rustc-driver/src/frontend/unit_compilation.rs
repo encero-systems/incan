@@ -99,7 +99,7 @@ mod checked_fixture {
             .filter(|loaf| loaf.standard)
             .find_map(|loaf| loaf.dir.ancestors().find(|dir| dir.join("toolchain.json").is_file()))
             .ok_or("the fixture has no installed standard Loaf")?;
-        let description_path = output.with_extension("unit.json");
+        let description_path = output.with_extension("unit.comic");
         std::fs::write(&description_path, description)?;
         let mut arguments = vec![
             description_path.to_string_lossy().into_owned(),

@@ -26,7 +26,7 @@ from toolchain import Toolchain
 from unit import UnitDescription, describe, with_c_abi_target
 from unit_options import Options
 from unit_rust import library_is_sealed, toolchain_for
-from unit_transport import publish_unit_document
+from unit_transport import descriptor_path, publish_unit_document
 
 
 pub model Collected:
@@ -68,11 +68,11 @@ model ModuleCollection:
         """Keep the request's descriptor and worker alive through all the selected executable admissions."""
         self.contexts_left -= 1
         scratch = scratch_directory()?
-        lease = scratch.path().joinpath("test-census.json")
+        lease = descriptor_path(scratch.path(), "test-census")
         mut descriptor = members[0].unit.clone()
         descriptor.test_batch = [member.unit.source for member in members[1:]]
         toolchain = toolchain_for(descriptor)?
-        publish_unit_document(lease, descriptor, false)?
+        publish_unit_document(lease, descriptor, Some(toolchain))?
         worker, resident = open_test_worker(toolchain, lease, runner.list)?
         collected = self.use_census(options, runner, members, root, here, toolchain, lease, worker, resident)
         if let Some(active) = worker:

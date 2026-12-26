@@ -9,8 +9,7 @@ from apple_sdk import sdk_root
 from apple_sdk_receipt import SDK_SETTINGS, read_sdk_receipt
 from codegen import DARWIN_UUID_SALT
 from core_process import capture_compiler
-from files import make_directory, read, read_json, write
-from json_fields import required_text
+from files import make_directory, read, write
 from macro_policy import MacroAuthority
 from observation import file_digest
 from rust_macro_compiler import capture_selected_macro_compiler
@@ -19,6 +18,7 @@ from rust_macro_inputs import MacroArtifacts
 from rust_target import decoded
 from scratch import scratch_directory
 from toolchain import Toolchain, load_toolchain
+from unit_transport import read_unit_document
 
 
 pub def test_governed_producers_link_with_only_receipted_apple_sdk_members() -> Result[None, str]:
@@ -52,7 +52,7 @@ def prove_native_unit(toolchain: Toolchain, sdk: Path, project: Path, macro: Pat
     make_directory(project)?
     source = project.joinpath("hello.incn")
     _ = io_result(Path("../../examples/simple/hello.incn").copy(source, true, false))?
-    descriptor = project.joinpath("unit.json")
+    descriptor = project.joinpath("unit.comic")
     oven = Path(get_or("INCAN_HOME", "")).joinpath("bin/oven")
     mut describe = Command.new(oven.0)
     describe.args(["describe-unit", source.0]).current_dir(project.0)
@@ -60,7 +60,7 @@ def prove_native_unit(toolchain: Toolchain, sdk: Path, project: Path, macro: Pat
     if not result.terminal.succeeded():
         return Err(decoded(result.stderr))
     write(descriptor, decoded(result.stdout))?
-    index = required_text(read_json(descriptor)?, "search_index")?
+    index = read_unit_document(descriptor)?.search_index.unwrap_or("")
     binary = project.joinpath("hello")
     arguments = ["--unit", descriptor.0, "hello", binary.0, toolchain.sysroot]
     selection = ["--crate-type", "bin", "-o", binary.0, "--extern", f"reader={macro.0}"]

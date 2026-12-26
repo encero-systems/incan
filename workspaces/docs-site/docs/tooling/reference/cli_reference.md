@@ -327,30 +327,40 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 
 ## `oven describe-unit`
 
-Writes the selected source's unit description as a JSON object. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
+Writes the selected source's unit description, the typed unit record `incan.compiler-unit/4`, as COMIC text: the record's declarations, then its one value. Oven gives the compiler the same record as Crumb bytes; the compiler also reads this text. Execution-only options are refused. `--unattended` prevents preparation from running compile-time code unless user or organization trust covers its Loaf; the command writes `INCAN-T0134` to standard error when trust is missing and retains the code-free description on standard output. `--executable` writes only the path of the executable a build of the selected program writes, one line, instead of the description.
 
-| Fields | JSON type | Contract |
+Every field is present. An optional field holds `None` when absent.
+
+| Fields | Type | Contract |
 | --- | --- | --- |
-| `schema` | String | `incan.unit/1`. |
 | `source`, `project_root`, `source_root` | Strings | Entry file, owning project directory and authored source directory. |
-| `kind` | String | `program`, `library` or `test`; the default is `program`. |
-| `program_entries` | Array of strings | Additional selected program-entry paths. |
+| `kind` | String | `program`, `library` or `test`. |
+| `program_entries` | List of strings | Additional selected program-entry paths. |
+| `test_batch`, `excluded_sources` | Lists of strings | Further test modules a test unit compiles beside its entry, and the test modules a project's shared library leaves out. |
+| `project_library` | Optional string | The key a test unit binds its project's shared library under. |
+| `program_checks`, `standalone_script` | Booleans | Whether a library is checked as its project's program is, and whether the unit is a standalone script. |
 | `package`, `version`, `profile` | Strings | Package identity, package version and selected artifact profile. |
-| `declared_features`, `active_features` | Arrays of strings | Declared root features and the selected root features. |
-| `loaves` | Array of objects | Each entry has string `key`, `name` and `dir`, Boolean `standard`, and optional string `source_root`. The latter is omitted when authored source is unavailable. |
-| `loaves[].toolchain_provided` | Boolean | Whether the toolchain supplies the facade rather than the project declaring a dependency. Default: `false`. |
-| `rust_crates` | Array of strings | Declared Rust crate aliases. |
-| `contract_models`, `c_headers` | Arrays of strings | Selected model-bundle paths and C header paths. |
-| `vocab`, `vocab_entry` | String or null | Prepared vocabulary registration path and declared vocabulary entry path. |
+| `registry_id` | Optional string | The registry the unit's own package declares. |
+| `checked_context`, `checked_products` | Optional strings | Checked semantic context and private callable-product directory. |
+| `declared_features`, `active_features` | Lists of strings | Declared root features and the selected root features. |
+| `loaves` | List of records | Each entry has string `key`, `name` and `dir`, Boolean `standard` and `toolchain_provided`, and optional string `source_root`, absent when authored source is unavailable. `toolchain_provided` says the toolchain supplies the facade rather than the project declaring a dependency. Boolean `admitted_copy` says the unit reads the Loaf from a copy admitted from a local directory; a missing public module of such a Loaf is refused with `oven update NAME`, which admits the directory's newer files. |
+| `rust_crates` | List of strings | Declared Rust crate aliases. |
+| `contract_models`, `c_headers` | Lists of strings | Selected model-bundle paths and C header paths. |
+| `cloves` | List of records | The Cloves the unit reaches, each with its compiled configurations. |
+| `c_abi_target` | Optional record | The `[[interop.c.targets]]` entry `--interop-target` selects. |
+| `vocab`, `vocab_entry` | Optional strings | Prepared vocabulary registration path and declared vocabulary entry path. |
 | `vocabulary`, `vocab_desugarer` | Booleans | Whether vocabulary is active and whether this unit supplies its desugarer. |
-| `vocab_admissions` | Array of strings | Admitted vocabulary dependency keys. |
-| `covered_by` | Object of strings | Compile-time Loaf package identities mapped to the trust entry, installed-toolchain digest or `explicit-request` that authorized execution. Coverage through a published lock appends `through NAME's published lock`, where `NAME` is the directly covered Loaf whose exact identity, version and source digest pin authorized the selected package. |
-| `not_prepared_loaves` | Array of strings | Selected Loaf identities not prepared under the unattended trust policy. |
-| `trust_stop` | String | Empty when preparation is complete; otherwise the stable `INCAN-T0134` stop also written to standard error. |
+| `vocab_admissions` | List of strings | Admitted vocabulary dependency keys. |
 | `vocab_policy` | String | Vocabulary policy identity. |
-| `externs` | Array of objects | Exact native bindings, each with string `name` and `path`. |
-| `search`, `rust_abi` | Arrays of strings | Additional native search directories and Rust ABI cache paths. |
-| `search_index` | String or null | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
+| `covered_by` | List of records | Each entry has string `loaf`, a compile-time Loaf package identity, and string `authority`, the trust entry, installed-toolchain digest or `explicit-request` that authorized execution. Coverage through a published lock appends `through NAME's published lock`, where `NAME` is the directly covered Loaf whose exact identity, version and source digest pin authorized the selected package. |
+| `not_prepared_loaves` | List of strings | Selected Loaf identities not prepared under the unattended trust policy. |
+| `trust_stop` | String | Empty when preparation is complete; otherwise the stable `INCAN-T0134` stop also written to standard error. |
+| `rust_admission_refusals` | List of records | Local Rust crates whose facts checked metadata may not read, each with `crate`, `reason` (`missing` or `stale`), the `changed` input kinds and the `linked` path to it. |
+| `externs` | List of records | Exact native bindings, each with string `name` and `path`. |
+| `search`, `rust_abi` | Lists of strings | Additional native search directories and Rust ABI cache paths. |
+| `search_index` | Optional string | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
+| `graph_rust_demand` | Optional string | The selected Rust record set the compiler reads. |
+| `toolchain_access` | Record | The rustc-internal access the Loaf declares: lists of strings `unstable_features`, `toolchain_components` and `sysroot_dependencies`. |
 
 ## `incan fmt`
 

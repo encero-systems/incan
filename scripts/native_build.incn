@@ -550,12 +550,10 @@ def prepare_standard_package(
     make_directory(parent)?
     temporary = io_result(TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)))?
     staged = temporary.path()
-    unit = staged.joinpath(f"{stem}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
     arguments = [context.repo.0, package, profile]
-    prepared, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
-    write_json(unit, prepared)?
+    unit, crate_name = describe_prepared_standard(context, helper, name, arguments, environment, phase, candidate)?
     mut publisher = StandardPublisher.Seed
     if candidate:
         publisher = StandardPublisher.Candidate
@@ -583,15 +581,34 @@ def prepare_standard_package(
 def describe_prepared_standard(
     context: NativeContext, helper: Path, name: str, arguments: list[str], environment: Dict[str, str], phase: str,
     candidate: bool,
-) -> Result[tuple[JsonValue, str], str]:
-    """Use the crate name of the toolchain that will compile and publish this prepared unit."""
+) -> Result[tuple[Path, str], str]:
+    """
+    Describe a standard unit with the Oven of the compiler that will compile it, and use that toolchain's crate name.
+
+    An Oven that writes unit records publishes the record in the unit's publication directory and prints its path; the
+    candidate's Oven also prints the crate name on the next line. A seed whose helper predates unit records prints its
+    JSON description instead, which is written beside the staged outputs for the seed's own compiler.
+    """
     if not candidate:
-        prepared = helper_json(context, helper, arguments, environment, f"{phase}-describe")?
-        return Ok((prepared, native_crate_name(name)))
-    prepared = helper_json(
+        printed = helper_text(context, helper, arguments, environment, f"{phase}-describe")?
+        return Ok((described_unit(printed, environment, name)?, native_crate_name(name)))
+    printed = helper_text(
         context, Path(context.builder), ["--internal-describe-standard"] + arguments, environment, f"{phase}-describe",
     )?
-    return Ok((json_result(prepared.require("unit"))?, manifest_text(prepared, "crate_name")?))
+    described = lines(printed)
+    if len(described) != 2:
+        return Err(f"{phase}-describe: expected the unit record's path and the crate name, got: {printed}")
+    return Ok((Path(described[0]), described[1]))
+
+
+pub def described_unit(printed: str, environment: Dict[str, str], name: str) -> Result[Path, str]:
+    """The unit record a helper published, or the JSON description of a seed helper from before unit records."""
+    text = printed.strip()
+    if not text.startswith("{"):
+        return Ok(Path(text))
+    unit = Path(environment["SELFBUILD_LIBRARY_OUTPUT"]).joinpath(f"{artifact_stem(name)}.unit.json")
+    write(unit, text + "\n")?
+    return Ok(unit)
 
 
 def select_standard_package(package: PreparedStandardPackage) -> Result[None, str]:
@@ -747,14 +764,14 @@ def require_requested_codegraph(requested: bool, directory: Path, name: str) -> 
     return Ok(None)
 
 
-def helper_json(
+def helper_text(
     context: NativeContext,
     helper: Path,
     arguments: list[str],
     environment: Dict[str, str],
     phase: str,
-) -> Result[JsonValue, str]:
-    """Trace execution and the admission of the native helper's sole JSON document."""
+) -> Result[str, str]:
+    """Trace execution of the native helper and return what it printed."""
     span = begin_step_trace(context.trace, phase)?
     outcome = native_helper_document(context, helper, arguments, environment, phase)
     return finish_traced_result(context.trace, span, outcome)
@@ -762,8 +779,8 @@ def helper_json(
 
 def native_helper_document(
     context: NativeContext, helper: Path, arguments: list[str], environment: Dict[str, str], phase: str,
-) -> Result[JsonValue, str]:
-    """Run the description helper, retain its streams, and parse the admitted document."""
+) -> Result[str, str]:
+    """Run the description helper, retain its streams, and return what it printed."""
     started = Instant.now()
     mut command = Command.new(helper.0)
     command.current_dir(context.repo.0)
@@ -782,7 +799,7 @@ def native_helper_document(
     if not output.status.success():
         log = context.evidence.joinpath(f"{phase}.log")
         return Err(f"{phase} failed; log: {log.0}\n{log_tail(log)}")
-    return JsonValue.parse(stdout).map_err((error) => f"{phase}: {error.message()}")
+    return Ok(stdout)
 
 
 pub def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:

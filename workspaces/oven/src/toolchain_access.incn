@@ -7,7 +7,7 @@ underscores. Oven records an Incan unit's declaration in its unit description an
 grants it only from there. A unit that declares nothing gets nothing.
 """
 
-from std.json import JsonValue
+from pub::internal_models.unit_document import UnitAccessRecord
 from std.toml import TomlValue
 from cfg_predicate import identifier
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -33,12 +33,12 @@ pub model ToolchainAccess:
         """Whether the unit declares any access at all."""
         return len(self.unstable_features) + len(self.toolchain_components) + len(self.sysroot_dependencies) > 0
 
-    pub def to_json(self) -> JsonValue:
-        """The declaration as the unit description spells it."""
-        return JsonValue.object(
-            {"unstable_features": names(self.unstable_features), "toolchain_components": names(self.toolchain_components), "sysroot_dependencies": names(
-                self.sysroot_dependencies,
-            )},
+    pub def record(self) -> UnitAccessRecord:
+        """The declaration as the unit description holds it."""
+        return UnitAccessRecord(
+            unstable_features=self.unstable_features,
+            toolchain_components=self.toolchain_components,
+            sysroot_dependencies=self.sysroot_dependencies,
         )
 
     pub def identity_lines(self) -> list[str]:
@@ -46,11 +46,6 @@ pub model ToolchainAccess:
         features = [f"unstable-feature={name}" for name in sorted(self.unstable_features)]
         components = [f"toolchain-component={name}" for name in sorted(self.toolchain_components)]
         return features + components + [f"sysroot-dependency={name}" for name in sorted(self.sysroot_dependencies)]
-
-
-def names(items: list[str]) -> JsonValue:
-    """A JSON array of names."""
-    return JsonValue.array([JsonValue.string(item) for item in items])
 
 
 pub def read_access(

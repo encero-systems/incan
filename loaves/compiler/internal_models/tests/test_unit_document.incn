@@ -1,79 +1,92 @@
-"""Check the compiler unit's closed field layout, nested C/Loaf inputs and strict option decoding."""
+"""Check the compiler unit record built from Incan: its Crumb round trip, its COMIC view and strict decoding."""
 
-from std.json import JsonValue, parse
-from unit_document import decode_unit_document, encode_unit_document, unit_schema_fields
-from error_text import json_result
+from unit_document import (
+    UnitAccessRecord,
+    UnitCapabilityRecord,
+    UnitCloveConfigurationRecord,
+    UnitCloveRecord,
+    UnitCoverageRecord,
+    UnitLoafRecord,
+    UnitNativeCrateRecord,
+    UnitRecord,
+    UnitRustRefusalRecord,
+    UnitTargetRecord,
+    decode_unit_document,
+    encode_unit_document,
+    unit_document_text,
+    unit_schema,
+)
 
 
 pub def test_unit_document() -> Result[None, str]:
-    """
-    Verify the compiler unit's typed round trip and reject truncated, untyped or unexpected fields. The document names
-    every field of the unit schema, so its Crumb round trip equals the JSON description an older compiler reads field
-    for field, and the two cannot drift while that bootstrap path remains.
-    """
-    document = json_result(
-        parse("""{
-        "active_features": [],
-        "c_abi_target": {"api_level": 34, "definitions": [], "deployment_target": "17", "sdk": {"capability": "sdk", "version": "latest"}, "target": "android", "toolchain": {"capability": "clang", "version": "9"}},
-        "c_headers": [],
-        "checked_context": "context",
-        "checked_products": "/checked",
-        "cloves": [{"compiler": "clang++", "configurations": [{"archive": "libc.a", "definitions": ["F=1"], "identity": "c-abi", "name": "release"}], "cplusplus": true, "include": ["include"], "library": "clang", "name": "c", "public_headers": ["c.h"], "root": "/c"}],
-        "contract_models": [],
-        "covered_by": {"a": "early", "z": "late"},
-        "declared_features": [],
-        "excluded_sources": ["src/other.incn"],
-        "externs": [{"name": "e", "path": "/e"}],
-        "graph_rust_records": "seed-graph.rustabi",
-        "graph_rust_witnesses": "selected-graph.rustabi",
-        "graph_rust_demand": "demanded-graph.rustabi",
-        "kind": "test",
-        "loaves": [{"dir": "/loaves/l", "key": "key", "name": "l", "source_root": "/l/src", "standard": false, "toolchain_provided": true}],
-        "not_prepared_loaves": [],
-        "package": "unit-fixture",
-        "profile": "",
-        "program_checks": true,
-        "program_entries": [],
-        "project_library": "fixture",
-        "project_root": "",
-        "registry_id": "test",
-        "rust_abi": [],
-        "rust_admission_refusals": [
-          {"changed": ["environment"], "crate": "bridge", "reason": "stale", "linked": ["middle", "leaf"]}
-        ],
-        "rust_crates": [],
-        "schema": "incan.unit/1",
-        "search": [],
-        "search_index": null,
-        "source": "",
-        "source_root": "",
-        "standalone_script": false,
-        "test_batch": ["src/case.incn"],
-        "toolchain_access": {"sysroot_dependencies": ["core"], "toolchain_components": ["rustc"], "unstable_features": ["f"]},
-        "trust_stop": "",
-        "unadmitted_rust": [{"changed": ["sources"], "crate": "leafy", "reason": "stale"}],
-        "version": "",
-        "vocab": null,
-        "vocab_admissions": [],
-        "vocab_desugarer": false,
-        "vocab_entry": null,
-        "vocab_policy": "",
-        "vocabulary": false
-    }"""),
-    )?
-    names = sorted([name for name in json_result(document.expect_object())?.keys()])
-    assert names == sorted(unit_schema_fields()), f"the fixture must name every unit field: {names}"
-    encoded = encode_unit_document(document)?
+    """Round-trip a unit that sets every field, nested records included, and refuse truncated or foreign bytes."""
+    unit = UnitRecord(
+        kind="test",
+        source="/p/src/main.incn",
+        program_entries=[],
+        test_batch=["src/case.incn"],
+        project_library=Some("fixture"),
+        excluded_sources=["src/other.incn"],
+        program_checks=true,
+        project_root="/p",
+        source_root="/p/src",
+        package="unit-fixture",
+        standalone_script=false,
+        registry_id=Some("test"),
+        version="1.0.0",
+        profile="debug",
+        checked_context=Some("context"),
+        checked_products=Some("/checked"),
+        declared_features=["fast"],
+        active_features=["fast"],
+        loaves=[UnitLoafRecord(
+            key="key", name="l", dir="/loaves/l", standard=false, toolchain_provided=true, source_root=Some("/l/src"),
+            admitted_copy=true,
+        )],
+        rust_crates=[],
+        contract_models=[],
+        c_headers=[],
+        cloves=[UnitCloveRecord(
+            name="c", root="/c", library="clang", public_headers=["c.h"], include=["include"], cplusplus=true,
+            compiler="clang++",
+            configurations=[UnitCloveConfigurationRecord(
+                name="release", definitions=["F=1"], archive="libc.a", identity="c-abi",
+            )],
+        )],
+        c_abi_target=Some(UnitTargetRecord(
+            target="android", api_level=Some(34), deployment_target=Some("17"), definitions=[],
+            toolchain=Some(UnitCapabilityRecord(capability="clang", version="9")),
+            sdk=Some(UnitCapabilityRecord(capability="sdk", version="latest")),
+        )),
+        vocab=None,
+        vocab_entry=None,
+        vocabulary=false,
+        vocab_admissions=[],
+        vocab_policy="locked-dependencies",
+        vocab_desugarer=false,
+        covered_by=[UnitCoverageRecord(loaf="a", authority="early"), UnitCoverageRecord(loaf="z", authority="late")],
+        not_prepared_loaves=[],
+        rust_admission_refusals=[UnitRustRefusalRecord(
+            krate="bridge", reason="stale", changed=["environment"], linked=["middle", "leaf"],
+        )],
+        trust_stop="",
+        externs=[UnitNativeCrateRecord(name="e", path="/e")],
+        search=[],
+        search_index=None,
+        rust_abi=[],
+        graph_rust_demand=Some("demanded-graph.rustabi"),
+        toolchain_access=UnitAccessRecord(
+            unstable_features=["f"], toolchain_components=["rustc"], sysroot_dependencies=["core"],
+        ),
+    )
+    encoded = encode_unit_document(unit)?
     assert encoded[:4] == b"CRMB"
     decoded = decode_unit_document(encoded)?
-    assert json_result(decoded.dumps())? == json_result(document.dumps())?
+    assert decoded == unit
     assert encode_unit_document(decoded)? == encoded
     assert decode_unit_document(encoded[:19]).is_err()
     assert decode_unit_document(b"{}").is_err()
-    mut fields = json_result(document.expect_object())?
-    fields["program_checks"] = JsonValue.string("false")
-    assert encode_unit_document(JsonValue.object(fields)).is_err()
-    fields["program_checks"] = JsonValue.bool(false)
-    fields["unrecognized"] = JsonValue.string("field")
-    assert encode_unit_document(JsonValue.object(fields)).is_err()
+    text = unit_document_text(encoded)?
+    assert "graph_rust_demand" in text and "demanded-graph.rustabi" in text, text
+    assert unit_schema() == "incan.compiler-unit/4"
     return Ok(None)

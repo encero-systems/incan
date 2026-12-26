@@ -19,11 +19,11 @@ from dependency_plans import (
     short_name_matches,
 )
 from features import FeatureRequest
-from files import make_directory, parse_json, read, write
+from files import make_directory, read, write
 from home import home, standard_artifact_dir
 from intake import ManifestReader
+from pub::internal_models.unit_document import read_unit_document_text
 from interop_lock import interop_difference, locked_interop
-from json_fields import required_items, required_text
 from loaf_local_graph import LocalFacet
 from lock_format import (
     LockDependency,
@@ -575,8 +575,8 @@ def verify_installed_standard_registry_lock() -> Result[None, str]:
     write(project.joinpath("loaf.toml"), manifest + script + dependency)?
     binary = get_or("OVEN_ENGINE_BINARY", home()?.joinpath("bin/incan").0)
     description = standard_source_command(binary, root, ["describe-unit", source.0, "--profile", "release"])?
-    externs = required_items(parse_json(description)?, "externs")?
-    bound = [required_text(item, "path")? for item in externs if required_text(item, "name")? == alias]
+    externs = read_unit_document_text(description.strip())?.externs
+    bound = [item.path for item in externs if item.name == alias]
     assert bound == [artifact], f"installed registry artifact {artifact}, selected {bound}"
 
     _ = standard_source_command(binary, root, ["lock", project.0])?
