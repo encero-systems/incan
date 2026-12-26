@@ -114,9 +114,14 @@ pub fn folder_identity(folder: &str) -> Result<String, String> {
     }
 }
 
-/// The volume and file number of an observation, as one text.
+/// The volume and file number of an observation, as one text, with the creation time where the host records one. A
+/// folder that got the number of a removed one then has another identity.
 fn identity(status: &FileStatus) -> String {
-    format!("{}:{}:{}", status.volume, status.file_id, status.file_id_high)
+    let number = format!("{}:{}:{}", status.volume, status.file_id, status.file_id_high);
+    match status.created {
+        0 => number,
+        created => format!("{number}:{created}"),
+    }
 }
 
 /// The name a refusal gives `folder`: its target, in the spelling the link records, when its last component is a link,
@@ -768,6 +773,46 @@ mod tests {
             std::fs::create_dir(&folder)?;
             assert_ne!(folder_identity(path)?, made);
             assert_eq!(folder_identity(text(&root.join("aside"))?)?, made);
+            Ok(())
+        })
+    }
+
+    /// The identity tells an observation with the id of another and another creation time from that other one.
+    #[test]
+    fn an_id_with_another_creation_time_is_another_identity() -> TestResult {
+        in_fresh("folder-created", |root, _| {
+            let first = incan_std_primitives::file_status::FileStatus::of_path(root, true)?;
+            let mut later = first;
+            later.created += 1;
+            assert_ne!(super::identity(&later), super::identity(&first));
+            Ok(())
+        })
+    }
+
+    /// A folder put in the place of a removed one has another identity even when it has the whole id of that one, which
+    /// NTFS gives again after 65,535 folders of one place. The name is the same each time.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates and deletes folders until ids come back, 20 seconds or more"]
+    fn a_folder_with_a_reused_id_has_another_identity() -> TestResult {
+        in_fresh("reused-folder", |root, _| {
+            let folder = root.join("home");
+            let path = text(&folder)?;
+            let (mut ids, mut identities) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+            let mut reused = 0;
+            // One place gives its ids again after 65,535 folders, and a new folder can take one of several places.
+            for turn in 0..1_000_000 {
+                if reused == 1_000 {
+                    break;
+                }
+                std::fs::create_dir(&folder)?;
+                let status = incan_std_primitives::file_status::FileStatus::of_path(&folder, true)?;
+                let identity = folder_identity(path)?;
+                std::fs::remove_dir(&folder)?;
+                reused += usize::from(!ids.insert((status.file_id_high, status.file_id)));
+                assert!(identities.insert(identity), "turn {turn}");
+            }
+            assert!(reused > 0, "no id was given twice, so nothing was compared");
             Ok(())
         })
     }

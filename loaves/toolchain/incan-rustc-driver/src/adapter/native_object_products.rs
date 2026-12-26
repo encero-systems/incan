@@ -887,6 +887,7 @@ mod tests {
                 device: status.volume.cast_unsigned(),
                 inode: status.file_id.cast_unsigned(),
                 inode_high: status.file_id_high.cast_unsigned(),
+                created: status.created,
                 length: status.size.cast_unsigned(),
                 modified: (status.modified_seconds, status.modified_nanos),
             };

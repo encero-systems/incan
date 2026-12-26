@@ -10,8 +10,9 @@ use std::path::Path;
 
 /// One observation of a file's identity, size, mode, link count and change times.
 ///
-/// `volume`, `file_id` and `file_id_high` together name the file. Times are seconds since the Unix epoch with their
-/// nanoseconds. At most one of `regular`, `directory` and `link` is true; a socket or a device has none of them.
+/// `volume`, `file_id`, `file_id_high` and `created` together name the file. Times are seconds since the Unix epoch
+/// with their nanoseconds. At most one of `regular`, `directory` and `link` is true; a socket or a device has none of
+/// them.
 ///
 /// A limit on Windows: a write through a mapped view (`CreateFileMapping`, `MapViewOfFile`) need not update the
 /// last-write time, as Microsoft documents, and was measured to keep the size, both times and the file id. There an
@@ -24,6 +25,10 @@ pub struct FileStatus {
     pub file_id: i64,
     /// Always 0 on Unix; on Windows the high eight bytes of the 128-bit file id, which only ReFS fills.
     pub file_id_high: i64,
+    /// Always 0 on Unix; on Windows the creation time in ticks of 100 nanoseconds since 1601, or 0 where the file
+    /// system records none. Writing, renaming, linking and attribute changes keep it, so it tells a file from an
+    /// earlier one whose id it has.
+    pub created: i64,
     /// The length in bytes.
     pub size: i64,
     /// The mode bits on Unix; the file attributes on Windows.
@@ -73,14 +78,21 @@ impl FileStatus {
         host::project(info)
     }
 
-    /// Whether two observations name the same file: the same volume and the same whole file id.
+    /// Whether two observations name the same file: the same volume, the same whole file id and, on Windows, the same
+    /// creation time.
     ///
     /// The answer holds while one of the two files is open or keeps its name. Of an earlier observation of a file that
-    /// is gone since, a new file can have the same id: on many Unix filesystems the next one does. NTFS gives the next
-    /// file the same place with a counter in the id, which returns to its first value after 65,535 files of that place.
-    /// FAT has no lasting id. A caller that keeps an observation for longer compares size and times as well.
+    /// is gone since, a new file can have the same id. On many Unix filesystems the next one does, so there a caller
+    /// that keeps an observation for longer compares size and times as well. NTFS gives the next file the same
+    /// place with a counter in the id, which returns to its first value after 65,535 files of that place; the
+    /// creation time then differs. One case stays: Windows gives a file the creation time of the one deleted from
+    /// the same name in the 15 seconds before, so one name that is deleted and created without a pause through all
+    /// 65,535 turns ends with both equal. A folder does not inherit the time. FAT has no lasting id.
     pub fn same_file(&self, other: &Self) -> bool {
-        self.volume == other.volume && self.file_id == other.file_id && self.file_id_high == other.file_id_high
+        self.volume == other.volume
+            && self.file_id == other.file_id
+            && self.file_id_high == other.file_id_high
+            && self.created == other.created
     }
 }
 
@@ -118,6 +130,7 @@ mod host {
             volume: info.dev().cast_signed(),
             file_id: info.ino().cast_signed(),
             file_id_high: 0,
+            created: 0,
             size: info.size().cast_signed(),
             mode: i64::from(info.mode()),
             links: info.nlink().cast_signed(),
@@ -290,6 +303,7 @@ mod host {
             volume,
             file_id,
             file_id_high,
+            created: basic.creation,
             size: file_index(by_handle.size_high, by_handle.size_low),
             mode: i64::from(attributes),
             links: i64::from(by_handle.links),
@@ -732,6 +746,76 @@ mod tests {
             assert!(!next.same_file(&first));
             assert!(seen.insert((next.file_id_high, next.file_id)), "an id was given twice");
         }
+        Ok(())
+    }
+
+    /// An observation with the id of another and another creation time is of another file.
+    #[test]
+    fn an_id_with_another_creation_time_is_another_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let first = FileStatus::of_path(folder.path(), true)?;
+        let later = FileStatus {
+            created: first.created + 1,
+            ..first
+        };
+        assert!(first.same_file(&first) && !later.same_file(&first));
+        Ok(())
+    }
+
+    /// A file stays the same file through a write, another name, a rename and an attribute change.
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_file_is_still_the_same_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let [path, link, moved] = ["file", "link", "moved"].map(|name| folder.path().join(name));
+        fs::write(&path, "content")?;
+        let first = FileStatus::of_path(&path, true)?;
+        assert_ne!(first.created, 0);
+        // Longer than a tick of the clock that stamps files, so a time that followed a change would differ.
+        let same = |path: &std::path::Path| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            FileStatus::of_path(path, true).map(|now| now.same_file(&first))
+        };
+        fs::write(&path, "other content")?;
+        assert!(same(&path)?);
+        fs::hard_link(&path, &link)?;
+        assert!(same(&link)?);
+        fs::rename(&path, &moved)?;
+        assert!(same(&moved)?);
+        let mut permissions = fs::metadata(&moved)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&moved, permissions.clone())?;
+        let readonly = same(&moved)?;
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&moved, permissions)?;
+        assert!(readonly);
+        Ok(())
+    }
+
+    /// A new file is another one even when it has the whole id of a deleted one, which NTFS gives again after 65,535
+    /// files of one place.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates and deletes files until ids come back, 20 seconds or more"]
+    fn a_new_file_with_a_reused_id_is_another_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let mut seen = std::collections::HashMap::new();
+        let mut reused = 0;
+        // One place gives its ids again after 65,535 files, and a new file can take one of several places.
+        for turn in 0..1_000_000 {
+            if reused == 1_000 {
+                break;
+            }
+            let path = folder.path().join(turn.to_string());
+            let status = FileStatus::of_file(&File::create_new(&path)?)?;
+            fs::remove_file(&path)?;
+            if let Some(earlier) = seen.insert((status.file_id_high, status.file_id), status) {
+                reused += 1;
+                assert!(!status.same_file(&earlier), "turn {turn}");
+            }
+        }
+        assert!(reused > 0, "no id was given twice, so nothing was compared");
         Ok(())
     }
 }

@@ -21,9 +21,18 @@ pub(crate) fn file_identity(status: &FileStatus) -> String {
     )
 }
 
-/// The device and file id by which the driver names an issued note to the linker, `<device>:<id>`.
+/// The device and file object by which the driver names an issued note to the linker, `<device>:<object>`.
 pub(crate) fn file_name(status: &FileStatus) -> String {
-    format!("{}:{}", status.volume.cast_unsigned(), file_id(status))
+    format!("{}:{}", status.volume.cast_unsigned(), file_object(status))
+}
+
+/// The file id with the creation time where the host records one, `<id>@<created>`, for a stamp that does not hold the
+/// status change time: a new file can have the id of a deleted one. It holds no `:`.
+pub(crate) fn file_object(status: &FileStatus) -> String {
+    match status.created {
+        0 => file_id(status),
+        created => format!("{}@{created}", file_id(status)),
+    }
 }
 
 /// The file id as the driver's stamps spell it: the id alone, and `<id>+<high>` only where a Windows id has a high

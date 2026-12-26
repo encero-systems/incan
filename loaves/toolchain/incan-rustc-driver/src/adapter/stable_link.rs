@@ -29,7 +29,7 @@ mod windows_replace;
 
 pub(crate) use completed_objects::{CompletedObject, CompletedObjects, LinkedObject, LinkedObjects, PreviousObject};
 use file_stamps::newest_change;
-pub(crate) use file_stamps::{file_id, file_identity, file_name, open_unfollowed};
+pub(crate) use file_stamps::{file_id, file_identity, file_name, file_object, open_unfollowed};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
@@ -247,11 +247,7 @@ impl CompletedLink {
                             .is_some_and(|name| name == completed.saved_name.as_str())
                 })
                 && completed.saved_name == prior.saved_name
-                && completed.device == prior.device
-                && completed.inode == prior.inode
-                && completed.inode_high == prior.inode_high
-                && completed.length == prior.length
-                && completed.modified == prior.modified
+                && completed.continues(prior)
                 && verified_content_object(admitted.unwrap_or(store), store, &prior.selected)
         });
         let selected = match previous.filter(|_| current_object(&completed)) {
