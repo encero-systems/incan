@@ -1,13 +1,14 @@
 """Select invocation policy at the foreground launch boundary."""
 
+from rust::incan_authority::environment_names import same_environment_name
 from rust::incan_authority::authority import (
-    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, PRIVATE_DIRECTORY_VARIABLE,
-    TEST_CASES_CHANNEL, LaunchAuthority, launcher_reserved, prepare_launch_authority,
+    AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, TEST_CASES_CHANNEL,
+    LaunchAuthority, launcher_reserved, prepare_launch_authority, private_directory_variables,
 )
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
 from rust::std::process import Child, Command, Stdio
-from pub::incan_platform.children import start_contained_program
+from pub::incan_platform.children import launcher_policy, start_contained_program
 from rust::incan_lang::lang::stdlib import HOST_AUTHORITY_PACKAGE
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_optional
@@ -29,14 +30,25 @@ pub model ProgramPolicy:
     pub mode: str = "observe"
     pub sources: list[tuple[str, list[str]]] = []
     pub ceiling: Option[tuple[str, list[str]]] = None
+    # The encoded policy this Oven runs under when it runs contained, which bounds every policy it selects.
+    pub launcher: Option[str] = None
 
     pub def requested(self) -> bool:
         """Whether the executable needs an explicit policy transported to its runtime."""
-        return self.mode != "observe" or len(self.sources) != 0 or self.ceiling is not None
+        return (
+            self.mode != "observe" or len(self.sources) != 0 or self.ceiling is not None or self.launcher is not None
+        )
 
     pub def resolve(self, catalog: str, digest: str) -> Result[LaunchAuthority, str]:
-        """Resolve against the executable's admitted catalog after the build or replay selects its payload."""
-        return prepare_launch_authority(catalog, self.mode, digest, self.sources, self.ceiling)
+        """
+        Resolve against the executable's admitted catalog after the build or replay selects its payload. Under a
+        contained launcher the result holds nothing the launcher's own policy does not, so a program started by a
+        contained program never runs with more than that program may do.
+        """
+        selected = prepare_launch_authority(catalog, self.mode, digest, self.sources, self.ceiling)?
+        if let Some(policy) = self.launcher:
+            return selected.within_launcher(policy)
+        return Ok(selected)
 
 
 pub def program_policy(options: Options, source: Path, command: str) -> Result[ProgramPolicy, str]:
@@ -64,6 +76,7 @@ pub def program_policy(options: Options, source: Path, command: str) -> Result[P
         policy.sources.append((cwd.0, options.allow))
     if let Some(file) = get_optional(str(AUTHORITY_CEILING_FILE)):
         policy.ceiling = Some(host_ceiling(file)?)
+    policy.launcher = launcher_policy()?
     return Ok(policy)
 
 
@@ -120,9 +133,10 @@ pub def start_governed(
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
-    private `temporary` directory, made directly inside the run's scratch, is its `TMPDIR`, for its fixtures: the
-    directory and the variable are one provision, granted in the policy the program decides by, and the containment is
-    projected from that policy alone. The command's own environment changes, such as a test runner's removed executable
+    private `temporary` directory, made directly inside the run's scratch, is its temporary folder for its fixtures,
+    named by the host's variables (`TMPDIR` on Unix, `TEMP` and `TMP` on Windows): the directory and the variables are
+    one provision, granted in the policy the program decides by, and the containment is projected from that policy
+    alone. The command's own environment changes, such as a test runner's removed executable
     store, apply before the grant.
     """
     for path in loader_files:
@@ -131,24 +145,24 @@ pub def start_governed(
     selected = match temporary:
         Some(provision) => authority.with_private_directory(provision.0, provision.1)?
         None => authority.clone()
-    variable = str(PRIVATE_DIRECTORY_VARIABLE)
+    variables = private_directory_variables()
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in commanded_environment(command):
-        # The launcher replaces the inherited variable with the private directory's path.
-        if temporary is not None:
-            if let Some(text) = key.to_str():
-                if str(text) == variable:
-                    continue
+        # The launcher replaces the inherited variables with the private directory's path, under any spelling the host
+        # finds them by.
+        if temporary is not None and provision_variable(key, variables):
+            continue
         if admitted_key(key, selected.environment):
             environment.append((key, value))
     environment.append((OsString.from(str(INVOCATION_AUTHORITY_CHANNEL)), OsString.from(selected.policy)))
     if let Some(group) = cases:
         environment.append((OsString.from(str(TEST_CASES_CHANNEL)), OsString.from(group)))
     if let Some(provision) = temporary:
-        environment.append((OsString.from(variable), OsString.from(provision.0)))
-    read = selected.read + loader_files
+        for variable in variables:
+            environment.append((OsString.from(variable), OsString.from(provision.0)))
     return start_contained_program(
-        command, program, read, selected.write, selected.execute, environment, stdin, stdout, stderr,
+        command, program, selected.read, selected.write, selected.execute, environment, stdin, stdout, stderr,
+        startup=loader_files,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
@@ -168,12 +182,27 @@ def commanded_environment(command: Borrowed[Command]) -> list[tuple[OsString, Os
     return environment
 
 
-def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
-    """Match granted Unicode names exactly and preserve native bytes under an unscoped environment grant."""
+pub def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
+    """
+    Match granted Unicode names as the host finds variables, exactly on Unix and in any letter case on Windows, and
+    preserve native bytes under an unscoped environment grant.
+    """
     if let Some(text) = key.to_str():
         name = str(text)
         if launcher_reserved(name):
             return false
         if let Some(selected) = keys:
-            return name in selected
+            for granted in selected:
+                if same_environment_name(name, granted):
+                    return true
+            return false
     return keys is None
+
+
+pub def provision_variable(key: Borrowed[OsString], variables: list[str]) -> bool:
+    """Whether `key` names one of the private directory's `variables` on this host, which the launcher replaces."""
+    if let Some(text) = key.to_str():
+        for variable in variables:
+            if same_environment_name(str(text), variable):
+                return true
+    return false

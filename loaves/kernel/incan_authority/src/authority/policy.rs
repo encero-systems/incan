@@ -238,7 +238,7 @@ fn scope_value(kind: ScopeValueKind, value: &str, directory: &Path) -> Option<Sc
         ScopeValueKind::Boolean => Some(ScopeMatch::Exact(value.parse::<bool>().ok()?.to_string())),
         ScopeValueKind::PhysicalPath if value.is_empty() => None,
         ScopeValueKind::PhysicalPath => {
-            let physical = directory.join(value).canonicalize().ok()?;
+            let physical = incan_loaf_names::physical(&directory.join(value)).ok()?;
             physical.to_str()?;
             Some(ScopeMatch::PathWithin(physical))
         }

@@ -7,58 +7,30 @@ from rust::std::cell import RefCell
 from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::io import Error
-from rust::std::os::unix::process import CommandExt, ExitStatusExt
+from rust::std::ops import DerefMut
 from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from rust::std::rc import Rc
 from rust::std::time import Instant
 from rust::incan_platform_clock import (
+    ProcessGroup,
     ProgramContainment,
     contained_compiler,
     contained_compiler_with_jobs,
     contained_program,
-    kill_process_group,
+    ended_by_kill,
+    exit_code,
+    exit_signal,
+    kill_child,
     open_job_pool,
     refuse_writable_executable_grants,
     retain_child as native_retain,
+    signal_name as native_signal_name,
     spawn_unmasked as native_spawn,
 )
-from rust::libc import (
-    SIGABRT,
-    SIGALRM,
-    SIGBUS,
-    SIGCHLD,
-    SIGCONT,
-    SIGFPE,
-    SIGILL,
-    SIGIO,
-    SIGHUP,
-    SIGINT,
-    SIGKILL,
-    SIGPIPE,
-    SIGPROF,
-    SIGQUIT,
-    SIGSEGV,
-    SIGSTOP,
-    SIGSYS,
-    SIGTERM,
-    SIGTRAP,
-    SIGTSTP,
-    SIGTTIN,
-    SIGTTOU,
-    SIGURG,
-    SIGUSR1,
-    SIGUSR2,
-    SIGVTALRM,
-    SIGWINCH,
-    SIGXCPU,
-    SIGXFSZ,
-)
+from rust::incan_std_primitives::authority import launcher_policy as native_launcher_policy
 from loaf.probes import TreeUsage, process_tree_usage
 
 pub from rust::incan_platform_clock import CompilerPipe
-
-# The signal an owner's kill sends, as a killed child's status reports it.
-const KILL_SIGNAL: int = 9
 
 
 @derive(Eq)
@@ -128,7 +100,7 @@ pub model ChildGrant:
     What one child and every process it starts may use together: physical footprint bytes and CPU time.
 
     Zero leaves that resource unlimited. The owner enforces the grant each time it polls the child: the first reading
-    over a limit ends the child's process group.
+    over a limit ends the child's group.
     """
 
     pub memory_bytes: int = 0
@@ -161,17 +133,16 @@ pub class OwnedChild:
     pub usage: ChildUsage = ChildUsage()
     pub terminal: Option[ChildTerminal] = None
     started: Instant
-    # Whether the child leads its own process group, which its owner then ends whole.
-    group: bool = false
+    # The group the child and everything it starts belong to, which its owner then ends whole.
+    group: Option[Rc[ProcessGroup]] = None
 
     @staticmethod
     pub def start(mut command: Command, grant: ChildGrant) -> Result[OwnedChild, str]:
-        """Start `command` under `grant` as the leader of its own process group, so ending it ends what it started."""
-        command.process_group(0)
-        child = spawn_unmasked(command).map_err((error) => f"cannot start a granted child: {error}")?
+        """Start `command` under `grant` in a group of its own, so ending it ends what it started."""
+        child, group = ProcessGroup.spawn(command).map_err((error) => f"cannot start a granted child: {error}")?
         mut owned = OwnedChild.adopt(child)
         owned.grant = grant
-        owned.group = true
+        owned.group = Some(Rc.new(group))
         return Ok(owned)
 
     @staticmethod
@@ -232,20 +203,25 @@ pub class OwnedChild:
         End the child for `reason` and settle what actually ended it.
 
         1. A child that has already ended is settled by its own status and is not signaled.
-        2. Kill it, with its whole process group when it leads one.
+        2. Kill it, with its whole group when it has one.
         3. Reap it; its status says whether the kill or its own exit ended it.
         """
         # 1. Until it is reaped, its process number cannot name another process.
         if let Some(status) = self.reaped()?:
             return Ok(self.settle(status, None))
-        # 2. A group leader's descendants end with it.
-        if self.group:
-            kill_process_group(self.pid).map_err((error) => f"child {self.pid}: {error}")?
+        # 2. The processes a grouped child started end with it.
+        if let Some(group) = self.group:
+            group.kill().map_err((error) => f"child {self.pid}: {error}")?
         else:
-            self.child.borrow_mut().kill().map_err((error) => f"child {self.pid}: {error}")?
+            self.kill_alone().map_err((error) => f"child {self.pid}: {error}")?
         # 3. The kill lands at most once; a child that exited first reports its exit.
         status = self.child.borrow_mut().wait().map_err((error) => f"child {self.pid}: {error}")?
         return Ok(self.settle(status, Some(reason)))
+
+    def kill_alone(self) -> Result[None, Error]:
+        """End the child without its group; its borrow ends here, before the owner waits on it."""
+        mut held = self.child.borrow_mut()
+        return kill_child(held.deref_mut())
 
     def settle(mut self, status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:
         """Record the child's one terminal from its status and the owner's reason for any kill it sent."""
@@ -303,10 +279,25 @@ pub def open_job_pool_handle(path: str) -> Result[File, Error]:
 pub def start_contained_program(
     mut command: BorrowedMut[Command], program: str, read: list[str], write: list[str], execute: list[str],
     environment: list[tuple[OsString, OsString]], stdin: Stdio, stdout: Stdio, stderr: Stdio,
+    startup: list[str] = [],
 ) -> Result[Child, Error]:
-    """Start the selected program with its projected physical grant and caller-owned streams."""
-    rights = ProgramContainment(read=read, write=write, execute=execute, environment=environment)
+    """
+    Start the selected program with its projected physical grant and caller-owned streams. `startup` names the files
+    the program loads to start, such as its shared libraries, as recorded: they are readable, and a launch is refused
+    while one lies inside a write grant, where it resolves or at any folder or link its recorded path passes through.
+    """
+    rights = ProgramContainment(read=read, write=write, execute=execute, startup=startup, environment=environment)
     return contained_program(command, program, rights, stdin, stdout, stderr)
+
+
+pub def launcher_policy() -> Result[Option[str], str]:
+    """
+    The policy this program runs under as a child of it receives it, the launcher's policy narrowed by the
+    restrictions in force, when the program runs contained or under a restriction; `None` otherwise. A launcher that
+    selects a policy for a program it starts bounds that policy by this one. A policy that cannot be read is an error,
+    never an unbounded launch.
+    """
+    return native_launcher_policy()
 
 
 pub def check_program_grants(write: list[str], execute: list[str]) -> Result[None, Error]:
@@ -323,56 +314,26 @@ pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:
 
 
 pub def signal_name(signal: int) -> Option[str]:
-    """The name this host gives a signal number, such as `SIGSEGV` for 11; None for a number it does not name."""
-    names = [
-        (SIGHUP, "SIGHUP"),
-        (SIGINT, "SIGINT"),
-        (SIGQUIT, "SIGQUIT"),
-        (SIGILL, "SIGILL"),
-        (SIGTRAP, "SIGTRAP"),
-        (SIGABRT, "SIGABRT"),
-        (SIGBUS, "SIGBUS"),
-        (SIGFPE, "SIGFPE"),
-        (SIGKILL, "SIGKILL"),
-        (SIGUSR1, "SIGUSR1"),
-        (SIGSEGV, "SIGSEGV"),
-        (SIGUSR2, "SIGUSR2"),
-        (SIGPIPE, "SIGPIPE"),
-        (SIGALRM, "SIGALRM"),
-        (SIGTERM, "SIGTERM"),
-        (SIGCHLD, "SIGCHLD"),
-        (SIGCONT, "SIGCONT"),
-        (SIGSTOP, "SIGSTOP"),
-        (SIGTSTP, "SIGTSTP"),
-        (SIGTTIN, "SIGTTIN"),
-        (SIGTTOU, "SIGTTOU"),
-        (SIGURG, "SIGURG"),
-        (SIGXCPU, "SIGXCPU"),
-        (SIGXFSZ, "SIGXFSZ"),
-        (SIGVTALRM, "SIGVTALRM"),
-        (SIGPROF, "SIGPROF"),
-        (SIGWINCH, "SIGWINCH"),
-        (SIGIO, "SIGIO"),
-        (SIGSYS, "SIGSYS"),
-    ]
-    for number, name in names:
-        if int(number) == signal:
-            return Some(name)
+    """
+    The name this host gives a signal number, such as `SIGSEGV` for 11; None for a number it does not name, and always
+    None on Windows, which has no signals.
+    """
+    # A number outside the host's signal type names no signal.
+    number: Option[i32] = signal.try_resize()
+    if let Some(native) = number:
+        return native_signal_name(native)
     return None
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:
     """
-    The terminal a child's status and its owner's reason for a kill make: an exit status code is the child's own end,
-    and the owner's kill signal is the owner's reason; any other signal ended the child before the owner did.
+    The terminal a child's status and its owner's reason for a kill make: the status the owner's kill leaves is the
+    owner's reason, any other signal ended the child before the owner did, and an exit status code is the child's own
+    end. Windows has no signals: a crash there is an exit with the system's negative code.
     """
-    if let Some(code) = status.code():
-        return ChildTerminal.Exited(int(code))
-    match status.signal():
-        Some(signal) =>
-            if int(signal) == KILL_SIGNAL:
-                if let Some(owner) = reason:
-                    return owner
-            return ChildTerminal.Signaled(int(signal))
-        # An ended Unix child has a code or a signal; any other status is reported by its raw wait status.
-        None => return ChildTerminal.Exited(int(status.into_raw()))
+    if ended_by_kill(status):
+        if let Some(owner) = reason:
+            return owner
+    if let Some(signal) = exit_signal(status):
+        return ChildTerminal.Signaled(int(signal))
+    return ChildTerminal.Exited(int(exit_code(status)))

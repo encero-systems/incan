@@ -47,7 +47,8 @@ def test_a_variable_set_at_run_time_reaches_a_child_only_when_readable(mut env: 
     env.set("INCAN_AUTHORITY_CEILING_FILE", "set-by-the-test")
     own = var(POLICY).map_err((_) => "precondition: the test has no launcher policy")?
     show("test child", printed("/usr/bin/env", [])?, own, list(NAMES))
-    show("test grandchild", printed("/bin/sh", ["-c", "/usr/bin/env"])?, own, [LATE_GRANTED, LATE_HIDDEN])
+    # `env` runs its argument with the environment it received, so the second `env` lists what the child passed on.
+    show("test grandchild", printed("/usr/bin/env", ["/usr/bin/env"])?, own, [LATE_GRANTED, LATE_HIDDEN])
     return Ok(None)
 
 

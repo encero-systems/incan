@@ -10,7 +10,7 @@
 | `permissive` | Runs. | Contained only under a host ceiling. |
 | `governed` | Refused. | [Contained](#contained-launch). |
 
-The default mode is `observe` for `run` and `governed` for `test`. [`--mode`](cli_reference.md#unit-options) and the manifest's [`mode`](project_configuration.md#toolincanauthority) select another. An executable that `run` or `test` did not launch runs in `observe` mode with no grants and no ceiling.
+The default mode is `observe` for `run` and `governed` for `test`. [`--mode`](cli_reference.md#unit-options) and the manifest's [`mode`](project_configuration.md#toolincanauthority) select another. An executable that `run` or `test` did not launch, and that a contained program did not start, runs in `observe` mode with no grants and no ceiling. A child of a contained program receives that program's policy, as [Contained launch](#contained-launch) describes.
 
 A host ceiling and a [lexical restriction](#lexical-restriction) refuse what they exclude in every mode. Under a host ceiling, an operation also needs a grant in every mode.
 
@@ -104,11 +104,29 @@ A launch in `governed` mode, or under a host ceiling, is contained: the operatin
 | --- | --- |
 | `host.env.read` | Sees only the granted keys in its environment, or the whole environment under a grant without dimensions. |
 | `host.fs.read`, `host.fs.write` | Reads or writes only below the granted paths, or anywhere under a grant without dimensions. |
-| `host.process.spawn` | Starts only the granted executable files. A grant without dimensions, or one that names a directory, refuses the launch. |
+| `host.process.spawn` | Starts only the granted executable files; code the checks cannot see runs with the launch's OS containment and no more. A grant without dimensions, or one that names a directory, or one that names a file inside a `host.fs.write` grant of the launch, refuses the launch. |
 | `host.http.request` | Any effective grant refuses the launch. |
 | `host.model.invoke`, `host.tool.invoke`, `host.clock.read`, `host.random` | Needs no host limit. |
 
-`INCAN_PROGRAM_AUTHORITY` and `INCAN_AUTHORITY_CEILING_FILE` are never in a contained program's environment.
+The launcher passes a contained program its policy in `INCAN_PROGRAM_AUTHORITY`. The program reads it once, when it starts. A later write to the variable changes nothing for the program, or for the children it starts through `std.process`, which receive the policy the program started with, narrowed by the restrictions in force. `INCAN_AUTHORITY_CEILING_FILE` and the test runner's case list are removed from those children's environment.
+
+On Linux, two routes run code that is not a granted executable, inside the same containment:
+
+- A launch that may start a program is also granted the host's ELF loader, which can run any program file the launch can read.
+- The loader honors `LD_PRELOAD` and `LD_LIBRARY_PATH`, so a started program can load a library the launch can read.
+
+Neither route reaches beyond the launch's own grants.
+
+The loader variables reach a contained program differently on each host:
+
+- On Linux, the launcher passes an `LD_*` variable like any other variable, only under a `host.env.read` grant that covers its name, and the loader honors it.
+- On macOS, the launcher starts a contained program through `/usr/bin/sandbox-exec`, a protected system program, and the system loader removes every `DYLD_*` variable when it starts that program. A contained macOS program therefore never receives a `DYLD_*` variable from its launcher, whatever its grants. An `LD_*` variable passes under a covering grant, as on Linux, and the macOS loader does not read it.
+
+A child the program starts through `std.process` receives a variable from the program's own environment only under a `host.env.read` grant that covers its name, on both hosts. The launcher and `std.process` add, remove, and check no loader variable beyond that rule.
+
+A launch is refused when a file its program loads to start, such as a shared library, lies inside one of its `host.fs.write` grants, with or without a `host.process.spawn` grant. The check covers the file where it resolves and each folder or link its recorded path passes through, found without following it. A `host.fs.write` grant that names such a link is enough to refuse the launch, wherever the link points.
+
+A `run` or `test` started by a contained program holds no grant that program lacks: what the starting program holds becomes the launch's ceiling, intersected with any ceiling the launch already has. A test run whose private temporary directory, or the variables that name it, fall outside that ceiling is refused before its first launch.
 
 ## Lexical restriction
 

@@ -248,16 +248,6 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
     ))
 }
 
-/// Refuse to end a process group named by a number: Windows has none. [`crate::ProcessGroup`] holds the group itself.
-///
-/// Kept until `OwnedChild` uses [`crate::ProcessGroup`]; then removed.
-pub fn kill_process_group(group: i64) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("process group {group}: Windows names no process group by a number"),
-    ))
-}
-
 /// Wait until one of the sockets `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms`
 /// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
 /// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
@@ -330,7 +320,7 @@ pub(crate) fn start_winsock() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_in_job};
+    use super::{NOFILE_UNLIMITED, read_nofile, set_nofile, spawn_in_job};
     use std::io;
     use std::process::Command;
 
@@ -343,15 +333,6 @@ mod tests {
             Err(io::ErrorKind::Unsupported)
         );
         Ok(())
-    }
-
-    /// A process number names no group, so the call refuses instead of ending one process alone.
-    #[test]
-    fn a_numbered_group_is_refused() {
-        assert_eq!(
-            kill_process_group(4_242).map_err(|error| error.kind()),
-            Err(io::ErrorKind::Unsupported)
-        );
     }
 
     /// A command that started in a job starts normally afterwards: its child runs without being resumed.

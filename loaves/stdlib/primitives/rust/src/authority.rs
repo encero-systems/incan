@@ -48,7 +48,7 @@ fn invocation() -> &'static StaticAuthority {
 /// Decode the launcher's channel once. A launch is contained under governed mode or a host ceiling.
 fn selected_invocation() -> &'static Invocation {
     INVOCATION.get_or_init(|| match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {
-        Ok(encoded) => match serde_json::from_str::<InvocationAuthority>(&encoded) {
+        Ok(encoded) => match InvocationAuthority::decode(&encoded) {
             Ok(policy) => Invocation {
                 source: policy
                     .clone()
@@ -57,7 +57,7 @@ fn selected_invocation() -> &'static Invocation {
                 policy,
                 encoded: Some(encoded),
             },
-            Err(error) => panic!("invalid launcher authority: {error}"),
+            Err(error) => panic!("{error}"),
         },
         Err(std::env::VarError::NotPresent) => Invocation {
             source: StaticAuthority::default(),
@@ -102,6 +102,26 @@ pub fn contained_child_policy() -> Option<(String, String)> {
         .find(|(name, _)| *name == std::ffi::OsStr::new(INVOCATION_AUTHORITY_CHANNEL))?;
     let value = value?.to_str()?.to_owned();
     Some((INVOCATION_AUTHORITY_CHANNEL.to_owned(), value))
+}
+
+/// The policy value [`prepare_contained_child`] hands a child of this program now, which a launcher in this program
+/// bounds the policies it selects by, or `None` when the program runs uncontained and unrestricted and a child's
+/// environment is left alone. A prepared child without the channel, or with a value that is not Unicode, is an error:
+/// neither ever means that nothing bounds the child.
+pub fn launcher_policy() -> Result<Option<String>, String> {
+    let mut command = Command::new("");
+    if !prepare_contained_child(&mut command) {
+        return Ok(None);
+    }
+    let value = command
+        .get_envs()
+        .find(|(name, _)| *name == std::ffi::OsStr::new(INVOCATION_AUTHORITY_CHANNEL))
+        .and_then(|(_, value)| value)
+        .ok_or_else(|| format!("a child of this program would receive no {INVOCATION_AUTHORITY_CHANNEL}"))?;
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("the {INVOCATION_AUTHORITY_CHANNEL} a child of this program receives is not Unicode"))?;
+    Ok(Some(text.to_owned()))
 }
 
 /// Kept until the base toolchain is built from a tree whose std.system no longer imports this; then removed. A relink

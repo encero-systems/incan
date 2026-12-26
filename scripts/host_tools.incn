@@ -5,10 +5,10 @@ than to the name of whoever made them.
 
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import PermissionsExt
-from rust::std::os::unix::process import ExitStatusExt
 from rust::std::process import Command, Output, Stdio
 from rust::std::string import String as RustString
 from std.fs import Path
+from pub::incan_platform.children import ChildTerminal, terminal_from_status
 
 # The statuses `timeout` documents: 124 when the command outlived its limit, 128 + 9 when it had to be killed.
 const TIMEOUT_EXPIRED: int = 124
@@ -87,8 +87,10 @@ def exit_code(output: Output) -> int:
 
 
 def signal_number(output: Output) -> int:
-    """The signal that ended the tool, or 0 when it exited."""
-    return int(output.status.signal().unwrap_or(0))
+    """The signal that ended the tool, or 0 when it exited; always 0 on Windows, which has no signals."""
+    match terminal_from_status(output.status):
+        ChildTerminal.Signaled(signal) => return signal
+        _ => return 0
 
 
 def output_text(data: bytes) -> str:

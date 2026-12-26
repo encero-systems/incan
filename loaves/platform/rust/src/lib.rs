@@ -44,7 +44,7 @@ pub use request_jobs::RequestJobs;
 pub use search_path::{join_search_path, split_search_path};
 pub use stamp_clock::{settled_change, stamp_clock};
 #[cfg(windows)]
-pub use windows_host::{NOFILE_UNLIMITED, kill_process_group, read_nofile, set_nofile, spawn_unmasked, wait_readable};
+pub use windows_host::{NOFILE_UNLIMITED, read_nofile, set_nofile, spawn_unmasked, wait_readable};
 #[cfg(windows)]
 pub use windows_job_pool::{JobPool, TakenJobs};
 #[cfg(windows)]
@@ -430,31 +430,6 @@ pub fn darwin_sysctl_number(name: &str) -> io::Result<u64> {
     ))
 }
 
-/// Send `SIGKILL` to every process of the process group `group`, which a child its owner started leads.
-///
-/// A group with no process left is not an error: its owner kills it to end it, and it has ended. Group 0 and 1 are
-/// refused, since they name the caller's own group and every process.
-///
-/// Kept until `OwnedChild` uses [`ProcessGroup`]; then removed.
-#[cfg(unix)]
-pub fn kill_process_group(group: i64) -> io::Result<()> {
-    let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
-    if group <= 1 {
-        return Err(io::Error::other(format!(
-            "process group {group} is not one a started child leads"
-        )));
-    }
-    // SAFETY: `killpg` takes plain integers and signals only the processes of `group`.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
-        return Ok(());
-    }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return Ok(());
-    }
-    Err(io::Error::other(format!("process group {group}: {error}")))
-}
-
 /// Read Linux's shared raw monotonic clock; invalid output and nanosecond overflow are errors.
 #[cfg(target_os = "linux")]
 pub fn raw_uptime_ns() -> io::Result<u64> {
@@ -640,30 +615,6 @@ mod tests {
         let ended = i64::from(child.id());
         child.wait()?;
         assert_eq!(super::linux_cpu_time(ended), None);
-        Ok(())
-    }
-
-    /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.
-    #[cfg(unix)]
-    #[test]
-    fn a_group_kill_ends_the_child_that_leads_it() -> Result<(), Box<dyn std::error::Error>> {
-        use super::kill_process_group;
-        use std::os::unix::process::{CommandExt, ExitStatusExt};
-
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?;
-        kill_process_group(i64::from(child.id()))?;
-        let status = child.wait()?;
-        assert_eq!(
-            status.signal(),
-            Some(libc::SIGKILL),
-            "the group kill did not end its leader"
-        );
-        // The group has ended; ending it again is not an error.
-        kill_process_group(i64::from(child.id()))?;
-        assert!(kill_process_group(0).is_err(), "group 0 names the caller's own group");
         Ok(())
     }
 

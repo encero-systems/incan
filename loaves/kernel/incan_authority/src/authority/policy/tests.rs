@@ -79,3 +79,20 @@ fn authority_policy_refuses_unchecked_scope() -> Result<(), GrantPolicyError> {
     );
     Ok(())
 }
+
+/// A path scope is the granted folder as the file system spells it, the same spelling an operation's path takes, so
+/// the folder's own operations stay within its grant.
+#[test]
+fn a_path_scope_is_the_physical_folder() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("incan-authority-scope-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("granted"))?;
+    let matcher = super::scope_value(ScopeValueKind::PhysicalPath, "granted", &root);
+    let physical = incan_loaf_names::physical(&root.join("granted"))?;
+    std::fs::remove_dir_all(&root)?;
+    assert_eq!(matcher, Some(ScopeMatch::PathWithin(physical)));
+    assert_eq!(
+        super::scope_value(ScopeValueKind::PhysicalPath, "missing", Path::new(".")),
+        None
+    );
+    Ok(())
+}
