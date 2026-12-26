@@ -10,6 +10,36 @@ use crate::ast::Span;
 use crate::diagnostics::CompileError;
 use crate::typechecker::TypeCheckInfo;
 
+/// Explain unsupported call boundaries at the call itself, keeping internal proof vocabulary out of the user's
+/// diagnosis. Other source restrictions retain their existing diagnostics and their more specific remedies.
+pub(super) fn unavailable_call_diagnostic(
+    unavailable: &super::source::Unavailable,
+    owner: Span,
+) -> Option<CompileError> {
+    let (message, hint) = match unavailable.reason.as_str() {
+        "call has no selected explicit input access facts" => (
+            "This call does not declare how it borrows or takes its inputs",
+            "Give the called function explicit input ownership annotations and, if its result borrows, a `from` source",
+        ),
+        "call result needs retained dependency facts" => (
+            "The source of the borrowed value returned by this call cannot be proved",
+            "Extract the carried value with a match, or use an independent owned result",
+        ),
+        "selected Result.map_err receiver needs checked retained dependency facts"
+        | "selected Result.map_err callback needs checked capture dependencies" => (
+            "This error-mapping call cannot preserve the value it borrows",
+            "Use an explicit `.clone()` and match its result to map the error independently",
+        ),
+        _ => return None,
+    };
+    Some(
+        CompileError::type_error(message.into(), unavailable.span)
+            .with_stable_code("INCAN-T0123")
+            .with_hint(hint)
+            .with_related_span(owner, "this function declares an ownership contract"),
+    )
+}
+
 /// Render conflicts only from a successfully validated graph. The result retains structured locations for CLI,
 /// editor and serialized diagnostic projections; native storage selection is not involved.
 pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo) -> Vec<CompileError> {
@@ -300,7 +330,7 @@ fn builtin_result_conflict(
         if let Some(clause) = later_clause_source(graph, loan, &reader) {
             error = error.with_related_span(clause, format!("its later `for` clause iterates `{source}` here"));
         }
-        return error.with_hint(reader.escape_hint(&source));
+        return error.with_hint(call_reader_hint(facts, &reader, &source, reader.escape_hint(&source)));
     }
     let mut error = CompileError::type_error(
         format!("cannot {action} `{source}` while {subject} is still reading it"),
@@ -315,7 +345,21 @@ fn builtin_result_conflict(
     if let Some(use_) = use_ {
         error = error.with_related_span(use_.span, reader.use_label());
     }
-    error.with_hint(reader.hint(&source, ongoing))
+    error.with_hint(call_reader_hint(facts, &reader, &source, reader.hint(&source, ongoing)))
+}
+
+/// A source call's lending signature can be replaced by an owned-list boundary or by an eager result. Keep the
+/// established local-reader wording while naming those fixes for the returned reader's caller.
+fn call_reader_hint(facts: &TypeCheckInfo, reader: &LazyReader, source: &str, hint: String) -> String {
+    if facts.resolved_builtin_method_call(reader.span).is_none()
+        && facts
+            .expr_type(reader.span)
+            .is_some_and(|ty| ty.iterator_item_type().is_some())
+    {
+        format!("{hint}; collect the values first, or pass `{source}` onward as owned")
+    } else {
+        hint
+    }
 }
 
 /// The source span of the later `for` clause whose list the retained loan reads, when a generator retains a list one
@@ -474,10 +518,16 @@ fn lazy_kind(facts: &TypeCheckInfo, loan: &super::flow::Loan) -> Option<&'static
     if super::builtins::retained_iterator_method(facts, loan.span).is_some() {
         return Some("iterator");
     }
-    matches!(facts.expr_type(loan.span),
+    if matches!(facts.expr_type(loan.span),
         Some(crate::symbols::ResolvedType::Generic(name, _))
             if collections::from_str(name) == Some(CollectionTypeId::Generator))
-    .then_some("generator expression")
+    {
+        return Some("generator expression");
+    }
+    facts
+        .expr_type(loan.span)
+        .is_some_and(|ty| ty.iterator_item_type().is_some())
+        .then_some("iterator")
 }
 
 /// Render a canonical source place without reconstructing it from source spelling.

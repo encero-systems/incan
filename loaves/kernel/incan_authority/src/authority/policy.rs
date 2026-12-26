@@ -119,6 +119,9 @@ pub enum GrantPolicyError {
     RepeatedDimension { capability: String, dimension: String },
     /// A recognized scope value could not be validated or physically resolved.
     InvalidValue { capability: String, dimension: String },
+    /// A ceiling term the executable does not declare directly follows a path of `scoped`, and that path with a comma
+    /// and the term added also names an existing path, so the line reads two ways.
+    CommaInPath { capability: String, scoped: String },
 }
 
 impl GrantCatalog {
@@ -153,8 +156,10 @@ impl GrantCatalog {
     /// not declare is left out with its scope: a ceiling bounds what the program may do, and the program cannot use
     /// a capability it does not declare, so such a grant bounds nothing. Only a term shaped as a capability path
     /// ([`capability_shaped`]) is left out: a bare word is what remains of a scope value that held a comma, such as
-    /// `host.fs.read:path=/srv/a,b`, and leaving it out would bound the ceiling to a path the host did not name. Every
-    /// other fault refuses as in `resolve`.
+    /// `host.fs.read:path=/srv/a,b`, and leaving it out would bound the ceiling to a path the host did not name. A term
+    /// that directly follows a path is left out only when that path, a comma and the term name no existing path: a
+    /// path grant names an existing path, so only then is the line read one way. Every other fault refuses as in
+    /// `resolve`.
     pub fn resolve_bound(&self, value: &str, directory: &Path) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
         self.resolve_terms(value, directory, true)
     }
@@ -166,9 +171,12 @@ impl GrantCatalog {
         directory: &Path,
         skip_undeclared: bool,
     ) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
-        let mut terms = value.split(',').map(str::trim_start).peekable();
+        let mut terms = value.split(',').peekable();
         let mut grants = Vec::new();
-        while let Some(term) = terms.next() {
+        // The capability and the value of the path that ends the previous term, which a comma may have split.
+        let mut last_path: Option<(&str, &str)> = None;
+        while let Some(written) = terms.next() {
+            let term = written.trim_start();
             let (path, first_scope) = term
                 .split_once(':')
                 .map_or((term, None), |(path, scope)| (path, Some(scope)));
@@ -177,18 +185,31 @@ impl GrantCatalog {
             }
             let declaration = match self.lookup(path) {
                 Err(GrantPolicyError::UnknownCapability(_)) if skip_undeclared && capability_shaped(path) => {
-                    while terms.next_if(|next| scope_continuation(next)).is_some() {}
+                    if let Some((scoped, before)) = last_path
+                        && scope_value(ScopeValueKind::PhysicalPath, &format!("{before},{written}"), directory)
+                            .is_some()
+                    {
+                        return Err(GrantPolicyError::CommaInPath {
+                            capability: path.to_owned(),
+                            scoped: scoped.to_owned(),
+                        });
+                    }
+                    last_path = None;
+                    while terms.next_if(|next| scope_continuation(next.trim_start())).is_some() {}
                     continue;
                 }
                 found => found?,
             };
             let mut dimensions = BTreeSet::new();
             let mut scope = Vec::new();
+            last_path = None;
             if let Some(first) = first_scope {
                 scope.push(checked_scope(path, declaration, first, directory, &mut dimensions)?);
-                while terms.peek().is_some_and(|next| scope_continuation(next)) {
-                    if let Some(next) = terms.next() {
+                last_path = path_value(declaration, first).map(|value| (path, value));
+                while terms.peek().is_some_and(|next| scope_continuation(next.trim_start())) {
+                    if let Some(next) = terms.next().map(str::trim_start) {
                         scope.push(checked_scope(path, declaration, next, directory, &mut dimensions)?);
+                        last_path = path_value(declaration, next).map(|value| (path, value));
                     }
                 }
             }
@@ -228,6 +249,12 @@ fn capability_shaped(path: &str) -> bool {
                     .chars()
                     .all(|character| character.is_alphanumeric() || character == '_' || character == '-')
         })
+}
+
+/// The value of a scope term `key=value` whose dimension the declaration takes as a path; `None` for any other.
+fn path_value<'a>(declaration: &CapabilityGrantDeclaration, term: &'a str) -> Option<&'a str> {
+    let (key, value) = term.split_once('=')?;
+    (declaration.scope.get(key) == Some(&ScopeValueKind::PhysicalPath)).then_some(value)
 }
 
 /// Distinguish `key=value` continuing a scope from `capability:key=value` starting a grant.
@@ -304,6 +331,12 @@ impl fmt::Display for GrantPolicyError {
             Self::InvalidValue { capability, dimension } => {
                 write!(f, "invalid `{dimension}` scope for capability `{capability}`")
             }
+            Self::CommaInPath { capability, scoped } => write!(
+                f,
+                "`{capability}` follows a path of `{scoped}`, and that path with `,{capability}` added names an \
+                 existing path too, so the ceiling reads either as that longer path or as a capability this program \
+                 does not declare; a ceiling value cannot hold a comma: grant the folder above it or rename the path"
+            ),
         }
     }
 }

@@ -1,6 +1,6 @@
 """Make a single bounded HTTP GET request to a numeric address."""
 
-from rust::std::io import Read, Write
+from rust::std::io import Error as IoError, ErrorKind, Read, Write
 from rust::std::net import SocketAddr, TcpStream
 from rust::std::primitive import u16 as RustU16
 from rust::std::primitive import u32 as RustU32
@@ -12,6 +12,7 @@ from std.runtime import CapabilityDenied, host
 from std.traits.error import Error
 
 const EXCHANGE_TIMEOUT_SECONDS: u64 = 10
+const EXCHANGE_DEADLINE_DETAIL: str = "HTTP request deadline elapsed"
 const MAX_RESPONSE_BYTES: int = 1048576
 
 
@@ -86,12 +87,20 @@ def _exchange(method: str, address: SocketAddr, target: str) -> Result[HttpRespo
     """Perform one HTTP exchange under a single deadline."""
     started = Instant.now()
     timeout = Duration.from_secs(EXCHANGE_TIMEOUT_SECONDS)
-    mut stream = TcpStream.connect_timeout(address, timeout).map_err((error) => HttpError(detail=str(error)))?
+    mut stream = TcpStream.connect_timeout(address, timeout).map_err(_transport_error)?
     remaining = _remaining(started)?
     stream.set_write_timeout(Some(remaining)).map_err((error) => HttpError(detail=str(error)))?
     request = f"{method} {target} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    stream.write_all(request.encode()).map_err((error) => HttpError(detail=str(error)))?
+    stream.write_all(request.encode()).map_err(_transport_error)?
     return _read_response(stream, started)
+
+
+def _transport_error(error: IoError) -> HttpError:
+    """Normalize timeout kinds from the bounded blocking socket; preserve every other transport failure's text."""
+    kind = error.kind()
+    if kind == ErrorKind.TimedOut or kind == ErrorKind.WouldBlock:
+        return HttpError(detail=EXCHANGE_DEADLINE_DETAIL)
+    return HttpError(detail=str(error))
 
 
 def _http_failure(error: HttpError) -> Union[HttpError, CapabilityDenied]:
@@ -104,7 +113,7 @@ def _remaining(started: Instant) -> Result[Duration, HttpError]:
     timeout = Duration.from_secs(EXCHANGE_TIMEOUT_SECONDS)
     elapsed = started.elapsed()
     if elapsed >= timeout:
-        return Err(HttpError(detail="HTTP request deadline elapsed"))
+        return Err(HttpError(detail=EXCHANGE_DEADLINE_DETAIL))
     return Ok(timeout.saturating_sub(elapsed))
 
 
@@ -131,7 +140,7 @@ def _read_response(mut stream: TcpStream, started: Instant) -> Result[HttpRespon
         stream.set_read_timeout(Some(remaining)).map_err((error) => HttpError(detail=str(error)))?
         capacity = min([4096, available + 1])
         buffer.resize(capacity.saturating_resize[usize](), 0u8)
-        count = int(stream.read(buffer.as_mut_slice()).map_err((error) => HttpError(detail=str(error)))?)
+        count = int(stream.read(buffer.as_mut_slice()).map_err(_transport_error)?)
         if count > available:
             if length.is_some():
                 return Err(HttpError(detail="invalid HTTP content length"))

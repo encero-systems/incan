@@ -145,6 +145,37 @@ One clause names one source. Every borrowed component of the result must be just
 
 An `Owned` result can declare a source relationship: the owned value retains a dependency on that source, and the caller's source stays borrowed while the result can use it. Neither the source clause nor `Owned` implicitly copies, pins, retains or acquires a lease on storage.
 
+### Retained list iterators
+
+A returned list iterator that reads a borrowed parameter declares that parameter as its result source. The direct result spelling is `-> Iterator[T] from parameter`; the source parameter is `Borrowed[list[T]]` or `BorrowedMut[list[T]]`. The iterator owns its cursor and borrows the list's storage. Every caller keeps the list borrowed through the result's last dependent use, including through adapters and values that carry the result. A return without a source relationship, or one retaining a different source, is refused with `INCAN-T0001`.
+
+A caller cannot return a reader of its local list:
+
+```incan
+def gen(xs: Borrowed[list[int]]) -> Iterator[int] from xs:
+    return xs.iter()
+
+
+def make() -> Iterator[int]:
+    values = [1, 2, 3]
+    return gen(values)  # refused: values ends when make returns
+```
+
+A caller cannot change the list before the reader's last use:
+
+```incan
+def gen(xs: Borrowed[list[int]]) -> Iterator[int] from xs:
+    return xs.iter()
+
+
+def main() -> None:
+    mut values = [1, 2, 3]
+    g = gen(values)
+    for i in range(5000):
+        values.append(i)  # refused: g still reads values
+    println(g.take(3).sum())
+```
+
 ## Returned views
 
 A `Borrowed[T]` or `Reference[T]` result with a source clause is a returned view: the caller receives shared or exclusive access to the source place itself.
@@ -176,7 +207,7 @@ def main() -> None:
     address.city = "Rotterdam"  # accepted: writes customer.address.city
 ```
 
-A view passed as an argument is passed as its place, and the source stays borrowed until the call returns. A plain parameter reads the place. A `mut` parameter changes it. `Borrowed[T]` and `BorrowedMut[T]` parameters borrow it. An `Owned[T]` parameter is refused with `INCAN-T0126`, because the view only borrows its place; pass `.clone()` of the view for an owned copy. A `mut` parameter of type `int`, `float` or `bool` changes only its own copy, for a view as for the place itself, so `bump(counter.value())` leaves the source unchanged, while `mut n = counter.value()` followed by `n += 1` writes through.
+A view passed as an argument is passed as its place, and the source stays borrowed until the call returns. A plain parameter reads the place. A `mut` parameter changes it. `Borrowed[T]` and `BorrowedMut[T]` parameters borrow it. Passing a view to an `Owned[T]` parameter is refused with `INCAN-T0126`. Passing `.clone()` of the view supplies an owned copy. A `mut` parameter of type `int`, `float` or `bool` changes only its own copy, for a view as for the place itself, so `bump(counter.value())` leaves the source unchanged, while `mut n = counter.value()` followed by `n += 1` writes through.
 
 ```incan
 model Counter:
@@ -200,10 +231,10 @@ def bump(mut value: int) -> None:
 
 def main() -> None:
     mut counter = Counter(count=1, lines=[])
-    add_line(counter.rows())  # writes counter.lines
-    bump(counter.value())  # counter.count stays 1: the int parameter is a copy
+    add_line(counter.rows())  # accepted: writes counter.lines
+    bump(counter.value())  # accepted: counter.count stays 1
     mut n = counter.value()
-    n += 1  # counter.count becomes 2
+    n += 1  # accepted: counter.count becomes 2
 ```
 
 A returned view can itself be the source of a further view or a fluent call; every derived view keeps the original source dependency. A view placed in a `Result`, an `Option`, a tuple or another value keeps its dependency through that value.
@@ -405,7 +436,7 @@ def label_width(name: Borrowed[str], pad: int) -> int:
     return width(1) + width(2)
 ```
 
-A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit modes and result sources of the callables it describes. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
+A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit input modes it describes. A function value cannot represent the source relationship of a lending iterator result; converting that function or method to a Callable is refused with `INCAN-T0123`. A closure that returns a list iterator reading its parameters or captured storage is refused with `INCAN-T0001`. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
 
 ## Native calls
 
@@ -459,7 +490,7 @@ A task retains every dependency it uses. Spawning a task that would outlive a bo
 
 ## Library boundaries
 
-A Loaf's published functions, methods and callable types carry their explicit modes and result sources by parameter identity, so renaming a parameter does not change which input a result depends on. A consumer's calls are checked against the published contract without the provider's bodies, exactly as calls to local declarations with the same contract. Metadata that cannot represent a contract is refused rather than erased.
+A Loaf's published functions and methods carry their explicit modes and result sources by parameter identity, so renaming a parameter does not change which input a result depends on. A consumer's calls are checked against the published contract without the provider's bodies, exactly as calls to local declarations with the same contract. Metadata that cannot represent a contract is refused rather than erased.
 
 ## Diagnostics
 

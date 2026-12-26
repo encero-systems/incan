@@ -12,6 +12,9 @@ expression, never documentation.
 """
 
 
+const WORD_CHARACTERS: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
+
+
 @derive(Eq)
 enum ScanMode(str):
     """Where the scanner is within a physical line."""
@@ -40,6 +43,7 @@ class SemanticScanner:
 
     retain_lines: bool = false
     retain_layout: bool = false
+    retain_tokens: bool = false
     mode: ScanMode = ScanMode.Code
     quote: str = ""
     triple: bool = false
@@ -56,6 +60,7 @@ class SemanticScanner:
     continued: bool = false
     pub lines: list[LogicalLine] = []
     layout: list[str] = []
+    last: str = ""
 
     @staticmethod
     pub def for_boundaries() -> SemanticScanner:
@@ -66,6 +71,11 @@ class SemanticScanner:
     pub def for_lines() -> SemanticScanner:
         """Keep each logical line's semantic text and indentation."""
         return SemanticScanner(retain_lines=true)
+
+    @staticmethod
+    pub def for_tokens() -> SemanticScanner:
+        """Keep each logical line's tokens at its indentation, as `token_text` reads them."""
+        return SemanticScanner(retain_lines=true, retain_tokens=true)
 
     @staticmethod
     pub def for_layout() -> SemanticScanner:
@@ -190,6 +200,7 @@ class SemanticScanner:
 
     def keep_text(mut self, character: str) -> None:
         """Keep a quoted character when the caller requested source text."""
+        self.last = character
         if self.retain_lines:
             self.line.append(character)
         if self.retain_layout:
@@ -200,6 +211,13 @@ class SemanticScanner:
         if not self.has_content:
             self.indentation = self.pending
             self.has_content = true
+        elif self.retain_tokens:
+            # Whitespace inside a line separates tokens only where two word characters would otherwise join.
+            if self.pending != "" and word_character(self.last) and word_character(character):
+                self.pending = " "
+            else:
+                self.pending = ""
+        self.last = character
         if self.retain_lines:
             self.line.extend([self.pending, character])
         if self.retain_layout:
@@ -213,6 +231,11 @@ class SemanticScanner:
             self.layout.append("\n")
         self.pending = ""
         if self.depth > 0 or self.continued:
+            if self.retain_tokens:
+                # The statement continues: the line end only separates tokens.
+                self.pending = " "
+                self.continued = false
+                return
             if self.retain_lines and self.line_output:
                 self.line.append("\n")
                 self.line_output = false
@@ -290,6 +313,22 @@ pub def split_lines(lines: list[LogicalLine]) -> tuple[str, str]:
         else:
             kept.append(lines[index].text)
     return ("\n".join(kept), "\n".join(docs))
+
+
+pub def token_text(source: str) -> str:
+    """
+    The tokens of a semantic slice, one logical line each at its indentation, so two slices that differ only in their
+    spacing are equal. String literals stay exact; elsewhere whitespace is kept as one space only between two word
+    characters, where dropping it would join two tokens.
+    """
+    mut scanner = SemanticScanner.for_tokens()
+    scanner.scan(source)
+    return "\n".join([line.text for line in scanner.lines])
+
+
+def word_character(character: str) -> bool:
+    """Whether `character` can continue a name or number, so a space between two of them separates tokens."""
+    return character != "" and character in WORD_CHARACTERS
 
 
 pub def comment_free(source: str) -> str:

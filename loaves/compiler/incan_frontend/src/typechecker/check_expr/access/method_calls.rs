@@ -958,7 +958,7 @@ impl TypeChecker {
     }
 }
 
-/// Reach a builtin collection or a shared text or bytes receiver through its borrow (RFC 164).
+/// Reach a builtin collection, carrier or shared text or bytes receiver through its borrow (RFC 164).
 /// Only an admitted Incan method uses the value's surface. Other names keep the native receiver for lookup.
 fn builtin_receiver_through_borrow(base_ty: &ResolvedType) -> Option<&ResolvedType> {
     let (ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) = base_ty else {
@@ -968,12 +968,22 @@ fn builtin_receiver_through_borrow(base_ty: &ResolvedType) -> Option<&ResolvedTy
         ResolvedType::Generic(name, _)
             if matches!(
                 collection_type_id(name.as_str()),
-                Some(CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set)
+                Some(
+                    CollectionTypeId::List
+                        | CollectionTypeId::Dict
+                        | CollectionTypeId::Set
+                        | CollectionTypeId::Option
+                        | CollectionTypeId::Result
+                )
             ) =>
         {
             Some(inner)
         }
-        ResolvedType::Str | ResolvedType::Bytes if matches!(base_ty, ResolvedType::Ref(_)) => Some(inner),
+        ResolvedType::Str | ResolvedType::FrozenStr | ResolvedType::Bytes
+            if matches!(base_ty, ResolvedType::Ref(_)) =>
+        {
+            Some(inner)
+        }
         _ => None,
     }
 }

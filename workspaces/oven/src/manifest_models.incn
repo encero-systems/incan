@@ -1,6 +1,8 @@
 """The declared intent a manifest normalizes into, and the source evidence it is read from."""
 
 from std.toml import TomlValue
+from manifest_errors import IntakeError
+from workspace_inheritance import WorkspaceMembers
 from git_sources import GitRequest
 from toolchain_access import ToolchainAccess
 from c_facet import CFacet
@@ -167,9 +169,28 @@ pub model ManifestSnapshot:
     pub parsed: TomlValue
 
 
+pub model ManifestGeneration:
+    """One captured byte generation, including malformed TOML whose bytes still belong in request evidence."""
+
+    pub evidence: ManifestEvidence
+    pub parsed: Result[TomlValue, IntakeError]
+
+    pub def snapshot(self) -> Result[ManifestSnapshot, IntakeError]:
+        """Require valid TOML for semantic readers while leaving invalid source available to capture."""
+        match self.parsed:
+            Ok(document) => return Ok(ManifestSnapshot(
+                evidence=self.evidence, parsed=document,
+            ))
+            Err(error) => return Err(error)
+
+
 pub model ManifestDocument:
     """One byte snapshot, its independently comparable normalized intent, and its Rust source-facet root."""
 
     pub evidence: ManifestEvidence
     pub intent: ProjectIntent
     pub rust_source_root: Option[str] = None
+    # Source evidence, never normalized identity: ancestor manifests consulted for an inherited version.
+    pub version_inputs: list[str] = []
+    # The membership validated while resolving this identity, reusable by a source capture's first root.
+    pub membership: Option[WorkspaceMembers] = None

@@ -90,7 +90,7 @@ pub def rust_facet(
             library = source
         elif len(binaries) == 0:
             return Err(f"{project} declares no Rust crate: no {library.0} and no [[rust.bin]]")
-    version = required_string(document, "project.version")?
+    version = project_intent.intent.version
     mut library_path = ""
     if library.is_file():
         library_path = library.0
@@ -168,7 +168,8 @@ def declared_binaries(document: TomlValue) -> Result[list[TomlValue], str]:
 pub def package_environment(project: str, declared: RustFacet, crate_name: str) -> Dict[str, str]:
     """The package environment Rust code reads at compile time (`env!`), under the names the Rust ecosystem uses."""
     mut environment: Dict[str, str] = {"CARGO_PKG_NAME": declared.crate_name, "CARGO_PKG_VERSION": declared.version, "CARGO_MANIFEST_DIR": project, "CARGO_CRATE_NAME": crate_name, "CARGO_PKG_AUTHORS": "", "CARGO_PKG_DESCRIPTION": ""}
-    release = declared.version.split("-")
+    # Build metadata stays in the full version, but is part of neither the release numbers nor the prerelease.
+    release = declared.version.split("+")[0].split("-")
     mut pre = ""
     if len(release) > 1:
         pre = "-".join(release[1:])

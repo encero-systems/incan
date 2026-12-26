@@ -18,6 +18,7 @@ from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
 from publication import place
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
@@ -252,12 +253,12 @@ def linked_members(destination: Path, sources: Borrowed[list[tuple[Path, list[Fa
     return true
 
 def swap_in(staged: Path, destination: Path) -> Result[None, str]:
-    """Replace the directory while its exclusive hold excludes every other reader or maker."""
+    """Replace the exclusively held view, waiting for held files on each move and restoring it if placement fails."""
     if not destination.is_dir() and not destination.is_symlink():
-        return rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")
+        return rename_directory(staged.0, destination.0)
     retired = Path(f"{destination.0}.retired-{id()}")
-    rename(destination.0, retired.0).map_err((error) => f"{destination.0}: {error}")?
-    match rename(staged.0, destination.0):
+    rename_directory(destination.0, retired.0)?
+    match rename_directory(staged.0, destination.0):
         Ok(_) =>
             if retired.is_symlink():
                 _ = retired.unlink()
@@ -265,7 +266,7 @@ def swap_in(staged: Path, destination: Path) -> Result[None, str]:
                 _ = retired.remove_tree()
             return Ok(None)
         Err(error) =>
-            rename(retired.0, destination.0).map_err(
+            rename_directory(retired.0, destination.0).map_err(
                 (rollback) => f"{destination.0}: {error}; restoring view: {rollback}",
             )?
             return Err(f"{destination.0}: {error}")

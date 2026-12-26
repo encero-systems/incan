@@ -20,3 +20,27 @@ get(url: str) -> Result[HttpResponse, Union[HttpError, CapabilityDenied]]
 ## `HttpError`
 
 `detail: str` and `message() -> str` give the failure detail.
+
+## Host differences
+
+### Refused connection
+
+`get` returns `HttpError` when no server listens on the port.
+
+| Host | Contract |
+| --- | --- |
+| Windows | A refusal by the same computer arrives after about 2 seconds. |
+| macOS | A refused local connection returns without waiting for the exchange deadline. |
+
+### Response that stops arriving
+
+`get` returns `HttpError` with `detail` equal to `"HTTP request deadline elapsed"` when the ten-second exchange deadline expires during connection, request writing, or response reading.
+
+### Address `0.0.0.0`
+
+`0.0.0.0` is an address to listen on. Use `127.0.0.1` to reach a server on the same computer.
+
+| Host | Contract |
+| --- | --- |
+| Windows | A request to `0.0.0.0` returns `HttpError` with error 10049. |
+| macOS | A request to `0.0.0.0` reaches the same computer. |

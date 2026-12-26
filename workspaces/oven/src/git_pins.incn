@@ -3,10 +3,12 @@ The Git sources one preparation reads: the commit each repository revision is pi
 dependency selects in that commit's tree. The root's oven.lock pins a revision; one that no lock pins is resolved once.
 """
 
-from std import toml
+from workspace_version import VersionDocument, VersionLookup, read_document, resolve_version_with, shared_version
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from rust::std::ops import DerefMut
 from std.fs import Path
 from std.toml import TomlValue
-from files import read
 from git_sources import GitRequest, GitRevisionKind
 from git_store import GitPin, GitStore
 from home_paths import installed
@@ -19,7 +21,7 @@ from request_environment import get_or
 from semver_req import parse_requirement, parse_version, requirement_matches
 from standard_manifest import is_standard_manifest
 from workspace_inheritance import WorkspaceMembers, project_placement, root_members
-from error_text import toml_result
+from error_text import intake_result, toml_result
 from pub::incan_platform.path_components import path_within, place_below
 from pub::incan_platform.path_places import folded_path
 from pub::incan_platform.error_text import io_result
@@ -84,10 +86,14 @@ pub class GitPins:
     # The editor view's source placement, shared across every path edge in this request.
     overlay: Option[OverlayLocation] = None
 
-    pub def select_workspace(mut self, root: Path) -> Result[None, IntakeError]:
-        """Read the root's workspace members in place, with the editor tree supplying its own project sources."""
+    pub def select_workspace(
+        mut self, root: Path, selected: Option[WorkspaceMembers] = None,
+    ) -> Result[None, IntakeError]:
+        """Adopt resolved membership or discover it once, with the editor tree supplying its own project sources."""
         original, overlay = project_placement(root)?
-        self.members = root_members(original)?
+        self.members = match selected:
+            Some(membership) => Some(membership)
+            None => root_members(original)?
         self.overlay = overlay
         return Ok(None)
 
@@ -410,22 +416,30 @@ def selection_refusal(request: GitRequest, loaves: list[GitLoaf]) -> str:
         None => return f"{request.spelled()} holds {len(loaves)} Loaves ({names}); name one with `loaf`"
 
 
-def repository_loaves(tree: Path, manifest: Path) -> Result[list[GitLoaf], str]:
+def repository_loaves(repository: Path, manifest: Path) -> Result[list[GitLoaf], str]:
     """
     Every Loaf a repository's tree holds: its root project, and each member its root workspace lists, each with the
     project name and version its own manifest declares.
     """
-    document = parse_manifest(manifest)?
+    tree = repository.absolute().map_err((error) => error.message())?
+    readings = RepositoryManifests(root=tree)
+    root_source = intake_result(readings.version_document(tree))?
+    document = root_source.parsed
+    fields = toml_result(document.as_table())?
+    if "workspace" in fields:
+        _ = intake_result(shared_version(fields["workspace"], manifest.0))?
     mut loaves: list[GitLoaf] = []
     if toml_result(document.get_optional[str]("project.name"))? is not None:
-        loaves.append(manifest_loaf(tree, document, manifest)?)
+        loaves.append(manifest_loaf(tree, root_source, manifest, readings)?)
     members = toml_result(document.get_optional[list[str]]("workspace.members"))?.unwrap_or([])
     excluded = toml_result(document.get_optional[list[str]]("workspace.exclude"))?.unwrap_or([])
     for directory in member_directories(tree, members, excluded)?:
         member = tree.joinpath(directory).joinpath("loaf.toml")
         if not member.is_file():
             return Err(f"{manifest.0}: workspace member `{directory}` has no loaf.toml")
-        loaves.append(manifest_loaf(tree.joinpath(directory), parse_manifest(member)?, member)?)
+        root = tree.joinpath(directory)
+        parsed = intake_result(readings.version_document(root))?
+        loaves.append(manifest_loaf(root, parsed, member, readings)?)
     if len(loaves) == 0:
         return Err(f"{manifest.0} declares no project and no workspace member")
     return Ok(loaves)
@@ -466,15 +480,20 @@ def matched(tree: Path, pattern: str) -> Result[list[str], str]:
     return Ok(sorted(directories))
 
 
-def manifest_loaf(root: Path, document: TomlValue, manifest: Path) -> Result[GitLoaf, str]:
+def manifest_loaf(
+    root: Path, source: VersionDocument, manifest: Path, readings: RepositoryManifests,
+) -> Result[GitLoaf, str]:
     """
     One Loaf of the tree, by its manifest's project name and version. A Loaf without an Incan library whose manifest
     declares a `[rust]` table, or that has a conventional `src/lib.rs`, is linked as its Rust crate.
     """
+    document = source.parsed
     match toml_result(document.get_optional[str]("project.name"))?:
         None => return Err(f"{manifest.0}: a Loaf needs [project] name")
         Some(name) =>
-            version = toml_result(document.get_optional[str]("project.version"))?.unwrap_or("")
+            version = intake_result(resolve_version_with(
+                source, manifest.0, readings,
+            ))?.value
             # The Incan library sits under the source root intake selects for the Loaf.
             mut sources = root.clone()
             match toml_result(document.get_optional[str]("build.source-root"))?:
@@ -488,6 +507,29 @@ def manifest_loaf(root: Path, document: TomlValue, manifest: Path) -> Result[Git
             return Ok(GitLoaf(root=root, name=name, version=version, rust_facet=rust_facet))
 
 
-def parse_manifest(manifest: Path) -> Result[TomlValue, str]:
-    """Parse one manifest of a fetched tree."""
-    return toml.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")
+model RepositoryManifests with VersionLookup:
+    """One read per manifest in an immutable pinned tree; released when that repository selection ends."""
+
+    root: Path
+    state: Rc[RefCell[RepositoryDocuments]] = Rc.new(RefCell.new(RepositoryDocuments()))
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Read through the operation's shared handle without copying or mutating a closure's captured value."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().document(directory)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """A pinned revision cannot inherit identity from an unpinned ambient workspace outside its tree."""
+        return path_within(directory.0, self.root.0)
+
+
+model RepositoryDocuments:
+    """The parsed manifests owned by one immutable repository selection."""
+
+    documents: Dict[str, VersionDocument] = {}
+
+    pub def document(mut self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Share parsed members and ancestor roots within one immutable Git selection, without filesystem rechecks."""
+        if directory.0 not in self.documents:
+            self.documents[directory.0] = read_document(directory)?
+        return Ok(self.documents[directory.0])

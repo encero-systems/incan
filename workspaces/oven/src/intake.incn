@@ -16,7 +16,7 @@ from loaf_identity import crate_name
 from local_admission import admit_local
 from lock_format import OvenLock, lock_path, read_lock
 from loaf_sources import source_root_for
-from observation import ObservationClock, observe
+from observation import FileMetadata, Observation, ObservationClock, observe
 from rust::incan_loaf_names import native_crate_name
 from rust::std::rc import Rc
 from rust::std::cell import RefCell
@@ -24,10 +24,11 @@ from rust::std::ops import Deref, DerefMut
 from manifest_intent import (
     LocalDependency,
     ManifestEvidence,
+    ManifestGeneration,
     ManifestSnapshot,
     ProjectIntent,
     RustInputRequest,
-    decoded_manifest,
+    manifest_generation,
     intent_from_snapshot,
     refusal,
     table,
@@ -35,8 +36,8 @@ from manifest_intent import (
 from manifest_tolerance import library_scripts, without_scripts
 from rust_activation import ActivationPurpose
 from error_text import intake_result, toml_result
-from workspace_inheritance import WorkspaceMembers, root_members
 from overlay_location import OverlayLocation
+from workspace_version import ResolvedVersion, VersionDocument, VersionLookup, resolve_version, resolve_version_with
 from pub::incan_platform.path_components import path_within
 
 
@@ -46,6 +47,8 @@ pub model LocalProject:
     pub root: str
     pub evidence: ManifestEvidence
     pub intent: ProjectIntent
+    # The literal member manifest or shared root that owns the resolved version, for inspection only.
+    pub version_manifest_path: str = ""
     # The same parse used for intent, retained for dependency and Rust-facet views.
     pub parsed: TomlValue
     # The `[project.scripts]` entries that name the conventional library, ignored, with their authored paths.
@@ -72,7 +75,7 @@ model ManifestReading:
 
     stamp: str
     digest: str
-    snapshot: ManifestSnapshot
+    generation: ManifestGeneration
 
 
 model FileLock:
@@ -97,27 +100,49 @@ model ManifestStore:
     # The preparation's root, which is read in place and never admitted, even when a path edge names it.
     pub root: str = ""
 
-    pub def snapshot(mut self, root: Path) -> Result[ManifestSnapshot, IntakeError]:
+    pub def generation(
+        mut self, root: Path, source: Callable[(Path) -> Result[bytes, str]],
+    ) -> Result[ManifestGeneration, IntakeError]:
         """Read or recall a snapshot while holding the preparation's one mutable memo view."""
         manifest = root.joinpath("loaf.toml")
         observed = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         if manifest.0 in self.manifests:
             previous = self.manifests[manifest.0]
             if previous.stamp == observed.stamp:
-                return Ok(previous.snapshot)
+                return Ok(previous.generation)
         stamp = observed.retained(self.clock)
         clock = begin()
-        raw = manifest
-            .read_bytes()
-            .map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, f"cannot {error.message()}"))?
+        raw = source(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         record(Operation.FileRead, manifest.0, clock, len(raw))
-        snapshot = decoded_manifest(raw, manifest.0)?
+        generation = manifest_generation(raw, manifest.0)
         current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
         if current.stamp == observed.stamp:
             # The snapshot already carries the digest of these exact bytes.
-            digest = hexlify(snapshot.evidence.sha256_digest)
-            self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, snapshot=snapshot)
-        return Ok(snapshot)
+            digest = hexlify(generation.evidence.sha256_digest)
+            self.manifests[manifest.0] = ManifestReading(stamp=stamp, digest=digest, generation=generation)
+        return Ok(generation)
+
+    pub def snapshot(mut self, root: Path) -> Result[ManifestSnapshot, IntakeError]:
+        """Require a parsed view of the current generation for project intake and copy admission."""
+        return self.generation(root, (path) => manifest_bytes(path))?.snapshot()
+
+    pub def known(self, path: str, metadata: FileMetadata) -> Option[ManifestGeneration]:
+        """Reuse a generation against metadata capture already observed, without a second status query."""
+        if path in self.manifests:
+            previous = self.manifests[path]
+            if previous.stamp == metadata.stamp():
+                return Some(previous.generation)
+        return None
+
+    pub def retain(mut self, path: str, raw: bytes, metadata: FileMetadata) -> ManifestGeneration:
+        """Adopt bytes capture already authenticated, retaining their one parse and digest for every semantic view."""
+        if let Some(known) = self.known(path, metadata):
+            return known
+        generation = manifest_generation(raw, path)
+        stamp = Observation.editable(Path(path), metadata).retained(self.clock)
+        digest = hexlify(generation.evidence.sha256_digest)
+        self.manifests[path] = ManifestReading(stamp=stamp, digest=digest, generation=generation)
+        return generation
 
     pub def resolve(mut self, path: str, lock: OvenLock) -> None:
         """Record one resolved lock in the preparation's memo."""
@@ -160,18 +185,30 @@ model ManifestStore:
 
     pub def project(
         mut self, root: Path, snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false,
+        resolution: Option[ResolvedVersion] = None,
     ) -> Result[LocalProject, IntakeError]:
         """Normalize an exact snapshot once within the caller-owned preparation context."""
+        version = match resolution:
+            Some(value) => value
+            None => resolve_version(
+                VersionDocument(parsed=snapshot.parsed),
+                snapshot.evidence.path,
+            )?
+        version_manifest = version.workspace_manifest.unwrap_or(snapshot.evidence.path)
         if root.0 in self.projects:
             previous = self.projects[root.0]
-            if previous.evidence.sha256_digest == snapshot.evidence.sha256_digest:
+            same_source = previous.evidence.sha256_digest == snapshot.evidence.sha256_digest
+            same_version = (
+                previous.intent.version == version.value and previous.version_manifest_path == version_manifest
+            )
+            if same_source and same_version:
                 return Ok(previous)
         # The first project a preparation reads is its root; a path edge to a local Loaf is admitted where it resolves.
         if self.git.adopts():
             self.root = root.0
-            self.git.select_workspace(root)?
+            self.git.select_workspace(root, version.membership)?
             self.adopt_root_lock(root)
-        mut intent = intent_from_snapshot(snapshot, issued, standard)?
+        mut intent = intent_from_snapshot(snapshot, issued, standard, Some(version.value))?
         require_disjoint_sources(root, snapshot)?
         intent = self.locate_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
@@ -182,6 +219,7 @@ model ManifestStore:
             root=root.0,
             intent=intent,
             evidence=snapshot.evidence,
+            version_manifest_path=version_manifest,
             parsed=snapshot.parsed,
             library_scripts=ignored,
         )
@@ -353,12 +391,20 @@ def crate_request(edge: LocalDependency, selected: GitLoaf, version: Option[str]
     )
 
 
-pub model ManifestReader:
+pub model ManifestReader with VersionLookup:
     """One preparation's shared source readings; cloning its handle never snapshots the memo's document trees."""
 
     pub state: Rc[RefCell[ManifestStore]] = Rc.new(RefCell.new(ManifestStore()))
     # Exact physical manifest paths and digests already admitted by the source publisher.
     issued_manifests: Dict[str, str] = {}
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Lend the existing preparation memo to identity resolution without capturing it in a callback."""
+        return read_version_document(directory, self)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """An editor preparation resolves identity through the member's ordinary filesystem ancestors."""
+        return true
 
     @staticmethod
     pub def for_issued(admitted: Dict[str, str]) -> ManifestReader:
@@ -390,8 +436,72 @@ pub def read_manifest_snapshot(
     Reuse requires the same filesystem identity. A rewrite or replacement is read again, a missing file refuses,
     and a generation changed during the read never enters the snapshot table. The caller owns the context's lifetime.
     """
+    return read_manifest_snapshot_with_source(root, reader, (path) => manifest_bytes(path))
+
+
+pub def read_manifest_snapshot_with_source(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestSnapshot, IntakeError]:
+    """Share capture's content reader and the existing memo without converting a readonly function item to a default."""
+    return read_manifest_generation(root, reader, source)?.snapshot()
+
+
+pub def read_version_document(root: Path, reader: ManifestReader) -> Result[VersionDocument, IntakeError]:
+    """Share parsed source with version resolution, without another content read."""
+    snapshot = read_manifest_snapshot(root, reader)?
+    return Ok(VersionDocument(parsed=snapshot.parsed))
+
+
+pub model CapturedVersions with VersionLookup:
+    """Capture's existing content reader and preparation memo, scoped to one declaration projection."""
+
+    pub reader: ManifestReader
+    pub source: Callable[(Path) -> Result[bytes, str]]
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Use capture's content provider while retaining one authenticated parse in its shared memo."""
+        return read_version_document_with_source(directory, self.reader, self.source)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """Capture follows the same filesystem workspace scope as ordinary intake."""
+        return true
+
+
+def read_version_document_with_source(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[VersionDocument, IntakeError]:
+    """Share capture's authenticated source generation with inherited identity resolution."""
+    snapshot = read_manifest_snapshot_with_source(root, reader, source)?
+    return Ok(VersionDocument(parsed=snapshot.parsed))
+
+
+pub def read_manifest_generation(
+    root: Path, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestGeneration, IntakeError]:
+    """Share source bytes and parse failures with capture; a malformed manifest is still an editable input."""
     mut held = reader.state.as_ref().borrow_mut()
-    return held.deref_mut().snapshot(root)
+    return held.deref_mut().generation(root, source)
+
+
+pub def known_manifest_generation(
+    reader: ManifestReader, path: str, metadata: FileMetadata,
+) -> Option[ManifestGeneration]:
+    """Share an already parsed version input with capture using capture's own observed file generation."""
+    held = reader.state.as_ref().borrow()
+    return held.deref().known(path, metadata)
+
+
+pub def retain_manifest_generation(
+    reader: ManifestReader, path: str, raw: bytes, metadata: FileMetadata,
+) -> ManifestGeneration:
+    """Record capture-authenticated bytes in the preparation memo without rereading, reparsing or restatting them."""
+    mut held = reader.state.as_ref().borrow_mut()
+    return held.deref_mut().retain(path, raw, metadata)
+
+
+def manifest_bytes(path: Path) -> Result[bytes, str]:
+    """Read a manifest for normal intake; capture supplies its authenticated content reader instead."""
+    return path.read_bytes().map_err((error) => f"cannot {error.message()}")
 
 
 pub def remember_resolved_lock(reader: ManifestReader, path: str, lock: OvenLock) -> None:
@@ -479,8 +589,13 @@ pub def read_project(
     """Normalize one parsed generation once, preserving its raw evidence and the independent parsed view."""
     snapshot = read_manifest_snapshot(root, reader)?
     issued = reader.admits_issued(snapshot)?
+    # Root snapshots share this preparation's memo, and their digests become lock dependencies.
+    version = resolve_version_with(
+        VersionDocument(parsed=snapshot.parsed), snapshot.evidence.path,
+        reader,
+    ).map_err((error) => error.with_source(snapshot.evidence.source))?
     mut held = reader.state.as_ref().borrow_mut()
-    return held.deref_mut().project(root, snapshot, issued, standard)
+    return held.deref_mut().project(root, snapshot, issued, standard, Some(version))
 
 
 def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:

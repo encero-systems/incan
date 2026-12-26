@@ -222,3 +222,99 @@ fn adopted_default_uses_canonical_owner_through_aliases() -> Result<(), Box<dyn 
     assert_eq!(checked.resolved_adopted_default_identity(span), Some(&method));
     Ok(())
 }
+
+/// A root-qualified import records the declaring trait, so an Error adopter exported by a standard package keeps
+/// the same Error requirement as its consumer's prelude. The lexical `loaf` root is not part of that declaration.
+#[test]
+fn a_root_imported_error_adoption_keeps_its_declaring_module() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_lang::lang::standard_packages::standard_package_namespace_policy;
+
+    let errors = program("pub trait Error:\n    def message(self) -> str: ...\n")?;
+    let source = program(
+        "from loaf.primitives.errors import Error as Failure\n\npub model IoFailure with Failure:\n    def message(self) -> str:\n        return \"failed\"\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_package_identity(Some("std/primitives".into()));
+    checker.set_own_standard_package(
+        standard_package_namespace_policy("std/primitives").ok_or("primitive package policy")?,
+    );
+    checker.set_current_module_path(Some(vec!["primitives".into(), "io".into()]));
+    checker.register_dependency_module_path_segments("primitives_errors", vec!["primitives".into(), "errors".into()]);
+    checker
+        .check_test_program_with_imports(&source, &[("primitives_errors", &errors)])
+        .map_err(|errors| format!("{errors:?}"))?;
+    let (_, adoptions) = checker
+        .semantic_type_params_and_adoptions("IoFailure")
+        .ok_or("missing error adopter")?;
+    let adoption = adoptions.first().ok_or("missing Error adoption")?;
+    assert_eq!(
+        adoption.module_path.as_deref(),
+        Some(["std".into(), "primitives".into(), "errors".into()].as_slice())
+    );
+    assert!(checker.adoption_names_trait(adoption, "Error"));
+    imported_error_adopter_displays(&errors, &source, &checker)?;
+    Ok(())
+}
+
+/// Publish the two physical modules, as the standard package does, then check display at a consumer boundary.
+fn imported_error_adopter_displays(
+    errors: &Program,
+    source: &Program,
+    provider: &TypeChecker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::api_metadata::{
+        CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
+        materialize_checked_api_public_namespaces,
+    };
+    use crate::library_exports::collect_checked_public_exports;
+    use crate::library_manifest::LibraryManifest;
+    use crate::loaf_index::LoafIndex;
+
+    let package = "std/primitives";
+    let error_path = vec!["primitives".to_owned(), "errors".to_owned()];
+    let io_path = vec!["primitives".to_owned(), "io".to_owned()];
+    let mut traits = TypeChecker::new();
+    traits.set_current_package_identity(Some(package.into()));
+    traits.set_current_module_path(Some(error_path.clone()));
+    traits
+        .check_test_program(errors)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let mut api = CheckedApiMetadataPackage {
+        schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+        package: None,
+        modules: vec![
+            collect_checked_api_metadata(errors, &traits, error_path.clone()),
+            collect_checked_api_metadata(source, provider, io_path.clone()),
+        ],
+        public_namespaces: Vec::new(),
+    };
+    materialize_checked_api_public_namespaces(&mut api)?;
+    let mut manifest = LibraryManifest::new(package, "0.6.0");
+    manifest.contract_metadata.identity_graph.extend_checked_api_exports(
+        package,
+        &api,
+        &[
+            (error_path, collect_checked_public_exports(errors, &traits)),
+            (io_path, collect_checked_public_exports(source, provider)),
+        ],
+    )?;
+    manifest.contract_metadata.api = Some(api);
+    let directory = tempfile::tempdir()?;
+    manifest.write_checked_interface(
+        &directory
+            .path()
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(package),)),
+    )?;
+    let mut consumer = TypeChecker::new();
+    consumer.set_loaves(std::sync::Arc::new(LoafIndex::new([LoafIndex::standard(
+        package,
+        directory.path(),
+    )?])?));
+    let consumer_source = program(
+        "from std.primitives.io import IoFailure\n\ndef text(value: IoFailure) -> str:\n    println(value)\n    return str(value) + f\"{value}\"\n",
+    )?;
+    consumer
+        .check_test_program(&consumer_source)
+        .map_err(|errors| format!("{errors:?}"))?;
+    Ok(())
+}

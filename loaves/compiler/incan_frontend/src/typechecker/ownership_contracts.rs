@@ -9,6 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod admission;
 pub(in crate::typechecker) mod appended_values;
+mod builtin_calls;
 mod builtins;
 mod call_overlap;
 mod callable_inputs;
@@ -276,8 +277,23 @@ impl TypeChecker {
             CallableSource::Function(function) => &function.params,
             CallableSource::Method(method) => &method.params,
         };
+        let mut registered_reader = None;
         for parameter in parameters {
             self.record_write_target_identity(parameter.span, &parameter.node.name);
+            let reader = self
+                .type_info
+                .resolved_write_type(parameter.span, &parameter.node.name)
+                .is_some_and(|ty| ty.iterator_item_type().is_some());
+            if !reader {
+                continue;
+            }
+            let registered = *registered_reader.get_or_insert_with(|| {
+                self.current_body_identity()
+                    .is_some_and(|owner| self.registered_iterator_source_body(owner))
+            });
+            if !registered {
+                self.note_lazy_result_body();
+            }
         }
     }
 
@@ -433,7 +449,17 @@ impl TypeChecker {
                         .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))
             })
         });
+        // A reader returned by a closure may borrow its environment even when the callable has no explicit inputs.
+        // Its settled result keeps that invocation's source proof under the closure's own existing identity.
+        let closure_reader_result = crate::closure_body::is_closure(&identity)
+            && self
+                .type_info
+                .declarations
+                .function_bindings_by_span
+                .get(&identity.declaration_span)
+                .is_some_and(|binding| closure_bodies::returns_iterator(&binding.return_type));
         let requires_explicit_inputs = requires_declared_flow
+            || closure_reader_result
             || checked_environment
             || self
                 .type_info
@@ -485,10 +511,10 @@ impl TypeChecker {
             && !may_classify_dictionary_lookup
             && !may_take_loop_items
             && !retains_lazy_result;
-        self.retain_input_copy_values(&identity, span);
         if body.is_some() {
             native::retain_native_input_calls(&mut self.type_info.protocols, &self.type_info.rust, &identity, body);
         }
+        self.retain_input_copy_values(&identity, span);
         self.native_borrow_pass = borrow_conflicts_only;
         let (graph, reports) = source::build_reporting_views(
             self,
@@ -682,6 +708,13 @@ impl TypeChecker {
             CallableSource::Method(method) => self.type_info.executable_method_input(identity, method),
         };
         if let Err(reason) = admission {
+            if let Some(InputFlow::Unavailable(unavailable)) =
+                self.type_info.protocols.explicit_input_flow.get(identity)
+                && let Some(error) = report::unavailable_call_diagnostic(unavailable, span)
+            {
+                self.errors.push(error);
+                return;
+            }
             let mut error = CompileError::type_error(
             format!("Ownership contract cannot be proved: {reason}"), span,
         ).with_stable_code("INCAN-T0123")
@@ -935,6 +968,12 @@ fn reader_may_leave(body: &[Spanned<Statement>], facts: &TypeCheckInfo) -> bool 
 
 /// Whether a leaving value names a lazy reader local, directly or as an element of a tuple or list display.
 fn carries_reader(value: &Spanned<Expr>, facts: &TypeCheckInfo) -> bool {
+    if facts
+        .expr_type(value.span)
+        .is_some_and(|ty| source::holds_lazy_reader(ty))
+    {
+        return true;
+    }
     match &value.node {
         Expr::Paren(inner) => carries_reader(inner, facts),
         Expr::Tuple(items) => items.iter().any(|item| carries_reader(item, facts)),
@@ -1111,12 +1150,24 @@ fn body_writes_binding(body: &[Spanned<Statement>], source: &CanonicalSymbolId, 
 fn value_retains_lazy_result(value: &Spanned<Expr>, facts: &TypeCheckInfo, escaping: bool) -> bool {
     match &value.node {
         Expr::Paren(inner) => value_retains_lazy_result(inner, facts, escaping),
+        Expr::Field(..) | Expr::Index(..) => facts
+            .expr_type(value.span)
+            .is_some_and(|ty| source::holds_lazy_reader(ty)),
+        Expr::Ident(_) => {
+            facts
+                .expr_type(value.span)
+                .is_some_and(|ty| ty.iterator_item_type().is_some())
+                && facts
+                    .resolved_identity(value.span)
+                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Parameter)
+        }
+        Expr::Call(..) | Expr::MethodCall(..) if selected_reader_result_retains_source(value.span, facts) => true,
         Expr::Generator(generator) => generator.clauses.iter().any(|clause| {
             let crate::ast::ComprehensionClause::For { iter, .. } = clause else {
                 return false;
             };
             (lazy_source_is_place(iter)
-                && (!escaping || escaping_lazy_source_is_borrowed(iter))
+                && (!escaping || escaping_lazy_source_is_borrowed(iter, facts, false))
                 && matches!(facts.expr_type(iter.span),
                 Some(ResolvedType::Generic(name, _))
                     if incan_lang::lang::types::collections::from_str(name)
@@ -1125,24 +1176,57 @@ fn value_retains_lazy_result(value: &Spanned<Expr>, facts: &TypeCheckInfo, escap
         }),
         Expr::MethodCall(receiver, _, _, _) => {
             let Some(method) = builtins::retained_iterator_method(facts, value.span) else {
-                return false;
+                return facts
+                    .resolved_builtin_method_call(value.span)
+                    .is_some_and(builtins::extracts_carrier_payload)
+                    && facts.expr_type(value.span).is_some_and(source::holds_lazy_reader)
+                    && value_retains_lazy_result(receiver, facts, escaping);
             };
-            let lazy_result = matches!(facts.expr_type(value.span),
-                Some(ResolvedType::Generic(name, _))
-                    if incan_lang::lang::traits::from_qualified_str(name)
-                        == Some(incan_lang::lang::traits::TraitId::Iterator)
-                        || incan_lang::lang::types::collections::from_str(name)
-                            == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator));
+            let lazy_result = facts.expr_type(value.span).is_some_and(source::holds_lazy_reader);
             lazy_result
                 && ((method == incan_lang::lang::surface::iterator_methods::IteratorMethodId::Iter
                     && lazy_source_is_place(receiver)
-                    && (!escaping || escaping_lazy_source_is_borrowed(receiver)))
-                    || value_retains_lazy_result(receiver, facts, escaping))
+                    && (!escaping || escaping_lazy_source_is_borrowed(receiver, facts, true)))
+                    || value_retains_lazy_result(receiver, facts, escaping)
+                    || (matches!(
+                        method,
+                        incan_lang::lang::surface::iterator_methods::IteratorMethodId::Zip
+                            | incan_lang::lang::surface::iterator_methods::IteratorMethodId::Chain
+                    ) && match &value.node {
+                        Expr::MethodCall(_, _, _, arguments) => arguments.iter().any(|argument| match argument {
+                            crate::ast::CallArg::Positional(value) | crate::ast::CallArg::Named(_, value) => {
+                                lazy_source_is_place(value) || value_retains_lazy_result(value, facts, escaping)
+                            }
+                            _ => false,
+                        }),
+                        _ => false,
+                    }))
         }
+        Expr::Tuple(items) => items
+            .iter()
+            .any(|value| value_retains_lazy_result(value, facts, escaping)),
         Expr::List(entries) => entries.iter().any(|entry| match entry {
             crate::ast::ListEntry::Element(value) => value_retains_lazy_result(value, facts, escaping),
             crate::ast::ListEntry::Spread(_) => false,
         }),
+        Expr::Call(_, _, arguments)
+            if facts.resolved_builtin_call(value.span) == Some(incan_lang::lang::builtins::BuiltinFnId::Zip) =>
+        {
+            arguments.iter().any(|argument| match argument {
+                crate::ast::CallArg::Positional(value) | crate::ast::CallArg::Named(_, value) => {
+                    lazy_source_is_place(value) || value_retains_lazy_result(value, facts, escaping)
+                }
+                _ => false,
+            })
+        }
+        Expr::Call(_, _, arguments) if facts.constructor_field_binding(value.span).is_some() => {
+            arguments.iter().any(|argument| match argument {
+                crate::ast::CallArg::Positional(value) | crate::ast::CallArg::Named(_, value) => {
+                    value_retains_lazy_result(value, facts, escaping)
+                }
+                _ => false,
+            })
+        }
         Expr::Call(..) => builtins::carrier_construction(facts, value).is_some_and(|(_, arguments)| {
             arguments.iter().any(|argument| match argument {
                 crate::ast::CallArg::Positional(value) | crate::ast::CallArg::Named(_, value) => {
@@ -1155,11 +1239,30 @@ fn value_retains_lazy_result(value: &Spanned<Expr>, facts: &TypeCheckInfo, escap
     }
 }
 
-/// Return whether an escaping lazy source is a projection whose enclosing owner must stay in place. Plain local and
-/// parameter bindings can transfer their complete list storage into the lazy result at last use.
-fn escaping_lazy_source_is_borrowed(value: &Spanned<Expr>) -> bool {
+/// A selected reader-producing call retains its published source or its unique generic source slot.
+fn selected_reader_result_retains_source(span: Span, facts: &TypeCheckInfo) -> bool {
+    facts.expr_type(span).is_some_and(source::holds_lazy_reader)
+        && facts.protocols.explicit_input_calls.get(&span).is_some_and(|call| {
+            call.generic_result_source.is_some()
+                || facts
+                    .declarations
+                    .ownership_contracts
+                    .get(&call.callee)
+                    .is_some_and(|contract| contract.result_source.is_some())
+        })
+}
+
+/// Return whether an escaping lazy source needs a retained-source proof: a projection or a parameter that may
+/// borrow its caller's storage. Only the graph's explicit owned-input permission can transfer parameter storage.
+fn escaping_lazy_source_is_borrowed(value: &Spanned<Expr>, facts: &TypeCheckInfo, parameter_lends: bool) -> bool {
     match &value.node {
-        Expr::Paren(inner) => escaping_lazy_source_is_borrowed(inner),
+        Expr::Paren(inner) => escaping_lazy_source_is_borrowed(inner, facts, parameter_lends),
+        Expr::Ident(_) => {
+            parameter_lends
+                && facts
+                    .resolved_identity(value.span)
+                    .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Parameter)
+        }
         Expr::Field(..) | Expr::Index(..) => true,
         _ => false,
     }
@@ -1168,7 +1271,7 @@ fn escaping_lazy_source_is_borrowed(value: &Spanned<Expr>) -> bool {
 /// Return whether a lazy source is existing storage rather than a fresh call or aggregate result.
 fn lazy_source_is_place(value: &Spanned<Expr>) -> bool {
     match &value.node {
-        Expr::Ident(_) => true,
+        Expr::Ident(_) | Expr::SelfExpr => true,
         Expr::Paren(inner) => lazy_source_is_place(inner),
         Expr::Field(base, _) | Expr::Index(base, _) => lazy_source_is_place(base),
         _ => false,

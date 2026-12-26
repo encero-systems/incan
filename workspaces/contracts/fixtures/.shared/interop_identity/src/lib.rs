@@ -96,3 +96,23 @@ pub use std::panic::set_hook as install_hook;
 pub fn set_hook(value: i64) -> i64 {
     value + 1
 }
+
+/// Compare a native owned path, consumed by the call, with the supplied text without copying either value.
+pub fn path_matches(path: std::path::PathBuf, expected: &str) -> bool {
+    path == std::path::Path::new(expected)
+}
+
+/// Compare a native owned OS string, consumed by the call, with the supplied text without copying either value.
+pub fn os_matches(path: std::ffi::OsString, expected: &str) -> bool {
+    path == std::ffi::OsStr::new(expected)
+}
+
+/// Observe a native shared path view without creating an owned path.
+pub fn path_view_matches(path: &std::path::Path, expected: &str) -> bool {
+    path == std::path::Path::new(expected)
+}
+
+/// Observe a native shared OS string view without creating an owned string.
+pub fn os_view_matches(path: &std::ffi::OsStr, expected: &str) -> bool {
+    path == std::ffi::OsStr::new(expected)
+}

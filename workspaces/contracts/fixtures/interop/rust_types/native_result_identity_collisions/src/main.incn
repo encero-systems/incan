@@ -1,4 +1,4 @@
-# behavior: Rust Result, Option and Vec names keep their declared layouts, including through aliases and re-exports (#1224)
+# behavior: Rust Result, Option and Vec names keep their declared layouts, including through aliases and re-exports; text and text newtypes satisfy borrowed and owned native path signatures
 # expect-stdout:
 #   17
 #   3
@@ -7,12 +7,42 @@
 #   29
 #   31
 
+"""Keep native carriers distinct and adapt text at checked native path boundaries."""
+
 from rust::interop_identity import Encoding as ForeignEncoding, Tokenizer as ForeignTokenizer
 from rust::interop_identity import NativeOption as Maybe, native_bytes, read as read_count, read_bytes
+
+from rust::interop_identity import os_matches, os_view_matches, path_matches, path_view_matches
+from std.fs import Path
+
+
+type Folder = newtype Path:
+    """Keep a nested text-backed path wrapper."""
+
+
+def check_paths(text: Borrowed[str], folder: Borrowed[Path], nested: Borrowed[Folder]) -> None:
+    """Read text and wrapped paths through native borrowed and owned parameters, preserving their sources."""
+    assert path_matches(text, "held")
+    assert os_matches(text, "held")
+    assert path_view_matches(text, "held")
+    assert os_view_matches(text, "held")
+    assert path_matches(folder, "held")
+    assert os_matches(folder, "held")
+    assert path_view_matches(folder, "held")
+    assert os_view_matches(folder, "held")
+    assert path_matches(nested, "held")
+    assert os_matches(nested, "held")
+    assert path_view_matches(nested, "held")
+    assert os_view_matches(nested, "held")
+    assert text == "held"
+    assert folder.0 == "held"
+    assert nested.0.0 == "held"
 
 
 def main() -> None:
     """Observe foreign and standard result layouts through the same call boundary."""
+    folder = Path("held")
+    check_paths("held", folder, Folder(folder))
     println(read_count().value())
     encoding = ForeignEncoding.new()
     println(encoding.encode("abc").to_vec().value())

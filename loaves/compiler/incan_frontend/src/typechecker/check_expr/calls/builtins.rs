@@ -751,6 +751,7 @@ impl TypeChecker {
 
     /// Retain zip's two checked item types, preserving diagnostics and unknown slots for refused inputs.
     fn check_builtin_zip(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
+        self.note_lazy_result_body();
         let arg_types = self.check_call_arg_types(args);
         if args.len() != 2 {
             self.errors.push(errors::builtin_arity(name, 2, args.len(), call_span));

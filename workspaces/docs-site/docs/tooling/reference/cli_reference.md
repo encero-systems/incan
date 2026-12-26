@@ -103,7 +103,7 @@ Without `--workspace` or `--member`, the selection is the implicit scope, report
 | A rooted workspace's root without `default-members` | The root project | `implicit_root_member` |
 | A virtual workspace's root without `default-members` | Every member | `workspace` |
 
-`--workspace` reports `workspace` and `--member` reports `explicit_members`. A command with a member selection, or at a workspace root whose implicit scope is its default members or every member, runs once per selected member in declaration order. Before each it prints `workspace member NAME: PATH`; it exits with the first failing member's status. A command that names a `PATH` at such a root acts on that `PATH`. `run` and `oven version` act on one project: a selection of more than one member exits `1` with `requires exactly one workspace member; select one with --member NAME_OR_PATH`. A selector that names no member, a selection outside a workspace and a member without a `loaf.toml` exit `1` before any member runs.
+`--workspace` reports `workspace` and `--member` reports `explicit_members`. A source command with a member selection, or at a workspace root whose implicit scope is its default members or every member, runs once per selected member in declaration order. Before each it prints `workspace member NAME: PATH`; it exits with the first failing member's status. A command that names a `PATH` at such a root acts on that `PATH`. `run` and member-local `oven version` act on one project: a selection of more than one member exits `1` with `requires exactly one workspace member; select one with --member NAME_OR_PATH`. `oven version --workspace` changes the shared root version as specified below. A selector that names no member, a selection outside a workspace and a member without a `loaf.toml` exit `1` before any member runs.
 
 ## Targets
 
@@ -141,24 +141,25 @@ An unknown option, a missing option value or an extra operand exits `2`. A refus
 
 ## `oven version`
 
-Without arguments, `oven version` prints the toolchain version, as `oven --version` does. With `BUMP` or `--set VERSION`, exactly one of them, it changes the version of one project:
+Without arguments, `oven version` prints the toolchain version, as `oven --version` does. With `BUMP` or `--set VERSION`, exactly one of them, it changes a member-local version or the shared workspace version:
 
 | Selection | Manifest changed |
 | --- | --- |
 | `--project PATH` | `PATH/loaf.toml`; a directory without one is refused with `no loaf.toml in PATH` |
-| `--member NAME_OR_PATH`, `-p NAME_OR_PATH` or `--workspace` | The one workspace member the [member selection](#member-selection) selects |
+| `--member NAME_OR_PATH` or `-p NAME_OR_PATH` | The one workspace member the [member selection](#member-selection) selects |
+| `--workspace` | Only `[workspace.project].version` in the workspace root; lists the members that inherit it |
 | None, at a workspace root whose implicit scope is its default members or every member | The one member that scope selects |
 | None, elsewhere | The nearest `loaf.toml` at or above the current directory; none is refused with ``no loaf.toml found; run `oven init` or `oven new NAME` to create a project`` |
 
-A member selection of more than one member exits `1` with `requires exactly one workspace member; select one with --member NAME_OR_PATH`.
+A member-local selection of more than one member exits `1` with `requires exactly one workspace member; select one with --member NAME_OR_PATH`.
 
-The `[project]` table's `version` must be a quoted SemVer version. `major`, `minor` and `patch` increment that component and set the lower ones to `0`; they drop the prerelease identifiers unless `--keep-prerelease` is given. `alpha`, `beta`, `rc` and `dev` advance `CHANNEL.N` to `CHANNEL.N+1` when the version's prerelease is that channel with a number, and otherwise set the prerelease to `CHANNEL.1`, leaving the release components. A bump drops build metadata. `--set VERSION` writes `VERSION`, which must be a SemVer version. Only the quoted value on the `version` line changes; every other byte of `loaf.toml` stays. `--dry-run` writes nothing.
+A member-local operation requires a string SemVer version. A member that declares `version = { workspace = true }` refuses a member-local bump or `--set`, names the root manifest and directs the caller to `oven version --workspace BUMP` or `oven version --workspace --set V`. The workspace operation refuses `--member` and `--exclude`, checks member version declarations before writing, and leaves member manifests and locks unchanged. When the shared root value is absent, `--set V` creates it; a bump refuses and names `oven version --workspace --set V`. An existing shared value may change with no inheriting members. `major`, `minor` and `patch` increment that component and set the lower ones to `0`; they drop the prerelease identifiers unless `--keep-prerelease` is given. `alpha`, `beta`, `rc` and `dev` advance `CHANNEL.N` to `CHANNEL.N+1` when the version's prerelease is that channel with a number, and otherwise set the prerelease to `CHANNEL.1`, leaving the release components. A bump drops build metadata. `--set VERSION` writes `VERSION`, which must be a SemVer version. An existing selected TOML version value is replaced; an absent shared value is inserted into `[workspace.project]`. Every other authored byte of `loaf.toml` stays. `--dry-run` writes nothing.
 
-The command prints `dry-run: true` first for a dry run, then `old version: OLD`, `new version: NEW`, `modified files:` and the manifest's path indented by two spaces, and exits `0`. An unknown bump, a bump given with `--set`, neither of them, an unknown option and a missing option value exit `2`. A refusal exits `1`. `incan version` with arguments exits `2` naming `oven version`.
+The command prints `dry-run: true` first for a dry run, then `old version: OLD` (`(absent)` when introducing the shared value), `new version: NEW`, `modified files:` and the manifest's path indented by two spaces, and exits `0`. A workspace operation appends `inheriting members:` and one `  NAME: MANIFEST` line per opting member, in workspace member order, including for a dry run. An unknown bump, a bump given with `--set`, neither of them, an unknown option and a missing option value exit `2`. A refusal exits `1`. `incan version` with arguments exits `2` naming `oven version`.
 
 ## `oven workspace inspect`
 
-Reports the workspace at or above the current directory and the members a [member selection](#member-selection) selects. The text report is `Workspace: ROOT`, `Manifest: PATH`, `Selected scope (ORIGIN)`, one `  - NAME (ROOT)` line per selected member with its absolute root, and `Canonical lock: ROOT/oven.lock`; when a member other than the root project has an `oven.lock` of its own, `Stale member-local locks:` follows, with one `  - PATH` line per such lock: the workspace root holds the one lock. `--format json` prints an object with `schema_version` `1`, `workspace` (`root`, `manifest_path`), `members`, `default_members`, `exclusions` (the declared `exclude`), `invocation` (`current_dir`), `selected_scope` (`origin` and its `members`, each `name` and absolute `root`), `lock`, `capabilities`, `warnings` and the root's shared tables `shared_dependencies`, `shared_environments`, `shared_policy` and `shared_sources` ([`[workspace]`](project_configuration.md#workspace)). Each entry of `members` has `name`, `path`, `root`, `manifest_path`, `is_root_member`, `effective_dependencies`, `workspace_environment_extends` and `capabilities`:
+Reports the workspace at or above the current directory and the members a [member selection](#member-selection) selects. The text report is `Workspace: ROOT`, `Manifest: PATH`, `Selected scope (ORIGIN)`, one `  - NAME (ROOT)` line per selected member with its absolute root, and `Canonical lock: ROOT/oven.lock`; when a member other than the root project has an `oven.lock` of its own, `Stale member-local locks:` follows, with one `  - PATH` line per such lock: the workspace root holds the one lock. `--format json` prints an object with `schema_version` `1`, `workspace` (`root`, `manifest_path`), `members`, `default_members`, `exclusions` (the declared `exclude`), `invocation` (`current_dir`), `selected_scope` (`origin` and its `members`, each `name` and absolute `root`), `lock`, `capabilities`, `warnings` and the root's shared tables `shared_dependencies`, `shared_environments`, `shared_policy` and `shared_sources` ([`[workspace]`](project_configuration.md#workspace)). Each entry of `members` has the resolved string `version`, `version_manifest_path` (the absolute member manifest for a literal version, or the owning workspace manifest for an inherited version), `name`, `path`, `root`, `manifest_path`, `is_root_member`, `effective_dependencies`, `workspace_environment_extends` and `capabilities`:
 
 - `effective_dependencies` splits the member's `[dependencies]` as `shared_dependencies` does: `libraries` holds each local `path` entry as its `origin` and absolute `path`; `rust` holds each registry Loaf with `crate_name`, `default_features`, `features`, `loaf`, `optional`, `package`, `source`, `version`, `origin`, `member_features` and `workspace_features`; `rust_dev` is empty. `origin` is `workspace` for an entry inherited with `workspace = true`, whose fields and path come from the root's entry, and `member` otherwise. `features` is the union of the member's and the workspace's features.
 - `workspace_environment_extends` maps each of the member's environments that extends a `[workspace.envs.NAME]` fragment to its `workspace:NAME` parents.
@@ -723,8 +724,41 @@ These variables select parts of the same records. Each variable that is set prod
 
 A requested trace that cannot be written produces one `incan: trace incomplete: REASON` warning on stderr after command or program output. Write, text-bound, record-bound and invalid-span failures are reported without changing the command's exit status. A program terminated by a signal while Oven waits to report a failed trace returns the shell status `128 + signal`.
 
+## Text encoding of output
+
+On macOS, the commands, and `println` in a program, write UTF-8 to a file or a pipe.
+
+On Windows, the commands, and `println` in a program, write UTF-8 to a file or a pipe. A console shows the text whole whatever its code page is.
+
+Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes. Set UTF-8 first to keep it:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
+`cmd` hands the bytes on as they are.
+
+## Standard input of a program
+
+On macOS, a program reads the bytes of a file or a pipe as they are. A line ending in CRLF keeps its carriage return, and a byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error.
+
+On Windows, a program reads the bytes of a file or a pipe as they are. A line that ends in CRLF keeps the carriage return, so strip a line before comparing it. A byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error. A console delivers typed and pasted letters whole at any code page, and Ctrl+Z at the start of a line followed by Enter ends the input. Windows PowerShell 5.1 replaces letters outside ASCII with `?` when it pipes text into a program, unless `$OutputEncoding` is set as [above](#text-encoding-of-output).
+
 ## Exit codes
 
 `0` indicates success, including help. Unknown commands, unknown options and commands given to the other name exit `2`; the error is followed by ``Run `oven --help` for usage.`` or ``Run `incan --help` for usage.``, naming the invoked command. Invalid unit-command syntax also exits `2`. Other argument-value refusals, preparation and compilation failures return nonzero. `run` returns the program's status. `test` returns nonzero when any collected test fails.
 
 `3` is a decision-required outcome: [storage admission](#storage-admission) refused a write, and the command stopped before writing it without removing stored content to make room. It is distinct from success and from failure; under `--format json` its document is printed on stdout.
+
+macOS keeps the lowest 8 bits of a program's exit code: `256` reads as `0`, and `-1` reads as `255`. `oven run` and `incan run` return those same statuses on macOS. A panic exits `101`.
+
+Windows keeps all 32 bits of a program's exit code: `256` stays `256`, and `-1` reads as `4294967295` or `-1`, depending on the reader. A panic exits `101`. `oven run` and `incan run` report `1` for a program's code outside `0` to `255`. Windows has no signals; a program that did not end by itself has one of these codes when it is started directly:
+
+| Windows exit code | Meaning |
+| --- | --- |
+| `0xC000013A` | Ended by Ctrl+C or Ctrl+Break. |
+| `0xC0000005` | Invalid memory access. |
+| `0xC00000FD` | Stack overflow. |
+| `0xC0000409` | Aborted. |
+| `0xE0494E43` | Ended by Incan, for example at a time limit. |
+| `1` | Ended by Task Manager or `taskkill`, or an ordinary failure of the program: the code does not tell them apart. |

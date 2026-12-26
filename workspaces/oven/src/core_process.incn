@@ -15,7 +15,8 @@ from native_jobs import governed_jobs_ended, withhold_request_jobs
 from observation import trace
 from request_environment import issuing_executable, temporary_root
 from pub::incan_platform.children import (
-    ChildTerminal, OwnedChild, capture_contained, capture_contained_with_jobs, spawn_unmasked, terminal_from_status,
+    ChildTerminal, OwnedChild, capture_contained, capture_contained_with_jobs,
+    spawn_detached as start_service, spawn_unmasked, terminal_from_status,
 )
 from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
@@ -177,8 +178,9 @@ pub def issuing_oven() -> Result[str, str]:
 
 pub def spawn_detached(executable: str, arguments: list[str], environment: dict[str, str] = {}) -> Result[Process, str]:
     """
-    Start an internal service with its explicit environment, its own group and no command console streams, in the
-    resident directory: a service outlives its starter, whose working directory may be deleted before its next request.
+    Start an internal service through the Platform's detached start, with its explicit environment and no command
+    console streams, in the resident directory. The starter's console interrupts do not reach the service, which
+    outlives its starter, whose working directory may be deleted before its next request.
     """
     mut command = Command.new(executable)
     if OWNER_SCOPE in environment:
@@ -189,8 +191,7 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
     if "INCAN_HOME" not in environment:
         command.env("INCAN_HOME", home()?.0)
     command.current_dir(resident_directory()?.0)
-    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
-    child = spawn_unmasked(command).map_err((error) => f"cannot start service: {error}")?
+    child = start_service(command, None).map_err((error) => f"cannot start service: {error}")?
     return Ok(Process.from_child(child))
 
 

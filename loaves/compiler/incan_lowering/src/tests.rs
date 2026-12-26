@@ -23,6 +23,7 @@ mod fallible_factories;
 mod field_moves;
 mod file_access;
 mod frame_symbols;
+mod generator_steps;
 mod indexed_field_reads;
 mod input_access;
 mod instance_products;

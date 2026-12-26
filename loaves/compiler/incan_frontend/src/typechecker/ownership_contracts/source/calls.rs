@@ -392,6 +392,37 @@ impl Builder<'_> {
                 .is_some_and(|ty| !self.checker.type_holds_borrow(ty) && !self.checker.type_holds_native_loan(ty))
     }
 
+    /// Execute an authenticated builtin call with its ordinary input access and argument order and call-bounded
+    /// callback captures. A returned borrow still needs a source relationship separate from these input reads.
+    pub(super) fn builtin_selected_call(
+        &mut self,
+        receiver: &Spanned<Expr>,
+        arguments: &[CallArg],
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
+        self.require_independent_builtin_result(span)?;
+        let mut operands = Vec::new();
+        let mut dependencies = Vec::new();
+        for (input, value) in
+            super::super::builtin_calls::inputs(&self.checker.type_info, receiver, arguments, span).enumerate()
+        {
+            if matches!(value.node, Expr::Closure(..)) {
+                let result = self.builtin_callback_input(value, incoming)?;
+                incoming = result.incoming;
+                dependencies.extend(result.loans);
+            } else if super::super::builtin_calls::takes_value(&self.checker.type_info, span, input) {
+                let result = self.builtin_value_input(value, incoming)?;
+                incoming = result.incoming;
+                dependencies.extend(result.loans);
+            } else {
+                incoming = self.builtin_read_operand(value, incoming, &mut operands, &mut dependencies)?;
+            }
+        }
+        let incoming = self.finish_operation(span, operands, incoming)?;
+        Ok(self.finish_value_inputs(span, dependencies, incoming))
+    }
+
     /// Keep a builtin's checked result dependency separate from observing its receiver and written arguments.
     pub(super) fn builtin_method_read(
         &mut self,
@@ -442,7 +473,7 @@ impl Builder<'_> {
             span: value.span,
             reason: "builtin value input has no checked type".into(),
         })?;
-        let consumes = !self.checker.argument_has_checked_copy(ty);
+        let consumes = !self.copy_value(ty);
         if self.closure_local(value).is_some() {
             return self.evaluate_input_value(value, incoming, consumes);
         }
@@ -450,33 +481,10 @@ impl Builder<'_> {
             return self.evaluate_input_value(value, incoming, consumes);
         };
         let loans = self.graph.stored_dependencies(&source.place).to_vec();
-        if consumes {
-            self.constrained.insert(source.place.root);
-        }
         Ok(RetainedResult {
             incoming: self.expression(value, incoming, consumes)?,
             loans,
         })
-    }
-
-    /// The authenticated defaulted lookup reads its dictionary and key and receives the default by value.
-    pub(super) fn builtin_defaulted_lookup(
-        &mut self,
-        receiver: &Spanned<Expr>,
-        key: &Spanned<Expr>,
-        default: &Spanned<Expr>,
-        span: Span,
-        incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        self.require_independent_builtin_result(span)?;
-        let mut operands = Vec::new();
-        let mut dependencies = Vec::new();
-        let incoming = self.builtin_read_operand(receiver, incoming, &mut operands, &mut dependencies)?;
-        let incoming = self.builtin_read_operand(key, incoming, &mut operands, &mut dependencies)?;
-        let result = self.builtin_value_input(default, incoming)?;
-        dependencies.extend(result.loans);
-        let incoming = self.finish_operation(span, operands, result.incoming)?;
-        Ok(self.finish_value_inputs(span, dependencies, incoming))
     }
 
     /// Use the loans stored by evaluated values after the last input, so an earlier input cannot expire while a
@@ -713,11 +721,9 @@ impl Builder<'_> {
         }
         if check_retained_sources
             && self.invocation_has_stored_dependencies(&invocation)
-            && self
-                .checker
-                .type_info
-                .expr_type(span)
-                .is_some_and(|ty| self.checker.type_holds_native_loan(ty))
+            && self.checker.type_info.expr_type(span).is_some_and(|ty| {
+                self.checker.type_holds_native_loan(ty) || super::retained_results::holds_lazy_reader(ty)
+            })
         {
             return Err(Unavailable {
                 span,

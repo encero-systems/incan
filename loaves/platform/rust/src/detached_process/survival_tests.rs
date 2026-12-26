@@ -11,10 +11,16 @@ use std::time::{Duration, Instant};
 const ROLE: &str = "INCAN_TEST_SURVIVAL_ROLE";
 /// The console event a starter sends to its own console, as `GenerateConsoleCtrlEvent` numbers it.
 const EVENT: &str = "INCAN_TEST_SURVIVAL_EVENT";
+/// Ask the starter to close its own console window after all three children have started.
+const CLOSE: &str = "INCAN_TEST_SURVIVAL_CLOSE";
+/// What a child prints once it runs.
+const RUNNING: &str = "the child runs";
 /// How long a child of these tests lives when nothing ends it.
 const LIFE: Duration = Duration::from_secs(12);
 /// `CREATE_NO_WINDOW`: a console of its own that is not shown.
 const HIDDEN_CONSOLE: u32 = 0x0800_0000;
+/// `CREATE_NEW_CONSOLE`: a new console with a window, apart from the test runner's.
+const NEW_CONSOLE: u32 = 0x10;
 /// `CTRL_C_EVENT` and `CTRL_BREAK_EVENT`.
 const INTERRUPTS: [u32; 2] = [0, 1];
 /// `STATUS_CONTROL_C_EXIT`, the status of a program that either key ended.
@@ -41,6 +47,22 @@ fn copy(role: &str) -> std::io::Result<Command> {
     Ok(command)
 }
 
+/// Start a child with `spawn` and return what that returns once the child runs. Windows sends an interrupt only to the
+/// processes that have joined the console, which a new one does while it loads, so an interrupt sent before that misses
+/// it.
+fn running_child<Group>(
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<(Child, Group)>,
+) -> Result<(Child, Group), Box<dyn std::error::Error>> {
+    let (mut child, group) = spawn(copy("child")?.stdout(Stdio::piped()))?;
+    let output = child.stdout.take().ok_or("the child has no output")?;
+    for line in BufReader::new(output).lines() {
+        if line?.ends_with(RUNNING) {
+            return Ok((child, group));
+        }
+    }
+    Err("the child ended before it ran".into())
+}
+
 /// The child. A run without a role does nothing.
 ///
 /// A starter starts a service, a group, and a group that ends with its owner, prints their three process ids, and
@@ -48,7 +70,10 @@ fn copy(role: &str) -> std::io::Result<Command> {
 #[test]
 fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::var(ROLE).as_deref() {
-        Ok("child") => std::thread::sleep(LIFE),
+        Ok("child") => {
+            println!("\n{RUNNING}");
+            std::thread::sleep(LIFE);
+        }
         Ok("starter") => {
             // Whoever ran the tests may ignore Ctrl+C, and a process inherits that.
             // SAFETY: the call changes one attribute of this process.
@@ -56,10 +81,13 @@ fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(std::io::Error::last_os_error().into());
             }
             let service = spawn_detached(&mut copy("child")?, None)?;
-            let (grouped, _group) = ProcessGroup::spawn(&mut copy("child")?)?;
-            let (owned, owner) = ProcessGroup::spawn(&mut copy("child")?)?;
+            let (grouped, _group) = running_child(ProcessGroup::spawn)?;
+            let (owned, owner) = running_child(ProcessGroup::spawn)?;
             owner.end_with_owner()?;
             println!("\nstarted {} {} {}", service.id(), grouped.id(), owned.id());
+            if std::env::var_os(CLOSE).is_some() {
+                close_own_console()?;
+            }
             if let Ok(event) = std::env::var(EVENT) {
                 // SAFETY: the call takes plain integers, and group 0 is every process of this console.
                 if unsafe { GenerateConsoleCtrlEvent(event.parse()?, 0) } == 0 {
@@ -74,9 +102,15 @@ fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// A starter in a console of its own, with the ids of its service, its group's child and its owned group's child.
-fn starter(event: Option<u32>) -> Result<(Child, [u32; 3]), Box<dyn std::error::Error>> {
+/// `close` gives it a real console window to close after startup; other runs use a console with no window.
+fn starter(event: Option<u32>, close: bool) -> Result<(Child, [u32; 3]), Box<dyn std::error::Error>> {
     let mut command = copy("starter")?;
-    command.creation_flags(HIDDEN_CONSOLE).stdout(Stdio::piped());
+    // A close event needs a real window; interrupt and kill tests need only a hidden console.
+    let flags = if close { NEW_CONSOLE } else { HIDDEN_CONSOLE };
+    command.creation_flags(flags).stdout(Stdio::piped());
+    if close {
+        command.env(CLOSE, "1");
+    }
     if let Some(event) = event {
         command.env(EVENT, event.to_string());
     }
@@ -115,7 +149,7 @@ fn survivors(ids: [u32; 3], ending: &[usize]) -> Result<[bool; 3], Box<dyn std::
 #[test]
 fn an_interrupt_ends_a_group_and_leaves_a_service() -> Result<(), Box<dyn std::error::Error>> {
     for event in INTERRUPTS {
-        let (mut child, ids) = starter(Some(event))?;
+        let (mut child, ids) = starter(Some(event), false)?;
         assert_eq!(child.wait()?.code(), Some(INTERRUPTED), "event {event}");
         assert_eq!(survivors(ids, &[1, 2])?, [true, false, false], "event {event}");
     }
@@ -126,7 +160,7 @@ fn an_interrupt_ends_a_group_and_leaves_a_service() -> Result<(), Box<dyn std::e
 /// owner is gone.
 #[test]
 fn only_an_owned_group_ends_with_a_starter_that_is_ended() -> Result<(), Box<dyn std::error::Error>> {
-    let (mut child, ids) = starter(None)?;
+    let (mut child, ids) = starter(None, false)?;
     child.kill()?;
     child.wait()?;
     assert_eq!(survivors(ids, &[2])?, [true, true, false]);
@@ -143,5 +177,45 @@ fn dropping_an_owned_group_ends_it() -> Result<(), Box<dyn std::error::Error>> {
     let status = child.wait()?;
     assert!(begun.elapsed() < LIFE / 2, "the child ran to its end");
     assert!(!ended_by_kill(status));
+    Ok(())
+}
+
+/// Close this starter's own console, as its window's close button does. It is never the test runner's console.
+fn close_own_console() -> std::io::Result<()> {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// The window of this process's console, or null when it has none.
+        fn GetConsoleWindow() -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        /// Queue a window message, returning zero on failure.
+        fn PostMessageW(window: *mut c_void, message: u32, word: usize, value: isize) -> i32;
+        /// Hide or show a window, returning whether it was previously visible.
+        fn ShowWindow(window: *mut c_void, show: i32) -> i32;
+    }
+    // SAFETY: this reads the window of the child's own newly created console.
+    let window = unsafe { GetConsoleWindow() };
+    if window.is_null() {
+        return Err(std::io::Error::other("the starter has no console window"));
+    }
+    // SAFETY: the handle is this child's console. SW_HIDE hides it; WM_CLOSE queues its ordinary close event.
+    unsafe {
+        ShowWindow(window, 0);
+        if PostMessageW(window, 0x10, 0, 0) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// A closing console ends the starter and its foreground groups, while a detached service remains alive.
+#[test]
+fn a_closed_console_ends_a_group_and_leaves_a_service() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut child, ids) = starter(None, true)?;
+    assert_eq!(child.wait()?.code(), Some(INTERRUPTED));
+    assert_eq!(survivors(ids, &[1, 2])?, [true, false, false]);
     Ok(())
 }

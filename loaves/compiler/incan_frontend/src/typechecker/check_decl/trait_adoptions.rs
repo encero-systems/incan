@@ -906,11 +906,17 @@ impl TypeChecker {
     /// once [`Self::load_supertrait_sources`] has loaded it. An adopter of `Ord` that imports only `Ord`
     /// reaches the `__ne__` default of its `Eq` supertrait this way (#1561).
     pub(super) fn supertrait_info_for_methods(&self, name: &str) -> Option<TraitInfo> {
+        self.supertrait_info_for_methods_ref(name).cloned()
+    }
+
+    /// Borrow the same authoritative trait default table used by method lookup. Ownership contract authentication
+    /// reads the selected method identity without copying the complete trait's methods and bounds.
+    pub(in crate::typechecker) fn supertrait_info_for_methods_ref(&self, name: &str) -> Option<&TraitInfo> {
         let semantic = self.lookup_semantic_trait_info(name);
         if semantic.is_some_and(|info| !info.methods.is_empty()) {
-            return semantic.cloned();
+            return semantic;
         }
-        self.standard_traits.get(name).cloned().or_else(|| semantic.cloned())
+        self.standard_traits.get(name).or(semantic)
     }
 
     /// Admit the exact published declarations reached by the trait hierarchy for method lookup and lowering.

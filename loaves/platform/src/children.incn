@@ -31,7 +31,7 @@ from rust::incan_platform_clock import (
 from rust::incan_std_primitives::authority import launcher_policy as native_launcher_policy
 from loaf.probes import TreeUsage, process_tree_usage
 
-pub from rust::incan_platform_clock import CompilerPipe
+pub from rust::incan_platform_clock import CompilerPipe, spawn_detached
 
 
 @derive(Eq)

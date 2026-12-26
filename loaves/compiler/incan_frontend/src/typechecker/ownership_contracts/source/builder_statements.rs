@@ -5,7 +5,7 @@ use super::{
     Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Event, Expr,
     FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
     OwnershipMode, Path, Permission, Place, Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
-    Statement, Unavailable, matches, view_error,
+    Statement, Unavailable, matches,
 };
 
 impl Builder<'_> {
@@ -851,7 +851,7 @@ impl Builder<'_> {
         } else {
             self.retained_result(iter, incoming.clone(), false)?
         };
-        let mut evaluated = match &retained {
+        let evaluated = match &retained {
             Some(result) => result.incoming.clone(),
             None => self.expression(iter, incoming, takes_items)?,
         };
@@ -1182,71 +1182,6 @@ impl Builder<'_> {
             self.expression(message, incoming.clone(), false)?;
         }
         Ok(incoming)
-    }
-
-    /// Evaluate a return against the body's declared result relation: a returned view, carried view or aggregate view
-    /// must return its declared source, an owned dependency must return a value, and any other returned value escapes
-    /// with its retained result loans. A return has no successors.
-    fn return_statement(
-        &mut self,
-        span: Span,
-        value: Option<&Spanned<Expr>>,
-        incoming: Vec<usize>,
-    ) -> Result<Vec<usize>, Unavailable> {
-        match (value, self.view.clone(), self.owned_source.clone()) {
-            (Some(value), Some((_, source)), None) if let Some(expected) = self.returned_payload_type.clone() => {
-                self.return_payload_reference(value, &expected, &source, incoming)?;
-            }
-            (Some(value), Some((exclusive, source)), None)
-                if !self.view_component.is_empty() && self.view_carried.is_none() =>
-            {
-                self.aggregate_return(value, &self.view_component.clone(), exclusive, &source, incoming)?;
-            }
-            (Some(value), Some((exclusive, source)), None) => match self.view_carried {
-                Some(payload) => self.carried_return(value, payload, exclusive, &source, incoming)?,
-                None => {
-                    self.view_return(value, exclusive, &source, incoming)?;
-                }
-            },
-            (None, Some(_), None) => self.view_errors.push(view_error(
-                "A returned view must return its declared source place",
-                span,
-            )),
-            (Some(value), None, Some(source)) => {
-                self.owned_return(value, &source, incoming)?;
-            }
-            (None, None, Some(_)) => {
-                return Err(Unavailable {
-                    span,
-                    reason: "owned result dependency requires a returned value".into(),
-                });
-            }
-            (Some(value), None, None) => {
-                let mut expression = value;
-                while let Expr::Paren(inner) = &expression.node {
-                    expression = inner;
-                }
-                if matches!(expression.node, Expr::Closure(..) | Expr::Partial(_))
-                    || self.bound_method_value(expression)
-                {
-                    self.return_closure(expression, incoming)?;
-                } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
-                    self.escape_leaving_result(value, result)?;
-                } else if let Some(result) = self.stored_result(value, incoming.clone())? {
-                    self.escape_leaving_result(value, result)?;
-                } else {
-                    self.leaving_value(value, incoming, false)?;
-                }
-            }
-            (None, None, None) => {}
-            (_, Some(_), Some(_)) => {
-                return Err(Unavailable {
-                    span,
-                    reason: "result cannot be both a returned view and owned dependency".into(),
-                });
-            }
-        }
-        Ok(Vec::new())
     }
 
     /// Project an unconditional loop's common edges. A break evaluates its value before recording an exit, and

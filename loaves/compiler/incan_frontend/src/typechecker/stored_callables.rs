@@ -396,6 +396,15 @@ impl TypeChecker {
         let ResolvedType::Function(inputs, output) = expected_signature else {
             return false;
         };
+        if let Some((_, method)) = self.reflected_call_method(actual)
+            && let Some(error) = method
+                .identity
+                .as_ref()
+                .and_then(|identity| self.erased_reader_source_error(identity, &method.return_type, expression.span))
+        {
+            self.errors.push(error);
+            return true;
+        }
         let Some((signature, receiver)) = self.stored_callable_carrier(expression, actual) else {
             return false;
         };

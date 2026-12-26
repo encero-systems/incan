@@ -1,4 +1,4 @@
-# behavior: A result whose tuple holds more than one borrowed element is refused for execution; the one `from` clause names the source of a single view (#2500). A borrow is one type (RFC 164), so a decorator that replaces a callable with a borrowed parameter receives a callable of that type and is checked as any other. Implicit iteration also refuses source hook calls with a declared view dependency.
+# behavior: A result whose tuple holds more than one borrowed element is refused for execution; the one `from` clause names the source of a single view (#2500). A borrow is one type (RFC 164), so a decorator that replaces a callable with a borrowed parameter receives a callable of that type and is checked as any other. Implicit iteration refuses source hook calls with a declared view dependency; builtin calls with an unproved returned source name the call and a source-level remedy.
 # cli-commands:
 #   check src/main.incn
 # expect-exit: 1
@@ -7,11 +7,15 @@
 #   Returned access cannot be proved: a result with more than one view needs a separate source for each view
 #   This storage may already have been moved on a path reaching this operation
 #   Implicit iteration cannot prove this source hook's declared view dependency
-#   --> <project>/src/main.incn:16:59
-#   --> <project>/src/main.incn:16:38
-#   --> <project>/src/main.incn:31:12
-#   --> <project>/src/main.incn:55:19
-#   --> <project>/src/main.incn:56:17
+#   The source of the borrowed value returned by this call cannot be proved
+#   Extract the carried value with a match, or use an independent owned result
+#   This error-mapping call cannot preserve the value it borrows
+#   Use an explicit `.clone()` and match its result to map the error independently
+#   --> <project>/src/main.incn:20:59
+#   --> <project>/src/main.incn:20:38
+#   --> <project>/src/main.incn:35:12
+#   --> <project>/src/main.incn:59:19
+#   --> <project>/src/main.incn:60:17
 
 def inspect(value: Borrowed[str]) -> tuple[Borrowed[str], Borrowed[str]] from value:
     return (value, value)
@@ -55,3 +59,19 @@ def implicit_view_iteration() -> None:
     _ = enumerate(words)
     for item in words:
         _ = str(item)
+
+
+def extract(value: Option[Borrowed[str]], marker: Owned[int]) -> None:
+    """Extract the view with a match when its builtin result has no provable source."""
+    output = value.unwrap()
+
+
+def produce(seed: Owned[int]) -> Result[list[int], str]:
+    """Produce an independent result for the callback boundary."""
+    return Ok([seed])
+
+
+def mapped(seed: Owned[int]) -> Result[list[int], str]:
+    """Map the error with a match when its source cannot be preserved by this call."""
+    captured = "fault"
+    return produce(seed).map_err((_) => captured)

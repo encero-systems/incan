@@ -18,7 +18,8 @@ meets only after it has built its driver and Oven.
 home's toolchain, publishes the support closure with them, and checks every standard Loaf, the Platform, and each kernel
 and compiler Loaf with Incan sources with this tree's compiler, as the relink's candidate compiles them. The standard
 Loaves go in the candidate's build order, each published once checked, so the next ones read it. Every Loaf is checked
-and the refusal lists each refused one with its log.
+and the refusal lists each refused one with its log. Last it builds one program that names declarations of other
+Loaves, so a stored executable namespace is written, which a check never writes.
 """
 
 from std.fs import Path
@@ -73,6 +74,8 @@ pub const CHECK_RUST_OPTION: str = "--check-rust"
 pub const CHECK_BEFORE_OPTION: str = "--check-before"
 # The form that checks the checkout's Loaves with the driver and Oven the Oven route built.
 pub const CHECK_COMPILER_OPTION: str = "--check-compiler"
+# The program `--check-compiler` builds to meet how a stored body names declarations of other Loaves.
+const CROSS_LOAF_CONSUMER: str = "scripts/fixtures/cross_loaf_consumer"
 pub const SINCE_OPTION: str = "--since"
 
 
@@ -261,6 +264,8 @@ def check_compiler_loaves(context: NativeContext, helper: Path) -> Result[list[s
     2. A standard Loaf outside that order is checked after them.
     3. The kernel and compiler Loaves are checked last, against every published one and, when every standard Loaf was
        published, the callers' view of them.
+    4. A program naming other Loaves' declarations is built, which writes its stored executable namespace. Checking a
+       Loaf writes none, so only a build meets how a stored body names another Loaf's declaration.
     """
     profile = standard_profile_name(StandardProfile.Debug)
     standards = context.evidence.joinpath("check-compiler-standards")
@@ -302,7 +307,28 @@ def check_compiler_loaves(context: NativeContext, helper: Path) -> Result[list[s
     failed += check_loaves(context, remaining, "check-compiler")?
     # 3. The Loaves that read the standard library as a toolchain's caller.
     failed += check_loaves(context, compiler_loaves(context.repo)?, "check-compiler")?
+    # 4. A consumer of other Loaves, built.
+    failed += build_consumer(context)?
     return Ok(failed)
+
+
+def build_consumer(context: NativeContext) -> Result[list[str], str]:
+    """
+    Build the program that names declarations of other Loaves with the context's Oven and compiler, its output in the
+    evidence folder, and return one line with its log when the build is refused.
+    """
+    name = "check-compiler-cross-loaf-consumer"
+    fixture = context.repo.joinpath(CROSS_LOAF_CONSUMER)
+    log = context.evidence.joinpath(f"{name}.log")
+    output = context.evidence.joinpath(name)
+    built = step(
+        context, name, context.builder, ["build", fixture.joinpath("src/main.incn").0, output.0],
+        common_environment(context), fixture, log,
+    )
+    if require_native_step(context, built).is_err():
+        return Ok([f"{CROSS_LOAF_CONSUMER}: built with this tree's compiler: log {log.0}"])
+    println(f"{CROSS_LOAF_CONSUMER}: built")
+    return Ok([])
 
 
 def compiler_loaves(repo: Path) -> Result[list[str], str]:

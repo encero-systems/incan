@@ -1,0 +1,36 @@
+"""
+A program that names declarations of other Loaves in each way a stored body addresses them: it constructs a class,
+matches a model by its fields, and names and matches enum members. A stored body names each by the declaration's
+package path. `--check-compiler` builds it with this tree's compiler, so its stored namespace is written: checking a
+Loaf writes none.
+"""
+
+from std.encoding.bech32 import Bech32Variant, Decoded
+from std.fs import Path
+from std.logging import Level
+
+
+def absolute(text: str) -> bool:
+    """Construct a class another Loaf declares."""
+    return Path(text).absolute().is_ok()
+
+
+def human_part(decoded: Decoded) -> str:
+    """Match a model another Loaf declares by its fields."""
+    match decoded:
+        case Decoded(hrp=hrp, data=_, variant=_):
+            return hrp
+
+
+def checksum(variant: Bech32Variant) -> str:
+    """Name and match the members of an enum another Loaf declares."""
+    match variant:
+        case Bech32Variant.Bech32:
+            return "bech32"
+        case _:
+            return "other"
+
+
+def main() -> None:
+    decoded = Decoded(hrp="a", data=[1], variant=Bech32Variant.Bech32)
+    println(f"{absolute(".")} {human_part(decoded)} {checksum(decoded.variant)} {Level.TRACE.value()}")

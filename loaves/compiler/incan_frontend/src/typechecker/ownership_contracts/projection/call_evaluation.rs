@@ -222,7 +222,11 @@ impl CheckedInputBody<'_> {
             if actual.span != expression.span || Some(actual.slot) != slot || actual.written_position != written {
                 return Err("retained input differs from its selected source argument");
             }
-            let source = self.call_place(expression)?;
+            let source = if self.facts.text_path_argument_owns(expression.span) {
+                None
+            } else {
+                self.call_place(expression)?
+            };
             match (source, actual.source.as_ref()) {
                 (Some((source, through)), Some(actual_source)) if &source == actual_source => {
                     let index = actual

@@ -502,19 +502,26 @@ fn signature_block_retains_explicit_list_result_for_map_err_and_match() -> Resul
     Ok(())
 }
 
-/// A captureful callback or a stored Explicit Result as the `map_err` receiver stays refused on both routes.
+/// A fresh producer keeps its restricted callback proof; a stored independent Result uses ordinary builtin reads.
 fn assert_unsupported_explicit_map_err_receivers_refused(provider: &str) -> Result<(), Box<dyn std::error::Error>> {
-    for refused in [
-        "from views import produce\n\ndef map_rows(seed: Owned[int]) -> Result[list[bytes], str]:\n    captured = \"fault\"\n    rows = produce(seed).map_err((_) => captured)?\n    return Ok(rows)\n",
-        "from views import produce\n\ndef map_rows(seed: Owned[int]) -> Result[list[bytes], str]:\n    result = produce(seed)\n    rows = result.map_err((fault) => fault)?\n    return Ok(rows)\n",
+    for (consumer, should_refuse) in [
+        (
+            "from views import produce\n\ndef map_rows(seed: Owned[int]) -> Result[list[bytes], str]:\n    captured = \"fault\"\n    rows = produce(seed).map_err((_) => captured)?\n    return Ok(rows)\n",
+            true,
+        ),
+        (
+            "from views import produce\n\ndef map_rows(seed: Owned[int]) -> Result[list[bytes], str]:\n    result = produce(seed)\n    rows = result.map_err((fault) => fault)?\n    return Ok(rows)\n",
+            false,
+        ),
     ] {
-        for (route, checker) in super::one_type::package_consumer_checkers(provider, refused)? {
+        for (route, checker) in super::one_type::package_consumer_checkers(provider, consumer)? {
             assert!(
                 checker
                     .errors
                     .iter()
-                    .any(|error| error.stable_code() == Some("INCAN-T0123")),
-                "{route}: unsupported Explicit map_err receiver admitted: {:?}",
+                    .any(|error| error.stable_code() == Some("INCAN-T0123"))
+                    == should_refuse,
+                "{route}: wrong Explicit map_err receiver decision: {:?}",
                 checker.errors
             );
         }

@@ -179,6 +179,36 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     return Ok(None)
 
 
+pub def test_a_changed_loaf_body_file_changes_the_lowering_context() -> Result[None, str]:
+    """
+    A consumer lowers the instances of a Loaf's generic declarations from the bodies the Loaf ships, which its semantic
+    facts leave out, so the selected bodies file alone must change the lowering context: an edited generic body retires
+    each product of a dependent unit, and the same bodies keep them.
+    """
+    scratch = scratch_directory()?
+    setup = fixture(scratch.path())?
+    directory = scratch.path().joinpath("loaves").joinpath("generic")
+    manifest = directory.joinpath("generic.incnlib")
+    publish_manifest(manifest, "generic", "generic")?
+    bodies = directory.joinpath("generic.incnbody")
+    write(bodies, "generic bodies")?
+    closure = JsonValue.object(
+        {"externs": JsonValue.array([]), "macro_externs": JsonValue.array([]), "search": JsonValue.array([])},
+    )
+    write(directory.joinpath("generic.native.json"), json_text(closure)?)?
+    mut unit = setup.unit.clone()
+    unit.loaves = [UnitLoaf(key="generic", name="generic", dir=directory.0, standard=false)]
+    initial = retain_callable_products(unit, setup.toolchain)?
+    again = retain_callable_products(unit, setup.toolchain)?
+    write(bodies, "edited generic bodies")?
+    wait_past_tick(bodies)?
+    edited = retain_callable_products(unit, setup.toolchain)?
+    assert initial.lowering_context is not None, "the selection named no lowering context"
+    assert again.lowering_context == initial.lowering_context, "the same bodies changed the lowering context"
+    assert edited.lowering_context != initial.lowering_context, "an edited bodies file kept the lowering context"
+    return Ok(None)
+
+
 def publish_facet(manifest: Path, abi: Path, signatures: str) -> Result[None, str]:
     """Publish a Loaf's Rust facet as the compiler does: its ABI cache and a library header naming that cache."""
     write(abi, signatures)?

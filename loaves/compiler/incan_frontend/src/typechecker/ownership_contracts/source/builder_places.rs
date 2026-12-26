@@ -531,6 +531,24 @@ impl Builder<'_> {
         source: &Place,
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
+        let retained = match self.retained_result(value, incoming.clone(), true)? {
+            Some(result) => Some(result),
+            None => self.stored_result(value, incoming.clone())?,
+        };
+        if let Some(result) = retained {
+            self.reader_return_sources(value, &result.loans, Some(source));
+            return Ok(result.incoming);
+        }
+        if self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .is_some_and(super::retained_results::holds_lazy_reader)
+        {
+            let result = self.evaluate_input_value(value, incoming, true)?;
+            self.reader_return_sources(value, &result.loans, Some(source));
+            return Ok(result.incoming);
+        }
         let native = self
             .native_result_relation(value)?
             .filter(|relation| !relation.sources.is_empty());

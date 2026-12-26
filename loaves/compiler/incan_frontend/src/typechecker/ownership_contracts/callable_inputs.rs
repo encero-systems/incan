@@ -154,6 +154,32 @@ impl TypeChecker {
         shared
     }
 
+    /// Refuse erasing a lending reader's checked source into a function type, which has no result-source slot.
+    /// Direct calls keep the declaration identity and its published relationship; reflection creates no value.
+    pub(in crate::typechecker) fn erased_reader_source_error(
+        &self,
+        identity: &CanonicalSymbolId,
+        result: &ResolvedType,
+        span: Span,
+    ) -> Option<crate::diagnostics::CompileError> {
+        if self.signature_query_receiver == Some(span)
+            || !super::source::holds_lazy_reader(result)
+            || !(self.registered_iterator_source_body(identity)
+                || self
+                    .type_info
+                    .declarations
+                    .ownership_contracts
+                    .get(identity)
+                    .is_some_and(|contract| contract.result_source.is_some()))
+        {
+            return None;
+        }
+        Some(crate::diagnostics::CompileError::type_error(
+            format!("Cannot store lending function '{}' as a Callable: its result-source relationship would be lost", identity.declaration_name), span,
+        ).with_stable_code("INCAN-T0123")
+            .with_hint("Call the lending function directly, collect its values first, or use a function that takes the list as owned"))
+    }
+
     /// A function type cannot name a result-source clause. Its result has independent storage when its type
     /// retains neither a source nor a native loan.
     pub(super) fn held_function_result_has_no_loan(&self, span: Span, result: &ResolvedType) -> bool {

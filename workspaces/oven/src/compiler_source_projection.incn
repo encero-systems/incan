@@ -13,12 +13,17 @@ from pub::internal_models import CompiledNamespaceValue
 from pub::internal_models.records import RecordKey, encode_record_key
 from semantic_text import (
     LogicalLine, LogicalLines, StatementContinuation, comment_free, documentation_free, positioned_source, split_lines,
+    token_text,
 )
 from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
 
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_documentation, encode_source_text
 from pub::incan_platform.error_text import io_result, store_result
+
+
+# The nominal declarations whose signature drops their members' bodies.
+const BODYLESS_NOMINALS: FrozenList[str] = ["class", "model", "enum"]
 
 
 @derive(Eq)
@@ -749,12 +754,25 @@ pub def owner_census_key(origin: str, path: str) -> RecordKey:
 
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
-    """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
+    """
+    Project one declaration's header without its implementation, preserving its kind-qualified source owner. The record
+    holds the surface's tokens, so respacing the declaration leaves it equal and its readers checked.
+    """
     key = owner_signature_key(owner.key)
-    surface = match key.facet.startswith("class:"):
-        true => class_declaration_surface(owner.text)
-        false => declaration_surface(owner.text)
-    return SourceProjectionRecord(key=key, text=surface, start=owner.start, end=owner.end)
+    return SourceProjectionRecord(key=key, text=token_text(signature_surface(owner)), start=owner.start, end=owner.end)
+
+
+pub def signature_surface(owner: Borrowed[SourceProjectionRecord]) -> str:
+    """
+    One declaration as its readers see it, as written. A class, model or enum keeps its header, decorators, fields,
+    variants and member signatures, but not its members' bodies, so a longer method body leaves its readers checked;
+    a program that calls the method reaches its body through the Loaf it links. Every other declaration keeps its
+    callable header, or the whole declaration when it is not callable: a trait's default bodies and a constant's
+    value are part of what its readers are made from.
+    """
+    if owner.key.facet.split(":")[0] in BODYLESS_NOMINALS:
+        return class_declaration_surface(owner.text)
+    return declaration_surface(owner.text)
 
 
 pub def owner_signature_key(owner: Borrowed[RecordKey]) -> RecordKey:

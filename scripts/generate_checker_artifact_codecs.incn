@@ -438,6 +438,7 @@ def coercion_tags() -> list[tuple[str, str]]:
         ("Builtin(CoercionPolicy::Lossy)", "lossy"),
         ("RustTypeUnwrap", "rusttype-unwrap"),
         ("RustTypeInterop", "rusttype-interop"),
+        ("TextPath", "text-path"),
         ("BoxPayload", "box-payload"),
         ("Borrow { mutable: false }", "borrow"),
         ("Borrow { mutable: true }", "borrow-mut"),
@@ -745,6 +746,7 @@ mod generated_tests {
         rust.closure_storage.insert(
             owner, super::NativeClosureStorage {move_capture: true, send: true, sync: false},
         );
+        assert_eq!(super::read_coercion_tag(super::coercion_tag(&RustArgCoercionKind::TextPath))?, RustArgCoercionKind::TextPath);
         rust.return_coercions.insert(owner, RustArgCoercionInfo {rust_target_type:"&str".into(), target_type:crate::symbols::ResolvedType::Str, kind:RustArgCoercionKind::RustTypeUnwrap});
         let identity = positions.identities.values().find(|id| span_of(id) == owner).ok_or("missing owner identity")?.clone();
         rust.value_item_paths.insert(identity.clone(), "native::Item".into());

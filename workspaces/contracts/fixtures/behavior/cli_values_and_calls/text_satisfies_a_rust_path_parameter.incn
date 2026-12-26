@@ -1,20 +1,28 @@
-# behavior: text satisfies a Rust `&Path` parameter as a view with no copy, both as the text of a std.fs Path and as a literal, so the Platform's set_file_mode takes either
+# behavior: text satisfies a Rust `&Path` parameter as a view with no copy, as text, a std.fs Path, or a nested text newtype, so the Platform's set_file_mode takes either
 # expect-stdout:
 #   locked
 #   opened
 #   missing
+
+"""Pass paths directly to borrowed Rust path parameters."""
 
 from rust::incan_std_primitives::filesystem import set_file_mode
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 
 
+type Folder = newtype Path:
+    """Keep a nested text-backed path wrapper."""
+
+
 def lock(folder: Path) -> Result[None, str]:
-    set_file_mode(folder.0, 448).map_err((error) => str(error))?
+    """Use the path wrapper itself as the borrowed Rust path."""
+    set_file_mode(folder, 448).map_err((error) => str(error))?
     return Ok(None)
 
 
 def run() -> Result[None, str]:
+    """Check direct views of paths and nested path wrappers."""
     workspace = TemporaryDirectory.try_new().map_err((error) => str(error))?
     folder = workspace.path().joinpath("held")
     folder.mkdir(true, true).map_err((error) => str(error))?
@@ -22,6 +30,7 @@ def run() -> Result[None, str]:
     println("locked")
     set_file_mode(f"{folder.0}", 493).map_err((error) => str(error))?
     println("opened")
+    set_file_mode(Folder(folder), 493).map_err((error) => str(error))?
     match set_file_mode("no-such-folder-for-this-fixture", 493):
         Ok(_) => println("changed a missing folder")
         Err(_) => println("missing")
@@ -29,6 +38,7 @@ def run() -> Result[None, str]:
 
 
 def main() -> None:
+    """Print permission changes and any operation failure."""
     match run():
         Ok(_) => pass
         Err(error) => println(error)

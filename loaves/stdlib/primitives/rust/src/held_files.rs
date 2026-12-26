@@ -9,11 +9,13 @@
 use std::io;
 use std::path::Path;
 
-/// Rename the closed file `staged` over `destination` in one step, so a reader finds the old file or the new one.
+/// Rename the closed file or complete folder `staged` to `destination` in one step, replacing an existing file.
+/// A folder replaces only an empty folder, where the host permits it. A reader finds the old entry or the new one.
 ///
 /// On Windows a refusal because either file is held is tried again for two seconds, and then returned; nothing has
 /// changed then. A read-only `destination`, a folder in its place, a file that this user may not remove and a folder
 /// that this user may not add to are refused at once, as is every other error. A program that runs counts as held.
+/// The bound preserves the error kind and reports that a program still holds a file.
 ///
 /// A name that Windows would silently turn into another one is refused there
 /// ([`crate::path_spelling::check_new_name`]).
@@ -31,7 +33,8 @@ pub fn remove_file_when_free(path: &Path) -> io::Result<()> {
 
 /// Take `step`, one call that renames, exchanges or removes the entries `moved`. On Windows a refusal because a program
 /// holds one of them, or a file in one that is a folder, is tried again as [`replace_file_when_free`] does; one because
-/// this user may not remove an entry of `moved` is returned at once. Elsewhere the step is taken once.
+/// this user may not remove an entry of `moved` is returned at once. A held-file refusal after the bound says that a
+/// program still holds a file, with the original error kind. Elsewhere the step is taken once.
 ///
 /// For a step that neither [`replace_file_when_free`] nor [`remove_file_when_free`] is.
 pub fn when_free(moved: &[&Path], step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -138,10 +141,14 @@ mod host {
         loop {
             match step() {
                 Err(refused)
-                    if is_held(&refused)
-                        && started.elapsed() < BOUND
-                        && !(refused.raw_os_error() == Some(ERROR_ACCESS_DENIED) && is_final()) =>
+                    if is_held(&refused) && !(refused.raw_os_error() == Some(ERROR_ACCESS_DENIED) && is_final()) =>
                 {
+                    if started.elapsed() >= BOUND {
+                        return Err(io::Error::new(
+                            refused.kind(),
+                            format!("a program still holds a file after the held-file wait: {refused}"),
+                        ));
+                    }
                     std::thread::sleep(pause);
                 }
                 result => return result,

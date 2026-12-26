@@ -1,6 +1,19 @@
 """Project version changes write the selected manifest, preserving every byte outside its version value."""
 
-from files import read, write
+from std.fs import Path
+from rust::std::str import from_utf8
+from error_text import intake_result
+from intake import ManifestReader, read_project
+from local_admission import loaf_entries
+from project_lock import resolve_source_lock
+from features import FeatureRequest
+from git_pins import selected_loaf
+from git_sources import GitRequest, GitRevisionKind
+from rust_manifest import package_environment, rust_facet
+from workspace import ScopeOrigin, Selection, find_workspace
+from workspace_inheritance import root_members
+from files import make_directory, parse_json, read, write
+from json_fields import required_items, required_text
 from project_version import Bump, VersionRequest, change_version
 from scratch import scratch_directory
 
@@ -20,3 +33,292 @@ pub def test_a_non_dry_run_version_bump_writes_the_manifest() -> Result[None, st
     after = before.replace("version = \"1.2.3\"", "version = \"1.2.4\"")
     assert read(manifest)? == after
     return Ok(None)
+
+
+pub def test_workspace_versions_reach_intake_rust_and_archives() -> Result[None, str]:
+    """Inherited identity refreshes with its root and archived members carry a stand-alone literal version."""
+    scratch = scratch_directory()?
+    root = workspace_fixture(scratch.path())?
+    member = root.joinpath("a")
+    reader = ManifestReader()
+    first = intake_result(read_project(member, reader))?
+    assert first.intent.version == "1.2.3", first.intent.version
+    assert first.version_manifest_path == root.joinpath("loaf.toml").0
+    workspace = find_workspace(root)?
+    inspected = parse_json(workspace.inspection_document(
+        ScopeOrigin.Workspace, workspace.members, root.joinpath("oven.lock"),
+    )?)?
+    identities = required_items(inspected, "members")?
+    assert required_text(identities[0], "version")? == "1.2.3"
+    assert required_text(identities[0], "version_manifest_path")? == root.joinpath("loaf.toml").0
+    assert required_text(identities[2], "version_manifest_path")? == root.joinpath("c/loaf.toml").0
+    facet = rust_facet(member.0, false, reader)?
+    assert facet.version == "1.2.3"
+    environment = package_environment(member.0, facet, facet.crate_name)
+    assert environment["CARGO_PKG_VERSION"] == "1.2.3"
+    assert environment["CARGO_PKG_VERSION_MAJOR"] == "1"
+    assert intake_result(read_project(root.joinpath("c"), reader))?.intent.version == "9.0.0"
+    assert intake_result(read_project(root.joinpath("b"), reader))?.intent.version == "1.2.3"
+    git_request = GitRequest(
+        repository="workspace-fixture", kind=GitRevisionKind.Rev, revision="1111111111111111111111111111111111111111",
+        loaf=Some("a"), version=Some("1"),
+    )
+    assert selected_loaf(root, git_request)?.version == "1.2.3"
+    match selected_loaf(member, git_request):
+        Ok(_) => return Err("a Git tree inherited its version from an ambient workspace outside that tree")
+        Err(reason) =>
+            assert member.joinpath("loaf.toml").0 in reason, reason
+            assert 'version = "1.2.3"' in reason, reason
+    write(root.joinpath("loaf.toml"), workspace_text("1.2.3").replace("'a', 'b', 'c'", "'./*'"))?
+    assert intake_result(read_project(member, reader))?.intent.version == "1.2.3"
+    write(root.joinpath("loaf.toml"), workspace_text("1.2.4"))?
+    assert intake_result(read_project(member, reader))?.intent.version == "1.2.4"
+    write(root.joinpath("loaf.toml"), workspace_text("1.2.4-rc.2+build.7"))?
+    qualified = rust_facet(member.0, false, reader)?
+    qualified_environment = package_environment(member.0, qualified, qualified.crate_name)
+    assert qualified_environment["CARGO_PKG_VERSION"] == "1.2.4-rc.2+build.7"
+    assert qualified_environment["CARGO_PKG_VERSION_PATCH"] == "4"
+    assert qualified_environment["CARGO_PKG_VERSION_PRE"] == "rc.2"
+    write(root.joinpath("loaf.toml"), workspace_text("1.2.4"))?
+    mut archived = false
+    for entry in loaf_entries(member)?:
+        if entry.path == "loaf.toml":
+            copied = root.joinpath("copy")
+            make_directory(copied)?
+            write(copied.joinpath("loaf.toml"), str(from_utf8(entry.data).map_err((error) => str(error))?))?
+            assert intake_result(read_project(copied))?.intent.version == "1.2.4"
+            archived = true
+    assert archived, "source archive has no manifest"
+    # The equivalent table syntax also materializes as a string, without leaving a workspace lookup behind.
+    write(member.joinpath("loaf.toml"), "[project]\nname = 'a'\n[project.version]\nworkspace = true\n")?
+    for entry in loaf_entries(member)?:
+        if entry.path == "loaf.toml":
+            copied = root.joinpath("table-copy")
+            make_directory(copied)?
+            write(copied.joinpath("loaf.toml"), str(from_utf8(entry.data).map_err((error) => str(error))?))?
+            assert intake_result(read_project(copied))?.intent.version == "1.2.4"
+    write(member.joinpath("loaf.toml"), read(member.joinpath("loaf.toml"))?
+        + "[dependencies]\nb = { path = '../b' }\nc = { path = '../c' }\n")?
+    locked = resolve_source_lock(member, "debug", FeatureRequest(), {}, ManifestReader(), false)?
+    mut versions: Dict[str, str] = {}
+    for loaf in locked.lock.loaves:
+        if loaf.name in ["a", "b", "c"]:
+            versions[loaf.name] = loaf.version
+    assert versions == {"a": "1.2.4", "b": "1.2.4", "c": "9.0.0"}, str(versions)
+    # A Git workspace validates its shared root even if every selected member keeps a literal version.
+    for name in ["a", "b", "c"]:
+        write(root.joinpath(name).joinpath("loaf.toml"), member_text(name, "'1.2.4'"))?
+    write(root.joinpath("loaf.toml"), workspace_text("invalid"))?
+    match selected_loaf(root, git_request):
+        Ok(_) => return Err("a Git source accepted an invalid unused shared version")
+        Err(reason) =>
+            assert root.joinpath("loaf.toml").0 in reason and "SemVer" in reason, reason
+
+    return Ok(None)
+
+
+pub def test_workspace_version_refusals_name_the_source_and_remedy() -> Result[None, str]:
+    """Invalid inheritance and shared identity give actionable provenance, including both files for a missing value."""
+    scratch = scratch_directory()?
+    root = workspace_fixture(scratch.path())?
+    member = root.joinpath("a/loaf.toml")
+    cases = [
+        (workspace_text("1.2.3"), "{ workspace = true, extra = true }", "extra", "version = { workspace = true }"),
+        (workspace_text("1.2.3"), "{ workspace = false }", "workspace = true", "version = \"1.2.3\""),
+        ("[workspace]\nmembers = ['a', 'b', 'c']\n", "{ workspace = true }", "declares no", "[workspace.project]"),
+        (workspace_text("invalid"), "{ workspace = true }", "invalid", "SemVer"),
+        (
+            workspace_text("1.2.3").replace("[workspace]", "[workspace]\nexclude = ['a']"),
+            "{ workspace = true }",
+            "member",
+            'version = "1.2.3"',
+        ),
+        (workspace_text("1.2.3") + "name = 'shared'\n", "{ workspace = true }", "name", "per member"),
+        ("[workspace.project]\nversion = '1.2.3'\n", "{ workspace = true }", "member", 'version = "1.2.3"'),
+        (workspace_text("1.2.3").replace("'a', ", ""), "{ workspace = true }", "member", "version = \"1.2.3\""),
+        (workspace_text("invalid").replace("'a', ", ""), "{ workspace = true }", "member", 'version = "1.2.3"'),
+    ]
+    for scenario in cases:
+        write(root.joinpath("loaf.toml"), scenario[0])?
+        write(member, member_text("a", scenario[1]))?
+        match read_project(root.joinpath("a")):
+            Ok(_) => return Err(f"accepted invalid workspace version: {scenario[0]} {scenario[1]}")
+            Err(refusal) =>
+                message = refusal.message()
+                if scenario[2] in ["invalid", "name"]:
+                    assert root.joinpath("loaf.toml").0 in message, message
+                else:
+                    assert member.0 in message, message
+                assert scenario[2] in message, message
+                assert scenario[3] in message, message
+                if scenario[2] == "declares no":
+                    assert member.0 in message and root.joinpath("loaf.toml").0 in message, message
+    write(root.joinpath("loaf.toml"), workspace_text("1.2.3").replace("[workspace]", "[workspace]\nexclude = ['a']"))?
+    write(member, member_text("a", "'9.0.0'"))?
+    assert intake_result(root_members(root.joinpath("a")))? is None
+    solo = scratch.path().joinpath("solo")
+    make_directory(solo)?
+    write(solo.joinpath("loaf.toml"), member_text("solo", "{ workspace = true }"))?
+    match read_project(solo):
+        Ok(_) => return Err("a nonmember inherited a version")
+        Err(refusal) =>
+            assert solo.joinpath("loaf.toml").0 in refusal.message(), refusal.message()
+            assert "version = \"1.2.3\"" in refusal.message(), refusal.message()
+    # A dotted table declares its workspace parent; the implicit root project may inherit it.
+    write(root.joinpath("loaf.toml"), member_text("root", "{ workspace = true }")
+        + "[workspace.project]\nversion = '3.2.1'\n")?
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    assert intake_result(read_project(root))?.intent.version == "3.2.1"
+    return Ok(None)
+
+
+pub def test_workspace_version_command_changes_only_the_shared_value() -> Result[None, str]:
+    """The root operation lists inheritors, supports dry runs and refuses a member-local inherited bump."""
+    scratch = scratch_directory()?
+    root = workspace_fixture(scratch.path())?
+    independent = root.joinpath("c/loaf.toml")
+    write(independent, read(independent)? + "[dependencies]\n"
+        + "unused = { git = 'unavailable-version-fixture', rev = '1111111111111111111111111111111111111111' }\n")?
+    before_a = read(root.joinpath("a/loaf.toml"))?
+    before_c = read(root.joinpath("c/loaf.toml"))?
+    match change_version(VersionRequest(bump=Some(Bump.Patch), project=Some(root.joinpath("a").0))):
+        Ok(_) => return Err("changed the member's inherited version")
+        Err(reason) =>
+            assert "oven version --workspace BUMP" in reason, reason
+            assert root.joinpath("loaf.toml").0 in reason, reason
+    match change_version(VersionRequest(set=Some("2.0.0"), project=Some(root.joinpath("a").0))):
+        Ok(_) => return Err("replaced an inherited member version")
+        Err(reason) =>
+            assert root.joinpath("a/loaf.toml").0 in reason, reason
+            assert "oven version --workspace --set V" in reason, reason
+    write(root.joinpath("oven.lock"), "lock bytes must stay authored\n")?
+    dry = change_version(VersionRequest(
+        bump=Some(Bump.Patch), project=Some(root.0), selection=Selection(workspace=true), dry_run=true,
+    ))?
+    assert "dry-run: true" in dry, dry
+    assert read(root.joinpath("loaf.toml"))? == workspace_text("1.2.3")
+    report = change_version(VersionRequest(
+        bump=Some(Bump.Patch), project=Some(root.0), selection=Selection(workspace=true),
+    ))?
+    assert "new version: 1.2.4" in report, report
+    assert "  a:" in report and "  b:" in report, report
+    assert "  c:" not in report, report
+    assert read(root.joinpath("loaf.toml"))? == workspace_text("1.2.4")
+    assert read(root.joinpath("a/loaf.toml"))? == before_a
+    assert read(root.joinpath("c/loaf.toml"))? == before_c
+    _ = change_version(VersionRequest(
+        set=Some("2.0.0"), project=Some(root.0), selection=Selection(workspace=true),
+    ))?
+    assert read(root.joinpath("loaf.toml"))? == workspace_text("2.0.0")
+    assert read(root.joinpath("oven.lock"))? == "lock bytes must stay authored\n"
+    verify_shared_version_creation(root)?
+    verify_version_ownership(root)?
+    return Ok(None)
+
+
+
+def verify_shared_version_creation(root: Path) -> Result[None, str]:
+    """Set introduces the optional scalar in each TOML table shape, while bump and invalid set leave bytes intact."""
+    manifest = root.joinpath("loaf.toml")
+    forms = [
+        (
+            "[workspace]\nmembers = ['a', 'b', 'c']\n",
+            "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project]\nversion = \"4.0.0\"\n",
+        ),
+        (
+            "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project] # café\n",
+            "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project] # café\nversion = \"4.0.0\"\n",
+        ),
+        (
+            "[workspace]\nmembers = ['a', 'b', 'c']\nproject = {}\n",
+            "[workspace]\nmembers = ['a', 'b', 'c']\nproject = { version = \"4.0.0\" }\n",
+        ),
+        (
+            "workspace = { members = ['a', 'b', 'c'] }\n",
+            "workspace = { project = { version = \"4.0.0\" },  members = ['a', 'b', 'c'] }\n",
+        ),
+        (
+            "workspace = { members = ['a', 'b', 'c'], project = {} }\n",
+            "workspace = { members = ['a', 'b', 'c'], project = { version = \"4.0.0\" } }\n",
+        ),
+        (
+            "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project] # no final newline",
+            "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project] # no final newline\nversion = \"4.0.0\"\n",
+        ),
+    ]
+    for before, expected in forms:
+        write(manifest, before)?
+        match change_version(VersionRequest(
+            bump=Some(Bump.Patch), project=Some(root.0), selection=Selection(workspace=true),
+        )):
+            Ok(_) => return Err("bumped an absent shared version")
+            Err(reason) =>
+                assert manifest.0 in reason, reason
+                assert "oven version --workspace --set V" in reason, reason
+        assert read(manifest)? == before
+        match change_version(VersionRequest(
+            set=Some("invalid"), project=Some(root.0), selection=Selection(workspace=true),
+        )):
+            Ok(_) => return Err("created an invalid shared version")
+            Err(reason) => assert "invalid" in reason, reason
+        assert read(manifest)? == before
+        dry = change_version(VersionRequest(
+            set=Some("4.0.0"), project=Some(root.0), selection=Selection(workspace=true), dry_run=true,
+        ))?
+        assert "old version: (absent)" in dry and "new version: 4.0.0" in dry, dry
+        assert "  a:" in dry and "  b:" in dry and "  c:" not in dry, dry
+        assert read(manifest)? == before
+        _ = change_version(VersionRequest(
+            set=Some("4.0.0"), project=Some(root.0), selection=Selection(workspace=true),
+        ))?
+        after = read(manifest)?
+        assert after == expected, after
+        assert intake_result(read_project(root.joinpath("a")))?.intent.version == "4.0.0"
+        assert read(root.joinpath("oven.lock"))? == "lock bytes must stay authored\n"
+    return Ok(None)
+
+
+def verify_version_ownership(root: Path) -> Result[None, str]:
+    """An empty inheritor list is permitted, and a nested workspace root member keeps its own version owner."""
+    for name in ["a", "b"]:
+        write(root.joinpath(name).joinpath("loaf.toml"), member_text(name, "'1.0.0'"))?
+    report = change_version(VersionRequest(
+        bump=Some(Bump.Patch), project=Some(root.0), selection=Selection(workspace=true),
+    ))?
+    assert "new version: 4.0.1" in report and "  a:" not in report and "  b:" not in report, report
+    write(root.joinpath("a/loaf.toml"), member_text("a", "{ workspace = true }")
+        + "[workspace.project]\nversion = '5.0.0'\n")?
+    write(root.joinpath("b/loaf.toml"), member_text("b", "{ workspace = true }"))?
+    nested_report = change_version(VersionRequest(
+        bump=Some(Bump.Patch), project=Some(root.0), selection=Selection(workspace=true),
+    ))?
+    assert "  a:" not in nested_report and "  b:" in nested_report, nested_report
+    assert intake_result(read_project(root.joinpath("a")))?.intent.version == "5.0.0"
+    return Ok(None)
+
+
+def workspace_fixture(root: Path) -> Result[Path, str]:
+    """Two members opt in and a third keeps its own version; comments around the shared value must survive a bump."""
+    workspace = root.joinpath("workspace")
+    make_directory(workspace)?
+    write(workspace.joinpath("loaf.toml"), workspace_text("1.2.3"))?
+    for name in ["a", "b", "c"]:
+        member = workspace.joinpath(name)
+        make_directory(member.joinpath("src"))?
+        mut version = "{ workspace = true }"
+        if name == "c":
+            version = "'9.0.0'"
+        write(member.joinpath("loaf.toml"), member_text(name, version))?
+        write(member.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 7\n")?
+    return Ok(workspace)
+
+
+def workspace_text(version: str) -> str:
+    """A root with a single-quoted shared value and an adjacent comment."""
+    return "[workspace]\nmembers = ['a', 'b', 'c']\n[workspace.project]\nversion = '" + version + "' # keep\n"
+
+
+def member_text(name: str, version: str) -> str:
+    """One member identity, independent of how its version is authored."""
+    return f"[project]\nname = '{name}'\nversion = {version}\n"

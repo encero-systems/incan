@@ -738,6 +738,8 @@ def check_grown_reference(reference: GrownReference) -> Result[None, str]:
 const MARK: str = "\"mark\""
 const GROWN_MARK: str = "\"a mark that grows the declaration\""
 const MARKED: str = "\n    pub def mark(self) -> str:\n        return \"mark\"\n"
+const PICK: str = "pub def pick[T](first: T, second: T) -> T:\n    return first\n"
+const PICKING: str = "from pub::pathlib import pick\n\n\ndef main() -> None:\n    println(pick(4, 5))\n"
 
 
 pub def test_a_grown_dependency_class_is_still_constructed_by_a_kept_program() -> Result[None, str]:
@@ -765,6 +767,258 @@ pub def test_a_grown_dependency_function_is_still_called_by_a_kept_program() -> 
         after=GROWN_MARK,
         printed="mark\n",
         edited="a mark that grows the declaration\n",
+    ))
+
+
+pub def test_a_grown_dependency_model_is_still_matched_by_a_kept_program() -> Result[None, str]:
+    """A program matches a dependency model by its named fields."""
+    return check_grown_reference(GrownReference(
+        library="pub model Pair:\n    pub left: int\n    pub right: int\n" + MARKED,
+        program="from pub::pathlib import Pair\n\n\ndef main() -> None:\n    match Pair(left=40, right=2):\n"
+            + "        case Pair(left=40, right=2):\n            println(\"matched\")\n"
+            + "        case _:\n            println(\"missed\")\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="matched\n",
+        edited="matched\n",
+    ))
+
+
+pub def test_a_grown_dependency_enum_keeps_its_members_for_a_kept_program() -> Result[None, str]:
+    """A program names members of a dependency enum, matches them, and reads a valued member's value."""
+    return check_grown_reference(GrownReference(
+        library="pub enum Signal:\n    Ready\n    Stop\n" + MARKED
+            + "\n\npub enum Status(int):\n    Found = 200\n    Missing = 404\n" + MARKED,
+        program="from pub::pathlib import Signal, Status\n\n\ndef main() -> None:\n    signal = Signal.Ready\n"
+            + "    match signal:\n        case Signal.Ready:\n            println(\"ready\")\n"
+            + "        case Signal.Stop:\n            println(\"stopped\")\n    println(Status.Missing.value())\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="ready\n404\n",
+        edited="ready\n404\n",
+    ))
+
+
+pub def test_a_grown_dependency_payload_enum_is_still_built_by_a_kept_program() -> Result[None, str]:
+    """A program builds a member of a dependency enum that carries a value and matches it."""
+    return check_grown_reference(GrownReference(
+        library="pub enum Shape:\n    Circle(int)\n    Empty\n" + MARKED,
+        program="from pub::pathlib import Shape\n\n\ndef main() -> None:\n    match Shape.Circle(3):\n"
+            + "        case Shape.Circle(radius):\n            println(radius)\n"
+            + "        case Shape.Empty:\n            println(0)\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="3\n",
+        edited="3\n",
+    ))
+
+
+pub def test_grown_dependency_constants_and_statics_are_still_read_by_a_kept_program() -> Result[None, str]:
+    """A program reads a dependency constant and a static whose declarations the edit lengthens."""
+    return check_grown_reference(GrownReference(
+        library="pub const SIZE: int = 3\n\n\npub static ITEMS: list[int] = [3]\n",
+        program="from pub::pathlib import ITEMS, SIZE\n\n\ndef main() -> None:\n    println(SIZE + len(ITEMS))\n",
+        owners=["main"],
+        before="= 3\n",
+        after="=       3\n",
+        printed="4\n",
+        edited="4\n",
+    ))
+
+
+pub def test_a_grown_dependency_trait_still_binds_a_kept_program() -> Result[None, str]:
+    """A program calls a dependency trait's method on a dependency model through a bound."""
+    return check_grown_reference(GrownReference(
+        library="pub trait Tag:\n    def tag(self) -> str: ...\n\n\npub model Label with Tag:\n    pub name: str\n"
+            + MARKED + "\n    def tag(self) -> str:\n        return self.name\n",
+        program="from pub::pathlib import Label, Tag\n\n\ndef shout[T with Tag](value: T) -> str:\n"
+            + "    return value.tag()\n\n\ndef main() -> None:\n    println(shout(Label(name=\"dep\")))\n",
+        owners=["shout", "main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="dep\n",
+        edited="dep\n",
+    ))
+
+
+pub def test_a_grown_dependency_decorator_still_wraps_a_kept_program() -> Result[None, str]:
+    """A program decorates its own function with a dependency function whose body the edit lengthens."""
+    return check_grown_reference(GrownReference(
+        library="pub def tenfold[F with Callable[(value: int) -> int]](_callback: F)"
+            + " -> Callable[(value: int) -> int]:\n"
+            + "    return (value) => value * 10\n",
+        program="from pub::pathlib import tenfold\n\n\n@tenfold\ndef read(value: int) -> int:\n    return value\n\n\n"
+            + "def main() -> None:\n    println(read(4))\n",
+        owners=["read", "main"],
+        before="value * 10",
+        after="value * 10 + 0",
+        printed="40\n",
+        edited="40\n",
+    ))
+
+
+pub def test_a_grown_dependency_type_alias_still_names_its_model_in_a_kept_program() -> Result[None, str]:
+    """A program constructs a dependency model through the dependency's alias of it."""
+    return check_grown_reference(GrownReference(
+        library="pub model Point:\n    pub x: int\n" + MARKED + "\n\npub Spot = Point\n",
+        program="from pub::pathlib import Spot\n\n\ndef main() -> None:\n    println(Spot(x=5).x)\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="5\n",
+        edited="5\n",
+    ))
+
+
+def check_edit_reaches_the_program(reference: GrownReference) -> Result[None, str]:
+    """
+    Run the program, edit what its code is made from in the dependency, and run it again in one build: the second run
+    prints what the edited Loaf makes it print, whichever mechanism carries the edit to the program.
+    """
+    scratch = scratch_directory()?
+    app = io_result(write_path_dependency(scratch.path(), reference.library, reference.program)?.resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    cold = records_run(binary, app, store)?
+    assert cold.output == reference.printed, cold.output
+    edit_library(scratch.path(), reference.before, reference.after)?
+    edited = records_run(binary, app, store)?
+    assert edited.output == reference.edited, f"the edit did not reach the program: {edited.output}"
+    return stop_example_engine(binary, store)
+
+
+pub def test_an_edited_generic_method_body_reaches_the_program_that_instantiates_it() -> Result[None, str]:
+    """
+    The program's code is made from the body of a dependency model's generic method it instantiates. The body is an
+    input to lowering that instance, never to the program's check, so the edit checks none of the program's functions.
+    """
+    return check_grown_reference(GrownReference(
+        library="pub model Box:\n    pub size: int\n\n    pub def pick[T](self, other: T) -> T:\n"
+            + "        println(\"one\")\n        return other\n",
+        program="from pub::pathlib import Box\n\n\ndef main() -> None:\n    println(Box(size=1).pick(5))\n",
+        owners=["main"],
+        before="\"one\"",
+        after="\"two\"",
+        printed="one\n5\n",
+        edited="two\n5\n",
+    ))
+
+
+pub def test_an_edited_generic_function_body_reaches_the_program_that_instantiates_it() -> Result[None, str]:
+    """A program calls a generic dependency function whose body the edit changes, and is not checked again."""
+    return check_grown_reference(GrownReference(
+        library=PICK,
+        program=PICKING,
+        owners=["main"],
+        before="return first",
+        after="return second",
+        printed="4\n",
+        edited="5\n",
+    ))
+
+
+pub def test_a_changed_generic_signature_or_bound_checks_its_reader_again() -> Result[None, str]:
+    """A new parameter or a new bound of a generic dependency function checks the program function that calls it."""
+    for before, after in [("second: T)", "second: T, _note: str = \"\")"), ("pick[T]", "pick[T with Clone]")]:
+        scratch = scratch_directory()?
+        app = io_result(write_path_dependency(scratch.path(), PICK, PICKING)?.resolve())?
+        binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+        store = scratch.path().joinpath("store")
+        trace = attempt_trace(scratch.path(), "generic")?
+        assert records_run(binary, app, store, Some(trace))?.output == "4\n"
+        edit_library(scratch.path(), before, after)?
+        edited = records_run(binary, app, store, Some(trace))?
+        assert edited.output == "4\n", edited.output
+        rechecked = rechecked_application_owners(trace, edited.pid, "run", app, {"main": "main"})?
+        assert rechecked == ["main"], f"changing {before} to {after} checked {rechecked}"
+        stop_example_engine(binary, store)?
+    return Ok(None)
+
+
+pub def test_an_edited_trait_default_reaches_the_program_type_that_adopts_it() -> Result[None, str]:
+    """A program type adopts a dependency trait's default method, whose body the edit changes."""
+    return check_edit_reaches_the_program(GrownReference(
+        library="pub trait Named:\n    def name(self) -> str:\n        return \"one\"\n",
+        program="from pub::pathlib import Named\n\n\nmodel Thing with Named:\n    size: int\n\n\n"
+            + "def main() -> None:\n    println(Thing(size=1).name())\n",
+        owners=["main"],
+        before="\"one\"",
+        after="\"two\"",
+        printed="one\n",
+        edited="two\n",
+    ))
+
+
+pub def test_edited_constant_static_and_enum_values_reach_the_program() -> Result[None, str]:
+    """A program reads a dependency constant, a static and a valued enum member, whose values the edit changes."""
+    return check_edit_reaches_the_program(GrownReference(
+        library="pub const SIZE: int = 3\n\n\npub static BASE: int = 3\n\n\n"
+            + "pub enum Status(int):\n    Found = 3\n",
+        program="from pub::pathlib import BASE, SIZE, Status\n\n\ndef main() -> None:\n"
+            + "    println(SIZE + BASE + Status.Found.value())\n",
+        owners=["main"],
+        before="3\n",
+        after="4\n",
+        printed="9\n",
+        edited="12\n",
+    ))
+
+
+pub def test_an_edited_field_default_reaches_the_program_that_constructs_the_model() -> Result[None, str]:
+    """A program constructs a dependency model without the field whose default the edit changes."""
+    return check_edit_reaches_the_program(GrownReference(
+        library="pub model Counter:\n    pub start: int = 3\n",
+        program="from pub::pathlib import Counter\n\n\ndef main() -> None:\n    println(Counter().start)\n",
+        owners=["main"],
+        before="= 3",
+        after="= 4",
+        printed="3\n",
+        edited="4\n",
+    ))
+
+
+pub def test_an_edited_decorator_reaches_the_program_through_the_declaration_it_wraps() -> Result[None, str]:
+    """The program calls a dependency function wrapped by a dependency decorator whose body the edit changes."""
+    return check_edit_reaches_the_program(GrownReference(
+        library="pub def tenfold[F with Callable[(value: int) -> int]](_callback: F)"
+            + " -> Callable[(value: int) -> int]:\n"
+            + "    return (value) => value * 10\n\n\n@tenfold\npub def scaled(value: int) -> int:\n    return value\n",
+        program="from pub::pathlib import scaled\n\n\ndef main() -> None:\n    println(scaled(4))\n",
+        owners=["main"],
+        before="value * 10",
+        after="value * 100",
+        printed="40\n",
+        edited="400\n",
+    ))
+
+
+pub def test_respaced_and_commented_dependency_declarations_keep_the_program_checked() -> Result[None, str]:
+    """A program reads a dependency model and constant whose source the edit respaces and comments."""
+    return check_grown_reference(GrownReference(
+        library="pub const LIMIT: int = 3\n\n\npub model Pair:\n    pub left: int\n    pub right: int\n",
+        program="from pub::pathlib import LIMIT, Pair\n\n\ndef main() -> None:\n"
+            + "    println(Pair(left=LIMIT, right=2).left)\n",
+        owners=["main"],
+        before="int = 3\n\n\npub model Pair:\n    pub left: int\n",
+        after="int   =   3  # the limit\n\n\npub model Pair:\n    # the left side\n    pub   left:   int\n",
+        printed="3\n",
+        edited="3\n",
+    ))
+
+
+pub def test_a_new_dependency_docstring_keeps_the_program_checked() -> Result[None, str]:
+    """A program constructs a dependency model that the edit documents."""
+    return check_grown_reference(GrownReference(
+        library="pub model Pair:\n    pub left: int\n",
+        program="from pub::pathlib import Pair\n\n\ndef main() -> None:\n    println(Pair(left=3).left)\n",
+        owners=["main"],
+        before="pub model Pair:\n",
+        after="pub model Pair:\n    \"\"\"Two sides, of which only the left one is kept.\"\"\"\n\n",
+        printed="3\n",
+        edited="3\n",
     ))
 
 

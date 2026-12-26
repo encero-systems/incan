@@ -94,6 +94,8 @@ pub enum RustArgCoercionKind {
     RustTypeUnwrap,
     /// Rusttype alias uses a declared `interop:` adapter edge.
     RustTypeInterop,
+    /// Text or a text-backed newtype uses the checker-selected native path adjustment over its stored text.
+    TextPath,
     /// The Rust enum variant stores this payload as `Box<T>`; the argument is the semantic `T` and lowering boxes it.
     BoxPayload,
     /// Rust metadata requires a concrete reference, so preserve its borrow shape during emission.

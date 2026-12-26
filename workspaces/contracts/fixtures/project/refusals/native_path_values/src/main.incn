@@ -1,0 +1,30 @@
+# behavior: Native path parameters refuse integers and non-text newtypes, naming the parameter and the remedy.
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   Type mismatch: expected '&std::path::Path', found 'int'
+#   The Rust parameter `path` takes `&std::path::Path`, and `int` is not one
+#   Type mismatch: expected '&std::ffi::OsStr', found 'Number'
+#   The Rust parameter `path` takes `&std::ffi::OsStr`, and `Number` is not one
+#   Type mismatch: expected 'std::path::PathBuf', found 'int'
+#   The Rust parameter `path` takes `std::path::PathBuf`, and `int` is not one
+#   Type mismatch: expected 'std::ffi::OsString', found 'Number'
+#   The Rust parameter `path` takes `std::ffi::OsString`, and `Number` is not one
+#   Pass text or a text-backed path value; use `str(...)` to make text of another value
+
+"""Refuse values that are neither text nor text-backed path wrappers at native path boundaries."""
+
+from rust::interop_identity import os_matches, os_view_matches, path_matches, path_view_matches
+
+
+type Number = newtype int:
+    """Keep a non-text wrapper distinct from a path."""
+
+
+def main() -> None:
+    """Name each invalid native path argument at the call that supplies it."""
+    path_view_matches(7, "held")
+    os_view_matches(Number(7), "held")
+    path_matches(7, "held")
+    os_matches(Number(7), "held")

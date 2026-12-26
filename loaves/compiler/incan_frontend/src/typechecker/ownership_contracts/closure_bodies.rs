@@ -11,6 +11,20 @@ use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::TypeChecker;
 use crate::typechecker::type_info::FunctionBindingInfo;
 
+/// Iterator results need a source proof for list cursors created by a closure. Generator values already keep their
+/// snapshot or static-reader environment through the existing deferred-value route; their element types still recurse.
+pub(super) fn returns_iterator(ty: &ResolvedType) -> bool {
+    match ty {
+        ResolvedType::Generic(name, arguments) => {
+            incan_lang::lang::traits::from_qualified_str(name) == Some(incan_lang::lang::traits::TraitId::Iterator)
+                || arguments.iter().any(returns_iterator)
+        }
+        ResolvedType::Tuple(elements) => elements.iter().any(returns_iterator),
+        ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => returns_iterator(inner),
+        _ => false,
+    }
+}
+
 impl TypeChecker {
     /// Prepare a lexical callable frame while checking the expression. The scope and expression span
     /// distinguish this frame inside the containing declaration's record.
@@ -91,14 +105,17 @@ impl TypeChecker {
         result: &ResolvedType,
     ) {
         let span = identity.declaration_span;
-        let owns_flow = self.type_info.declarations.ownership_contracts.contains_key(identity)
+        let static_reader = super::static_readers::value_has_static_reader(body, &self.type_info);
+        let owns_flow = (returns_iterator(result)
+            && !static_reader
+            && super::value_retains_lazy_result(body, &self.type_info, false))
+            || self.type_info.declarations.ownership_contracts.contains_key(identity)
             || self
                 .type_info
                 .protocols
                 .explicit_input_calls
                 .of(identity)
                 .any(|(_, call)| call.kind == super::InputCallKind::Explicit);
-        let static_reader = super::static_readers::value_has_static_reader(body, &self.type_info);
         if !owns_flow && !static_reader {
             self.deferred_callable = previous;
             let parent = self.current_body_identity().cloned();

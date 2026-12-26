@@ -1,6 +1,9 @@
 # Former case explicit_input_makes_native_bytes: Native bytes made from a shared text input read it and leave it with its owner (RFC 164).
 
+"""Read text and dictionary values inside an explicit ownership body."""
+
 from rust::std::string import String as RustString
+import projected_inputs
 
 
 class Sink:
@@ -18,3 +21,38 @@ class Sink:
 pub def main() -> None:
     sink = Sink(total=1)
     println(sink.append("abc").unwrap())
+    observe("a", {"a": 1}, Some(2), Ok(3))
+    assert mapped_count({"a": projected_inputs.Count(value=1)}).unwrap() == 1
+
+
+def observe(text: Borrowed[str], table: Borrowed[dict[str, int]], option: Option[int], result: Result[int, str]) -> None:
+    """Keep the ordinary contracts of text, dictionary and carrier operations."""
+    count = projected_inputs.Count(value=1)
+    label = projected_inputs.Label("a")
+    assert count.value == 1 and label.0 == text
+    assert text.upper() == "A"
+    assert text.lower() == "a"
+    assert text.strip() == "a"
+    assert text.replace("a", "b") == "b"
+    assert text.contains("a")
+    assert text.starts_with("a") and text.ends_with("a")
+    assert text.len() == 1 and len(text) > 0
+    assert text.encode("utf-8") == b"a"
+    assert table.get("a").unwrap_or(0) == 1
+    assert table.get("b", 4) == 4
+    assert table.keys() == ["a"]
+    assert table.values() == [1]
+    assert table.items() == [("a", 1)]
+    assert "a" in table
+    assert option.unwrap_or(0) == 2
+    assert result.unwrap_or(0) == 3
+    assert result.map_err((error) => error.upper()).is_ok()
+
+
+def mapped_count(table: Borrowed[dict[str, projected_inputs.Count]]) -> Result[int, str]:
+    """Map a fresh source result while a dictionary field remains borrowed."""
+    count = table["a"]
+    selected = projected_inputs.Count(value=1)
+    if projected_inputs.available(selected, "a").map_err((error) => error.message)?:
+        return Ok(count.value)
+    return Ok(0)

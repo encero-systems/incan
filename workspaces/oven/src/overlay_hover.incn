@@ -5,7 +5,7 @@ from pub::incan_platform.store import get
 from pub::internal_models.records import encode_record_key
 from pub::internal_models.source_value_records import source_value
 from pub::incan_platform.path_components import names_current_directory
-from compiler_source_projection import project_source, signature_key, signature_record
+from compiler_source_projection import SourceProjectionRecord, owner_source_key, project_source, signature_surface
 from intake import ManifestReader, read_project
 from store_path_conversion import snapshot
 from overlay_loaves import loaf_signature
@@ -30,7 +30,7 @@ pub def overlay_hover(
 
     A checked function binding includes its exclusive `declaration_end_column`. Its exact source owner determines
     the signature, even if other declarations have the same name. Without that binding, ordinary name lookup
-    checks the buffer's declarations before the imported module's declaration-signature records in `view`.
+    checks the buffer's declarations before the imported module's declaration source records in `view`.
     """
     rows = text.split("\n")
     if line < 1 or line > len(rows):
@@ -52,10 +52,10 @@ pub def overlay_hover(
         if let Some(offset) = declaration_offset:
             if owner.key.facet != name or offset < owner.start or offset >= owner.end:
                 continue
-        return Ok(Some(signature_record(owner).text.strip()))
+        return Ok(Some(signature_surface(owner).strip()))
     if declaration_offset is not None:
         return Ok(None)
-    # Ordinary imported names use the editor view's retained signature.
+    # Ordinary imported names use the editor view's retained declaration source, shown as written.
     match imported_module(text, name):
         None => return Ok(None)
         Some(found) =>
@@ -64,14 +64,16 @@ pub def overlay_hover(
             path = imported_path(document, found[0])
             selected = store_result(snapshot(store, view))?
             for facet in declaration_facets(found[1]):
-                signature = signature_key(origin, path, facet)
-                key = encode_record_key(signature)?
+                owner = owner_source_key(origin, path, facet)
+                key = encode_record_key(owner)?
                 match get(selected, key):
                     Ok(Some(value)) =>
-                        match source_value(signature, value)?.decode():
-                            Ok(signature_text) => return Ok(Some(signature_text.strip()))
+                        match source_value(owner, value)?.decode():
+                            Ok(text) =>
+                                declared = SourceProjectionRecord(key=owner, text=text, start=0, end=0)
+                                return Ok(Some(signature_surface(declared).strip()))
                             Err(error) =>
-                                return Err(f"invalid declaration signature text: {path}:{facet}: {str(error)}")
+                                return Err(f"invalid declaration source text: {path}:{facet}: {str(error)}")
                     Ok(None) => pass
                     Err(error) => return Err(error.message())
             return Ok(None)

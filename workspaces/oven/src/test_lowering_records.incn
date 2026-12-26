@@ -911,8 +911,9 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     executable = app.joinpath("target/incan/debug/bin/debug_repro_app")
     warm = read_bytes(executable)?
     warm_archive = debug_probe_archive(app)?
+    # The provider's build state lies in the app's target folder, never in the provider's own folder.
+    assert not provider.joinpath("target").exists(), "a path dependency's build state was written into its folder"
     io_result(app.joinpath("target").remove_tree())?
-    io_result(provider.joinpath("target").remove_tree())?
     # The cold build starts from an empty bakery at the same path. A development executable names its carriers'
     # bakery (debug map and run-time search paths), so a bakery at another path is a relocation, not a cold build.
     remove_resident_scratch(Path(binary), warm_store)?

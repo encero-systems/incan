@@ -1,6 +1,8 @@
 """Request capture contracts: frozen inputs are never touched, and an editable one is read only when it changed."""
 
 from rust::std::env::consts import OS
+from rust::std::sync import Arc, Mutex
+from rust::std::ops import Deref, DerefMut
 from rust::std::fs import File, FileTimes, hard_link, remove_file
 from rust::std::time import Duration, SystemTime
 from std.fs import Path
@@ -211,6 +213,7 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     assert first_rerun.counters.in_reach.reads == 0 and first_rerun.counters.in_reach.hashes == 0
     assert first_rerun.encodings == 0 and first_rerun.commits == 0
     assert first_rerun.identity_encodings == 0
+    workspace_version_capture(scratch.path(), admitted)?
     return Ok(None)
 
 
@@ -776,3 +779,74 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     assert read_head(f"{identity} {identity}".encode("utf-8"))? == (identity, "")
     assert read_head(b"invalid").is_err()
     return Ok(None)
+
+
+def workspace_version_capture(scratch: Path, admitted: AdmittedHome) -> Result[None, str]:
+    """A root edit invalidates inheritors, preserves independent captures and reads each root generation once."""
+    root = scratch.joinpath("version-workspace")
+    app = project(root.joinpath("app"))?
+    independent = project(root.joinpath("independent"))?
+    manifest = root.joinpath("loaf.toml")
+    source = "[workspace]\nmembers = ['app', 'independent']\n[workspace.project]\nversion = '1.2.3'\n"
+    write(manifest, source)?
+    local = app.joinpath("loaf.toml")
+    write(local, read(local)?.replace('version = "0.1.0"', 'version = { workspace = true }'))?
+    wait_past_ticks([manifest, local])?
+    request = run_request(app.joinpath("src/main.incn"), [])
+    reads = VersionReads()
+    first = capture_with(request, None, admitted, (path) => reads.read(path))?
+    epoch = epoch_of(first)?
+    assert touched(epoch, manifest), "the workspace version was outside the request's evidence"
+    assert reads.count(manifest.0)? == 1, "the shared manifest was read twice"
+    warm = capture(request, Some(epoch), admitted)?
+    assert warm.outcome == CaptureOutcome.Unchanged
+    assert warm.counters.in_reach.reads == 0 and warm.counters.in_reach.hashes == 0
+    independent_request = run_request(independent.joinpath("src/main.incn"), [])
+    independent_epoch = epoch_of(capture(independent_request, None, admitted)?)?
+    assert not touched(independent_epoch, manifest), "a literal version took a workspace-version dependency"
+    write(manifest, source.replace("1.2.3", "1.2.4"))?
+    wait_past_tick(manifest)?
+    edited = capture(request, Some(epoch), admitted)?
+    assert edited.outcome == CaptureOutcome.Changed
+    changed = epoch_of(edited)?
+    assert digest_of(changed, manifest) != digest_of(epoch, manifest)
+    fresh = epoch_of(capture(request, None, admitted)?)?
+    assert changed.identity()? == fresh.identity()?, "edited warm and fresh inherited captures disagree"
+    unchanged = capture(independent_request, Some(independent_epoch), admitted)?
+    assert unchanged.outcome == CaptureOutcome.Unchanged
+    assert unchanged.counters.in_reach.reads == 0 and unchanged.counters.in_reach.hashes == 0
+    fresh_independent = epoch_of(capture(independent_request, None, admitted)?)?
+    assert independent_epoch.identity()? == fresh_independent.identity()?
+    # Invalid root declarations still remain inputs, so correcting one cannot replay an old refusal.
+    write(manifest, source.replace("1.2.3", "invalid"))?
+    wait_past_tick(manifest)?
+    invalid = epoch_of(capture(request, Some(changed), admitted)?)?
+    assert touched(invalid, manifest)
+    return Ok(None)
+
+
+model VersionReads:
+    """A Send content-reader handle for capture's stored callback; the test alone owns and releases its counts."""
+
+    state: Arc[Mutex[VersionReadCounts]] = Arc.new(Mutex.new(VersionReadCounts()))
+
+    pub def read(self, path: Path) -> Result[bytes, str]:
+        """Count and read through capture's existing seam, with no production-only instrumentation."""
+        mut held = self.state.lock().map_err((error) => str(error))?
+        return held.deref_mut().read(path)
+
+    pub def count(self, path: str) -> Result[int, str]:
+        """The number of content reads for one input during this capture."""
+        held = self.state.lock().map_err((error) => str(error))?
+        return Ok(held.deref().counts.get(path).unwrap_or(0))
+
+
+model VersionReadCounts:
+    """The small mutable count map behind the test's shared reader handle."""
+
+    pub counts: Dict[str, int] = {}
+
+    pub def read(mut self, path: Path) -> Result[bytes, str]:
+        """Read a real file and count its source lookup for the current capture."""
+        self.counts[path.0] = self.counts.get(path.0).unwrap_or(0) + 1
+        return read_file(path)

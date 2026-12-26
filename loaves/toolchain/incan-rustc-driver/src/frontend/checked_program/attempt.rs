@@ -13,13 +13,18 @@ use super::{
     settle_lowering_witnesses, validate_module_declarations,
 };
 
+#[path = "executable_catalog.rs"]
+mod executable_catalog;
 #[path = "lowering_inputs.rs"]
 mod input_witnesses;
+use executable_catalog::executable_capabilities;
 use input_witnesses::lowering_inputs;
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
     ReopenNamespaces(BTreeSet<String>, usize),
+    /// Restored modules whose stored namespace refused the restore lowering needed, by source, with the reason.
+    RestoreRefused(BTreeMap<String, String>, usize),
     Reopen(
         BTreeMap<String, BTreeSet<String>>,
         Vec<incan_frontend::checker_records::CompletedGraphBody>,
@@ -144,6 +149,10 @@ fn finish_checked_attempt(
         observes_graph,
         collects_codegraph,
     )?;
+    let checked = match checked {
+        Publication::Checked(checked) => checked,
+        Publication::RestoreRefused(refused) => return Ok(CheckedAttempt::RestoreRefused(refused, body_evaluations)),
+    };
     let CheckedPublication {
         pending_graph_output,
         native_meanings,
@@ -189,54 +198,6 @@ fn finish_checked_attempt(
     let program = checked.into_program(program, &session, requested, &checked_local, package_identity)?;
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
     Ok(CheckedAttempt::Complete(program))
-}
-
-/// Retain the checked capability declarations needed for policy resolution on executable units.
-fn executable_capabilities(
-    kind: UnitKind,
-    modules: &[incan_frontend::parsed_module::ParsedModule],
-    analysis: &CompilationAnalysis,
-    session: &CompilationSession,
-) -> Vec<incan_semantics_core::authority::CapabilityGrantDeclaration> {
-    if kind == UnitKind::Library {
-        return Vec::new();
-    }
-    let loaves = session.loaves();
-    let runtime_package = incan_lang::lang::stdlib::STDLIB_NAMESPACES
-        .iter()
-        .find(|entry| entry.name == incan_lang::lang::stdlib::STDLIB_RUNTIME)
-        .and_then(|entry| entry.package);
-    let runtime = runtime_package.and_then(|package| loaves.manifest(package));
-    let manifests = runtime.into_iter().chain(
-        loaves
-            .provider_operation_entries()
-            .map(|entry| entry.artifact.manifest.as_ref()),
-    );
-    let mut selected = BTreeMap::new();
-    for manifest in manifests {
-        for checked in &manifest.contract_metadata.provider.capability_declarations {
-            selected
-                .entry(checked.identity.clone())
-                .or_insert_with(|| checked.clone());
-        }
-        for operation in &manifest.contract_metadata.provider.operation_descriptors {
-            if let Some(checked) = loaves.capability_declaration(&operation.required_capability) {
-                selected
-                    .entry(checked.identity.clone())
-                    .or_insert_with(|| checked.clone());
-            }
-        }
-    }
-    for module in modules {
-        if let Some(info) = analysis.type_info_for_path(&module.file_path) {
-            for checked in info.declarations.capabilities.values() {
-                selected
-                    .entry(checked.capability.clone())
-                    .or_insert_with(|| checked.grant_declaration(checked.capability.clone()));
-            }
-        }
-    }
-    selected.into_values().collect()
 }
 
 /// Check a library once for its checked source metadata: analysis only, with no Body IR and no native products.
@@ -655,6 +616,13 @@ struct CheckedPublication {
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     codegraph_analysis: Option<CompilationAnalysis>,
+}
+
+/// What publishing an attempt gives: its checked witnesses, or the restored modules whose stored namespace refused the
+/// restore lowering needed, by source, with the reason, before anything was published.
+enum Publication {
+    Checked(CheckedPublication),
+    RestoreRefused(BTreeMap<String, String>),
 }
 
 /// The Body IR modules an attempt lowers: the Loaf declarations it reaches first, then its own modules.

@@ -6,7 +6,7 @@ use super::super::super::{InputCall, InputCallKind};
 use super::super::call_results::{conditional_result, plain_result};
 use super::super::retained_results::RetainedResult;
 use super::super::value_uses::OrdinaryArgumentKind;
-use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, Unavailable};
+use super::super::{Access, Builder, Event, LoanId, OwnershipMode, Path, ResolvedType, Root, SourceSlot, Unavailable};
 use super::two_phase::{Reservation, ReservedSlot};
 use crate::ast::{CallArg, Expr, ParamKind, Receiver, Span, Spanned};
 use incan_lang::lang::builtins::BuiltinMethodId;
@@ -314,7 +314,8 @@ impl Builder<'_> {
 
     /// Evaluate a borrowed receiver: a chained view, an aggregate temporary, a classified `map_err` receiver or a
     /// stored place, lent to the call under one receiver loan. A `mut self` receiver outside the whole-body proof is
-    /// reserved as a shared loan until the call.
+    /// reserved as a shared loan until the call. A selected call-result observation retains its exact value-use
+    /// classification in prospective local-borrow analysis too.
     pub(super) fn evaluate_borrowed_receiver(
         &mut self,
         call: &InputCall,
@@ -328,7 +329,7 @@ impl Builder<'_> {
         // A chained direct view continues on the place its inner call substituted. An aggregate temporary
         // owns distinct storage while retaining the loans carried by that value, so the outer call borrows
         // the temporary and keeps every carried dependency live through invocation.
-        let source = if self.prospective || self.retaining_call_projection(receiver) {
+        let source = if (self.prospective && receiver_value_use.is_none()) || self.retaining_call_projection(receiver) {
             let (source, result) = self.borrowed_call_input(receiver, span, incoming)?;
             incoming = result.incoming;
             invocation.receiver_dependencies = result.loans;
@@ -445,18 +446,19 @@ impl Builder<'_> {
         }
         let direct_field =
             super::super::call_results::direct_call_field_projection(&self.checker.type_info, expression).is_some();
-        let (source, closed_enum_parameter_observer) = if direct_field {
-            (None, false)
-        } else {
-            (
-                self.optional_place(expression)?.map(|path| path.place),
-                self.closed_enum_parameter_argument(
-                    expression,
-                    &site.call.parameters[slot],
-                    site.call.kind == InputCallKind::Ordinary,
-                )?,
-            )
-        };
+        let (source, closed_enum_parameter_observer) =
+            if direct_field || self.checker.type_info.text_path_argument_owns(expression.span) {
+                (None, false)
+            } else {
+                (
+                    self.optional_place(expression)?.map(|path| path.place),
+                    self.closed_enum_parameter_argument(
+                        expression,
+                        &site.call.parameters[slot],
+                        site.call.kind == InputCallKind::Ordinary,
+                    )?,
+                )
+            };
         let start_node = self.graph.nodes.len();
         let incoming = self.event(incoming, Event::Nothing, expression.span);
         let mut value = self.materialize_argument(
@@ -527,6 +529,26 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
+    /// Constructed native path storage owns its copied text independently. Its source is read during this argument's
+    /// evaluation and is no longer borrowed by the time the following argument or callee uses the converted owner.
+    fn materialize_text_path_argument(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<MaterializedArgument, Unavailable> {
+        let incoming = self.expression(expression, incoming, false)?;
+        Ok(MaterializedArgument {
+            access: IncanInputAccess::Owned,
+            loan: None,
+            reserved: false,
+            view_place: None,
+            result: RetainedResult {
+                incoming,
+                loans: Vec::new(),
+            },
+        })
+    }
+
     /// Evaluate exactly one selected input. An executable stop can leave the same graph available to place
     /// diagnostics when the callee and the checked argument determine which access still needs settlement.
     fn materialize_argument(
@@ -546,6 +568,9 @@ impl Builder<'_> {
             path_join_independent_result,
             ..
         } = *site;
+        if self.checker.type_info.text_path_argument_owns(expression.span) {
+            return self.materialize_text_path_argument(expression, incoming);
+        }
         let projecting = self.projecting_ordinary_inputs();
         let (access, mutable_copy) = if projecting {
             self.checked_mutable_input(checked_access, call, slot, expression.span)
@@ -563,7 +588,8 @@ impl Builder<'_> {
         }
         let reserved = access == IncanInputAccess::Exclusive && self.reborrowed_exclusive_argument(expression)?;
         let mode = argument_mode(access, reserved);
-        let computed_dependency = self.retaining_call_projection(expression);
+        let computed_dependency = self.retaining_call_projection(expression)
+            || (source.is_none() && self.generic_reader_input(call, slot, expression));
         let mut loan = None;
         let mut view_place = None;
         let result = if (projecting || computed_dependency)
@@ -641,6 +667,17 @@ impl Builder<'_> {
             reserved,
             view_place,
         })
+    }
+
+    /// A fresh reader in the generic result's selected input slot already owns its cursor. Evaluate its retained
+    /// source once so the result carries those loans rather than classifying the cursor as independent storage.
+    fn generic_reader_input(&self, call: &InputCall, slot: usize, expression: &Spanned<Expr>) -> bool {
+        call.generic_result_source == Some(SourceSlot::Parameter(slot))
+            && self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_some_and(super::super::retained_results::holds_lazy_reader)
     }
 
     /// Continue place analysis after executable admission has stopped at an ordinary argument. Mutation uses the

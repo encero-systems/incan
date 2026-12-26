@@ -12,6 +12,7 @@ use crate::typechecker::type_info::CheckedCallTarget;
 
 mod assignments;
 mod local_borrows;
+mod methods;
 mod patterns;
 
 impl CheckedInputBody<'_> {
@@ -432,6 +433,12 @@ impl SourceAccesses<'_, '_> {
         {
             return Ok(());
         }
+        if self.proof.facts.text_path_argument_owns(value.span) {
+            if argument.access != IncanInputAccess::Owned || argument.source.is_some() || argument.loan.is_some() {
+                return Err("owned text path argument differs from its checked conversion");
+            }
+            return self.expression(value, false);
+        }
         let source = self.place(value)?;
         match argument.access {
             IncanInputAccess::Owned | IncanInputAccess::Inferred
@@ -690,115 +697,6 @@ impl SourceAccesses<'_, '_> {
         self.retained_source(iter, consume)
     }
 
-    /// Validate one method call against its selected policy. A signature description has no evaluated inputs.
-    fn method_access(
-        &mut self,
-        expression: &Spanned<Expr>,
-        receiver: &Spanned<Expr>,
-        arguments: &[CallArg],
-        consume: bool,
-    ) -> Result<(), &'static str> {
-        if self
-            .proof
-            .facts
-            .expressions
-            .signature_reflections
-            .contains_key(&expression.span)
-        {
-            return Ok(());
-        }
-        if self
-            .proof
-            .facts
-            .resolved_identity(expression.span)
-            .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Variant)
-        {
-            for argument in arguments {
-                let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
-                    return Err("source access variant construction needs fixed payloads");
-                };
-                let transfer = self.place(value)?.is_some_and(|(place, through)| {
-                    through.is_none()
-                        && self
-                            .proof
-                            .graph
-                            .permissions
-                            .get(&place.root)
-                            .is_some_and(|permission| permission.transferable)
-                }) && !self.copy_value(value)?;
-                if transfer && let Some((place, _)) = self.place(value)? {
-                    self.constrained.insert(place.root);
-                }
-                self.expression(value, transfer)?;
-            }
-            return Ok(());
-        }
-        if let Some(receiver) = super::super::builtins::byte_slice_view(self.proof.facts, expression)
-            .or_else(|| super::super::builtins::builtin_str_encode_receiver(self.proof.facts, expression))
-        {
-            self.expression(receiver, false)?;
-            return Ok(());
-        }
-        if let Some(iterator) = super::super::builtins::retained_iterator_method(self.proof.facts, expression.span) {
-            return self.retained_iterator_call(receiver, arguments, iterator, expression.span, consume);
-        }
-        if let Some(writes) = super::super::builtins::builtin_place_method_writes(self.proof.facts, expression.span) {
-            let source = self.place(receiver)?;
-            if source.is_some() {
-                self.place_evaluation(receiver)?;
-            } else {
-                self.expression(receiver, false)?;
-            }
-            for argument in arguments {
-                let CallArg::Positional(value) = argument else {
-                    return Err("source access needs positional builtin place method arguments");
-                };
-                self.expression(value, false)?;
-            }
-            let access = if writes {
-                flow::Access::Write
-            } else {
-                flow::Access::Read
-            };
-            return match source {
-                Some((place, through)) => self.access(expression.span, &place, through, access),
-                None => self.fresh_builtin_receiver_access(receiver, expression.span, access),
-            };
-        }
-        if self
-            .proof
-            .facts
-            .resolved_identity(expression.span)
-            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Variant)
-        {
-            for argument in arguments {
-                let CallArg::Positional(value) = argument else {
-                    return Err("source access needs positional enum payloads");
-                };
-                self.expression(value, false)?;
-            }
-            return Ok(());
-        }
-        let invocation = self
-            .proof
-            .graph
-            .invocations
-            .get(&expression.span)
-            .ok_or("source access method call has no checked invocation")?;
-        if invocation.receiver_owned {
-            self.expression(receiver, true)?;
-            return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
-        }
-        if invocation.receiver.is_none() {
-            if self.proof.facts.held_function_call_target(expression.span).is_some() {
-                self.expression(receiver, false)?;
-            }
-            return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
-        }
-        self.fresh_method_receiver(receiver, invocation)?;
-        self.invocation_arguments(expression.span, Some(receiver), invocation, arguments)
-    }
-
     /// Claim a builtin access over a computed receiver only when the graph ties it to that exact temporary or to a
     /// retained result loan produced by the checked inner invocation.
     fn fresh_builtin_receiver_access(
@@ -932,7 +830,11 @@ impl SourceAccesses<'_, '_> {
             return self.invocation_arguments(expression.span, None, invocation, arguments);
         }
         let carrier = super::super::builtins::carrier_constructor(self.proof.facts, callee).is_some();
-        let construction = self.proof.facts.constructor_field_binding(expression.span).is_some();
+        let construction = self
+            .proof
+            .facts
+            .body_ir_constructor_field_binding(expression.span)
+            .is_some();
         for argument in arguments {
             let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
                 return Err("source access needs fixed call arguments");

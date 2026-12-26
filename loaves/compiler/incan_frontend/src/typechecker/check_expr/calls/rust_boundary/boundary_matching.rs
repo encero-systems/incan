@@ -202,6 +202,9 @@ impl TypeChecker {
         }
         let display = Self::rust_display_without_lifetimes(rust_param_ty);
         let normalized = Self::compact_rust_display(&display);
+        if let Some(selected) = self.text_path_boundary_match(arg_ty, &display) {
+            return selected;
+        }
         if let Some((is_mut, inner)) = Self::rust_display_borrow_kind(display.as_str())
             && Self::rust_display_is_trait_object(inner)
         {
@@ -251,7 +254,7 @@ impl TypeChecker {
             {
                 return RustArgBoundaryMatch::Exact;
             }
-            if !is_mut && let Some(matched) = self.known_rust_referent_match(arg_ty, inner, &target_inner_ty) {
+            if !is_mut && let Some(matched) = self.known_rust_referent_match(arg_ty, &target_inner_ty) {
                 return matched;
             }
             if !is_mut && self.types_compatible(arg_ty, &target_inner_ty) {
@@ -303,33 +306,17 @@ impl TypeChecker {
         RustArgBoundaryMatch::NoMatch
     }
 
-    /// Match a builtin Incan value against a shared reference to a Rust type the checker knows: one of the
-    /// [`incan_lang::interop::TEXT_VIEW_REFERENTS`], or a Rust item with facts. Ordinary comparison admits any value
-    /// for an opaque Rust path, so without this a value of an unrelated type reached the build. Text satisfies a
-    /// text-view referent as a borrow that lowering takes with `AsRef`, as it satisfies `&str`; any other builtin value
-    /// is not the referent and is refused. `None` leaves the argument, and every non-builtin value, to the ordinary
-    /// matching.
+    /// Refuse a builtin value for a shared reference to a known native item. Text path adaptations have already
+    /// been selected by their registry before this general native comparison, which otherwise admits opaque paths.
     fn known_rust_referent_match(
         &self,
         arg_ty: &ResolvedType,
-        referent_display: &str,
         referent: &ResolvedType,
     ) -> Option<RustArgBoundaryMatch> {
         let ResolvedType::RustPath(path) = referent else {
             return None;
         };
         Self::incan_boundary_type_display(arg_ty)?;
-        let value = match arg_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            other => other,
-        };
-        if incan_lang::interop::rust_display_is_text_view_referent(&Self::compact_rust_display(referent_display)) {
-            return Some(if matches!(value, ResolvedType::Str | ResolvedType::FrozenStr) {
-                RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false })
-            } else {
-                RustArgBoundaryMatch::NoMatch
-            });
-        }
         self.lookup_rust_item_metadata_for_path(path)?;
         Some(RustArgBoundaryMatch::NoMatch)
     }
@@ -342,7 +329,7 @@ impl TypeChecker {
         };
         let referent = self.resolved_type_from_rust_display(inner);
         matches!(
-            self.known_rust_referent_match(arg_ty, inner, &referent),
+            self.known_rust_referent_match(arg_ty, &referent),
             Some(RustArgBoundaryMatch::NoMatch)
         )
         .then(|| Self::compact_rust_display(inner))
@@ -517,6 +504,13 @@ impl TypeChecker {
                 if !self.validate_rust_borrow_mutability(kind, arg_expr) {
                     return;
                 }
+                if kind == RustArgCoercionKind::TextPath
+                    && let Some(target) = incan_lang::interop::rust_text_path_target(
+                        &Self::rust_display_without_lifetimes(&param_display),
+                    )
+                {
+                    self.retain_text_path_argument(arg_expr, target);
+                }
                 self.type_info.rust.arg_coercions.insert(
                     arg_expr.span,
                     RustArgCoercionInfo {
@@ -528,17 +522,24 @@ impl TypeChecker {
             }
             RustArgBoundaryMatch::NoMatch => {
                 let wanted = self.diagnostic_rust_syntax(rust_type_display);
-                let given = self.diagnostic_type(arg_ty);
+                let path_target =
+                    incan_lang::interop::rust_text_path_target(&Self::rust_display_without_lifetimes(&param_display));
+                let given = if path_target.is_some() {
+                    self.type_info.checked_signature_type_name(arg_ty)
+                } else {
+                    self.diagnostic_type(arg_ty)
+                };
                 let mut error = errors::type_mismatch(&wanted, &given, arg_expr.span);
-                if let Some(referent) = self.refused_known_rust_referent(arg_ty, param_display.as_str()) {
+                if let Some(referent) = path_target
+                    .map(|target| target.path.to_owned())
+                    .or_else(|| self.refused_known_rust_referent(arg_ty, param_display.as_str()))
+                {
                     error = error.with_note(match parameter {
                         Some(name) => format!("The Rust parameter `{name}` takes `{wanted}`, and `{given}` is not one"),
                         None => format!("This Rust parameter takes `{wanted}`, and `{given}` is not one"),
                     });
-                    error = error.with_hint(if incan_lang::interop::rust_display_is_text_view_referent(&referent) {
-                        "Pass the path as text, which is borrowed as the Rust path with no copy: `str(...)` makes text \
-                         of a value"
-                            .to_owned()
+                    error = error.with_hint(if path_target.is_some() {
+                        "Pass text or a text-backed path value; use `str(...)` to make text of another value".to_owned()
                     } else {
                         format!("Pass a `{referent}` value, made with one of its Rust constructors")
                     });

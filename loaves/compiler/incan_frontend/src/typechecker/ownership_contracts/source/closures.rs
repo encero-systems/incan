@@ -95,8 +95,9 @@ impl Builder<'_> {
         Ok(captured.incoming)
     }
 
-    /// Evaluate a literal's captures for its invocation. Preserve exact alias captures for the deferred Body IR
-    /// frame, which can read the capture slots but cannot resolve aliases in the enclosing frame.
+    /// Evaluate a literal's captures for its invocation and retain its checked frame, including a capture-free
+    /// frame. Operation coverage uses this record to prove construction without executing the deferred body; Body IR
+    /// uses the same captures rather than resolving aliases again in the enclosing frame.
     pub(super) fn inline_closure_input(
         &mut self,
         closure: &Spanned<Expr>,
@@ -104,28 +105,45 @@ impl Builder<'_> {
     ) -> Result<RetainedResult, Unavailable> {
         let project_owned_captures = self.prospective;
         let captured = self.evaluate_closure_captures(closure, project_owned_captures, incoming)?;
-        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
-        if !self.bound_method_value(closure)
-            && captured
-                .identities
-                .iter()
-                .any(|identity| self.aliases.contains_key(identity))
-        {
-            self.graph.closures.insert(
-                closure.span,
-                ClosureCaptures {
-                    local: None,
-                    captures: captured.identities,
-                    loans: captured.loans,
-                    reads: captured.reads,
-                    snapshot_candidates: Vec::new(),
-                },
-            );
+        if !self.bound_method_value(closure) {
+            return Ok(self.record_inline_closure(closure, captured));
         }
         Ok(RetainedResult {
             incoming: captured.incoming,
-            loans,
+            loans: captured.loans.iter().map(|(_, loan)| *loan).collect(),
         })
+    }
+
+    /// A synchronous builtin callback keeps all of its checked captures until the operation completes, including an
+    /// empty environment. The record lets current-source replay authenticate the callback without running its body.
+    pub(super) fn builtin_callback_input(
+        &mut self,
+        closure: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let mut captured = self.evaluate_closure_captures(closure, false, incoming)?;
+        // The callback ends with its operation, so none of its loans is replaced by a snapshot.
+        captured.snapshot_candidates.clear();
+        Ok(self.record_inline_closure(closure, captured))
+    }
+
+    /// Move one evaluated environment into its call-bounded proof record, retaining each loan identity once.
+    fn record_inline_closure(&mut self, closure: &Spanned<Expr>, captured: EvaluatedCaptures) -> RetainedResult {
+        let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
+        self.graph.closures.insert(
+            closure.span,
+            ClosureCaptures {
+                local: None,
+                captures: captured.identities,
+                loans: captured.loans,
+                reads: captured.reads,
+                snapshot_candidates: captured.snapshot_candidates,
+            },
+        );
+        RetainedResult {
+            incoming: captured.incoming,
+            loans,
+        }
     }
 
     /// Validate the loans a returned closure actually retains. The checked Callable result can carry a closure

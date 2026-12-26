@@ -28,7 +28,7 @@ struct Signature<'a> {
     receiver_mode: Option<Receiver>,
 }
 
-/// The mode of a result that is one whole view type: the caller owns the value, and the value keeps its source.
+/// The mode of a view value or a declared lazy result: the caller owns the value, and the value keeps its source.
 fn owned_view_result(result: &ResolvedType) -> AccessMode<ResolvedType> {
     AccessMode {
         mode: ownership::OwnershipMode::Owned,
@@ -272,7 +272,7 @@ impl TypeChecker {
     ) -> Option<SourceSlot> {
         let borrowed: Vec<_> = bindings
             .iter()
-            .filter(|(_, argument)| self.type_holds_borrow(argument))
+            .filter(|(_, argument)| self.type_holds_borrow(argument) || super::source::holds_lazy_reader(argument))
             .map(|(binder, _)| binder.clone())
             .collect();
         if borrowed.is_empty() || self.type_holds_borrow(result) {
@@ -888,7 +888,8 @@ impl TypeChecker {
             &aliases,
             &mut contract,
         );
-        if self.direct_nominal_view_type(signature.result_type)
+        if (self.direct_nominal_view_type(signature.result_type)
+            || (signature.source.is_some() && signature.result_type.iterator_item_type().is_some()))
             && !contract.modes.iter().any(|mode| mode.component.parameter.is_none())
         {
             contract.modes.push(owned_view_result(signature.result_type));

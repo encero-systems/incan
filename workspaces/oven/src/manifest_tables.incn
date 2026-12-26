@@ -11,9 +11,12 @@ from manifest_fields import (
 )
 from manifest_dependencies import dependency_replacement, moved_dependencies
 from manifest_environments import validate_environment
+from workspace_version import shared_version
 
 
-pub def validate_workspace(root: Dict[str, TomlValue], manifest: str) -> Result[None, IntakeError]:
+pub def validate_workspace(
+    root: Dict[str, TomlValue], manifest: str,
+) -> Result[None, IntakeError]:
     """
     A `[workspace]` table, with the tables 0.5.1 accepted in it:
 
@@ -33,8 +36,9 @@ pub def validate_workspace(root: Dict[str, TomlValue], manifest: str) -> Result[
         return moved_dependencies(workspace["rust-dependencies"], field, "[workspace.dependencies]", manifest)
     if "rust-dev-dependencies" in workspace:
         return moved_test_dependencies(workspace["rust-dev-dependencies"], manifest)
-    keys = ["members", "default-members", "exclude", "dependencies", "envs", "policy", "sources"]
+    keys = ["members", "default-members", "exclude", "dependencies", "envs", "policy", "sources", "project"]
     allowed(workspace, keys, manifest, ["workspace"])?
+    _ = shared_version(root["workspace"], manifest)?
     # 1. Member directories.
     for key in ["members", "default-members", "exclude"]:
         if key in workspace:

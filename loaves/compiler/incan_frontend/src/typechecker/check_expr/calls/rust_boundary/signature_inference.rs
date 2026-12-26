@@ -217,7 +217,9 @@ impl TypeChecker {
             // normalizes those to source str/List, which would change a second inference pass to &String/&Vec.
             let target = if matches!(
                 coercion.kind,
-                RustArgCoercionKind::Builtin(_) | RustArgCoercionKind::Borrow { mutable: false }
+                RustArgCoercionKind::Builtin(_)
+                    | RustArgCoercionKind::Borrow { mutable: false }
+                    | RustArgCoercionKind::TextPath
             ) {
                 self.native_rust_signature_type(&coercion.rust_target_type, "")
             } else {

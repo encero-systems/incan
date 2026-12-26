@@ -7,7 +7,8 @@ use std::process::Command;
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_mir_plan_native::{CalleeKind, TerminatorKind};
 
-use super::{issue_fixture, prepare_frames};
+use super::source_check::check_fixture_with_loaves;
+use super::{issue_fixture, issue_fixture_archive, prepare_frames};
 use crate::adapter::CompilationSession;
 use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::adapter::compilation_session::NativePlacement;
@@ -516,14 +517,26 @@ fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(TYPED_SEQUENCES, "typed-sequences")
 }
 
+/// Describe executable source before checking so its Rust-only imports have the graph facts Oven selected.
+/// The descriptor is retained for native compilation, and the fixture directory owns all source and checked files.
+fn issue_program_fixture(directory: &Path, source: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let path = directory.join("lease.incn");
+    fs::write(&path, source)?;
+    let descriptor = describe_native_fixture(&path, "debug")?;
+    let unit = UnitDescription::parse(&descriptor, &path).map_err(|why| why.message)?;
+    let loaves = crate::adapter::fixture_prelude::from_unit(&unit)?;
+    let module = check_fixture_with_loaves(source, None, vec!["lease".into()], loaves)?;
+    issue_fixture_archive(directory, module)?;
+    fs::write(directory.join("unit.comic"), descriptor)?;
+    fs::create_dir(directory.join("native"))?;
+    Ok(())
+}
+
 /// Run a focused probe through two independent checked native program sessions.
 pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    issue_fixture(path, source)?;
-    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.comic"), descriptor)?;
-    fs::create_dir(path.join("native"))?;
+    issue_program_fixture(path, source)?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
     assert!(Command::new(&output).status()?.success());
@@ -534,10 +547,7 @@ pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(),
 fn failed_program_stderr(source: &str) -> Result<String, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
-    issue_fixture(path, source)?;
-    let descriptor = describe_native_fixture(&path.join("lease.incn"), "debug")?;
-    fs::write(path.join("unit.comic"), descriptor)?;
-    fs::create_dir(path.join("native"))?;
+    issue_program_fixture(path, source)?;
     compile_program(path)?;
     let output = Command::new(path.join(EXECUTABLE)).output()?;
     assert!(!output.status.success(), "the failing program succeeded");
@@ -711,6 +721,7 @@ def main() -> None:
     assert wrap_int(7, 0) == 7
 "#;
 
+/// Enums named only inside a generic frame close with each selected instantiation.
 #[test]
 fn a_generic_frame_closes_the_enums_only_it_names() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GENERIC_FRAME_ENUMS, "generic-frame-enums")

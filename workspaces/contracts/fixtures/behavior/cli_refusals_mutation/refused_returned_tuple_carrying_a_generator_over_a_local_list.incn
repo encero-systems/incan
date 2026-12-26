@@ -8,6 +8,6 @@ def build() -> tuple[Generator[int], int]:
 
 
 def main() -> None:
-    (g, count) = build()
+    g, count = build()
     println(count)
     println(g.collect())

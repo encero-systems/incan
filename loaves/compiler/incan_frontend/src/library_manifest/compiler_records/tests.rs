@@ -1209,3 +1209,53 @@ fn each_public_namespace_is_a_record_of_its_own() -> Result<(), String> {
     );
     Ok(())
 }
+
+const TWICE: &str = "pub def twice[T](_value: T, count: int) -> int:\n    return count * 2\n";
+// The same body under another parameter type: a signature edit.
+const TWICE_OF_TEXT: &str = "pub def twice[T](_value: T, count: str) -> int:\n    return 2\n";
+
+/// The digests of `source`'s records after its function records name `body` as the digest of the body consumers
+/// compile.
+fn digests_with_compiled_body(source: &str, body: u8) -> Result<FactDigests, String> {
+    let mut set = manifest(source, "0.1.0")?
+        .compiler_records(FIRST_FILE)
+        .map_err(|error| error.to_string())?;
+    for record in set
+        .records
+        .iter_mut()
+        .filter(|record| record.family == RecordFamily::Function)
+    {
+        let kind = internal_models_native::library_declaration_rows::LibraryDeclarationKind::Function;
+        let (identity, mut row) = internal_models_native::library_declaration_rows::decode_library_declaration_kind(
+            kind,
+            "twice",
+            &record.value,
+        )?;
+        row.body_digest = Some(vec![body; 32]);
+        let key = internal_models_native::library_declaration_rows::LibraryDeclarationKey { kind, identity };
+        record.value = internal_models_native::library_declaration_rows::encode_library_declaration(&key, row)?;
+    }
+    super::digests(&set.records).map_err(|error| error.to_string())
+}
+
+/// A generic function's body is an input to lowering the instances a consumer makes, not to the consumer's check: a
+/// new body keeps the semantic facts its consumers are checked against, and a signature edit changes them.
+#[test]
+fn a_compiled_body_digest_is_not_a_compile_fact() -> Result<(), String> {
+    let before = digests_with_compiled_body(TWICE, 1)?;
+    let after = digests_with_compiled_body(TWICE, 2)?;
+    assert_eq!(
+        before.semantic_facts, after.semantic_facts,
+        "the body digest is not a compile fact"
+    );
+    assert_ne!(
+        before.record_content, after.record_content,
+        "the record still binds the body it names"
+    );
+    let retyped = digests_with_compiled_body(TWICE_OF_TEXT, 1)?;
+    assert_ne!(
+        before.semantic_facts, retyped.semantic_facts,
+        "a signature edit is a compile fact"
+    );
+    Ok(())
+}

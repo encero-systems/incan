@@ -14,7 +14,7 @@ mod dominance;
 mod held_values;
 pub(in crate::typechecker) use held_values::HeldStore;
 mod lazy_escapes;
-pub(in crate::typechecker) use lazy_escapes::LazyEscape;
+pub(in crate::typechecker) use lazy_escapes::{LazyEscape, first_borrow};
 mod mutation;
 mod operations;
 mod validation;

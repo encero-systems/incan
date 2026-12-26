@@ -13,7 +13,9 @@
 //! - an `if` condition lowering folds to a constant runs only the branch it selects (`constant_boolean` in lowering's
 //!   statements): the literal `true` or `false`, a name that earlier statements of the same block bind to a literal
 //!   with nothing between that lowering would end the block at, and an `isinstance` test whose value the checker's
-//!   narrowing has already proved to be of the tested type (`lower_union_isinstance` folds it to `true`);
+//!   narrowing has already proved to be of the tested type (`lower_union_isinstance` folds it to `true`), or whose
+//!   union-typed name earlier `if` statements of the same block that returned for its other members leave with only the
+//!   tested type (Body IR's residual types);
 //! - a block ends at `return`, `break`, `continue`, `assert false` (lowered as a failure with no way on), a call whose
 //!   type is `Never`, an endless loop with no `break` out of it, and a branch or match whose every way on ends.
 //!
@@ -21,10 +23,10 @@
 //! lowering builds is refused here.
 
 use crate::ast::{
-    AssertKind, AssertStmt, CallArg, Condition, Expr, IfStmt, Literal, MatchBody, Span, Spanned, Statement,
+    AssertKind, AssertStmt, CallArg, Condition, Expr, IfStmt, Literal, MatchBody, Pattern, Span, Spanned, Statement,
 };
 use crate::diagnostics::CompileError;
-use crate::symbols::ResolvedType;
+use crate::symbols::{ResolvedType, UNION_TYPE_NAME};
 
 use super::TypeChecker;
 use super::helpers::is_trivial_body;
@@ -160,15 +162,62 @@ impl TypeChecker {
         match &unparenthesized(expr).node {
             Expr::Literal(Literal::Bool(flag)) => Some(*flag),
             Expr::Ident(name) => literal_binding(name, before),
-            Expr::Call(_, _, arguments) => {
-                let target = self.type_info.isinstance_target(unparenthesized(expr).span)?;
-                let Some(CallArg::Positional(value)) = arguments.first() else {
-                    return None;
+            Expr::Call(..) => {
+                let (value, target) = self.isinstance_test(expr)?;
+                let tested = match &value.node {
+                    Expr::Ident(name) => self.residual_type(name, before),
+                    _ => None,
                 };
-                (self.type_info.expr_type(value.span) == Some(&target.ty)).then_some(true)
+                let tested = tested.as_ref().or_else(|| self.type_info.expr_type(value.span))?;
+                (tested == target).then_some(true)
             }
             _ => None,
         }
+    }
+
+    /// The value and the checked target type of `condition` when it is an `isinstance` test.
+    fn isinstance_test<'a>(&'a self, condition: &'a Spanned<Expr>) -> Option<(&'a Spanned<Expr>, &'a ResolvedType)> {
+        let condition = unparenthesized(condition);
+        let Expr::Call(_, _, arguments) = &condition.node else {
+            return None;
+        };
+        let target = self.type_info.isinstance_target(condition.span)?;
+        let Some(CallArg::Positional(value)) = arguments.first() else {
+            return None;
+        };
+        Some((value, &target.ty))
+    }
+
+    /// The type lowering knows the union-typed name `name` to have after the statements `before` of its block, when an
+    /// `if` among them returned for one of its members (`retain_residual_types` in Body IR's representation facts).
+    ///
+    /// Each `if` with no `elif` or `else` whose condition is an `isinstance` test of `name` and whose body returns
+    /// removes the tested member, and a single remaining member is the type itself. An `if` that tests another name
+    /// leaves the residual as it is. Any other statement, or an `if` of another shape, may write the name or end the
+    /// straight-line path, so the residual starts again from the next such `if`.
+    fn residual_type(&self, name: &str, before: &[Spanned<Statement>]) -> Option<ResolvedType> {
+        let mut residual: Option<ResolvedType> = None;
+        for statement in before {
+            let Statement::If(branch) = &statement.node else {
+                residual = None;
+                continue;
+            };
+            let tested = match &branch.condition {
+                Condition::Expr(condition) => self.isinstance_test(condition),
+                Condition::Let { .. } => None,
+            };
+            let plain = !branch.with_context && branch.elif_branches.is_empty() && branch.else_body.is_none();
+            let Some((value, target)) = tested.filter(|_| plain && statements_return(&branch.then_body)) else {
+                residual = None;
+                continue;
+            };
+            if !matches!(&value.node, Expr::Ident(tested) if tested == name) {
+                continue;
+            }
+            let before_test = residual.as_ref().or_else(|| self.type_info.expr_type(value.span));
+            residual = before_test.and_then(|ty| without_member(ty, target));
+        }
+        residual
     }
 
     /// Whether no path through `block` reaches its end: it leaves (see [`block_leaves`]), or ends in a call that never
@@ -198,6 +247,63 @@ impl TypeChecker {
             _ => false,
         }
     }
+}
+
+/// `union` with the member `member` removed, or the one member that remains; `None` when `union` is no union that holds
+/// `member`, or when nothing remains.
+fn without_member(union: &ResolvedType, member: &ResolvedType) -> Option<ResolvedType> {
+    let members = union.union_members()?;
+    if !members.contains(member) {
+        return None;
+    }
+    let remaining: Vec<ResolvedType> = members.iter().filter(|kept| *kept != member).cloned().collect();
+    match remaining.as_slice() {
+        [] => None,
+        [only] => Some(only.clone()),
+        _ => Some(ResolvedType::Generic(UNION_TYPE_NAME.to_owned(), remaining)),
+    }
+}
+
+/// Whether normal execution surely returns before the end of `block`, as Body IR's `statements_return` proves it: a
+/// `return` reached before any `break` or `continue`, an `if` with an `else` whose branches all return, an `unsafe`
+/// region that returns, or a match with an unguarded wildcard or binding arm whose arms all return.
+fn statements_return(block: &[Spanned<Statement>]) -> bool {
+    for statement in block {
+        match &statement.node {
+            Statement::Return(_) => return true,
+            Statement::If(branch)
+                if !branch.with_context
+                    && branch.else_body.as_deref().is_some_and(statements_return)
+                    && statements_return(&branch.then_body)
+                    && branch.elif_branches.iter().all(|(_, body)| statements_return(body)) =>
+            {
+                return true;
+            }
+            Statement::Unsafe(region) if statements_return(&region.body) => return true,
+            Statement::Expr(expr) if match_returns(expr) => return true,
+            Statement::Break(_) | Statement::Continue => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `expr` is a match with an unguarded wildcard or binding arm whose block arms all return.
+fn match_returns(expr: &Spanned<Expr>) -> bool {
+    let Expr::Match(_, arms) = &expr.node else {
+        return false;
+    };
+    let catches_all = |pattern: &Pattern| {
+        matches!(
+            pattern,
+            Pattern::Wildcard | Pattern::Binding(_) | Pattern::MutBinding(_)
+        )
+    };
+    arms.iter()
+        .any(|arm| arm.node.guard.is_none() && catches_all(&arm.node.pattern.node))
+        && arms
+            .iter()
+            .all(|arm| matches!(&arm.node.body, MatchBody::Block(block) if statements_return(block)))
 }
 
 /// `expr` without the parentheses around it.

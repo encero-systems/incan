@@ -15,6 +15,10 @@ name a copied file by its place in that directory, the file a user opens and edi
 """
 
 from std.fs import Path
+from workspace_version import inherits_version
+from rust::std::string import String as RustString
+from rust::toml import Value as TomlDocumentValue, to_string as manifest_text
+from rust::toml::map import Map as TomlMap
 from git_pins import GitPins, LocalPin
 from git_store import GitStore
 from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
@@ -56,7 +60,8 @@ pub def admit_local(
             pins.pin_local(pin, "")
             return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
-        entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+        manifest = archive_manifest(snapshot, selection.intent.version)?
+        entries = loaf_archive_entries(directory, loaf_sources(selection)?, manifest)?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
@@ -66,7 +71,8 @@ pub def admit_local(
     # 3. A first admission, or one `oven update` asked for.
     if pins.runs_locked():
         return Err(not_pinned(name, directory))
-    entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+    manifest = archive_manifest(snapshot, selection.intent.version)?
+    entries = loaf_archive_entries(directory, loaf_sources(selection)?, manifest)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
     digest = store.admit(directory, name, entries, clock)?
     line = admission_line(name, directory, entries, digest)
@@ -90,7 +96,8 @@ pub def loaf_entries(directory: Path) -> Result[list[TarEntry], str]:
 pub def loaf_entries_from_snapshot(directory: Path, snapshot: ManifestSnapshot) -> Result[list[TarEntry], str]:
     """Use the authenticated manifest already read during selection to produce the admission archive."""
     selection = selection_of(directory, snapshot)?
-    return loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)
+    manifest = archive_manifest(snapshot, selection.intent.version)?
+    return loaf_archive_entries(directory, loaf_sources(selection)?, manifest)
 
 
 def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
@@ -164,3 +171,20 @@ pub def require_admitted_reads(project: Path, paths: list[str]) -> Result[None, 
             + "Use a relative path to a file selected by the Loaf's facets.",
         )
     return Ok(None)
+
+
+pub def archive_manifest(snapshot: ManifestSnapshot, version: str) -> Result[bytes, str]:
+    """Materialize an inherited identity before admission; a source archive must stand alone outside its workspace."""
+    if not intake_result(inherits_version(snapshot.parsed, snapshot.evidence.path))?:
+        return Ok(snapshot.evidence.raw_bytes)
+    # Publication owns this one editable value tree; decode from the existing parse rather than parsing the text again.
+    mut document: TomlMap[RustString, TomlDocumentValue] = TomlMap.new()
+    root = snapshot.parsed.as_table().map_err((error) => error.message())?
+    for key in root.keys():
+        value = snapshot.parsed.get_key[TomlDocumentValue](key).map_err((error) => error.message())?
+        _ = document.insert(RustString.from(key), value)
+    project = document.get_mut("project").ok_or("archive manifest has no project")?
+    fields = project.as_table_mut().ok_or("archive manifest project is not a table")?
+    _ = fields.insert(RustString.from("version"), TomlDocumentValue.String(version))
+    source = manifest_text(document).map_err((error) => str(error))?
+    return Ok(source.encode())

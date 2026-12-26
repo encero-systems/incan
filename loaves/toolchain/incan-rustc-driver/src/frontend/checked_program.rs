@@ -432,13 +432,16 @@ pub(super) fn check_collected_modules(
         test_layout,
     };
     let mut prior_body_evaluations = 0usize;
+    // Modules sent back to be checked because their stored namespace refused lowering's restore. After that check their
+    // namespace is fresh, so a second refusal for one of them is an internal error, never another round.
+    let mut rechecked_for_refusal = BTreeSet::new();
     let mut collected = collected.map(|sources| sources.bind_local_headers(rust));
     loop {
         let (attempt, warnings) =
             capture_warning_output(|| checked_attempt(&request, &graph_body_records, collected.take()));
         if !matches!(
             &attempt,
-            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..))
+            Ok(CheckedAttempt::Reopen(..) | CheckedAttempt::ReopenNamespaces(..) | CheckedAttempt::RestoreRefused(..))
         ) {
             for warning in warnings {
                 emit_warning_output(warning);
@@ -451,6 +454,24 @@ pub(super) fn check_collected_modules(
             }
             CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
+                graph_body_records.reopen_namespace_headers(sources)?;
+            }
+            CheckedAttempt::RestoreRefused(refused, body_evaluations) => {
+                if let Some((source, reason)) = refused
+                    .iter()
+                    .find(|(source, _)| rechecked_for_refusal.contains(*source))
+                {
+                    return Err(format!(
+                        "internal error: the namespace of {source} refused its restore again after its module was checked: {reason}"
+                    ));
+                }
+                for (source, reason) in &refused {
+                    tracing::debug!(target: "incan::invocation", module = %source, reason = %reason,
+                        "incan_driver::restored_namespace_checked_again");
+                }
+                prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
+                let sources = refused.into_keys().collect::<BTreeSet<_>>();
+                rechecked_for_refusal.extend(sources.iter().cloned());
                 graph_body_records.reopen_namespace_headers(sources)?;
             }
             CheckedAttempt::Reopen(changes, current, body_evaluations) => {

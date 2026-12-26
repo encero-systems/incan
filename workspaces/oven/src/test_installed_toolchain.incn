@@ -7,6 +7,7 @@ from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
+from std import toml
 from archive_graph_refresh import RefreshedGraph
 from archive_decompression import plain_archive
 from bakery_views import FILE_VIEW_SUFFIX
@@ -54,6 +55,24 @@ pub def test_a_pack_stages_the_standard_sources_local_dependency_closure() -> Re
     assert stage.joinpath("stdlib/data/../../kernel/support/loaf.toml").is_file()
     assert stage.joinpath("kernel/support/../leaf/loaf.toml").is_file()
     assert not stage.joinpath("kernel/other").exists()
+    # Inherited standard and support identities leave the workspace as literal versions, without changing originals.
+    workspace = scratch.path().joinpath("loaf.toml")
+    write(workspace, "[workspace]\nmembers=['loaves/standard-sources/data', 'loaves/kernel/support']\n"
+        + "[workspace.project]\nversion='2.0.0'\n")?
+    inherited = standard.replace("version='1.0.0'", "version={workspace=true}")
+    write(root.joinpath("loaf.toml"), inherited + "support={loaf='support',path='../../kernel/support'}\n")?
+    shared_support = support.replace("version='1.0.0'", "version={workspace=true}")
+    write(source.joinpath("kernel/support/loaf.toml"), shared_support + "leaf={path='../leaf'}\n")?
+    inherited_stage = scratch.path().joinpath("inherited-stage")
+    stage_standard_source_closure(inherited_stage, stdlib, [root], ManifestReader())?
+    for member in ["stdlib/data", "kernel/support"]:
+        packed = inherited_stage.joinpath(member).joinpath("loaf.toml")
+        assert not packed.is_symlink(), "an inherited staged manifest still points at workspace source"
+        parsed = toml.parse(read(packed)?).map_err((error) => error.message())?
+        assert parsed.get[str]("project.version").map_err((error) => error.message())? == "2.0.0"
+    assert inherited_stage.joinpath("kernel/leaf/loaf.toml").is_symlink()
+    assert "version={workspace=true}" in read(root.joinpath("loaf.toml"))?
+
     return Ok(None)
 
 

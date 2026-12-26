@@ -1,0 +1,22 @@
+"""Declarations reached through a module-qualified constructor in an explicit ownership body."""
+
+
+pub model Count:
+    """Keep one constructed scalar."""
+
+    pub value: int
+
+
+pub type Label = newtype str:
+    """Keep a constructed text value."""
+
+
+pub model Fault:
+    """Keep a source producer's failure payload."""
+
+    pub message: str
+
+
+pub def available(selected: Count, key: str) -> Result[bool, Fault]:
+    """Produce an ordinary result for a caller with a live local borrow."""
+    return Ok(selected.value > 0 and key == "a")

@@ -23,8 +23,8 @@ use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::borrow::Cow;
 
 use internal_models_native::library_declaration_rows::{
-    LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
-    library_declaration_hash, library_declaration_hash_with_projection,
+    LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration_kind,
+    encode_library_declaration, library_declaration_hash, library_declaration_hash_with_projection,
 };
 use internal_models_native::library_documentation::{
     LibraryDocumentation, encode_library_documentation, library_documentation_hash,
@@ -1014,7 +1014,28 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
     Ok([key, family.model_description_hash(), sha256_hex(value)])
 }
 
-/// The record-content and semantic facts digests of the library's complete set.
+/// The declaration as a consumer's check reads it, without the digest of a body the consumer compiles. A generic
+/// owner is checked once, against its own binders, and each instance is closed later by lowering; so the body is an
+/// input to lowering the instances a consumer makes, and never to a check.
+/// The record keeps the digest, and the record-content digest still binds it.
+fn checked_declaration<'v>(
+    kind: LibraryDeclarationKind,
+    key: &str,
+    value: &'v [u8],
+) -> Result<Cow<'v, [u8]>, LibraryManifestError> {
+    let (identity, mut row) = decode_library_declaration_kind(kind, key, value).map_err(LibraryManifestError::Parse)?;
+    if row.body_digest.take().is_none() {
+        return Ok(Cow::Borrowed(value));
+    }
+    encode_library_declaration(&LibraryDeclarationKey { kind, identity }, row)
+        .map(Cow::Owned)
+        .map_err(LibraryManifestError::Parse)
+}
+
+/// The record-content and semantic facts digests of the library's complete set. The semantic facts leave out the digest
+/// of a body consumers compile (`checked_declaration`): a consumer's check reads a generic declaration's signature and
+/// bounds only. Lowering reads the body itself, from the executable range the record-content digest binds, so an edited
+/// body reaches the instances a consumer lowers without checking the consumer again.
 fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestError> {
     let mut content = Vec::with_capacity(records.len());
     let mut semantic = Vec::new();
@@ -1038,10 +1059,11 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
         }
         if let Some(kind) = LibraryDeclarationKind::from_name(record.family.as_str()) {
             let key = record.key();
+            let checked = checked_declaration(kind, &key, &record.value)?;
             let (schema, hash) = library_declaration_hash_with_projection(
                 kind,
                 &key,
-                &record.value,
+                &checked,
                 true,
                 Some(super::root_signature::canonical_record),
             )

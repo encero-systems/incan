@@ -437,9 +437,20 @@ impl CheckedInputBody<'_> {
         execution: &[usize],
         seen: &mut SourceCoverage,
     ) -> Result<(), &'static str> {
-        if let Some(receiver) = super::super::builtins::builtin_str_encode_receiver(self.facts, expression) {
-            self.visit_operation_expression(receiver, parameters, execution, seen)?;
-            return self.require_operation(expression.span, &[receiver], parameters, execution, seen);
+        if super::super::builtin_calls::projected_constructor(self.facts, expression.span) {
+            return self.visit_call_operation(expression, receiver, arguments, parameters, execution, seen);
+        }
+        if super::super::builtin_calls::selects_inputs(self.facts, expression) {
+            let mut operands = Vec::new();
+            for (input, operand) in
+                super::super::builtin_calls::inputs(self.facts, receiver, arguments, expression.span).enumerate()
+            {
+                self.visit_operation_expression(operand, parameters, execution, seen)?;
+                if !super::super::builtin_calls::takes_value(self.facts, expression.span, input) {
+                    operands.push(operand);
+                }
+            }
+            return self.require_operation(expression.span, &operands, parameters, execution, seen);
         }
         self.visit_operation_expression(receiver, parameters, execution, seen)?;
         let retained = super::super::builtins::retained_iterator_method(self.facts, expression.span).is_some();

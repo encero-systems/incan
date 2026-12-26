@@ -32,7 +32,9 @@ mod held_values;
 mod matches;
 mod observers;
 mod operations;
+mod reader_returns;
 mod retained_results;
+pub(super) use retained_results::holds_lazy_reader;
 mod returned_payloads;
 mod static_readers;
 mod stores;
@@ -969,53 +971,8 @@ impl<'a> Builder<'a> {
         if let Some(receiver) = super::builtins::byte_slice_view(&self.checker.type_info, expression) {
             return self.expression(receiver, incoming, false);
         }
-        if let Some(receiver) = super::builtins::builtin_str_encode_receiver(&self.checker.type_info, expression) {
-            let incoming = self.expression(receiver, incoming, false)?;
-            let (incoming, dependency) = self.retain_operation_operand(receiver, incoming)?;
-            return self.finish_operation(expression.span, dependency.into_iter().collect(), incoming);
-        }
-        if let Some(operation) = self.checker.type_info.resolved_builtin_method_call(expression.span) {
-            let observes = super::builtins::observes_inputs(operation, arguments);
-            let carrier = super::builtins::extracts_carrier_payload(operation)
-                || (super::builtins::transforms_result(operation)
-                    && (self.prospective
-                        || operation
-                            != incan_lang::lang::builtins::BuiltinMethodId::Result(
-                                incan_lang::lang::surface::result_methods::ResultMethodId::MapErr,
-                            )));
-            if observes || carrier {
-                if !self.prospective {
-                    self.require_source_profile(Unavailable {
-                        span: expression.span,
-                        reason: "call has no selected explicit input access facts".into(),
-                    })?;
-                }
-                if observes {
-                    return self.builtin_method_read(receiver, arguments, expression.span, incoming);
-                }
-                return self.builtin_carrier_operation(receiver, arguments, expression.span, incoming);
-            }
-            if operation
-                == incan_lang::lang::builtins::BuiltinMethodId::Dict(
-                    incan_lang::lang::surface::dict_methods::DictMethodId::Get,
-                )
-                && let [CallArg::Positional(key), CallArg::Positional(default)] = arguments
-                && (self.prospective
-                    || !self
-                        .checker
-                        .type_info
-                        .protocols
-                        .explicit_input_calls
-                        .contains_key(&expression.span))
-            {
-                if !self.prospective {
-                    self.require_source_profile(Unavailable {
-                        span: expression.span,
-                        reason: "call has no selected explicit input access facts".into(),
-                    })?;
-                }
-                return self.builtin_defaulted_lookup(receiver, key, default, expression.span, incoming);
-            }
+        if super::builtin_calls::selects_inputs(&self.checker.type_info, expression) {
+            return self.builtin_selected_call(receiver, arguments, expression.span, incoming);
         }
         self.checked_place_method(receiver, arguments, expression.span, incoming)
     }
@@ -1052,23 +1009,6 @@ impl<'a> Builder<'a> {
             Some(writes) => self.builtin_place_method(receiver, writes, arguments, span, incoming),
             None if self.uses_ordinary_iteration_access(span) => {
                 self.ordinary_iteration_call(Some(receiver), arguments, incoming)
-            }
-            None if self.checker.type_info.resolved_builtin_method_call(span)
-                == Some(incan_lang::lang::builtins::BuiltinMethodId::Dict(
-                    incan_lang::lang::surface::dict_methods::DictMethodId::Insert,
-                ))
-                && !self
-                    .checker
-                    .type_info
-                    .protocols
-                    .explicit_input_calls
-                    .contains_key(&span) =>
-            {
-                self.require_source_profile(Unavailable {
-                    span,
-                    reason: "call has no selected explicit input access facts".into(),
-                })?;
-                self.builtin_place_method(receiver, true, arguments, span, incoming)
             }
             None => self.apply_call(Some(receiver), arguments, span, incoming),
         }

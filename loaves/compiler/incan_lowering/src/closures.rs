@@ -387,9 +387,12 @@ pub fn exclusive_capture(ty: &PlanType) -> bool {
         || crate::explicit_arguments::reference_contract(ty).is_ok_and(|(_, exclusive)| exclusive)
 }
 
-/// Identify capture fields that borrow storage retained outside a reusable closure's environment.
+/// Identify capture fields that borrow storage retained outside a reusable closure's environment. The lent list
+/// carrier still borrows its checked source even though its erased native representation is a raw slice pointer.
+/// Classifying it here selects the existing thread-local step ABI instead of promising Send/Sync for that pointer.
 pub fn borrowed_capture(ty: &PlanType) -> bool {
     reference_capture(ty)
+        || crate::lent_lists::lent_list_element(ty).is_some()
         || exclusive_capture(ty)
         || matches!(ty, PlanType::BorrowingClosureOnce(_))
         || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))

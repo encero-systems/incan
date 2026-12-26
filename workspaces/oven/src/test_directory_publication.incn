@@ -1,0 +1,32 @@
+"""A public view publication replaces complete trees and restores the old view after a failed placement."""
+
+from rust::std::process import id
+from files import read, write
+from scratch import scratch_directory
+from view_directory import replace_view_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_directory_publication_preserves_complete_trees() -> Result[None, str]:
+    """
+    1. Publish an absent view and replace it with a complete second tree under its normal view lock.
+    2. Restore the second tree when the next swap has no stage to publish.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    view = root.joinpath("view")
+    staged = root.joinpath("staged")
+    io_result(staged.mkdir(true, false))?
+    write(staged.joinpath("member"), "first")?
+    # 1. Readers see a complete tree at each publication.
+    replace_view_directory(staged, view)?
+    assert read(view.joinpath("member"))? == "first"
+    io_result(staged.mkdir(false, false))?
+    write(staged.joinpath("member"), "second")?
+    replace_view_directory(staged, view)?
+    assert read(view.joinpath("member"))? == "second"
+    # 2. A missing replacement rolls the retired view back into place.
+    assert replace_view_directory(staged, view).is_err()
+    assert read(view.joinpath("member"))? == "second"
+    assert not root.joinpath(f"view.retired-{id()}").exists()
+    return Ok(None)

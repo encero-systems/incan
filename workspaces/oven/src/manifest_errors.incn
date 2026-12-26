@@ -34,6 +34,8 @@ pub model IntakeError with Error:
     pub field: list[str]
     pub location: Option[TomlLocation]
     pub detail: str
+    # Ancestor lookups that a shared manifest value depends on, including absent candidates.
+    pub inputs: list[str] = []
 
     def message(self) -> str:
         """Render the manifest, literal key segments, category and refusal detail."""
@@ -54,4 +56,12 @@ pub model IntakeError with Error:
             field=self.field,
             detail=self.detail,
             location=location,
+            inputs=self.inputs,
+        )
+
+    pub def with_inputs(self, inputs: list[str]) -> Self:
+        """Retain dependency evidence even when a shared declaration is invalid and intake cannot produce intent."""
+        return IntakeError(
+            kind=self.kind, manifest=self.manifest, field=self.field, location=self.location,
+            detail=self.detail, inputs=inputs,
         )

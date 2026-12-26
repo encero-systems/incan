@@ -598,6 +598,14 @@ impl TypeChecker {
                 span,
             )),
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Function(info)) => {
+                if let Some(error) = self
+                    .type_info
+                    .resolved_identity(span)
+                    .and_then(|identity| self.erased_reader_source_error(identity, &info.return_type, span))
+                {
+                    self.errors.push(error);
+                    return Some(ResolvedType::Unknown);
+                }
                 if self.decorator_callable_span == Some(span) {
                     self.decorator_callable_type_params = info.type_params.clone();
                     self.decorator_callable_result_dependency = info.result_dependency;

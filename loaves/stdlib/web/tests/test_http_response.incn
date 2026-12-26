@@ -7,14 +7,15 @@ from rust::std::sync import Arc
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from rust::std::vec import Vec
-from loaf.http import get
+from loaf.http import HttpError, HttpResponse, get
+from std.runtime import CapabilityDenied
 
 
 type Listener = rusttype Arc[TcpListener] with Send
 
 
-def keep_open(listener: Listener) -> Result[None, str]:
-    """Write a complete reply, then require the client to close the connection first."""
+def keep_open(listener: Listener, body: bytes) -> Result[None, str]:
+    """Send the supplied body, then keep the peer open until completion or the client deadline closes it."""
     address = listener.local_addr().map_err((error) => str(error))?
     request = f"GET /status HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\r\n".encode()
     for _ in range(500):
@@ -22,13 +23,14 @@ def keep_open(listener: Listener) -> Result[None, str]:
             Ok(connection) =>
                 mut stream, _peer = connection
                 _ = stream.set_nonblocking(false).map_err((error) => str(error))?
-                _ = stream.set_read_timeout(Some(Duration.from_secs(2))).map_err((error) => str(error))?
+                _ = stream.set_read_timeout(Some(Duration.from_secs(12))).map_err((error) => str(error))?
+                _ = stream.set_write_timeout(Some(Duration.from_secs(2))).map_err((error) => str(error))?
                 mut buffer: Vec[u8] = Vec.new()
                 buffer.resize(len(request).saturating_resize[usize](), 0u8)
                 _ = stream.read_exact(buffer.as_mut_slice()).map_err((error) => str(error))?
                 assert buffer == request
                 _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r").map_err((error) => str(error))?
-                _ = stream.write_all(b"\nowned").map_err((error) => str(error))?
+                _ = stream.write_all(b"\n" + body).map_err((error) => str(error))?
                 count = stream.read(buffer.as_mut_slice()).map_err((error) => str(error))?
                 if count != 0:
                     return Err("client sent more bytes after the response")
@@ -40,19 +42,25 @@ def keep_open(listener: Listener) -> Result[None, str]:
     return Err("no client connected")
 
 
-def test_fixed_length_response_finishes_before_peer_eof() -> Result[None, str]:
-    """Complete a fixed-length reply while its peer is still waiting for the client to close."""
-    listener: Listener = Arc.new(TcpListener.bind("127.0.0.1:0").map_err((error) => str(error))?)
-    _ = listener.set_nonblocking(true).map_err((error) => str(error))?
-    address = listener.local_addr().map_err((error) => str(error))?
-    worker = spawn(() => keep_open(listener))
-    response = get(f"http://{address}/status")
-    match worker.join():
-        Ok(served) => served?
-        Err(_) => return Err("loopback server did not finish")
-    match response:
-        Ok(value) =>
-            assert value.status == 200
-            assert value.body == b"owned"
-        Err(_) => return Err("client did not return the complete response")
+def test_fixed_length_response_obeys_exchange_deadline() -> Result[None, str]:
+    """Return a complete body before peer EOF, and the exact deadline detail when its final bytes never arrive."""
+    for body in [b"owned", b"own"]:
+        listener: Listener = Arc.new(TcpListener.bind("127.0.0.1:0").map_err((error) => str(error))?)
+        _ = listener.set_nonblocking(true).map_err((error) => str(error))?
+        address = listener.local_addr().map_err((error) => str(error))?
+        worker = spawn(() => keep_open(listener, body))
+        response: Result[HttpResponse, Union[HttpError, CapabilityDenied]] = get(f"http://{address}/status")
+        match worker.join():
+            Ok(served) => served?
+            Err(_) => return Err("loopback server did not finish")
+        match response:
+            Ok(value) =>
+                assert body == b"owned"
+                assert value.status == 200
+                assert value.body == body
+            Err(error) =>
+                assert body == b"own"
+                match error:
+                    HttpError(failure) => assert failure.detail == "HTTP request deadline elapsed"
+                    _ => return Err("loopback request was denied")
     return Ok(None)

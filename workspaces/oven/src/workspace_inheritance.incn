@@ -45,8 +45,12 @@ pub def inherited(alias: str, manifest: str, entry: list[str]) -> Result[Inherit
             root_manifest = root_directory.joinpath("loaf.toml").0
             # 2. Membership.
             below = relative(member.0, root_directory.0)
-            if below != "." and below not in members(workspace, root_manifest)?:
-                detail = f"`{alias}` inherits from the workspace at {root_manifest}, which does not list `{below}` in members"
+            membership = workspace_members(root_directory, workspace, root_manifest)?
+            if not membership.holds(member):
+                detail = (
+                    f"`{alias}` inherits from the workspace at {root_manifest}, which does not include `{below}` "
+                    + "as a member; list it without an exclude or declare the dependency locally"
+                )
                 return Err(refused(manifest, field, IntakeErrorKind.Invalid, detail))
             match shared_entry(workspace, alias, root_manifest)?:
                 None =>
@@ -77,8 +81,9 @@ pub def workspace_envs(manifest: str) -> Result[Dict[str, TomlValue], IntakeErro
         Some(root) =>
             root_directory, workspace = root
             root_manifest = root_directory.joinpath("loaf.toml").0
-            below = relative(member.0, root_directory.0)
-            if (below != "." and below not in members(workspace, root_manifest)?) or "envs" not in workspace:
+            if "envs" not in workspace:
+                return Ok(fragments)
+            if not workspace_members(root_directory, workspace, root_manifest)?.holds(member):
                 return Ok(fragments)
             envs = table(workspace["envs"], root_manifest, ["workspace", "envs"])?
             for name in sorted([name for name in envs.keys()]):
@@ -151,13 +156,16 @@ pub def stands_alone(source: Path, directory: Path) -> bool:
     workspace = match table(root["workspace"], directory.joinpath("loaf.toml").0, ["workspace"]):
         Ok(found) => found
         Err(_) => return false
-    patterns = match members(workspace, directory.joinpath("loaf.toml").0):
+    membership = match workspace_members(directory, workspace, directory.joinpath("loaf.toml").0):
         Ok(found) => found
         Err(_) => return false
     below = relative(absolute.0, directory.0).split("/")
-    for pattern in patterns:
-        if within_member(below, pattern.split("/")):
-            return false
+    for pattern in membership.patterns:
+        parts = pattern.split("/")
+        if within_member(below, parts):
+            owner = directory.joinpath("/".join(below[:len(parts)]))
+            if membership.holds(owner):
+                return false
     return true
 
 
@@ -176,6 +184,7 @@ pub model WorkspaceMembers:
 
     pub root: Path
     pub patterns: list[str]
+    pub excluded: list[str] = []
 
     pub def holds(self, directory: Path) -> bool:
         """
@@ -190,11 +199,31 @@ pub model WorkspaceMembers:
         if segments[0] != "..":
             for pattern in self.patterns:
                 if names_member(segments, pattern.split("/")):
-                    return true
+                    return not excluded_member(self.root, directory, segments, self.excluded)
         for pattern in self.patterns:
             if linked_member(self.root, directory, pattern.split("/")):
-                return true
+                return not excluded_member(self.root, directory, segments, self.excluded)
         return false
+
+
+pub def workspace_members(
+    directory: Path, workspace: Dict[str, TomlValue], manifest: str,
+) -> Result[WorkspaceMembers, IntakeError]:
+    """The one normalized membership predicate used by inheritance, discovery and local source admission."""
+    return Ok(WorkspaceMembers(
+        root=directory,
+        patterns=member_patterns(workspace, manifest)?,
+        excluded=member_patterns(workspace, manifest, "exclude")?,
+    ))
+
+
+def excluded_member(root: Path, directory: Path, segments: list[str], patterns: list[str]) -> bool:
+    """Apply exclusions to the same lexical or linked member spelling that granted membership."""
+    for pattern in patterns:
+        parts = pattern.split("/")
+        if names_member(segments, parts) or linked_member(root, directory, parts):
+            return true
+    return false
 
 
 def linked_member(root: Path, directory: Path, pattern: list[str]) -> bool:
@@ -241,8 +270,7 @@ pub def root_members(root: Path) -> Result[Option[WorkspaceMembers], IntakeError
         None => return Ok(None)
         Some(found) =>
             directory, workspace = found
-            patterns = members(workspace, directory.joinpath("loaf.toml").0)?
-            members_of = WorkspaceMembers(root=directory, patterns=patterns)
+            members_of = workspace_members(directory, workspace, directory.joinpath("loaf.toml").0)?
             if members_of.holds(root):
                 return Ok(Some(members_of))
             return Ok(None)
@@ -270,11 +298,13 @@ def shared_entry(
     return Ok(None)
 
 
-def members(workspace: Dict[str, TomlValue], root_manifest: str) -> Result[list[str], IntakeError]:
-    """The workspace's member directories, normalized as `relative` spells them."""
-    if "members" not in workspace:
+pub def member_patterns(
+    workspace: Dict[str, TomlValue], root_manifest: str, key: str = "members",
+) -> Result[list[str], IntakeError]:
+    """Normalize declared member or exclusion patterns with the same root-relative spelling used for lookup."""
+    if key not in workspace:
         return Ok([])
-    listed = string_list(workspace["members"], root_manifest, ["workspace", "members"])?
+    listed = string_list(workspace[key], root_manifest, ["workspace", key])?
     mut found: list[str] = []
     for member in listed:
         # Below the root, every member has a spelling.

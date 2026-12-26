@@ -8,9 +8,7 @@ use crate::native_declarations::{
 };
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitKind;
-use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
 use incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames;
-use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 use incan_lowering::{
     AuthoredModule, BodyCustody, BodyReaders, CheckedDeclarationAttempt, CheckedExecutableIdentity, ClosureConstructor,
     NamespaceBodyDemand, NamespaceExecutableSource, NativeBodies, NativeFrameStores, PlanAdmissions,
@@ -63,6 +61,10 @@ mod lent_reads;
 
 #[path = "active_plan_checked_test_helpers.rs"]
 mod test_helpers;
+
+#[path = "active_plan_checked_source_check.rs"]
+mod source_check;
+use source_check::{check_fixture, check_fixture_for, check_fixture_in};
 
 #[path = "active_plan_checked_library_layouts.rs"]
 mod library_layouts;
@@ -230,53 +232,6 @@ fn cursor_element(leaf: &ListLeaf, depth: i64) -> PlanType {
     }
 }
 
-/// Produce the fixture's single checked namespace before either executable reader starts.
-fn check_fixture(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    check_fixture_for(source, None)
-}
-
-/// Check a fixture under the selected authored package when it publishes a library.
-fn check_fixture_for(source: &str, library: Option<&str>) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    check_fixture_in(source, library, vec!["lease".into()])
-}
-
-/// Check a synthetic authored source in the canonical module that owns its declared runtime carrier.
-fn check_fixture_in(
-    source: &str,
-    library: Option<&str>,
-    owner: Vec<String>,
-) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
-    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let parsed = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-    let mut checker = TypeChecker::new();
-    let loaves = super::super::fixture_prelude::selected()?;
-    checker.set_loaves(loaves.clone());
-    checker.set_current_module_path(Some(owner.clone()));
-    checker.set_current_package_identity(library.map(str::to_owned));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
-    let providers = ProviderOperationCatalog::new();
-    let mut module = build_body_ir_module(
-        &parsed,
-        &owner,
-        checker.type_info(),
-        &BodyIrContext {
-            modules: ContextModules::default(),
-            provider_operations: &providers,
-            registry_package: None,
-            library_package: library,
-            include_inline_tests: false,
-            stored_callable_contracts: None,
-        },
-    );
-    module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
-        [&parsed],
-        &loaves,
-        &std::collections::BTreeSet::new(),
-    )
-    .ok_or("unsupported fixture string conversion contract identity")?;
-    Ok(module)
-}
-
 /// Admit the bodies of a fixture's module as its unit does, before `layouts` leave the fixture. The fixture publishes
 /// no Loaf, so its custody is lowering's unless it prepares the same layouts twice.
 fn admit_fixture(
@@ -308,9 +263,14 @@ fn issue_fixture_module(
     source: &str,
     module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::write(directory.join("lease.incn"), source)?;
+    issue_fixture_archive(directory, module)
+}
+
+/// Stage a fixture's checked module and nominal frames after its source has been written once.
+fn issue_fixture_archive(directory: &Path, module: BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
     let nominal = encode_nominal_frames(&namespace_nominal_frames(&module), None)?;
     let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
-    std::fs::write(directory.join("lease.incn"), source)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;
     Ok(())
 }

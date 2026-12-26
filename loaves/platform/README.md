@@ -32,6 +32,10 @@ incan_platform = { path = "../../loaves/platform" }
 from pub::incan_platform.ipc import Connection, dial, listen
 ```
 
+## Children that end with their starter
+
+A started child, alone or in a process group, outlives a starter that is ended from outside. Where it must not, start it on Windows with `ProcessGroup::spawn` of the native facet and call `end_with_owner` on the group: every process of the group then ends when the group is dropped or its owner ends, however it ends, and whether or not an interrupt reached the child. Keep the group until the child has been waited for. Linux and macOS have no such group.
+
 ## Store substrate
 
 `incan_platform.store` owns the storage mechanism: canonical segment and manifest bytes, mapped reads, immutable payload files, snapshot and transaction state, claim and lease publication, collection primitives and repair. New unmanaged stores use `incan.segment-store/4`. Managed stores use `incan.segment-store/5`. A managed store pairs its typed Crumb manifest with a durable reference graph. Each view's history summary addresses an independent revision index. Exact reader registrations group by immutable backing so an unchanged view keeps the same physical reference across manifest generations. An unmanaged store without history writes `incan.segment-manifest/3`. The reader also opens legacy line-oriented managed manifests and positional release records.
@@ -57,3 +61,9 @@ Oven retains separate file-read, JSON-decode, parse and hash spans: the phases m
 When canonical and JEC exports are requested together, Oven completes the operation once and projects that same span into both formats, preserving identical end timestamps and byte counts. The canonical-only configuration uses the retained fixed-key emitter.
 
 `trace.WorkObserver` carries optional start and finish function pointers supplied together by the caller. Its empty default touches no clock or sink. The caller owns destination selection, compatibility exports and flushing, and configures the observer before store work begins. The store reports its six publication operations through this observer without importing Oven. Oven supplies its existing JEC adapter at process entry, preserving both canonical and legacy work channels.
+
+## Process starts and directory moves
+
+`children.spawn_detached(command: BorrowedMut[Command], errors: Option[str]) -> Result[Child, Error]` starts a service with null input and output and apart from the starter's console interrupts. The returned child is retained or waited on by its caller. On Unix the service leads its own process group with an empty signal mask. On Windows it has no console connection to its starter, survives Ctrl+C, Ctrl+Break and console close, and remains in any enclosing job; a job that ends its members still ends the service. `errors` optionally names a private initial error file on Windows; Unix ignores it.
+
+`directory_moves.rename_directory(staged: str, destination: str) -> Result[None, str]` renames a complete directory. On Windows a held file in the source folder is waited for through `held_files::when_free`, with its existing two-second bound; exhaustion reports that a program holds a file and names both folders. Permanent permission errors and other failures are returned. Unix performs one rename without a clock read or wait. The operation does not replace a nonempty destination folder or change any file contents.

@@ -63,6 +63,14 @@ impl Builder<'_> {
                 .ok_or_else(unavailable)?,
         };
         if stored.is_empty() {
+            if self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+                super::super::retained_results::holds_lazy_reader(ty) && !self.checker.type_holds_borrow(ty)
+            }) {
+                return Ok(RetainedResult {
+                    incoming,
+                    loans: Vec::new(),
+                });
+            }
             return Err(unavailable());
         }
         let mut loans = Vec::with_capacity(stored.len());

@@ -8,7 +8,7 @@ The accepted root tables are `project`, `dependencies`, `build`, `incan`, `rust`
 
 ## `[project]`
 
-`name` and `version` are required nonempty strings. Accepted metadata fields are `description`, `authors`, `maintainers`, `license`, `license-files`, `readme`, `homepage`, `repository`, `documentation`, `issues`, `keywords`, `classifiers`, `requires-incan` and `private`. `requires-incan` is a version requirement that the active toolchain must satisfy before `run`, `build`, `test`, `lint`, `oven check`, `oven lock`, `oven add`, `oven dependency` and `oven update` compile, run or lock anything; a toolchain it excludes is refused with `COMMAND refused: REASON`, exit `1`. `incan check` does not enforce it, and neither does `incan run --direct`. A prerelease toolchain satisfies it by its release version: `0.6.0-dev.8` meets `>=0.5` and misses `>=0.5.0,<0.6.0`, as `0.6.0` does, unless the requirement names a prerelease of that release, such as `>=0.6.0-dev.5`.
+`name` is a required nonempty string. `version` is a required nonempty string or the workspace opt-in `version = { workspace = true }`. An opting member takes the root’s `[workspace.project].version` as its version for intake, locks, Rust’s `CARGO_PKG_VERSION`, inspection and publication. A member that writes a string keeps its own version. Published and admitted members carry the resolved version as a string and stand alone outside the workspace. Accepted metadata fields are `description`, `authors`, `maintainers`, `license`, `license-files`, `readme`, `homepage`, `repository`, `documentation`, `issues`, `keywords`, `classifiers`, `requires-incan` and `private`. `requires-incan` is a version requirement that the active toolchain must satisfy before `run`, `build`, `test`, `lint`, `oven check`, `oven lock`, `oven add`, `oven dependency` and `oven update` compile, run or lock anything; a toolchain it excludes is refused with `COMMAND refused: REASON`, exit `1`. `incan check` does not enforce it, and neither does `incan run --direct`. A prerelease toolchain satisfies it by its release version: `0.6.0-dev.8` meets `>=0.5` and misses `>=0.5.0,<0.6.0`, as `0.6.0` does, unless the requirement names a prerelease of that release, such as `>=0.6.0-dev.5`.
 
 ```toml
 [project]
@@ -106,7 +106,7 @@ Every route that writes a source onto disk admits the names of its files the sam
 - Every component is in Unicode composed form (NFC). A decomposed `é` (`e` and a combining accent) is refused; rename the file to its composed spelling. Git and registry sources admit only printable ASCII names.
 - No two entries are one name after letter case is folded, at the whole path or at any folder above it: `Read.txt` and `read.TXT` are refused together, and so are `Lib/a` and `lib/b`.
 
-These rules hold because Windows and macOS read such names as one file: a second entry would replace the first or merge into its folder, and the tree on disk would differ from the tree whose digest was checked. Every file is then created new, and a name the folder already holds is refused with both entries named, never written over.
+Every file is then created new, and a name the folder already holds is refused with both entries named, never written over.
 
 ## `[build]`
 
@@ -189,6 +189,24 @@ Accepts a required nonempty string `entry`; `crate` and other keys are refused. 
 ## `[workspace]`
 
 A manifest with a `[workspace]` table is a workspace root. `members`, `default-members` and `exclude` are arrays of member directories relative to the root. In the tree of a virtual workspace (a root without `[project]`), a file or project that lies in no member stands alone: it gets nothing from the workspace, neither its shared dependencies nor its lock. An entry of `members` or `exclude` may be a glob pattern (`*`, `?`, `[abc]`): it names every directory it matches that holds a `loaf.toml`, a wildcard never crosses a `/`, and a `members` pattern that matches nothing names no member; `oven workspace inspect --format json` lists it under `warnings` as `{"kind": "unmatched_glob", "pattern": PATTERN}`. [Workspaces](../../language/how-to/workspaces.md) covers member selection.
+
+`[workspace.project]` accepts only `version`, a SemVer string. A root may declare a shared version without requiring any member to take it. A member inherits the whole value with `version = { workspace = true }` under `[project]`; no other key is permitted in that value. Other identity fields remain member-local. Publication remains per member; there is no workspace release or atomic publication.
+
+```toml
+[workspace]
+members = ["catalog", "client"]
+
+[workspace.project]
+version = "1.2.3"
+```
+
+```toml
+[project]
+name = "catalog"
+version = { workspace = true }
+```
+
+Inheritance outside the root’s membership, including an excluded member, is refused at the member manifest with the member-local string form as a remedy. A missing shared version is refused naming both the member and root manifests and the root declaration to add. Extra keys in the member’s version table are refused naming the key and the whole-value opt-in form. Any shared project key other than `version` is refused at the root and must stay per member. An invalid shared version is refused at the root with a SemVer string as the remedy. `[workspace.project]` declares its parent workspace table; a separately written `[workspace]` header is optional. A project outside that workspace’s membership cannot inherit its version.
 
 `[workspace.dependencies]` declares dependencies the members share. Each entry names a local `path`, relative to the root, or a registry `loaf` with its `version`, and accepts the fields of a `[dependencies]` entry. A member inherits one with `NAME = { workspace = true }` in its own `[dependencies]`, optionally with `features`, added to the entry's, and `optional`. The member must be the root or one of its `members`; a local `path` is rebased from the root onto the member. `[workspace.rust-dependencies]` is refused with the corresponding `[workspace.dependencies]` Loaf form. `[workspace.rust-dev-dependencies]` is refused with that form too, and with `NAME = { workspace = true }` for each member's `[envs.test.dependencies]`, which inherits a shared entry as `[dependencies]` does.
 

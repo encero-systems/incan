@@ -83,17 +83,13 @@ fn signature_block_admits_exact_str_encode_builtin_and_replays_receiver() -> Res
     Ok(())
 }
 
-/// Supplied codec labels remain outside the zero-argument route, while a source-owned method with the same spelling
-/// continues through its selected ordinary invocation instead of borrowing builtin authority.
+/// Supplied codec labels use the builtin read contract; a source-owned method with the same spelling keeps its
+/// selected ordinary invocation instead of borrowing builtin authority.
 #[test]
-fn signature_block_keeps_encode_arguments_and_source_methods_off_builtin_route()
+fn signature_block_admits_encode_arguments_and_keeps_source_methods_on_their_contract()
 -> Result<(), Box<dyn std::error::Error>> {
-    require_unavailable(
-        "def encode(seed: Owned[int], value: str) -> bytes:\n    return value.encode(\"utf-8\")\n",
-        "encode",
-        "call has no selected explicit input access facts",
-        "value.encode(\"utf-8\")",
-    )?;
+    let checker = checked("def encode(seed: Owned[int], value: str) -> bytes:\n    return value.encode(\"utf-8\")\n")?;
+    require_checked(&checker, "encode")?;
 
     let source = "class Encoder:\n    pub marker: int\n    pub def encode(self) -> int:\n        return self.marker\ndef inspect(seed: Owned[int], encoder: Encoder) -> int:\n    return encoder.encode()\n";
     let checker = checked(source)?;

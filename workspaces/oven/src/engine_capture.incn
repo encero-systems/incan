@@ -34,7 +34,12 @@ from std.json import JsonValue
 from authority_config import USER_CONFIG, organization_config
 from engine_capture_identity import capture_identity
 from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
-from manifest_intent import parse_document
+from manifest_intent import ManifestDocument, ManifestGeneration, document_from_snapshot_with, manifest_generation
+from manifest_errors import IntakeError
+from intake import (
+    CapturedVersions, ManifestReader, known_manifest_generation, retain_manifest_generation,
+)
+from workspace_inheritance import WorkspaceMembers
 from loaf_local_graph import unique
 from loaf_sources import rust_source_tree
 from rust_macro_files import macro_input_path
@@ -495,6 +500,10 @@ model Capture:
     reader: Callable[(Path) -> Result[bytes, str]]
     probe_only: bool
     after_projection: bool
+    # Version lookup and capture share the same authenticated manifest bytes and parsed generations.
+    manifests: ManifestReader = ManifestReader()
+    manifest_snapshots: Dict[str, ManifestGeneration] = {}
+    root_membership: Option[WorkspaceMembers] = None
     readings: Dict[str, SourceReading] = {}
     # The sources the request's reach collection read, admitted without a second read while their metadata holds.
     reach_reads: Dict[str, ReachRead] = {}
@@ -642,7 +651,11 @@ model Capture:
             Admission.Missing => return Ok(false)
             Admission.Unstable => return Ok(true)
             Admission.Checked => return Ok(true)
-            Admission.Read(content) => self.declared[path] = declarations_of(path, content)
+            Admission.Read(_content) =>
+                declared, membership = declarations_of(self.manifest_snapshots[path], self.manifests, self.reader)
+                self.declared[path] = declared
+                if self.git_root == "":
+                    self.root_membership = membership
             # 2. Declarations are derived from the manifest's bytes, so an unchanged manifest keeps them.
             Admission.Reused => self.declared[path] = self.recorded_declarations_of(path)
         # The first manifest found is the root's: its lock and workspace answer every edge this capture walks.
@@ -713,7 +726,9 @@ model Capture:
             if self.recorded[record].digest == self.found[record].digest:
                 return Ok(self.recorded_declarations[manifest])
         read = self.reader
-        return Ok(declarations_of(manifest, read(Path(manifest))?))
+        generation = manifest_generation(read(Path(manifest))?, manifest)
+        declared, _ = declarations_of(generation, self.manifests, self.reader)
+        return Ok(declared)
 
     def dependency_directory(mut self, manifest: str, entry: str) -> Result[Option[str], str]:
         """
@@ -740,7 +755,7 @@ model Capture:
         self.git_adopted = true
         if self.git_root == "":
             return Ok(None)
-        intake_result(self.git.select_workspace(Path(self.git_root)))?
+        intake_result(self.git.select_workspace(Path(self.git_root), self.root_membership))?
         lock = Path(self.git_root).joinpath("oven.lock")
         if not lock.is_file():
             return Ok(None)
@@ -955,6 +970,24 @@ model Capture:
                 )
                 return true
 
+    def input_content(
+        self, path: str, role: InputRole, observed: FileMetadata,
+    ) -> Result[tuple[bytes, bool], str]:
+        """Reuse a version root's authenticated bytes; ordinary inputs retain their original content-read path."""
+        if role == InputRole.Manifest:
+            if let Some(generation) = known_manifest_generation(self.manifests, path, observed):
+                return Ok((generation.evidence.raw_bytes, false))
+        read = self.reader
+        return Ok((read(Path(path))?, true))
+
+    def input_digest(mut self, path: str, role: InputRole, content: bytes, observed: FileMetadata) -> str:
+        """Hash each input once and share a manifest's parsed generation with declaration and version readers."""
+        if role != InputRole.Manifest:
+            return hexlify(sha256.digest(content))
+        generation = retain_manifest_generation(self.manifests, path, content, observed)
+        self.manifest_snapshots[path] = generation
+        return hexlify(generation.evidence.sha256_digest)
+
     def admit(mut self, path: str, role: InputRole, observed: FileMetadata) -> Result[Admission, str]:
         """
         Read a file until its metadata, the status change time apart, is the same after a read as before it; then hash
@@ -964,15 +997,15 @@ model Capture:
             physical = io_result(Path(path).resolve())?
             if physical.0 != path:
                 return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
-        read = self.reader
         mut before = observed.clone()
         for attempt in range(READ_ATTEMPTS):
             proved = self.clock.proves(Path(path), before)
             if attempt > 0:
                 self.counters.retries += 1
             reading = begin_work()
-            content = read(Path(path))?
-            record_work(Operation.FileRead, path, reading, len(content))
+            content, read_content = self.input_content(path, role, before)?
+            if read_content:
+                record_work(Operation.FileRead, path, reading, len(content))
             self.counters.in_reach.reads += 1
             self.counters.in_reach.stats += 1
             match file_metadata(Path(path))?:
@@ -983,8 +1016,10 @@ model Capture:
                     if stable_across_read(before, after):
                         self.counters.in_reach.hashes += 1
                         hashing = begin_work()
-                        digest = hexlify(sha256.digest(content))
-                        record_work(Operation.FileHash, path, hashing, len(content))
+                        digest = self.input_digest(path, role, content, after)
+                        if role != InputRole.Manifest:
+                            # The shared generation records its actual hash, including one performed during lookup.
+                            record_work(Operation.FileHash, path, hashing, len(content))
                         settled = proved and (before == after or self.clock.proves(Path(path), after))
                         if is_incan_source_name(path):
                             if let Ok(source) = content.decode("utf-8", "strict"):
@@ -1102,22 +1137,27 @@ def toolchain_roots(toolchain: Toolchain) -> list[str]:
     return unique([root for root in roots if root != ""])
 
 
-def declarations_of(manifest: str, content: bytes) -> Declarations:
+def declarations_of(
+    snapshot: ManifestGeneration, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> tuple[Declarations, Option[WorkspaceMembers]]:
     """
     What a manifest's admitted bytes lead capture to: the lock, the vocabulary entry, contract models, C headers,
     macro inputs, source roots and path dependencies. Planning reports invalid declarations. A Git dependency
     declares a pinned tree, extracted once per commit and checked against the lock's digest.
     """
+    manifest = snapshot.evidence.path
     root = Path(manifest).parent()
-    match parse_document(content, manifest):
-        Err(_) =>
-            return Declarations(
+    match captured_document(snapshot, reader, source):
+        Err(error) =>
+            dependencies = [InputPath(path=path, role=InputRole.Manifest) for path in error.inputs]
+            return (Declarations(
                 manifest=manifest,
-                files=[InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)],
-            )
+                files=[InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)] + dependencies,
+            ), None)
         Ok(document) =>
             intent = document.intent
             mut files = [InputPath(path=root.joinpath("oven.lock").0, role=InputRole.Lock)]
+            files.extend([InputPath(path=path, role=InputRole.Manifest) for path in document.version_inputs])
             if let Some(entry) = intent.vocab_entry:
                 files.append(InputPath(path=root.joinpath(entry).0, role=InputRole.Vocabulary))
             for named in intent.contract_models + intent.c_headers:
@@ -1142,14 +1182,24 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut scripts = sorted(unique([value for value in intent.scripts.values()]))
             if len(scripts) < 2:
                 scripts = []
-            return Declarations(
+            return (Declarations(
                 manifest=manifest,
                 files=files,
                 source_root=source_root,
                 rust_source_root=rust_source_root,
                 dependencies=dependencies,
                 scripts=scripts,
-            )
+            ), document.membership)
+
+
+def captured_document(
+    generation: ManifestGeneration, reader: ManifestReader, source: Callable[(Path) -> Result[bytes, str]],
+) -> Result[ManifestDocument, IntakeError]:
+    """Project authenticated bytes through capture's existing content provider and shared manifest memo."""
+    snapshot = generation.snapshot()?
+    return document_from_snapshot_with(
+        snapshot, CapturedVersions(reader=reader, source=source),
+    )
 
 
 pub def read_file(path: Path) -> Result[bytes, str]:

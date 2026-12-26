@@ -34,6 +34,9 @@ from manifest_tables import (
     validate_workspace,
 )
 from manifest_tool import parse_contract_models
+from workspace_version import (
+    FilesystemVersions, VersionDocument, VersionLookup, resolve_version, resolve_version_with,
+)
 from rust_lints import declared_lints
 pub from manifest_fields import refusal, table
 pub from manifest_models import (
@@ -41,6 +44,7 @@ pub from manifest_models import (
     LocalDependency,
     ManifestDocument,
     ManifestEvidence,
+    ManifestGeneration,
     ManifestSnapshot,
     ProjectIntent,
     ProviderRequirement,
@@ -118,6 +122,22 @@ pub def parse_document(raw: bytes, manifest: str) -> Result[ManifestDocument, In
             assert document.intent.name == "catalog"
     """
     snapshot = decoded_manifest(raw, manifest)?
+    return document_from_snapshot(snapshot)
+
+
+pub def document_from_snapshot(snapshot: ManifestSnapshot) -> Result[ManifestDocument, IntakeError]:
+    """Project one parsed source snapshot with ordinary filesystem workspace lookup."""
+    return document_from_snapshot_with(snapshot, FilesystemVersions())
+
+
+pub def document_from_snapshot_with[Lookup with VersionLookup](
+    snapshot: ManifestSnapshot, lookup: Lookup, standard: bool = false,
+) -> Result[ManifestDocument, IntakeError]:
+    """Project one authenticated parse into intent and its version-lookup evidence without decoding it again."""
+    manifest = snapshot.evidence.path
+    resolved = resolve_version_with(
+        VersionDocument(parsed=snapshot.parsed), manifest, lookup,
+    )?
     rust_source_root = snapshot.parsed
         .get_optional[str]("rust.source.root")
         .map_err(
@@ -125,29 +145,41 @@ pub def parse_document(raw: bytes, manifest: str) -> Result[ManifestDocument, In
                 snapshot.evidence.source,
             ),
         )?
-    intent = intent_from_snapshot(snapshot)?
-    return Ok(ManifestDocument(intent=intent, evidence=snapshot.evidence, rust_source_root=rust_source_root))
+    intent = intent_from_snapshot(snapshot, standard=standard, version=Some(resolved.value))
+        .map_err((error) => error.with_inputs(resolved.inputs))?
+    return Ok(ManifestDocument(
+        intent=intent, evidence=snapshot.evidence, rust_source_root=rust_source_root, version_inputs=resolved.inputs,
+        membership=resolved.membership,
+    ))
 
 
 pub def decoded_manifest(raw: bytes, manifest: str) -> Result[ManifestSnapshot, IntakeError]:
     """Parse and hash one immutable byte snapshot once, retaining provenance for every later view."""
-    source = str(from_utf8(raw).map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, str(error)))?)
+    return manifest_generation(raw, manifest).snapshot()
+
+
+pub def manifest_generation(raw: bytes, manifest: str) -> ManifestGeneration:
+    """Keep exact bytes and their parse result together, so capture records malformed inputs without rereading them."""
+    source = from_utf8(raw).map((text) => str(text))
+        .map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, str(error)))
     mut clock = begin()
-    parsed = toml.parse(source)
+    parsed = source.and_then((text) => toml.parse(text)
+        .map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message())))
     record(Operation.ManifestParse, manifest, clock, len(raw))
-    document = parsed.map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message()))?
     clock = begin()
     digest = sha256.digest(raw)
     record(Operation.FileHash, manifest, clock, len(raw))
-    evidence = ManifestEvidence(path=manifest, raw_bytes=raw, source=source, sha256_digest=digest)
-    return Ok(ManifestSnapshot(evidence=evidence, parsed=document))
+    evidence = ManifestEvidence(path=manifest, raw_bytes=raw, source=source.unwrap_or(""), sha256_digest=digest)
+    return ManifestGeneration(evidence=evidence, parsed=parsed)
 
 
 pub def intent_from_snapshot(
-    snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false,
+    snapshot: ManifestSnapshot, issued: bool = false, standard: bool = false, version: Option[str] = None,
 ) -> Result[ProjectIntent, IntakeError]:
     """Validate an already parsed source generation, attaching errors to the exact bytes that produced it."""
-    return intent_from_document(snapshot.parsed, snapshot.evidence.path, issued, standard).map_err(
+    return intent_from_document(
+        snapshot.parsed, snapshot.evidence.path, issued, standard, version,
+    ).map_err(
         (error) => error.with_source(snapshot.evidence.source),
     )
 
@@ -160,6 +192,7 @@ def parse_raw_intent(source: str, manifest: str) -> Result[ProjectIntent, Intake
 
 def intent_from_document(
     parsed: TomlValue, manifest: str, issued: bool = false, standard: bool = false,
+    version: Option[str] = None,
 ) -> Result[ProjectIntent, IntakeError]:
     """Project effective intent from an existing parse without rereading or reinterpreting source bytes."""
     root = table(parsed, manifest, [])?
@@ -191,7 +224,9 @@ def intent_from_document(
             hinted = f"{error}; {standard_tree_hint(manifest)}"
             return Err(refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, hinted))
         return Err(refusal(manifest, ["project", "name"], IntakeErrorKind.Invalid, error))
-    version = required(project, "version", manifest, ["project", "version"])?
+    resolved = match version:
+        Some(value) => value
+        None => resolve_version(VersionDocument(parsed=parsed), manifest)?.value
     if "requires-incan" in project:
         requirement(project["requires-incan"], manifest, ["project", "requires-incan"])?
     mut registry_id: Option[str] = None
@@ -223,7 +258,7 @@ def intent_from_document(
     return Ok(
         ProjectIntent(
             name=name,
-            version=version,
+            version=resolved,
             scripts=scripts,
             dependencies=dependencies,
             rust_inputs=rust_inputs,

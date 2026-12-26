@@ -109,10 +109,11 @@ impl Builder<'_> {
     /// Independent extracted values end the base's loans at the read. A projected value holding a loan carries it
     /// into its destination, as it would if the call result had been bound first.
     pub(super) fn projection_holds_dependency(&self, expression: &Spanned<Expr>) -> bool {
-        self.checker
-            .type_info
-            .expr_type(expression.span)
-            .is_some_and(|ty| self.checker.type_holds_borrow(ty) || self.checker.type_holds_native_loan(ty))
+        self.checker.type_info.expr_type(expression.span).is_some_and(|ty| {
+            self.checker.type_holds_borrow(ty)
+                || self.checker.type_holds_native_loan(ty)
+                || super::retained_results::holds_lazy_reader(ty)
+        })
     }
 
     /// Identify an authenticated computed projection whose loan lasts past the projection itself.
@@ -593,11 +594,13 @@ impl Builder<'_> {
         let Some(types) = self.constructor_argument_types(expression.span) else {
             return Ok(None);
         };
-        if !arguments
-            .iter()
-            .zip(&types)
-            .any(|(argument, expected)| stored_callable_literal(argument, expected).is_some())
-        {
+        if !arguments.iter().zip(&types).any(|(argument, expected)| {
+            stored_callable_literal(argument, expected).is_some()
+                || match argument {
+                    CallArg::Positional(value) | CallArg::Named(_, value) => self.retains_lazy_value(value),
+                    _ => false,
+                }
+        }) {
             return Ok(None);
         }
         self.evaluate_model_construction(callee, arguments, expression.span, incoming)
@@ -623,7 +626,7 @@ impl Builder<'_> {
         Ok(result.incoming)
     }
 
-    /// Evaluate all constructor arguments once and retain the loans of its admitted callable literals.
+    /// Evaluate all constructor arguments once and retain the loans of callable literals and lazy readers.
     fn evaluate_model_construction(
         &mut self,
         callee: &Spanned<Expr>,
@@ -632,13 +635,6 @@ impl Builder<'_> {
         mut incoming: Vec<usize>,
     ) -> Result<RetainedResult, Unavailable> {
         let facts = &self.checker.type_info;
-        let projected = facts.constructor_field_binding(span).is_none();
-        if projected && !self.prospective {
-            self.require_source_profile(Unavailable {
-                span,
-                reason: "call has no selected explicit input access facts".into(),
-            })?;
-        }
         if let Some(owner) = facts.body_ir_native_constructor_identity(span) {
             let incoming = self.native_construction(owner, arguments, span, incoming)?;
             return Ok(RetainedResult {
@@ -646,23 +642,15 @@ impl Builder<'_> {
                 loans: Vec::new(),
             });
         }
-        let owner = if self.prospective || projected {
-            facts
-                .resolved_identity(span)
-                .or_else(|| facts.resolved_identity(callee.span))
-        } else {
-            facts.resolved_identity(callee.span)
-        };
-        if (!self.prospective && !projected && !matches!(callee.node, Expr::Ident(_)))
-            || owner.is_none_or(|owner| {
-                !matches!(
-                    owner.kind,
-                    SemanticSourceTargetKind::Model
-                        | SemanticSourceTargetKind::Class
-                        | SemanticSourceTargetKind::Newtype
-                ) || !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
-            })
-        {
+        let owner = facts
+            .resolved_identity(span)
+            .or_else(|| facts.resolved_identity(callee.span));
+        if owner.is_none_or(|owner| {
+            !matches!(
+                owner.kind,
+                SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
+            ) || !matches!(owner.origin, SymbolOrigin::Module(_) | SymbolOrigin::Package { .. })
+        }) {
             return Err(Unavailable {
                 span,
                 reason: "construction needs a checked source model or class declaration".into(),
@@ -686,6 +674,12 @@ impl Builder<'_> {
                 let captured = self.inline_closure_input(closure, incoming)?;
                 incoming = captured.incoming;
                 loans.extend(captured.loans);
+                continue;
+            }
+            if self.retains_lazy_value(value) {
+                let result = self.evaluate_input_value(value, incoming, true)?;
+                incoming = result.incoming;
+                loans.extend(result.loans);
                 continue;
             }
             let stores_view = expected.is_some_and(|ty| self.checker.type_holds_borrow(ty));

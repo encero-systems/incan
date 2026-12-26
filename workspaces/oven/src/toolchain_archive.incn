@@ -21,7 +21,10 @@ from store_path_conversion import store_path
 from home import TOOLCHAIN, home, standard_library_dir, standard_packages, written_home
 from home_paths import qualify_generation
 from intake import ManifestReader, read_manifest_snapshot
-from manifest_intent import intent_from_snapshot
+from manifest_intent import document_from_snapshot_with
+from local_admission import archive_manifest
+from workspace_version import inherits_version
+from publication import publish_binary
 from pub::incan_platform.toolchain_location import active_generation
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
@@ -961,11 +964,17 @@ pub def stage_standard_source_closure(
             continue
         staged.add(root.0)
         snapshot = intake_result(read_manifest_snapshot(root, reader))?
-        intent = intake_result(intent_from_snapshot(snapshot, standard=true))?
+        document = intake_result(document_from_snapshot_with(
+            snapshot, reader, standard=true,
+        ))?
+        intent = document.intent
         relative = match root.0.startswith(standard_prefix):
             true => "stdlib/" + root.0[len(standard_prefix):]
             false => root.0[len(prefix):]
-        stage_source_tree(root, stage.joinpath(relative))?
+        mut manifest: Option[bytes] = None
+        if intake_result(inherits_version(snapshot.parsed, snapshot.evidence.path))?:
+            manifest = Some(archive_manifest(snapshot, intent.version)?)
+        stage_source_tree(root, stage.joinpath(relative), manifest)?
 
         # 2. A packed source manifest reaches the same Loaf as the one that built the installation.
         for path in intent.dependency_paths():
@@ -973,8 +982,8 @@ pub def stage_standard_source_closure(
     return Ok(None)
 
 
-def stage_source_tree(source: Path, destination: Path) -> Result[None, str]:
-    """Link a package's authored files into the stage, leaving out build output and hidden entries."""
+def stage_source_tree(source: Path, destination: Path, manifest: Option[bytes] = None) -> Result[None, str]:
+    """Link authored files, materializing inherited identity at the root without writing through a source link."""
     for entry in (
         source.iterdir().map_err((error) => f"standard source directory: cannot {error.message()}")?
     ):
@@ -984,6 +993,11 @@ def stage_source_tree(source: Path, destination: Path) -> Result[None, str]:
         if entry.is_dir():
             stage_source_tree(entry, destination.joinpath(name))?
         elif entry.is_file():
+            if name == "loaf.toml":
+                if let Some(content) = manifest:
+                    make_directory(destination)?
+                    publish_binary(destination.joinpath(name), content)?
+                    continue
             link_file(entry, destination.joinpath(name))?
     return Ok(None)
 

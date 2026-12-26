@@ -709,21 +709,26 @@ model DependencyCompile:
 def dependency_compile(
     window: list[JsonValue], workers: list[Activation], project: Path, source: Path, kind: str,
 ) -> Result[Option[DependencyCompile], str]:
-    """Bind the unit descriptor and completed activation selected before the execution lease."""
-    prefix = "--unit " + project.joinpath("target/incan/units").0 + "/"
+    """
+    Bind the unit descriptor and completed activation selected before the execution lease. A unit is found by the
+    project and source its descriptor names, not by where the descriptor lies: a path dependency's build state belongs
+    to the consumer that builds it, never to the dependency's own folder.
+    """
     mut matched: Option[DependencyCompile] = None
     for rpc in window:
         if not json_text_is(rpc, "operation", "driver_request"):
             continue
         key = required_text(rpc, "key")?
-        if not key.startswith(prefix):
+        if not key.startswith("--unit "):
             continue
-        if matched is not None:
-            return Err("dependency edit issued more than one compile for a project")
         descriptor = Path(key[7:])
         validate_descriptor(descriptor)?
         unit = read_unit(read_unit_document(descriptor)?)
-        if unit.kind != kind or unit.project_root != project.0 or unit.source != source.0:
+        if unit.project_root != project.0 or unit.source != source.0:
+            continue
+        if matched is not None:
+            return Err("dependency edit issued more than one compile for a project")
+        if unit.kind != kind:
             return Err("dependency edit issued the wrong physical unit")
         leases = [row for row in window if json_text_is(row, "operation", "engine_lease") and precedes(rpc, row)?]
         if len(leases) != 1:

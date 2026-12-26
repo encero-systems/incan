@@ -149,6 +149,8 @@ pub(crate) fn typecheck_modules(
             }
         }
         let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
+        // Only a namespace a checked module reads, or a library publishes, is restored before checking. Lowering
+        // restores the rest when it reads them, and sends a module whose restore it refuses back to be checked.
         let selected = namespace_records
             .iter()
             .enumerate()
@@ -156,7 +158,7 @@ pub(crate) fn typecheck_modules(
             .filter_map(|(index, row)| {
                 let admitted = row.as_ref()?;
                 let read = last_readers[index].is_some();
-                (read || package.is_some() || !admitted.header().lowering_inputs.is_empty())
+                (read || package.is_some())
                     .then(|| (index, modules[index].file_path.as_path(), admitted.interface(), read))
             })
             .collect::<Vec<_>>();
