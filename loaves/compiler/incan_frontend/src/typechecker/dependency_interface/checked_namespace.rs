@@ -28,6 +28,7 @@ use declarations::{
 use member_identities::NamespaceMemberIdentities;
 pub use wire::executable_frames;
 pub use wire::package_rows::{PackageRows, ResolvedRows, current_identity, stored_identity};
+pub use wire::package_tables::{AdoptedTables, PackagePathNames, PackagePathResolver, join_read, read_identity_text};
 pub use wire::{
     CheckedNamespaceError, NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value,
     executable_scope_value, restore_executable_body_value, restore_executable_module_value,
@@ -104,7 +105,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 25;
+    pub const SCHEMA: u32 = 26;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///

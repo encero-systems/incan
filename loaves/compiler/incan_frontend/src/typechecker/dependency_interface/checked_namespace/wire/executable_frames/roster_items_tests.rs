@@ -23,11 +23,11 @@ fn counted(items: RosterItems, demands: Arc<AtomicUsize>) -> RosterItems {
 /// receiver read of the last function then opens one item.
 #[test]
 fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let largest_item = |count: usize| -> Result<(super::EncodedPlanRoster, usize), Box<dyn std::error::Error>> {
         let mut module = repeated(count, 1)?;
-        let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
-        let encoded = encode_namespace_plan_roster(SOURCE, &mut module, &scopes, &[])?;
+        let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
+        let encoded = encode_namespace_plan_roster(SOURCE, &mut module, &scopes, &[], None)?;
         let declarations = encoded.items.len().min(count + 1);
         let largest = encoded.items[..declarations]
             .iter()
@@ -83,5 +83,82 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     let finished = roster.finish_positioned(positioned, plan_only, none)?;
     assert_eq!(finished, whole);
     assert_eq!(demands.load(Ordering::Relaxed), 5);
+    Ok(())
+}
+
+/// A roster that holds a library function writes the same directory and items before and after its library moves the
+/// function, and a read through the request's resolver finds it where the library declares it now.
+#[test]
+fn a_roster_names_a_moved_library_callable_by_its_path() -> Result<(), Box<dyn std::error::Error>> {
+    use super::super::package_tables::{PackagePathNames, PackagePathResolver};
+    use incan_semantics_core::body_ir::LoafCallable;
+    use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
+    use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, SemanticSourceTargetKind, SymbolOrigin};
+
+    let declared = |start: usize| CanonicalSymbolId {
+        namespace: incan_semantics_core::SymbolNamespace::OrdinaryLexical,
+        origin: SymbolOrigin::Package {
+            library: "remote".into(),
+            module_path: vec!["origin".into()],
+        },
+        declaration_name: "helper".into(),
+        kind: SemanticSourceTargetKind::Function,
+        scope_discriminant: None,
+        declaration_span: HirSourceSpan::new(start, start + 30),
+    };
+    let path = |identity: &CanonicalSymbolId| {
+        PackageDeclarationPath::top_level(identity, None).ok_or(crate::package_paths::PackagePathRefusal::NotPackage)
+    };
+    let names = PackagePathNames::new(&path, Some("local"));
+    let write = |start: usize| -> Result<super::EncodedPlanRoster, Box<dyn std::error::Error>> {
+        let mut module = repeated(2, 1)?;
+        module.loaf_callables.push(LoafCallable {
+            canonical: declared(start),
+            item: "remote::origin::helper".into(),
+            parameters: vec![IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)],
+            return_type: IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int),
+            type_parameters: Vec::new(),
+            native_type_arguments: Vec::new(),
+            native_callable_parameters: Vec::new(),
+            parameter_defaults: Vec::new(),
+            declaration_frame: None,
+        });
+        let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
+        Ok(encode_namespace_plan_roster(
+            SOURCE,
+            &mut module,
+            &scopes,
+            &[],
+            Some(&names),
+        )?)
+    };
+    let (before, after) = (write(10)?, write(400)?);
+    assert_eq!(before.directory, after.directory);
+    assert_eq!(before.items, after.items);
+
+    let resolver = PackagePathResolver::new(move |_| Ok(declared(400)));
+    let view = internal_models_native::checker_records::decode_owned_namespace_view(
+        &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
+            module: SOURCE.into(),
+            interface: vec![1],
+            body_ir: after.directory.clone(),
+            lowering_inputs: Vec::new(),
+            package_roots: Vec::new(),
+            call_reads: Vec::new(),
+            call_reads_known: true,
+            identity_proof: Vec::new(),
+            stored_callable_evidence: Vec::new(),
+        })
+        .map_err(|error| format!("{error:?}"))?,
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let roster = NamespacePlanRoster::open(view.body_ir, SOURCE, after.supplier())?;
+    let plan_only = NamespaceDeclarationUse::NativePreparation(&Default::default());
+    let none = |_: &str, _: &str, _: &str| Err(NamespacePlanningError::MissingScope);
+    let (read, _) = resolver.read(|| roster.declarations(plan_only, none))?;
+    let read = read.map_err(|error| format!("{error:?}"))?;
+    assert_eq!(read.loaf_callables.len(), 1);
+    assert_eq!(read.loaf_callables[0].canonical, declared(400));
     Ok(())
 }

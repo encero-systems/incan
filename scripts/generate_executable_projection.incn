@@ -18,6 +18,22 @@ const OMITTED_FIELDS: FrozenDict[str, str] = {
     "LoafCallable": "declaration_frame",
     "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
 }
+# The fields of a reference to an enum member, whose owner and member ids each go by their identity's path.
+const VARIANT_TARGET_FIELDS: str = (
+    "enum_declaration_id: 0xd44af7ffba27, enum_canonical: 0xf0003214c967, variant_declaration_id: 0xe0e343d940a0, "
+    + "variant_canonical: 0x147e39df0083, enum_name: 0xda34c190c141, variant_name: 0xee46be2f00b8"
+)
+# The models whose declaration ids go by their canonical identity's package path, projected by hand in
+# `wire/executable/declaration_ids.rs`, with the fields their projection writes, in schema order.
+const HAND_PROJECTED: FrozenDict[str, str] = {
+    "ConstructorTarget": (
+        "name: 0x82a3537ff0db, canonical: 0x0deeb8fa1dbb, direct_declaration_id: 0xa6b05d0bcaad, "
+        + "canonical_field_layout: 0xe8d470c4444a, binding: 0x80f70afeef3c"
+    ),
+    "FieldlessEnumVariantTarget": VARIANT_TARGET_FIELDS,
+    "NominalPatternTarget": "direct_declaration_id: 0xa6b05d0bcaad, canonical: 0x0deeb8fa1dbb, name: 0x82a3537ff0db",
+    "ValueEnumVariantTarget": VARIANT_TARGET_FIELDS,
+}
 # The module projection also emits the shell reader that positioned declaration selection uses.
 const MODULE_PROJECTION: str = "BodyIrModule"
 const SCHEMA_FILES: FrozenList[str] = [
@@ -221,6 +237,10 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
                 if owner == "CompilerNodeId":
                     if members != ["kind: 0x0b27c158feb3", "path: 0xa0af9f865bf6"]:
                         return Err("executable compiler node fields differ from the native adapter")
+                    result[owner] = []
+                elif owner in HAND_PROJECTED:
+                    if ", ".join(members) != HAND_PROJECTED[owner]:
+                        return Err("executable fields of " + owner + " differ from its hand projection")
                     result[owner] = []
                 elif is_model:
                     result[owner] = finish_model(owner, members)?

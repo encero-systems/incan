@@ -3,9 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use incan_semantics_core::{
-    CanonicalSymbolId, HirSourceSpan, decode_checked_declaration_identity, encode_checked_declaration_identity,
-};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, encode_checked_declaration_identity};
 
 use crate::checker_field_grammar::full_digest;
 use crate::crumb_rows::{ModelField, model_description, required_value};
@@ -18,6 +16,12 @@ use internal_models_bindings::{
 };
 
 const ROW: &[u8] = b"nslay6\x00";
+
+/// Writes the text the companion names a declaration by.
+pub type IdentityText<'a> = &'a dyn Fn(&CanonicalSymbolId) -> String;
+
+/// Reads a declaration back from the text the companion names it by, as its library declares it now.
+pub type ReadIdentity<'a> = &'a dyn Fn(&str) -> Result<CanonicalSymbolId, String>;
 
 /// Refusals while admitting the exact namespace planning companion.
 #[derive(Debug, Clone)]
@@ -59,6 +63,11 @@ pub struct NamespacePlanningProjection {
     pub nominal_frames: Vec<crate::namespace_nominal_records::NominalFrameFacts>,
     /// Imported call locators captured while source statements remain available, before native admission takes them.
     pub call_targets: BTreeSet<CanonicalSymbolId>,
+    /// The text the companion names each package declaration by, when it has a stable path: the declarations of
+    /// `call_targets` and `preparation`. Any other declaration is named by its checked identity.
+    pub identity_texts: std::collections::BTreeMap<CanonicalSymbolId, String>,
+    /// `nominal_frames` as the companion stores them, encoded by a producer that names package declarations by path.
+    pub nominal_payload: Option<Vec<u8>>,
 }
 
 /// Checked facts consumed while assembling a program, before it demands an executable body.
@@ -202,6 +211,18 @@ pub fn encode_namespace_layouts(
     }
     validate_layouts(&layouts)?;
     validate_frames(frames)?;
+    let texts = &projection.identity_texts;
+    let text = |identity: &CanonicalSymbolId| {
+        texts
+            .get(identity)
+            .cloned()
+            .unwrap_or_else(|| encode_checked_declaration_identity(identity))
+    };
+    // Sorted by the text, which stays the same when a library moves a declaration.
+    let mut targets = call_targets.iter().map(text).collect::<Vec<_>>();
+    targets.sort_unstable();
+    targets.dedup();
+    let preparation = encode_preparation(projection.preparation, &text)?;
     let layouts = layouts
         .into_iter()
         .map(|row| {
@@ -218,41 +239,39 @@ pub fn encode_namespace_layouts(
         ROW,
         &description(),
         vec![
-            required_value(
-                b"calls_",
-                Value::List(
-                    call_targets
-                        .iter()
-                        .map(|target| Value::Text(encode_checked_declaration_identity(target)))
-                        .collect(),
-                ),
-            ),
+            required_value(b"calls_", Value::List(targets.into_iter().map(Value::Text).collect())),
             required_value(b"decls_", Value::Binary(projection.declarations)),
             required_value(b"frames", Value::List(frames.iter().map(encode_frame).collect())),
             required_value(b"layout", Value::List(layouts)),
             required_value(b"ns____", Value::Text(namespace)),
-            required_value(b"prep__", encode_preparation(projection.preparation)?),
+            required_value(b"prep__", preparation),
             required_value(b"types_", Value::Binary(nominal_frames)),
         ],
     )
 }
 
 /// Write the call positions and Rust construction paths used by preparation.
-fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, String> {
-    let calls = preparation
+fn encode_preparation(preparation: NamespacePreparationRecord, text: IdentityText<'_>) -> Result<Value, String> {
+    let mut calls = preparation
         .calls
         .into_iter()
         .map(|site| {
             let start = i64::try_from(site.span.start).map_err(|error| error.to_string())?;
             let end = i64::try_from(site.span.end).map_err(|error| error.to_string())?;
-            Ok(Value::Tuple(vec![
-                Value::Text(encode_checked_declaration_identity(&site.target)),
+            Ok((
+                text(&site.target),
                 Value::Boolean(site.named),
                 integer(start),
                 integer(end),
-            ]))
+            ))
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
+    // Sorted by the text, which stays the same when a library moves a declaration.
+    calls.sort_by(|left, right| left.0.cmp(&right.0));
+    let calls = calls
+        .into_iter()
+        .map(|(target, named, start, end)| Value::Tuple(vec![Value::Text(target), named, start, end]))
+        .collect();
     Ok(Value::Tuple(vec![
         Value::List(calls),
         Value::List(preparation.constructed_rust.into_iter().map(Value::Text).collect()),
@@ -260,14 +279,14 @@ fn encode_preparation(preparation: NamespacePreparationRecord) -> Result<Value, 
             preparation
                 .receiver_calls
                 .into_iter()
-                .map(encode_receiver_call)
+                .map(|call| encode_receiver_call(call, text))
                 .collect::<Result<_, _>>()?,
         ),
     ]))
 }
 
 /// Restore the checked facts in canonical order, refusing duplicate call sites or invalid source ranges.
-fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String> {
+fn decode_preparation(value: Value, read: ReadIdentity<'_>) -> Result<NamespacePreparationRecord, String> {
     let Value::Tuple(fields) = value else {
         return Err("invalid namespace preparation record".into());
     };
@@ -286,19 +305,22 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
         else {
             return Err("invalid namespace call site fields".into());
         };
-        let target = decode_checked_declaration_identity(&text_value(target)?)
-            .map_err(|error| error.to_string())?
-            .ok_or("namespace call site has no canonical target")?;
+        let target = read(&text_value(target)?)?;
         let start = usize::try_from(number(&start)?).map_err(|error| error.to_string())?;
         let end = usize::try_from(number(&end)?).map_err(|error| error.to_string())?;
-        if start > end || sites.last().is_some_and(|last| last.target >= target) {
-            return Err("invalid or unordered namespace call site".into());
+        if start > end {
+            return Err("invalid namespace call site".into());
         }
         sites.push(NamespaceCallSite {
             target,
             named,
             span: HirSourceSpan::new(start, end),
         });
+    }
+    // Canonical target order, as the declarations are now; one site per target.
+    sites.sort_by(|left, right| left.target.cmp(&right.target));
+    if sites.windows(2).any(|pair| pair[0].target == pair[1].target) {
+        return Err("repeated namespace call site".into());
     }
     let mut constructed_rust = BTreeSet::new();
     for path in paths {
@@ -313,17 +335,17 @@ fn decode_preparation(value: Value) -> Result<NamespacePreparationRecord, String
         constructed_rust,
         receiver_calls: receiver_calls
             .into_iter()
-            .map(decode_receiver_call)
+            .map(|call| decode_receiver_call(call, read))
             .collect::<Result<_, _>>()?,
     })
 }
 
 /// Position a checked receiver use beside the declarations that supply and accept the argument.
-fn encode_receiver_call(call: NamespaceReceiverCall) -> Result<Value, String> {
+fn encode_receiver_call(call: NamespaceReceiverCall, text: IdentityText<'_>) -> Result<Value, String> {
     let index = |value: usize| i64::try_from(value).map(integer).map_err(|error| error.to_string());
     Ok(Value::Tuple(vec![
-        Value::Text(encode_checked_declaration_identity(&call.method)),
-        Value::Text(encode_checked_declaration_identity(&call.target)),
+        Value::Text(text(&call.method)),
+        Value::Text(text(&call.target)),
         index(call.slot)?,
         index(call.span.start)?,
         index(call.span.end)?,
@@ -331,18 +353,14 @@ fn encode_receiver_call(call: NamespaceReceiverCall) -> Result<Value, String> {
 }
 
 /// Recover a checked receiver use and its referents, without loading either callable's statements.
-fn decode_receiver_call(value: Value) -> Result<NamespaceReceiverCall, String> {
+fn decode_receiver_call(value: Value, read: ReadIdentity<'_>) -> Result<NamespaceReceiverCall, String> {
     let Value::Tuple(fields) = value else {
         return Err("invalid namespace receiver call".into());
     };
     let [method, target, slot, start, end] = fields
         .try_into()
         .map_err(|_| "invalid namespace receiver call fields")?;
-    let identity = |value| {
-        decode_checked_declaration_identity(&text_value(value)?)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "namespace receiver call has no canonical identity".to_owned())
-    };
+    let identity = |value| read(&text_value(value)?);
     let index = |value| usize::try_from(number(&value)?).map_err(|error| error.to_string());
     let start = index(start)?;
     let end = index(end)?;
@@ -477,16 +495,16 @@ impl NamespaceLayoutRecord {
     }
 
     /// Decode only the positioned import locators that can require rebinding.
-    pub fn call_targets(&self) -> Result<Arc<[CanonicalSymbolId]>, String> {
+    pub fn call_targets(&self, read: ReadIdentity<'_>) -> Result<Arc<[CanonicalSymbolId]>, String> {
         let Value::List(calls) = self.field(b"calls_")? else {
             return Err("invalid namespace call-target inventory".into());
         };
-        decode_call_targets(calls)
+        decode_call_targets(calls, read)
     }
 
     /// Decode call and construction facts independently of its declarations, Plan keys, and layout witnesses.
-    pub fn preparation(&self) -> Result<NamespacePreparationRecord, String> {
-        decode_preparation(self.field(b"prep__")?)
+    pub fn preparation(&self, read: ReadIdentity<'_>) -> Result<NamespacePreparationRecord, String> {
+        decode_preparation(self.field(b"prep__")?, read)
     }
 }
 
@@ -513,19 +531,17 @@ fn decode_layouts(value: Value) -> Result<Vec<LayoutWitness>, String> {
 }
 
 /// Authenticate the checked canonical locator roster before it can steer dependency rebinding.
-fn decode_call_targets(rows: Vec<Value>) -> Result<Arc<[CanonicalSymbolId]>, String> {
-    let mut previous = Vec::with_capacity(rows.len());
-    for row in rows {
-        let token = text_value(row)?;
-        let identity = decode_checked_declaration_identity(&token)
-            .map_err(|error| error.to_string())?
-            .ok_or("namespace call target has no canonical identity")?;
-        if previous.last().is_some_and(|last| last >= &identity) {
-            return Err("invalid or unordered namespace call targets".into());
-        }
-        previous.push(identity);
+fn decode_call_targets(rows: Vec<Value>, read: ReadIdentity<'_>) -> Result<Arc<[CanonicalSymbolId]>, String> {
+    let mut targets = rows
+        .into_iter()
+        .map(|row| read(&text_value(row)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Canonical order, as the declarations are now.
+    targets.sort();
+    if targets.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("repeated namespace call target".into());
     }
-    Ok(previous.into())
+    Ok(targets.into())
 }
 
 #[cfg(test)]
@@ -578,6 +594,50 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    /// A call target the companion names by a path text is written the same before and after its library moves it,
+    /// and read back as the reader resolves the text now.
+    #[test]
+    fn a_call_target_named_by_its_path_keeps_the_companion_bytes() -> Result<(), String> {
+        use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
+
+        let declared = |start: usize| CanonicalSymbolId {
+            namespace: incan_semantics_core::SymbolNamespace::OrdinaryLexical,
+            origin: SymbolOrigin::Package {
+                library: "remote".into(),
+                module_path: vec!["origin".into()],
+            },
+            declaration_name: "helper".into(),
+            kind: SemanticSourceTargetKind::Function,
+            scope_discriminant: None,
+            declaration_span: HirSourceSpan::new(start, start + 30),
+        };
+        let namespace = "3a".repeat(32);
+        let write = |start: usize| {
+            encode_namespace_layouts(
+                namespace.clone(),
+                Vec::new(),
+                &[],
+                BTreeSet::from([declared(start)]),
+                Vec::new(),
+                NamespacePlanningProjection {
+                    identity_texts: [(declared(start), "path:00".to_owned())].into(),
+                    ..NamespacePlanningProjection::default()
+                },
+            )
+        };
+        let before = write(10)?;
+        assert_eq!(before, write(400)?);
+        let backing = mapped_bytes(&before)?;
+        let mapped = complete_view(&backing).ok_or("missing namespace test mapping")?;
+        let decoded = NamespaceLayoutRecord::open(&mapped, &namespace).map_err(|error| error.to_string())?;
+        let read = |text: &str| match text {
+            "path:00" => Ok(declared(400)),
+            _ => Err(format!("unexpected text {text}")),
+        };
+        assert_eq!(decoded.call_targets(&read)?.as_ref(), [declared(400)]);
         Ok(())
     }
 }

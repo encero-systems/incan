@@ -131,7 +131,7 @@ mod checked_fixture {
         let mut stored_walk = false;
         for module in &program.modules[program.own..] {
             let facts = incan_lowering::namespace_nominal_frames(module);
-            let restored = decode_nominal_frames(&encode_nominal_frames(&facts)?)?;
+            let restored = decode_nominal_frames(&encode_nominal_frames(&facts, None)?)?;
             assert_eq!(restored, facts);
             stored_walk |= restored.iter().any(|frame| {
                 frame

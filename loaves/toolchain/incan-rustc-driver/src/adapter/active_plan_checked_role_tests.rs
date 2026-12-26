@@ -62,8 +62,8 @@ fn graph_fixture_body_view(
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
     use sha2::{Digest, Sha256};
 
-    let scopes = ExecutableScopeRecords::pack(file, module)?;
-    let encoded = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots)?;
+    let scopes = ExecutableScopeRecords::pack(file, module, None)?;
+    let encoded = encode_graph_executable_namespace(file, module, &scopes.digests, &scopes.slots, None)?;
     let items = encoded
         .items
         .into_iter()
@@ -158,7 +158,7 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     second.named_type_identities = IdentityScope::with_native(&second.named_type_identities, Arc::new(distinct));
     let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
-    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
     let roster_supply = roster_items(&encoded);
     let planning = encoded.directory;
     let mut layouts = RecordedLayouts::default();
@@ -260,7 +260,7 @@ fn checked_graph_and_resident_bodies_restore_independent_decorator_roles() -> Re
     let mut module = check_fixture(source)?;
     let (body_view, scopes, items) = graph_fixture_body_view(file, &mut module)?;
     let facts = namespace_nominal_frames(&module);
-    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts)?;
+    let encoded = encode_namespace_plan_roster(file, &mut module, &scopes, &facts, None)?;
     let roster_supply = roster_items(&encoded);
     let planning = encoded.directory;
     let mut layouts = RecordedLayouts::default();

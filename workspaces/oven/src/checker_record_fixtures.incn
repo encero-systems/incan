@@ -35,6 +35,7 @@ pub def executable_owner(source: str, name: str, identity: str) -> Result[bytes,
         "owner": NamespaceAtom.Text(identity),
         "module": node(b"\xf1\x48\x22\x4a\xe4\x4f", source),
         "name": NamespaceAtom.Text(name),
+        "package_paths": NamespaceAtom.Items([]),
         "reader": NamespaceAtom.Text(name),
         "source": NamespaceAtom.Text(source),
     }
@@ -46,6 +47,7 @@ pub def executable_namespace(source: str) -> Result[bytes, str]:
     empty = NamespaceAtom.Items([])
     module = NamespaceAtom.Fields([
         field(b"\x68\xa7\x53\xa7\x1d\x25", empty),
+        field(b"\xdb\x84\xb9\xcb\x4e\xda", empty),
         field(b"\x51\x5c\x29\xb4\x85\xab", empty),
         field(b"\x50\x56\x8e\x7e\x9b\x8d", alternative(b"\x26\x11\x8c\xfc\x7e\x5b")),
         field(b"\xad\xdd\x29\x57\xee\x60", empty),
@@ -62,10 +64,13 @@ pub def executable_namespace(source: str) -> Result[bytes, str]:
         field(b"\xfa\xa7\xa4\xa5\x77\xc9", empty),
         field(b"\x29\xa7\x11\x63\xaa\x38", empty),
     ])
+    # A list page with no entries and no pages: each paged list of a module that declares nothing.
+    page = NamespaceAtom.Fields([field(b"entrs_", empty), field(b"pages_", empty)])
     # Oven reads only the directory's scopes and items; the stored form is the compiler's to check.
     supplied = {
-        "module": module, "form": NamespaceAtom.Unsigned(0), "items": empty, "scope_digests": empty,
-        "scope_slots": empty, "source": NamespaceAtom.Text(source),
+        "decorated_bindings": NamespaceAtom.TupleItems([page, page, page]),
+        "module": module, "form": NamespaceAtom.Unsigned(0), "items": empty, "package_paths": empty,
+        "scope_digests": page, "scope_slots": page, "source": NamespaceAtom.Text(source),
     }
     return encode_executable_namespace_frame(described(executable_namespace_fields(), supplied)?)
 

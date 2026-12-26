@@ -19,14 +19,13 @@ use internal_models_native::namespace_rows::{
     checked_projection_fields, decode_prepared_checked_projection, encode_prepared_checked_projection,
 };
 
-use super::super::super::{
-    Cell, Project, executable_module_value, read_fields, restore_executable_module_value, to_atom, to_cell,
-};
+use super::super::super::package_tables::{adopt_table, paths_field, value_table, written_identity};
+use super::super::super::{Cell, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
 use super::super::decorated_lists::BindingLists;
 use super::super::field;
 use super::super::namespace_directory::{
     BODIES, DEFAULTS, ExecutableItemAddress, ItemBytes, ItemLists, encode_item, fill_items, item_address, item_digest,
-    item_refusal, kind_bytes, kind_field, open_item, split_items,
+    item_refusal, kind_bytes, kind_field, open_item, split_items, unstored,
 };
 use super::super::paged_list::{
     KEY_PAGES, OPTIONAL_BINARY_PAGES, OWNER_PAGES, PageCache, PageWriter, PagedList, SLOT_PAGES, lookup, lookup_key,
@@ -119,6 +118,7 @@ pub(super) fn encode_defaults(module: &BodyIrModule) -> Result<(Vec<Cell>, Vec<C
 pub(super) fn encode_roster(
     source: &str,
     module: &BodyIrModule,
+    shell: Cell,
     scope_digests: &[Option<String>],
     slots: &[usize],
     (owners, defaults): (Vec<Cell>, Vec<Cell>),
@@ -134,7 +134,7 @@ pub(super) fn encode_roster(
             }
         })
         .collect::<Result<_, String>>()?;
-    let Cell::Record(mut shell) = executable_module_value(module)? else {
+    let Cell::Record(mut shell) = shell else {
         return Err("expected checked executable BodyIrModule".into());
     };
     let body_ids = identities(&shell, BODIES, |row| optional_identity(row))?;
@@ -142,11 +142,11 @@ pub(super) fn encode_roster(
         Ok(match member(row, INHERITANCE)? {
             Cell::None => None,
             _ => Some(span_key(
-                &CanonicalSymbolId::restore(member(row, CANONICAL)?)?.declaration_span,
+                &written_identity(CanonicalSymbolId::restore(member(row, CANONICAL)?)?).declaration_span,
             )),
         })
     })?;
-    let callable_ids = identities(&shell, CALLABLES, |row| identity(row).map(Some))?;
+    let callable_ids = identities(&shell, CALLABLES, |row| callable_identity(row).map(Some))?;
     let (mut lists, mut items) = split_items(&mut shell, source, |kind, word, position, error| {
         item_refusal(module, source, kind, word, position, error)
     })
@@ -154,8 +154,10 @@ pub(super) fn encode_roster(
     let mut default_digests = Vec::with_capacity(defaults.len());
     for (position, default) in defaults.into_iter().enumerate() {
         let bytes = encode_item(DEFAULTS, default, source).map_err(|error| {
-            format!(
-                "default computation {position} of module `{source}` is larger than one stored item admits: {error}"
+            unstored(
+                &format!("default computation {position} of module `{source}`"),
+                "item",
+                &error,
             )
         })?;
         default_digests.push(item_digest(&bytes));
@@ -177,7 +179,13 @@ pub(super) fn encode_roster(
         pages.positional(SLOT_PAGES, slots.iter().map(Project::project).collect())?,
         Cell::Text(source.to_owned()),
     ];
-    let row = Cell::Record(ROSTER_FIELDS.into_iter().zip(values).collect());
+    // The directory names the package declarations it holds itself by its own table.
+    let mut row = Cell::Record(ROSTER_FIELDS.into_iter().zip(values).collect());
+    let paths = value_table(&mut row)?;
+    if let Cell::Record(fields) = &mut row {
+        let at = fields.partition_point(|(identity, _)| *identity < paths_field());
+        fields.insert(at, (paths_field(), paths));
+    }
     let directory = encode_prepared_checked_projection(wire, &to_atom(row)).map_err(|error| {
         format!(
             "the planning roster of module `{source}`, with {count} items and pages, is larger than the \
@@ -241,14 +249,30 @@ fn member(row: &Cell, identity: u64) -> Result<Cell, String> {
 
 /// The binary form of a declaration's required canonical identity.
 fn identity(row: &Cell) -> Result<Vec<u8>, String> {
-    Ok(encode_checked_declaration_bytes(&CanonicalSymbolId::restore(member(
-        row, CANONICAL,
-    )?)?))
+    Ok(encode_checked_declaration_bytes(&written_identity(
+        CanonicalSymbolId::restore(member(row, CANONICAL)?)?,
+    )))
+}
+
+/// The key a Loaf callable is found by: its identity without the position of a package declaration, so the key stays
+/// the same when its library moves it. Overloads share the key; a reader tells them apart by the items.
+fn callable_identity(row: &Cell) -> Result<Vec<u8>, String> {
+    Ok(callable_key(&CanonicalSymbolId::restore(member(row, CANONICAL)?)?))
+}
+
+/// [`callable_identity`] of `identity`.
+pub(super) fn callable_key(identity: &CanonicalSymbolId) -> Vec<u8> {
+    let mut key = identity.clone();
+    if matches!(key.origin, incan_semantics_core::SymbolOrigin::Package { .. }) {
+        key.declaration_span = HirSourceSpan::default();
+    }
+    encode_checked_declaration_bytes(&key)
 }
 
 /// The binary form of a body's optional canonical identity.
 fn optional_identity(row: &Cell) -> Result<Option<Vec<u8>>, String> {
     Ok(Option::<CanonicalSymbolId>::restore(member(row, CANONICAL)?)?
+        .map(written_identity)
         .as_ref()
         .map(encode_checked_declaration_bytes))
 }
@@ -333,30 +357,50 @@ impl TypedRoster {
         }
     }
 
-    /// Read the named directory fields, in the order of `identities`.
+    /// Read the named directory fields, in the order of `identities`, each with the package declarations it names
+    /// where their libraries declare them now, through the directory's table.
     fn fields<const N: usize>(&self, identities: [u64; N]) -> Result<[Cell; N], String> {
         let wire = WIRE.as_ref().map_err(Clone::clone)?;
-        match &self.backing {
+        let mut cells = match &self.backing {
             Backing::View(view) => {
-                let cells = checked_projection_fields(wire, view, &identities.map(kind_bytes))?
+                let wanted = identities
+                    .iter()
+                    .copied()
+                    .chain([paths_field()])
+                    .map(kind_bytes)
+                    .collect::<Vec<_>>();
+                checked_projection_fields(wire, view, &wanted)?
                     .into_iter()
                     .map(|atom| to_cell(atom).map_err(String::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                cells
-                    .try_into()
-                    .map_err(|_| "planning roster omits a directory field".into())
+                    .collect::<Result<Vec<_>, _>>()?
             }
             Backing::Bytes(bytes) => {
                 let Cell::Record(fields) = to_cell(decode_prepared_checked_projection(wire, bytes)?)? else {
                     return Err("expected a planning roster".into());
                 };
-                let wanted: Vec<_> = fields
-                    .into_iter()
-                    .filter(|(identity, _)| identities.contains(identity))
-                    .collect();
-                read_fields(wanted, identities)
+                let mut fields = fields;
+                let mut take = |identity: u64| {
+                    fields
+                        .iter()
+                        .position(|(candidate, _)| *candidate == identity)
+                        .map(|at| fields.swap_remove(at).1)
+                        .ok_or_else(|| "planning roster omits a directory field".to_owned())
+                };
+                identities
+                    .iter()
+                    .copied()
+                    .chain([paths_field()])
+                    .map(&mut take)
+                    .collect::<Result<Vec<_>, _>>()?
             }
+        };
+        let paths = cells.pop().ok_or("planning roster omits its package path table")?;
+        for cell in &mut cells {
+            adopt_table(paths.clone(), cell)?;
         }
+        cells
+            .try_into()
+            .map_err(|_| "planning roster omits a directory field".into())
     }
 
     /// The supplier, as the page reader asks it.

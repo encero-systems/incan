@@ -284,7 +284,7 @@ fn an_absent_and_an_ambiguous_package_are_two_answers() -> TestResult {
 #[test]
 fn stored_namespace_roots_resolve_to_where_the_library_declares_them_now() -> TestResult {
     use crate::checker_records::resolve_namespace_rows;
-    use crate::package_paths::{PackagePathBook, PackageRows, stored_identity};
+    use crate::package_paths::{PackagePathBook, PackagePathResolver, PackageRows, stored_identity};
     use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
     let root = tempfile::tempdir()?;
     let placed = library(&root.path().join("placed"), PLACED)?;
@@ -326,13 +326,24 @@ fn stored_namespace_roots_resolve_to_where_the_library_declares_them_now() -> Te
     };
     assert_eq!(libraries(&stored)?, libraries(&recorded)?);
     let now = reached(&consumer(&moved, CONSUMER)?, &moved)?;
-    let resolved = resolve_namespace_rows(&paths, &stored, &moved)?;
+    let resolved = resolve_namespace_rows(
+        &paths,
+        &stored,
+        &[],
+        &PackagePathResolver::from_loaves(Arc::clone(&moved)),
+    )?;
     assert_eq!(resolved.package_roots.as_ref(), now.as_slice());
     assert_ne!(now, recorded);
     // `lookup` gained a parameter: its path names no declaration now. With the library indexed twice, every path names
     // two declarations.
     assert_eq!(
-        resolve_namespace_rows(&paths[..1], &stored[..1], &changed).err(),
+        resolve_namespace_rows(
+            &paths[..1],
+            &stored[..1],
+            &[],
+            &PackagePathResolver::from_loaves(Arc::clone(&changed))
+        )
+        .err(),
         Some(PackagePathRefusal::Absent)
     );
     let directory = root.path().join("moved").join("kit");
@@ -341,7 +352,13 @@ fn stored_namespace_roots_resolve_to_where_the_library_declares_them_now() -> Te
         LoafIndex::dependency("kit_copy", "kit", &directory)?,
     ])?);
     assert!(matches!(
-        resolve_namespace_rows(&paths, &stored, &twice).err(),
+        resolve_namespace_rows(
+            &paths,
+            &stored,
+            &[],
+            &PackagePathResolver::from_loaves(Arc::clone(&twice))
+        )
+        .err(),
         Some(PackagePathRefusal::LoafAmbiguous { .. })
     ));
     Ok(())

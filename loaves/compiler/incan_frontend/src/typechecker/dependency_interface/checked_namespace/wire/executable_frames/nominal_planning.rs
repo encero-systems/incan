@@ -1,27 +1,45 @@
 //! The typed frame list of a namespace's planning record: what a frame's statements add to layout selection.
 
-use incan_semantics_core::{
-    CanonicalSymbolId, IncanType, decode_checked_declaration_identity, encode_checked_declaration_identity,
-};
+use incan_semantics_core::{CanonicalSymbolId, IncanType, encode_checked_declaration_identity};
 use internal_models_native::namespace_nominal_records::{
     CallableParameterUses, FrameCarrierRead, FrameDemandFacts, FrameMemberRead, FrameMemberReceiver, GenericCallFacts,
     NominalFrameFacts, decode_nominal_frame_atoms, encode_nominal_frame_atoms,
 };
 
+use super::super::package_tables::{PackagePathNames, read_identity_text};
 use super::super::{Cell, Project, read_fields, to_atom, to_cell};
 use super::field;
 
 const FRAMES: u64 = field(b"frames");
 
-/// Publish checked type and member facts without serializing an executable body.
-pub fn encode_nominal_frames(frames: &[NominalFrameFacts]) -> Result<Vec<u8>, String> {
+/// Writes the text a frame fact names a declaration by.
+type IdentityText<'a> = &'a dyn Fn(&CanonicalSymbolId) -> String;
+
+/// Publish checked type and member facts without serializing an executable body. With `names`, each package
+/// declaration is named by its stable path, so the bytes stay the same when its library moves it; without, by its
+/// checked identity.
+pub fn encode_nominal_frames(
+    frames: &[NominalFrameFacts],
+    names: Option<&PackagePathNames<'_>>,
+) -> Result<Vec<u8>, String> {
+    let text = |identity: &CanonicalSymbolId| match names {
+        Some(names) => names.identity_text(identity),
+        None => encode_checked_declaration_identity(identity),
+    };
+    let text: IdentityText<'_> = &text;
     let rows = frames.iter().map(|frame| {
         Cell::Tuple(vec![
             frame.owner.project(),
-            encode_checked_declaration_identity(&frame.canonical).project(),
+            text(&frame.canonical).project(),
             frame.local_count.project(),
-            Cell::List(frame.generic_calls.iter().map(project_generic_call).collect()),
-            project_demands(&frame.demands),
+            Cell::List(
+                frame
+                    .generic_calls
+                    .iter()
+                    .map(|call| project_generic_call(call, text))
+                    .collect(),
+            ),
+            project_demands(&frame.demands, text),
         ])
     });
     encode_nominal_frame_atoms(&to_atom(Cell::Record(vec![(FRAMES, Cell::List(rows.collect()))])))
@@ -103,13 +121,31 @@ fn invalid_demand_family(demands: &FrameDemandFacts, locals: usize) -> Option<&'
 }
 
 /// Project a frame's demands in their declared field order.
-fn project_demands(demands: &FrameDemandFacts) -> Cell {
+fn project_demands(demands: &FrameDemandFacts, text: IdentityText<'_>) -> Cell {
     Cell::Tuple(vec![
         demands.generator.project(),
         demands.receiver_aliases.project(),
-        Cell::List(demands.carriers.iter().map(project_carrier_read).collect()),
-        Cell::List(demands.members.iter().map(project_member_read).collect()),
-        Cell::List(demands.callable_uses.iter().map(project_callable_uses).collect()),
+        Cell::List(
+            demands
+                .carriers
+                .iter()
+                .map(|read| project_carrier_read(read, text))
+                .collect(),
+        ),
+        Cell::List(
+            demands
+                .members
+                .iter()
+                .map(|read| project_member_read(read, text))
+                .collect(),
+        ),
+        Cell::List(
+            demands
+                .callable_uses
+                .iter()
+                .map(|uses| project_callable_uses(uses, text))
+                .collect(),
+        ),
     ])
 }
 
@@ -134,13 +170,11 @@ fn restore_demands(value: Cell) -> Result<FrameDemandFacts, String> {
 }
 
 /// Project one callable parameter's invocations and forwarding targets beside its slot.
-fn project_callable_uses((slot, uses): (&usize, &CallableParameterUses)) -> Cell {
-    let forwards = uses.forwards.iter().map(|(target, parameter)| {
-        Cell::Tuple(vec![
-            encode_checked_declaration_identity(target).project(),
-            parameter.project(),
-        ])
-    });
+fn project_callable_uses((slot, uses): (&usize, &CallableParameterUses), text: IdentityText<'_>) -> Cell {
+    let forwards = uses
+        .forwards
+        .iter()
+        .map(|(target, parameter)| Cell::Tuple(vec![text(target).project(), parameter.project()]));
     Cell::Tuple(vec![
         slot.project(),
         Cell::Tuple(vec![
@@ -179,9 +213,9 @@ fn restore_callable_uses(value: Cell) -> Result<(usize, CallableParameterUses), 
 }
 
 /// Project the checked target locator and open type arguments needed by the generic layout worklist.
-fn project_generic_call(call: &GenericCallFacts) -> Cell {
+fn project_generic_call(call: &GenericCallFacts, text: IdentityText<'_>) -> Cell {
     Cell::Tuple(vec![
-        call.target.as_ref().map(encode_checked_declaration_identity).project(),
+        call.target.as_ref().map(text).project(),
         call.receiver.project(),
         IncanType::project_list(&call.arguments),
         call.rebindable.project(),
@@ -207,19 +241,13 @@ fn restore_generic_call(value: Cell) -> Result<GenericCallFacts, String> {
 }
 
 /// Encode one carrier action and only the arguments its checked shape permits.
-fn project_carrier_read(read: &FrameCarrierRead) -> Cell {
+fn project_carrier_read(read: &FrameCarrierRead, text: IdentityText<'_>) -> Cell {
     let (tag, target, types, local, rebindable) = match read {
         FrameCarrierRead::Call {
             target,
             arguments,
             rebindable,
-        } => (
-            0i64,
-            Some(encode_checked_declaration_identity(target)),
-            arguments.as_slice(),
-            None,
-            *rebindable,
-        ),
+        } => (0i64, Some(text(target)), arguments.as_slice(), None, *rebindable),
         FrameCarrierRead::Argument(ty) => (1, None, std::slice::from_ref(ty), None, false),
         FrameCarrierRead::Iteration(item) => (2, None, &[][..], *item, false),
         FrameCarrierRead::MatchBinding(local) => (3, None, &[][..], Some(*local), false),
@@ -263,20 +291,16 @@ fn restore_carrier_read(value: Cell) -> Result<FrameCarrierRead, String> {
 }
 
 /// Project the checked target and exactly one supplier of its receiver type, retaining the field identities in order.
-fn project_member_read(read: &FrameMemberRead) -> Cell {
+fn project_member_read(read: &FrameMemberRead, text: IdentityText<'_>) -> Cell {
     let (local, path, token) = match &read.receiver {
         FrameMemberReceiver::Local(local) => (Some(*local), &[][..], Cell::None),
         FrameMemberReceiver::Fields { local, path } => (Some(*local), path.as_slice(), Cell::None),
         FrameMemberReceiver::Token(ty) => (None, &[][..], Cell::Some(Box::new(ty.project()))),
     };
     Cell::Tuple(vec![
-        encode_checked_declaration_identity(&read.target).project(),
+        text(&read.target).project(),
         local.project(),
-        Cell::List(
-            path.iter()
-                .map(|field| encode_checked_declaration_identity(field).project())
-                .collect(),
-        ),
+        Cell::List(path.iter().map(|field| text(field).project()).collect()),
         token,
     ])
 }
@@ -312,11 +336,9 @@ fn restore_member_read(value: Cell) -> Result<FrameMemberRead, String> {
     })
 }
 
-/// Validate the canonical symbol spelling used by this producer's positioned facts.
+/// The declaration a fact names: by its checked identity, or by its stable path as its library declares it now.
 fn restore_identity(token: &str) -> Result<CanonicalSymbolId, String> {
-    decode_checked_declaration_identity(token)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "namespace nominal selection has no canonical identity".to_owned())
+    read_identity_text(token)
 }
 
 #[cfg(test)]

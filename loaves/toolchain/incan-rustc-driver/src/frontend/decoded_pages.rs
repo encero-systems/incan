@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use incan_frontend::checker_records::GraphBodyRecord;
+use incan_frontend::package_paths::AdoptedTables;
 
 use crate::byte_lengths::recorded_length;
 use crate::native_search::FileGeneration;
@@ -36,18 +37,30 @@ struct CachedPage {
 }
 
 impl DecodedPages {
-    /// Borrow the authenticated identity before sharing its immutable payload with a new invocation.
-    fn lookup(&self, digest: [u8; 32], identity: &str) -> Option<DecodedBodyPage> {
+    /// Borrow the authenticated identity before sharing its immutable payload with a new invocation. A page whose
+    /// package path tables `current` finds resolving otherwise now names declarations that moved: it is not lent.
+    fn lookup(&self, digest: [u8; 32], identity: &str, current: Current<'_>) -> Option<DecodedBodyPage> {
         let cached = self.pages.get(&digest)?;
-        (cached.page.record.identity == identity).then(|| cached.page.clone())
+        let current = cached.page.tables.as_ref().is_none_or(current);
+        (current && cached.page.record.identity == identity).then(|| cached.page.clone())
     }
 
-    /// Admit a digest and its optional file observation, retaining existing values when the digest is already cached.
+    /// Admit a digest and its optional file observation, retaining existing values when the digest is already cached
+    /// with the same package path resolution; a page read again through tables that resolve otherwise replaces it.
     /// The page is charged its row's bytes and the bytes of the body item it holds.
     fn keep(&mut self, digest: [u8; 32], record: &DecodedBodyPage, row_bytes: u64, generation: Option<FileGeneration>) {
         let wire_bytes = row_bytes.saturating_add(record.item_bytes);
         if wire_bytes > MAX_DECODED_WIRE_BYTES {
             return;
+        }
+        if self
+            .pages
+            .get(&digest)
+            .is_some_and(|cached| cached.page.tables != record.tables)
+            && let Some(replaced) = self.pages.remove(&digest)
+        {
+            self.bytes -= replaced.wire_bytes;
+            self.page_order.retain(|kept| *kept != digest);
         }
         if !self.pages.contains_key(&digest) {
             self.make_room(wire_bytes);
@@ -91,6 +104,9 @@ impl DecodedPages {
     }
 }
 
+/// Whether a page's package path tables resolve now as they did when it was read.
+pub(super) type Current<'a> = &'a dyn Fn(&AdoptedTables) -> bool;
+
 /// A decoded checker page before this request resolves its typed executable scope against the pinned snapshot.
 #[derive(Clone)]
 pub(super) struct DecodedBodyPage {
@@ -101,6 +117,9 @@ pub(super) struct DecodedBodyPage {
     /// Encoded bytes of the body item fetched for this page, which its record now holds; zero when the page carried
     /// its body.
     pub(super) item_bytes: u64,
+    /// The package path tables the page was read through, and what they named then; none when read without a
+    /// resolver.
+    pub(super) tables: Option<AdoptedTables>,
 }
 
 static DECODED: Mutex<Option<DecodedPages>> = Mutex::new(None);
@@ -109,18 +128,23 @@ static DECODED: Mutex<Option<DecodedPages>> = Mutex::new(None);
 static DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// Read a record from that exact file generation without opening, reading or hashing its payload.
-pub(super) fn observed(generation: FileGeneration, identity: &str) -> Option<DecodedBodyPage> {
+pub(super) fn observed(generation: FileGeneration, identity: &str, current: Current<'_>) -> Option<DecodedBodyPage> {
     let guard = DECODED.lock().ok()?;
     let pages = guard.as_ref()?;
     let digest = pages.generations.get(&generation)?;
-    pages.lookup(*digest, identity)
+    pages.lookup(*digest, identity, current)
 }
 
 /// Recover the earlier logical record when another file contains those exact bytes under the same owner.
-pub(super) fn decoded(digest: [u8; 32], identity: &str, generation: Option<FileGeneration>) -> Option<DecodedBodyPage> {
+pub(super) fn decoded(
+    digest: [u8; 32],
+    identity: &str,
+    generation: Option<FileGeneration>,
+    current: Current<'_>,
+) -> Option<DecodedBodyPage> {
     let mut guard = DECODED.lock().ok()?;
     let pages = guard.as_mut()?;
-    let record = pages.lookup(digest, identity)?;
+    let record = pages.lookup(digest, identity, current)?;
     pages.remember_generation(generation, digest);
     Some(record)
 }
@@ -174,6 +198,7 @@ mod tests {
             stored: None,
             scope_digest: None,
             item_bytes: 0,
+            tables: None,
         };
         cache.keep(digest, &page, bytes, None);
         digest
@@ -189,25 +214,25 @@ mod tests {
             admit_page(&mut cache, position, 10);
         }
         assert_eq!(cache.pages.len(), MAX_DECODED_PAGES);
-        assert!(cache.lookup(oldest, "owner-0").is_none());
-        assert!(cache.lookup(warm, "owner-1").is_some());
+        assert!(cache.lookup(oldest, "owner-0", &|_| true).is_none());
+        assert!(cache.lookup(warm, "owner-1", &|_| true).is_some());
 
         let mut cache = DecodedPages::default();
         let oldest = admit_page(&mut cache, 0, MAX_DECODED_WIRE_BYTES / 2);
         let warm = admit_page(&mut cache, 1, MAX_DECODED_WIRE_BYTES / 2);
         let oversized = admit_page(&mut cache, 2, MAX_DECODED_WIRE_BYTES + 1);
         assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES);
-        assert!(cache.lookup(oversized, "owner-2").is_none());
-        assert!(cache.lookup(oldest, "owner-0").is_some());
+        assert!(cache.lookup(oversized, "owner-2", &|_| true).is_none());
+        assert!(cache.lookup(oldest, "owner-0", &|_| true).is_some());
         admit_page(&mut cache, 1, MAX_DECODED_WIRE_BYTES / 2);
         assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES);
-        assert!(cache.lookup(oldest, "owner-0").is_some());
+        assert!(cache.lookup(oldest, "owner-0", &|_| true).is_some());
 
         let newest = admit_page(&mut cache, 3, 10);
         assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES / 2 + 10);
-        assert!(cache.lookup(oldest, "owner-0").is_none());
-        assert!(cache.lookup(warm, "owner-1").is_some());
-        assert!(cache.lookup(newest, "owner-3").is_some());
+        assert!(cache.lookup(oldest, "owner-0", &|_| true).is_none());
+        assert!(cache.lookup(warm, "owner-1", &|_| true).is_some());
+        assert!(cache.lookup(newest, "owner-3", &|_| true).is_some());
     }
 
     /// A page that fetched its body item is charged the item too: two small rows whose items fill the bound do not
@@ -227,6 +252,7 @@ mod tests {
                 stored: None,
                 scope_digest: None,
                 item_bytes,
+                tables: None,
             };
             (digest, page)
         };
@@ -237,12 +263,48 @@ mod tests {
         let (second, held) = page(1, MAX_DECODED_WIRE_BYTES / 2);
         cache.keep(second, &held, 10, None);
         assert_eq!(cache.bytes, MAX_DECODED_WIRE_BYTES / 2 + 10);
-        assert!(cache.lookup(first, "owner-0").is_none());
-        assert!(cache.lookup(second, "owner-1").is_some());
+        assert!(cache.lookup(first, "owner-0", &|_| true).is_none());
+        assert!(cache.lookup(second, "owner-1", &|_| true).is_some());
         let (oversized, held) = page(2, MAX_DECODED_WIRE_BYTES);
         cache.keep(oversized, &held, 10, None);
-        assert!(cache.lookup(oversized, "owner-2").is_none());
-        assert!(cache.lookup(second, "owner-1").is_some());
+        assert!(cache.lookup(oversized, "owner-2", &|_| true).is_none());
+        assert!(cache.lookup(second, "owner-1", &|_| true).is_some());
+    }
+
+    /// A kept page read through package path tables is lent only while they resolve as they did; read again through
+    /// tables that resolve otherwise, it replaces the kept page and is charged once.
+    #[test]
+    fn a_page_whose_paths_resolve_otherwise_is_read_again_and_replaced() {
+        use incan_frontend::package_paths::AdoptedTables;
+        let tables = |digest: u8| AdoptedTables {
+            paths: std::sync::Arc::from([]),
+            digest: [digest; 32],
+        };
+        let page = |digest: u8| DecodedBodyPage {
+            record: GraphBodyRecord {
+                identity: "owner".into(),
+                local: Default::default(),
+                final_value: Default::default(),
+                body_ir: None,
+            },
+            stored: None,
+            scope_digest: None,
+            item_bytes: 0,
+            tables: Some(tables(digest)),
+        };
+        let key = [7; 32];
+        let mut cache = DecodedPages::default();
+        cache.keep(key, &page(1), 10, None);
+        let now = |digest: u8| move |held: &AdoptedTables| held.digest == [digest; 32];
+        assert!(cache.lookup(key, "owner", &now(1)).is_some());
+        assert!(
+            cache.lookup(key, "owner", &now(2)).is_none(),
+            "a moved declaration's page was lent"
+        );
+        cache.keep(key, &page(2), 10, None);
+        assert!(cache.lookup(key, "owner", &now(2)).is_some());
+        assert!(cache.lookup(key, "owner", &now(1)).is_none());
+        assert_eq!((cache.pages.len(), cache.page_order.len(), cache.bytes), (1, 1, 10));
     }
 
     /// Measure the allocations retained for checked body pages and confirm the whole batch stays warm.
@@ -265,7 +327,7 @@ mod tests {
         assert_eq!(inputs.len(), 384);
         assert_eq!(pages, inputs.len());
         for ((identity, _), digest) in inputs.iter().zip(digests.iter()) {
-            assert!(cache.lookup(*digest, identity).is_some());
+            assert!(cache.lookup(*digest, identity, &|_| true).is_some());
         }
         let live_before_release = crate::memory_readings::live_heap();
         drop(cache);

@@ -23,7 +23,6 @@ from compiler_source_projection import (
 )
 from compiler_projection_cache import (
     cached_editable_dependency_interface_keys,
-    cached_editable_dependency_span_records,
     cached_project_signature_key,
     editable_dependency_projection,
     project_dependency_module,
@@ -209,26 +208,6 @@ pub def dependency_read_keys(
         None => return Ok([project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)])
 
 
-pub def dependency_span_keys(
-    projections: Borrowed[Dict[str, SourceProjection]],
-    dependency: CompiledBodyDependencyRead,
-    editable_packages: list[str],
-) -> Result[list[RecordKey], str]:
-    """
-    A checked body names an editable dependency's declaration by its span, so it reads that declaration's span record: an
-    edit that moves the declaration or changes its length rechecks the body, and any other edit in the Loaf does not.
-    """
-    match dependency.package:
-        Some(package) =>
-            if package in editable_packages:
-                records = cached_editable_dependency_span_records(
-                    projections, package, dependency.module, dependency.name, dependency.identity,
-                )?
-                return Ok([record.key for record in records])
-            return Ok([])
-        None => return Ok([])
-
-
 pub def project_declaration_span_records(
     projections: Borrowed[Dict[str, SourceProjection]],
     project_sources: Borrowed[Dict[str, str]],
@@ -313,8 +292,6 @@ pub def namespace_dependency_reads(
             named.append((fallback.module, fallback.dependency_reads))
         for module, reads in named:
             for dependency in reads:
-                for key in dependency_span_keys(projections, dependency, editable_packages)?:
-                    add_namespace_read(modules, module, key)
                 for key in dependency_interface_keys(projections, dependency, editable_packages)?:
                     add_namespace_read(modules, module, key)
                 for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
