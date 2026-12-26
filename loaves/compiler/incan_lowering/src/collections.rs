@@ -12,9 +12,10 @@ use crate::carrier_operands::element_plan_operand;
 use crate::dictionary_key_text::dictionary_key_text;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, value_type};
 use crate::layout_types::collection_leaf;
-use crate::lists::list_type_for_leaf;
+use crate::lists::{list_element, list_type_for_element, list_type_for_leaf};
 use crate::models::runtime_storage_marker;
 use crate::plan_indices::table_position;
+use crate::tuple_iterators::enumerated_element;
 use crate::types::primitive_type;
 
 /// Select the canonical collection leaf for an admitted primitive carrier. Hash keys include exact-width integers
@@ -385,6 +386,13 @@ pub fn dictionary_method_signature(
     match method {
         DictMethodId::Keys => Ok(("keys".into(), Vec::new(), list_type_for_leaf(key)?)),
         DictMethodId::Values => Ok(("values".into(), Vec::new(), list_type_for_leaf(value)?)),
+        DictMethodId::Items => {
+            let pair = PlanType::Tuple(vec![
+                enumerated_element(&list_element(&key, 0))?,
+                enumerated_element(&list_element(&value, 0))?,
+            ]);
+            Ok(("items".into(), Vec::new(), list_type_for_element(&pair)?))
+        }
         _ => Err(format!("unsupported Body IR dictionary Method {method:?}")),
     }
 }

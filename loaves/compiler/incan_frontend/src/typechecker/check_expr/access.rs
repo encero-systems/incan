@@ -682,12 +682,13 @@ impl TypeChecker {
     ///
     /// `list[T].append(x)` stores `x` as a `T` and `extend` takes a `list[T]`, `dict[K, V].insert(k, v)` and
     /// `set[T].add(x)` store their arguments as the key, value and element types, `list[T].contains(x)`, `count(x)`
-    /// and `index(x)`, `set[T].contains(x)`, and `dict[K, V].get(k)` and `contains_key(k)` look `x` or `k` up as an
-    /// element or a key (`get`'s default is a `V`), `Option[T].unwrap_or(x)` and `Result[T, E].unwrap_or(x)` return
-    /// `x` as the `T`, and `powf` on a `float` or `f32` takes an exponent of the receiver's own type. The argument is
-    /// checked against that type, so an integer literal there takes the float type a float slot expects, as it does in
-    /// a declaration, and a numeric argument of a narrower type is widened to it (RFC 009). An `Option` of a reference
-    /// (the `Option[&V]` of `dict.get`) and every other method give no expectation.
+    /// and `index(x)`, `set[T].contains(x)`, and `dict[K, V].get(k)`, `pop(k)`, `setdefault(k)` and `contains_key(k)`
+    /// look `x` or `k` up as an element or a key (the default of `get`, `pop` and `setdefault` is a `V`),
+    /// `Option[T].unwrap_or(x)` and `Result[T, E].unwrap_or(x)` return `x` as the `T`, and `powf` on a `float` or
+    /// `f32` takes an exponent of the receiver's own type. The argument is checked against that type, so an integer
+    /// literal there takes the float type a float slot expects, as it does in a declaration, and a numeric argument
+    /// of a narrower type is widened to it (RFC 009). An `Option` of a reference (the `Option[&V]` of `dict.get`)
+    /// and every other method give no expectation.
     fn builtin_method_argument_expectation(base_ty: &ResolvedType, method: &str, index: usize) -> Option<ResolvedType> {
         use incan_lang::lang::types::numerics::NumericTypeId;
         let base_ty = match base_ty {
@@ -730,10 +731,18 @@ impl TypeChecker {
                     (
                         dict_methods::DictMethodId::Insert
                         | dict_methods::DictMethodId::Get
+                        | dict_methods::DictMethodId::Pop
+                        | dict_methods::DictMethodId::SetDefault
                         | dict_methods::DictMethodId::ContainsKey,
                         0,
                     ) => Some(key.clone()),
-                    (dict_methods::DictMethodId::Insert | dict_methods::DictMethodId::Get, 1) => Some(value.clone()),
+                    (
+                        dict_methods::DictMethodId::Insert
+                        | dict_methods::DictMethodId::Get
+                        | dict_methods::DictMethodId::Pop
+                        | dict_methods::DictMethodId::SetDefault,
+                        1,
+                    ) => Some(value.clone()),
                     _ => None,
                 },
                 (Some(CollectionTypeId::Set), [element]) => (index == 0

@@ -162,6 +162,15 @@ pub enum HelperOp {
     /// operands may be frozen bytes, which are not lists. Arguments are in source order, `(lhs, rhs)`, and are only
     /// read; the result is allocated once, at the joined length.
     BytesConcat,
+    /// `needle in haystack` on two bytes values, owned or frozen in any combination: whether `needle` occurs in
+    /// `haystack` as a contiguous run, the empty needle included.
+    ///
+    /// **Argument order is the helper's own: `(haystack, needle)`**, as for [`Self::StrContains`]. Both are only read,
+    /// and nothing is allocated.
+    BytesContains,
+    /// `needle not in haystack` on two bytes values: the negation of [`Self::BytesContains`], a helper of its own as
+    /// [`Self::StrNotContains`] is, with the same `(haystack, needle)` order.
+    BytesNotContains,
 }
 
 impl HelperOp {
@@ -228,6 +237,8 @@ impl HelperOp {
             Self::ListRepeat => "list_repeat",
             Self::RangeListFill => "range_list_fill",
             Self::BytesConcat => "bytes_concat",
+            Self::BytesContains => "bytes_contains",
+            Self::BytesNotContains => "bytes_not_contains",
             Self::ListContains => "list_contains",
             Self::ListNotContains => "list_not_contains",
             Self::SetContains => "set_contains",

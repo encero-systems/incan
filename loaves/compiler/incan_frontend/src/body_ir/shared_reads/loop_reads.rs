@@ -193,7 +193,11 @@ pub(super) fn retain_borrowed_loop_items(
         if !reads(root, None) {
             return;
         }
-        if iterable.hashed && poll.reads_values() && binds(poll.polled, bir::LocalOrigin::Temporary) {
+        // A loop over `items()` polls its key straight into the key binding, which is lent as a polled key is.
+        if iterable.hashed
+            && poll.reads_values()
+            && (binds(poll.polled, bir::LocalOrigin::Temporary) || binds(poll.polled, bir::LocalOrigin::UserBinding))
+        {
             lent.push(poll.polled);
         }
         // A search in a dictionary's values reads each one through a temporary.

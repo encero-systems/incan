@@ -204,6 +204,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.lower_dictionary_values_iteration(source, pattern_local, outer_scope, loop_scope, span, out, body_fn);
             return;
         }
+        if !custom
+            && self.pair_pattern_is_normalizable(pattern_local)
+            && let Some(source) = self.dictionary_items_source(effective_iter_expr)
+        {
+            self.lower_dictionary_items_iteration(source, pattern_local, outer_scope, loop_scope, span, out, body_fn);
+            return;
+        }
 
         // ---- Materialize the iterable exactly once ----
         let (iterator_local, iterator_init, taking) =

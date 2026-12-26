@@ -1,0 +1,10 @@
+# behavior: pop and setdefault change their dict, so a call on a dict that is not mut is refused at check time
+# expect-diagnostic: INCAN-T0001
+
+def take(table: dict[str, int], key: str) -> int:
+    return table.pop(key, 0) + table.setdefault(key, 1)
+
+
+def main() -> None:
+    mut table = {"a": 1}
+    println(take(table, "a"))

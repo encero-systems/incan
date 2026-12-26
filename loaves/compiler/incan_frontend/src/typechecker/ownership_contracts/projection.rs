@@ -635,6 +635,16 @@ impl TypeCheckInfo {
             }
             return Ok(());
         }
+        // `setdefault` returns an exclusive, writable view of the one entry its key selects in a dictionary place.
+        if super::builtins::selects_dictionary_entry(self, loan.span) {
+            if loan.kind != flow::LoanKind::Exclusive
+                || !loan.writable
+                || !matches!(loan.source.projection.last(), Some(flow::Projection::Element(_)))
+            {
+                return Err("setdefault entry differs from its checked dictionary loan");
+            }
+            return Ok(());
+        }
         let call = self
             .protocols
             .explicit_input_calls

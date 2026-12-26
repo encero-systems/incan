@@ -1,0 +1,15 @@
+# behavior: after the last use of a setdefault entry bound to a local, the dict is read freely with get, len and in
+# expect-stdout:
+#   [1]
+#   None
+#   1
+#   true
+
+def main() -> None:
+    mut table: dict[str, list[int]] = {"a": [1]}
+    entry = table.setdefault("a", [0])
+    println(entry)
+    found = table.get("b")
+    println(found)
+    println(len(table))
+    println("a" in table)

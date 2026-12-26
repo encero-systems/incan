@@ -999,7 +999,13 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
         | "dict_get_mut_with_key_text"
         | "dict_find"
         | "dict_find_or"
+        | "add_set"
+        | "pop_dict"
+        | "pop_dict_or"
+        | "setdefault_dict"
+        | "setdefault_dict_probed"
         | "values_dict"
+        | "items_dict"
         | "extend_list_set"
         | "extend_set"
         | "extend_dict" => {
@@ -1017,13 +1023,13 @@ fn retain_runtime_predicates(parameters: &mut [OpenParameter], layouts: &OpenLay
     }
     if matches!(
         operation,
-        "values_dict" | "extend_dict" | "extend_list_set" | "extend_set"
+        "values_dict" | "items_dict" | "extend_dict" | "extend_list_set" | "extend_set" | "setdefault_dict_probed"
     ) {
         retain(key, clone_bound);
     }
     if let Some(value) = value {
         match operation {
-            "dict_find" | "dict_find_or" | "dict_copy_with_key_text" | "values_dict" | "extend_dict" => {
+            "dict_find" | "dict_find_or" | "dict_copy_with_key_text" | "values_dict" | "items_dict" | "extend_dict" => {
                 retain(value, clone_bound);
             }
             "equal_dict" | "unequal_dict" => retain(value, equality),

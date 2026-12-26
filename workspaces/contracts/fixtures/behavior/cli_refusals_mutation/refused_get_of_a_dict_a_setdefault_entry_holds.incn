@@ -1,0 +1,9 @@
+# behavior: while a setdefault entry bound to a local is still used it is the only access to its dict, so `table.get` in that time is refused naming the entry, with both fixes
+# expect-diagnostic: INCAN-T0126
+
+def main() -> None:
+    mut table: dict[str, list[int]] = {"a": [1]}
+    entry = table.setdefault("a", [0])
+    found = table.get("b")
+    println(entry)
+    println(found)

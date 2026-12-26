@@ -1,5 +1,5 @@
-//! `+` and `+=` on bytes: two bytes values, owned or frozen in any combination, join through the one bytes helper,
-//! which reads both operands in place.
+//! `+`, `+=`, `in` and `not in` on bytes: two bytes values, owned or frozen in any combination, join or test
+//! membership through the bytes helpers, which read both operands in place.
 
 use super::lent_reads::{body, copies, settled};
 use super::{AbiV0RuntimeRequirement, bir, shared_reads};
@@ -48,5 +48,63 @@ fn bytes_join_through_the_bytes_helper() -> Result<(), Box<dyn std::error::Error
     }
     let join = body(&module, "join")?;
     assert_eq!(copies(join), 0, "join: {}", join.render_snapshot());
+    Ok(())
+}
+
+/// The place each helper call of `body` reads first, in statement order.
+fn first_helper_arguments(body: &bir::Body) -> Vec<bir::Place> {
+    let mut places = Vec::new();
+    shared_reads::walk(&body.block.stmts, &mut |statement| {
+        if let bir::StatementKind::Call {
+            callee: bir::Callee::Helper(_),
+            args,
+            ..
+        } = &statement.kind
+            && let Some(bir::ArgumentElement::One(bir::Operand::Place(read))) = args.first()
+        {
+            places.push(read.place.clone());
+        }
+    });
+    places
+}
+
+/// Verify that `in` and `not in` between bytes values, owned or frozen, call the bytes membership helpers with the
+/// haystack first and copy neither operand, and that owned bytes beside frozen bytes compare without a helper and
+/// without a copy.
+#[test]
+fn bytes_membership_through_the_bytes_helpers() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "const RAW: FrozenBytes = b\"ab\"\n\n\
+                  def inside(needle: bytes, data: bytes) -> bool:\n    return needle in data\n\n\
+                  def outside(data: bytes) -> bool:\n    return RAW not in data\n\n\
+                  def frozen(needle: bytes) -> bool:\n    return needle in RAW\n\n\
+                  def compared(data: bytes) -> bool:\n    return data < RAW\n";
+    let module = settled(source)?;
+    for (name, helper) in [
+        ("inside", "bytes_contains"),
+        ("outside", "bytes_not_contains"),
+        ("frozen", "bytes_contains"),
+    ] {
+        let body = body(&module, name)?;
+        let snapshot = body.render_snapshot();
+        assert_eq!(helpers(body), vec![helper], "{name}: {snapshot}");
+        let required = AbiV0RuntimeRequirement::RuntimeHelper(helper.to_owned());
+        assert!(body.runtime_requirements.contains(&required), "{name}: {snapshot}");
+        assert_eq!(copies(body), 0, "{name}: {snapshot}");
+    }
+    let inside = body(&module, "inside")?;
+    let data = inside
+        .locals
+        .iter()
+        .find(|local| local.name.as_deref() == Some("data"))
+        .ok_or("inside has no data local")?;
+    assert_eq!(
+        first_helper_arguments(inside),
+        vec![bir::Place::from_local(data.id)],
+        "{}",
+        inside.render_snapshot()
+    );
+    let compared = body(&module, "compared")?;
+    assert!(helpers(compared).is_empty(), "{}", compared.render_snapshot());
+    assert_eq!(copies(compared), 0, "{}", compared.render_snapshot());
     Ok(())
 }

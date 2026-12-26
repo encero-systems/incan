@@ -161,6 +161,7 @@ sum! { BuiltinMethodId {
 sum! { BytesMethodId {
     Decode = 0x1ae3fcff1a58,
     AsSlice = 0xc64a953e4b13,
+    Len = 0x58fa4ba6b2e3,
 } }
 
 model! { CallableParam {
@@ -362,6 +363,9 @@ sum! { DictMethodId {
     Insert = 0x8aa318eb7eaa,
     ContainsKey = 0x2074015bf301,
     Clear = 0x83b12c2216ef,
+    Pop = 0x4d616d53988e,
+    SetDefault = 0x2e1c96330947,
+    Items = 0xfb8e7a1a3cb7,
 } }
 
 sum! { EntrypointEffect {
@@ -565,6 +569,8 @@ sum! { HelperOp {
     InstallPanicHook = 0xce3f1b1f2d41,
     RangeListFill = 0xf9670dffc3c6,
     BytesConcat = 0xd5af6ec70948,
+    BytesContains = 0xa8214e527f99,
+    BytesNotContains = 0x7e980b23eef3,
 } }
 
 model! { ImplementedTrait {

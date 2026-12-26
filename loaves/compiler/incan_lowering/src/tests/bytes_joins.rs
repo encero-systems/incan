@@ -1,5 +1,6 @@
-//! `a + b` on bytes lends each operand as a byte slice, owned bytes and frozen bytes alike, and joins them in one
-//! runtime call that allocates the result once; no operand is copied on the way.
+//! `a + b` and `a in b` on bytes lend each operand as a byte slice, owned bytes and frozen bytes alike, and join or
+//! search them in one runtime call; the join allocates its result once, the search nothing, and no operand is copied
+//! on the way.
 
 use std::sync::Arc;
 
@@ -95,5 +96,75 @@ fn bytes_join_lends_both_operands_and_calls_the_join_once() -> Result<(), String
         1,
         "{literal:?}"
     );
+    Ok(())
+}
+
+/// Lower `needle in haystack` (`not in` when `negate`) with the frame's frozen bytes local as the haystack and its
+/// owned bytes parameter as the needle into a boolean local, and return the paths it calls.
+fn contained(negate: bool) -> Result<Vec<String>, String> {
+    let span = span();
+    let bytes = PlanType::List(ListLeaf::U8, 1);
+    let module = BodyIrModule::declarations_only("bytes_joins".into());
+    let local = |ty: PlanType| Local { ty, span: span.clone() };
+    let mut builder = synthetic_builder(
+        synthetic_program_context(&module, Arc::default()),
+        SyntheticFrame {
+            // The plan's slot 0 is the frame's own result; Body IR local `n` is plan slot `n + 1`.
+            locals: vec![
+                local(PlanType::Unit),
+                local(PlanType::Bool),
+                local(bytes),
+                local(PlanType::FrozenBytes),
+            ],
+            parameter_count: 2,
+            file: "bytes_joins.incn".into(),
+            module_identity: "bytes_joins".into(),
+            unions: Vec::new(),
+            intrinsics: Vec::new(),
+            name: "contain".into(),
+            owned: Vec::new(),
+        },
+    );
+    let _ = builder.new_block(&span);
+    let read = |local: u32| Operand::place(SourcePlace::from_local(LocalId(local)), OwnershipFact::Borrow, false);
+    let arguments = [ArgumentElement::One(read(2)), ArgumentElement::One(read(1))];
+    let helper = if negate {
+        HelperOp::BytesNotContains
+    } else {
+        HelperOp::BytesContains
+    };
+    lower_runtime_helper(
+        &mut builder,
+        helper,
+        &arguments,
+        &Some(SourcePlace::from_local(LocalId(0))),
+        &span,
+    )?;
+    Ok(called_paths(&builder.blocks))
+}
+
+/// Membership lends the frozen haystack through its view and the owned needle as its slice, and calls the runtime
+/// search once, copying and allocating nothing.
+#[test]
+fn bytes_membership_lends_both_operands_and_searches_once() -> Result<(), String> {
+    for (negate, search) in [
+        (false, "incan_native_runtime::contains_bytes"),
+        (true, "incan_native_runtime::not_contains_bytes"),
+    ] {
+        let paths = contained(negate)?;
+        assert_eq!(paths.iter().filter(|path| *path == search).count(), 1, "{paths:?}");
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "incan_native_runtime::frozen_bytes_view"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.contains("copy_frozen_bytes")
+                || path.contains("clone_list")
+                || path.contains("concat_bytes")),
+            "{paths:?}"
+        );
+    }
     Ok(())
 }

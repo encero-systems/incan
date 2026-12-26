@@ -13,6 +13,15 @@ pub enum DictMethodId {
     ContainsKey,
     /// Remove all elements from the receiver in place.
     Clear,
+    /// `d.pop(key)` removes the entry and returns its value as an `Option`; `d.pop(key, default)` returns the value or
+    /// `default`. The stored value moves out.
+    Pop,
+    /// `d.setdefault(key, default)` inserts `default` when the key is absent and returns a writable view of the stored
+    /// value. The default is evaluated before the call.
+    SetDefault,
+    /// `d.items()` gives every entry as a key and value pair; a loop that names both reads each entry where it is
+    /// stored, and writes the stored value when its body changes the value.
+    Items,
 }
 
 pub type DictMethodInfo = LangItemInfo<DictMethodId>;
@@ -67,6 +76,30 @@ pub const DICT_METHODS: &[DictMethodInfo] = &[
         RFC::_129,
         Since(0, 6),
     ),
+    info(
+        DictMethodId::Pop,
+        "pop",
+        &[],
+        "`pop(key)` removes the entry for `key` and returns `Some(value)`, or `None` when the key is absent; `pop(key, default)` returns the removed value, or `default` when the key is absent. The stored value moves out of the dict; nothing is copied.",
+        RFC::_009,
+        Since(0, 6),
+    ),
+    info(
+        DictMethodId::SetDefault,
+        "setdefault",
+        &[],
+        "`setdefault(key, default)` inserts `default` for `key` when the key is absent, and returns the value stored for `key`. The result is a writable view of the stored value: `counts.setdefault(word, []).append(line)` changes the list in the dict. The default is evaluated before the call, whether or not it is inserted, and the key is copied only when it is inserted. While the view lives it is the only access to the dict; another access to the dict in that time is refused with `INCAN-T0126`. Bound to a new local, the result stays that view while the local lives: after `mut count = counts.setdefault(word, 0)`, `count += 1` changes the stored count.",
+        RFC::_009,
+        Since(0, 6),
+    ),
+    info(
+        DictMethodId::Items,
+        "items",
+        &[],
+        "Return the key and value of every entry as pairs, in the dict's iteration order, as `keys()` and `values()` give them. A `for key, value in table.items():` loop reads each entry where it is stored, without copying the key or the value, and a body that changes `value` changes the value stored in the dict, as a loop over `values()` does. Any other use of the result is a list of copied pairs.",
+        RFC::_009,
+        Since(0, 6),
+    ),
 ];
 
 /// Resolve a dict method spelling to its stable id.
@@ -92,6 +125,9 @@ pub const fn info_for(id: DictMethodId) -> &'static DictMethodInfo {
         DictMethodId::Insert => const { &DICT_METHODS[3] },
         DictMethodId::ContainsKey => const { &DICT_METHODS[4] },
         DictMethodId::Clear => const { &DICT_METHODS[5] },
+        DictMethodId::Pop => const { &DICT_METHODS[6] },
+        DictMethodId::SetDefault => const { &DICT_METHODS[7] },
+        DictMethodId::Items => const { &DICT_METHODS[8] },
     }
 }
 
@@ -108,15 +144,19 @@ const _: () = {
     }
 };
 
-/// Whether calling the method changes the dict it is called on: `insert` and `clear` do; `keys`, `values`, `get` and
-/// `contains_key` only read it.
+/// Whether calling the method changes the dict it is called on: `insert`, `clear`, `pop` and `setdefault` do; `keys`,
+/// `values`, `items`, `get` and `contains_key` only read it.
 ///
 /// The checker reads this one fact wherever it asks whether a call changes its receiver. The match is exhaustive,
 /// so a new method states its effect.
 pub const fn changes_receiver(id: DictMethodId) -> bool {
     match id {
-        DictMethodId::Insert | DictMethodId::Clear => true,
-        DictMethodId::Keys | DictMethodId::Values | DictMethodId::Get | DictMethodId::ContainsKey => false,
+        DictMethodId::Insert | DictMethodId::Clear | DictMethodId::Pop | DictMethodId::SetDefault => true,
+        DictMethodId::Keys
+        | DictMethodId::Values
+        | DictMethodId::Items
+        | DictMethodId::Get
+        | DictMethodId::ContainsKey => false,
     }
 }
 

@@ -33,7 +33,7 @@ pub fn type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     error
 }
 
-/// Refuse an operator that mixes bytes and text, such as `b"a" + "b"` or `data += text`.
+/// Refuse an operator that mixes bytes and text, such as `b"a" + "b"`, `data += text`, `data == "ab"` or `"a" in data`.
 ///
 /// Bytes and text never convert into each other implicitly, so the refusal names both conversions: `encode()` turns
 /// text into bytes and `decode()` turns bytes into text. `left` and `right` are the operand types as written, and the
@@ -44,7 +44,7 @@ pub fn bytes_and_text_operands(left: &str, op: &str, right: &str, span: Span) ->
         span,
     )
     .with_note("Bytes and text do not convert into each other implicitly")
-    .with_hint("Encode the text with .encode() to join bytes, or decode the bytes with .decode() to join text")
+    .with_hint("Encode the text with .encode() to work in bytes, or decode the bytes with .decode() to work in text")
 }
 
 /// Build the diagnostic for an owned use of a borrowed value whose type has no clone (RFC 164).

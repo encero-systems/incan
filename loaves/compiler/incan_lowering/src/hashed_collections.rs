@@ -398,7 +398,7 @@ pub fn set_method(
     match method {
         SetMethodId::Clear => clear_collection(builder, arguments, destination, span),
         SetMethodId::Contains => collection_contains(builder, false, arguments, destination, span),
-        SetMethodId::Add => collection_insert_method(builder, "Set.add", arguments, destination, span),
+        SetMethodId::Add => crate::dict_entries::set_add(builder, arguments, destination, span),
     }
 }
 
@@ -418,6 +418,9 @@ pub fn dictionary_method(
     }
     if method == DictMethodId::Insert {
         return collection_insert_method(builder, "Dict.insert", arguments, destination, span);
+    }
+    if matches!(method, DictMethodId::Pop | DictMethodId::SetDefault) {
+        return crate::dict_entries::dictionary_entry(builder, method, arguments, destination, span);
     }
     // A static's dictionary is read under its guard, so the call copies neither the static nor the dictionary.
     if let Some(guarded) = guarded_collection(builder, arguments)? {

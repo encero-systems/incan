@@ -89,6 +89,11 @@ pub fn values_dict<K, V: Clone>(values: &HashMap<K, V>) -> Vec<V> {
     values.values().cloned().collect()
 }
 
+/// Copy every entry as a key and value pair, in native order, as `keys_dict` and `values_dict` order them.
+pub fn items_dict<K: Clone, V: Clone>(values: &HashMap<K, V>) -> Vec<(K, V)> {
+    values.iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+}
+
 /// A loop's walk over a dictionary whose body changes the visited values in place: each poll lends the next key and
 /// an exclusive reference to its value, so the loop visits each entry once and copies no key.
 pub struct DictEntryWalk<'a, K, V> {

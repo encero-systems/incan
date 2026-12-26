@@ -1,20 +1,27 @@
-//! Exact byte literal materialization through the legacy Vec[u8] representation, and the join of two bytes values.
+//! Exact byte literal materialization through the legacy Vec[u8] representation, and the join, membership and
+//! comparison of two bytes values.
 
 use incan_mir_plan_native::{
     Constant, ExternalFunction, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
-    ArgumentElement, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
+    ArgumentElement, BinOp, Constant as SourceConstant, Operand as SourceOperand, Place as SourcePlace,
 };
 
 use crate::builtins::{APPEND_LIST, EMPTY_LIST, emit_list_declaration, list_declaration};
+use crate::calls::instantiated_external_call;
 use crate::frame::{Builder, literal, read_place, temporary};
 use crate::list_methods::call_destination;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, emit_declared_slice_view};
+use crate::operators::comparison_trait_path;
 use crate::sequence_builtins::source_operand_type;
 
 /// The runtime join of two byte slices into one buffer allocated at the joined length.
 const CONCAT_BYTES: &str = "incan_native_runtime::concat_bytes";
+/// The runtime test whether one byte slice occurs in another, reading both in place.
+const CONTAINS_BYTES: &str = "incan_native_runtime::contains_bytes";
+/// The negation of [`CONTAINS_BYTES`], a runtime function of its own as the helper is.
+const NOT_CONTAINS_BYTES: &str = "incan_native_runtime::not_contains_bytes";
 /// The runtime view of frozen bytes as the byte slice they hold, without copying them.
 const FROZEN_BYTES_VIEW: &str = "incan_native_runtime::frozen_bytes_view";
 
@@ -43,6 +50,63 @@ pub fn lower_bytes_concat(
     };
     let output = call_destination(builder, destination, declaration.return_type.clone(), span)?;
     emit_list_declaration(builder, declaration, operands, output, span)
+}
+
+/// Lower `needle in haystack` (or `not in`, when `negate`) on two checked bytes values, owned or frozen in any
+/// combination. The arguments arrive in the helper's `(haystack, needle)` order; each is lent as a byte slice in
+/// place, so nothing is copied or allocated.
+pub fn lower_bytes_contains(
+    builder: &mut Builder,
+    negate: bool,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let [ArgumentElement::One(haystack), ArgumentElement::One(needle)] = arguments else {
+        return Err("unsupported Body IR bytes_contains arguments".into());
+    };
+    let operands = vec![byte_slice(builder, haystack, span)?, byte_slice(builder, needle, span)?];
+    let slice = PlanType::SliceRef(vec![PlanType::U8]);
+    let declaration = ExternalFunction {
+        path: if negate { NOT_CONTAINS_BYTES } else { CONTAINS_BYTES }.into(),
+        type_arguments: Vec::new(),
+        parameters: vec![slice.clone(), slice],
+        return_type: PlanType::Bool,
+        span: span.clone(),
+    };
+    let output = call_destination(builder, destination, PlanType::Bool, span)?;
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, operands, output, span)
+}
+
+/// Whether a comparison pairs owned bytes with frozen bytes, which no single native type compares.
+pub(crate) fn mixed_bytes(left: &PlanType, right: &PlanType) -> bool {
+    let owned = PlanType::List(ListLeaf::U8, 1);
+    (*left == owned && *right == PlanType::FrozenBytes) || (*left == PlanType::FrozenBytes && *right == owned)
+}
+
+/// Compare owned bytes with frozen bytes, in either order, as the byte slices both hold: each is lent in place and
+/// the slices compare by the native slice equality or ordering, byte by byte, as two owned or two frozen values do.
+pub(crate) fn mixed_bytes_comparison(
+    builder: &mut Builder,
+    operator: BinOp,
+    [left, right]: [&SourceOperand; 2],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let operands = vec![byte_slice(builder, left, span)?, byte_slice(builder, right, span)?];
+    let output = temporary(builder, PlanType::Bool, span);
+    instantiated_external_call(
+        builder,
+        comparison_trait_path(operator),
+        vec![PlanType::NativeSlice(vec![PlanType::U8]); 2],
+        vec![PlanType::SliceRef(vec![PlanType::U8]); 2],
+        PlanType::Bool,
+        operands,
+        output.clone(),
+        span,
+    )?;
+    Ok(read_place(output, false, span))
 }
 
 /// Lend one bytes operand as a shared byte slice without copying its contents. Returns the slice operand.

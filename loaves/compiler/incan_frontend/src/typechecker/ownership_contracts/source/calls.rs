@@ -278,6 +278,8 @@ impl Builder<'_> {
         let (place, mut incoming) = if let Some(place) = self.optional_place(receiver)? {
             let incoming = self.evaluate_place(receiver, incoming)?;
             (place, incoming)
+        } else if let Some(view) = self.setdefault_receiver(receiver, &incoming)? {
+            view
         } else if self.prospective {
             let (place, result) = self.borrowed_call_input(receiver, span, incoming)?;
             dependencies = result.loans;

@@ -714,10 +714,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
         if let Some(helper) = bytes_helper_for_binop(op, lhs_ty, rhs_ty) {
             self.record_runtime_requirement(AbiV0RuntimeRequirement::RuntimeHelper(helper.as_str().to_string()));
-            self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+            // Membership reads both operands in place and allocates nothing; only the join allocates its result.
+            if helper == bir::HelperOp::BytesConcat {
+                self.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+            }
+            // Membership takes `(haystack, needle)`, as text membership does; the join keeps source order.
+            let arguments = match helper {
+                bir::HelperOp::BytesContains | bir::HelperOp::BytesNotContains => vec![rhs_operand, lhs_operand],
+                _ => vec![lhs_operand, rhs_operand],
+            };
             return self.push_call_temp(
                 bir::Callee::Helper(helper),
-                fixed_elements(vec![lhs_operand, rhs_operand]),
+                fixed_elements(arguments),
                 result_ty,
                 scope,
                 span,

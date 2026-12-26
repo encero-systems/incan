@@ -107,6 +107,28 @@ pub fn concat_bytes(left: &[u8], right: &[u8]) -> Vec<u8> {
     list_concat(left, right)
 }
 
+/// Whether `needle` occurs in `haystack` as one contiguous run of bytes; the empty needle occurs in every haystack.
+///
+/// Both are read in place and nothing is allocated: each candidate start is found by its first byte, and only there
+/// is the rest of the needle compared.
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((first, rest)) = needle.split_first() else {
+        return true;
+    };
+    let Some(last_start) = haystack.len().checked_sub(needle.len()) else {
+        return false;
+    };
+    haystack[..=last_start]
+        .iter()
+        .enumerate()
+        .any(|(start, byte)| byte == first && haystack[start + 1..start + needle.len()] == *rest)
+}
+
+/// Whether `needle` does not occur in `haystack`: the negation of [`contains_bytes`], for `not in`.
+pub fn not_contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !contains_bytes(haystack, needle)
+}
+
 /// `count` clones of an owned value, refusing a negative count as the legacy helper does.
 pub fn repeat_list<T: Clone>(value: T, count: i64) -> Vec<T> {
     list_repeat(value, count)

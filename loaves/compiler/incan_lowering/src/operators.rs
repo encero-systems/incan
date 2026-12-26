@@ -982,6 +982,9 @@ fn collection_comparison(
     if left_type == PlanType::FrozenBytes && right_type == PlanType::FrozenBytes {
         return frozen_byte_comparison(builder, operator, left, right, span).map(Some);
     }
+    if crate::bytes_plan::mixed_bytes(&left_type, &right_type) {
+        return crate::bytes_plan::mixed_bytes_comparison(builder, operator, [left, right], span).map(Some);
+    }
     let left_shape = equality_shape(&left_type);
     let right_shape = equality_shape(&right_type);
     let (Some(first), Some(second)) = (left_shape, right_shape) else {

@@ -28,6 +28,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(expr_span);
+        // A match the checker typed as nothing discards the value of each expression arm, as a statement match does.
+        let discards_value =
+            self.resolve_ty(expr_span) == IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit);
         if arms
             .iter()
             .any(|arm| !match_pattern_is_supported(&arm.node.pattern.node))
@@ -105,7 +108,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.retain_carrier_payload_candidate(&scrutinee_place, &mut pattern, access);
             }
 
-            let lowered_arm = self.lower_match_arm_body(arm, arm_scope, pattern, &subjects, &mut reaching_moves);
+            let lowered_arm =
+                self.lower_match_arm_body(arm, arm_scope, pattern, &subjects, &mut reaching_moves, discards_value);
 
             // ---- Restore the enclosing scope's bindings before moving on to the next (mutually exclusive) arm ----
             self.restore_local_bindings(saved_bindings);
@@ -134,6 +138,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         )
     }
 
+    /// Whether an expression arm of a discarding match already yields nothing, so its result is the arm's own value.
+    fn discarded_value_is_unit(&self, span: ast::Span) -> bool {
+        matches!(
+            self.resolve_ty(span),
+            IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit)
+                | IncanType::Never
+                | IncanType::Unknown
+        )
+    }
+
     /// Lower one match arm's guard and body in the arm's own scope, after its pattern bound its locals, and record the
     /// explicit transfer subjects' moves that reach the end of the arm.
     fn lower_match_arm_body(
@@ -143,6 +157,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         pattern: bir::Pattern,
         subjects: &HashSet<bir::LocalId>,
         reaching_moves: &mut Vec<HashSet<bir::LocalId>>,
+        discards_value: bool,
     ) -> bir::MatchArm {
         // ---- Guard and body see this arm's own pattern bindings, shadowing any outer binding of the same name
         // ----
@@ -160,6 +175,12 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .map(|g| self.lower_expr_to_operand(g, arm_scope, &mut guard_stmts));
 
         let (body_stmts, result) = match &arm.node.body {
+            ast::MatchBody::Expr(e) if discards_value && !self.discarded_value_is_unit(e.span) => {
+                let mut stmts = Vec::new();
+                let _ = self.lower_expr_to_operand(e, arm_scope, &mut stmts);
+                self.insert_scope_drops(&mut stmts, arm_scope);
+                (stmts, bir::Operand::Constant(bir::Constant::Unit))
+            }
             ast::MatchBody::Expr(e) => {
                 let mut stmts = Vec::new();
                 let result = self.lower_boundary_value(e, None, arm_scope, &mut stmts);

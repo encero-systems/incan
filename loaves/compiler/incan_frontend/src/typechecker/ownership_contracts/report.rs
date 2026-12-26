@@ -99,6 +99,9 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             ConflictKind::Outlives(loan) => error
                 .with_related_span(graph.loans[loan.0].span, "the borrowed storage is reached here")
                 .with_hint("Store a value that owns what it holds, or keep the holder local to this function"),
+            ConflictKind::ActiveLoan(loan) if entry_loan(graph, facts, loan).is_some() => {
+                entry_conflict(graph, analysis, facts, conflict.node, loan).unwrap_or(error)
+            }
             ConflictKind::ActiveLoan(loan) => {
                 let use_ = dependent_use(graph, analysis, conflict.node, loan);
                 let mut error = error;
@@ -625,4 +628,70 @@ pub(super) struct DependentUse {
     pub(super) span: Span,
     loan: LoanId,
     holder: Option<incan_semantics_core::CanonicalSymbolId>,
+}
+
+/// Whether `kept` is `loan` or a loan taken from it.
+fn keeps_loan(graph: &Graph, kept: LoanId, loan: LoanId) -> bool {
+    let mut current = Some(kept);
+    while let Some(id) = current {
+        if id == loan {
+            return true;
+        }
+        current = graph.loans.get(id.0).and_then(|kept| kept.parent);
+    }
+    false
+}
+
+/// The local bound to the entry a `setdefault` call selects, when it holds `loan` or a loan taken from it.
+fn entry_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanId) -> Option<incan_semantics_core::CanonicalSymbolId> {
+    let held = graph.loans.get(loan.0)?;
+    if !super::builtins::selects_dictionary_entry(facts, held.span) {
+        return None;
+    }
+    graph
+        .local_loans
+        .iter()
+        .find_map(|(local, &kept)| keeps_loan(graph, kept, loan).then(|| local.clone()))
+}
+
+/// Refuse a use of a dict while a local bound to one of its `setdefault` entries may still be used. The entry holds
+/// the dict exclusively, because the call may insert into it, so the dict is neither copied nor read until the
+/// entry's last use. The error names the entry and the dict and shows both ways out: use the entry for the last time
+/// first, or read the value again through the dict after the change.
+fn entry_conflict(
+    graph: &Graph,
+    analysis: &Analysis,
+    facts: &TypeCheckInfo,
+    conflict: usize,
+    loan: LoanId,
+) -> Option<CompileError> {
+    let holder = entry_loan(graph, facts, loan)?;
+    let entry = &holder.declaration_name;
+    let operation = &graph.nodes[conflict];
+    let (dict, verb) = match &operation.event {
+        Event::Access { place, access, .. } => (
+            display_place(place),
+            match access {
+                Access::Move => "moves",
+                Access::Read => "is read",
+                _ => "changes",
+            },
+        ),
+        _ => (display_place(&graph.loans[loan.0].source), "is used"),
+    };
+    let mut error = CompileError::type_error(
+        format!("`{dict}` {verb} here while `{entry}`, an entry of it from `setdefault`, is still used"),
+        operation.span,
+    )
+    .with_stable_code("INCAN-T0126")
+    .with_related_span(
+        graph.loans[loan.0].span,
+        format!("`{entry}` holds `{dict}` from here, because `setdefault` may insert into it"),
+    );
+    if let Some(use_) = dependent_use(graph, analysis, conflict, loan) {
+        error = error.with_related_span(use_.span, format!("`{entry}` is used again here"));
+    }
+    Some(error.with_hint(format!(
+        "Use `{entry}` for the last time before this line, or read the value again with `{dict}[key]` after it"
+    )))
 }

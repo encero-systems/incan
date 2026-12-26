@@ -607,8 +607,20 @@ impl TypeChecker {
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
         let previous_function_values = self.mutation.replace_function_values(Default::default());
+        let returns_value = !matches!(self.current_yield_context, YieldContext::Generator { .. })
+            && self
+                .symbols
+                .current_return_type()
+                .is_some_and(|ty| !matches!(ty, ResolvedType::Unit | ResolvedType::Never | ResolvedType::Unknown));
+        let trailing = if returns_value {
+            super::super::reachability::trailing_value_matches(body)
+        } else {
+            Vec::new()
+        };
+        let previous_trailing = std::mem::replace(&mut self.trailing_value_matches, trailing);
 
         self.check_statement_block(body);
+        self.trailing_value_matches = previous_trailing;
         self.finalize_comprehension_collection_sources();
 
         self.consumed_iterator_bindings = previous_iterators;

@@ -285,9 +285,9 @@ fn repo_root() -> Result<PathBuf, String> {
 
 /// Collect the production Rust sources beneath one ring directory.
 ///
-/// A `tests` directory, a directory whose name ends in `_tests`, and a `tests.rs` module are test code and stay outside
-/// the guard, which is about product code. A root that does not exist is a broken guard,
-/// not an empty one, so the walk refuses it instead of quietly scanning nothing.
+/// A `tests` directory, a directory whose name ends in `_tests`, a `tests.rs` module and a module whose file name ends
+/// in `_tests.rs` are test code and stay outside the guard, which is about product code. A root that does not exist is
+/// a broken guard, not an empty one, so the walk refuses it instead of quietly scanning nothing.
 fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
     assert!(
         root.is_dir(),
@@ -307,7 +307,10 @@ fn collect_rs_files(root: &Path) -> Vec<PathBuf> {
                 if !is_test_directory(name) {
                     stack.push(path);
                 }
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") && name != "tests.rs" {
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+            {
                 files.push(path);
             }
         }
@@ -780,7 +783,7 @@ const REGISTRIES: &[(&str, &dyn RoundTrip)] = &[
         "bytes_methods_spellings_unique_and_resolvable",
         &RegistryRoundTrip {
             label: "bytes method",
-            expected_len: 2,
+            expected_len: 3,
             items: bytes_methods::BYTES_METHODS,
             id_of: |info| info.id,
             canonical_of: |info| info.canonical,
@@ -793,7 +796,7 @@ const REGISTRIES: &[(&str, &dyn RoundTrip)] = &[
         "dict_methods_spellings_unique_and_resolvable",
         &RegistryRoundTrip {
             label: "dict method",
-            expected_len: 6,
+            expected_len: 9,
             items: dict_methods::DICT_METHODS,
             id_of: |info| info.id,
             canonical_of: |info| info.canonical,
