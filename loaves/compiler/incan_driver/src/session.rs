@@ -56,7 +56,9 @@ pub struct CompilationAnalysis {
     namespace_bodies: NamespaceBodies,
     pub(crate) namespace_package_roots: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     lowering_namespaces: Vec<Arc<incan_frontend::checker_records::GraphNamespaceHeader>>,
-    /// A bounded index into the owned header list; source keys copy once and retire with this analysis.
+    /// A bounded index into the owned header list; source keys copy once and retire with this analysis. A source has
+    /// at most one header: collection keeps one module per physical file, a module is admitted by a record or by a
+    /// header but never both, and admission refuses a header whose source is not the module's.
     lowering_namespace_positions: BTreeMap<String, usize>,
 }
 

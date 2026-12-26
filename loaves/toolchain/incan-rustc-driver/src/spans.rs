@@ -528,11 +528,21 @@ mod tests {
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores the text with the generated entries, under the same name, and nothing is written under that name.
+    ///
+    /// The name lies in the process's shared temporary directory, where an earlier toolchain wrote these files, so the
+    /// text carries this run's own mark: the name is one no earlier run can have written.
     #[test]
     fn checked_texts_restore_the_text_in_a_process_without_a_record() -> Result<(), String> {
         let name = "/nowhere/test_handed_off.incn";
-        let text = "def test_one() -> None:\n    pass\n\n\ndef generated_entry() -> None:\n    test_one()\n";
-        retain_checked_sources(&[(PathBuf::from(name), text.to_string())])?;
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        let text = format!(
+            "# run {} {run}\ndef test_one() -> None:\n    pass\n\n\ndef generated_entry() -> None:\n    test_one()\n",
+            std::process::id()
+        );
+        retain_checked_sources(&[(PathBuf::from(name), text.clone())])?;
         let recorded = checked_source(name).ok_or("the checked text was not recorded")?;
         let carried = checked_texts()?;
         retain_checked_sources(&[])?;

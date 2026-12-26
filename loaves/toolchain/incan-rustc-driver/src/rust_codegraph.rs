@@ -526,8 +526,10 @@ impl rustc_driver::Callbacks for Observer {
         rustc_driver::Compilation::Continue
     }
 
-    /// Extract only after name resolution and type checking succeeded; method targets come from typeck results.
+    /// Check the crate's calls into Incan-lowered functions when it asks, then extract only after name resolution and
+    /// type checking succeeded; method targets come from typeck results.
     fn after_analysis(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {
+        crate::lowered_call_check::verify(tcx);
         let Some(output) = self.output.as_deref() else {
             return rustc_driver::Compilation::Continue;
         };

@@ -602,8 +602,11 @@ impl NamespacePages {
                         Vec::new()
                     }
                     None => {
+                        // This compile lowered the module's admitted owners and recorded their frames itself, so a
+                        // missing witness is the compiler's own inconsistency: no rebuild of the library can help.
                         return Err(format!(
-                            "completed namespace `{source}` has no native frame witnesses; rebuild the library with the current compiler"
+                            "internal compiler error: this compile lowered admitted owners of `{source}` but recorded no \
+                             native frame witnesses for them; please report it with the command that failed"
                         ));
                     }
                 };
@@ -852,7 +855,7 @@ fn read_legacy_namespace(
     };
     let _page = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::restore_namespace", module = source, bytes = encoded.len()).entered();
     let record = internal_models::decode_owned_namespace_view(&encoded).map_err(namespace_codec_error)?;
-    let snapshot = root.join(SCOPE_SNAPSHOT);
+    let snapshot = root.join(internal_models::reopen_selection_name());
     let carries_snapshot = snapshot.try_exists().map_err(|error| {
         RecordAdapterFault::InvalidField(format!(
             "cannot inspect executable scope snapshot {}: {error}",
@@ -868,9 +871,6 @@ fn read_legacy_namespace(
     })
     .map(|selected| selected.map(|(record, _, _)| record))
 }
-
-/// The file a request stages its executable scopes in; the scope reader opens the same name.
-const SCOPE_SNAPSHOT: &str = "reopen-snapshot.crumb";
 
 /// Whether a stored executable namespace names a scope or an item, which only a snapshot supplies. Its scope and item
 /// directories are read without restoring its body.

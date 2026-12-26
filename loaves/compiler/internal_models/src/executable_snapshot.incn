@@ -59,6 +59,11 @@ pub def executable_snapshot_descriptor(snapshot: Borrowed[Snapshot], origin: Bor
     ])
 
 
+pub def reopen_selection_name() -> str:
+    """The file a request stages its snapshot descriptor in, for readers outside Incan; the one spelling of that name."""
+    return REOPEN_SELECTION
+
+
 pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[bytes]) -> Result[ExecutableSnapshot, str]:
     """Open the named generation and view after admitting the trusted request descriptor."""
     fields = decode_graph_row(encoded, ROW, description(), 4)?

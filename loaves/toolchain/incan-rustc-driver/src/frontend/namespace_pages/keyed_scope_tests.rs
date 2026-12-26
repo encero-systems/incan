@@ -1,6 +1,6 @@
 //! A keyed namespace page is offered by what the request carries, never by an error turned into absence.
 
-use super::{NamespacePages, SCOPE_SNAPSHOT, read_legacy_namespace, reads_through_snapshot};
+use super::{NamespacePages, RecordAdapterFault, read_legacy_namespace, reads_through_snapshot};
 use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
 use incan_frontend::typechecker::executable_frames::{ExecutableScopeRecords, encode_graph_executable_namespace};
 use incan_frontend::{lexer, parser, typechecker::TypeChecker};
@@ -52,6 +52,16 @@ fn keyed_page(source: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(encode_graph_namespace_value(&graph).map_err(|why| format!("{why:?}"))?)
 }
 
+/// The refusal admission gives the page's own interface, which a test page holds as one byte: the error a page that
+/// reached admission is refused with, and no earlier step's.
+fn admission_refusal(page: &[u8]) -> Result<RecordAdapterFault, Box<dyn std::error::Error>> {
+    let view = decode_owned_namespace_view(page).map_err(|why| format!("{why:?}"))?;
+    let Err(refusal) = super::namespace_crumb::admit(FILE, &view.identity_proof, view.interface) else {
+        return Err("a one-byte interface was admitted".into());
+    };
+    Ok(RecordAdapterFault::InvalidField(refusal))
+}
+
 /// Stage one keyed page in a fresh request directory.
 fn request_with(page: &[u8]) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let request = tempfile::tempdir()?;
@@ -82,21 +92,28 @@ fn a_keyed_page_with_scopes_or_items_is_offered_only_to_a_request_that_carries_a
 -> Result<(), Box<dyn std::error::Error>> {
     let pages = NamespacePages::default();
     for source in [SCOPED, PLAIN] {
-        let request = request_with(&keyed_page(source)?)?;
+        let page = keyed_page(source)?;
+        let request = request_with(&page)?;
         let offered = read_legacy_namespace(&pages, request.path(), FILE).map_err(|why| format!("{why:?}"))?;
         assert!(
             offered.is_none(),
             "a keyed page was offered to a request without a snapshot: {source}"
         );
-        std::fs::write(request.path().join(SCOPE_SNAPSHOT), b"not a snapshot")?;
-        assert!(
-            read_legacy_namespace(&pages, request.path(), FILE).is_err(),
+        std::fs::write(
+            request.path().join(internal_models::reopen_selection_name()),
+            b"not a snapshot",
+        )?;
+        assert_eq!(
+            read_legacy_namespace(&pages, request.path(), FILE).err(),
+            Some(admission_refusal(&page)?),
             "a request that names a snapshot must reach admission, not be told the page is absent: {source}"
         );
     }
-    let empty = request_with(&keyed_page(EMPTY)?)?;
-    assert!(
-        read_legacy_namespace(&pages, empty.path(), FILE).is_err(),
+    let page = keyed_page(EMPTY)?;
+    let empty = request_with(&page)?;
+    assert_eq!(
+        read_legacy_namespace(&pages, empty.path(), FILE).err(),
+        Some(admission_refusal(&page)?),
         "a keyed page naming neither a scope nor an item must reach admission without a snapshot"
     );
     Ok(())

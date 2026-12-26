@@ -272,7 +272,8 @@ pub from executable_scope import (
 )
 pub from executable_snapshot import (
     ExecutableScopeSelection, ExecutableSnapshot, executable_scope_reference, hold_executable_reads,
-    release_executable_reads, reopen_executable_snapshot, select_executable_item, select_executable_scope,
+    release_executable_reads, reopen_executable_snapshot, reopen_selection_name, select_executable_item,
+    select_executable_scope,
 )
 
 pub from compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix
