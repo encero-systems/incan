@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::{CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeMatch, ScopeValueKind};
-use crate::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
+use crate::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 
 /// A checked declaration retains its exact source identity, even when two declarations display the same path.
 fn declare(name: &str, position: usize) -> CapabilityGrantDeclaration {
@@ -36,6 +36,68 @@ fn authority_policy_resolves_declared_scopes() -> Result<(), GrantPolicyError> {
     assert_eq!(grants[0].scope[1].matcher, ScopeMatch::Exact("review ".to_owned()));
     assert_eq!(grants[1].capability, log.identity);
     assert!(grants[1].scope.is_empty());
+    Ok(())
+}
+
+/// A ceiling's grant of a capability the executable does not declare is left out with its scope, and the ceiling's
+/// other grants resolve; the same value as a grant is refused, and a ceiling's other faults refuse as a grant's do.
+#[test]
+fn a_ceiling_leaves_out_what_the_executable_does_not_declare() -> Result<(), GrantPolicyError> {
+    let mut catalog = GrantCatalog::default();
+    let authorize = declare("authorize", 11);
+    catalog.insert(authorize.clone())?;
+    let value = "app.other:member=1,action=2, app.authorize:member=007";
+    let bound = catalog.resolve_bound(value, Path::new("."))?;
+    assert_eq!(bound.len(), 1);
+    assert_eq!(bound[0].capability, authorize.identity);
+    assert_eq!(bound[0].scope[0].matcher, ScopeMatch::Exact("7".to_owned()));
+    assert!(catalog.resolve(value, Path::new(".")).is_err());
+    assert!(catalog.resolve_bound("app.other", Path::new("."))?.is_empty());
+    let unknown = catalog.resolve_bound("app.authorize:unknown=1", Path::new("."));
+    assert!(unknown.is_err_and(|error| error.to_string() == "capability `app.authorize` has no `unknown` scope"));
+    Ok(())
+}
+
+/// A host declaration of `std/primitives`, which policy text names `host.GROUP.OPERATION`, with one scope dimension.
+fn host(group: &str, operation: &str, dimension: &str, kind: ScopeValueKind) -> CapabilityGrantDeclaration {
+    let module_path = vec!["runtime".to_owned(), "host".to_owned(), group.to_owned()];
+    let mut identity = CanonicalSymbolId::module_declaration(
+        module_path.clone(),
+        operation,
+        SemanticSourceTargetKind::Capability,
+        HirSourceSpan::new(1, 2),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "std/primitives".into(),
+        module_path,
+    };
+    CapabilityGrantDeclaration {
+        identity,
+        scope: [(dimension.to_owned(), kind)].into_iter().collect(),
+    }
+}
+
+/// A comma inside a ceiling's path or environment key splits the term there, and the word after it is no capability
+/// path: the ceiling is refused, never narrowed to the folder or key before the comma. A term shaped as a capability
+/// path that the executable does not declare is still left out after a scope.
+#[test]
+fn a_ceiling_term_split_inside_its_scope_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("incan-authority-comma-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("a"))?;
+    let mut catalog = GrantCatalog::default();
+    catalog.insert(host("fs", "read", "path", ScopeValueKind::PhysicalPath))?;
+    catalog.insert(host("env", "read", "key", ScopeValueKind::Text))?;
+    let path = catalog.resolve_bound("host.fs.read:path=a,b", &root);
+    let key = catalog.resolve_bound("host.env.read:key=A,B", &root);
+    let undeclared = catalog.resolve_bound("host.fs.read:path=a,host.clock.read", &root);
+    let dotted = catalog.resolve_bound("host.fs.read:path=a,b c.d", &root);
+    std::fs::remove_dir_all(&root)?;
+    assert!(matches!(path, Err(GrantPolicyError::UnknownCapability(word)) if word == "b"));
+    assert!(matches!(key, Err(GrantPolicyError::UnknownCapability(word)) if word == "B"));
+    assert!(matches!(dotted, Err(GrantPolicyError::UnknownCapability(word)) if word == "b c.d"));
+    let undeclared = undeclared?;
+    assert_eq!(undeclared.len(), 1);
+    assert_eq!(undeclared[0].scope.len(), 1);
     Ok(())
 }
 

@@ -70,7 +70,7 @@ pub use windows_sockets::{
 
 pub use compiler_containment::{
     CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
-    open_job_pool, refuse_writable_executable_grants,
+    open_job_pool, own_program_loader, refuse_writable_executable_grants,
 };
 
 mod access_checks;

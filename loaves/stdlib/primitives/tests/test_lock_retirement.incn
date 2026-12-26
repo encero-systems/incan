@@ -8,12 +8,32 @@ from rust::std::thread import sleep, spawn
 from rust::std::time import Duration
 from loaf.primitives.fs.locking import exclusive, shared, try_exclusive, try_shared
 from loaf.primitives.fs.path import PrimitivePath
+from loaf.runtime.host.fs import write as file_write
+from std.runtime import CapabilityDenied
+
+
+@provider_operation(file_write)
+def scratch_folder(path: str) -> Result[Result[None, str], CapabilityDenied]:
+    """
+    Make the test's scratch folder. The test declares here the one host access it uses, writing files, so a contained
+    run gives it its private temporary folder, which holds this folder and everything the test reads and writes.
+    """
+    return Ok(create_dir(path).map_err((error) => str(error)))
+
+
+def new_scratch(name: str) -> Result[str, str]:
+    """A new folder named `name` and this process inside the temporary folder."""
+    path = str(temp_dir().join(f"{name}-{id()}").display())
+    made = scratch_folder(path).map_err(
+        (denied) => f"{denied.operation} requires {denied.capability} ({denied.reason})",
+    )?
+    made?
+    return Ok(path)
 
 
 def test_a_reader_that_waited_on_a_retired_entry_excludes_writers() -> Result[None, str]:
     """Retire the entry while a reader waits for it. The reader then keeps out writers and admits other readers."""
-    scratch = str(temp_dir().join(f"incan-lock-retirement-{id()}").display())
-    create_dir(scratch).map_err((error) => str(error))?
+    scratch = new_scratch("incan-lock-retirement")?
     claim = f"{scratch}/claim"
     entry = f"{scratch}/.claim.incan.lock"
     held = exclusive(PrimitivePath(value=claim))?
@@ -35,8 +55,7 @@ def test_a_held_lock_leaves_the_protected_file_readable_and_writable() -> Result
     The lock is on the sibling entry, so while an exclusive lock is held the protected file opens for reading and
     writing through other handles; Windows would refuse both if the protected file itself were locked.
     """
-    scratch = str(temp_dir().join(f"incan-lock-protected-{id()}").display())
-    create_dir(scratch).map_err((error) => str(error))?
+    scratch = new_scratch("incan-lock-protected")?
     claim = f"{scratch}/claim"
     write(claim, b"before").map_err((error) => str(error))?
     held = exclusive(PrimitivePath(value=claim))?

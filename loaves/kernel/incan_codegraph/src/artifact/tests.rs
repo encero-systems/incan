@@ -647,42 +647,6 @@ fn a_graph_file_answers_its_origins_from_the_bytes_ahead_of_its_records() -> Res
     Ok(())
 }
 
-/// The standard primitives graphs the selected installation ships, every profile it ships one for.
-fn installed_primitives_graphs(home: &Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
-    let mut graphs = Vec::new();
-    let stem = incan_loaf_names::artifact_stem("std/primitives");
-    for toolchain in std::fs::read_dir(home.join("toolchains"))? {
-        let loaf = toolchain?.path().join("loaves").join(&stem);
-        for profile in ["release", "debug"] {
-            let graph = loaf.join(profile).join(format!("{stem}.incngraph"));
-            if graph.is_file() {
-                graphs.push(graph);
-            }
-        }
-    }
-    Ok(graphs)
-}
-
-/// The largest graph a release ships: its origins row must hold exactly what decoding all of its records collects.
-/// Run outside an installation, with no `INCAN_HOME`, there is no shipped graph to compare; a graph an earlier
-/// compiler wrote in another layout is that compiler's to read.
-#[test]
-fn the_installed_primitives_graph_holds_the_origins_its_records_name() -> Result<(), Box<dyn std::error::Error>> {
-    let Ok(home) = std::env::var("INCAN_HOME") else {
-        return Ok(());
-    };
-    for path in installed_primitives_graphs(Path::new(&home))? {
-        let graph = match GraphArtifact::decode(&std::fs::read(&path)?) {
-            Err(GraphArtifactError::Version(_)) => continue,
-            graph => graph?,
-        };
-        let indexed = graph.origins()?;
-        assert!(!indexed.is_empty(), "{} names no package origin", path.display());
-        assert_eq!(indexed, decoded_origins(&graph)?, "{}", path.display());
-    }
-    Ok(())
-}
-
 /// A failed append leaves no publishable graph, even if a later record is valid.
 #[test]
 fn an_append_refusal_invalidates_the_encoder() -> Result<(), Box<dyn std::error::Error>> {

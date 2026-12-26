@@ -22,6 +22,7 @@ from rust::incan_platform_clock import (
     exit_signal,
     kill_child,
     open_job_pool,
+    own_program_loader,
     refuse_writable_executable_grants,
     retain_child as native_retain,
     signal_name as native_signal_name,
@@ -306,6 +307,15 @@ pub def check_program_grants(write: list[str], execute: list[str]) -> Result[Non
     the rule `start_contained_program` applies at each launch, so a launcher can refuse them once before its first.
     """
     return refuse_writable_executable_grants(write, execute)
+
+
+pub def program_loader(program: str) -> Result[Option[str], Error]:
+    """
+    The host loader `program` starts through, as its header names it: on Linux the ELF interpreter of a dynamically
+    linked program, which a contained launch that may start the program must also hold; `None` for a statically linked
+    program, a file that is not a native ELF program, and on every other host.
+    """
+    return own_program_loader(program)
 
 
 pub def terminal_from_status(status: ExitStatus) -> ChildTerminal:

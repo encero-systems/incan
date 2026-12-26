@@ -89,7 +89,7 @@ With this manifest, `incan test` grants the read of `APP_MODE`. `incan run` laun
 
 ## Host ceiling
 
-`INCAN_AUTHORITY_CEILING_FILE` names a file of grant strings, one per line. Blank lines are ignored, and each line is trimmed. A program's effective grants are the requested grants of the layers intersected with the ceiling: a grant outside the ceiling has no effect. An operation the ceiling does not cover is refused with `outside_ceiling`. A ceiling file that cannot be read refuses the launch.
+`INCAN_AUTHORITY_CEILING_FILE` names a file of grant strings, one per line. Blank lines are ignored, and each line is trimmed. A program's effective grants are the requested grants of the layers intersected with the ceiling: a grant outside the ceiling has no effect. An operation the ceiling does not cover is refused with `outside_ceiling`. A ceiling grant of a capability the program does not declare is left out, since the program cannot use it. A comma separates grants and scopes, so a path or key cannot hold one: a word after a comma that is neither a scope nor a capability path, as in `host.fs.read:path=/srv/a,b`, refuses the launch. A ceiling file that cannot be read refuses the launch.
 
 ```text
 host.env.read:key=APP_MODE
@@ -125,6 +125,8 @@ The loader variables reach a contained program differently on each host:
 A child the program starts through `std.process` receives a variable from the program's own environment only under a `host.env.read` grant that covers its name, on both hosts. The launcher and `std.process` add, remove, and check no loader variable beyond that rule.
 
 A launch is refused when a file its program loads to start, such as a shared library, lies inside one of its `host.fs.write` grants, with or without a `host.process.spawn` grant. The check covers the file where it resolves and each folder or link its recorded path passes through, found without following it. A `host.fs.write` grant that names such a link is enough to refuse the launch, wherever the link points.
+
+A contained `test` launch may also start its own program file and read it, so a test can run its executable again to check what a process does when it ends. On Linux, a dynamically linked program starts through the ELF loader its header names, so the launch may also start that loader, which can run any program file the launch can read. A program started that way holds nothing its starter does not, because it inherits the launch's containment. A ceiling or a contained starter bounds these grants as any grant, and a program or loader inside one of the launch's `host.fs.write` grants does not get them.
 
 A `run` or `test` started by a contained program holds no grant that program lacks: what the starting program holds becomes the launch's ceiling, intersected with any ceiling the launch already has. A test run whose private temporary directory, or the variables that name it, fall outside that ceiling is refused before its first launch.
 

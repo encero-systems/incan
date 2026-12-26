@@ -8,7 +8,7 @@ from rust::incan_authority::authority import (
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
 from rust::std::process import Child, Command, Stdio
-from pub::incan_platform.children import launcher_policy, start_contained_program
+from pub::incan_platform.children import launcher_policy, program_loader, start_contained_program
 from rust::incan_lang::lang::stdlib import HOST_AUTHORITY_PACKAGE
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_optional
@@ -49,6 +49,65 @@ pub model ProgramPolicy:
         if let Some(policy) = self.launcher:
             return selected.within_launcher(policy)
         return Ok(selected)
+
+    pub def resolve_test(self, catalog: str, digest: str, program: Path) -> Result[LaunchAuthority, str]:
+        """
+        Resolve a test launch as `resolve` does. A contained test may also start its own `program` file, the physical
+        file the launch starts, and read it: it runs the same code under the same containment, which is how a test
+        checks what a process does when it ends. On Linux, starting a dynamically linked program runs the ELF loader
+        its header names, so the grant to start it names that loader too, and the loader can run any program file the
+        launch can read; what it runs inherits the launch's containment. The terms join as one more source, so a
+        ceiling or a contained launcher bounds them as any grant; where they are withheld, the launch starts without
+        them. A term whose capability the executable does not declare is left out, as is a file name the grant syntax
+        cannot spell. A program or loader inside one of the launch's write grants gets no term, since starting it would
+        refuse the launch.
+        """
+        selected = self.resolve(catalog, digest)?
+        if not selected.contained:
+            return Ok(selected)
+        terms = own_program_terms(catalog, digest, program, selected.write)?
+        if len(terms) == 0:
+            return Ok(selected)
+        mut own = self.clone()
+        own.sources.append((program.parent().0, terms))
+        return own.resolve(catalog, digest)
+
+
+def own_program_terms(catalog: str, digest: str, program: Path, write: list[str]) -> Result[list[str], str]:
+    """
+    The grant terms that let a contained test start its own `program` and read it, each only where the catalog
+    declares its capability; on Linux the grant to start it also names the ELF loader the program's header names. None
+    when the program's name cannot be spelled in a grant or the program lies inside one of the launch's `write`
+    grants; no grant to start it when the same holds for its loader.
+    """
+    name = program.name()
+    if name == "" or "," in name or within_any(program, write):
+        return Ok([])
+    folder = program.parent().0
+    mut terms: list[str] = []
+    for term in [f"host.process.spawn:executable={name}", f"host.fs.read:path={name}"]:
+        if prepare_launch_authority(catalog, "observe", digest, [(folder, [term])], None).is_ok():
+            terms.append(term)
+    if len(terms) == 0 or not terms[0].startswith("host.process.spawn:"):
+        return Ok(terms)
+    if let Some(named) = program_loader(program.0).map_err((error) => error.to_string())?:
+        loader = io_result(Path(named).resolve())?
+        if "," in loader.0 or within_any(loader, write):
+            return Ok(terms[1:])
+        terms.append(f"host.process.spawn:executable={loader.0}")
+    return Ok(terms)
+
+
+def within_any(path: Path, roots: list[str]) -> bool:
+    """Whether `path` is one of the physical `roots` or lies below one."""
+    for root in roots:
+        # A root without a path is the root folder, whose spelling already ends in the separator.
+        mut below = root + "/"
+        if root.endswith("/"):
+            below = root
+        if path.0 == root or path.0.startswith(below):
+            return true
+    return false
 
 
 pub def program_policy(options: Options, source: Path, command: str) -> Result[ProgramPolicy, str]:
@@ -145,12 +204,31 @@ pub def start_governed(
     selected = match temporary:
         Some(provision) => authority.with_private_directory(provision.0, provision.1)?
         None => authority.clone()
+    environment = launch_environment(command, selected, cases, temporary)
+    return start_contained_program(
+        command, program, selected.read, selected.write, selected.execute, environment, stdin, stdout, stderr,
+        startup=loader_files,
+    ).map_err(
+        (error) => f"cannot launch governed program: {error}",
+    )
+
+
+pub def launch_environment(
+    command: Borrowed[Command], selected: Borrowed[LaunchAuthority], cases: Option[str],
+    temporary: Option[tuple[str, str]],
+) -> list[tuple[OsString, OsString]]:
+    """
+    The environment a governed launch starts with: the command's variables its policy admits, its policy, its test
+    cases, and its private directory under each of the host's variables for it. A contained launch that takes no
+    private directory gets none of those variables, neither inherited nor set.
+    """
     variables = private_directory_variables()
+    withheld = temporary is not None or (selected.contained and not selected.takes_private_directory())
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in commanded_environment(command):
         # The launcher replaces the inherited variables with the private directory's path, under any spelling the host
         # finds them by.
-        if temporary is not None and provision_variable(key, variables):
+        if withheld and provision_variable(key, variables):
             continue
         if admitted_key(key, selected.environment):
             environment.append((key, value))
@@ -160,12 +238,7 @@ pub def start_governed(
     if let Some(provision) = temporary:
         for variable in variables:
             environment.append((OsString.from(variable), OsString.from(provision.0)))
-    return start_contained_program(
-        command, program, selected.read, selected.write, selected.execute, environment, stdin, stdout, stderr,
-        startup=loader_files,
-    ).map_err(
-        (error) => f"cannot launch governed program: {error}",
-    )
+    return environment
 
 
 def commanded_environment(command: Borrowed[Command]) -> list[tuple[OsString, OsString]]:

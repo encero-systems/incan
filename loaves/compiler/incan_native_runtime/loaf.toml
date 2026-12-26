@@ -17,6 +17,7 @@ incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_std_primitives = { loaf = "std/primitives", path = "../../stdlib/primitives" }
 serde = { loaf = "crates-io/serde", version = "1.0", features = ["derive"] }
 
-# Runtime tests read and write fixtures under the system temporary directory.
+# Runtime tests use private temporary fixtures and may read their own executable, both granted by the runner.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = []

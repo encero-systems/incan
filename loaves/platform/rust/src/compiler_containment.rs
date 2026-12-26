@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
+mod elf_loader;
 #[cfg(unix)]
 mod job_pipe;
 #[cfg(target_os = "linux")]
@@ -12,6 +13,7 @@ mod linux;
 mod macos;
 mod program;
 
+pub use elf_loader::own_program_loader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use job_pipe::{ChildJobPipe, JobPipe, create_job_pipe};
 pub use job_pipe::{contained_compiler_with_jobs, open_job_pool};

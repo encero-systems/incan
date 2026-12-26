@@ -3,11 +3,12 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output};
 
+use super::elf_loader::program_interpreter;
 use super::{Grant, capture, spawn_piped};
 
 mod audit;
@@ -123,39 +124,6 @@ fn admit_program_startup(rules: &OwnedFd, program: &Path, grant: &Grant, may_spa
         }
     }
     Ok(())
-}
-
-/// Read only the native ELF program headers needed to distinguish static entry from an interpreter invocation.
-fn program_interpreter(program: &Path) -> io::Result<Option<String>> {
-    let file = File::open(program)?;
-    let mut header = [0; 64];
-    file.read_exact_at(&mut header, 0)?;
-    if header[..6] != *b"\x7fELF\x02\x01" || header[54..56] != 56u16.to_le_bytes() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "expected native 64-bit little-endian ELF",
-        ));
-    }
-    let offset = u64::from_le_bytes(header[32..40].try_into().map_err(io::Error::other)?);
-    let count = u16::from_le_bytes(header[56..58].try_into().map_err(io::Error::other)?);
-    for index in 0..count {
-        let position = offset
-            .checked_add(u64::from(index) * 56)
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let mut segment = [0; 56];
-        file.read_exact_at(&mut segment, position)?;
-        if segment[..4] == 3u32.to_le_bytes() {
-            let start = u64::from_le_bytes(segment[8..16].try_into().map_err(io::Error::other)?);
-            let size = u64::from_le_bytes(segment[32..40].try_into().map_err(io::Error::other)?);
-            let mut path = [0; 256];
-            let length = usize::try_from(size).map_err(io::Error::other)?;
-            let bytes = path.get_mut(..length).ok_or(io::ErrorKind::InvalidData)?;
-            file.read_exact_at(bytes, start)?;
-            let name = std::ffi::CStr::from_bytes_with_nul(bytes).map_err(io::Error::other)?;
-            return Ok(Some(name.to_str().map_err(io::Error::other)?.to_owned()));
-        }
-    }
-    Ok(None)
 }
 
 /// Add a host startup object only when its physical file belongs to the system and has no ordinary writers.

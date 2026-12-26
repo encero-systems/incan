@@ -64,6 +64,7 @@ from release_support import STANDARD_PACKAGES, installed_toolchain
 from relink_registry import declare_tree_registry
 from relink_seed_standard import seed_standard_context
 from rust_facets import changed_facet_loaves
+from relink_graph_check import check_primitives_graphs
 
 # The option that selects this form, followed by the Loaves whose Rust tests run.
 pub const SUPPORT_OPTION: str = "--support"
@@ -173,6 +174,10 @@ def check_support(
             println(f"{loaf}: {outcome_counts(read(log)?)}; log: {log.0}")
         if outcome.is_err():
             failed.append(f"{loaf}: log {log.0}")
+    if "loaves/kernel/incan_codegraph" in check.loaves:
+        match check_primitives_graphs(candidate):
+            Ok(_) => println("installed primitives graph origins: passed")
+            Err(reason) => failed.append(reason)
     return refused(failed)
 
 

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::test_conftest::Conftest;
 use crate::test_entries::{PREFIX, blank, declaration_region};
-use crate::test_groups::GROUP;
+use crate::test_groups::{GROUP, GROUP_HALTED};
 use incan_driver::testing::types::{FixtureInfo, FixtureScope};
 use incan_frontend::ast::Declaration;
 use incan_lang::lang::conventions::NONE_TYPE_NAME;
@@ -138,16 +138,21 @@ pub(crate) fn accessor_imports(file: &Path, hosted: &[SessionFixture], frame: &P
 }
 
 /// The entry module's batch entry: every module's group, the entry's own first, then the others in run order through
-/// their public group entries.
+/// their public group entries. A group that stopped itself, at a case's time limit or its exit-first verdict, ends the
+/// batch: no later module's group runs.
 pub(crate) fn batch_entry(files: &[PathBuf], frame: &Path) -> String {
     let mut written = String::new();
     let mut calls = vec![format!("    {GROUP}()")];
+    let mut halted = GROUP_HALTED.to_owned();
     for (position, file) in files.iter().enumerate().skip(1) {
         written.push_str(&format!(
-            "\n\nfrom {} import {GROUP} as {BATCH}_{position}\n",
+            "\n\nfrom {} import {GROUP} as {BATCH}_{position}, {GROUP_HALTED} as {BATCH}_halted_{position}\n",
             import_path(&files[0], file, frame)
         ));
+        calls.push(format!("    if {halted}():"));
+        calls.push("        return".to_owned());
         calls.push(format!("    {BATCH}_{position}()"));
+        halted = format!("{BATCH}_halted_{position}");
     }
     written.push_str(&format!(
         "\n\ndef {BATCH}() -> {NONE_TYPE_NAME}:\n{}\n",

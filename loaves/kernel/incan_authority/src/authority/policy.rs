@@ -146,6 +146,26 @@ impl GrantCatalog {
     /// Filesystem scope is relative to the supplying policy's directory. Resolve CLI and manifest sources with
     /// their own directories before constructing the invocation's grant set.
     pub fn resolve(&self, value: &str, directory: &Path) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
+        self.resolve_terms(value, directory, false)
+    }
+
+    /// Resolve a ceiling's value as [`Self::resolve`] does, except that a grant of a capability the executable does
+    /// not declare is left out with its scope: a ceiling bounds what the program may do, and the program cannot use
+    /// a capability it does not declare, so such a grant bounds nothing. Only a term shaped as a capability path
+    /// ([`capability_shaped`]) is left out: a bare word is what remains of a scope value that held a comma, such as
+    /// `host.fs.read:path=/srv/a,b`, and leaving it out would bound the ceiling to a path the host did not name. Every
+    /// other fault refuses as in `resolve`.
+    pub fn resolve_bound(&self, value: &str, directory: &Path) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
+        self.resolve_terms(value, directory, true)
+    }
+
+    /// Resolve the grants of one policy value; `skip_undeclared` leaves out a grant of a capability the catalog lacks.
+    fn resolve_terms(
+        &self,
+        value: &str,
+        directory: &Path,
+        skip_undeclared: bool,
+    ) -> Result<Vec<ScopedGrant>, GrantPolicyError> {
         let mut terms = value.split(',').map(str::trim_start).peekable();
         let mut grants = Vec::new();
         while let Some(term) = terms.next() {
@@ -155,7 +175,13 @@ impl GrantCatalog {
             if path.is_empty() || path.contains('=') {
                 return Err(GrantPolicyError::InvalidGrant);
             }
-            let declaration = self.lookup(path)?;
+            let declaration = match self.lookup(path) {
+                Err(GrantPolicyError::UnknownCapability(_)) if skip_undeclared && capability_shaped(path) => {
+                    while terms.next_if(|next| scope_continuation(next)).is_some() {}
+                    continue;
+                }
+                found => found?,
+            };
             let mut dimensions = BTreeSet::new();
             let mut scope = Vec::new();
             if let Some(first) = first_scope {
@@ -191,6 +217,17 @@ impl GrantCatalog {
             None => Err(GrantPolicyError::UnknownCapability(path.to_owned())),
         }
     }
+}
+
+/// Whether `path` has the shape of a capability path: two or more dot-separated names of letters, digits, `_` and `-`.
+fn capability_shaped(path: &str) -> bool {
+    path.contains('.')
+        && path.split('.').all(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|character| character.is_alphanumeric() || character == '_' || character == '-')
+        })
 }
 
 /// Distinguish `key=value` continuing a scope from `capability:key=value` starting a grant.

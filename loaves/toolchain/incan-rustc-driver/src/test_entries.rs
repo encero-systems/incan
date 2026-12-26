@@ -19,7 +19,7 @@ pub(crate) const PREFIX: &str = "incan_case";
 
 /// The runner-provided fixtures 0.5.1 injects by parameter name.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Builtin {
+pub(crate) enum Builtin {
     /// A fresh directory under the temporary directory, as the parameter's path type.
     TmpPath,
     /// A fresh directory that becomes the process's working directory.
@@ -378,7 +378,7 @@ impl<'a> EntryWriter<'a> {
     ) -> Result<String, String> {
         let function = self.function(&fixture.name)?;
         let (yielded, value) = yielded_value(function, &fixture.name)?;
-        let (ok, err, some, none) = constructor_spellings();
+        let (ok, _, some, none) = constructor_spellings();
         let (Some(first), Some(last)) = (function.body.first(), function.body.last()) else {
             return Err(format!("fixture `{}` has no body", fixture.name));
         };
@@ -445,10 +445,10 @@ impl<'a> EntryWriter<'a> {
         }
         written.push_str(&self.text(yielded.span.end, self.line_end(last.span.end)));
         if guarded {
-            // The failure was reported when it was raised; raising it again after teardown reports nothing more.
-            let reraise = if stage.returns_value { "return " } else { "" };
+            // The failure was reported when it was raised; raising it again after teardown reports nothing more. The
+            // raise is returned so that the stage's return type, `None` included, is the type the call produces.
             written.push_str(&format!(
-                "\n{indent}match {PREFIX}_panic:\n{indent}    {some}({PREFIX}_message) => {reraise}{PREFIX}_rethrow({PREFIX}_message)\n{indent}    {none} => pass"
+                "\n{indent}match {PREFIX}_panic:\n{indent}    {some}({PREFIX}_message) => return {PREFIX}_rethrow({PREFIX}_message)\n{indent}    {none} => pass"
             ));
             if stage.returns_value {
                 written.push_str(&format!("\n{indent}return {ok}({none})"));
@@ -458,10 +458,7 @@ impl<'a> EntryWriter<'a> {
         }
         written.push('\n');
         if guarded && stage.returns_value {
-            written.push_str(&format!(
-                "\n\ndef {raise}(outcome: {}) -> {NONE_TYPE_NAME}:\n    match outcome:\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"Error: {{error:?}}\")\n",
-                stage.returns
-            ));
+            written.push_str(&outcome_raise(&raise, &stage.returns));
         }
         Ok(written)
     }
@@ -553,24 +550,33 @@ impl<'a> EntryWriter<'a> {
     }
 }
 
+/// A `yield` fixture body's helper named `raise` that turns an `Err` of its `returns` outcome into a test failure. The
+/// failure is returned, so the call's result type is the helper's own `None` and nothing is left to infer.
+pub(crate) fn outcome_raise(raise: &str, returns: &str) -> String {
+    let (ok, err, _, _) = constructor_spellings();
+    format!(
+        "\n\ndef {raise}(outcome: {returns}) -> {NONE_TYPE_NAME}:\n    match outcome:\n        {ok}(_) => pass\n        {err}(error) => return {PREFIX}_fail(f\"Error: {{error:?}}\")\n"
+    )
+}
+
 /// A directory built-in fixture's helper: a fresh directory, named for its use, in the test process's own
 /// `incan-test-<pid>` directory under the temporary directory, and for `tmp_workdir` the process's working directory.
 /// The process's directory is removed when it exits, after a failed or panicking test too; when the runner ends the
 /// process at its time limit, or a signal ends it, the runner removes it (`testing.incn` in Oven). A test run leaves
 /// nothing in the temporary directory.
-fn directory_helper(builtin: Builtin, ty: &str, helper: &str) -> String {
+pub(crate) fn directory_helper(builtin: Builtin, ty: &str, helper: &str) -> String {
     let (ok, err, _, _) = constructor_spellings();
     let (kind, enter) = match builtin {
         Builtin::TmpWorkdir => (
             "tmp_workdir",
             format!(
-                "    match {PREFIX}_set_current_dir(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"failed to enter tmp_workdir fixture: {{error}}\")\n"
+                "    match {PREFIX}_set_current_dir(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => return {PREFIX}_fail(f\"failed to enter tmp_workdir fixture: {{error}}\")\n"
             ),
         ),
         _ => ("tmp_path", String::new()),
     };
     format!(
-        "\n\ndef {helper}(label: str) -> {ty}:\n    process = {PREFIX}_temp_dir().join(f\"incan-test-{{{PREFIX}_process_id()}}\")\n    path = process.join(label)\n    match {PREFIX}_create_dir_all(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => {PREFIX}_fail(f\"failed to create {kind} fixture: {{error}}\")\n    {PREFIX}_remove_at_exit(process)\n{enter}    return path\n"
+        "\n\ndef {helper}(label: str) -> {ty}:\n    process = {PREFIX}_temp_dir().join(f\"incan-test-{{{PREFIX}_process_id()}}\")\n    path = process.join(label)\n    match {PREFIX}_create_dir_all(path.clone()):\n        {ok}(_) => pass\n        {err}(error) => return {PREFIX}_fail(f\"failed to create {kind} fixture: {{error}}\")\n    {PREFIX}_remove_at_exit(process)\n{enter}    return path\n"
     )
 }
 

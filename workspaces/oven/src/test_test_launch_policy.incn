@@ -1,11 +1,12 @@
 """A test run decides from its selected policy what a launch gets and what it refuses before the first launch."""
 
-from rust::std::env import temp_dir
+from rust::std::env import current_exe, temp_dir
 from rust::std::process import Command
 from std.fs import Path
 from files import make_directory, write
 from incan_units import ProgramLaunch
-from program_authority import ProgramPolicy, rust_harness_catalog
+from pub::incan_platform.children import program_loader
+from program_authority import ProgramPolicy, launch_environment, rust_harness_catalog
 from scratch import scratch_directory
 from testing import TestCase
 
@@ -60,8 +61,8 @@ pub def test_only_a_contained_test_launch_gets_a_private_directory() -> Result[N
 
 pub def test_only_a_contained_file_group_keeps_its_stop_marker_in_a_private_directory() -> Result[None, str]:
     """
-    A file group whose lead test launches contained gets a private temporary directory and finds its stop marker in
-    it; a group whose lead test does not gets no private directory, and its marker lies beside its output files.
+    A file group whose lead test launches contained gets a private temporary directory and finds the runner's stop
+    marker in it; a group whose lead test does not gets neither, and the runner stops it by ending it.
     """
     directory = scratch_directory()?
     scratch = directory.path().resolve().map_err((error) => error.message())?
@@ -78,7 +79,7 @@ pub def test_only_a_contained_file_group_keeps_its_stop_marker_in_a_private_dire
         file="probe", label="probe", name="probe", native="probe", binary="/bin/sh", selected=Some(open),
     )
     marker, private = uncontained.group_stop(scratch, 0)?
-    assert marker.0 == scratch.joinpath("0.stop").0, f"an uncontained group's stop marker is at {marker.0}"
+    assert marker is None, "an uncontained file group was given a stop marker"
     assert private is None, "an uncontained file group was given a private directory"
     assert not scratch.joinpath("0.tmp").exists(), "an uncontained file group's private directory was made"
     contained = TestCase(
@@ -86,7 +87,7 @@ pub def test_only_a_contained_file_group_keeps_its_stop_marker_in_a_private_dire
     )
     held, kept = contained.group_stop(scratch, 1)?
     made = scratch.joinpath("1.tmp")
-    assert held.0 == made.joinpath("stop").0, f"a contained group's stop marker is at {held.0}"
+    assert held == Some(made.joinpath("stop")), "a contained group's stop marker is not in its private directory"
     assert kept is not None, "a contained file group was given no private directory"
     assert made.is_dir(), "a contained file group's private directory was not made"
     return Ok(None)
@@ -140,4 +141,106 @@ pub def test_a_test_run_started_by_a_program_that_cannot_read_the_temporary_fold
         Ok(_) => return Err("a test run its starter cannot read the temporary folder for was admitted")
         Err(message) => message
     assert "the policy of the program that started this run does not allow reading it," in refusal, refusal
+    return Ok(None)
+
+
+pub def test_a_contained_test_declaring_no_file_or_environment_access_gets_no_temporary_folder() -> Result[None, str]:
+    """
+    A contained test executable whose catalog declares no file or environment capability launches with its own grant:
+    the run's check admits it, its file group gets no private directory, and its environment names no temporary folder,
+    not even one the runner's own environment holds. A starter that would allow the private directory changes none of
+    this, since only the catalog decides.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    temporary = Path(str(temp_dir().display())).resolve().map_err((error) => error.message())?
+    # The encoded catalog of an executable that declares no host capability.
+    catalog = "[]"
+    variables = [f"host.env.read:key={name}" for name in ["TMPDIR", "TEMP", "TMP"]]
+    allowing = [f"host.fs.read:path={temporary.0}", f"host.fs.write:path={temporary.0}"] + variables
+    starter = ProgramPolicy(mode="governed", sources=[(temporary.0, allowing)])
+        .resolve(rust_harness_catalog("debug")?, "a")?
+    policies = [
+        ProgramPolicy(mode="governed", sources=[(scratch.0, [])]),
+        ProgramPolicy(mode="governed", launcher=Some(starter.policy)),
+    ]
+    for position in range(len(policies)):
+        mut launch = ProgramLaunch.rust_harness("/bin/sh", "/bin/sh", None)
+        launch.select_authority(policies[position], Some(catalog))?
+        assert launch.contained(), "precondition: the governed selection is not contained"
+        assert not launch.takes_private_directory(), "a test that declares no file or environment access takes one"
+        launch.check_test_provision()?
+        test_case = TestCase(
+            file="probe", label="probe", name="probe", native="probe", binary="/bin/sh", selected=Some(launch),
+        )
+        marker, private = test_case.group_stop(scratch, position)?
+        assert private is None, "a test that declares no file or environment access was given a private directory"
+        assert marker.0 == scratch.joinpath(f"{position}.stop").0, f"its stop marker is at {marker.0}"
+        assert not scratch.joinpath(f"{position}.tmp").exists(), "its private directory was made"
+        mut command = Command.new("/bin/sh")
+        for name in ["TMPDIR", "TEMP", "TMP"]:
+            _ = command.env(name, scratch.0)
+        selected = policies[position].resolve(catalog, "b")?
+        for key, _ in launch_environment(command, selected, None, None):
+            if let Some(name) = key.to_str():
+                assert str(name) not in ["TMPDIR", "TEMP", "TMP"], f"its environment names a temporary folder: {name}"
+    return Ok(None)
+
+
+pub def test_a_contained_test_may_start_its_own_program_file_and_nothing_else() -> Result[None, str]:
+    """
+    A contained test launch may also start its own program file and read it, and gains nothing else: no other file, no
+    folder, no environment key and no private directory, and a file that is not a native program names no loader. An
+    uncontained one is unchanged. Under a contained starter that does not hold the two terms they are dropped and the
+    launch still resolves, and a program inside one of the launch's write grants gets neither.
+    """
+    directory = scratch_directory()?
+    root = directory.path().resolve().map_err((error) => error.message())?
+    program = root.joinpath("harness")
+    write(program, "harness")?
+    write(root.joinpath("other"), "other")?
+    catalog = rust_harness_catalog("debug")?
+    grants = [(root.0, ["host.env.read:key=PATH"])]
+    governed = ProgramPolicy(mode="governed", sources=grants)
+    plain = governed.resolve(catalog, "a")?
+    tested = governed.resolve_test(catalog, "a", program)?
+    assert plain.contained and len(plain.execute) == 0, "precondition: the governed launch may start a program"
+    assert tested.execute == [program.0], f"a test may start {tested.execute}"
+    assert program.0 in tested.read and len(tested.read) == len(plain.read) + 1, f"a test may read {tested.read}"
+    assert tested.write == plain.write, f"a test may write {tested.write}"
+    assert tested.environment == plain.environment, "a test's own program changed its environment grant"
+    assert len(tested.provision) == len(plain.provision), "a test's own program changed its private directory"
+    observing = ProgramPolicy(mode="observe", sources=grants)
+    assert observing.resolve_test(catalog, "a", program)?.policy == observing.resolve(catalog, "a")?.policy
+    starter = ProgramPolicy(mode="governed", sources=[(root.0, ["host.fs.read:path=other"])]).resolve(catalog, "s")?
+    mut bounded = governed.clone()
+    bounded.launcher = Some(starter.policy)
+    held = bounded.resolve_test(catalog, "a", program)?
+    assert len(held.execute) == 0 and program.0 not in held.read, "a starter that lacks them granted the terms"
+    writing = ProgramPolicy(mode="governed", sources=[(root.0, ["host.fs.write:path=."])]).resolve_test(
+        catalog, "a", program,
+    )?
+    assert len(writing.execute) == 0 and program.0 not in writing.read, "a writable program was offered to start"
+    unrestricted = ProgramPolicy(mode="governed", sources=[(root.0, ["host.fs.write"])])
+    anywhere = unrestricted.resolve_test(catalog, "a", program)?
+    assert anywhere.write == ["/"], f"precondition: a write grant without a path writes {anywhere.write}"
+    assert len(anywhere.execute) == 0 and program.0 not in anywhere.read, "a program writable anywhere was offered"
+    return Ok(None)
+
+
+pub def test_a_contained_test_may_also_start_the_loader_its_program_names() -> Result[None, str]:
+    """
+    A contained test whose program is dynamically linked on Linux may also start the ELF loader its header names, and
+    no other program; on other hosts, and for a program that names no loader, it may start its own program alone.
+    """
+    program = Path(str(current_exe().map_err((error) => str(error))?.display())).resolve().map_err(
+        (error) => error.message(),
+    )?
+    catalog = rust_harness_catalog("debug")?
+    governed = ProgramPolicy(mode="governed", sources=[(program.parent().0, ["host.env.read:key=PATH"])])
+    tested = governed.resolve_test(catalog, "a", program)?
+    mut expected = [program.0]
+    if let Some(named) = program_loader(program.0).map_err((error) => error.to_string())?:
+        expected.append(Path(named).resolve().map_err((error) => error.message())?.0)
+    assert tested.execute == expected, f"a test of {program.0} may start {tested.execute}"
     return Ok(None)

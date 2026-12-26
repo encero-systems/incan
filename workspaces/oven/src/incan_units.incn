@@ -1005,8 +1005,13 @@ pub class ProgramLaunch:
             baked=Some((store, identity, digest)),
         ))
 
-    pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
-        """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
+    pub def select_authority(
+        mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None, test: bool = false,
+    ) -> Result[None, str]:
+        """
+        Resolve launch-only policy against the selected executable's catalog under its retained lease. A contained
+        `test` launch may also start its own program file (`ProgramPolicy.resolve_test`).
+        """
         if not policy.requested():
             return Ok(None)
         if self.digest == "":
@@ -1015,7 +1020,9 @@ pub class ProgramLaunch:
         catalog = match rust_catalog:
             Some(document) => document
             None => self.authority_catalog(fact)?
-        resolved = policy.resolve(catalog, self.digest)?
+        resolved = match test:
+            true => policy.resolve_test(catalog, self.digest, io_result(Path(self.program).resolve())?)?
+            false => policy.resolve(catalog, self.digest)?
         if resolved.contained:
             if let Some(witness) = self.launch_companion(library_witness(Path(self.program)), fact):
                 self.loader_files = carrier_paths(witness)?
@@ -1026,6 +1033,15 @@ pub class ProgramLaunch:
         """Whether the selected policy contains this launch: governed mode or a host ceiling."""
         return match self.authority:
             Some(selected) => selected.contained
+            None => false
+
+    pub def takes_private_directory(self) -> bool:
+        """
+        Whether a test launch gets a private temporary directory: it runs contained and its executable's catalog
+        declares reading or writing files or reading the environment.
+        """
+        return match self.authority:
+            Some(selected) => selected.takes_private_directory()
             None => false
 
     pub def check_test_provision(self) -> Result[None, str]:

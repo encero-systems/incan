@@ -11,7 +11,7 @@ from scratch import scratch_directory
 from runner_options import ReportFormat, duration_ms, split_runner_options
 from runner_reports import Outcome, Status, json_record, json_summary, junit, slowest, summary_line
 from runner_selection import keyword_matches, markers_match, shuffled
-from testing import group_case, group_tail
+from group_transcript import group_case, group_tail, group_transcript
 
 
 pub def test_every_runner_option_parses_and_leaves_unit_options() -> Result[None, str]:
@@ -151,6 +151,10 @@ pub def test_reports_take_the_shapes_of_0_5_1() -> Result[None, str]:
     assert second.finished and not second.passed and second.message == "boom here" and second.duration_ms == 340
     assert second.output == "late setup\n"
     assert group_tail(printed, "incan_case_group") == "module teardown\ntest incan_case_group ... ok\n\ntest result: ok. 1 passed\n\n"
+    stopping = "incan-case-start incan_case_0\nincan-case-end incan_case_0 failed 3 boom\nincan-group-stop\nteardown\n"
+    halted = group_transcript(stopping, "incan_case_group")
+    assert halted.stopped and halted.tail() == "teardown\n", "a group's stop was not read apart from its output"
+    assert not group_transcript(printed, "incan_case_group").stopped, "a group that did not stop was read as stopped"
     return Ok(None)
 
 
@@ -198,7 +202,10 @@ def test_c_after_failure() -> None:
 
 
 def check_group_case_boundaries(root: Path) -> Result[None, str]:
-    """The first pass survives either stop, and an exit-first stop unwinds its shared yield fixture."""
+    """
+    The first pass survives either stop, and an exit-first stop unwinds its shared yield fixture, also in a contained
+    run, where a group whose executable declares no file access stops without writing a file.
+    """
     make_directory(root)?
     write(root.joinpath("test_boundaries.incn"), """from rust::std::thread import sleep
 from rust::std::time import Duration
@@ -227,15 +234,22 @@ def test_c_later(shared: int) -> None:
 @timeout("60ms")
 def test_d_deadline(shared: int, slow_setup: int) -> None:
     assert shared + slow_setup == 24
-""")?
-    passed, stopped = run_cases(root, ["--exitfirst", "--nocapture", "-k", "not test_d_deadline"])?
-    assert not passed and "test_b_fails FAILED" in stopped, stopped
-    assert "test_a_first PASSED" in stopped and "SHARED_FIXTURE_CLOSED" in stopped, stopped
-    assert "LATER_BODY_ENTERED" not in stopped and "test_c_later PASSED" not in stopped, stopped
 
-    passed_deadline, deadline = run_cases(root, ["-k", "test_a_first or test_d_deadline"])?
-    assert not passed_deadline and "test_d_deadline FAILED (timed out after 60ms)" in deadline, deadline
-    assert "test_a_first PASSED" in deadline and "test_a_first FAILED" not in deadline, deadline
+def test_e_after_deadline(shared: int) -> None:
+    println("AFTER_DEADLINE_ENTERED")
+""")?
+    for mode in ["permissive", "governed"]:
+        passed, stopped = run_cases(root, ["--exitfirst", "--nocapture", "-k", "not test_d_deadline"], "", mode)?
+        assert not passed and "test_b_fails FAILED" in stopped, stopped
+        assert "test_a_first PASSED" in stopped and "SHARED_FIXTURE_CLOSED" in stopped, stopped
+        assert "LATER_BODY_ENTERED" not in stopped and "test_c_later PASSED" not in stopped, stopped
+        assert "test_c_later FAILED" not in stopped, stopped
+
+        selection = "test_a_first or test_d_deadline or test_e_after_deadline"
+        passed_deadline, deadline = run_cases(root, ["-k", selection, "--nocapture"], "", mode)?
+        assert not passed_deadline and "test_d_deadline FAILED (timed out after 60ms)" in deadline, deadline
+        assert "test_a_first PASSED" in deadline and "test_a_first FAILED" not in deadline, deadline
+        assert "AFTER_DEADLINE_ENTERED" not in deadline and "test_e_after_deadline FAILED" not in deadline, deadline
     return Ok(None)
 
 
@@ -274,11 +288,16 @@ def test_c_overruns(tmp_path: PathBuf) -> None:
     return Ok(None)
 
 
-def run_cases(root: Path, options: list[str], temporary: str = "") -> Result[tuple[bool, str], str]:
-    """Exercise the runner's public command with a fixture that owns its local filesystem, and its temporary one."""
+def run_cases(
+    root: Path, options: list[str], temporary: str = "", mode: str = "permissive",
+) -> Result[tuple[bool, str], str]:
+    """
+    Exercise the runner's public command in `mode` with a fixture that owns its local filesystem, and its temporary
+    one.
+    """
     oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut command = Command.new(oven)
-    command.args(["test", ".", "--profile", "release", "--jobs", "2", "--mode", "permissive"] + options)
+    command.args(["test", ".", "--profile", "release", "--jobs", "2", "--mode", mode] + options)
     command.current_dir(root.0)
     if temporary != "":
         command.env("TMPDIR", temporary)

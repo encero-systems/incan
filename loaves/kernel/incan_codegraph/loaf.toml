@@ -26,6 +26,7 @@ inputs = [
     "src/artifact/fixtures/icu_normalizer_data.layout8.jsonl",
 ]
 
-# The origins test writes and reopens graph files in the test temporary directory.
+# The origins test reopens private temporary graphs; installed graphs are checked by the relink support form.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = []

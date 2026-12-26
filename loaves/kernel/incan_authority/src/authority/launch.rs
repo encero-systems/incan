@@ -64,9 +64,10 @@ pub fn prepare_launch_authority(
         }
         catalog.insert(declaration).map_err(|error| error.to_string())?;
     }
-    let grants = resolve_sources(&catalog, sources)?;
+    let grants = resolve_sources(&catalog, sources, false)?;
+    // A ceiling may allow more than the executable declares; what it does not declare, it cannot use.
     let ceiling = ceiling
-        .map(|source| resolve_sources(&catalog, vec![source]))
+        .map(|source| resolve_sources(&catalog, vec![source], true))
         .transpose()?;
     let invocation = InvocationAuthority {
         executable_digest: digest.to_owned(),
@@ -77,16 +78,22 @@ pub fn prepare_launch_authority(
     LaunchAuthority::select(invocation, provision)
 }
 
-/// Resolve grants by their checked declaration and combine the selected source layers.
-fn resolve_sources(catalog: &GrantCatalog, sources: Vec<(String, Vec<String>)>) -> Result<Vec<ScopedGrant>, String> {
+/// Resolve grants by their checked declaration and combine the selected source layers. A `bound`, a ceiling, leaves
+/// out the grants of capabilities the executable does not declare ([`GrantCatalog::resolve_bound`]).
+fn resolve_sources(
+    catalog: &GrantCatalog,
+    sources: Vec<(String, Vec<String>)>,
+    bound: bool,
+) -> Result<Vec<ScopedGrant>, String> {
     let mut selected = Vec::new();
     for (directory, grants) in sources {
         for value in grants {
-            selected.extend(
-                catalog
-                    .resolve(&value, Path::new(&directory))
-                    .map_err(|error| error.to_string())?,
-            );
+            let resolved = if bound {
+                catalog.resolve_bound(&value, Path::new(&directory))
+            } else {
+                catalog.resolve(&value, Path::new(&directory))
+            };
+            selected.extend(resolved.map_err(|error| error.to_string())?);
         }
     }
     Ok(selected)
@@ -201,11 +208,32 @@ impl LaunchAuthority {
         Ok(selected)
     }
 
+    /// Whether a test launch gets a private temporary directory: it runs contained and its executable's catalog
+    /// declares reading files, writing files and reading the environment. Only the catalog's declarations decide; a
+    /// grant, a ceiling or a launcher's policy does not. The directory and the variables that name it are one
+    /// provision: an executable that lacks one of the three declarations could not find the directory, or not use it,
+    /// so it launches with its own grant and no directory.
+    pub fn takes_private_directory(&self) -> bool {
+        self.contained
+            && [
+                HostCapability::FileRead,
+                HostCapability::FileWrite,
+                HostCapability::EnvironmentRead,
+            ]
+            .iter()
+            .all(|needed| {
+                self.provision
+                    .iter()
+                    .any(|declaration| host_capability(&declaration.identity) == Some(*needed))
+            })
+    }
+
     /// Refuse a test launch before it starts when its policy could not provide a private directory below
     /// `temporary`, the folder the run's scratch is made in. The test runner checks this once, before its first
-    /// launch, with a directory of the shape every launch of the run receives.
+    /// launch, with a directory of the shape every launch of the run receives. A launch that takes no private
+    /// directory (`takes_private_directory`) has nothing to check.
     pub fn check_private_provision(&self, temporary: &str) -> Result<(), String> {
-        if !self.contained {
+        if !self.takes_private_directory() {
             return Ok(());
         }
         let scratch = Path::new(temporary).join("incan-test-provision");
@@ -530,6 +558,43 @@ mod tests {
         assert!(excluded.is_err_and(|reason| reason.contains(&excluded_text)));
         assert_eq!(allowed, Ok(()));
         assert_eq!(uncontained, Ok(()));
+        Ok(())
+    }
+
+    /// An executable whose catalog does not declare all of reading files, writing files and reading the environment
+    /// takes no private directory, also under a ceiling that allows one, and passes the check before the first launch;
+    /// one that declares all three takes it. The ceiling's file and environment terms, which the executable does not
+    /// declare, do not refuse its launch, and a partial declaration keeps its own grant.
+    #[test]
+    fn only_a_catalog_that_declares_file_and_environment_access_takes_a_private_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = ceiling_root("undeclared")?;
+        let base = root.to_string_lossy().into_owned();
+        let undeclared = serde_json::to_string(&[declaration("clock", "read", &[])])?;
+        let reading = serde_json::to_string(&[
+            typed_declaration("fs", "read", &["path"], ScopeValueKind::PhysicalPath),
+            declaration("env", "read", &["key"]),
+        ])?;
+        let bare = prepare_launch_authority(&undeclared, "governed", "first", Vec::new(), None)?;
+        let ceiling = Some((base.clone(), provision_ceiling()));
+        let bounded = prepare_launch_authority(&undeclared, "governed", "first", Vec::new(), ceiling.clone())?;
+        let partial = prepare_launch_authority(&reading, "governed", "first", Vec::new(), ceiling)?;
+        let declared = prepare_launch_authority(&provision_catalog()?, "governed", "first", Vec::new(), None)?;
+        let checks = [
+            bare.check_private_provision(&base),
+            bounded.check_private_provision(&base),
+            partial.check_private_provision(&base),
+        ];
+        std::fs::remove_dir_all(&root)?;
+        assert!(bare.contained && !bare.takes_private_directory());
+        assert!(!bounded.takes_private_directory());
+        assert!(partial.contained && !partial.takes_private_directory());
+        assert!(partial.read.is_empty() && partial.write.is_empty());
+        assert_eq!(partial.environment, Some(Vec::new()));
+        assert_eq!(checks, [Ok(()), Ok(()), Ok(())]);
+        assert!(bare.read.is_empty() && bare.write.is_empty());
+        assert_eq!(bare.environment, Some(Vec::new()));
+        assert!(declared.takes_private_directory());
         Ok(())
     }
 
