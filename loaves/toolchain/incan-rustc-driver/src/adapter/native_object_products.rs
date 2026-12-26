@@ -632,11 +632,15 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use super::PREDECESSOR_LOCATOR;
     use super::{
         FORMAT, FileStatus, LinkCapture, PrivateOutput, StoredLink, canonical_products, collect_canonical_products,
         content_object_path, fs, issue_note, linked_products, read_previous, saved_link_slots::LOCATOR,
     };
     use crate::adapter::stable_link::tests::take_link_work;
+    #[cfg(windows)]
+    use crate::adapter::stable_link::{self, CompletedObjects, identified_digest};
     use crate::adapter::stable_link::{
         CompletedObject, LinkedObject, LinkedObjects, RegularDigestMemo, file_identity, file_name, issued_note,
         settle_test_inputs,
@@ -844,6 +848,173 @@ mod tests {
         settle_test_inputs(&[&fixture.source])?;
         assert_eq!(fixture.reusable(&witness)?, 0);
         assert!(!fixture.memoized()?);
+        Ok(())
+    }
+
+    /// One Windows link of the object `source`, whose saved copy `saved` lies in the finalized session `finalized`: the
+    /// note is issued, the compiler's part of it written, the link run, and its result stored. Returns how many earlier
+    /// objects were offered and how many bytes the link hashed.
+    #[cfg(windows)]
+    fn linked(
+        store: &Path,
+        incremental: &Path,
+        [source, saved]: [&Path; 2],
+        admitted: Option<&Path>,
+    ) -> Result<(usize, u64), Box<dyn std::error::Error>> {
+        let folder = source.parent().ok_or("no folder")?;
+        let finalized = saved.parent().ok_or("no session")?;
+        let output = folder.join("program.exe");
+        let held = PrivateOutput {
+            path: output.clone(),
+            _lock: fs::File::create(incremental.with_extension("lock"))?,
+            session: Some(incremental.to_owned()),
+        };
+        let mut arguments = Vec::new();
+        let mut capture =
+            LinkCapture::issue(Some((&held, store)), &mut arguments, None, admitted).ok_or("no note was issued")?;
+        let (note, previous) = capture.backend_input().ok_or("the note cannot be written")?;
+        let offered = previous.len();
+        let status = FileStatus::of_path(saved, false)?;
+        let session = finalized.file_name().and_then(|name| name.to_str()).ok_or("no name")?;
+        let (session, _) = session.rsplit_once('-').ok_or("no session name")?;
+        let completed = CompletedObjects {
+            finalized: finalized.to_owned(),
+            entries: vec![CompletedObject {
+                group: "unit".into(),
+                source: source.to_owned(),
+                source_identity: file_identity(&FileStatus::of_path(source, false)?),
+                cached_source: Some(finalized.with_file_name(format!("{session}-working")).join("unit.o")),
+                same_cache_file: true,
+                saved_name: "unit.o".into(),
+                device: status.volume.cast_unsigned(),
+                inode: status.file_id.cast_unsigned(),
+                inode_high: status.file_id_high.cast_unsigned(),
+                length: status.size.cast_unsigned(),
+                modified: (status.modified_seconds, status.modified_nanos),
+            }],
+            previous,
+        };
+        serde_json::to_writer(&note, &completed)?;
+
+        let system = std::env::var_os("SystemRoot").ok_or("Windows has no SystemRoot")?;
+        let shell = Path::new(&system).join(r"System32\cmd.exe");
+        let note = arguments[0].strip_prefix("-Clink-arg=").ok_or("no argument")?;
+        // The command processor ignores what follows `rem`, so it stands for a linker that succeeds.
+        let link = [
+            "/d".to_owned(),
+            "/c".to_owned(),
+            "rem".to_owned(),
+            source.display().to_string(),
+            format!("/OUT:{}", output.display()),
+            format!("{}{}", stable_link::STORE_ARGUMENT, store.display()),
+            format!("{}{}", stable_link::NATIVE_LINKER_ARGUMENT, shell.display()),
+            note.to_owned(),
+        ];
+        let _ = take_link_work();
+        assert_eq!(stable_link::run(&link)?, 0);
+        let hashed = take_link_work().hashed();
+        capture.store_result(&output);
+        Ok((offered, hashed))
+    }
+
+    /// The note of one link reaches the next on Windows: the linker writes which objects it took into the note, the
+    /// stored result names them by content, and the next link takes an object whose saved file is the same without
+    /// reading the new one.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_hands_its_objects_to_the_next() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = tempfile::tempdir()?;
+        let root = fs::canonicalize(scratch.path())?;
+        let (store, incremental) = (scratch.path().join("native-shared"), scratch.path().join("incremental"));
+        let mut saved = Vec::new();
+        let mut sources = Vec::new();
+        for build in ["one", "two"] {
+            let session = root
+                .join("incremental")
+                .join("crate")
+                .join(format!("s-{build}-finalized"));
+            let folder = scratch.path().join(build);
+            fs::create_dir_all(&session)?;
+            fs::create_dir(&folder)?;
+            let file = session.join("unit.o");
+            match saved.first() {
+                None => fs::write(&file, OBJECT)?,
+                Some(first) => fs::hard_link(first, &file)?,
+            }
+            fs::copy(&file, folder.join("unit.o"))?;
+            saved.push(file);
+            sources.push(folder.join("unit.o"));
+        }
+        settle_test_inputs(&[&saved[0], &sources[0]])?;
+        assert_eq!(
+            linked(&store, &incremental, [&sources[0], &saved[0]], None)?.0,
+            0,
+            "the first link has no earlier objects"
+        );
+
+        let result = fs::read(scratch.path().join("one").join("program.exe.native-objects.json"))?;
+        let stored: StoredLink = serde_json::from_slice(&result)?;
+        let digest = hex::encode(Sha256::digest(OBJECT));
+        assert_eq!(stored.products.len(), 1);
+        assert_eq!(
+            (
+                stored.products[0].saved_name.as_str(),
+                stored.products[0].sha256.as_str()
+            ),
+            ("unit.o", digest.as_str())
+        );
+        let placed = content_object_path(&store, &digest).ok_or("invalid content name")?;
+        assert_eq!(fs::read(&placed)?, OBJECT);
+
+        fs::write(store.join(PREDECESSOR_LOCATOR), result)?;
+        settle_test_inputs(&[&placed, &saved[1]])?;
+        assert_eq!(
+            identified_digest(&store, &placed, |path| Ok(hex::encode(Sha256::digest(fs::read(path)?))))?,
+            digest
+        );
+        // The change of its source now is too recent to be known without a read, so only the reuse avoids one.
+        fs::write(&sources[1], OBJECT)?;
+        assert_eq!(
+            linked(&store, &incremental, [&sources[1], &saved[1]], Some(&store))?,
+            (1, 0),
+            "the second link did not take the first one's object"
+        );
+        Ok(())
+    }
+
+    /// A folder link is not followed on Windows: a junction in place of a finalized session, or of the folder that
+    /// holds the previous link's record, offers nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_offers_no_earlier_object() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::test_junction::make_junction;
+
+        let scratch = tempfile::tempdir()?;
+        let fixture = FinalizedObject::new(&scratch.path().join("real"), "s-first-finalized", false)?;
+        settle_test_inputs(&[&fixture.source])?;
+        let witness = fixture.link()?;
+        assert_eq!(fixture.reusable(&witness)?, 1);
+        let session = fixture.incremental.join("crate").join("s-first-finalized");
+        let elsewhere = scratch.path().join("elsewhere");
+        fs::rename(&session, &elsewhere)?;
+        make_junction(&session, &elsewhere)?;
+        assert_eq!(fs::read(session.join("regular.o"))?, OBJECT);
+        assert_eq!(
+            fixture.reusable(&witness)?,
+            0,
+            "the session was reached through a junction"
+        );
+
+        let request = scratch.path().join("plan-admission-1");
+        fs::create_dir(&request)?;
+        restrict_to_owner(request.to_str().ok_or("not Unicode")?)?;
+        let records = scratch.path().join("records");
+        fs::create_dir(&records)?;
+        fs::write(records.join(PREDECESSOR_LOCATOR), b"{}")?;
+        make_junction(&request.join("products"), &records)?;
+        let locator = request.join("products").join(PREDECESSOR_LOCATOR);
+        assert!(locator.is_file());
+        assert!(matches!(read_previous(&locator, &fixture.store), Ok(None)));
         Ok(())
     }
 
