@@ -11,6 +11,9 @@ use std::io;
 ///
 /// Windows refuses a name that it would silently turn into another one, or into a device that no process can hold.
 ///
+/// A caller of [`open_free_lease`] that has just found the lease free is waited for, on Windows for at most two
+/// seconds.
+///
 /// With `inherit`, each process this one starts, and what those start, holds the lease too.
 pub fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
     host::hold_lease(path, inherit)
@@ -65,6 +68,8 @@ mod host {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, RawHandle};
 
+    use incan_std_primitives::held_files::when_free;
+
     /// Let others read, rename and remove the file, but not write to it.
     const SHARE_READ_AND_DELETE: u32 = 0x1 | 0x4;
     /// The right to write contents, which a held lease denies.
@@ -82,16 +87,26 @@ mod host {
         fn SetHandleInformation(object: RawHandle, mask: u32, flags: u32) -> i32;
     }
 
-    /// The open is the hold, so there is no moment in which the file exists and is free.
+    /// The open is the hold, so there is no moment in which the file exists and is free. A caller that has just found
+    /// the lease free has it open to write, which refuses the hold until that caller lets go.
     pub(super) fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
         incan_std_primitives::path_spelling::check_new_name(path.as_ref())?;
-        let file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .write(true)
             .create(true)
             .truncate(false)
             .access_mode(GENERIC_READ)
-            .share_mode(SHARE_READ_AND_DELETE)
-            .open(path)?;
+            .share_mode(SHARE_READ_AND_DELETE);
+        let mut opened = None;
+        when_free(&[], || match options.open(path) {
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Err(error),
+            result => {
+                opened = Some(result);
+                Ok(())
+            }
+        })?;
+        let file = opened.ok_or_else(|| io::Error::other("the lease was not opened"))??;
         // SAFETY: `file` keeps its handle open for the call, which takes plain integers.
         if inherit
             && unsafe { SetHandleInformation(file.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0
@@ -287,6 +302,26 @@ mod tests {
         assert!(!lease.free()?);
         drop(input);
         assert!(becomes_free(&lease)?);
+        Ok(())
+    }
+
+    /// A caller that has just found the lease free does not stop another from taking it: the take waits until that
+    /// caller lets go, on every host.
+    #[test]
+    fn a_lease_that_was_just_found_free_can_be_taken() -> Result<(), Box<dyn std::error::Error>> {
+        let lease = Lease::new("probed");
+        drop(hold_lease(lease.text()?, false)?);
+        let found = open_free_lease(lease.text()?)?.ok_or("the lease is held")?;
+        let taken = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(found);
+            });
+            hold_lease(lease.text()?, false)
+        });
+        let held = !lease.free()?;
+        drop(taken?);
+        assert!(held);
         Ok(())
     }
 }
