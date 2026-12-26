@@ -319,11 +319,14 @@ fn mixed_source_span(
     module: &ParsedModule,
     span: incan_frontend::ast::Span,
 ) -> Result<crate::plan::SourceSpan, String> {
-    let position = module.source_positions.position_for_offset(&module.source, span.start);
+    // A plan's column counts bytes, as every other plan position does.
+    let position = module
+        .source_positions
+        .byte_coordinate_for_offset(&module.source, span.start);
     Ok(crate::plan::SourceSpan {
         file: incan_mir_plan_native::SpanFile::new(module.file_path.to_string_lossy().into_owned()),
-        line: i64::try_from(position.line).map_err(|error| error.to_string())?,
-        column: i64::try_from(position.column).map_err(|error| error.to_string())?,
+        line: position.line,
+        column: position.column,
     })
 }
 

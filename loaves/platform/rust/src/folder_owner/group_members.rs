@@ -314,8 +314,11 @@ mod directory {
     pub(super) type Uuid = [u8; 16];
 
     unsafe extern "C" {
+        /// Writes the directory identifier of the user `uid` to `uu`; 0 on success.
         fn mbr_uid_to_uuid(uid: u32, uu: *mut u8) -> c_int;
+        /// Writes the directory identifier of the group `gid` to `uu`; 0 on success.
         fn mbr_gid_to_uuid(gid: u32, uu: *mut u8) -> c_int;
+        /// Sets `ismember` to 1 where `user` belongs to `group`, nested groups included; 0 on success.
         fn mbr_check_membership(user: *const u8, group: *const u8, ismember: *mut c_int) -> c_int;
     }
 

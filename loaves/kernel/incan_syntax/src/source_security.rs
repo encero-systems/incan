@@ -26,20 +26,22 @@ pub fn unicode_scalar_escape(character: char) -> String {
     format!("\\u{{{:x}}}", u32::from(character))
 }
 
-/// Replace every bidirectional control in displayed text with its visible Incan escape.
+/// Replace every character that could drive the reader's terminal with its visible Incan escape: the C0 and C1 control
+/// characters, DEL and the bidirectional controls. A tab and a line break, LF or CRLF, stay as they are.
 ///
-/// The borrowed fast path keeps ordinary diagnostics, hover text and metadata allocation-free. Callers that display
-/// source-derived values must use this boundary so an escaped value can never reorder the surrounding tool output.
-pub fn escape_bidirectional_controls(text: &str) -> Cow<'_, str> {
+/// Everything that a diagnostic, hover and signature text, checked API documentation and an inspection record show of
+/// the source, or of a name or value from it, goes through here, so that a source file can neither recolor, move,
+/// reorder nor hide what a tool shows about it. Text without such a character is borrowed.
+pub fn escape_controls(text: &str) -> Cow<'_, str> {
     if !text
-        .chars()
-        .any(|character| bidirectional_control_name(character).is_some())
+        .char_indices()
+        .any(|(index, character)| drives_terminal(text, index, character))
     {
         return Cow::Borrowed(text);
     }
     let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        if bidirectional_control_name(character).is_some() {
+    for (index, character) in text.char_indices() {
+        if drives_terminal(text, index, character) {
             escaped.push_str(&unicode_scalar_escape(character));
         } else {
             escaped.push(character);
@@ -48,7 +50,16 @@ pub fn escape_bidirectional_controls(text: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// Project one source byte offset into the visible text whose controls have expanded to scalar escapes.
+/// Whether [`escape_controls`] shows `character`, found at byte `index` of `text`, as an escape.
+fn drives_terminal(text: &str, index: usize, character: char) -> bool {
+    match character {
+        '\t' | '\n' => false,
+        '\r' => !text[index..].starts_with("\r\n"),
+        _ => character.is_control() || bidirectional_control_name(character).is_some(),
+    }
+}
+
+/// Project one source byte offset into the text that [`escape_controls`] gives for the source.
 pub fn escaped_offset(text: &str, offset: usize) -> usize {
     let bounded = offset.min(text.len());
     let mut projected = 0;
@@ -56,9 +67,10 @@ pub fn escaped_offset(text: &str, offset: usize) -> usize {
         if index >= bounded {
             break;
         }
-        projected += match bidirectional_control_name(character) {
-            Some(_) => unicode_scalar_escape(character).len(),
-            None => character.len_utf8(),
+        projected += if drives_terminal(text, index, character) {
+            unicode_scalar_escape(character).len()
+        } else {
+            character.len_utf8()
         };
     }
     projected
@@ -66,7 +78,7 @@ pub fn escaped_offset(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{bidirectional_control_name, escape_bidirectional_controls, escaped_offset, unicode_scalar_escape};
+    use super::{bidirectional_control_name, escape_controls, escaped_offset, unicode_scalar_escape};
 
     /// The RFC 175 control set is complete and display never returns a raw control.
     #[test]
@@ -78,9 +90,33 @@ mod tests {
         for control in controls {
             assert!(bidirectional_control_name(control).is_some());
             let source = format!("left{control}right");
-            let displayed = escape_bidirectional_controls(&source);
+            let displayed = escape_controls(&source);
             assert_eq!(displayed, format!("left{}right", unicode_scalar_escape(control)));
         }
         assert_eq!(escaped_offset("a\u{202e}b", 4), 9);
+    }
+
+    /// Every C0 and C1 character and DEL is shown as its escape, but for a tab and a line break. A carriage return that
+    /// ends no line moves a terminal back over what it printed, so it is shown too.
+    #[test]
+    fn a_terminal_gets_no_control_character() {
+        for code in (0..0x20).chain(0x7f..0xa0) {
+            let Some(control) = char::from_u32(code) else {
+                continue;
+            };
+            let source = format!("left{control}right");
+            let expected = match control {
+                '\t' | '\n' => source.clone(),
+                _ => format!("left{}right", unicode_scalar_escape(control)),
+            };
+            assert_eq!(escape_controls(&source), expected);
+            assert_eq!(
+                escaped_offset(&source, source.len() - 5),
+                expected.len() - 5,
+                "U+{code:04X}"
+            );
+        }
+        assert_eq!(escape_controls("a\r\nb\r"), "a\r\nb\\u{d}");
+        assert_eq!(escape_controls("größe 日本 \u{202e}"), "größe 日本 \\u{202e}");
     }
 }

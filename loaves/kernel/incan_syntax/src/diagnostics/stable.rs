@@ -5,6 +5,7 @@
 //! grow narrower codes without making callers scrape terminal prose.
 
 use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::native_positions::{SourceCoordinate, scalar_column};
 use serde::Serialize;
 
 use crate::ast::{Declaration, Program, Span};
@@ -124,29 +125,54 @@ pub struct SourcePositionIndex {
 }
 
 impl SourcePositionIndex {
-    /// Index one source, retaining byte zero and every byte immediately after a newline.
+    /// Index one source, retaining every byte immediately after a newline and the start of the first line, which is
+    /// after a byte-order mark: no editor shows one, so it takes no column.
     pub fn new(source: &str) -> Self {
         let mut line_starts = Vec::with_capacity(source.lines().count().saturating_add(1));
-        line_starts.push(0);
+        line_starts.push(incan_semantics_core::native_positions::first_line_start(source));
         line_starts.extend(source.match_indices('\n').map(|(offset, _)| offset + 1));
         Self { line_starts }
     }
 
-    /// Convert one byte offset through this source's retained line starts.
+    /// Convert one byte offset through this source's retained line starts into the position a person reads: its
+    /// column counts characters.
     pub fn position_for_offset(&self, source: &str, offset: usize) -> DiagnosticPosition {
         let offset = offset.min(source.len());
-        let line_index = self.line_starts.partition_point(|line_start| *line_start <= offset) - 1;
-        let line_start = self.line_starts[line_index];
-        let column = source[line_start..]
-            .char_indices()
-            .take_while(|(relative, _)| line_start + relative < offset)
-            .count()
-            + 1;
+        let (line_index, line_start) = self.line_of(offset);
+        // An offset inside a character names the column after it; one inside a byte-order mark the first column.
+        let mut at = offset.max(line_start);
+        while !source.is_char_boundary(at) {
+            at += 1;
+        }
+        let line = source.get(line_start..).unwrap_or_default();
+        let bytes = i64::try_from(at - line_start + 1).unwrap_or(i64::MAX);
+        // A character boundary inside the line's text always has a column.
+        let column = scalar_column(line, bytes).map_or(1, |column| usize::try_from(column).unwrap_or(usize::MAX));
         DiagnosticPosition {
             line: line_index + 1,
             column,
             offset,
         }
+    }
+
+    /// The position the compiler uses for one byte offset: its line, and its column counted in bytes from the start
+    /// of the line.
+    pub fn byte_coordinate_for_offset(&self, source: &str, offset: usize) -> SourceCoordinate {
+        let offset = offset.min(source.len());
+        let (line_index, line_start) = self.line_of(offset);
+        SourceCoordinate {
+            line: i64::try_from(line_index + 1).unwrap_or(i64::MAX),
+            column: i64::try_from(offset.saturating_sub(line_start) + 1).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// The zero-based index and the byte offset of the line that holds `offset`.
+    fn line_of(&self, offset: usize) -> (usize, usize) {
+        let line_index = self
+            .line_starts
+            .partition_point(|line_start| *line_start <= offset)
+            .saturating_sub(1);
+        (line_index, self.line_starts[line_index])
     }
 }
 
@@ -306,7 +332,7 @@ pub fn stable_diagnostic(
 
 /// Keep every machine-readable diagnostic string safe for terminals and editor renderers.
 fn visible_diagnostic_text(text: &str) -> String {
-    crate::source_security::escape_bidirectional_controls(text).into_owned()
+    crate::source_security::escape_controls(text).into_owned()
 }
 
 /// Select the stable producer identity for one compiler pipeline phase.

@@ -54,6 +54,8 @@ fn subscriber(diagnostic: Option<TraceLayer>, log_filter: EnvFilter) -> impl Sub
     let diagnostics_enabled = diagnostic.is_some();
     let logs = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
+        // By itself the layer writes color codes to files and pipes too.
+        .with_ansi(incan_frontend::diagnostics::standard_error_takes_color())
         .with_filter(log_filter)
         .with_filter(filter_fn(|metadata| metadata.target() != TARGET));
     tracing_subscriber::registry()

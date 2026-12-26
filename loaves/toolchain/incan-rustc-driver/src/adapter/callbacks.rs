@@ -285,9 +285,8 @@ impl rustc_driver::Callbacks for Callbacks {
         };
         config.override_queries = Some(|session, providers| {
             crate::native_timing::provide_codegen(providers);
-            if super::native_caller_locations::supported(session) {
-                providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
-            }
+            // Every session counts a caller location's column in characters; only a supported one keeps cells to bind.
+            providers.hooks.const_caller_location = super::native_caller_locations::caller_location;
             providers.queries.mir_built = mir_built;
             providers.queries.type_of = native_alias_type;
             providers.queries.fn_sig = native_function_signature;

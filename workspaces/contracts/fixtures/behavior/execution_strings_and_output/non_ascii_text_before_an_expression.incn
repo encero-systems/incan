@@ -1,0 +1,11 @@
+# behavior: text of two-, three- and four-byte characters and a combining mark before an expression on its line builds and runs; the plan's byte column names the expression
+# expect-stdout:
+#   日本語日本語日本語日本語a
+#   日é😀éb
+
+def main() -> None:
+    y = "a"
+    x = "日本語日本語日本語日本語" + y
+    println(x)
+    z = "日é😀é" + "b"
+    println(z)
