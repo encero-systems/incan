@@ -1,8 +1,8 @@
 """Simple lexical paths for primitive filesystem operations."""
 
 from rust::incan_std_primitives::directory import program_current_dir
+from rust::incan_std_primitives::filesystem import remove_entry, sync_entry, volume_space
 from rust::std::fs import (
-    File,
     copy,
     create_dir,
     create_dir_all,
@@ -10,14 +10,12 @@ from rust::std::fs import (
     read,
     read_dir,
     remove_dir_all,
-    remove_file,
     rename,
     set_permissions,
     write,
 )
 from rust::std::io import Error as RustIoError
 from rust::std::path import Path as RustPath, PathBuf
-from rust::rustix::fs import statvfs
 
 
 pub def current_directory() -> Result[PathBuf, RustIoError]:
@@ -34,14 +32,9 @@ pub model FilesystemCapacity:
 
 
 pub def filesystem_capacity(path: PrimitivePath) -> Result[FilesystemCapacity, str]:
-    """Return filesystem capacity in bytes, using the fundamental block size that measures the host counts."""
-    stats = statvfs(RustPath.new(path.value)).map_err((error) => f"{error}")?
-    block_size = int(stats.f_frsize)
-    return Ok(FilesystemCapacity(
-        total=int(stats.f_blocks) * block_size,
-        used=(int(stats.f_blocks) - int(stats.f_bfree)) * block_size,
-        free=int(stats.f_bavail) * block_size,
-    ))
+    """Return filesystem capacity in bytes, as the host's volume query for the path's volume reports them."""
+    space = volume_space(path.value).map_err((error) => f"{error}")?
+    return Ok(FilesystemCapacity(total=int(space.total), used=int(space.used), free=int(space.free)))
 
 
 @derive(Clone)
@@ -137,7 +130,10 @@ pub class PrimitivePath:
             Err(error) => return Err(f"{error}")
 
     pub def set_readonly(self, readonly: bool) -> Result[None, str]:
-        """Set the host read-only permission bit on this path."""
+        """
+        Set the host read-only permission bit on this path. On Windows the bit on a folder protects nothing: its
+        entries can still be added, changed and removed, so no caller may rely on it for a folder.
+        """
         found = metadata(RustPath.new(self.value)).map_err((error) => f"{error}")?
         mut permissions = found.permissions()
         permissions.set_readonly(readonly)
@@ -153,10 +149,13 @@ pub class PrimitivePath:
 
     pub def sync_all(self) -> Result[None, str]:
         """Synchronize this file or directory and its metadata through the host filesystem."""
-        return File.open(RustPath.new(self.value)).and_then((file) => file.sync_all()).map_err((error) => f"{error}")
+        return sync_entry(self.value).map_err((error) => f"{error}")
 
     pub def remove(self) -> Result[None, str]:
-        """Remove this file, reporting the host failure text without adding facade policy."""
-        match remove_file(RustPath.new(self.value)):
+        """
+        Remove this file or link, never what a link names, reporting the host failure text without adding facade
+        policy. A Windows link to a folder, a junction among them, is removed as the folder link it is.
+        """
+        match remove_entry(self.value):
             Ok(_) => return Ok(None)
             Err(error) => return Err(f"{error}")

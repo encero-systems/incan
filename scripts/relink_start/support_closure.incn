@@ -18,8 +18,11 @@ pub model SupportClosure:
     pub live_manifests: dict[str, str]
 
 
-pub def support_paths(repo: Path, seed: str, platform: Path) -> Result[SupportClosure, str]:
-    """Read each reachable manifest once and return the paths to archive from that source tree."""
+pub def support_paths(repo: Path, seed: str) -> Result[SupportClosure, str]:
+    """
+    Read each reachable manifest once and return the paths to archive from that source tree. The Platform is the
+    installation's, so its edges are not followed here: its copy carries them (`projection.platform_copy`).
+    """
     oven = str(OVEN)
     mut seen: set[str] = {oven}
     mut pending: list[str] = [oven]
@@ -27,12 +30,14 @@ pub def support_paths(repo: Path, seed: str, platform: Path) -> Result[SupportCl
     mut manifests: dict[str, str] = {}
     while len(pending) > 0:
         project = pending.pop()
-        installed = project == PLATFORM
-        if project != OVEN and not installed:
+        if project == PLATFORM:
+            # The installed Platform's own path dependencies come from the installation, with its copy.
+            continue
+        if project != OVEN:
             paths.append(project)
         manifest = project + "/loaf.toml"
-        source = support_manifest(repo, seed, project, manifest, platform)?
-        if seed == "" and not installed:
+        source = support_manifest(repo, seed, manifest)?
+        if seed == "":
             manifests[manifest] = source
         for path in local_dependencies(source).map_err((error) => f"{manifest}: {error}")?:
             child = local_project(project, path)?
@@ -42,24 +47,33 @@ pub def support_paths(repo: Path, seed: str, platform: Path) -> Result[SupportCl
     return Ok(SupportClosure(paths=sorted(paths), live_manifests=manifests))
 
 
-def support_manifest(
-    repo: Path, seed: str, project: str, name: str, platform: Path,
-) -> Result[str, str]:
-    """Read the binding manifest from the exact selected source placement: Platform's is the installation's."""
-    if project == PLATFORM:
-        return read_manifest(platform.joinpath("loaf.toml"))
+def support_manifest(repo: Path, seed: str, name: str) -> Result[str, str]:
+    """Read the binding manifest from the exact selected source placement."""
     if seed == "":
         return read_manifest(repo.joinpath(name))
     return command_text("git", ["-C", repo.0, "show", f"{seed}:{name}"])
 
 
-def read_manifest(path: Path) -> Result[str, str]:
+pub def read_manifest(path: Path) -> Result[str, str]:
     """Keep the original UTF-8 bytes for the source selection and the later projection."""
     return read_to_string(path.0).map((text) => str(text)).map_err((error) => f"{path.0}: {error}")
 
 
 def local_dependencies(source: str) -> Result[list[str], str]:
     """Read declared project dependencies of the release build, including the native facet's bindings."""
+    return Ok([edge.path for edge in local_edges(source)?])
+
+
+pub model LocalEdge:
+    """One path dependency a manifest declares: its name, its relative path and the Loaf identity it names, if any."""
+
+    pub name: str
+    pub path: str
+    pub loaf: str
+
+
+pub def local_edges(source: str) -> Result[list[LocalEdge], str]:
+    """Read each path dependency a manifest declares, by name, in the order of its dependency table."""
     manifest = toml_result(TomlValue.parse(source))?
     dependencies = match manifest.get_value("dependencies"):
         Ok(table) => toml_result(table.as_table())?
@@ -67,15 +81,17 @@ def local_dependencies(source: str) -> Result[list[str], str]:
             if error.kind == TomlErrorKind.Missing:
                 return Ok([])
             return Err(error.message())
-    mut paths: list[str] = []
-    for offer in dependencies.values():
+    mut edges: list[LocalEdge] = []
+    for name in dependencies.keys():
+        offer = dependencies[name]
         if offer.kind() == TomlKind.Table:
             if let Some(path) = toml_result(offer.get_optional[str]("path"))?:
-                paths.append(path)
-    return Ok(paths)
+                loaf = toml_result(offer.get_optional[str]("loaf"))?.unwrap_or("")
+                edges.append(LocalEdge(name=name, path=path, loaf=loaf))
+    return Ok(edges)
 
 
-def local_project(project: str, dependency: str) -> Result[str, str]:
+pub def local_project(project: str, dependency: str) -> Result[str, str]:
     """Resolve a declared local edge within the archived Git tree without consulting the working filesystem."""
     if dependency.startswith("/") or dependency == "":
         return Err(f"{project}: invalid local dependency {dependency}")

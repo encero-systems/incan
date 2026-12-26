@@ -1,0 +1,69 @@
+"""A process tree is summed from one walk of the process list, as Windows sums it, and the walk lists this process."""
+
+from rust::std::process import id
+from std.testing import platform, skipif
+from loaf.process_resources import process_tree_usage, recorded_process_usages
+from loaf.processes import ProcessRecord, process_records
+
+
+const NOT_WINDOWS: str = "the live walk feeds the tree sampler on a Windows host"
+
+
+def record(pid: int, parent: int, footprint: Option[int], peak: int, cpu: int) -> ProcessRecord:
+    """One recorded process of this user, as a Windows walk gives it: no group."""
+    return ProcessRecord(
+        pid=pid, parent=parent, group=None, started=pid, owned=true, footprint=footprint, peak=Some(peak),
+        resident=footprint, cpu_ns=Some(cpu), name=f"p{pid}",
+    )
+
+
+pub def test_a_recorded_walk_sums_each_tree_from_its_records() -> Result[None, str]:
+    """
+    Each root sums its own record and the records of its descendants, keeps its own largest footprint, and counts its
+    processes; another tree is not counted, a root without a record has ended, and a process whose memory could not be
+    read is not counted, as a Linux process whose status cannot be read is not.
+    """
+    records = [
+        record(10, 1, Some(100), 400, 7000),
+        record(11, 10, Some(20), 30, 1000),
+        record(12, 10, Some(5), 9, 2000),
+        record(13, 12, Some(1), 2, 3),
+        record(20, 1, Some(50), 60, 9),
+        record(30, 10, None, 1, 1),
+    ]
+    sample = recorded_process_usages([10, 12, 99], records)
+    assert len(sample.trees) == 3 and sample.status_rows == 6, f"{len(sample.trees)} trees, {sample.status_rows} rows"
+    whole = sample.trees[0]?
+    assert whole.footprint == 126 and whole.root_peak == 400, f"{whole.footprint} bytes, peak {whole.root_peak}"
+    assert whole.cpu_ns == 10003 and whole.processes == 4, f"{whole.cpu_ns} ns over {whole.processes} processes"
+    branch = sample.trees[1]?
+    assert branch.footprint == 6 and branch.root_peak == 9, f"{branch.footprint} bytes, peak {branch.root_peak}"
+    assert branch.cpu_ns == 2003 and branch.processes == 2, f"{branch.cpu_ns} ns over {branch.processes} processes"
+    match sample.trees[2]:
+        Ok(_) => assert false, "a root without a record was read"
+        Err(reason) => assert "has ended" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_recorded_walk_with_no_roots_reads_nothing() -> Result[None, str]:
+    """An empty request gives an empty sample."""
+    sample = recorded_process_usages([], [record(10, 1, Some(100), 400, 7000)])
+    assert len(sample.trees) == 0 and sample.status_rows == 0, f"{len(sample.trees)} trees"
+    return Ok(None)
+
+
+pub def test_the_walk_lists_this_process_as_this_users() -> Result[None, str]:
+    """This process is listed once, as this user's, with its memory and processor time read."""
+    pid = int(id())
+    mine = [found for found in process_records()? if found.pid == pid]
+    assert len(mine) == 1, f"this process has {len(mine)} records"
+    assert mine[0].owned and mine[0].footprint is not None and mine[0].cpu_ns is not None, mine[0].name
+    return Ok(None)
+
+
+@skipif(platform() != "windows", NOT_WINDOWS)
+pub def test_this_process_tree_is_read_live_on_windows() -> Result[None, str]:
+    """The live walk holds this process with a footprint."""
+    usage = process_tree_usage(int(id()))?
+    assert usage.processes >= 1 and usage.footprint > 0, f"{usage.processes} processes, {usage.footprint} bytes"
+    return Ok(None)

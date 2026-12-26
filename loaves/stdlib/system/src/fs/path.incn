@@ -1,4 +1,3 @@
-from rust::std::env import var as env_var
 from rust::std::fs import (
     File as RustFile,
     FileTimes,
@@ -14,12 +13,19 @@ from rust::std::fs import (
     read_link,
     remove_dir,
     remove_dir_all,
-    remove_file,
     rename as rust_rename,
     set_permissions,
     symlink_metadata,
 )
-from rust::std::os::unix::fs import MetadataExt, symlink
+from rust::incan_std_primitives::file_status import FileStatus
+from rust::incan_std_primitives::filesystem import (
+    create_symlink,
+    error_kind,
+    open_to_set_times,
+    remove_entry,
+    sync_entry,
+)
+from rust::incan_std_primitives::path_spelling import canonical_path, home_directory, home_relative
 from rust::std::path import Path as RustPath
 from rust::std::time import SystemTime
 from rust::incan_std_primitives::errors import raise_value_error
@@ -441,7 +447,7 @@ pub type Path = newtype str:
         """
         match read_link(RustPath.new(self.0)):
             Ok(target_path) =>
-                match symlink(target_path, RustPath.new(dest.0)):
+                match create_symlink(target_path, RustPath.new(dest.0)):
                     Ok(_) => return Ok(dest)
                     Err(err) => return Err(_io_error(self, "copy", err))
             Err(err) => return Err(_io_error(self, "copy", err))
@@ -521,11 +527,7 @@ pub type Path = newtype str:
             Ok(_) => return Ok(dest)
             Err(err) =>
                 message = f"{err}"
-                if (
-                    message.contains("cross-device") or
-                    message.contains("Invalid cross-device") or
-                    message.contains("EXDEV",)
-                ):
+                if error_kind(message) == "cross_device":
                     self.copy(dest.0, true, true)?
                     if self.is_dir() and not self.is_symlink():
                         self.remove_tree()?
@@ -549,12 +551,13 @@ pub type Path = newtype str:
 
     pub def unlink(self) -> Result[None, IoError]:
         """
-        Remove a file or symbolic link.
+        Remove a file or symbolic link, never what the link names. On Windows a link to a folder, a junction among
+        them, is removed too.
 
         Returns:
             `Ok(None)` after removal, or `Err(IoError)` if the path is missing, is a directory, or cannot be removed.
         """
-        match remove_file(RustPath.new(self.0)):
+        match remove_entry(self.0):
             Ok(_) => return Ok(None)
             Err(err) => return Err(_io_error(self, "remove", err))
 
@@ -592,7 +595,8 @@ pub type Path = newtype str:
             target: Destination path.
 
         Returns:
-            The destination path. This is an alias for `move()`.
+            The destination path. This is an alias for `move()`. On Windows a read-only `target` is not replaced: the
+            call fails with `permission_denied` where Unix replaces it, and the attribute is never cleared for you.
         """
         return self.move(target)
 
@@ -608,7 +612,8 @@ pub type Path = newtype str:
             target: Destination path to replace.
 
         Returns:
-            The destination path after replacement.
+            The destination path after replacement. On Windows a read-only `target` is not replaced: the call fails
+            with `permission_denied` where Unix replaces it, and the attribute is never cleared for you.
         """
         if self.is_dir():
             return Err(_fs_error(self, "replace", "invalid_input", "replace only publishes non-directory entries"))
@@ -628,11 +633,8 @@ pub type Path = newtype str:
         """
         if not self.is_dir():
             return Err(_fs_error(self, "sync directory", "invalid_input", "sync_directory requires a directory path"))
-        match RustFile.open(RustPath.new(self.0)):
-            Ok(directory) =>
-                match directory.sync_all():
-                    Ok(_) => return Ok(None)
-                    Err(err) => return Err(_io_error(self, "sync directory", err))
+        match sync_entry(self.0):
+            Ok(_) => return Ok(None)
             Err(err) => return Err(_io_error(self, "sync directory", err))
 
     pub def lock_shared(self) -> Result[FileLock, IoError]:
@@ -676,6 +678,9 @@ pub type Path = newtype str:
 
         Returns:
             The canonical path after resolving symlinks, or `Err(IoError)` if the path does not exist or cannot be read.
+            On Windows the path is spelled plainly (`C:\\work\\x`) where that spelling names the same file and is at
+            most 259 UTF-16 units long, and keeps the `\\\\?\\` form otherwise, such as for a name that ends in a
+            dot or a space.
         """
         if self.0 == "" or RustPath.new(self.0).is_absolute():
             return _canonicalize_path(self.0, self)
@@ -733,16 +738,17 @@ pub type Path = newtype str:
 
     pub def samefile(self, other: Union[Path, str]) -> Result[bool, IoError]:
         """
-        Compare two paths after canonical resolution.
+        Compare the files two paths name, following symbolic links.
 
         Args:
             other: Path to compare with this path.
 
         Returns:
-            `Ok(true)` when both paths resolve to the same canonical path.
+            `Ok(true)` when both paths name the same file on the same volume, however each is spelled; a hard link
+            and its original are the same file.
         """
         rhs = _as_path(other)
-        return Ok(self.resolve()?.0 == rhs.resolve()?.0)
+        return Ok(_status_for(self)?.same_file(_status_for(rhs)?))
 
     pub def is_mount(self) -> Result[bool, IoError]:
         """
@@ -752,10 +758,10 @@ pub type Path = newtype str:
             `Ok(true)` for a mount point, `Ok(false)` for a non-mount path, or `Err(IoError)` if metadata cannot be read.
         """
         if let Some(parent) = RustPath.new(self.0).parent():
-            current = _metadata_for(self)?
             parent_path = Path(parent.to_string_lossy().into_owned())
-            parent_meta = _metadata_for(parent_path)?
-            return Ok(current.dev() != parent_meta.dev() or current.ino() == parent_meta.ino())
+            current = _status_for(self)?
+            above = _status_for(parent_path)?
+            return Ok(current.volume != above.volume or current.same_file(above))
         return Ok(true)
 
     pub def expanduser(self) -> Result[Path, IoError]:
@@ -763,15 +769,16 @@ pub type Path = newtype str:
         Expand a leading home marker.
 
         Returns:
-            `~` or `~/...` expanded with the `HOME` environment variable, or the original path when it does not start
-            with a home marker.
+            `~` or `~/...` (on Windows also `~\\...`) expanded with `Path.home()`, or the original path when it does
+            not start with a home marker.
         """
-        if self.0 == "~":
-            return Path.home()
-        if self.0.starts_with("~/"):
-            home = Path.home()?
-            return Ok(home.joinpath(self.0[2:]))
-        return Ok(Path(self.0))
+        match home_relative(self.0):
+            None => return Ok(Path(self.0))
+            Some(rest) =>
+                home = Path.home()?
+                if rest == "":
+                    return Ok(home)
+                return Ok(home.joinpath(rest))
 
     pub def symlink_to(self, target: Union[Path, str]) -> Result[None, IoError]:
         """
@@ -784,7 +791,7 @@ pub type Path = newtype str:
             `Ok(None)` after creating the link, or `Err(IoError)` if the host rejects it.
         """
         dest = _as_path(target)
-        match symlink(RustPath.new(dest.0), RustPath.new(self.0)):
+        match create_symlink(RustPath.new(dest.0), RustPath.new(self.0)):
             Ok(_) => return Ok(None)
             Err(err) => return Err(_io_error(self, "create symbolic link", err))
 
@@ -857,7 +864,7 @@ pub type Path = newtype str:
         Returns:
             Host file handle, or `Err(IoError)` anchored to this path.
         """
-        match RustFile.open(RustPath.new(self.0)):
+        match open_to_set_times(self.0):
             Ok(file) => return Ok(file)
             Err(err) => return Err(_io_error(self, "open", err))
 
@@ -892,10 +899,10 @@ pub type Path = newtype str:
         Return the home directory.
 
         Returns:
-            The `HOME` environment variable as a `Path`, or `Err(IoError)` if `HOME` is not available.
+            The `HOME` environment variable as a `Path` (on Windows the user's profile folder), or `Err(IoError)` if it
+            is not available.
         """
-        home_key = "HOME"
-        match env_var(home_key):
+        match home_directory():
             Ok(path) => return Ok(Path(path))
             Err(err) => return Err(_io_error(Path("~"), "home directory", err))
 
@@ -969,6 +976,21 @@ def _glob_paths_with_prefix(path: Path, prefix: str, pattern: str, recursive: bo
                 out.append(child.0)
 
     return Ok([Path(item) for item in out])
+
+
+def _status_for(path: Path) -> Result[FileStatus, IoError]:
+    """
+    Observe the file `path` names, following a symbolic link, and anchor any failure to `path`.
+
+    Args:
+        path: Path whose file status should be read.
+
+    Returns:
+        The host's volume and file identity of the file, or `Err(IoError)` with normalized path context.
+    """
+    match FileStatus.of_path(RustPath.new(path.0), true):
+        Ok(status) => return Ok(status)
+        Err(err) => return Err(_io_error(path, "metadata", err))
 
 
 def _metadata_for(path: Path) -> Result[RustMetadata, IoError]:
@@ -1049,17 +1071,7 @@ pub def _io_error(path: Path, operation: str, message: str) -> IoError:
     Returns:
         `IoError` with a stable `kind` where common host messages can be recognized.
     """
-    if message.contains("No such file") or message.contains("not found"):
-        return _fs_error(path, operation, "not_found", message)
-    elif message.contains("unsupported") or message.contains("Unsupported"):
-        return _fs_error(path, operation, "unsupported", message)
-    elif message.contains("cross-device") or message.contains("Cross-device"):
-        return _fs_error(path, operation, "cross_device", message)
-    elif message.contains("Permission"):
-        return _fs_error(path, operation, "permission_denied", message)
-    elif message.contains("exists"):
-        return _fs_error(path, operation, "already_exists", message)
-    return _fs_error(path, operation, "other", message)
+    return _fs_error(path, operation, error_kind(message), message)
 
 
 pub def _fs_error(path: Path, operation: str, kind: str, detail: str) -> IoError:
@@ -1085,8 +1097,8 @@ pub def write_file(path: Path, data: bytes) -> Result[None, Union[IoError, Capab
 
 def _canonicalize_path(source: str, authored: Path) -> Result[Path, IoError]:
     """Resolve symlinks in a physical path while reporting failure against the authored path."""
-    match RustPath.new(source).canonicalize():
-        Ok(path) => return Ok(Path(path.to_string_lossy().into_owned()))
+    match canonical_path(source):
+        Ok(path) => return Ok(Path(path))
         Err(error) => return Err(_io_error(authored, "resolve", error))
 
 

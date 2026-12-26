@@ -8,6 +8,20 @@ from std.fs import DirEntry, DiskUsage, File, FileLock, IoError, MappedFile, Map
 
 The public surface is path-centric. Construct a `Path`, then call path or file-handle methods from there. Host failures return `Result[..., IoError]`; the error includes the affected `path`, a normalized `kind`, the `operation` that failed, such as `open`, `read`, `write`, `create` or `remove tree`, and a human-readable `message()`, which reads `OPERATION PATH: DETAIL`.
 
+The `kind` of a host failure is one of these names:
+
+| `kind`              | Meaning                                                                       |
+| ------------------- | ----------------------------------------------------------------------------- |
+| `not_found`         | The path, or a folder on the way to it, does not exist.                       |
+| `permission_denied` | The account may not do this to the path.                                      |
+| `already_exists`    | Something already has the name the operation would create.                    |
+| `cross_device`      | The operation would cross from one volume to another.                         |
+| `busy`              | Another program holds the file; retrying later can succeed.                   |
+| `unsupported`       | The host or its file system does not offer the operation.                     |
+| `invalid_input`     | An argument, such as an open mode or an encoding, is not one the call takes.  |
+| `unexpected_eof`    | The file ended before the bytes the call needed.                              |
+| `other`             | Any other failure; `message()` carries the host's own text.                   |
+
 `std.fs` supports Unix-like hosts: macOS, Linux, and Windows through WSL. Native Windows filesystem semantics are not part of this contract.
 
 ## Path
