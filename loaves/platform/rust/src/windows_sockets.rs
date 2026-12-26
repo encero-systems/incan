@@ -306,6 +306,9 @@ pub struct PeerAddress;
 /// One end of a connection between two processes of this computer. Beside its socket it keeps which directions it shut
 /// down itself. Its clones share both: a second handle of a socket is one that Windows lets a child inherit, and a
 /// child that has it keeps the connection open.
+///
+/// A clone that the standard library makes of a socket, such as `TcpStream::try_clone`, is such a second handle, and
+/// every program started on Windows while it exists inherits it; [`LocalStream::try_clone`] is the one to use.
 #[derive(Debug)]
 pub struct LocalStream(Arc<OwnedSocket>, Arc<Ending>);
 

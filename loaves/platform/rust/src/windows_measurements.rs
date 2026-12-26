@@ -183,8 +183,10 @@ fn install_time() -> io::Result<u64> {
 /// Windows flushes only through a handle that may write, which it refuses for a read-only file. Such a file is made
 /// writable for the moment it takes to open it and is read-only again before the flush, which then covers that too.
 ///
-/// Callers that flush one read-only file at once change its mark under each other, so a refused open is tried again
-/// for a moment. Each caller that lifts the mark also sets it again, so the last one leaves the file read-only.
+/// Callers that flush one read-only file at once change its mark under each other, so a refused open is tried again, up
+/// to 50 times and a millisecond or two apart. After the last try the refusal is returned: "access denied", with
+/// nothing flushed, as for a file that this user may not write. Each caller that lifts the mark also sets it again, so
+/// the last one leaves the file read-only.
 pub fn barrier_sync(path: &str) -> io::Result<()> {
     let mut tries = 1;
     loop {
