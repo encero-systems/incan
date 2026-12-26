@@ -1,0 +1,25 @@
+# behavior: bytes follow str form for form: owned and frozen bytes compare and test membership in any combination, ordering byte by byte, and len() is a method
+# expect-stdout:
+#   true true false false true true
+#   true true true true true false
+#   false true
+#   5 5 3
+
+"""Owned and frozen bytes compare, contain and measure as two texts do."""
+
+const RAW: FrozenBytes = b"ab\xff"
+
+
+def contains(needle: bytes, haystack: bytes) -> bool:
+    """Search owned bytes for an owned needle without consuming either."""
+    return needle in haystack
+
+
+def main() -> None:
+    """Compare and search bytes in every owned and frozen arrangement, then read each value again."""
+    data = b"xab\xffy"
+    other = b"xab\xffy"
+    println(f"{data == other} {data != RAW} {RAW == data} {data < RAW} {RAW <= data} {b"a" < b"b"}")
+    println(f"{b"ab" in data} {RAW in data} {b"\xff" in RAW} {b"" in RAW} {data not in RAW} {b"ba" in data}")
+    println(f"{contains(b"yx", data)} {contains(data, data)}")
+    println(f"{data.len()} {len(other)} {RAW.len()}")

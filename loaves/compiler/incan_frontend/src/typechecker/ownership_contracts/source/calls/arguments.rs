@@ -48,6 +48,20 @@ impl Builder<'_> {
                         .access_view_argument(expression, view, Access::Move, incoming)
                         .map(|(outgoing, place)| ArgumentEvaluation::ViewPlace(outgoing, place));
                 }
+                // The entry `setdefault` returns is a view of the stored value under the call's exclusive loan, so
+                // taking it moves through that loan too.
+                if let Some((path, incoming)) = self.setdefault_receiver(expression, &incoming)? {
+                    let outgoing = self.event(
+                        incoming,
+                        Event::Access {
+                            place: path.place.clone(),
+                            access: Access::Move,
+                            through: path.through,
+                        },
+                        expression.span,
+                    );
+                    return Ok(ArgumentEvaluation::ViewPlace(outgoing, path.place));
+                }
                 if let Some(source) = self.optional_place(expression)? {
                     self.constrained.insert(source.place.root);
                 }

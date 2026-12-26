@@ -9,6 +9,7 @@ use super::{
 };
 
 mod branches_and_loops;
+mod dictionary_items;
 mod enumerated_and_zipped;
 mod iteration;
 mod range_loops;

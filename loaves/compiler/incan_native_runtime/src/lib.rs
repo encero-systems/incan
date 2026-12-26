@@ -5,7 +5,7 @@
 //! takes exactly the arguments its call sites declare; a generic one keeps the type-parameter order of its checked
 //! source declaration, so a plan's explicit type arguments close it unchanged.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod async_;
 #[cfg(test)]
@@ -17,6 +17,7 @@ mod carriers;
 mod checked_json;
 mod collections;
 mod decimals;
+mod dict_entries;
 mod diverging_errors;
 mod frozen_collections;
 mod frozen_text;
@@ -76,13 +77,14 @@ pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
     DictEntryWalk, clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set,
-    extend_dict, extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set,
+    extend_dict, extend_list_set, extend_set, insert_dict, insert_set, items_dict, keys_dict, length_dict, length_set,
     next_dict_entry, nth_dict, nth_set, unequal_dict, unequal_set, values_dict, walk_dict_entries,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,
     less_equal_decimal, unequal_decimal,
 };
+pub use dict_entries::{add_set, pop_dict, pop_dict_or, setdefault_dict, setdefault_dict_probed};
 pub use diverging_errors::raise_value_error;
 pub use frozen_collections::{
     borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, borrow_indexed_frozen_dict,
@@ -129,9 +131,10 @@ pub use integer_helpers::{
 pub use linked_entries::{LinkedEntry, finish_linked_entry};
 pub use list_views::{ListSlice, borrow_list_slice, length_list_slice};
 pub use lists::{
-    append_list, borrow_list_mut, clear_list, clone_list, concat_bytes, concat_list, empty_list, equal_list,
-    extend_list, get_list, length_list, move_into_list, pop_list, reborrow_list_mut, remove_list, repeat_list,
-    set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, unequal_list,
+    append_list, borrow_list_mut, clear_list, clone_list, concat_bytes, concat_list, contains_bytes, empty_list,
+    equal_list, extend_list, get_list, length_list, move_into_list, not_contains_bytes, pop_list, reborrow_list_mut,
+    remove_list, repeat_list, set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list,
+    unequal_list,
 };
 pub use model_values::{
     debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,

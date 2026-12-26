@@ -443,6 +443,23 @@ impl Builder<'_> {
             self.retain_dependent_local(assignment, root, loans, "aggregate view")?;
             return Ok((incoming, true));
         }
+        // A new local initialized by `setdefault` aliases the stored entry under the call's exclusive loan, as a local
+        // initialized by a declared returned view aliases its substituted place. A local not marked `mut` cannot
+        // change a copyable entry, so it holds the value's copy and the loan ends with the call.
+        let copies_entry = assignment.binding != BindingKind::Mutable
+            && self
+                .checker
+                .type_info
+                .expr_type(value.span)
+                .is_some_and(|ty| self.copy_value(ty));
+        if !copies_entry && let Some((path, incoming)) = self.setdefault_receiver(value, &incoming)? {
+            let loan = path.through.ok_or(Unavailable {
+                span: value.span,
+                reason: "setdefault entry has no loan".into(),
+            })?;
+            self.retain_local_loan(assignment, root, loan, path)?;
+            return Ok((incoming, true));
+        }
         // A new local initialized by a returned view aliases its substituted place under the call's result loan.
         if let Some(view) = self.view_source(&assignment.value)? {
             let (incoming, path) = self.evaluate_view_source(&assignment.value, view, incoming)?;

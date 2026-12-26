@@ -310,7 +310,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
         "add_indexed_set",
         &[
             "incan_std_primitives::collections::dict_get_mut_with_key_text",
-            "incan_native_runtime::insert_set",
+            "incan_native_runtime::add_set",
         ],
     )?;
     verify_stored_operations(&native)?;

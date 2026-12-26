@@ -69,3 +69,26 @@ pub fn local_binding_shadowed(name: &str, span: Span, hidden: Span) -> CompileEr
     .with_stable_code("INCAN-T0145")
     .with_related_span(hidden, "The shadowed binding was declared here")
 }
+
+/// Preview lint: a `key not in table` test guards an insert of the same key, which `setdefault` does in one call.
+pub fn map_entry_insert(table: &str, key: &str, test: Span, insert: Span) -> CompileError {
+    CompileError::lint(
+        format!("`{key} not in {table}` guards `{table}[{key}] = ...`; one dict method does both"),
+        test,
+    )
+    .with_stable_code("INCAN-T0152")
+    .with_related_span(insert, "The insert of the tested key")
+    .with_hint(format!("Write `{table}.setdefault({key}, default)`"))
+}
+
+/// Preview lint: a `key in table` test guards an index of the same key, which `get` answers in one call.
+pub fn map_entry_index(table: &str, key: &str, test: Span) -> CompileError {
+    CompileError::lint(
+        format!("`{key} in {table}` guards an index of `{table}[{key}]`; one dict method does both"),
+        test,
+    )
+    .with_stable_code("INCAN-T0152")
+    .with_hint(format!(
+        "Write `match {table}.get({key})`, or `{table}.setdefault({key}, default)` to change the stored value"
+    ))
+}

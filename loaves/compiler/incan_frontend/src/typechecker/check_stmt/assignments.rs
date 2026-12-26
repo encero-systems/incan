@@ -97,6 +97,9 @@ impl TypeChecker {
         let place_mode = (new_local && explicit_mode.is_none())
             .then(|| self.assignment_place_mode(assign, annotated_ty.as_ref(), &value_ty))
             .flatten();
+        if new_local && assign.ty.is_none() {
+            self.note_entry_view_binding(&assign.value);
+        }
         // A fresh reference borrows an owned place. A shared alias of an existing reference keeps that type.
         let declared_reference = place_mode.is_some()
             && matches!(annotated_ty, Some(ResolvedType::Ref(_) | ResolvedType::RefMut(_)))

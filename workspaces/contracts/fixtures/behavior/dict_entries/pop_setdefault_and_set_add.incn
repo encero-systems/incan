@@ -1,0 +1,46 @@
+# behavior: dict.pop removes an entry and hands its value back, setdefault inserts only when the key is absent and hands back a writable view of the stored value, and set.add answers whether its value was new
+# expect-stdout:
+#   2
+#   2
+#   1
+#   2
+#   3
+#   1
+#   0
+#   20
+#   true
+#   false
+#   1
+
+def group(mut table: dict[str, list[int]], word: str, line: int) -> int:
+    table.setdefault(word, []).append(line)
+    return len(word)
+
+
+def main() -> None:
+    mut table: dict[str, list[int]] = {}
+    table.setdefault("a", []).append(1)
+    table.setdefault("a", [9, 9]).append(2)
+    _ = group(table, "b", 3)
+    println(len(table))
+    match table.pop("a"):
+        Some(values) => println(len(values))
+        None => println(-1)
+    println(len(table))
+    match table.pop("b"):
+        Some(values) => println(values[0] - 1)
+        None => println(-1)
+    println(len(table.pop("a", [5, 5, 5])))
+    table.setdefault("c", [4])
+    println(len(table))
+    match table.pop("a"):
+        Some(_) => println(-1)
+        None => println(0)
+    mut counts: dict[int, int] = {}
+    first = counts.setdefault(3, 10)
+    second = counts.setdefault(3, 20)
+    println(first + second)
+    mut seen: set[int] = set()
+    println(seen.add(4))
+    println(seen.add(4))
+    println(len(seen))

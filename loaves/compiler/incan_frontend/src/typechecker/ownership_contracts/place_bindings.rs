@@ -33,7 +33,7 @@ impl TypeChecker {
             }
             let mut reports = super::source::GraphReports::default();
             let graph = super::source::build_property(self, body, span, &mut reports);
-            let output = self.settled_input_flow(graph, &reports.call_alias_overlaps, false, false, span);
+            let output = self.settled_input_flow(graph, &reports.call_alias_overlaps, false, false, false, span);
             for (site, pairs) in reports.call_alias_overlaps {
                 self.retain_overlap_pairs(site, pairs);
             }

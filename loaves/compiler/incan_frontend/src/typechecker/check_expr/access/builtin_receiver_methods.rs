@@ -148,6 +148,15 @@ impl TypeChecker {
             ));
             return Some(ResolvedType::Unknown);
         }
+        if matches!(base_ty, ResolvedType::Bytes)
+            && bytes_methods::from_str(call.method) == Some(bytes_methods::BytesMethodId::Len)
+        {
+            if !call.args.is_empty() {
+                self.errors
+                    .push(errors::builtin_arity("bytes.len", 0, call.args.len(), call.span));
+            }
+            return Some(ResolvedType::Int);
+        }
         if matches!(base_ty, ResolvedType::Bytes) && call.method == "as_slice" && call.args.is_empty() {
             let native = self.native_rust_signature_type("&[u8]", "std");
             self.type_info.calls.body_ir_call_result_types.insert(call.span, native);
@@ -382,8 +391,9 @@ impl TypeChecker {
             CollectionTypeId::List => self.check_list_collection_method(call, arguments, arg_types),
             CollectionTypeId::Dict => self.check_dict_collection_method(call, arguments, arg_types),
             CollectionTypeId::Set => Some(match set_methods::from_str(call.method)? {
-                set_methods::SetMethodId::Add | set_methods::SetMethodId::Clear => ResolvedType::Unit,
-                set_methods::SetMethodId::Contains => ResolvedType::Bool,
+                set_methods::SetMethodId::Clear => ResolvedType::Unit,
+                // `add` answers whether the value was new, from the one search that inserts it.
+                set_methods::SetMethodId::Add | set_methods::SetMethodId::Contains => ResolvedType::Bool,
             }),
             CollectionTypeId::Option if call.method == "clone" => Some(self.check_option_clone_call(call, arguments)),
             _ => None,
@@ -558,7 +568,7 @@ impl TypeChecker {
             dict_methods::DictMethodId::Keys => list_ty(key),
             dict_methods::DictMethodId::Values => list_ty(value),
             dict_methods::DictMethodId::Get if call.args.len() == 2 => {
-                self.validate_dict_get_with_default(&key, &value, call.args, arg_types);
+                self.validate_dict_key_and_default("Dict.get", &key, &value, call.args, arg_types);
                 self.note_dict_lookup_value(call.span, &value);
                 value
             }
@@ -589,6 +599,30 @@ impl TypeChecker {
                 ResolvedType::Unit
             }
             dict_methods::DictMethodId::Clear => ResolvedType::Unit,
+            // The removed value moves out of the dict, so neither form copies it and neither needs a lookup fact.
+            dict_methods::DictMethodId::Pop if call.args.len() == 2 => {
+                self.validate_dict_key_and_default("Dict.pop", &key, &value, call.args, arg_types);
+                value
+            }
+            dict_methods::DictMethodId::Pop => {
+                self.refuse_non_positional_builtin_args("Dict.pop", call.args);
+                if call.args.is_empty() {
+                    self.errors.push(errors::builtin_arity("Dict.pop", 1, 0, call.span));
+                } else if call.args.len() > 2 {
+                    self.errors
+                        .push(errors::builtin_max_arity("Dict.pop", 2, call.args.len(), call.span));
+                }
+                option_ty(value.clone())
+            }
+            // The result is a writable view of the stored value; Body IR lowers it as an exclusive loan of the entry.
+            // The body's ownership graph refuses an access to the dict while that loan lives.
+            dict_methods::DictMethodId::SetDefault => {
+                self.validate_dict_key_and_default("Dict.setdefault", &key, &value, call.args, arg_types);
+                self.note_native_borrow_body();
+                value
+            }
+            // A list of copied pairs; a loop that destructures it reads the entries in place (Body IR).
+            dict_methods::DictMethodId::Items => list_ty(ResolvedType::Tuple(vec![key, value])),
             dict_methods::DictMethodId::ContainsKey => {
                 self.validate_membership_probe_call("Dict.contains_key", &key, false, call.args, arg_types);
                 ResolvedType::Bool

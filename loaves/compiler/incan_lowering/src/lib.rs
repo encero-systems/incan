@@ -69,6 +69,7 @@ mod default_storage;
 mod defaults;
 mod derived_defaults;
 mod derived_methods;
+mod dict_entries;
 mod dictionary_key_text;
 mod display_methods;
 mod display_projections;

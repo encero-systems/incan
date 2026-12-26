@@ -972,8 +972,9 @@ fn argument_type(
     operand_type(arguments.get(index)?.as_one()?, locals, field_types)
 }
 
-/// Whether a builtin method only observes this argument: the receiver and the probe of a collection query, the inputs
-/// of a text operation, and the receiver of a carrier's variant test. The result is independent of all of them.
+/// Whether a builtin method only observes this argument: the receiver and the probe of a collection query, the key of
+/// `setdefault`, the inputs of a text operation, and the receiver of a carrier's variant test. The result is
+/// independent of all of them.
 fn observed_argument(callee: &bir::Callee, index: usize) -> bool {
     let bir::Callee::Method(target) = callee else {
         return false;
@@ -986,10 +987,12 @@ fn observed_argument(callee: &bir::Callee, index: usize) -> bool {
         | Some(BuiltinMethodId::Option(OptionMethodId::IsSome | OptionMethodId::IsNone))
         | Some(BuiltinMethodId::Result(ResultMethodId::IsOk | ResultMethodId::IsErr))
         | Some(BuiltinMethodId::Str(_) | BuiltinMethodId::FrozenStr(_))
-        | Some(BuiltinMethodId::Bytes(BytesMethodId::Decode)) => true,
+        | Some(BuiltinMethodId::Bytes(BytesMethodId::Decode | BytesMethodId::Len)) => true,
         // A missing key returns the default itself, so only the receiver and the key are observed.
-        Some(BuiltinMethodId::Dict(DictMethodId::Get)) => index <= 1,
-        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values)) => index == 0,
+        Some(BuiltinMethodId::Dict(DictMethodId::Get | DictMethodId::Pop)) => index <= 1,
+        // A lent key is probed and copied only when the call inserts it; the result is the stored value, not the key.
+        Some(BuiltinMethodId::Dict(DictMethodId::SetDefault)) => index == 1,
+        Some(BuiltinMethodId::Dict(DictMethodId::Keys | DictMethodId::Values | DictMethodId::Items)) => index == 0,
         _ => false,
     }
 }
@@ -1074,6 +1077,8 @@ fn read_only_callee(callee: &bir::Callee) -> bool {
             | bir::HelperOp::DictContainsKey
             | bir::HelperOp::DictNotContainsKey
             | bir::HelperOp::BytesConcat
+            | bir::HelperOp::BytesContains
+            | bir::HelperOp::BytesNotContains
     )
 }
 

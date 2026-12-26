@@ -334,11 +334,11 @@ impl TypeChecker {
     /// defined (#1561).
     ///
     /// A loop whose body changes its items reads them in place out of the item of `enumerate(place)`, each operand of
-    /// `zip(left, right)`, the values of `place.values()` on a dict, and a list reached through an element such as
-    /// `groups[0]`, `pair[0]` or `boxes[0].rows`, as a loop over a place itself does ([`Self::loop_view_param`]). A
-    /// change through the variable then changes the place, so one through a place declared without `mut` is refused
-    /// like a change through a pattern binding of it. A writable place adds no view: a caller-visible parameter
-    /// iterated through a derived iterable is not counted as changed.
+    /// `zip(left, right)`, the values of `place.values()` on a dict, the value of each pair of `place.items()`, and a
+    /// list reached through an element such as `groups[0]`, `pair[0]` or `boxes[0].rows`, as a loop over a place
+    /// itself does ([`Self::loop_view_param`]). A change through the variable then changes the place, so one through
+    /// a place declared without `mut` is refused like a change through a pattern binding of it. A writable place adds
+    /// no view: a caller-visible parameter iterated through a derived iterable is not counted as changed.
     pub(in crate::typechecker) fn read_only_derived_loop_views(
         &self,
         iter: &Spanned<Expr>,
@@ -408,6 +408,17 @@ impl TypeChecker {
                         .is_some_and(dict_of_changeable_values) =>
             {
                 sources.push((None, receiver));
+            }
+            // `for key, value in table.items()` changes the stored value through the pair's second part.
+            Expr::MethodCall(receiver, method, _, args)
+                if args.is_empty()
+                    && dict_methods::from_str(method) == Some(DictMethodId::Items)
+                    && self
+                        .type_info
+                        .expr_type(receiver.span)
+                        .is_some_and(dict_of_changeable_values) =>
+            {
+                sources.push((Some(1), receiver));
             }
             // A place reached through an element (`groups[0]`, `boxes[0].rows`); one reached through fields alone is
             // the place `loop_view_param` already reads.

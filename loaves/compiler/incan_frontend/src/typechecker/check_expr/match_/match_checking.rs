@@ -4,8 +4,8 @@ use super::super::match_coverage::CoverageProof;
 
 use super::{
     ConstructorId, Expr, HashSet, Literal, MatchArm, MatchBody, Pattern, PatternArg, ResolvedType, ScopeKind, Span,
-    Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, block_cannot_complete, constructors,
-    coverage_row_head_is_wild, errors, expand_coverage_heads, resolve_type, union_ty,
+    Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, constructors, coverage_row_head_is_wild, errors,
+    expand_coverage_heads, resolve_type, union_ty,
 };
 
 impl TypeChecker {
@@ -122,13 +122,15 @@ impl TypeChecker {
     /// value (`None`): it takes part only when it can complete, and a block that ends in `return`, `break` or
     /// `continue` cannot. The arm types unify as [`Self::unify_branch_value_types`] states: a narrower numeric arm is
     /// widened and a payload arm is wrapped in `Some` in the arm itself, and arms that share no type are refused with
-    /// a type mismatch. Each arm is written to the expected type directly when that type is numeric or an `Option`
-    /// that holds no union, the adaptations lowering makes in an arm; otherwise the arms unify among themselves and
-    /// the whole match is written to the place, since an arm is not made a union member or any other type in place.
-    /// The joined type settles the open carrier of each contributing arm, including the expressions that construct
-    /// it. If the result still has holes, final checking gives the surrounding destination a chance to fill them.
-    /// Pattern checking retains native layouts before coverage reads them, so exhaustiveness never depends on an
-    /// earlier match having selected the same native enum.
+    /// a type mismatch. A match written as a statement discards its value, as an `if` statement does: its arms are
+    /// checked on their own and do not unify, and the match has no value. Each arm is written to the expected type
+    /// directly when that type is numeric or an `Option` that holds no union, the adaptations lowering makes in an
+    /// arm; otherwise the arms unify among themselves and the whole match is written to the place, since an arm is
+    /// not made a union member or any other type in place. The joined type settles the open carrier of each
+    /// contributing arm, including the expressions that construct it. If the result still has holes, final checking
+    /// gives the surrounding destination a chance to fill them. Pattern checking retains native layouts before
+    /// coverage reads them, so exhaustiveness never depends on an earlier match having selected the same native
+    /// enum.
     pub(in crate::typechecker::check_expr) fn check_match(
         &mut self,
         subject: &Spanned<Expr>,
@@ -136,6 +138,9 @@ impl TypeChecker {
         span: Span,
         expected: Option<&ResolvedType>,
     ) -> ResolvedType {
+        // A match written as a statement discards its value: its arms are checked on their own and do not unify.
+        let discarded = self.discarded_match.take() == Some(span);
+        let expected = if discarded { None } else { expected };
         let subject_ty = self.check_expr(subject);
         let mut subject_ty = self.settle_open_constructor_sides_in_place(subject, subject_ty);
         if arms.iter().any(|arm| arm.node.guard.is_some()) {
@@ -203,7 +208,7 @@ impl TypeChecker {
                 }
                 MatchBody::Block(stmts) => {
                     self.check_statement_block(stmts);
-                    if !block_cannot_complete(stmts) {
+                    if !crate::typechecker::reachability::block_leaves(stmts) {
                         arm_values.push((ResolvedType::Unit, arm.span));
                     }
                 }
@@ -227,6 +232,9 @@ impl TypeChecker {
         self.note_dictionary_pattern_lookup(subject);
         if let Some(never) = Self::never_after_operands([&subject_ty]) {
             return never;
+        }
+        if discarded {
+            return ResolvedType::Unit;
         }
         let arm_destination = expected
             .map(|expected| self.expand_type_aliases(expected.clone()))
