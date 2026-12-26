@@ -37,7 +37,7 @@ pub(super) fn lower_getter_body(
         .unwrap_or(IncanType::Unknown);
     let mut builder = BodyBuilder::new(facts, returned.clone());
     if let Some(owner) = binding.and_then(|binding| binding.callable.identity.as_ref()) {
-        builder.input_body = facts.type_info.checked_input_body(owner);
+        builder.set_input_owner(owner);
     }
     builder.type_parameters = parameters.to_vec();
     let span = hir_span(property.span);

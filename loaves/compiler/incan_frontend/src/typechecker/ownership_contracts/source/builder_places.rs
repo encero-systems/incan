@@ -123,8 +123,8 @@ impl Builder<'_> {
                         })?;
                     }
                     Permission {
-                        exclusive: false,
-                        writable: false,
+                        exclusive: self.static_effects.is_some(),
+                        writable: self.static_effects.is_some(),
                         transferable: false,
                         caller_visible: false,
                     }
@@ -422,6 +422,11 @@ impl Builder<'_> {
                 break;
             }
             incoming = self.statement(statement, incoming)?;
+            if !matches!(statement.node, Statement::Expr(_))
+                && self.checker.type_info.resolved_operator_call(statement.span).is_some()
+            {
+                incoming = self.static_call_effects(statement.span, incoming);
+            }
         }
         Ok(incoming)
     }

@@ -280,7 +280,7 @@ impl Builder<'_> {
                 .as_ref()
                 .and_then(|source| match &source.root {
                     Root::Binding(identity) => self.graph.dependent_locals.get(identity).cloned(),
-                    Root::Temporary { .. } => None,
+                    Root::Temporary { .. } | Root::DeferredEnvironment { .. } => None,
                 })
                 .unwrap_or_default();
             incoming = self.expression(receiver, incoming, true)?;

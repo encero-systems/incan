@@ -166,23 +166,45 @@ fn selected_declaration_is_republished_with_a_fresh_local_body() -> Result<(), B
 fn scoped_settlement_keeps_local_diagnostic_values() -> Result<(), Box<dyn std::error::Error>> {
     let source =
         "def first() -> str:\n    mut rows = [\"old\"]\n    value = rows[0]\n    rows[0] = \"new\"\n    return value\n";
-    let declaration = super::records::fixture_record(source, "first", true)?;
-    let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
-    local
-        .rows
-        .first_mut()
-        .ok_or("missing local header")?
-        .insert(3, "local".into());
-    let scoped = super::records::produce_final_record(source, "first", local, Vec::new())?;
-    let cold = super::records::fixture_record(source, "first", false)?;
-    let diagnostics: Vec<_> = cold
-        .rows
-        .iter()
-        .filter(|row| row.first().is_some_and(|tag| tag == "diagnostic"))
-        .collect();
-    assert_eq!(diagnostics.len(), 1);
-    assert!(diagnostics[0].iter().any(|value| value == "INCAN-T0126"));
-    assert_eq!(scoped, cold);
+    for (source, code) in [
+        (source, "INCAN-T0126"),
+        (
+            "async def ready() -> int:\n    return 1\n\ndef first() -> list[int]:\n    return [ready()]\n",
+            "INCAN-T0001",
+        ),
+    ] {
+        let declaration = super::records::fixture_record(source, "first", true)?;
+        let mut local = super::records::produce_local_record(source, "first", declaration, Vec::new())?;
+        local
+            .rows
+            .first_mut()
+            .ok_or("missing local header")?
+            .insert(3, "local".into());
+        let scoped = super::records::produce_final_record(source, "first", local, Vec::new())?;
+        let cold = super::records::fixture_record(source, "first", false)?;
+        let diagnostics: Vec<_> = cold
+            .rows
+            .iter()
+            .filter(|row| row.first().is_some_and(|tag| tag == "diagnostic"))
+            .collect();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].iter().any(|value| value == code), "{diagnostics:?}");
+        assert_eq!(scoped, cold);
+    }
+    crate::typechecker::async_call_uses::assert_tentative_call_uses_are_isolated();
+    let span = Span::new(0, 2);
+    let original = crate::typechecker::helpers::list_ty(crate::symbols::ResolvedType::Unknown);
+    let closed = crate::typechecker::helpers::list_ty(crate::symbols::ResolvedType::Never);
+    let mut checker = TypeChecker::new();
+    checker.retain_body_ir_value_type(span, original.clone());
+    let frame = crate::typechecker::overload_candidate::CandidateFrame::enter(&mut checker);
+    checker.retain_body_ir_value_type(span, closed.clone());
+    drop(frame.finish(&mut checker, Vec::new()));
+    assert_eq!(checker.body_ir_checked_value_type(span), Some(&original));
+    let frame = crate::typechecker::overload_candidate::CandidateFrame::enter(&mut checker);
+    checker.retain_body_ir_value_type(span, closed.clone());
+    frame.finish(&mut checker, Vec::new()).publish(&mut checker);
+    assert_eq!(checker.body_ir_checked_value_type(span), Some(&closed));
     Ok(())
 }
 

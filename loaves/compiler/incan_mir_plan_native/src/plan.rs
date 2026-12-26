@@ -12,6 +12,10 @@ use crate::body_uses::{NativeBodyUse, NativeBodyUseIndex};
 use crate::record_types::CheckedType;
 use crate::types::{PlanType, SourceSpan, TupleElement};
 
+/// Reserved whole-layout lifetime for the runtime's compiler-proven, local erased generator ABI (#2426).
+/// This native lifetime never grants a source value permission to escape its retained reader.
+pub const STATIC_SIGNATURE_LIFETIME: &str = "'static";
+
 /// A literal an attribute macro receives as a Rust literal; a list keeps its elements in written order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttributeValue {
@@ -121,6 +125,7 @@ pub struct Function {
     pub attributes: Vec<NativeAttribute>,
     /// Reference preorder for each parameter and the result; equal nonempty names retain one source generic loan.
     /// Empty names keep ordinary elision, including the independent outer borrow of a mutable collection.
+    /// A sole [`STATIC_SIGNATURE_LIFETIME`] binds every native loan in that slot to the erased generator ABI.
     pub signature_lifetimes: Vec<Vec<String>>,
     /// Type-parameter provenance retains hidden native lifetime arguments independently of explicit references.
     pub generic_loans: Vec<GenericLoan>,

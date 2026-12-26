@@ -1,5 +1,5 @@
 [project]
-name = "refused_imported_partial_without_carried_default"
+name = "imported_partial_with_carried_default"
 version = "0.1.0"
 
 [project.scripts]

@@ -281,7 +281,7 @@ impl TypeChecker {
         let mut refined = first.clone();
         for (observed, _) in &values[index + 1..] {
             if self.types_compatible(observed, &refined) {
-                Self::refine_empty_list_member(&mut refined, observed, &seed.node);
+                Self::refine_empty_collection_member(&mut refined, observed, &seed.node);
             }
         }
         values[index].0 = refined;

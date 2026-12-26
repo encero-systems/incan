@@ -462,7 +462,7 @@ impl TypeChecker {
             call_span,
         );
         if info.is_async {
-            self.warn_if_unawaited_async_call(func_name, call_span);
+            self.record_async_call_use(func_name, call_span);
         }
 
         let explicit_arity_ok = explicit_type_args.is_empty() || explicit_type_args.len() == info.type_params.len();

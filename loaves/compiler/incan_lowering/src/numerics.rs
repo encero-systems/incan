@@ -15,7 +15,7 @@ pub fn integer_conversion(value: Operand, ty: &PlanType) -> Result<RvalueKind, S
     }
 }
 
-/// Admit legacy numeric carriers; bool-to-float stays refused.
+/// Admit legacy numeric carriers; a bool reaches float through its int.
 pub fn float_conversion(value: Operand, ty: &PlanType) -> Result<RvalueKind, String> {
     match ty {
         PlanType::Int => Ok(RvalueKind::IntToFloat(value)),

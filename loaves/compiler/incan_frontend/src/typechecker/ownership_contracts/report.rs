@@ -436,6 +436,7 @@ pub(super) fn display_place(place: &super::flow::Place) -> String {
     let mut value = match &place.root {
         Root::Binding(identity) => identity.declaration_name.clone(),
         Root::Temporary { .. } => "temporary".into(),
+        Root::DeferredEnvironment { .. } => "generator environment".into(),
     };
     for projection in &place.projection {
         match projection {
@@ -484,7 +485,7 @@ fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, 
             Root::Binding(identity) => {
                 error.with_related_declaration(identity.clone(), "access is granted by this declaration")
             }
-            Root::Temporary { expression, .. } => {
+            Root::Temporary { expression, .. } | Root::DeferredEnvironment { expression, .. } => {
                 error.with_related_span(*expression, "temporary storage is created here")
             }
         },

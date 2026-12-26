@@ -532,7 +532,10 @@ fn lower_yield(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) 
         if !builder.loops.is_empty() {
             return Err("unsupported Body IR generator expression with a later for clause".into());
         }
-        let operand = value_operand(builder, value, span)?;
+        let operand = match crate::static_generator_loans::yield_operand(builder, value, &element, span)? {
+            Some(lent) => lent,
+            None => value_operand(builder, value, span)?,
+        };
         let accepted = coerce_numeric_operand(builder, operand, &element, span)?;
         let result = step_result(builder, Some(accepted), span)?;
         return finish_return(builder, result, span);

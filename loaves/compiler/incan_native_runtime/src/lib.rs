@@ -31,6 +31,7 @@ mod lists;
 mod loop_views;
 mod model_values;
 mod newtype_hooks;
+mod numeric_builtins;
 mod numerics;
 mod panic_hook;
 mod pattern_assertions;
@@ -38,7 +39,13 @@ mod race;
 mod raises_assertions;
 mod seed_calls;
 mod static_collections;
+mod static_generators;
 mod static_loans;
+pub use static_generators::{
+    static_dict_copied, static_dict_items, static_enumerate_items, static_list_copied, static_list_items,
+    static_set_copied, static_set_items, static_slice_copied, static_slice_items, static_sorted_copied,
+    static_sorted_items, static_text_items, static_values_copied, static_values_items, static_zip_items,
+};
 mod statics;
 mod strings;
 mod text_codecs;
@@ -57,9 +64,9 @@ pub use static_loans::{
 
 pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
 pub use builtins::{
-    absolute_int, boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool,
-    minimum_float, minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, sum_bool, sum_int,
-    truth_bool, truth_float, truth_int, truth_list, truth_text, write_file_text,
+    boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
+    minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, truth_bool, truth_float, truth_int,
+    truth_list, truth_text, write_file_text,
 };
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
@@ -123,6 +130,10 @@ pub use model_values::{
 pub use newtype_hooks::{
     add_newtype_sum, checked_newtype_field_result, checked_newtype_result, checked_sum_result, parse_newtype_int,
     validate_newtype_constraint,
+};
+pub use numeric_builtins::{
+    BuiltinAbsolute, BuiltinTotal, absolute_integer, sum_dict_keys, sum_frozen_dict_keys, sum_frozen_list,
+    sum_frozen_set, sum_generator, sum_list, sum_range, sum_set,
 };
 pub use numerics::{
     float_f32, float_f64, float_i8, float_i16, float_i32, float_i128, float_isize, float_u8, float_u16, float_u32,

@@ -456,6 +456,7 @@ fn evaluate_computation<'a>(
         ));
     }
     builder.local_offset = offset;
+    crate::closure_inputs::lay_out_cursors(builder, &computation.stmts)?;
     // The computation runs for this construction or call, so its statements report that site.
     let anchor = builder.anchor.replace(span.clone());
     for (index, statement) in computation.stmts.iter().enumerate() {

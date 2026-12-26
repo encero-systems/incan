@@ -104,9 +104,6 @@ pub fn semantic_input(
     if input_access != IncanInputAccess::Inferred {
         return Err("unsupported Body IR explicit rest input access".into());
     }
-    if mutable {
-        return Err("unsupported Body IR mutable rest parameter".into());
-    }
     match kind {
         IncanCallableParamKind::RestPositional => {
             if let PlanType::List(leaf, depth) = &ty {
@@ -119,7 +116,7 @@ pub fn semantic_input(
     }
 }
 
-/// Consume a checked frame pack as owned storage.
+/// Consume a checked frame pack as owned storage. Binding mutability changes this local pack, never caller storage.
 pub fn packed_input(
     ty: PlanType,
     kind: IncanCallableParamKind,
@@ -132,9 +129,6 @@ pub fn packed_input(
     }
     if input_access != IncanInputAccess::Inferred {
         return Err("unsupported Body IR explicit rest input access".into());
-    }
-    if mutable {
-        return Err("unsupported Body IR mutable rest parameter".into());
     }
     match &ty {
         PlanType::List(_, depth) => {
@@ -356,7 +350,7 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 /// A proven consuming environment transfers its captured owners into the lifted body once.
 pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     match ty {
-        PlanType::ZipIterator(..) => consumes_environment,
+        PlanType::ZipIterator(..) | PlanType::Generator(..) => consumes_environment,
         _ => {
             owned_capture(ty)
                 || matches!(ty, PlanType::FunctionPointer(_))
@@ -399,7 +393,8 @@ pub fn borrowed_capture(ty: &PlanType) -> bool {
         || matches!(ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosure(_))
 }
 
-/// Select owned snapshots for construction, validation and invocation. Reusable calls clone these snapshots.
+/// Select environment-owned values for construction, validation and invocation. Reusable calls clone snapshots;
+/// a generator is admitted only by the consuming capture contract and moves into its single invocation.
 pub fn owned_capture(ty: &PlanType) -> bool {
     match ty {
         PlanType::Tuple(elements) => elements.iter().all(owned_tuple_element),
@@ -410,7 +405,8 @@ pub fn owned_capture(ty: &PlanType) -> bool {
         | PlanType::Closure(_)
         | PlanType::BorrowingClosure(_)
         | PlanType::NativeClosure(..)
-        | PlanType::ZipIterator(..) => true,
+        | PlanType::ZipIterator(..)
+        | PlanType::Generator(..) => true,
         _ => owned_nominal_value(ty),
     }
 }

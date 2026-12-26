@@ -56,7 +56,7 @@ pub fn generator_adapter(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let source_type = value_type(builder, &source)?;
-    let result = builder.locals[table_position(output.local)].ty.clone();
+    crate::static_generator_loans::retain_result(builder, &source, &output);
     let argument_type = match method {
         IteratorMethodId::Zip | IteratorMethodId::FlatMap => {
             let [argument] = arguments.as_slice() else {
@@ -71,6 +71,8 @@ pub fn generator_adapter(
         }
         _ => None,
     };
+    let result =
+        crate::static_generator_loans::adapter_result(builder, method, &source_type, argument_type.as_ref(), &output)?;
     match adapter_declaration(method, source_type, argument_type.as_ref(), result, span)? {
         AdapterAbi::Runtime(declaration) => {
             if declaration.parameters.len() != arguments.len() + 1 {
@@ -144,7 +146,9 @@ pub(crate) fn adapter_declaration(
         }
         Map => {
             let mapped = source_element(&result)?;
-            if matches!(element, PlanType::Model(..)) {
+            if matches!(element, PlanType::Model(..) | PlanType::Tuple(_))
+                || crate::explicit_arguments::reference_contract(&element).is_ok()
+            {
                 return Ok(AdapterAbi::ModelMap(ModelMapAbi {
                     item: element,
                     mapped,
@@ -406,13 +410,7 @@ fn require_pair_result(result: &PlanType, left: TupleElement, right: TupleElemen
 
 /// Lay out one scalar or text pair component.
 fn pair_component(element: &PlanType) -> Result<TupleElement, String> {
-    match element {
-        PlanType::Int => Ok(TupleElement::Int),
-        PlanType::Float => Ok(TupleElement::Float),
-        PlanType::Bool => Ok(TupleElement::Bool),
-        PlanType::String => Ok(TupleElement::String),
-        _ => Err("unsupported Body IR generator pair component outside scalars and text".into()),
-    }
+    crate::tuples::tuple_element(element, &incan_semantics_core::IncanType::Unknown)
 }
 
 /// Require a moved, owned generator argument; a borrowed one would be read twice.
@@ -464,13 +462,17 @@ pub fn adapter_callable(
     match value_type(builder, &value)? {
         PlanType::FunctionPointer(found) => {
             if found != signature {
-                return Err("unsupported Body IR generator adapter callable signature".into());
+                return Err(format!(
+                    "unsupported Body IR generator adapter callable signature: found {found:?}, expected {signature:?}"
+                ));
             }
             Ok(value)
         }
         PlanType::FunctionItem(_, found) => {
             if found != signature {
-                return Err("unsupported Body IR generator adapter callable signature".into());
+                return Err(format!(
+                    "unsupported Body IR generator adapter callable signature: found {found:?}, expected {signature:?}"
+                ));
             }
             let pointer = temporary(builder, PlanType::FunctionPointer(signature), span);
             builder.emit(plan_assign(pointer.clone(), RvalueKind::ReifyFunction(value), span));

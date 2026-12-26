@@ -11,12 +11,37 @@ def numbers() -> Generator[int]:
 
 
 pub def main() -> None:
+    """Check every admitted generator item and print the original lazy sequence results."""
+    check_carrier_generators()
     check_numeric_generators()
     check_captured_numerics()
     values = positives([1, 2, 3], [2, 3, 4]).take(3).collect()
     print(f"{values[0]} {values[1]} {values[2]}")
     collected = numbers().collect()
     println(f"{collected[0]} {collected[1]} {collected[2]}")
+
+
+def check_carrier_generators() -> None:
+    """Retain structural values and callables, copying borrowed items before deferring."""
+    value = 2
+    shared: Borrowed[int] = value
+    references = [int(shared)]
+    reference_results = (item for item in references).collect()
+    assert reference_results[0] == 2
+    step: Callable[(int) -> int] = (item) => item + 1
+    callables = [step]
+    callable_results = (item for item in callables).collect()
+    assert callable_results[0](2) == 3
+    optional: list[Option[int]] = [None, Some(2)]
+    enabled = true
+    held = (value for value in optional if enabled).collect()
+    assert len(held) == 2 and held[0] is None and held[1] == Some(2)
+    sets = [{1}, {2}]
+    set_results = (value for value in sets).collect()
+    assert set_results[0] == {1} and set_results[1] == {2}
+    dictionaries = [{"first": 1}, {"second": 2}]
+    dictionary_results = (value for value in dictionaries).collect()
+    assert dictionary_results[0]["first"] == 1 and dictionary_results[1]["second"] == 2
 
 
 def yield_int() -> Generator[int]:

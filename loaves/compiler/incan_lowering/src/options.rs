@@ -28,6 +28,7 @@ use crate::carrier_operands::boundary_plan_operand;
 use crate::carrier_reads::{CarrierRead, visit_carrier_reads};
 use crate::checked_values::scalar_place;
 use crate::compiler_record_adapters::{authored_plan_checked_type, native_checked_type};
+use crate::constructor_fields::ConstructorFields;
 use crate::enums::validate_payload_patterns;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::display_plan_value;
@@ -183,11 +184,13 @@ pub(crate) fn retain_instance_carriers(
     declarations: &mut Vec<EnumDeclaration>,
     body: &Body,
     template: &Body,
+    arguments: &[IncanType],
     file: &str,
     recorded: &RecordedLayouts,
     role: CheckedBodyRole,
 ) -> Result<(), String> {
-    CarrierPass::new(constructors, module, declarations, file, None, None).retain_frame(body, template, recorded, role)
+    CarrierPass::new(constructors, module, declarations, file, None, None)
+        .retain_frame(body, template, arguments, recorded, role)
 }
 
 /// Borrow ordered source positions and the current checked Loaf signatures for a whole declaration pass.
@@ -343,6 +346,7 @@ impl CarrierInventory {
 /// carrier again; a whole-program inventory names the same types in thousands of frames. A refused type is not
 /// remembered and refuses again.
 struct CarrierPass<'a> {
+    constructor_fields: ConstructorFields<'a>,
     constructors: &'a ConstructorIndex,
     module: &'a BodyIrModule,
     declarations: &'a mut Vec<EnumDeclaration>,
@@ -373,6 +377,7 @@ impl<'a> CarrierPass<'a> {
             closed.keep_selected(signatures);
         }
         Self {
+            constructor_fields: ConstructorFields::new(constructors, &module.nominal_declarations),
             constructors,
             module,
             declarations,
@@ -418,7 +423,7 @@ impl<'a> CarrierPass<'a> {
         recorded: &'a RecordedLayouts,
         role: CheckedBodyRole,
     ) -> Result<(), String> {
-        self.retain_frame(body, body, recorded, role)
+        self.retain_frame(body, body, &[], recorded, role)
     }
 
     /// Interpret the template's carrier demands against the effective local storage.
@@ -426,6 +431,7 @@ impl<'a> CarrierPass<'a> {
         &mut self,
         body: &'a Body,
         template: &'a Body,
+        arguments: &[IncanType],
         recorded: &'a RecordedLayouts,
         role: CheckedBodyRole,
     ) -> Result<(), String> {
@@ -435,7 +441,7 @@ impl<'a> CarrierPass<'a> {
             self.retain(&local.ty)
                 .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
         }
-        self.retain_body_reads(body, template, recorded, role)
+        self.retain_body_reads(body, template, arguments, recorded, role)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))
     }
 
@@ -444,6 +450,7 @@ impl<'a> CarrierPass<'a> {
         &mut self,
         body: &'a Body,
         template: &'a Body,
+        arguments: &[IncanType],
         recorded: &'a RecordedLayouts,
         role: CheckedBodyRole,
     ) -> Result<(), String> {
@@ -454,11 +461,20 @@ impl<'a> CarrierPass<'a> {
         };
         if let Some(frame) = frame {
             for read in &frame.facts.demands.carriers {
-                self.retain_read(body, read.into(), frame.rebound_calls)?;
+                self.retain_read(
+                    body,
+                    read.into(),
+                    frame.rebound_calls,
+                    &template.type_parameters,
+                    arguments,
+                )?;
             }
             return Ok(());
         }
-        visit_carrier_reads(template, &mut |read| self.retain_read(body, read, None))
+        let fields = self.constructor_fields.clone();
+        visit_carrier_reads(template, &fields, &mut |read| {
+            self.retain_read(body, read, None, &template.type_parameters, arguments)
+        })
     }
 
     /// Select one carrier using current local types and the checked dispatch locator.
@@ -467,6 +483,8 @@ impl<'a> CarrierPass<'a> {
         body: &'a Body,
         read: CarrierRead<'a>,
         rebindings: Option<&'a BTreeMap<CanonicalSymbolId, CanonicalSymbolId>>,
+        names: &[String],
+        arguments: &[IncanType],
     ) -> Result<(), String> {
         match read {
             CarrierRead::Call(target, arguments, rebindable) => {
@@ -477,7 +495,13 @@ impl<'a> CarrierPass<'a> {
                 };
                 self.retain_call(identity, arguments)
             }
-            CarrierRead::Argument(ty) => self.retain(ty),
+            CarrierRead::Argument(ty) => {
+                if names.is_empty() {
+                    self.retain(&ty)
+                } else {
+                    self.retain(&substitute(&ty, names, arguments)?)
+                }
+            }
             CarrierRead::Iteration(item) => {
                 let local = item
                     .and_then(|item| body.locals.get(item))
@@ -772,7 +796,9 @@ pub(crate) fn retain_open_frame_carriers(
     for ty in std::iter::once(&body.return_type).chain(body.locals.iter().map(|local| &local.ty)) {
         retain(ty)?;
     }
-    visit_carrier_reads(body, &mut |read| match read {
+    let fields = ConstructorFields::new(constructors, &module.nominal_declarations);
+    visit_carrier_reads(body, &fields, &mut |read| match read {
+        CarrierRead::Argument(ty) => retain(&ty),
         CarrierRead::StoredWalk(local) => {
             let local = body.locals.get(local).ok_or("invalid checked hashed walk")?;
             crate::stored_collection_abi::retain_walk_carriers(&local.ty, &mut retain)

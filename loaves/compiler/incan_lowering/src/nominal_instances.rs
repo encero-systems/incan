@@ -11,6 +11,7 @@ use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::class_inheritance::specialize_classes;
+use crate::constructor_fields::ConstructorFields;
 use crate::native_type_identity::{
     ConstructorIndex, argument_identities, named_positions, native_owner, representation_arguments,
 };
@@ -286,6 +287,7 @@ fn discover_frame_layouts(
     selected: &mut Vec<SelectedMember>,
 ) -> Result<(usize, usize), String> {
     let types = MemberReceiverTypes { module, constructors };
+    let fields = ConstructorFields::new(constructors, &module.nominal_declarations);
     let instantiated = instantiated_nominal_frames(constructors, module, recorded)?;
     let instantiated_count = instantiated.len();
     let mut visited = 0;
@@ -322,6 +324,9 @@ fn discover_frame_layouts(
         for ty in frame.local_types() {
             collect_nominal_type(constructors, module, ty, instances, &[])?;
         }
+        frame.visit_argument_types(&fields, &mut |ty| {
+            collect_nominal_type(constructors, module, ty, instances, &[])
+        })?;
         collect_nominal_type(constructors, module, result, instances, &[])?;
     }
     Ok((visited, instantiated_count))

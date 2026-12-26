@@ -489,6 +489,7 @@ impl CheckedInputBody<'_> {
             .ok_or("method call has no checked receiver loan")?;
         let inner = super::super::builtins::view_call(receiver);
         let authenticated = match &loan.source.root {
+            flow::Root::DeferredEnvironment { .. } => false,
             flow::Root::Temporary {
                 owner,
                 expression: actual_expression,

@@ -356,6 +356,7 @@ def compare_set() -> None:
 
 
 def compare_dict() -> None:
+    """Keep empty dictionary operands typed on either side of equality."""
     a: dict[int, str] = {1: "a"}
     b: dict[int, str] = {2: "b"}
     direct_eq = (a == a and not (a == b), a != b and not (a != a))
@@ -364,6 +365,9 @@ def compare_dict() -> None:
     assert equality_bound(a, b) == direct_eq
     assert a != {} and {} != a
     assert not (a == ({})) and not (({}) == a)
+    values: dict[str, int] = {"present": 1}
+    assert values != {}
+    assert {} != values
 
 
 def compare_frozen_list() -> None:
@@ -391,6 +395,33 @@ def compare_frozen_dict() -> None:
     assert direct_eq == (true, true)
     assert equality(a, b) == direct_eq
     assert equality_bound(a, b) == direct_eq
+
+
+const EMPTY_BYTES: FrozenBytes = b""
+const EMPTY_INTS: FrozenList[int] = []
+
+
+def compare_frozen_empty() -> None:
+    """Frozen emptiness observes length without materializing mutable collections."""
+    assert EMPTY_BYTES.is_empty() and EMPTY_INTS.is_empty()
+    assert not RAW.is_empty() and not FIRST_LIST.is_empty()
+    assert not FIRST_SET.is_empty() and not FIRST_DICT.is_empty()
+
+
+def observe_empty_collections() -> None:
+    """Read exact empty layouts, including nested holes and a later refined local."""
+    assert len([]) == 0 and len({}) == 0
+    assert len([*[]]) == 0 and len([*[*[]]]) == 0
+    assert str({**{}}) == "{}" and str({**{**{}}}) == "{}"
+    assert len(list()) == 0 and len(dict()) == 0 and len(set()) == 0
+    assert str([]) == "[]" and str({}) == "{}"
+    assert str([[]]) == "[[]]" and str([None]) == "[None]"
+    assert str({"x": []}) == '{"x": []}'
+    assert f"{[]}" == "[]"
+    mut values = []
+    assert str(values) == "[]"
+    values.append(2)
+    assert values == [2]
 
 
 def main() -> None:
@@ -425,4 +456,6 @@ def main() -> None:
     compare_frozen_list()
     compare_frozen_set()
     compare_frozen_dict()
+    compare_frozen_empty()
+    observe_empty_collections()
     println("comparisons passed")

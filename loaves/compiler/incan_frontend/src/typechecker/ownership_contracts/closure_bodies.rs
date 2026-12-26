@@ -98,7 +98,8 @@ impl TypeChecker {
                 .explicit_input_calls
                 .of(identity)
                 .any(|(_, call)| call.kind == super::InputCallKind::Explicit);
-        if !owns_flow {
+        let static_reader = super::static_readers::value_has_static_reader(body, &self.type_info);
+        if !owns_flow && !static_reader {
             self.deferred_callable = previous;
             let parent = self.current_body_identity().cloned();
             self.type_info
@@ -126,6 +127,12 @@ impl TypeChecker {
         }
         if let Some(binding) = self.type_info.declarations.function_bindings_by_span.get_mut(&span) {
             binding.return_type = result.clone();
+        }
+        if static_reader && !owns_flow {
+            self.collect_type_answers();
+            self.retain_type_answers(identity);
+            self.deferred_callable = previous;
+            return;
         }
         let function = crate::closure_body::source_function(&identity.declaration_name, params, body);
         self.record_explicit_input_flow(super::source::CallableSource::Function(&function), span);

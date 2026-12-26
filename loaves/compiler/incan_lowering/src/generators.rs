@@ -414,6 +414,12 @@ pub fn generator_collect(
     if ty != PlanType::Generator(leaf.clone(), depth) {
         return Err("unsupported Body IR collect of borrowed generator".into());
     }
+    if let Some((owned_leaf, owned_depth)) =
+        crate::lists::list_shape(&crate::frame::place_type(&builder.locals, &output))
+        && crate::lists::list_element(&owned_leaf, owned_depth) != generator_element(&leaf, depth)
+    {
+        return collect_converted(builder, receiver, output, &leaf, depth, span);
+    }
     terminate_call(
         builder,
         CalleeKind::CollectGenerator(leaf, depth),
@@ -421,6 +427,97 @@ pub fn generator_collect(
         output,
         span,
     );
+    Ok(())
+}
+
+/// Materialize a consumer-owned list by converting each lent item at the output boundary. The source cursor and
+/// its guard remain alive throughout conversion, while one reusable poll buffer holds at most one borrowed item.
+fn collect_converted(
+    builder: &mut Builder,
+    receiver: Place,
+    output: Place,
+    leaf: &ListLeaf,
+    depth: i64,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let output_type = crate::frame::place_type(&builder.locals, &output);
+    let (owned_leaf, owned_depth) = crate::lists::list_shape(&output_type).ok_or("generator collect lost its list")?;
+    let item_type = crate::lists::list_element(&owned_leaf, owned_depth);
+    let allocate_output = ExternalFunction {
+        path: "incan_native_runtime::empty_list".into(),
+        type_arguments: vec![item_type.clone()],
+        parameters: Vec::new(),
+        return_type: output_type,
+        span: span.clone(),
+    };
+    emit_generator_declaration(builder, allocate_output, Vec::new(), output.clone())?;
+    builder.owned.push(output.local);
+    let [allocate, poll, read] = generator_poll_declarations(leaf, depth, span);
+    let buffer = temporary(builder, allocate.return_type.clone(), span);
+    emit_generator_declaration(builder, allocate, Vec::new(), buffer.clone())?;
+    builder.owned.push(buffer.local);
+    let buffer_ref = temporary(builder, PlanType::ListMutRef(leaf.clone(), depth + 1), span);
+    builder.emit(plan_assign(
+        buffer_ref.clone(),
+        RvalueKind::MutBorrow(buffer.clone()),
+        span,
+    ));
+    let header = builder.new_block(span);
+    let selected = builder.new_block(span);
+    let done = builder.new_block(span);
+    builder.finish(TerminatorKind::Goto(header), span);
+    builder.select(header);
+    builder.emit(plan_assign(
+        buffer_ref.clone(),
+        RvalueKind::MutBorrow(buffer.clone()),
+        span,
+    ));
+    let source_ref = generator_reference(builder, receiver.clone(), span)?;
+    let available = temporary(builder, PlanType::Bool, span);
+    emit_generator_declaration(
+        builder,
+        poll,
+        vec![source_ref, read_place(buffer_ref.clone(), true, span)],
+        available.clone(),
+    )?;
+    builder.finish(
+        TerminatorKind::SwitchBool(read_place(available, false, span), done, selected),
+        span,
+    );
+    builder.select(selected);
+    builder.emit(plan_assign(
+        buffer_ref.clone(),
+        RvalueKind::MutBorrow(buffer.clone()),
+        span,
+    ));
+    let borrowed = temporary(builder, read.return_type.clone(), span);
+    emit_generator_declaration(
+        builder,
+        read,
+        vec![read_place(buffer_ref, true, span)],
+        borrowed.clone(),
+    )?;
+    let value =
+        crate::carrier_operands::boundary_plan_operand(builder, read_place(borrowed, true, span), &item_type, span)?;
+    let result_ref = temporary(builder, PlanType::ListMutRef(owned_leaf, owned_depth), span);
+    builder.emit(plan_assign(result_ref.clone(), RvalueKind::MutBorrow(output), span));
+    let unit = temporary(builder, PlanType::Unit, span);
+    builder
+        .claim_declared(
+            ExternalFunction {
+                path: "incan_native_runtime::append_list".into(),
+                type_arguments: vec![item_type.clone()],
+                parameters: vec![crate::frame::place_type(&builder.locals, &result_ref), item_type],
+                return_type: PlanType::Unit,
+                span: span.clone(),
+            },
+            span,
+        )?
+        .emit_result(builder, vec![read_place(result_ref, true, span), value], unit, span)?;
+    builder.finish(TerminatorKind::Goto(header), span);
+    builder.select(done);
+    drop_owned(builder, buffer.local, span);
+    drop_owned(builder, receiver.local, span);
     Ok(())
 }
 
@@ -526,13 +623,29 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
         RvalueKind::MutBorrow(storage.clone()),
         span,
     ));
-    let owns_item = read.return_type == PlanType::String || depth > 0;
+    let target_type = crate::frame::place_type(&builder.locals, output);
+    let owns_item = crate::static_storage::snapshot_owns(&target_type)
+        && crate::explicit_arguments::reference_contract(&target_type).is_err();
+    let selected = if read.return_type == target_type {
+        output.clone()
+    } else {
+        temporary(builder, read.return_type.clone(), span)
+    };
     emit_generator_declaration(
         builder,
         read,
         vec![read_place(final_reference, true, span)],
-        output.clone(),
+        selected.clone(),
     )?;
+    if selected != *output {
+        let value = crate::carrier_operands::boundary_plan_operand(
+            builder,
+            read_place(selected, false, span),
+            &target_type,
+            span,
+        )?;
+        builder.emit(plan_assign(output.clone(), RvalueKind::Use(value), span));
+    }
     if owns_item {
         builder.owned.push(output.local);
     }
@@ -592,6 +705,54 @@ mod tests {
                 && refusal.contains(": unsupported Body IR collection leaf"),
             "{refusal}"
         );
+        for item in [
+            PlanType::Enum(3, "OptionalInt".into()),
+            PlanType::Dict(ListLeaf::Str, ListLeaf::Int),
+            PlanType::Set(ListLeaf::Int),
+            PlanType::FrozenStr,
+            PlanType::FrozenBytes,
+            PlanType::Unit,
+            PlanType::ScalarRef(vec![PlanType::Int]),
+            PlanType::Closure(vec![PlanType::Int, PlanType::Int]),
+        ] {
+            let leaf = crate::layout_types::collection_leaf(&item)?;
+            let generator = PlanType::Generator(leaf, 0);
+            for captures in [false, true] {
+                let signature = vec![item.clone(), generator.clone()];
+                let callable = if captures {
+                    PlanType::Closure(signature)
+                } else {
+                    PlanType::FunctionPointer(signature)
+                };
+                let chain = crate::generator_expressions::chain_declaration(
+                    item.clone(),
+                    callable,
+                    generator.clone(),
+                    generator.clone(),
+                    &plan_span("item-generator.incn", 1, 1),
+                )?;
+                assert_eq!(chain.return_type, generator);
+            }
+        }
+        for item in [
+            incan_semantics_core::generic(
+                "Set".into(),
+                vec![IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int)],
+            ),
+            incan_semantics_core::generic(
+                "Dict".into(),
+                vec![
+                    IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str),
+                    IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int),
+                ],
+            ),
+        ] {
+            let ty = incan_semantics_core::generic("Generator".into(), vec![item]);
+            assert!(matches!(
+                crate::layout_types::context_free_type(&ty)?,
+                PlanType::Generator(_, 0)
+            ));
+        }
         for numeric in incan_lang::lang::types::numerics::NUMERIC_TYPES {
             let primitive = if numeric.id == incan_lang::lang::types::numerics::NumericTypeId::Bool {
                 incan_semantics_core::IncanPrimitiveType::Bool
@@ -620,19 +781,19 @@ mod tests {
                 let result = PlanType::Generator(leaf.clone(), depth);
                 let item = super::generator_element(&leaf, depth);
                 for captures in [false, true] {
-                    let chain = crate::generator_expressions::chain_declaration(
-                        item.clone(),
-                        captures,
-                        result.clone(),
-                        result.clone(),
-                        &plan_span("numeric-generator.incn", 1, 1),
-                    )?;
                     let signature = vec![item.clone(), result.clone()];
                     let callable = if captures {
                         PlanType::Closure(signature)
                     } else {
                         PlanType::FunctionPointer(signature)
                     };
+                    let chain = crate::generator_expressions::chain_declaration(
+                        item.clone(),
+                        callable.clone(),
+                        result.clone(),
+                        result.clone(),
+                        &plan_span("numeric-generator.incn", 1, 1),
+                    )?;
                     assert_eq!(chain.parameters, vec![result.clone(), callable]);
                     assert_eq!(chain.return_type, result);
                 }
@@ -642,7 +803,7 @@ mod tests {
         assert!(crate::generator_expressions::step_capture_type(&PlanType::Decimal));
         let chain = crate::generator_expressions::chain_declaration(
             PlanType::Decimal,
-            true,
+            PlanType::Closure(vec![PlanType::Decimal, result.clone()]),
             result.clone(),
             result.clone(),
             &plan_span("decimal-generator.incn", 1, 1),

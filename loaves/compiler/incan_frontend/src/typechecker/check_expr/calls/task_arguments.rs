@@ -125,6 +125,7 @@ impl TypeChecker {
     /// An unresolved or Rust-origin type is awaitable as far as the checker can tell, as it is for `await`.
     fn task_argument_is_admitted(&mut self, expr: &Spanned<Expr>, ty: &ResolvedType) -> bool {
         if self.expr_is_async_call_realization(expr) {
+            self.consume_async_call(expr);
             return true;
         }
         if matches!(ty, ResolvedType::Function(_, _)) {

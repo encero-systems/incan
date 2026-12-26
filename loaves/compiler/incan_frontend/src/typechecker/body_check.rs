@@ -58,6 +58,7 @@ pub(super) struct BodyLocal {
 /// One source-order body activation against the current declaration/environment views and local scratch. Earlier
 /// output is held outside the active writer, never cloned as a body input or recomputed by the scope.
 pub(super) struct BodyCheckScope {
+    async_call_uses: super::async_call_uses::AsyncCallUses,
     enclosing: BodyLocal,
     symbol_start: usize,
     output_start: usize,
@@ -72,6 +73,7 @@ impl BodyCheckScope {
     /// Borrow G1's current visibility point before taking local tables. Declaration validation and prepared
     /// statement checking enter independently; collected tables and symbols remain their read authority.
     pub(super) fn enter(checker: &mut TypeChecker) -> Self {
+        let async_call_uses = std::mem::take(&mut checker.async_call_uses);
         let visibility = checker.check_environment().visibility_point();
         let mut enclosing = BodyLocal::take(checker);
         enclosing.install_shared_inputs(checker);
@@ -79,6 +81,7 @@ impl BodyCheckScope {
         #[cfg(test)]
         checker.body_enclosing_observations.push(enclosing.clone());
         Self {
+            async_call_uses,
             enclosing,
             symbol_start: checker.symbols.all_symbols().len(),
             output_start: checker.body_checks.len(),
@@ -93,10 +96,13 @@ impl BodyCheckScope {
         }
     }
 
-    /// Return the owned body result and restore its enclosing writer, preserving source diagnostic order. Pending
-    /// decisions are recorded, not resolved, and the environment cannot advance during this activation.
+    /// Return the owned body result and restore its enclosing writer, preserving source diagnostic order. Local
+    /// async-use diagnostics settle before capture; deferred graph decisions remain recorded for their settlement
+    /// owner, and the environment cannot advance during this activation.
     pub(super) fn finish(mut self, checker: &mut TypeChecker) -> BodyLocal {
         debug_assert_eq!(self.visibility, checker.check_environment().visibility_point());
+        checker.finish_async_call_uses(self.diagnostic_start);
+        checker.async_call_uses = self.async_call_uses;
         let mut local = BodyLocal::take(checker);
         local.rust_record_reads.retain_mutable();
         local.nested = checker

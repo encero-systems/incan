@@ -501,6 +501,13 @@ impl TypeChecker {
                 &missing,
                 member.span,
             );
+            let error = if requirement == DeriveId::Default && matches!(member.member, DerivedMember::Field(_)) {
+                error.with_hint(
+                    "Declare an explicit default on this field, or use a field type that implements Default.",
+                )
+            } else {
+                error
+            };
             self.errors
                 .push(self.explain_operator_only_comparison(error, &holder, requirement));
         }

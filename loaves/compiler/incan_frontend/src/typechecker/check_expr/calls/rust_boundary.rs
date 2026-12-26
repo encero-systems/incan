@@ -66,9 +66,8 @@ impl TypeChecker {
         if sig.is_async {
             self.type_info.rust.async_call_realizations.insert(span);
         }
-        if sig.is_async && !self.is_in_await_operand(span) {
-            self.errors
-                .push(errors::async_call_without_await(callable_display, span));
+        if sig.is_async {
+            self.record_async_call_use(callable_display, span);
         }
         let inference_parameters = Self::rust_signature_inference_parameters(sig);
         let callable_returns = self.infer_rust_signature_bindings(

@@ -372,6 +372,8 @@ struct BodyBuilder<'type_info, 'source> {
     /// A source ownership proof is retained only for this exact callable. Nested evaluators start without it;
     /// invalid or incomplete evidence refuses the body before ordinary lowering can choose repair copies.
     input_body: Result<Option<crate::typechecker::CheckedInputBody<'type_info>>, &'static str>,
+    /// A separate current-revision lifetime view grants storage release without changing the input ABI.
+    static_storage: Option<crate::typechecker::CheckedStaticStorage<'type_info>>,
     /// Canonical whole owners authenticated by complete source-access coverage before branch lowering.
     input_transfer_subjects: std::collections::BTreeSet<CanonicalSymbolId>,
     /// The argument roots checked Rust calls take as native vectors (`vector_views`).

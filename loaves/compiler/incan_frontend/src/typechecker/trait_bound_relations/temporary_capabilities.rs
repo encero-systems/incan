@@ -364,13 +364,7 @@ impl TypeChecker {
             Some(TraitId::Clone | TraitId::Debug) => all_args_satisfy(),
             Some(TraitId::Default) => matches!(
                 kind,
-                CollectionTypeId::List
-                    | CollectionTypeId::FrozenList
-                    | CollectionTypeId::Dict
-                    | CollectionTypeId::FrozenDict
-                    | CollectionTypeId::Set
-                    | CollectionTypeId::FrozenSet
-                    | CollectionTypeId::Option
+                CollectionTypeId::List | CollectionTypeId::Dict | CollectionTypeId::Set | CollectionTypeId::Option
             ),
             Some(TraitId::Eq | TraitId::PartialEq) => all_args_satisfy(),
             Some(TraitId::Ord | TraitId::PartialOrd) => {

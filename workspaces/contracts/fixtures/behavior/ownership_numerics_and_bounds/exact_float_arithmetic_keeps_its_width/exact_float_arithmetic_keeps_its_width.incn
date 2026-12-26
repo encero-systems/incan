@@ -5,6 +5,7 @@ def widened(value: float) -> f64:
 
 
 pub def main() -> None:
+    check_float_methods()
     narrow_left: f32 = 0.1
     narrow_right: f32 = 0.2
     println(narrow_left + narrow_right)
@@ -23,3 +24,21 @@ pub def main() -> None:
     println(3 + half)
     exact: f64 = 1.25
     println(f"{exact} {widened(1.25)}")
+
+
+def check_float_methods() -> None:
+    """Use each registered float method at both admitted source widths."""
+    for value in [2.0, float(2.0f32)]:
+        assert value.sqrt() > 1.0
+        assert value.abs() == 2.0
+        assert value.floor() == 2.0 and value.ceil() == 2.0 and value.round() == 2.0
+        assert value.powi(3i32) == 8.0 and value.powf(3.0) == 8.0
+        assert value.is_finite() and not value.is_nan() and not value.is_infinite()
+        zero = value - 2.0
+        assert zero.sin() == 0.0 and zero.cos() == 1.0 and zero.tan() == 0.0
+        assert zero.exp() == 1.0
+        one = value - 1.0
+        assert one.ln() == 0.0 and one.log2() == 0.0 and one.log10() == 0.0
+    narrow = 2.0f32
+    assert narrow.powi(3i32) == 8.0 and narrow.powf(3.0f32) == 8.0
+    assert narrow.abs() == 2.0 and narrow.is_finite() and not narrow.is_infinite()

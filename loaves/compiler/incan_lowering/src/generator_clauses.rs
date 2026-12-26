@@ -4,10 +4,10 @@ use incan_semantics_core::body_ir::{Block, Operand as SourceOperand, Place as So
 
 use crate::lists::is_builtin_iteration;
 
-/// One later clause: its iterator local, its source local, and the locals bound before it.
-pub type LaterClause = (i64, i64, Vec<i64>);
+/// One later clause: its iterator local, its checked source, and the locals bound before it.
+pub type LaterClause = (i64, SourceOperand, Vec<i64>);
 
-/// Find each later `for` clause of one step body: its iterator local, its source local, and the locals bound before
+/// Find each later `for` clause of one step body: its iterator local, its checked source, and the locals bound before
 /// it.
 ///
 /// The step body follows its item's poll. Clauses nest, so a later clause ends its step, directly or under the step's
@@ -38,14 +38,15 @@ pub fn clause_item(body: &Block) -> i64 {
 /// Walk one block in order, recording each clause with the locals bound before it, and descend into filters.
 fn visit_block(block: &Block, start: usize, bound: &[i64], clauses: &mut Vec<LaterClause>) {
     let mut assigned = bound.to_vec();
-    let mut iterator = -1;
-    let mut source = -1;
+    let mut initialization: Option<(i64, SourceOperand)> = None;
     for statement in block.stmts.iter().skip(start) {
-        if iterator >= 0 && opens_clause(&statement.kind, iterator) {
-            clauses.push((iterator, source, assigned.clone()));
+        if let Some((iterator, source)) = &initialization
+            && opens_clause(&statement.kind, *iterator)
+        {
+            clauses.push((*iterator, source.clone(), assigned.clone()));
         }
         visit_filters(&statement.kind, &assigned, clauses);
-        (iterator, source) = iterator_initialization(&statement.kind);
+        initialization = iterator_initialization(&statement.kind);
         let local = assigned_local(&statement.kind);
         if local >= 0 && !assigned.contains(&local) {
             assigned.push(local);
@@ -103,14 +104,14 @@ fn builtin_poll(kind: &StatementKind) -> (i64, i64) {
     }
 }
 
-/// Read an iterator's initialization from a whole source local, or (-1, -1).
-fn iterator_initialization(kind: &StatementKind) -> (i64, i64) {
+/// Preserve an iterator's exact checked source, including canonical statics and their selections.
+fn iterator_initialization(kind: &StatementKind) -> Option<(i64, SourceOperand)> {
     match kind {
         StatementKind::Assign {
             place,
-            rvalue: Rvalue::Use(SourceOperand::Place(read)),
-        } => (whole_local(place), whole_local(&read.place)),
-        _ => (-1, -1),
+            rvalue: Rvalue::Use(source @ SourceOperand::Place(_)),
+        } if whole_local(place) >= 0 => Some((whole_local(place), source.clone())),
+        _ => None,
     }
 }
 

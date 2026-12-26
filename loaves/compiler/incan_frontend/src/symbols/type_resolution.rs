@@ -293,6 +293,10 @@ where
     if let Some(id) = collections::from_str(name) {
         return ResolvedType::builtin_generic(id, resolved_args);
     }
+    if numerics::decimal_constructor_from_str(name).is_some() {
+        let canonical = numerics::decimal_constructor_info_for(numerics::DecimalTypeConstructorId::Decimal).canonical;
+        return ResolvedType::Generic(canonical.to_owned(), resolved_args);
+    }
     if name == UNION_TYPE_NAME {
         return union_ty(resolved_args);
     }

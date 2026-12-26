@@ -6,6 +6,12 @@ def count(values: list[int]) -> int:
     return 42
 
 
+def bounds() -> list[int]:
+    """Materialize the range at its declared list result boundary."""
+    return range(3)
+
+
 pub def main() -> None:
     """Print the fixture values in the expected order."""
+    assert bounds() == [0, 1, 2]
     println(count(range(1, 3)))

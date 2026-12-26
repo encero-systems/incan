@@ -218,6 +218,10 @@ impl TypeChecker {
         // ---- Parameter bindings and return contract ----
         // Define parameters, capturing each checked callable-parameter fact once so it can be recorded for Body IR
         // lowering below without re-resolving the annotation (and re-emitting any of its diagnostics) a second time.
+        let body_has_yield = method
+            .body
+            .as_ref()
+            .is_some_and(|body| any_expr_in_body(body, |expr| matches!(expr, Expr::Yield(_))));
         let mut checked_params = Vec::with_capacity(method.params.len());
         let mut_param_body = self.enter_mut_param_body(
             &method.name,
@@ -228,6 +232,9 @@ impl TypeChecker {
         );
         self.note_callable_return_annotation(&method.return_type);
         for (slot, (param, resolved_ty)) in method.params.iter().zip(resolved_param_types).enumerate() {
+            if body_has_yield && return_type.generator_element_type().is_some() {
+                self.refuse_generator_loan(&resolved_ty, param.span, "input");
+            }
             checked_params.push(CallableParam::named_with_default(
                 param.node.name.clone(),
                 resolved_ty.clone(),
@@ -254,7 +261,7 @@ impl TypeChecker {
             self.symbols
                 .member_declaration_identity(&method.name, SemanticSourceTargetKind::Method, method_span);
         let body_return_type = self.returned_value_type(&method_identity, &return_type);
-        let yield_context = self.set_method_return_context(method, &body_return_type, &self_ty);
+        let yield_context = self.set_method_return_context(method, &body_return_type, &self_ty, body_has_yield);
 
         // Set error type for ? checking: the value type, so a view carried in the error compares as its value.
         self.current_return_error_type = body_return_type.result_err_type().cloned();
@@ -443,19 +450,17 @@ impl TypeChecker {
     }
 
     /// Set the checked method return after substituting its receiver for Self and determine the yield context.
-    /// Generator contracts require a reachable yield unless the body already returns a value; abstract methods
-    /// retain their existing no-body behavior.
+    /// The caller shares its one yield-presence analysis with parameter ownership checking. Generator contracts
+    /// require a reachable yield unless the body already returns a value; abstract methods retain their no-body
+    /// behavior.
     pub(super) fn set_method_return_context(
         &mut self,
         method: &MethodDecl,
         return_type: &ResolvedType,
         self_ty: &ResolvedType,
+        body_has_yield: bool,
     ) -> YieldContext {
         let effective_return_type = Self::concretize_self_type_in_annotation(return_type, self_ty);
-        let body_has_yield = method
-            .body
-            .as_ref()
-            .is_some_and(|body| any_expr_in_body(body, |expr| matches!(expr, Expr::Yield(_))));
         let body_has_reachable_yield = body_has_yield
             && method
                 .body
@@ -470,9 +475,12 @@ impl TypeChecker {
         }
         let yield_context = if body_has_yield {
             match effective_return_type.generator_element_type() {
-                Some(element_ty) => YieldContext::Generator {
-                    element_ty: element_ty.clone(),
-                },
+                Some(element_ty) => {
+                    self.refuse_generator_loan(element_ty, method.return_type.span, "yielded item");
+                    YieldContext::Generator {
+                        element_ty: element_ty.clone(),
+                    }
+                }
                 None => YieldContext::Disallowed,
             }
         } else {

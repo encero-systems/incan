@@ -33,6 +33,7 @@ use super::TypeChecker;
 mod args;
 mod body_ir_factories;
 mod body_ir_generics;
+mod builtin_numeric;
 mod builtins;
 mod c_abi_constructors;
 mod c_raw_calls;

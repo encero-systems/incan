@@ -65,6 +65,11 @@ impl Builder<'_> {
                 self.builtin_read_call(None, Some(builtin), arguments, span, incoming)
             };
         }
+        for argument in arguments {
+            if let CallArg::Positional(value) | CallArg::Named(_, value) = argument {
+                self.refuse_static_reader_argument(value)?;
+            }
+        }
         if let Some(variant) = super::super::builtins::carrier_constructor(&self.checker.type_info, callee) {
             return self.carrier_construction(variant, arguments, span, incoming);
         }
@@ -223,7 +228,7 @@ impl Builder<'_> {
     /// Whether an iteration-only graph must project this missing or inferred ordinary call without claiming an
     /// explicit or native parameter contract. Ordinary calls still evaluate all source arguments below.
     pub(super) fn uses_ordinary_iteration_access(&self, span: Span) -> bool {
-        self.allow_fresh_aggregate_elements
+        (self.allow_fresh_aggregate_elements || self.static_effects.is_some())
             && self
                 .checker
                 .type_info
@@ -253,6 +258,7 @@ impl Builder<'_> {
                 | CallArg::PositionalUnpack(value)
                 | CallArg::KeywordUnpack(value) => value,
             };
+            self.refuse_static_reader_argument(value)?;
             incoming = self.expression(value, incoming, self.is_loop_item_value(value))?;
         }
         Ok(incoming)

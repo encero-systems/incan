@@ -20,7 +20,6 @@ const AUTHORITY_SCOPE_TEXT: &str = "incan_native_runtime::authority_scope_text";
 const PROVIDER_REFUSAL: &str = "incan_native_runtime::provider_refusal";
 const RESTRICTION_SPECIFICATION: &str = "incan_native_runtime::restriction_specification";
 const CONSTRUCT_RANGE: &str = "incan_native_runtime::range_generator";
-const SQUARE_ROOT: &str = "std::primitive::f64::sqrt";
 
 /// Each monomorphic display primitive, in the same native ABI for declarations and executable calls.
 const SCALAR_FORMATTERS: &[(PlanType, &str)] = &[
@@ -109,8 +108,6 @@ pub(crate) enum FrameRuntimeCall {
     ValidateRange,
     /// Create the lazy native carrier for a checked builtin range value.
     ConstructRange,
-    /// Evaluate square root at the checked result width, after widening any f32 receiver.
-    SquareRoot,
     /// Validate the boolean result of an authored newtype constraint.
     ValidateNewtype,
     /// Construct the checked validation error carrier, with or without a code.
@@ -173,7 +170,6 @@ impl FrameRuntimeCall {
                 &[PlanType::Int, PlanType::Int, PlanType::Int],
                 PlanType::Generator(ListLeaf::Int, 0),
             ),
-            Self::SquareRoot => (SQUARE_ROOT, &[PlanType::Float], PlanType::Float),
             Self::AssertFailure => (ASSERT_FAILURE, &[PlanType::String], PlanType::Unit),
             Self::ValidateNewtype => (
                 VALIDATE_NEWTYPE_CONSTRAINT,

@@ -5,7 +5,7 @@
 //! source. Each test calls the runtime exactly as a plan does: through the public path and the call-site types.
 
 use crate::{
-    FrozenBytesCarrier, FrozenCarrier, absolute_int, add_newtype_sum, all_int_generator, any_int_generator,
+    FrozenBytesCarrier, FrozenCarrier, absolute_integer, add_newtype_sum, all_int_generator, any_int_generator,
     any_text_callable_generator, append_list, assert_failure, assert_raises_deferred, batch_generator,
     begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
     borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
@@ -45,14 +45,14 @@ use crate::{
     serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string, set_generator, set_list,
     skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text, slice_text_bounds, sorted_float,
     sorted_list, split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator,
-    strip_text, sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
-    text_codec_encoding_valid, text_codec_errors_valid, text_items, text_scalar_at, text_scalar_width, truth_bool,
-    truth_float, truth_int, truth_list, truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model,
-    unequal_set, unequal_text, unexpected_some, unwrap_err, unwrap_none, upper_text, validate_encoder_label,
-    validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8,
-    wrapping_sub_u8, write_file_text, write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit,
-    write_static_int_set_in_unit, write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators,
-    zip_lists, zip_lists_generator,
+    strip_text, sum_dict_keys, sum_generator, sum_int_generator, sum_list, sum_range, sum_set, swap_list,
+    take_generator, take_while_int_generator, text_codec_encoding_valid, text_codec_errors_valid, text_items,
+    text_scalar_at, text_scalar_width, truth_bool, truth_float, truth_int, truth_list, truth_text, unequal_decimal,
+    unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some, unwrap_err, unwrap_none,
+    upper_text, validate_encoder_label, validate_newtype_constraint, validate_range, values_dict, wrapping_add_u8,
+    wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text, write_static_bool_in_unit,
+    write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit, write_static_text_in_unit,
+    write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -75,11 +75,12 @@ fn text(value: &str) -> String {
 
 mod scalars {
     use super::{
-        absolute_int, assert_failure, boolean_and, boolean_or, debug_bool, debug_float, debug_int, debug_text,
+        absolute_integer, assert_failure, boolean_and, boolean_or, debug_bool, debug_float, debug_int, debug_text,
         debug_unit, format_bool, format_float, format_int, maximum_bool, maximum_float, maximum_int, maximum_text,
         minimum_bool, minimum_float, minimum_int, minimum_text, panic_message, power_f32, power_f64, power_i8,
-        power_i32, power_i64, power_u8, power_u128, read_file_text, sum_bool, sum_int, text, truth_bool, truth_float,
-        truth_int, truth_list, truth_text, validate_range, write_file_text,
+        power_i32, power_i64, power_u8, power_u128, range_generator, read_file_text, sum_dict_keys, sum_generator,
+        sum_list, sum_range, sum_set, text, truth_bool, truth_float, truth_int, truth_list, truth_text, validate_range,
+        write_file_text,
     };
 
     /// Ints, floats and bools format with the language spelling: integral floats keep `.0`, floats from `1e16` up
@@ -148,19 +149,50 @@ mod scalars {
     /// counts the true items.
     #[test]
     fn absolute_and_sum_keep_their_overflow_errors() {
-        assert_eq!(absolute_int(-7), 7);
-        assert_eq!(absolute_int(7), 7);
+        assert_eq!(absolute_integer(-7_i64), 7);
+        assert_eq!(absolute_integer(7_i64), 7);
         assert_eq!(
-            panic_message(|| absolute_int(i64::MIN)).as_deref(),
+            panic_message(|| absolute_integer(i64::MIN)).as_deref(),
             Some("ValueError: integer overflow in builtin `abs`")
         );
-        assert_eq!(sum_int(&vec![1, 2, 3]), 6);
-        assert_eq!(sum_bool(&vec![true, true, false]), 2);
+        assert_eq!(sum_list::<i64, i64>(&vec![1, 2, 3]), 6);
+        assert_eq!(sum_list::<bool, i64>(&vec![true, true, false]), 2);
         assert_eq!(
-            panic_message(|| sum_int(&vec![i64::MAX, 1])).as_deref(),
+            panic_message(|| sum_list::<i64, i64>(&vec![i64::MAX, 1])).as_deref(),
             Some("ValueError: integer overflow in builtin `sum`")
         );
-        assert_eq!(sum_int(&vec![i64::MIN, -0]), i64::MIN);
+        assert_eq!(sum_list::<i64, i64>(&vec![i64::MIN, -0]), i64::MIN);
+    }
+
+    /// `sum` and `abs` keep each numeric element's own carrier and container order, and exact-width integers raise
+    /// the same overflow ValueErrors as `int`.
+    #[test]
+    fn sum_and_absolute_keep_every_numeric_carrier() {
+        assert_eq!(sum_list::<u8, u8>(&vec![1, 2, 250]), 253);
+        assert_eq!(
+            panic_message(|| sum_list::<u8, u8>(&vec![250, 6])).as_deref(),
+            Some("ValueError: integer overflow in builtin `sum`")
+        );
+        assert_eq!(sum_list::<f32, f32>(&vec![0.5, 0.25]), 0.75_f32);
+        assert_eq!(sum_list::<f64, f64>(&Vec::new()), 0.0);
+        assert_eq!(sum_set::<i16, i16>(&std::collections::HashSet::from([-3, 5])), 2);
+        let keys = std::collections::HashMap::from([(2_u32, "a"), (3_u32, "b")]);
+        assert_eq!(sum_dict_keys::<u32, &str, u32>(&keys), 5);
+        assert_eq!(sum_generator::<i64, i64>(range_generator(0, 4, 1)), 6);
+        assert_eq!(sum_range(0, 4, 1, false), 6);
+        assert_eq!(sum_range(1, 4, 1, true), 10);
+        assert_eq!(sum_range(5, 0, -2, false), 9);
+        assert_eq!(sum_range(i64::MAX, i64::MAX, 1, true), i64::MAX);
+        assert_eq!(
+            panic_message(|| sum_range(i64::MAX - 1, i64::MAX, 1, true)).as_deref(),
+            Some("ValueError: integer overflow in builtin `sum`")
+        );
+        assert_eq!(absolute_integer(-128_i16), 128);
+        assert_eq!(absolute_integer(200_u8), 200);
+        assert_eq!(
+            panic_message(|| absolute_integer(i8::MIN)).as_deref(),
+            Some("ValueError: integer overflow in builtin `abs`")
+        );
     }
 
     /// `min` and `max` read borrowed lists of every scalar carrier, and an empty list raises the empty-sequence

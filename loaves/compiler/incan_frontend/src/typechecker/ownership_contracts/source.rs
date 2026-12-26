@@ -34,7 +34,9 @@ mod observers;
 mod operations;
 mod retained_results;
 mod returned_payloads;
+mod static_readers;
 mod stores;
+pub(super) use static_readers::build_static_reader_graph;
 mod value_uses;
 mod values;
 
@@ -130,6 +132,12 @@ pub(super) enum ViewSource {
 /// Invocation-local projection state, borrowing immutable checked identities and types rather than resolving names.
 struct Builder<'a> {
     checker: &'a TypeChecker,
+    /// Ephemeral checked static effects for the static-reader conflict pass only.
+    static_effects: Option<&'a super::static_readers::CallEffects>,
+    /// Possible deferred work indexed by the retained environment's creation position.
+    static_deferred: Option<&'a super::static_readers::CallEffects>,
+    /// Local Callable invocations whose lexical effects were applied before their captured sources are read.
+    static_lexical_calls: BTreeSet<Span>,
     /// Full source-time nominal scope retained for exact comparison while the current checked body is active.
     nominal_scope: Arc<incan_semantics_core::body_ir::IdentityScope>,
     owner: CanonicalSymbolId,
@@ -432,6 +440,9 @@ impl<'a> Builder<'a> {
     ) -> Self {
         Builder {
             checker,
+            static_effects: None,
+            static_deferred: None,
+            static_lexical_calls: BTreeSet::new(),
             nominal_scope: checker.checked_nominal_type_identities(),
             owner: identity.clone(),
             allow_fresh_aggregate_elements,
@@ -529,6 +540,21 @@ impl<'a> Builder<'a> {
         incoming: Vec<usize>,
         consume: bool,
     ) -> Result<Vec<usize>, Unavailable> {
+        let incoming = self.expression_value(expression, incoming, consume)?;
+        Ok(if self.retains_lazy_value(expression) {
+            incoming
+        } else {
+            self.static_call_effects(expression.span, incoming)
+        })
+    }
+
+    /// Project the expression before its invocation effects, preserving argument evaluation order.
+    fn expression_value(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        consume: bool,
+    ) -> Result<Vec<usize>, Unavailable> {
         if self.bound_method_value(expression) {
             return self.independent_closure_value(expression, incoming);
         }
@@ -616,12 +642,7 @@ impl<'a> Builder<'a> {
                 self.consumed_values(items, incoming)
             }
             Expr::Tuple(items) => self.tuple_construction(items, expression.span, incoming),
-            Expr::List(entries) => {
-                let values = entries.iter().map(|entry| match entry {
-                    crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
-                });
-                self.consumed_values(values, incoming)
-            }
+            Expr::List(entries) => self.consumed_list(entries, incoming),
             Expr::Dict(entries)
                 if self.checker.native_borrow_pass
                     || entries.iter().any(|entry| match entry {
@@ -632,13 +653,7 @@ impl<'a> Builder<'a> {
             {
                 self.evaluate_dict_entries(entries, incoming, !self.checker.native_borrow_pass)
             }
-            Expr::Dict(_) | Expr::Set(_) => {
-                let ty = self.checker.type_info.expr_type(expression.span).ok_or(Unavailable {
-                    span: expression.span,
-                    reason: "display has no checked storage type".into(),
-                })?;
-                self.stored_value(expression, ty, incoming)
-            }
+            Expr::Dict(_) | Expr::Set(_) => self.aggregate_storage(expression, incoming),
             Expr::Closure(..) if self.prospective => self.independent_closure_value(expression, incoming),
             Expr::Closure(..) => Err(Unavailable {
                 span: expression.span,
@@ -894,6 +909,18 @@ impl<'a> Builder<'a> {
             .contains_key(&expression.span)
         {
             return Ok(incoming);
+        }
+        if self
+            .checker
+            .type_info
+            .resolved_builtin_method_call(expression.span)
+            .is_none()
+        {
+            for argument in arguments {
+                if let CallArg::Positional(value) | CallArg::Named(_, value) = argument {
+                    self.refuse_static_reader_argument(value)?;
+                }
+            }
         }
         if self
             .checker

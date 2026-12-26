@@ -177,13 +177,14 @@ pub(crate) fn sdk_path(name: &str, span: Span) -> ast::Path {
     global_path(&[PRIMITIVES, NATIVE_MODULE, name], span)
 }
 
-/// Retain the checked signature and receiver in the standard trait, with Rust's input lifetime elision.
+/// Retain the checked signature and receiver in the standard trait. Ordinary inputs keep Rust's lifetime elision;
+/// generator steps retain the runtime's erased item regions.
 pub(crate) fn object_ty(signature: &[PlanType], exclusive: bool, span: Span) -> Box<ast::Ty> {
     let arguments = signature.split_last().map(|(result, inputs)| {
-        (
-            inputs.iter().map(|ty| declarations::ty(ty, span)).collect(),
-            declarations::ty(result, span),
-        )
+        let mut inputs: ThinVec<_> = inputs.iter().map(|ty| declarations::ty(ty, span)).collect();
+        let mut output = declarations::ty(result, span);
+        crate::signature_lifetimes::prepare_generator_callable(signature, &mut inputs, &mut output, span);
+        (inputs, output)
     });
     object_ty_from_arguments(arguments, exclusive, span)
 }

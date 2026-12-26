@@ -3,7 +3,7 @@
 use incan_mir_plan_native::{ExternalFunction, Place, PlanType, SourceSpan, TupleElement};
 use incan_semantics_core::IncanType;
 
-use crate::frame::{Builder, read_place, temporary};
+use crate::frame::{Builder, temporary};
 use crate::layout_types::shared_receiver_type;
 use crate::lists::{list_element, list_shape};
 use crate::slice_inputs::shared_list_view;
@@ -42,6 +42,14 @@ pub(crate) fn item(ty: &PlanType) -> Result<Option<PlanType>, String> {
 
 /// Settle a read-only whole pair's layout from its admitted adapter before polling its first element.
 pub(crate) fn pair_item(builder: &Builder, iterator: i64) -> Result<Option<PlanType>, String> {
+    if let Some((leaf, depth)) =
+        crate::generators::generator_shape(&builder.locals[crate::plan_indices::table_position(iterator)].ty)
+    {
+        let item = crate::generators::generator_element(&leaf, depth);
+        if matches!(item, PlanType::Tuple(_)) {
+            return Ok(Some(item));
+        }
+    }
     let Some(source) = builder.static_loop_candidates.get(&iterator) else {
         return Ok(None);
     };
@@ -87,7 +95,9 @@ pub(crate) fn select(
             operands.push(right);
             (ZIPPED, "incan_native_runtime::zip_list_view")
         }
-        LoopAdapter::Plain => return Err("static adapter selection lost its checked operation".into()),
+        LoopAdapter::Plain | LoopAdapter::Values => {
+            return Err("static adapter selection lost its checked operation".into());
+        }
     };
     let result = PlanType::Applied(path.into(), args.clone());
     let declaration = ExternalFunction {

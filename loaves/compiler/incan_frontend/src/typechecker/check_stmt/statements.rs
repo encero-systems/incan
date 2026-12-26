@@ -190,6 +190,7 @@ impl TypeChecker {
                 } else {
                     self.check_expr(expr);
                 }
+                self.discard_async_call(expr);
                 self.reject_discarded_open_rust_generic_call(expr.span);
             }
             Statement::VocabExpressionItem(_item) => {

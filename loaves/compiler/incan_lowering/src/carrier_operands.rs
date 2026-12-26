@@ -23,14 +23,13 @@ use crate::frame::{
     place_type, read_place, temporary, track_rvalue_moves, value_type, variant_payload_place,
 };
 use crate::frozen_plan::frozen_bytes_literal;
-use crate::generators::generator_shape;
+use crate::generators::generator_collect;
 use crate::helper_sites::HelperSite;
 use crate::layout_types::shared_receiver_type;
 use crate::layout_types::{native_alias_boundary, native_source_type};
 use crate::list_values::{cloned_list, sequence_read_storage};
 use crate::lists::exclusive_reference;
 use crate::lists::is_exclusive_borrow;
-use crate::lists::is_list;
 use crate::matches::{
     bind_enum_payload, bind_structural_pattern, enum_payload_read, move_pattern_place, pattern_tuple_moves,
 };
@@ -63,9 +62,6 @@ pub fn boundary_operand(
         return frozen_bytes_literal(builder, constant, span);
     }
     let operand = typed_carrier_operand(builder, value, target, span)?;
-    if generator_shape(&value_type(builder, &operand)?).is_some() && is_list(target) {
-        return Err("unsupported Body IR generator value at a list boundary".into());
-    }
     boundary_plan_operand(builder, operand, target, span)
 }
 
@@ -103,6 +99,16 @@ pub fn boundary_plan_operand(
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let source = value_type(builder, &value)?;
+    if let (PlanType::Generator(leaf, depth), PlanType::List(target_leaf, target_depth)) = (&source, target)
+        && leaf == target_leaf
+        && depth.checked_add(1) == Some(*target_depth)
+        && let OperandKind::Move(receiver) = &value.kind
+    {
+        let output = temporary(builder, target.clone(), span);
+        generator_collect(builder, receiver.clone(), output.clone(), span)?;
+        builder.owned.push(output.local);
+        return Ok(read_place(output, true, span));
+    }
     if let Some(copied) = copied_native_scalar_referent(&value, &source, target, span)? {
         return Ok(copied);
     }

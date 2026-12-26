@@ -1,5 +1,6 @@
 //! Lower builtin members on text, integers, floats, and generators.
 
+use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::bytes_methods::BytesMethodId;
 use incan_lang::lang::surface::float_methods::FloatMethodId;
 use incan_lang::lang::surface::frozen_bytes_methods::FrozenBytesMethodId;
@@ -9,7 +10,7 @@ use incan_lang::lang::surface::frozen_set_methods::FrozenSetMethodId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::string_methods::StringMethodId;
-use incan_lang::lang::types::numerics::{IntegerHelperFamily, IntegerHelperOperation};
+use incan_lang::lang::types::numerics::{self, IntegerHelperFamily, IntegerHelperOperation, NumericTypeId};
 use incan_mir_plan_native::{
     BinaryOp, Carrier, ListLeaf, Operand, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
     TupleElement, assign as plan_assign,
@@ -93,7 +94,7 @@ fn lower_typed_builtin_method(
             return lower_text_codec_method(builder, true, true, arguments, destination, span);
         }
         Some(FrozenBytesMethodId::IsEmpty) => {
-            return Err("unsupported Body IR remaining builtin Method frozenbytes.is_empty".into());
+            return crate::list_methods::lower_frozen_empty(builder, arguments, destination, span);
         }
         None => {}
     }
@@ -116,11 +117,8 @@ fn lower_typed_builtin_method(
     if let Some(method) = target.builtin_float() {
         return lower_selected_float(builder, target, method, arguments, destination, span);
     }
-    if let Some(family) = target.builtin_integer_helper_family() {
-        let Some(operation) = target.builtin_integer_helper_operation() else {
-            return Err("unsupported Body IR incomplete integer helper identity".into());
-        };
-        return lower_integer_helper(builder, target, family, operation, arguments, destination, span);
+    if let Some(BuiltinMethodId::IntegerHelper(kind, family, operation)) = target.builtin_operation() {
+        return lower_integer_helper(builder, kind, family, operation, arguments, destination, span);
     }
     if let Some(policy) = target.builtin_numeric_resize() {
         if arguments.len() != 1 {
@@ -160,7 +158,7 @@ fn lower_collection_builtin_method(
     match target.builtin_frozen_list() {
         Some(FrozenListMethodId::Len) => return lower_list_builtin(builder, arguments, destination, span),
         Some(FrozenListMethodId::IsEmpty) => {
-            return refuse_unsupported_frozen_collection_method(builder, "FrozenList.is_empty", arguments, span);
+            return crate::list_methods::lower_frozen_empty(builder, arguments, destination, span);
         }
         None => {}
     }
@@ -170,7 +168,7 @@ fn lower_collection_builtin_method(
             return frozen_dictionary_contains(builder, arguments, destination, false, span);
         }
         Some(FrozenDictMethodId::IsEmpty) => {
-            return refuse_unsupported_frozen_collection_method(builder, "FrozenDict.is_empty", arguments, span);
+            return crate::list_methods::lower_frozen_empty(builder, arguments, destination, span);
         }
         None => {}
     }
@@ -178,7 +176,7 @@ fn lower_collection_builtin_method(
         Some(FrozenSetMethodId::Len) => return lower_list_builtin(builder, arguments, destination, span),
         Some(FrozenSetMethodId::Contains) => return collection_contains(builder, false, arguments, destination, span),
         Some(FrozenSetMethodId::IsEmpty) => {
-            return refuse_unsupported_frozen_collection_method(builder, "FrozenSet.is_empty", arguments, span);
+            return crate::list_methods::lower_frozen_empty(builder, arguments, destination, span);
         }
         None => {}
     }
@@ -223,27 +221,10 @@ fn lower_string_method(
     }
 }
 
-/// Preserve the existing non-list refusal for an unsupported frozen-collection member.
-fn refuse_unsupported_frozen_collection_method(
-    builder: &mut Builder,
-    member: &str,
-    arguments: &[ArgumentElement],
-    span: &SourceSpan,
-) -> Result<(), String> {
-    let receiver = argument_type(builder, arguments, 0, span)?;
-    let description = format!(
-        "unsupported Body IR list Method {member} on non-list in {}",
-        builder.name
-    );
-    let source_location = format!("{}:{}:{}", span.file, span.line, span.column);
-    require_list_shape(&receiver, &format!("{description} at {source_location}"))?;
-    Err(format!("unsupported Body IR list Method {member}"))
-}
-
-/// Lower wrapping arithmetic directly and call native checked and saturating u8 methods at their exact widths.
+/// Lower wrapping arithmetic directly and call native checked, saturating and power methods at their selected widths.
 fn lower_integer_helper(
     builder: &mut Builder,
-    target: &MethodTarget,
+    kind: NumericTypeId,
     family: IntegerHelperFamily,
     operation: IntegerHelperOperation,
     arguments: &[ArgumentElement],
@@ -254,8 +235,8 @@ fn lower_integer_helper(
     if family == IntegerHelperFamily::Wrapping && operation != IntegerHelperOperation::Pow {
         return lower_wrapping_integer(builder, operation, receiver, arguments, destination, span);
     }
-    if receiver != PlanType::U8 {
-        return refuse_remaining_builtin_method(target);
+    if !integer_carrier(&receiver) || receiver != crate::numerics::numeric_type(kind)? {
+        return Err("invalid Body IR integer helper receiver identity".into());
     }
     if arguments.len() != 2 {
         return Err("unsupported Body IR integer helper arity".into());
@@ -263,9 +244,9 @@ fn lower_integer_helper(
     let operand_type = if operation == IntegerHelperOperation::Pow {
         PlanType::U32
     } else {
-        PlanType::U8
+        receiver.clone()
     };
-    let mut result = PlanType::U8;
+    let mut result = receiver.clone();
     if family == IntegerHelperFamily::Checked {
         let Some(place) = destination else {
             return Err("unsupported Body IR checked integer helper without destination".into());
@@ -280,9 +261,9 @@ fn lower_integer_helper(
         coerce_numeric_operand(builder, value, &operand_type, span)?,
     ];
     let declaration = incan_mir_plan_native::ExternalFunction {
-        path: format!("u8::{}", integer_helper_name(family, operation)),
+        path: format!("{}::{}", numerics::as_str(kind), integer_helper_name(family, operation)),
         type_arguments: Vec::new(),
-        parameters: vec![PlanType::U8, operand_type],
+        parameters: vec![receiver, operand_type],
         return_type: result,
         span: span.clone(),
     };
@@ -613,14 +594,6 @@ fn lower_selected_float(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let receiver = argument_type(builder, arguments, 0, span)?;
-    if method == FloatMethodId::Powf && receiver == PlanType::F32 {
-        return Err(
-            "unsupported Body IR f32 powf: its checked float result differs from the carrier's f32 powf".into(),
-        );
-    }
-    if method == FloatMethodId::Sqrt {
-        return lower_float_square_root(builder, receiver, arguments, destination, span);
-    }
     match crate::float_methods::select(method, &receiver, span) {
         Some(declaration) => lower_float_method(builder, declaration, arguments, destination, span),
         None => refuse_remaining_builtin_method(target),
@@ -635,27 +608,6 @@ fn refuse_remaining_builtin_method(target: &MethodTarget) -> Result<(), String> 
     }
 }
 
-/// Call native square root at the checker's float result type, widening an f32 receiver before evaluation.
-fn lower_float_square_root(
-    builder: &mut Builder,
-    receiver: PlanType,
-    arguments: &[ArgumentElement],
-    destination: &Option<SourcePlace>,
-    span: &SourceSpan,
-) -> Result<(), String> {
-    if arguments.len() != 1 {
-        return Err("invalid Body IR square-root arity".into());
-    }
-    if !matches!(receiver, PlanType::F32 | PlanType::Float | PlanType::F64) {
-        return Err("invalid Body IR square-root receiver".into());
-    }
-    let output = call_destination(builder, destination, PlanType::Float, span)?;
-    let operand = numeric_receiver(builder, arguments, span)?;
-    let widened = coerce_numeric_operand(builder, operand, &PlanType::Float, span)?;
-    crate::frame_runtime::FrameRuntimeCall::SquareRoot.emit(builder, vec![widened], output, span)?;
-    Ok(())
-}
-
 /// Call the native float member with the copied receiver and each argument at its checked carrier.
 fn lower_float_method(
     builder: &mut Builder,
@@ -667,7 +619,13 @@ fn lower_float_method(
     if arguments.len() != declaration.parameters.len() {
         return Err("unsupported Body IR float Method arity".into());
     }
-    let mut operands = vec![numeric_receiver(builder, arguments, span)?];
+    let receiver = numeric_receiver(builder, arguments, span)?;
+    let input = declaration
+        .parameters
+        .first()
+        .ok_or("invalid native float method without a receiver")?;
+    let receiver = coerce_numeric_operand(builder, receiver, input, span)?;
+    let mut operands = vec![receiver];
     for (index, parameter) in declaration.parameters.iter().enumerate().skip(1) {
         let argument = argument_value(builder, arguments, index, span)?;
         operands.push(coerce_numeric_operand(builder, argument, parameter, span)?);

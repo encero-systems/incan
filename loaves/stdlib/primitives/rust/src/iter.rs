@@ -20,6 +20,9 @@ use incan_lang::errors::IncanError;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
+mod held;
+pub use held::retain_source;
+
 /// Runtime representation for RFC 006 lazy generator values.
 ///
 /// Lowering and emission use this wrapper for both `yield`-based generator functions and generator expressions. The

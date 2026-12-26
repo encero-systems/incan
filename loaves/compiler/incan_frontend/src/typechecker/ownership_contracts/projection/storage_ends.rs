@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 
-use super::{CheckedInputBody, flow};
+use super::{CheckedInputBody, CheckedStaticStorage, flow};
+use crate::typechecker::{ResolvedType, TypeCheckInfo};
 
 /// Index the checked graph only for frames in which a stored closure carries captured loans.
 pub(super) struct StorageEnds<'a> {
@@ -32,6 +33,38 @@ impl<'a> StorageEnds<'a> {
                 }
             }
         }
+        Self::with_owners(graph, analysis, owners)
+    }
+
+    /// Static readers and local Callables that retain them own their cursors until the last dependent use. Retained
+    /// ordinary views still follow the existing executable input proof and do not acquire this release authority.
+    fn static_readers(graph: &'a flow::Graph, analysis: &'a flow::Analysis, facts: &TypeCheckInfo) -> Self {
+        let mut owners: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (binding, loans) in &graph.dependent_locals {
+            let lazy = facts.resolved_write_type(binding.declaration_span, &binding.declaration_name).is_some_and(|ty| {
+                ty.iterator_item_type().is_some() || matches!(ty, ResolvedType::Function(..))
+                    || matches!(ty, ResolvedType::Generic(name, _) if incan_lang::lang::types::collections::from_str(name)
+                        == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator))
+            });
+            if lazy {
+                for loan in loans {
+                    if matches!(&graph.loans[loan.0].source.root, flow::Root::Binding(root)
+                        if root.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+                    {
+                        owners.entry(*loan).or_default().push(binding);
+                    }
+                }
+            }
+        }
+        Self::with_owners(graph, analysis, owners)
+    }
+
+    /// Index source coordinates and reverse edges once for either validated lifetime projection.
+    fn with_owners(
+        graph: &'a flow::Graph,
+        analysis: &'a flow::Analysis,
+        owners: BTreeMap<flow::LoanId, Vec<&'a CanonicalSymbolId>>,
+    ) -> Self {
         let mut points: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut predecessors = Vec::new();
         if !owners.is_empty() {
@@ -134,6 +167,42 @@ fn contains(span: HirSourceSpan, site: HirSourceSpan) -> bool {
 
 impl<'a> CheckedInputBody<'a> {
     /// Give lowering the owned source bindings whose loans end at the selected evaluation boundary.
+    pub(crate) fn storage_ends(&self, span: HirSourceSpan, before: bool) -> BTreeSet<&'a CanonicalSymbolId> {
+        if before {
+            self.storage_ends.before(span)
+        } else {
+            self.storage_ends.after(span)
+        }
+    }
+}
+
+impl TypeCheckInfo {
+    /// Select only the current revision's exact static-reader owner and settled liveness. This grants storage
+    /// lifetimes and consuming captures alone, so a source-only graph never becomes an executable input ABI.
+    pub(crate) fn checked_static_storage(&self, owner: &CanonicalSymbolId) -> Option<CheckedStaticStorage<'_>> {
+        let flow = self.protocols.static_reader_flows.get(owner)?;
+        if &flow.graph.owner != owner || !flow.analysis.settles(&flow.graph) {
+            return None;
+        }
+        Some(CheckedStaticStorage {
+            storage_ends: StorageEnds::static_readers(&flow.graph, &flow.analysis, self),
+        })
+    }
+}
+
+impl<'a> CheckedStaticStorage<'a> {
+    /// Transfer an owned reader into a local Callable only when the validated capture graph records that move.
+    /// Capturing it makes the Callable FnOnce; argument ABI and authored ownership modes remain unchanged.
+    pub(crate) fn capture_transfers(&self, span: HirSourceSpan) -> impl Iterator<Item = &'a CanonicalSymbolId> + 'a {
+        let graph = self.storage_ends.graph;
+        graph.closures.get(&span).into_iter().flat_map(move |closure| closure.reads.iter().filter_map(move |(capture, index)| {
+            matches!(&graph.nodes[*index].event, flow::Event::Access { place, access: flow::Access::Move, through: None }
+                if place.projection.is_empty() && matches!(&place.root, flow::Root::Binding(root) if root == capture))
+                .then_some(capture)
+        }))
+    }
+
+    /// Give Body IR the owning reader bindings that finish on this exact source evaluation boundary.
     pub(crate) fn storage_ends(&self, span: HirSourceSpan, before: bool) -> BTreeSet<&'a CanonicalSymbolId> {
         if before {
             self.storage_ends.before(span)

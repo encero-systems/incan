@@ -43,6 +43,7 @@ impl TypeChecker {
         operand_ty: &ResolvedType,
     ) {
         let operand_ty = self.expand_type_aliases(operand_ty.clone());
+        let operand_ty = self.settle_observed_literal(operand, operand_ty);
         self.record_source_display_method(operand.span, &operand_ty);
         let name = match &operand.node {
             Expr::Ident(name) => Some(name.as_str()),
@@ -76,6 +77,7 @@ impl TypeChecker {
         operand_ty: &ResolvedType,
     ) {
         let operand_ty = self.expand_type_aliases(operand_ty.clone());
+        let operand_ty = self.settle_observed_literal(operand, operand_ty);
         let name = match &operand.node {
             Expr::Ident(name) => Some(name.as_str()),
             Expr::SelfExpr => Some("self"),

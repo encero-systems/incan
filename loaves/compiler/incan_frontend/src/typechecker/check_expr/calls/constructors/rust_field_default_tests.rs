@@ -118,6 +118,23 @@ fn rust_construction_omitting_published_defaults_retains_defaulted_slots() -> Re
     assert_eq!(binding.defaulted_slots, vec![1, 2]);
     assert_eq!(binding.field_count, 4);
     assert!(checker.type_info.body_ir_native_constructor_identity(span).is_some());
+    let mut slice = request(Vec::new(), Vec::new());
+    slice.fields = vec![field(
+        "values",
+        "&[i64]",
+        RustTypeShape::Ref(Box::new(RustTypeShape::RustPath {
+            path: "[i64]".into(),
+            args: Vec::new(),
+        })),
+    )];
+    let source = "def make() -> None:\n    value = Request(values=[])\n";
+    let (checker, _) = check(source, &slice)?;
+    assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    let empty = source.find("[]").ok_or("missing empty native field argument")?;
+    assert_eq!(
+        checker.body_ir_checked_value_type(Span::new(empty, empty + 2)),
+        Some(&ResolvedType::Generic("List".into(), vec![ResolvedType::Int]))
+    );
     Ok(())
 }
 

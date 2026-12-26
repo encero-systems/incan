@@ -94,6 +94,33 @@ impl Builder<'_> {
                 reason: "a stored loan requires a retained destination".into(),
             });
         };
+        if self.static_effects.is_some() {
+            let loans = held
+                .loans
+                .iter()
+                .copied()
+                .chain(
+                    held.from
+                        .iter()
+                        .flat_map(|owner| self.graph.dependent_locals.get(owner).into_iter().flatten().copied()),
+                )
+                .filter(|id| {
+                    self.graph.loans.get(id.0).is_some_and(|loan| {
+                        matches!(&loan.source.root, Root::Binding(source)
+                        if source.kind == incan_semantics_core::SemanticSourceTargetKind::Static)
+                    })
+                })
+                .collect::<BTreeSet<_>>();
+            if !loans.is_empty() {
+                return self.escape_retained_result(
+                    super::retained_results::RetainedResult {
+                        incoming,
+                        loans: loans.into_iter().collect(),
+                    },
+                    value.span,
+                );
+            }
+        }
         self.record_held_store(root.clone(), held, replaces, value.span, value.span, incoming)
     }
 
@@ -439,7 +466,12 @@ impl Builder<'_> {
 
     /// Follow the checked type, including a callable nested in a carrier. Owned scalar values never acquire a loan.
     pub(super) fn value_holds_loan(&self, ty: &ResolvedType) -> bool {
-        self.checker.type_holds_borrow(ty)
+        (self.static_effects.is_some()
+            && (ty.iterator_item_type().is_some()
+                || matches!(ty, ResolvedType::Generic(name, _)
+                    if incan_lang::lang::types::collections::from_str(name)
+                        == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator))))
+            || self.checker.type_holds_borrow(ty)
             || self.checker.type_holds_native_loan(ty)
             || self.checker.type_holds_source_storage_loan(ty)
             || match ty {

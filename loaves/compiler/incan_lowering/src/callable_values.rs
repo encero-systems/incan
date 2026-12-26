@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 
 use crate::call_arguments::{SlotPolicy, has_defaulted_slots, ordered_slot_operands};
 use crate::callable_calls::lower_callable_result;
-use crate::checked_values::{partial_flags, place_read, scalar_place};
+use crate::checked_values::{place_read, scalar_place};
 use crate::closure_evaluator::{BorrowedArgumentFrame, PointerCallableFrame};
 use crate::closure_lifting::synthesize;
 use crate::closures::{callable_copy_type, callable_signature, closure_arguments};
@@ -25,7 +25,6 @@ use crate::function_items::item_default_arguments;
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
 use crate::method_calls::{is_std_primitives_method, nominal_owner};
-use crate::partial_callables::partial_call_operands;
 use crate::plan_indices::table_position;
 
 use crate::text_plan::owned_literal;
@@ -66,7 +65,7 @@ pub(crate) fn callable_registration_declaration(path: &str, span: &SourceSpan) -
     })
 }
 
-/// Call an admitted function item or pointer; closure environments retain a distinct named refusal.
+/// Invoke a retained callable through its checked shared, lending or consuming representation.
 pub fn lower_callable_value(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -88,6 +87,7 @@ pub fn lower_callable_value(
         &target.binding,
         arguments,
         0,
+        None,
         destination,
         span,
     )
@@ -171,7 +171,33 @@ pub fn lower_callable_bound_call(
     if callable_signature(&place_type(&builder.locals, &held)).is_err() {
         return Ok(false);
     }
-    call_callable_place(module, builder, read, &target.binding, arguments, 1, destination, span)?;
+    let view = match target.trait_arguments.as_deref() {
+        Some([contract @ incan_semantics_core::IncanType::Function { .. }]) => {
+            let storage = crate::type_parameters::owned_callable_argument(contract)?;
+            let native = crate::layout_types::native_source_type(
+                builder.constructors(),
+                builder.nominals(),
+                builder.enums(),
+                &builder.unions,
+                &storage,
+                &builder.intrinsics,
+                "",
+            )?;
+            Some(callable_signature(&native)?)
+        }
+        _ => None,
+    };
+    call_callable_place(
+        module,
+        builder,
+        read,
+        &target.binding,
+        arguments,
+        1,
+        view.as_deref(),
+        destination,
+        span,
+    )?;
     Ok(true)
 }
 
@@ -211,6 +237,7 @@ fn call_callable_place(
     binding: &ArgumentBinding,
     arguments: &[ArgumentElement],
     first: usize,
+    view: Option<&[PlanType]>,
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
@@ -225,28 +252,28 @@ fn call_callable_place(
     let Some(result) = signature.last().cloned() else {
         return Err("invalid Body IR callable signature without return type".into());
     };
-    let operands = match partial_flags(builder, callable.local).map(<[bool]>::to_vec) {
-        Some(flags) => {
-            // A partial's supplied flags follow its written arguments, so it binds from the first argument only.
-            if first != 0 {
-                return Err("unsupported Body IR partial called through a callable bound".into());
-            }
-            partial_call_operands(builder, binding, arguments, &signature, &flags, span)?
+    let parameters = &signature[..signature.len() - 1];
+    let operands = if let Some(view) = view.filter(|view| *view != signature) {
+        let (view_result, inputs) = view.split_last().ok_or("invalid callable view without result")?;
+        if *view_result != result {
+            return Err("invalid callable view result".into());
         }
-        None => {
-            let parameters = &signature[..signature.len() - 1];
-            if has_defaulted_slots(binding)
-                && let PlanType::FunctionItem(item, _) = place_type(&builder.locals, &callable)
-            {
-                item_default_arguments(module, builder, &item, binding, &arguments[first..], parameters, span)?
-            } else {
-                let policy = SlotPolicy {
-                    offset: first,
-                    ..SlotPolicy::default()
-                };
-                ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
-            }
-        }
+        let policy = SlotPolicy {
+            offset: first,
+            ..SlotPolicy::default()
+        };
+        let supplied = ordered_slot_operands(builder, binding, arguments, inputs, span, &policy)?;
+        crate::callable_presence_adapters::project_inputs(builder, parameters, inputs, supplied, span)?
+    } else if has_defaulted_slots(binding)
+        && let PlanType::FunctionItem(item, _) = place_type(&builder.locals, &callable)
+    {
+        item_default_arguments(module, builder, &item, binding, &arguments[first..], parameters, span)?
+    } else {
+        let policy = SlotPolicy {
+            offset: first,
+            ..SlotPolicy::default()
+        };
+        ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
     };
     let output = match destination {
         Some(place) => scalar_place(builder, place, span)?,
@@ -564,9 +591,6 @@ pub(crate) fn callable_argument(
         return Err("unsupported Body IR constant passed to a closure-holding parameter".into());
     };
     let place = scalar_place(builder, &read.place, span)?;
-    if partial_flags(builder, place.local).is_some() {
-        return Err("unsupported Body IR partial passed to a closure-holding parameter".into());
-    }
     let source = place_type(&builder.locals, &place);
     if matches!(source, PlanType::Model(..)) {
         let value = value_operand(builder, value, span)?;
@@ -582,6 +606,9 @@ pub(crate) fn callable_argument(
     }
     let adapter = if let PlanType::FunctionItem(name, inputs_and_result) = &source {
         crate::callable_optionals::adapt_named_item(builder, name, inputs_and_result, signature, false, span)?
+    } else if callable_signature(&source)? != signature {
+        let value = callable_object(builder, place.clone(), &callable_signature(&source)?, span)?;
+        crate::callable_presence_adapters::adapt(builder, value, signature, false, span)?
     } else {
         None
     };
@@ -592,6 +619,7 @@ pub(crate) fn callable_argument(
         && read.place.projection.is_empty()
         && place.local > builder.parameter_count
         && builder.closure_releases_only_storage(place.local);
+    let adapted_owner = adapter.is_some();
     let owner = match (adapter, source) {
         (Some(adapted), _) => {
             let incan_mir_plan_native::OperandKind::Move(owner) = adapted.kind else {
@@ -614,7 +642,7 @@ pub(crate) fn callable_argument(
     if mode != CallableArgumentMode::Shared {
         let local = owner.local;
         let envelope = borrowed_callable_argument(builder, owner, signature, mode, span)?;
-        if drop_after_call {
+        if drop_after_call || adapted_owner {
             retain_invocation_loan(builder, local, &envelope);
         }
         return Ok(envelope);
@@ -719,6 +747,10 @@ pub fn callable_view_value(
     }
     if matches!(source, PlanType::Model(..)) {
         return boxed_callable_adopter(builder, value, source, target, span);
+    }
+    if let Some(adapted) = crate::callable_presence_adapters::adapt(builder, value.clone(), signature, exclusive, span)?
+    {
+        return Ok(adapted);
     }
     if exclusive && matches!(&source, PlanType::Closure(held) if held == signature) {
         return unsize_callable(builder, value, source, target, span);

@@ -354,6 +354,7 @@ impl TypeChecker {
         arg_types: &[ResolvedType],
     ) -> Option<ResolvedType> {
         if let Some(result) = self.runtime_primitive_method_return(base_ty, call.method) {
+            self.check_float_method_inputs(call, base_ty, arg_types);
             return Some(result);
         }
         if let Some(result) = self.check_text_method_call(call, base_ty, arg_types) {

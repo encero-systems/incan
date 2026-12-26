@@ -240,6 +240,13 @@ def dispatch(value: str) -> int:
 /// receives a scalar by reference and reads its own copy, as a named function does.
 #[test]
 fn closure_arguments_copy_a_lent_scalar_input() -> Result<(), Box<dyn std::error::Error>> {
+    local_partial_values_preserve_their_supplier()?;
+    for source in [
+        "def apply(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:\n    return step(value)\n\ndef total() -> int:\n    return apply(2)\n",
+        "def total() -> int:\n    outer: Callable[(int) -> Callable[(int) -> int]] = (a) => (b) => a + b\n    return outer(2)(3)\n",
+    ] {
+        super::borrowed_plans::lowered(source)?;
+    }
     super::borrowed_plans::lowered(
         r#"
 trait Stream[T]:
@@ -425,5 +432,88 @@ def nested(shared: Shared) -> int:
             .ok_or(format!("missing closure in {name}"))?;
         assert_eq!(storage, &expected, "{name}: {}", body.render_snapshot());
     }
+    Ok(())
+}
+
+/// Local partials keep presets and source defaults across callback, return, capture and collection boundaries.
+fn local_partial_values_preserve_their_supplier() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def add(value: int, step: int = 1) -> int:
+    return value + step
+
+def erased(callback: Callable[() -> int]) -> int:
+    return callback()
+
+def bounded[F with Callable[() -> int]](callback: F) -> int:
+    return callback()
+
+def direct() -> None:
+    call = partial add(value=2)
+    erased(call)
+
+def generic() -> None:
+    call = partial add(value=2)
+    bounded(call)
+
+def returned() -> Callable[() -> int]:
+    return partial add(value=2)
+
+def captured() -> None:
+    call = partial add(value=2)
+    held: Callable[() -> int] = () => call()
+
+def collected() -> None:
+    call = partial add(value=2)
+    held: list[Callable[() -> int]] = [call]
+
+model Parcel:
+    value: int
+
+def inspect(value: Parcel, names: list[str] = ["default"], tags: set[int] = {1}) -> int:
+    return value.value + len(names) + len(tags)
+
+def owned_presets() -> int:
+    call = partial inspect(value=Parcel(value=2), names=["preset"], tags={2})
+    defaults = partial inspect(value=Parcel(value=2))
+    return call() + call(names=["override"]) + defaults()
+
+def read_borrowed(value: Borrowed[int]) -> int:
+    return int(value)
+
+def loan_closure(value: Borrowed[int]) -> int:
+    call = () => read_borrowed(value=value)
+    return call()
+
+def label(name: str) -> int:
+    return len(name)
+
+def text_preset(name: str) -> int:
+    call = partial label(name=name)
+    return call()
+
+def with_callback(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:
+    return step(value)
+
+def callback_default() -> int:
+    call = partial with_callback(value=2)
+    return call()
+
+def small(value: i16, other: i16 = 1) -> i16:
+    return value + other
+
+def narrow_preset() -> i16:
+    call = partial small(value=2)
+    return call()
+"#;
+    super::borrowed_plans::lowered(source)?;
+    // A partial has no preset layout for a borrowed input; the checker names the closure form above instead.
+    let refused = super::borrowed_plans::lowered(
+        "def read_borrowed(value: Borrowed[int]) -> int:\n    return int(value)\n\ndef loan_preset(value: Borrowed[int]) -> int:\n    call = partial read_borrowed(value=value)\n    return call()\n",
+    );
+    let message = format!("{:?}", refused.err().ok_or("a borrowed preset was admitted")?);
+    assert!(
+        message.contains("cannot preset the borrowed parameter `value`"),
+        "{message}"
+    );
     Ok(())
 }

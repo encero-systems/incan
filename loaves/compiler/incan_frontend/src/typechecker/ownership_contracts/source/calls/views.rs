@@ -502,7 +502,7 @@ impl Builder<'_> {
         let dependencies = match &source.source.root {
             Root::Binding(root) => self.graph.dependent_locals.get(root).cloned().unwrap_or_default(),
             Root::Temporary { .. } if source_slot == SourceSlot::Receiver => invocation.receiver_dependencies.clone(),
-            Root::Temporary { .. } => Vec::new(),
+            Root::Temporary { .. } | Root::DeferredEnvironment { .. } => Vec::new(),
         };
         let mut loans = vec![direct];
         for dependency in dependencies {

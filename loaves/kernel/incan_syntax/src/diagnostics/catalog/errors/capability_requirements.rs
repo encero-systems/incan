@@ -157,7 +157,7 @@ pub fn member_type_lacks_json_protocol(
 }
 
 /// Refuse a member of a declaration that provides a `std.serde.json` trait whose type, or a type inside it, is a
-/// builtin with no JSON form: `decimal` or a frozen type (#1561).
+/// builtin with no JSON form: `decimal`, a frozen type or an anonymous union (#1561).
 ///
 /// `member_type` is the member's whole type and `holder_type` the builtin inside it; the rest is as for
 /// [`member_type_lacks_json_protocol`]. `INCAN-T0001` is its code.
@@ -189,7 +189,7 @@ pub fn member_type_has_no_json_form(
         }
     ))
     .with_note(format!(
-        "The {owner_kind} '{owner_name}' provides '{protocol}', which needs '{protocol}' of every field, variant payload and underlying value; 'decimal' and the frozen types have no JSON form"
+        "The {owner_kind} '{owner_name}' provides '{protocol}', which needs '{protocol}' of every field, variant payload and underlying value; 'decimal', frozen types and anonymous unions have no JSON form"
     ))
 }
 

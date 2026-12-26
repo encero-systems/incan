@@ -19,6 +19,9 @@ use crate::tuples::tuple_has_owners;
 /// closure iterates as one in a function does.
 pub(crate) fn lay_out_cursors(lifted: &mut Builder, statements: &[Statement]) -> Result<(), String> {
     let storage = FrameStorage::of_closure(statements);
+    lifted
+        .lazy_ranges
+        .extend(storage.lazy_ranges.iter().map(|slot| slot + lifted.local_offset));
     for &slot in &storage.polls {
         let local = slot + lifted.local_offset;
         let declared = &mut lifted.locals[table_position(local)].ty;
@@ -35,7 +38,7 @@ fn owned_input(storage: &PlanType) -> bool {
         || is_owned_collection(storage)
         || is_owned_callable(storage)
         || tuple_has_owners(storage)
-        || matches!(storage, PlanType::ZipIterator(..))
+        || matches!(storage, PlanType::ZipIterator(..) | PlanType::Generator(..))
 }
 
 /// Bind a closure input in the lifted frame using its exact storage. Callable owners move like other owned values,

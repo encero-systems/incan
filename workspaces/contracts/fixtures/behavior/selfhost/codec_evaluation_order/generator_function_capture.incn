@@ -11,8 +11,23 @@ def selected(predicate: Callable[(int) -> bool]) -> Generator[int]:
     return (value for value in [1, 2, 3, 4] if predicate(value))
 
 
+model Counter:
+    value: int
+
+
+def owned_captures() -> None:
+    """Retain complete owned snapshots in each reusable generator step."""
+    counter = Counter(value=3)
+    words = ("a", [2])
+    members = {1, 2}
+    lookup = {"a": 4}
+    values = (counter.value + len(words.0) + len(words.1) + len(members) + lookup["a"] for value in [0, 1])
+    assert values.collect() == [11, 11]
+
+
 pub def main() -> None:
     """Create the generator before any predicate is called, then drain it."""
+    owned_captures()
     values = selected(even)
     println("created")
     println(list(values))

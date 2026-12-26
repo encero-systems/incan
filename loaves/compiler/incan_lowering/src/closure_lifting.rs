@@ -10,9 +10,8 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
 
-use crate::builtins::list_call;
 use crate::callable_values::{CallableView, owned_callable_value};
-use crate::checked_values::{partial_flags, scalar_place, target_read};
+use crate::checked_values::{scalar_place, target_read};
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_evaluator::ClosureEvaluator;
 use crate::closure_inputs::{bind_closure_input, lay_out_cursors};
@@ -20,8 +19,6 @@ use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
     function_assignment, packed_input, reference_capture,
 };
-use crate::dictionary_key_text::is_dictionary_key_formatter;
-use crate::element_places::is_element_place;
 use crate::explicit_arguments::explicit_place_argument;
 use crate::frame::{
     Builder, drop_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves, value_type,
@@ -36,13 +33,12 @@ use crate::hashed_collections::cloned_collection;
 use crate::list_iteration::frozen_list_snapshot;
 use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
-use crate::lists::{is_owned_list, list_element, list_shape, parameter_storage_type};
-use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
+use crate::lists::{is_owned_list, list_shape, parameter_storage_type};
+use crate::partial_callables::{bind_defaulted_parameter, with_presence_inputs};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
 use crate::slice_inputs::vector_input_item;
 use crate::statements::{finish_return, is_owned_callable, lower_statement, return_operand};
-use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
 use crate::tuples::tuple_has_owners;
 use crate::type_parameters::merge_instance_requests;
@@ -51,7 +47,7 @@ use crate::type_parameters::merge_instance_requests;
 ///
 /// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment. A pointer
 /// binding receives an item whose frame lends slices through that item's vector-input forwarder. A callable with
-/// supplied flags moves as a single environment, preserving its actual call signature and omission behavior.
+/// presence inputs moves as a single environment, preserving its actual call signature and omission behavior.
 pub fn assign_callable(
     builder: &mut Builder,
     target: Place,
@@ -69,24 +65,11 @@ pub fn assign_callable(
         value
     };
     let source = value_type(builder, &value)?;
-    if let OperandKind::Move(place) = &value.kind
-        && partial_flags(builder, place.local).is_some()
-    {
-        let consuming = matches!(source, PlanType::ClosureOnce(_));
-        let borrowing = matches!(
-            source,
-            PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)
-        );
-        return move_closure(
-            builder,
-            target,
-            value,
-            callable_signature(&source)?,
-            consuming,
-            span,
-            borrowing,
-        );
+    // An inferred binding keeps the supplier's omission contract; an erased slot keeps its own input contract.
+    if matches!(source, PlanType::Closure(_) | PlanType::BorrowingClosure(_)) {
+        crate::partial_callables::retain_local_presence(builder, &target, &source)?;
     }
+    let declared = place_type(&builder.locals, &target);
     if let PlanType::ExclusiveClosure(signature) = &declared {
         let owned = crate::callable_values::callable_view_value(builder, value, signature, true, span)?;
         return move_closure(builder, target, owned, signature.clone(), false, span, true);
@@ -103,7 +86,6 @@ pub fn assign_callable(
     let context = format!("binding in {}", builder.name);
     let (ty, operation) = function_assignment(&declared, &source, value, pointer_storage, &context)?;
     builder.locals[table_position(target.local)].ty = ty;
-    record_partial(builder, target.local, Vec::new());
     builder.emit(plan_assign(target, operation, span));
     Ok(())
 }
@@ -124,18 +106,11 @@ pub fn move_closure(
     if builder.function_pointer_locals.contains(&target.local) {
         return Err("unsupported Body IR capturing closure stored as a function pointer".into());
     }
-    let mut declared = callable_signature(&place_type(&builder.locals, &target))?;
-    // A closure whose parameters carry defaults keeps its supplied flags in whichever binding holds it.
-    let mut flags = Vec::new();
-    if let OperandKind::Move(source) = &value.kind
-        && let Some(held) = partial_flags(builder, source.local)
-    {
-        let held = held.to_vec();
-        declared = with_supplied_flags(&builder.intrinsics, &declared, &held)?;
-        flags = held;
-    }
+    let declared = callable_signature(&place_type(&builder.locals, &target))?;
     if declared != signature {
-        return Err("invalid Body IR closure assignment signature".into());
+        return Err(format!(
+            "invalid Body IR closure assignment signature: declared {declared:?}, actual {signature:?}"
+        ));
     }
     if consumes_environment && !matches!(value.kind, OperandKind::Move(_)) {
         return Err("unsupported Body IR consuming closure assignment without a move".into());
@@ -158,41 +133,27 @@ pub fn move_closure(
     builder.record_closure_drop(target.local, releases_only_storage);
     track_rvalue_moves(builder, &RvalueKind::Use(value.clone()));
     drop_owned(builder, target.local, span);
-    hold_closure(builder, target.local, &signature, flags, object_type)?;
+    hold_closure(builder, target.local, &signature, object_type)?;
     let local = target.local;
     builder.emit(plan_assign(target, RvalueKind::Use(value), span));
     builder.owned.push(local);
     Ok(())
 }
 
-/// Read the callable an assignment stores; a partial moves out whole, because its binding carries its flags.
+/// Read a callable with its checked ownership; presence inputs remain part of its native signature.
 pub fn stored_callable(builder: &mut Builder, operand: &SourceOperand, span: &SourceSpan) -> Result<Operand, String> {
-    let SourceOperand::Place(read) = operand else {
-        return value_operand(builder, operand, span);
-    };
-    if read.place.global().is_some() || is_element_place(builder, &read.place)? {
-        return value_operand(builder, operand, span);
-    }
-    let source = scalar_place(builder, &read.place, span)?;
-    if partial_flags(builder, source.local).is_some() {
-        if read.fact != OwnershipFact::Move || source.projection != Projection::Whole {
-            return Err("unsupported Body IR partial shared between bindings".into());
-        }
-        return Ok(read_place(source, true, span));
-    }
     value_operand(builder, operand, span)
 }
 
-/// Type a binding as the owned closure it now holds and record the closure's supplied flags, if it has any.
+/// Type a binding as the owned closure it now holds.
 ///
-/// A checked local starts with a provisional source signature; its first value fixes the supplied-flag and Fn/FnOnce
+/// A checked local starts with a provisional source signature; its first value fixes the presence-input and Fn/FnOnce
 /// ABI. Parameters, return storage and already materialized locals keep their existing ABI across later moves and
 /// drops.
 fn hold_closure(
     builder: &mut Builder,
     local: i64,
     signature: &[PlanType],
-    flags: Vec<bool>,
     object_type: PlanType,
 ) -> Result<(), String> {
     let consumes_environment = matches!(&object_type, PlanType::ClosureOnce(_));
@@ -221,7 +182,6 @@ fn hold_closure(
     if !builder.materialized_closures.contains(&local) {
         builder.materialized_closures.push(local);
     }
-    record_partial(builder, local, flags);
     Ok(())
 }
 
@@ -272,20 +232,21 @@ pub fn lower_closure(
     if target.projection != Projection::Whole {
         return Err("unsupported Body IR projected closure construction".into());
     }
-    if builder.local_offset != 0 {
-        return Err("unsupported Body IR closure inside a deferred default".into());
-    }
     if closure.captures.len() != closure.capture_locals.len() {
         return Err("invalid Body IR closure capture layout".into());
     }
-    let flags = default_flags(closure.parameters);
+    crate::static_generator_loans::lend_callback(builder, &target, closure.parameters)?;
     let target_type = place_type(&builder.locals, &target);
     let mut signature = callable_signature(&target_type)?;
-    if flags.contains(&true) {
+    if closure
+        .parameters
+        .iter()
+        .any(|parameter| !matches!(parameter.default, CallableParamDefault::Required))
+    {
         if closure.captures.is_empty() {
             return Err("unsupported Body IR partial without presets".into());
         }
-        signature = with_supplied_flags(&builder.intrinsics, &signature, &flags)?;
+        signature = with_presence_inputs(builder, &signature, closure.parameters)?;
     }
     let mut operands = Vec::with_capacity(closure.captures.len());
     let mut capture_types = Vec::with_capacity(closure.captures.len());
@@ -340,7 +301,7 @@ pub fn lower_closure(
         Some(receiver) => vec![receiver],
         None => evaluator_captures(closure, &capture_types),
     };
-    let evaluator = ClosureEvaluator::checked(&name, &evaluator_captures, &signature, &flags, span)?;
+    let evaluator = ClosureEvaluator::checked(&name, &evaluator_captures, &signature, closure.parameters.len(), span)?;
     let (locals, blocks) = lift_closure(module, builder, &evaluator, capture_types.len(), closure)?;
     synthesize(builder, evaluator.finish(locals, blocks));
     let Some(constructor) = constructor else {
@@ -354,7 +315,6 @@ pub fn lower_closure(
         capture_types.iter(),
         operands,
         signature,
-        flags,
         span,
     )
 }
@@ -440,7 +400,6 @@ fn bind_closure_item(
         return assign_callable(builder, target, read_place(held, false, span), true, span);
     }
     builder.locals[table_position(target.local)].ty = item_type;
-    record_partial(builder, target.local, Vec::new());
     builder.emit(plan_assign(target, item, span));
     Ok(())
 }
@@ -513,14 +472,13 @@ fn construct_environment<'a>(
     capture_types: impl Iterator<Item = &'a PlanType>,
     operands: Vec<Operand>,
     signature: Vec<PlanType>,
-    flags: Vec<bool>,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let constructor_name = constructor.name.clone();
     let object_type = constructor.return_type.clone();
     synthesize(builder, constructor);
     drop_owned(builder, target.local, span);
-    hold_closure(builder, target.local, &signature, flags, object_type)?;
+    hold_closure(builder, target.local, &signature, object_type)?;
     let local = target.local;
     terminate_call(builder, CalleeKind::Planned(constructor_name), operands, target, span);
     let (scalar_environment, releases_only_storage) =
@@ -607,7 +565,7 @@ fn captured_value_carrier(builder: &Builder, capture: &SourceOperand, binding: L
 ///
 /// The enclosing frame's locals keep their Body IR slots after those arguments, so the closure's statements lower with
 /// the ordinary local offset; a prologue moves each argument into the capture or parameter local the body reads. A
-/// parameter that carries a default takes a supplied flag before its value (see `partial_callables`).
+/// parameter that carries a default takes one presence input (see `partial_callables`).
 #[allow(clippy::too_many_arguments)] // The lifted signature includes captures, invocation slots and the receiver loan.
 fn lift_closure(
     module: &BodyIrModule,
@@ -639,7 +597,7 @@ fn lift_closure(
         let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
         let argument = &arguments[index].ty;
-        let captured = if borrowed_capture(argument) {
+        let captured = if borrowed_capture(argument) || crate::generators::is_generator_type(argument) {
             argument.clone()
         } else {
             lifted.locals[table_position(destination)].ty.clone()
@@ -669,23 +627,15 @@ fn lift_closure(
         let value = return_operand(&mut lifted, closure.result, span)?;
         finish_return(&mut lifted, value, span)?;
     }
-    // Ordinary adapters can belong to this evaluator even when nested authored closures are unsupported.
+    // Nested evaluators and their environment constructors belong to the same unit as their enclosing evaluator.
     for function in std::mem::take(&mut lifted.synthesized) {
-        if !ClosureConstructor::is_named_item(&lifted.name, &function)
-            && !function.name.starts_with("__incan_generator_step_")
-            && !lifted.guarded_methods.contains(&function.name)
-            && !is_dictionary_key_formatter(&lifted.name, &function)
-            && !crate::frozen_key_probes::is_frozen_key_predicate(&lifted.name, &function)
-        {
-            return Err("unsupported Body IR closure nested in a closure".into());
-        }
         synthesize(builder, function);
     }
     adopt_lifted(builder, &mut lifted);
     Ok((lifted.locals, lifted.blocks))
 }
 
-/// Bind closure parameters after captures, preserving rest packs and reading supplied flags before defaulted inputs.
+/// Bind closure parameters after captures, preserving rest packs and resolving defaulted presence inputs.
 /// An inferred scalar parameter copies its value through a shared loan that the checked callable supplies.
 fn bind_closure_parameters(
     module: &BodyIrModule,
@@ -709,22 +659,31 @@ fn bind_closure_parameters(
                 || parameter.input_access != IncanInputAccess::Inferred
             {
                 storage = packed_input(
-                    declared,
+                    declared.clone(),
                     parameter.kind,
                     parameter.mutable,
                     parameter.native_owned,
                     parameter.input_access,
                 )?;
             }
+            if !parameter.mutable
+                && !parameter.native_owned
+                && matches!(
+                    parameter.input_access,
+                    IncanInputAccess::Inferred | IncanInputAccess::InferredShared | IncanInputAccess::Shared
+                )
+                && let Some(lent) = crate::static_generator_loans::callback_storage(&arguments[position].ty, &declared)
+            {
+                storage = lent;
+            }
             let argument = plan_index(position) + 1;
             bind_closure_input(lifted, destination, argument, &arguments[position].ty, &storage, span)?;
             position += 1;
         } else {
-            // The supplied flag comes first, then the value it describes.
-            let value_type = arguments[position + 1].ty.clone();
-            let flag_slot = plan_index(position) + 1;
-            bind_defaulted_parameter(module, lifted, parameter, destination, flag_slot, value_type, span)?;
-            position += 2;
+            let input_type = arguments[position].ty.clone();
+            let input_slot = plan_index(position) + 1;
+            bind_defaulted_parameter(module, lifted, parameter, destination, input_slot, input_type, span)?;
+            position += 1;
         }
     }
     Ok(())
@@ -811,7 +770,6 @@ pub fn lifted_frame<'a>(
         iterators: Vec::new(),
         borrowed_items: Vec::new(),
         in_place_items: Vec::new(),
-        partial_callables: Vec::new(),
         item_defaults: std::collections::BTreeMap::new(),
         forwarded_callable_defaults: Vec::new(),
         optional_adapters: Vec::new(),
@@ -841,6 +799,7 @@ pub fn lifted_frame<'a>(
         static_loop_candidates: Default::default(),
         static_loop_elided: Default::default(),
         static_loop_owners: Vec::new(),
+        lazy_ranges: Default::default(),
         step_bindings: Vec::new(),
         step_clauses: Vec::new(),
         scoped_locals,
@@ -851,6 +810,7 @@ pub fn lifted_frame<'a>(
         forbidden_reads: Vec::new(),
         moved_tuple_fields: Vec::new(),
         body_identity: builder.body_identity.clone(),
+        checked_block: builder.checked_block.clone(),
         checked_local_types: builder.checked_local_types.clone(),
         initializing_decorator: builder.initializing_decorator.clone(),
         cached_decorator: builder.cached_decorator,
@@ -901,7 +861,10 @@ pub fn lower_generator_expression(
     }
     let item_local = first_clause_item(body)?;
     let name = generator_step_name(builder);
-    let mut evaluated = generator_source_value(builder, source, span)?;
+    let mut evaluated = match crate::static_generator_loans::source(builder, source, target.local, span)? {
+        Some(source) => source,
+        None => generator_source_value(builder, source, span)?,
+    };
     if builder.consuming_closure_frame && !matches!(value_type(builder, &evaluated)?, PlanType::ZipIterator(..)) {
         return Err("unsupported Body IR consuming closure generator source outside canonical zip".into());
     }
@@ -927,6 +890,8 @@ pub fn lower_generator_expression(
         capture_types.push(ty);
     }
     let bindings: Vec<i64> = body.capture_locals.iter().map(|local| i64::from(local.0)).collect();
+    crate::static_generator_loans::bind_item(builder, item_local, &first)?;
+    crate::static_generator_loans::yielded_item(builder, &target, body, item_local, &first)?;
     let item = checked_step_item(builder, item_local, &first)?;
     let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
         return Err("unsupported Body IR generator expression body shape".into());
@@ -945,6 +910,7 @@ pub fn lower_generator_expression(
     drop_owned(builder, target.local, span);
     let callable = step_callable(builder, &name, item, result, &capture_types, operands, span);
     let local = target.local;
+    crate::static_generator_loans::retain_result(builder, &first, &target);
     construct_chain(builder, first, callable, target, span)?;
     builder.owned.push(local);
     Ok(())
@@ -985,12 +951,11 @@ pub(crate) fn step_callable(
     if captures.is_empty() {
         return GeneratorStepInput {
             item,
-            captures: false,
             operand: step_pointer(builder, name, signature, span),
         };
     }
     let constructor_name = format!("{name}_new");
-    let constructor = closure_constructor(
+    let mut constructor = closure_constructor(
         &constructor_name,
         name,
         captures,
@@ -1001,8 +966,10 @@ pub(crate) fn step_callable(
         false,
         false,
     );
+    crate::static_generator_loans::retain_step_lifetimes(&mut constructor);
+    let environment_type = constructor.return_type.clone();
     synthesize(builder, constructor);
-    let environment = temporary(builder, PlanType::Closure(signature), span);
+    let environment = temporary(builder, environment_type, span);
     terminate_call(
         builder,
         CalleeKind::Planned(constructor_name),
@@ -1013,7 +980,6 @@ pub(crate) fn step_callable(
     builder.owned.push(environment.local);
     GeneratorStepInput {
         item,
-        captures: true,
         operand: read_place(environment, true, span),
     }
 }
@@ -1049,10 +1015,12 @@ fn lift_generator_step(
     let mut bindings = step.capture_locals;
     bindings.push(step.item_local);
     let mut lifted = lifted_frame(builder, step.name, arguments.iter(), step.result.clone(), span);
+    lay_out_cursors(&mut lifted, &block.stmts)?;
     lifted.step_element = Some(generator_element(&leaf, depth));
     lifted.step_clauses = later_clauses(block);
     bind_step_arguments(&mut lifted, &arguments, &bindings, capture_count, span)?;
     lifted.step_bindings = bindings;
+    crate::static_loop_loans::prepare(module, &mut lifted, block)?;
     let parameters = argument_parameters(&arguments, span);
     for (index, statement) in block.stmts.iter().enumerate().skip(1) {
         lower_statement(module, &mut lifted, statement, index)?;
@@ -1069,14 +1037,16 @@ fn lift_generator_step(
         synthesize(builder, function);
     }
     adopt_lifted(builder, &mut lifted);
-    Ok(Function::new(
+    let mut function = Function::new(
         step.name.to_owned(),
         parameters,
         step.result,
         lifted.locals,
         lifted.blocks,
         span.clone(),
-    ))
+    );
+    crate::static_generator_loans::retain_step_lifetimes(&mut function);
+    Ok(function)
 }
 
 /// Find the step's later clause that polls this iterator local, or -1 outside a step or for any other local.
@@ -1108,14 +1078,26 @@ pub fn lower_later_clause(
         return Err("unsupported Body IR generator expression later for clause poll".into());
     }
     let name = generator_step_name(builder);
-    let first = clause_source(builder, source + 1 + builder.local_offset, span)?;
+    let source_local = match &source {
+        SourceOperand::Place(read) => read.place.local_id().map(|local| i64::from(local.0)),
+        _ => None,
+    };
+    let first = match crate::static_generator_loans::source(builder, &source, iterator, span)? {
+        Some(source) => source,
+        None => clause_source(
+            builder,
+            source_local.ok_or("checked generator clause has no source local")? + 1 + builder.local_offset,
+            span,
+        )?,
+    };
+    crate::static_generator_loans::bind_item(builder, item_local, &first)?;
     let item = checked_step_item(builder, item_local, &first)?;
     let mut environment: Vec<i64> = Vec::new();
     let mut types = Vec::new();
     let mut operands = Vec::new();
     let bound: Vec<i64> = builder.step_bindings.iter().chain(&assigned).copied().collect();
     for local in bound {
-        if local != iterator && local != source && !environment.contains(&local) {
+        if local != iterator && Some(local) != source_local && !environment.contains(&local) {
             let (operand, carrier) = environment_operand(builder, local + 1 + builder.local_offset, span)?;
             environment.push(local);
             types.push(carrier);
@@ -1184,37 +1166,16 @@ fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> R
     let place = plan_place(slot, span);
     let ty = builder.locals[table_position(slot)].ty.clone();
     if !step_capture_type(&ty) {
-        return Err(
-            "unsupported Body IR generator expression clause environment outside scalars, owned text and lists".into(),
-        );
+        return Err("unsupported Body IR generator expression clause environment without an owned snapshot".into());
     }
-    match &ty {
-        PlanType::ZipIterator(..) => return Ok((clone_zip(builder, place, span)?, ty)),
-        PlanType::Closure(_) => return Ok((target_read(builder, place, OwnershipFact::Clone, span)?, ty)),
-        _ => {}
-    }
-    if ty == PlanType::String {
-        let text = clone_text(builder, place, span)?;
-        builder.owned.push(text.local);
-        return Ok((read_place(text, true, span), ty));
-    }
-    let Some((leaf, depth)) = list_shape(&ty) else {
-        return Ok((read_place(place, false, span), ty));
+    let operand = if matches!(ty, PlanType::ZipIterator(..)) {
+        clone_zip(builder, place, span)?
+    } else if crate::closures::owned_capture(&ty) {
+        target_read(builder, place, OwnershipFact::Clone, span)?
+    } else {
+        read_place(place, false, span)
     };
-    let reference = list_borrow(builder, place, false, span)?;
-    let copy = temporary(builder, ty.clone(), span);
-    list_call(
-        builder,
-        "clone_list",
-        list_element(&leaf, depth),
-        vec![PlanType::ListRef(leaf, depth)],
-        ty.clone(),
-        vec![reference],
-        copy.clone(),
-        span,
-    )?;
-    builder.owned.push(copy.local);
-    Ok((read_place(copy, true, span), ty))
+    Ok((operand, ty))
 }
 
 /// Move each step argument into the Body IR local the deferred body reads; an owned one is the step's to drop.
@@ -1242,6 +1203,8 @@ fn bind_step_arguments(
         // A tuple item holding text, such as an `enumerate` pair over strings, is owned like text.
         let owned = *argument == PlanType::String
             || is_owned_list(argument)
+            || crate::collections::is_owned_collection(argument)
+            || crate::statements::is_nominal_type(argument)
             || tuple_has_owners(argument)
             || matches!(argument, PlanType::ZipIterator(..) | PlanType::Closure(_));
         let value = read_place(plan_place(plan_index(index) + 1, span), owned, span);

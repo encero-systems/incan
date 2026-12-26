@@ -1,0 +1,16 @@
+# behavior: Anonymous unions refuse decimal formats that share one erased native carrier
+# expect-diagnostic: INCAN-T0001
+
+"""Use a named enum when distinct decimal formats require distinct alternatives."""
+
+
+def keep(value: decimal[5, 2] | decimal[8, 3]) -> None:
+    pass
+
+
+def keep_lists(value: list[decimal[5, 2]] | list[decimal[8, 3]]) -> None:
+    pass
+
+
+def keep_tuples(value: tuple[decimal[5, 2], int] | tuple[decimal[8, 3], int]) -> None:
+    pass
