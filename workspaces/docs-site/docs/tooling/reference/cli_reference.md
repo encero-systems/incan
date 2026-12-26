@@ -723,8 +723,35 @@ These variables select parts of the same records. Each variable that is set prod
 
 A requested trace that cannot be written produces one `incan: trace incomplete: REASON` warning on stderr after command or program output. Write, text-bound, record-bound and invalid-span failures are reported without changing the command's exit status. A program terminated by a signal while Oven waits to report a failed trace returns the shell status `128 + signal`.
 
+## Text encoding of output
+
+The commands, and `println` in a program, write UTF-8 to a file or a pipe on every host. A Windows console shows the text whole whatever its code page is.
+
+Windows PowerShell 5.1 decodes the output of every native program with the console's code page, so a letter outside ASCII is changed by `|` and by `>`: at code page 437, `größe` becomes `gr├╢├ƒe` in the file that `Out-File` writes. Set UTF-8 first to keep it:
+
+```powershell
+[Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+```
+
+`cmd` hands the bytes on as they are. PowerShell 7 decodes a pipe between its commands in the same way. <!-- known from its documentation, not run: PowerShell 7 -->
+
+## Standard input of a program
+
+A program reads the bytes of a file or a pipe as they are, on every host. A line that ends in CRLF keeps the carriage return, so strip a line before comparing it. A byte-order mark at the start stays as the first character, `U+FEFF`. Text that is not UTF-8 ends the read with an error. On Windows a console delivers typed and pasted letters whole at any code page, and Ctrl+Z at the start of a line followed by Enter ends the input, as Ctrl+D does on Linux and macOS. <!-- not run: Linux, macOS --> Windows PowerShell 5.1 replaces letters outside ASCII with `?` when it pipes text into a program, unless `$OutputEncoding` is set as [above](#text-encoding-of-output).
+
 ## Exit codes
 
 `0` indicates success, including help. Unknown commands, unknown options and commands given to the other name exit `2`; the error is followed by ``Run `oven --help` for usage.`` or ``Run `incan --help` for usage.``, naming the invoked command. Invalid unit-command syntax also exits `2`. Other argument-value refusals, preparation and compilation failures return nonzero. `run` returns the program's status. `test` returns nonzero when any collected test fails.
 
 `3` is a decision-required outcome: [storage admission](#storage-admission) refused a write, and the command stopped before writing it without removing stored content to make room. It is distinct from success and from failure; under `--format json` its document is printed on stdout.
+
+Windows keeps all 32 bits of a program's exit code: `256` stays `256`, and `-1` reads as `4294967295` or `-1`, depending on the reader. Linux and macOS keep the lowest 8 bits, so `256` reads as `0`. <!-- not run: Linux, macOS --> Use codes from `0` to `125` for the same result on every host. A panic exits `101`. `oven run` and `incan run` report `1` for a program's code outside `0` to `255`. Windows has no signals; a program that did not end by itself has one of these codes when it is started directly:
+
+| Windows exit code | Meaning |
+| --- | --- |
+| `0xC000013A` | Ended by Ctrl+C or Ctrl+Break. |
+| `0xC0000005` | Invalid memory access. |
+| `0xC00000FD` | Stack overflow. |
+| `0xC0000409` | Aborted. |
+| `0xE0494E43` | Ended by Incan, for example at a time limit. |
+| `1` | Ended by Task Manager or `taskkill`, or an ordinary failure of the program: the code does not tell them apart. |
