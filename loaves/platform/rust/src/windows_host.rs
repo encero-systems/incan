@@ -6,7 +6,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod exact_poll;
 
 /// Create a process whose first thread waits to be resumed.
 const CREATE_SUSPENDED: u32 = 0x4;
@@ -28,6 +30,8 @@ const POLL_READABLE: i16 = 0x300;
 const ERROR_ACCESS_DENIED: i32 = 5;
 /// `POLLWRNORM`: what `POLLOUT` means to `WSAPoll`.
 const POLL_WRITABLE: i16 = 0x10;
+/// `WSAEINTR`: another thread ended every request on the socket.
+const INTERRUPTED: i32 = 10004;
 /// Winsock 2.2, the version every supported Windows has.
 const WINSOCK_VERSION: u16 = 0x202;
 
@@ -357,7 +361,8 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
 /// Wait until one of the sockets `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms`
 /// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
 /// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
-/// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`.
+/// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`. The time
+/// ends within about a millisecond, never early.
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     start_winsock()?;
     // `WSAPoll` reports an ignored entry as an invalid one, so closed descriptors are left out.
@@ -380,7 +385,20 @@ pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
         std::thread::sleep(Duration::from_millis(milliseconds));
         return Ok(false);
     }
-    poll(&mut polled, timeout_ms)
+    let started = Instant::now();
+    loop {
+        let passed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let rest = if timeout_ms < 0 {
+            -1
+        } else {
+            timeout_ms.saturating_sub(passed).max(0)
+        };
+        match poll(&mut polled, rest) {
+            // Another thread ended what this process had waiting on a socket, to shut one direction down.
+            Err(error) if error.raw_os_error() == Some(INTERRUPTED) => {}
+            result => return result,
+        }
+    }
 }
 
 /// Wait on one socket until it can be read or written, has hung up or failed, or `timeout_ms` passes.
@@ -396,8 +414,18 @@ pub(crate) fn poll_socket(socket: usize, writing: bool, timeout_ms: i64) -> io::
     )
 }
 
-/// Wait on the sockets of `polled`, which names at least one; a negative timeout waits without bound.
+/// Wait on the sockets of `polled`, which names at least one; a negative timeout waits without bound. A time ends when
+/// it has passed, not at the next clock tick.
 fn poll(polled: &mut [PollSocket], timeout_ms: i64) -> io::Result<bool> {
+    match u64::try_from(timeout_ms) {
+        Ok(milliseconds @ 1..) => exact_poll::poll_for(polled, Duration::from_millis(milliseconds)),
+        _ => system_poll(polled, timeout_ms),
+    }
+}
+
+/// Ask `WSAPoll` about the sockets of `polled`. A negative timeout waits without bound, and another one ends at a tick
+/// of the system's clock, some milliseconds early or late.
+fn system_poll(polled: &mut [PollSocket], timeout_ms: i64) -> io::Result<bool> {
     let timeout = i32::try_from(timeout_ms.max(-1)).unwrap_or(i32::MAX);
     let count = u32::try_from(polled.len()).map_err(|_| io::Error::other("too many sockets to wait on"))?;
     // SAFETY: `polled` holds `count` initialized records that live for the call; it writes only their `returned`.
@@ -437,7 +465,7 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Windows has no open-file limit: both limits read as equal and unlimited, and none can be set.
     #[test]
@@ -533,10 +561,79 @@ mod tests {
     #[test]
     fn a_wait_on_nothing_lasts_its_time() -> io::Result<()> {
         for none in [&[][..], &[-1]] {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             assert!(!wait_readable(none, 60)?);
             assert!(started.elapsed() >= Duration::from_millis(60));
         }
         Ok(())
+    }
+
+    /// A wait on a silent socket ends when its time has passed: never earlier, and not at the next clock tick, which is
+    /// up to 16 milliseconds away.
+    #[test]
+    fn a_wait_ends_when_its_time_has_passed() -> io::Result<()> {
+        let (near, _far) = LocalStream::pair()?;
+        let read = stream_descriptor(&near);
+        for bound in [1, 5, 20] {
+            let mut lasted = Vec::new();
+            for _ in 0..20 {
+                let started = Instant::now();
+                assert!(!wait_readable(&[read], bound)?);
+                lasted.push(started.elapsed());
+            }
+            lasted.sort();
+            let asked = Duration::from_millis(bound.unsigned_abs());
+            assert!(lasted[0] >= asked, "{bound} ms ended after {:?}", lasted[0]);
+            // The middle one, since a busy computer can hold up any single wait.
+            assert!(
+                lasted[10] < asked + Duration::from_millis(5),
+                "{bound} ms took {:?}",
+                lasted[10]
+            );
+        }
+        Ok(())
+    }
+
+    /// Of several sockets the one with input ends the wait at once, wherever it stands in the list.
+    #[test]
+    fn any_of_the_sockets_ends_a_wait() -> io::Result<()> {
+        let pairs = (0..5).map(|_| LocalStream::pair()).collect::<io::Result<Vec<_>>>()?;
+        let waited: Vec<i64> = pairs.iter().map(|(near, _)| stream_descriptor(near)).collect();
+        for (near, far) in &pairs {
+            std::thread::scope(|threads| {
+                let writer = threads.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    (&*far).write_all(b"a").map(|()| Instant::now())
+                });
+                assert!(wait_readable(&waited, 10_000)?);
+                let woken = Instant::now();
+                let written = writer.join().map_err(|_| io::Error::other("the writer panicked"))??;
+                assert!(woken.saturating_duration_since(written) < Duration::from_secs(1));
+                Ok::<(), io::Error>(())
+            })?;
+            (&*near).read_exact(&mut [0; 1])?;
+        }
+        Ok(())
+    }
+
+    /// Shutting down one direction of a socket in another thread neither ends nor fails a wait for its input.
+    #[test]
+    fn an_ended_direction_does_not_disturb_a_wait() -> io::Result<()> {
+        let (near, far) = LocalStream::pair()?;
+        let read = stream_descriptor(&near);
+        std::thread::scope(|threads| {
+            let other = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                near.shutdown(std::net::Shutdown::Write)?;
+                std::thread::sleep(Duration::from_millis(50));
+                (&far).write_all(b"a")
+            });
+            let started = Instant::now();
+            assert!(wait_readable(&[read], 10_000)?);
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            other
+                .join()
+                .map_err(|_| io::Error::other("the other thread panicked"))?
+        })
     }
 }
