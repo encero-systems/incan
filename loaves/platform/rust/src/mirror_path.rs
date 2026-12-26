@@ -10,7 +10,8 @@ use std::path::{Component, Path, PathBuf};
 /// case, and `\\server\share\a` at `UNC/server/share/a`; the verbatim forms of both lie where their plain forms do.
 ///
 /// The result only ever leads down from the root it is joined to. A relative path, a Windows device path, `..`, the
-/// Unix root itself and a Windows name that holds `/` or `:` are refused: such a name could stand for another path.
+/// Unix root itself and a Windows name that holds `/` or `:` or ends in a dot or a space are refused: such a name could
+/// stand for another path.
 pub fn mirror_relative(path: &Path) -> io::Result<PathBuf> {
     let mut components = path.components();
     let mut names = host::root(&mut components).ok_or_else(|| refused(path))?;
@@ -78,11 +79,12 @@ mod host {
         }
     }
 
-    /// Whether a name is only a name: not empty, no step up or in place, and nothing that starts another path or
-    /// separates two names.
+    /// Whether a name is only a name: not empty, no step up or in place, nothing that starts another path or separates
+    /// two names, and no final dot or space, which Windows drops from a path that is not verbatim.
     pub(super) fn plain(name: &OsStr) -> bool {
         let bytes = name.as_encoded_bytes();
-        !matches!(bytes, b"" | b"." | b"..") && !bytes.iter().any(|byte| matches!(byte, b'/' | b'\\' | b':'))
+        !matches!(bytes.last(), None | Some(b'.' | b' '))
+            && !bytes.iter().any(|byte| matches!(byte, b'/' | b'\\' | b':'))
     }
 }
 
@@ -157,6 +159,14 @@ mod tests {
             r"\\server",
             r"\\server\",
             r"\\?\UNC\server",
+            // Windows drops a final dot or space from a plain path, so each of these would lie at another file's
+            // place.
+            r"\\?\C:\a\b.",
+            r"\\?\C:\a\b ",
+            r"\\?\C:\a\.. ",
+            r"\\?\C:\a\...",
+            r"C:\a\b.",
+            r"C:\a.\b",
         ] {
             assert_eq!(place(path)?, None, "{path}");
         }
