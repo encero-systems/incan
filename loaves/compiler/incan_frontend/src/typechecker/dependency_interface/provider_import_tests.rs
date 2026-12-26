@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::typechecker::TypeChecker;
 use crate::typechecker::diagnostic_types_tests::published_prelude::published_prelude;
 
+/// Lex and parse `source`; refuses it with the lexer's or the parser's errors.
 fn parse(source: &str) -> Result<crate::ast::Program, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)

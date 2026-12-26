@@ -104,7 +104,9 @@ pub def quarantine_record(view: Snapshot, key: str, codec_damage: bool = false) 
             sync_file(target)?
             sync_directory(target.parent())?
             sync_directory(view.root)?
-            sync_durable(target)?
+            # The durable flush goes through the folder that names the copy: a copy of a sealed segment is read-only,
+            # and Windows opens no handle that may flush a read-only file.
+            sync_durable(target.parent())?
     return Ok(None)
 
 
@@ -141,7 +143,8 @@ def quarantine_ordered_payload(root: Path, digest: str) -> Result[None, StoreErr
     sync_directory(source.parent())?
     sync_directory(target.parent())?
     sync_directory(root)?
-    sync_durable(target)?
+    # A rename changes folders only. The payload is read-only, and Windows opens no handle that may flush it.
+    sync_durable(target.parent())?
     return Ok(None)
 
 

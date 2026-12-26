@@ -12,6 +12,7 @@ use super::{
     UnitKind, UnitLoaf, UnitNativeCrate,
 };
 
+/// The stored path strings as paths, in their order.
 fn paths(values: Vec<String>) -> Vec<PathBuf> {
     values.into_iter().map(PathBuf::from).collect()
 }
@@ -98,6 +99,7 @@ impl UnitDescription {
 }
 
 impl UnitLoaf {
+    /// The Loaf a unit record names, taking the record's fields.
     fn taken(record: UnitLoafRecord) -> Self {
         Self {
             key: record.key,
@@ -112,6 +114,7 @@ impl UnitLoaf {
 }
 
 impl UnitClove {
+    /// The C library (clove) a unit record names, with its include paths and configurations taken from the record.
     fn taken(record: UnitCloveRecord) -> Self {
         Self {
             name: record.name,
@@ -136,6 +139,7 @@ impl UnitClove {
 }
 
 impl UnitCAbiTarget {
+    /// The C ABI target a unit record names; refuses an API level outside `u32`.
     fn taken(record: UnitTargetRecord) -> Result<Self, String> {
         Ok(Self {
             target: record.target,
@@ -151,6 +155,7 @@ impl UnitCAbiTarget {
     }
 }
 
+/// The toolchain or SDK capability a unit record requires, with its version.
 fn capability(record: UnitCapabilityRecord) -> UnitCapabilityRequirement {
     UnitCapabilityRequirement {
         capability: record.capability,

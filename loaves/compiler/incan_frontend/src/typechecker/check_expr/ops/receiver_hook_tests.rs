@@ -42,6 +42,7 @@ const USES: [(&str, &str, &str); 10] = [
     ("_ = frozen()", "'frozen(...)'", "__call__"),
 ];
 
+/// The errors of a module that declares the hooks with `receiver` and a `main` whose body is `body`.
 fn errors_of(receiver: &str, body: &str) -> Result<Vec<CompileError>, Box<dyn std::error::Error>> {
     source_errors(&format!("{}def main() -> None:\n{body}", hooks(receiver)), false)
 }

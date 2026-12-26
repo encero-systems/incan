@@ -5,6 +5,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTarge
 use super::{CallableReceiver, SlotCall, SlotSupply, StoredCallableContracts, StoredCallableEvidence};
 use crate::ast::Span;
 
+/// The identity of the function `name` declared in `module`.
 fn declared(module: &str, name: &str) -> CanonicalSymbolId {
     CanonicalSymbolId::module_declaration(
         vec![module.to_owned()],
@@ -14,6 +15,7 @@ fn declared(module: &str, name: &str) -> CanonicalSymbolId {
     )
 }
 
+/// A call of `button.on_click` from `caller` at `at`, through `root`, reaching it mutably when `mutable_reach` is set.
 fn call(caller: CanonicalSymbolId, mutable_reach: bool, root: &str, at: usize) -> SlotCall {
     SlotCall {
         slot: declared("button", "on_click"),

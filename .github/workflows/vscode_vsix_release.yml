@@ -7,8 +7,32 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Test the extension (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: workspaces/ide/vscode
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+      - name: Install dependencies
+        run: npm ci
+      - name: Compile and test the extension
+        run: npm test
+
   build-and-upload:
     name: Build VSIX and Upload Release Asset
+    needs: test
     runs-on: ubuntu-24.04
     defaults:
       run:

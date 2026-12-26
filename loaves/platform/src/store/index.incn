@@ -1018,12 +1018,17 @@ def unmeasured(path: Path, error: StoreIoError) -> IndexError:
 pub def unreadable_kind(path: Path) -> StoreFailure:
     """
     The kind of a failure to open, map or read a file the store names: a segment, an index pack or page file, or a
-    manifest. One that is gone is damage, `integrity`, which its owner repairs. One that is there but cannot be opened,
-    mapped or read, as when the host's address space runs out, is `io`, and the records it holds stay intact.
+    manifest. One whose metadata read finds it gone is damage, `integrity`, which its owner repairs. One that is there
+    but cannot be opened, mapped or read, as when the host's address space runs out, is `io`, and the records it holds
+    stay intact; so is one whose metadata cannot be read for another cause, such as a link that names itself, which an
+    existence probe would report as gone.
     """
-    if path.exists():
-        return StoreFailure.Io
-    return StoreFailure.Integrity
+    match path.store_stat():
+        Ok(_) => return StoreFailure.Io
+        Err(error) =>
+            if error.missing:
+                return StoreFailure.Integrity
+            return StoreFailure.Io
 
 
 # ---- Writes ----

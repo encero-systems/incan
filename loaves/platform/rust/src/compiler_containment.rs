@@ -30,6 +30,7 @@ mod job_pipe {
     pub(super) struct ChildJobPipe;
 
     impl JobPipe {
+        /// What a child needs from the job pipe: nothing, on this host.
         pub(super) fn child(&self) -> ChildJobPipe {
             ChildJobPipe
         }

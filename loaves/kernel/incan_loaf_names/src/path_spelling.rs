@@ -645,6 +645,7 @@ mod windows_tests {
     }
 
     impl Scratch {
+        /// A new scratch folder for `name` in the temporary directory, with its plain and verbatim spellings.
         fn new(name: &str) -> io::Result<Self> {
             let plain =
                 physical(&std::env::temp_dir())?.join(format!("incan-path-spelling-{name}-{}", std::process::id()));

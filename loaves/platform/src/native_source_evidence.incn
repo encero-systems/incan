@@ -6,8 +6,11 @@ from std.json import JsonError, JsonValue
 
 
 pub def relative_source_binding(path: str) -> str:
-    """Bind a project-relative source path independently of where the project was checked out."""
-    return path.replace("/", "::")
+    """
+    Bind a project-relative source path independently of where the project was checked out, and of the host: `/` and
+    `\\` both separate components, so a Windows place binds as the same place spelled with `/` does.
+    """
+    return path.replace("\\", "/").replace("/", "::")
 
 
 # The input proofs of an installed producer, in order of preference.
@@ -16,10 +19,13 @@ const SOURCES_PART: str = "sources "
 
 
 pub def dependency_inputs(text: str) -> Result[tuple[list[str], list[str]], str]:
-    """Read rustc's first dependency rule and tracked environment names, never its recorded values."""
+    """
+    Read rustc's first dependency rule and tracked environment names, never its recorded values. Lines may end in
+    CRLF, as rustc writes them on Windows; a backslash before a line end continues the line.
+    """
     mut paths: list[str] = []
     mut variables: list[str] = []
-    for line in text.replace("\\\n", "").split("\n"):
+    for line in text.replace("\r\n", "\n").replace("\\\n", "").split("\n"):
         if len(paths) == 0 and ": " in line and not line.startswith("#"):
             paths = dependency_paths(": ".join(line.split(": ")[1:]))?
         if line.startswith("# env-dep:"):
@@ -30,24 +36,31 @@ pub def dependency_inputs(text: str) -> Result[tuple[list[str], list[str]], str]
 
 
 def dependency_paths(text: str) -> Result[list[str], str]:
-    """Decode make-style escaped spaces and backslashes; malformed evidence triggers compilation."""
+    """
+    Split rustc's dependency list at unescaped spaces and tabs. rustc escapes only a space in a path, as `\\ `; every
+    other backslash is part of the path, as in `C:\\src\\lib.rs`. Malformed evidence triggers compilation.
+    """
     mut paths: list[str] = []
     mut path = ""
-    mut escaped = false
+    mut pending = false
     for character in text:
-        if escaped:
+        if pending and character == " ":
             path += character
-            escaped = false
-        elif character == "\\":
-            escaped = true
+            pending = false
+            continue
+        if pending:
+            path += "\\"
+            pending = false
+        if character == "\\":
+            pending = true
         elif character in " \t":
             if path != "":
                 paths.append(path)
                 path = ""
         else:
             path += character
-    if escaped:
-        return Err("Rust dependency evidence ends with an escape")
+    if pending:
+        path += "\\"
     if path != "":
         paths.append(path)
     return Ok(paths)

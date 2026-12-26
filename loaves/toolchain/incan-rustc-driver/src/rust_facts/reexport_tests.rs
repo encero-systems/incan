@@ -57,6 +57,7 @@ struct Sets {
     facade: PathBuf,
 }
 
+/// Write the owner crate's fact set and the facade's, which links the owner's library, under `directory`.
 fn sets(directory: &Path) -> TestResult<Sets> {
     let sysroot = crate::identity::loaded_test_sysroot()?;
     let rlib = compile(&sysroot, &directory.join("owner-rlib"), "numbers_owner", NUMBERS, &[])?;

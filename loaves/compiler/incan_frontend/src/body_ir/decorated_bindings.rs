@@ -556,6 +556,7 @@ struct FrameMarks {
 }
 
 impl FrameMarks {
+    /// The builder's current counts of locals, scopes and `statements`, and its next local and scope numbers.
     fn of(builder: &BodyBuilder<'_, '_>, statements: &[bir::Statement]) -> Self {
         Self {
             locals: builder.locals.len(),

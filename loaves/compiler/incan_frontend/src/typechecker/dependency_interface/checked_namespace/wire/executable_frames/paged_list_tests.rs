@@ -34,6 +34,7 @@ struct Written {
     pages: HashMap<String, ItemBytes>,
 }
 
+/// Write `entries` as a positional list, keeping its directory cell and each written page by its digest.
 fn write(entries: Vec<Cell>) -> Result<Written, String> {
     let mut items = Vec::new();
     let root = PageWriter::new(SOURCE, &mut items).positional(BINARY_PAGES, entries)?;
@@ -45,6 +46,7 @@ fn write(entries: Vec<Cell>) -> Result<Written, String> {
 }
 
 impl Written {
+    /// A page supply that counts each demand in `demands` and refuses a page that was not written.
     fn supply(&self, demands: &AtomicUsize) -> impl FnMut(&[ExecutableItemAddress]) -> Result<Vec<ItemBytes>, String> {
         move |addresses| {
             demands.fetch_add(1, Ordering::Relaxed);
@@ -60,6 +62,7 @@ impl Written {
         }
     }
 
+    /// The digests of the written pages.
     fn digests(&self) -> BTreeSet<&String> {
         self.pages.keys().collect()
     }

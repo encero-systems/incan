@@ -253,6 +253,7 @@ fn optional_identity(row: &Cell) -> Result<Option<Vec<u8>>, String> {
         .map(encode_checked_declaration_bytes))
 }
 
+/// Decode a stored declaration identity; refuses bytes that are not one.
 fn decode(bytes: &[u8]) -> Result<CanonicalSymbolId, String> {
     decode_checked_declaration_bytes(bytes).map_err(|error| error.to_string())
 }
@@ -311,6 +312,7 @@ impl TypedRoster {
         Self::new(Backing::Bytes(bytes.to_vec()), source, items)
     }
 
+    /// A roster over `backing` whose pages, scopes, entries and defaults are read when first asked for.
     fn new(backing: Backing, source: &str, items: RosterItems) -> Self {
         Self {
             backing,

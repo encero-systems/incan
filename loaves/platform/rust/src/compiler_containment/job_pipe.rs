@@ -86,6 +86,7 @@ struct CallerVariable<'a> {
 }
 
 impl<'a> CallerVariable<'a> {
+    /// Keep the caller's `CARGO_MAKEFLAGS` of `command`, set or not, to put back when the guard drops.
     fn hold(command: &'a mut Command) -> Self {
         let value = command
             .get_envs()
@@ -168,6 +169,7 @@ impl<'a> TakenJobs<'a> {
         Ok(taken)
     }
 
+    /// The number of tokens taken.
     fn count(&self) -> u32 {
         self.tokens.len() as u32
     }
@@ -225,6 +227,8 @@ pub(super) struct JobPipe {
 }
 
 impl JobPipe {
+    /// Reserve the pipe's two descriptor numbers by opening the null device twice, for `extra` jobs; refuses numbers a
+    /// standard stream would take.
     fn reserve(extra: u32) -> io::Result<Self> {
         let read = File::open("/dev/null")?;
         let write = File::open("/dev/null")?;
@@ -243,6 +247,7 @@ impl JobPipe {
         format!("-j{} --jobserver-auth={read},{write}", self.extra + 1)
     }
 
+    /// The two numbers and the extra jobs, capped at `MOST_EXTRA_JOBS`, that the child creates its pipe with.
     pub(super) fn child(&self) -> ChildJobPipe {
         ChildJobPipe {
             read: self.read.as_raw_fd(),

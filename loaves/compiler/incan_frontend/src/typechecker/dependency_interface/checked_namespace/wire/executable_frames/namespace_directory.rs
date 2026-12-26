@@ -1019,6 +1019,7 @@ impl NamespaceItems {
         self.items.values().map(|bytes| bytes.len()).sum()
     }
 
+    /// The stored bytes of the item at `address`; refuses an address this supply does not hold.
     fn item(&self, address: &ExecutableItemAddress) -> Result<ItemBytes, String> {
         self.items
             .get(&address.digest)

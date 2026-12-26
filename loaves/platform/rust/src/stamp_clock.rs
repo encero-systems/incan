@@ -40,6 +40,7 @@ mod host {
     #[cfg(not(target_os = "linux"))]
     const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
 
+    /// The stamp clock's time as seconds and nanoseconds, or none when the clock cannot be read.
     pub(super) fn now() -> Option<(i64, i64)> {
         let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: `now` is a valid, writable `timespec` for the whole call.
@@ -59,9 +60,12 @@ mod host {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// Write the current system time, as file times are stamped from it, into `time`.
         fn GetSystemTimeAsFileTime(time: *mut FileTime);
     }
 
+    /// The system time as `GetSystemTimeAsFileTime` gives it, in seconds and nanoseconds since the Unix epoch, or none
+    /// when it does not fit.
     pub(super) fn now() -> Option<(i64, i64)> {
         let mut time = FileTime::default();
         // SAFETY: the call writes one structure of the declared type.

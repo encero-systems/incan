@@ -24,6 +24,7 @@ and only the payloads a full marking under the same codec would unlink.
 from std.primitives.crumb.values import IntegerValue, Value
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
+from loaf.path_components import place_below
 from loaf.store import Snapshot
 from loaf.store.collection_names import CollectionNames
 from loaf.store.files import StoreError, io_failure, place_barriered, read_text
@@ -254,9 +255,9 @@ pub def record_mark(
     mut charge = 0
     mut cursor = kept.cursor()?
     while let Some(value) = cursor.next()?:
-        if not value.startswith(root.value + "/"):
-            return work.release(charge)
-        name = value[len(root.value) + 1:]
+        name = match place_below(value, root.value):
+            Some(place) => place
+            None => return work.release(charge)
         stamp = match root.joinpath(name).store_file_generation():
             Ok(Some(found)) => found
             _ => return work.release(charge)

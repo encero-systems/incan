@@ -2,7 +2,7 @@
 
 from rust::std::process import id
 from rust::std::string import String as RustString
-from loaf.resident_processes import linux_process_row, process_rows
+from loaf.resident_processes import ENGINE_ROLE, linux_process_row, process_rows, resident_within
 
 
 pub def test_a_proc_entry_gives_its_arguments_joined_by_spaces() -> Result[None, str]:
@@ -26,4 +26,18 @@ pub def test_the_census_names_this_process() -> Result[None, str]:
     pid = str(int(id()))
     rows = [row for row in process_rows()? if row.pid == pid]
     assert len(rows) == 1 and rows[0].command != "", f"the census gave {len(rows)} rows for this process"
+    return Ok(None)
+
+
+pub def test_a_resident_belongs_to_a_root_by_whole_components() -> Result[None, str]:
+    """
+    An engine whose Bakery is the root or lies below it belongs to the root, also when the root is written with a
+    trailing separator; an engine of a sibling that shares the root's spelling as a prefix does not.
+    """
+    engine = "oven" + ENGINE_ROLE + "/x/home/bakery a b c d e"
+    assert resident_within(engine, "/x/home")
+    assert resident_within(engine, "/x/home/")
+    assert resident_within(engine, "/x/home/bakery")
+    assert not resident_within(engine, "/x/hom")
+    assert not resident_within("oven" + ENGINE_ROLE + "/x/home2/bakery a b c d e", "/x/home")
     return Ok(None)

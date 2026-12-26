@@ -45,7 +45,7 @@ pub def test_an_old_route_lock_in_another_process_keeps_a_reader_lease_live() ->
     _ = child.kill()
     _ = child.wait().map_err((error) => str(error))?
     match live?:
-        ReaderStatus.Live => ()
+        ReaderStatus.Live => pass
         _ => return Err("the standard methods locked an entry that another process holds through flock")
     match store_io_result(probe_reader(snapshot))?:
         ReaderStatus.Ended(guard) => drop(guard)

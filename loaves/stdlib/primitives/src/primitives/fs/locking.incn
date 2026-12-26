@@ -1,4 +1,10 @@
-"""OS-backed advisory file locks with owned release guards."""
+"""
+OS-backed file locks with owned release guards, held on a stable sibling entry and never on the protected file.
+
+Unix locks are advisory. Windows locks are mandatory: while a lock is held, another handle cannot read the locked
+sibling entry (error 33). The protected file is never locked, so on every host it stays readable and writable by
+every process, and the locks coordinate cooperative processes only.
+"""
 
 from rust::std::fs import File as RustFile, OpenOptions, TryLockError
 from rust::std::io import ErrorKind

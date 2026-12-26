@@ -1,51 +1,43 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
-export type BinaryResolutionSource = 'setting' | 'workspace' | 'companion' | 'path';
+export type BinaryResolutionSource = 'setting' | 'home' | 'companion' | 'path';
 
 export interface BinaryResolution {
     name: string;
     command: string;
     source: BinaryResolutionSource;
     settingKey?: string;
-    workspaceFolder?: string;
     exists?: boolean;
     executable?: boolean;
     symlinkTarget?: string;
     warnings: string[];
 }
 
-export interface WorkspaceBinary {
-    path: string;
-    folder: string;
-}
-
 export interface ResolveBinaryOptions {
     binaryName: string;
     settingKey: string;
     configuredPath: string;
-    workspaceFolders: string[];
     pathEnv?: string;
 }
 
-export function findWorkspaceBinary(binaryName: string, workspaceFolders: readonly string[]): WorkspaceBinary | undefined {
-    const candidates = [
-        path.join('target', 'debug', binaryName),
-        path.join('target', 'release', binaryName),
-    ];
+/**
+ * The file name of a program on this host: `NAME.exe` on Windows, `NAME` elsewhere. The toolchain ships executables,
+ * never command scripts, and Node starts a `.cmd` or `.bat` file only through a shell, so no other suffix is a program.
+ */
+export function programFileName(name: string): string {
+    return process.platform === 'win32' ? `${name}.exe` : name;
+}
 
-    for (const folder of workspaceFolders) {
-        for (const rel of candidates) {
-            const abs = path.join(folder, rel);
-            if (fs.existsSync(abs)) {
-                return {
-                    path: abs,
-                    folder,
-                };
-            }
-        }
-    }
-    return undefined;
+/**
+ * The compiler in the installed home: `bin/incan` below `INCAN_HOME`, or below `~/.incan` when it is unset, as the
+ * installer places it. Undefined when that file is not an executable.
+ */
+export function findHomeBinary(binaryName: string): string | undefined {
+    const home = process.env.INCAN_HOME || path.join(os.homedir(), '.incan');
+    const candidate = path.join(home, 'bin', programFileName(binaryName));
+    return isExecutableFile(candidate) ? candidate : undefined;
 }
 
 export function pathHasShellSyntax(value: string): boolean {
@@ -80,11 +72,7 @@ export function readSymlinkTarget(value: string): string | undefined {
 }
 
 export function commandCandidates(dir: string, command: string): string[] {
-    if (process.platform !== 'win32') {
-        return [path.join(dir, command)];
-    }
-    const pathExt = process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM';
-    return pathExt.split(';').map(ext => path.join(dir, `${command}${ext}`));
+    return [path.join(dir, programFileName(command))];
 }
 
 export function findOnPath(command: string, pathEnv = process.env.PATH): string | undefined {
@@ -142,8 +130,20 @@ export function enrichPathStatus(resolution: BinaryResolution, pathEnv?: string)
     };
 }
 
+/**
+ * A configured path as the program it names: on Windows a path without an extension that does not exist names the
+ * `.exe` beside it when that file exists. Every other path, and every path on other hosts, is returned unchanged.
+ */
+export function configuredProgram(configuredPath: string): string {
+    if (process.platform !== 'win32' || !configuredPath || path.extname(configuredPath) !== '') {
+        return configuredPath;
+    }
+    const program = programFileName(configuredPath);
+    return !fs.existsSync(configuredPath) && fs.existsSync(program) ? program : configuredPath;
+}
+
 export function resolveBinary(options: ResolveBinaryOptions): BinaryResolution {
-    const configuredPath = options.configuredPath.trim();
+    const configuredPath = configuredProgram(options.configuredPath.trim());
 
     if (configuredPath) {
         const warnings = pathHasShellSyntax(configuredPath)
@@ -177,15 +177,12 @@ export function resolveBinary(options: ResolveBinaryOptions): BinaryResolution {
         }
     }
 
-    const workspaceBinary = options.binaryName === 'incan-lsp'
-        ? undefined
-        : findWorkspaceBinary(options.binaryName, options.workspaceFolders);
-    if (workspaceBinary) {
+    const homeBinary = options.binaryName === 'incan-lsp' ? undefined : findHomeBinary(options.binaryName);
+    if (homeBinary) {
         return enrichPathStatus({
             name: options.binaryName,
-            command: workspaceBinary.path,
-            source: 'workspace',
-            workspaceFolder: workspaceBinary.folder,
+            command: homeBinary,
+            source: 'home',
             warnings: [],
         }, options.pathEnv);
     }
@@ -205,9 +202,6 @@ export function formatResolution(resolution: BinaryResolution): string[] {
     ];
     if (resolution.settingKey) {
         lines.push(`  setting: ${resolution.settingKey}`);
-    }
-    if (resolution.workspaceFolder) {
-        lines.push(`  workspace: ${resolution.workspaceFolder}`);
     }
     lines.push(`  exists: ${resolution.exists ?? 'unknown'}`);
     lines.push(`  executable: ${resolution.executable ?? 'unknown'}`);

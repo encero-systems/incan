@@ -9,6 +9,7 @@ from rust::serde_json import Error as JsonError, to_writer
 from rust::std::vec import Vec
 from rust::serde import Serialize as RustSerialize
 from rust::std::string import String as RustString
+from rust::std::path import Path as RustPath
 from rust::std::process import id
 from rust::std::thread import current
 from rust::std::time import SystemTime, UNIX_EPOCH
@@ -366,8 +367,9 @@ pub def enter_producer(actor: str, family: str, identity: Borrowed[str], detail:
     if directory == "":
         return None
     if let Some(clock) = begin(true):
-        attempt = ProducerAttempt.opened(clock, f"{directory}/engine-producers-{id()}.jsonl",
-            actor, f"{family}\t{identity}\t{detail}")
+        # Joined as a path: a verbatim Windows folder does not accept a `/` after its prefix.
+        destination = RustPath.new(directory).join(f"engine-producers-{id()}.jsonl").to_string_lossy().into_owned()
+        attempt = ProducerAttempt.opened(clock, destination, actor, f"{family}\t{identity}\t{detail}")
         attempt.event("producer_attempt", "entered")
         return Some(attempt)
     return None

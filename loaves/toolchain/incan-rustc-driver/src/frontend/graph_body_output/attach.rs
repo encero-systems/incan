@@ -478,6 +478,7 @@ pub(super) fn item_packs(
     packs.into_iter().map(|(module, (_, items))| (module, items)).collect()
 }
 
+/// Write the item pack of `module` below `output`, creating its folder; writes nothing when there are no items.
 pub(super) fn write_item_pack(output: &std::path::Path, module: &str, items: Vec<Vec<u8>>) -> Result<(), String> {
     if items.is_empty() {
         return Ok(());

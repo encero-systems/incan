@@ -5,6 +5,7 @@ use super::{Profile, Revision};
 const ORIGINAL: &str = "9def685aba639273e3f316a5ea15fbd1c3a8d47407604822fa9d90f7ba2d2a90";
 const STORED_PROTOCOL: &str = "4b2ca040d1847494ca42868060aa0ba72e7aef0ae5293e6c95b979ecd48b4b8f";
 
+/// The lowercase hex spelling of `digest`.
 fn hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

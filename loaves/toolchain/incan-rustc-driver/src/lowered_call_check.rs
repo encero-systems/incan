@@ -145,6 +145,7 @@ impl Refusal {
         }
     }
 
+    /// The refusal's label: how the code reached the Incan-lowered function.
     fn label(&self) -> &'static str {
         match self.reach {
             Reach::Call => "direct call of an Incan-lowered function",
@@ -233,6 +234,7 @@ struct Calls<'a, 'tcx> {
 }
 
 impl<'tcx> Calls<'_, 'tcx> {
+    /// Record a refused reach of the lowered `callee` at `span`.
     fn refuse(&mut self, span: Span, callee: DefId, reach: Reach) {
         self.findings.refused.push(Refusal { span, callee, reach });
     }

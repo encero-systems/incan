@@ -34,7 +34,7 @@ pub def test_a_source_archive_and_a_c_facet_refuse_drive_stream_and_windows_drop
     assert path_problem("src/main.incn").is_none()
     for path in ["..\\x", "\\x", "C:\\x", "include/.", "./include", "csrc/con.c"]:
         assert loaf_path_refusal(path).is_some(), path
-    for path in ["include", "csrc/*.c", "interop/lib/libhelper.a"]:
+    for path in ["include", "csrc/plain.c", "interop/lib/libhelper.a"]:
         assert loaf_path_refusal(path).is_none(), path
     return Ok(None)
 

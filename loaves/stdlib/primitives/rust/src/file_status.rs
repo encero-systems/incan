@@ -86,10 +86,12 @@ mod host {
     /// The write bits of a Unix mode.
     const WRITE_BITS: u32 = 0o222;
 
+    /// The status of the open `file`.
     pub(super) fn of_file(file: &File) -> io::Result<FileStatus> {
         Ok(project(&file.metadata()?))
     }
 
+    /// The status of `path`, of the final link's target when `follow` is set, else of the link itself.
     pub(super) fn of_path(path: &Path, follow: bool) -> io::Result<FileStatus> {
         let info = if follow {
             fs::metadata(path)?
@@ -99,6 +101,7 @@ mod host {
         Ok(project(&info))
     }
 
+    /// The status the `stat` fields of `info` give.
     fn project(info: &Metadata) -> FileStatus {
         FileStatus {
             volume: info.dev().cast_signed(),
@@ -203,8 +206,11 @@ mod host {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        /// The kind of object the handle `file` is open on, such as a disk file.
         fn GetFileType(file: *mut c_void) -> u32;
+        /// Fill `information` with the handle's by-handle file information; returns zero on failure.
         fn GetFileInformationByHandle(file: *mut c_void, information: *mut HandleInformation) -> i32;
+        /// Fill `information`, of `size` bytes, with the handle's information of `class`; returns zero on failure.
         fn GetFileInformationByHandleEx(file: *mut c_void, class: i32, information: *mut c_void, size: u32) -> i32;
     }
 
@@ -241,6 +247,7 @@ mod host {
         }
     }
 
+    /// The status of the open `file`; refuses a handle that is not on a disk file.
     pub(super) fn of_file(file: &File) -> io::Result<FileStatus> {
         let handle = file.as_raw_handle();
         // SAFETY: the handle is open for the borrow of `file`.
@@ -286,6 +293,7 @@ mod host {
         })
     }
 
+    /// The status of `path`, of the final link's target when `follow` is set, else of the link itself.
     pub(super) fn of_path(path: &Path, follow: bool) -> io::Result<FileStatus> {
         match observe(path, follow) {
             // A followed open that the object itself refuses is observed without following when the object is not a
