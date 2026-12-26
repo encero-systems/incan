@@ -185,18 +185,10 @@ pub fn lower_list_iter(
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
     if let Some(source) = arguments[0].as_one()
-        && let Some(lent) = crate::static_generator_loans::source(builder, source, output.local, span)?
+        && crate::static_generator_loans::assign_lent(builder, &output, span, |builder| {
+            crate::static_generator_loans::source(builder, source, output.local, span)
+        })?
     {
-        let ty = value_type(builder, &lent)?;
-        builder.locals[table_position(output.local)].ty = ty;
-        crate::static_generator_loans::retain_result(builder, &lent, &output);
-        crate::frame::track_rvalue_moves(builder, &incan_mir_plan_native::RvalueKind::Use(lent.clone()));
-        builder.emit(incan_mir_plan_native::assign(
-            output.clone(),
-            incan_mir_plan_native::RvalueKind::Use(lent),
-            span,
-        ));
-        builder.owned.push(output.local);
         return Ok(());
     }
     if builder.locals[table_position(output.local)].ty != result {
@@ -273,12 +265,44 @@ pub fn lower_iterator_method(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    // ---- An owned snapshot cursor keeps its existing remaining elements ----
     let receiver_type = argument_type(builder, arguments, 0, span)?;
+    let (receiver, receiver_type) = if matches!(receiver_type, PlanType::ZipIterator(..)) {
+        let source = argument_value(builder, arguments, 0, span)?;
+        let declaration = crate::generator_expressions::zip_source_declaration(receiver_type, span)?;
+        let ty = declaration.return_type.clone();
+        let cursor = temporary(builder, ty.clone(), span);
+        builder
+            .claim_declared(declaration, span)?
+            .emit_result(builder, vec![source], cursor.clone(), span)?;
+        builder.owned.push(cursor.local);
+        (cursor, ty)
+    } else {
+        (argument_place(builder, arguments, 0, span)?, receiver_type)
+    };
     let Some((leaf, depth)) = generator_shape(&receiver_type) else {
         return Err("unsupported Body IR selected iterator Method".into());
     };
+
+    // ---- Adapters and terminals share one owned cursor ABI ----
     if is_generator_adapter(method) || is_generator_consumer(method) {
-        return lower_generator_member(builder, method, arguments, destination, receiver_type, span);
+        return lower_generator_member(builder, method, arguments, destination, receiver, span);
+    }
+    if method == IteratorMethodId::Iter {
+        if arguments.len() != 1 {
+            return Err("invalid Body IR generator iter arguments".into());
+        }
+        let output = call_destination(builder, destination, receiver_type, span)?;
+        if output != receiver {
+            drop_owned(builder, output.local, span);
+            builder.emit(plan_assign(
+                output.clone(),
+                RvalueKind::Use(read_place(receiver, true, span)),
+                span,
+            ));
+            builder.owned.push(output.local);
+        }
+        return Ok(());
     }
     if method != IteratorMethodId::Collect {
         return Err("unsupported Body IR selected generator Method".into());
@@ -286,7 +310,6 @@ pub fn lower_iterator_method(
     if arguments.len() != 1 {
         return Err("invalid Body IR generator collect arguments".into());
     }
-    let receiver = argument_place(builder, arguments, 0, span)?;
     let output = call_destination(builder, destination, PlanType::List(leaf, depth + 1), span)?;
     drop_owned(builder, output.local, span);
     generator_collect(builder, receiver, output.clone(), span)?;

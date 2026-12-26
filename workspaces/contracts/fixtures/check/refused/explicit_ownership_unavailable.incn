@@ -1,4 +1,4 @@
-# behavior: A result whose tuple holds more than one borrowed element is refused for execution; the one `from` clause names the source of a single view (#2500). A borrow is one type (RFC 164), so a decorator that replaces a callable with a borrowed parameter receives a callable of that type and is checked as any other.
+# behavior: A result whose tuple holds more than one borrowed element is refused for execution; the one `from` clause names the source of a single view (#2500). A borrow is one type (RFC 164), so a decorator that replaces a callable with a borrowed parameter receives a callable of that type and is checked as any other. Implicit iteration also refuses source hook calls with a declared view dependency.
 # expect-diagnostic: INCAN-T0123
 # expect-diagnostic: INCAN-T0126
 
@@ -18,3 +18,29 @@ def decorated(value: Borrowed[int]) -> int:
 def use_after_callback(callback: Callable[(Owned[str]) -> None], value: str) -> str:
     callback(value)
     return value
+
+
+model LendingWords:
+    """A cursor whose view-returning hooks require explicit source calls."""
+
+    word: str
+    done: bool
+
+    def __iter__(mut self) -> Reference[LendingWords] from self:
+        """Lend the cursor instead of transferring an independent iterator value."""
+        return self
+
+    def __next__(mut self) -> Option[Borrowed[str]] from self.word:
+        """Lend one word from the mutable polling receiver."""
+        if self.done:
+            return None
+        self.done = true
+        return Some(self.word)
+
+
+def implicit_view_iteration() -> None:
+    """Use explicit hook calls or owned hook results when their source dependency needs checking."""
+    mut words = LendingWords(word="word", done=false)
+    _ = enumerate(words)
+    for item in words:
+        _ = str(item)

@@ -191,12 +191,18 @@ pub(crate) fn call_instance<'tcx>(
         arguments.push(object.into());
         arguments.push(crate::types::callable_arguments_type(tcx, parameters)?.into());
     }
-    if let crate::plan::CalleeKind::CallClosureOnce(signature) = &callee.kind {
+    if let crate::plan::CalleeKind::CallClosureOnce(signature)
+    | crate::plan::CalleeKind::CallBorrowingClosureOnce(signature) = &callee.kind
+    {
         let (_, parameters) = signature.split_last().ok_or_else(|| PlanError::Invalid {
             function: "consuming callable object".into(),
             reason: "callable signature has no return type".into(),
         })?;
-        let object = crate::types::consuming_callable_object_type(tcx, signature)?;
+        let object = if matches!(callee.kind, crate::plan::CalleeKind::CallBorrowingClosureOnce(_)) {
+            crate::types::borrowing_once_object_type(tcx, signature)?
+        } else {
+            crate::types::consuming_callable_object_type(tcx, signature)?
+        };
         arguments.push(rustc_middle::ty::Ty::new_box(tcx, object).into());
         arguments.push(crate::types::callable_arguments_type(tcx, parameters)?.into());
     }

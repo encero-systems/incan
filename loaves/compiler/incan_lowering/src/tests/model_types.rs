@@ -20,6 +20,7 @@ use incan_semantics_core::semantic_digest::{enum_layout_witness, model_layout_wi
 use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
 
 use crate::compiler_record_adapters::checked_type_restorations;
+use crate::enum_instances::EnumLayouts;
 use crate::layout_types::native_source_type;
 use crate::library_model_arguments::library_model_arguments;
 use crate::models::model_type;
@@ -519,10 +520,11 @@ const IMPORTED_OWNER_CASES: &[SourceMutRow<CanonicalSymbolId, String>] = &[
             assert_eq!(held[0].type_parameter_count, 2);
             module.nominal_declarations.extend(held);
             let templates = constructor_index(&module.nominal_declarations);
+            let mut enums = EnumLayouts::of_module(&module)?;
             let retained = specialize_nominals_with_instances(
                 &templates,
                 &mut module,
-                &[],
+                &mut enums,
                 &mut BTreeMap::new(),
                 &RecordedLayouts::default(),
             )?;
@@ -614,11 +616,12 @@ fn constructed_native_field_carriers(generic_owner: bool) -> Result<(), String> 
     module.nominal_declarations = vec![inputs, native_opaque_nominal(&wrapper, 1).ok_or("no native wrapper")?];
     let mut idle = module.clone();
     let templates = constructor_index(&idle.nominal_declarations);
+    let mut enums = EnumLayouts::of_module(&idle)?;
     assert!(
         specialize_nominals_with_instances(
             &templates,
             &mut idle,
-            &[],
+            &mut enums,
             &mut BTreeMap::new(),
             &RecordedLayouts::default(),
         )?
@@ -690,10 +693,11 @@ fn verify_constructed_field_discovery(mut module: BodyIrModule, field: &IncanTyp
     recorded.record_plan_frames("app", Vec::new(), facts, "test".into())?;
     retained.bodies = retained.bodies.iter().map(|body| body.declaration_view()).collect();
     let templates = constructor_index(&module.nominal_declarations);
+    let mut enums = EnumLayouts::of_module(&module)?;
     let instances = specialize_nominals_with_instances(
         &templates,
         &mut module,
-        &[],
+        &mut enums,
         &mut BTreeMap::new(),
         &RecordedLayouts::default(),
     )?;
@@ -706,8 +710,14 @@ fn verify_constructed_field_discovery(mut module: BodyIrModule, field: &IncanTyp
         "constructed field omitted its native payload"
     );
     let retained_templates = constructor_index(&retained.nominal_declarations);
-    let _ =
-        specialize_nominals_with_instances(&retained_templates, &mut retained, &[], &mut BTreeMap::new(), &recorded)?;
+    let mut enums = EnumLayouts::of_module(&retained)?;
+    let _ = specialize_nominals_with_instances(
+        &retained_templates,
+        &mut retained,
+        &mut enums,
+        &mut BTreeMap::new(),
+        &recorded,
+    )?;
     assert_eq!(module.nominal_declarations, retained.nominal_declarations);
     let constructors = constructor_index(&module.nominal_declarations);
     let mut intrinsics = Vec::new();

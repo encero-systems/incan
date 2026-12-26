@@ -1,0 +1,9 @@
+[project]
+name = "generator_predicates_lend_their_items"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+clone_counter = { loaf = "clone_counter", path = "../../../.shared/clone_counter" }

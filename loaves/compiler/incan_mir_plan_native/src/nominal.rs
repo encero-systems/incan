@@ -352,6 +352,7 @@ fn remap_composite_type(ty: &PlanType, remap: &mut NominalRemap) -> Result<PlanT
         PlanType::NativeClosure(types, send, sync) => PlanType::NativeClosure(remap_types(types, remap)?, *send, *sync),
         PlanType::SharedCallable(types) => PlanType::SharedCallable(remap_types(types, remap)?),
         PlanType::ClosureOnce(types) => PlanType::ClosureOnce(remap_types(types, remap)?),
+        PlanType::BorrowingClosureOnce(types) => PlanType::BorrowingClosureOnce(remap_types(types, remap)?),
         PlanType::ClosureRef(types) => PlanType::ClosureRef(remap_types(types, remap)?),
         PlanType::BorrowingClosure(types) => PlanType::BorrowingClosure(remap_types(types, remap)?),
         PlanType::BorrowingClosureRef(types) => PlanType::BorrowingClosureRef(remap_types(types, remap)?),

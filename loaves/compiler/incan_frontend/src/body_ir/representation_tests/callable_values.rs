@@ -236,17 +236,28 @@ def dispatch(value: str) -> int:
     Ok(())
 }
 
+/// A closure default lowers in the frame of the call that omits it.
+#[test]
+fn closure_defaults_lower_at_the_omitting_call() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "def apply(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:\n    return step(value)\n\ndef total() -> int:\n    return apply(2)\n",
+    )?;
+    Ok(())
+}
+
+/// A closure that returns a closure lifts both frames, the inner one capturing the outer one's input.
+#[test]
+fn nested_closures_lift_both_frames() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "def total() -> int:\n    outer: Callable[(int) -> Callable[(int) -> int]] = (a) => (b) => a + b\n    return outer(2)(3)\n",
+    )?;
+    Ok(())
+}
+
 /// A trait default that reads its item after passing it to a callable input lends that input, so a closure argument
 /// receives a scalar by reference and reads its own copy, as a named function does.
 #[test]
 fn closure_arguments_copy_a_lent_scalar_input() -> Result<(), Box<dyn std::error::Error>> {
-    local_partial_values_preserve_their_supplier()?;
-    for source in [
-        "def apply(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:\n    return step(value)\n\ndef total() -> int:\n    return apply(2)\n",
-        "def total() -> int:\n    outer: Callable[(int) -> Callable[(int) -> int]] = (a) => (b) => a + b\n    return outer(2)(3)\n",
-    ] {
-        super::borrowed_plans::lowered(source)?;
-    }
     super::borrowed_plans::lowered(
         r#"
 trait Stream[T]:
@@ -436,6 +447,7 @@ def nested(shared: Shared) -> int:
 }
 
 /// Local partials keep presets and source defaults across callback, return, capture and collection boundaries.
+#[test]
 fn local_partial_values_preserve_their_supplier() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 def add(value: int, step: int = 1) -> int:
@@ -512,8 +524,181 @@ def narrow_preset() -> i16:
     );
     let message = format!("{:?}", refused.err().ok_or("a borrowed preset was admitted")?);
     assert!(
-        message.contains("cannot preset the borrowed parameter `value`"),
+        message.contains("cannot preset the borrowed parameter `value`") && message.contains("INCAN-T0123"),
         "{message}"
     );
+    Ok(())
+}
+
+/// A closure default lent to its call keeps the closure object it lends alive until the call returns.
+#[test]
+fn a_lent_closure_default_outlives_its_invocation() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
+    let plan = super::borrowed_plans::lowered(
+        "def apply(value: int, step: Callable[(int) -> int] = (item) => item + 1) -> int:\n    return step(value)\n\ndef main() -> None:\n    result = apply(2)\n    println(result)\n",
+    )?;
+    let main = plan
+        .functions
+        .iter()
+        .find(|frame| frame.name == "main")
+        .ok_or("main frame")?;
+    let mut called = false;
+    for block in main.blocks.iter().filter(|block| !block.cleanup) {
+        match &block.terminator.kind {
+            TerminatorKind::Call(callee, ..) if matches!(&callee.kind, CalleeKind::Planned(name) if name == "apply") => {
+                called = true;
+            }
+            TerminatorKind::Drop(place, ..) => {
+                let ty = &main.locals[usize::try_from(place.local)?].ty;
+                assert!(
+                    called || !matches!(ty, PlanType::Closure(_)),
+                    "the default's closure object is dropped before the call that borrows it"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(called, "apply is called");
+    Ok(())
+}
+
+/// A generic decorator over a generic function keeps the decorated function's instantiated signature: the decorator's
+/// own type parameter never reaches the decorated function's frame.
+#[test]
+fn a_generic_decorator_over_a_generic_function_lowers() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "static decorations: int = 0\n\ndef counted[F](func: F) -> F:\n    decorations += 1\n    return func\n\n@counted\ndef echo[T](value: T) -> T:\n    return value\n\ndef main() -> None:\n    assert echo[int](7) == 7\n    assert echo[int](8) == 8\n",
+    )?;
+    Ok(())
+}
+
+/// A capturing closure returned through a generic method's type parameter is bound as the closure it is.
+#[test]
+fn a_capturing_closure_through_a_generic_result_stays_a_closure() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "model Reader:\n    tag: int\n\n    def keep[Callback](self, callback: Callback) -> Callback:\n        return callback\n\ndef captured(reader: Reader, offset: int) -> int:\n    transform: Callable[(int) -> int] = (value) => value + offset\n    selected = reader.keep(transform)\n    return selected(3)\n\ndef main() -> None:\n    assert captured(Reader(tag=1), 4) == 7\n",
+    )?;
+    Ok(())
+}
+
+/// A function item reaching a callable bound with a keyword default takes a call that supplies that keyword through
+/// its own plain input, held by value or through a `mut` parameter.
+#[test]
+fn a_keyword_default_bound_takes_a_supplied_keyword() -> Result<(), Box<dyn std::error::Error>> {
+    super::borrowed_plans::lowered(
+        "def supplied[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n    return renderer(\"hello\", limit=3)\n\ndef lent[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n    return renderer(\"hello\", limit=2)\n\ndef cut(text: str, /, *, limit: int = 4) -> str:\n    return text[:limit]\n\ndef main() -> None:\n    assert supplied(cut) == \"hel\"\n    assert lent(cut) == \"he\"\n",
+    )?;
+    Ok(())
+}
+
+/// RFC 164: a Callable matched out of a borrowed `Option` or held by a `Borrowed[Callable]` parameter is called through
+/// the closure or function pointer it lends, and a borrowed `int` indexes a list by the value it lends.
+#[test]
+fn borrowed_callables_and_indexes_plan_through_their_referent() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::{
+        CalleeKind, Function, OperandKind, PlanType, Projection, RvalueKind, StatementKind, TerminatorKind,
+    };
+    let source = "def call_slot(slot: Borrowed[Option[Callable[() -> int]]]) -> int:\n    match slot:\n        \
+                  Some(factory) => return factory() + 1\n        None => return 0\n\ndef call_lent(make: \
+                  Borrowed[Callable[() -> int]]) -> int:\n    return make() + 1\n\ndef pick(items: list[str], at: \
+                  Borrowed[int]) -> str:\n    return items[at]\n";
+    let plan = super::borrowed_plans::lowered(source)?;
+    let function = |name: &str| {
+        plan.functions
+            .iter()
+            .find(|function| function.name == name)
+            .ok_or_else(|| format!("missing planned function {name}"))
+    };
+    let rvalues = |function: &Function| -> Vec<RvalueKind> {
+        function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.statements)
+            .filter_map(|statement| match &statement.kind {
+                StatementKind::Assign(_, rvalue) => Some(rvalue.kind.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let calls_closure = |function: &Function| {
+        function.blocks.iter().any(|block| {
+            matches!(&block.terminator.kind, TerminatorKind::Call(callee, ..)
+                if callee.kind == CalleeKind::CallClosure(vec![PlanType::Int]))
+        })
+    };
+    let lends_closure = |function: &Function| {
+        rvalues(function).iter().any(|rvalue| {
+            matches!(rvalue, RvalueKind::ClosureObject(place)
+                if place.projection == Projection::Deref(PlanType::Closure(vec![PlanType::Int])))
+        })
+    };
+    let call_slot = function("call_slot")?;
+    assert!(
+        lends_closure(call_slot) && calls_closure(call_slot),
+        "{:?}",
+        call_slot.blocks
+    );
+    // A `Borrowed[Callable[...]]` parameter borrows the Callable it lends and is called through that borrow.
+    let call_lent = function("call_lent")?;
+    assert!(
+        lends_closure(call_lent) && calls_closure(call_lent),
+        "{:?}",
+        call_lent.blocks
+    );
+    let pick = function("pick")?;
+    let lent_int = |kind: &OperandKind| matches!(kind, OperandKind::Copy(place) if place.projection == Projection::Deref(PlanType::Int));
+    let reads_lent_int = rvalues(pick).iter().any(|rvalue| match rvalue {
+        RvalueKind::Use(operand) | RvalueKind::NumericCast(operand, ..) => lent_int(&operand.kind),
+        RvalueKind::Binary(_, left, right) => lent_int(&left.kind) || lent_int(&right.kind),
+        _ => false,
+    }) || pick.blocks.iter().any(|block| {
+        matches!(&block.terminator.kind, TerminatorKind::Call(_, args, ..)
+            if args.iter().any(|operand| lent_int(&operand.kind)))
+    });
+    assert!(reads_lent_int, "{:?}", pick.blocks);
+    Ok(())
+}
+
+/// A `Borrowed[Callable[...]]` parameter lends the Callable itself: a function by name, a function held in a local, a
+/// closure, a capturing closure and a held Callable parameter are each lent to it as an owned Callable and called
+/// through the borrow. A `mut` Callable parameter is refused by the checker instead (see the args tests).
+#[test]
+fn every_callable_given_as_a_borrowed_callable_is_lent_itself() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::{PlanType, Projection, RvalueKind, StatementKind};
+    let lent = "def call_lent(make: Borrowed[Callable[() -> int]]) -> int:\n    return make()\n\ndef one() -> int:\n    \
+                return 1\n\n";
+    for body in [
+        "def outer() -> int:\n    return call_lent(one)\n",
+        "def outer() -> int:\n    mut make = one\n    return call_lent(make)\n",
+        "def outer() -> int:\n    make = () => 1\n    return call_lent(make)\n",
+        "def outer() -> int:\n    mut make = () => 1\n    return call_lent(make)\n",
+        "def outer() -> int:\n    mut total = 0\n    make = () => total + 1\n    return call_lent(make)\n",
+        "def outer(make: Callable[() -> int]) -> int:\n    return call_lent(make)\n",
+    ] {
+        let plan = super::borrowed_plans::lowered(&format!("{lent}{body}"))?;
+        let outer = plan
+            .functions
+            .iter()
+            .find(|function| function.name == "outer")
+            .ok_or_else(|| format!("missing planned function outer for {body:?}"))?;
+        let callable = PlanType::Closure(vec![PlanType::Int]);
+        let lent = |place: &incan_mir_plan_native::Place| match &place.projection {
+            Projection::Whole => usize::try_from(place.local)
+                .ok()
+                .and_then(|local| outer.locals.get(local))
+                .is_some_and(|local| local.ty == callable),
+            Projection::Deref(referent) => *referent == callable,
+            _ => false,
+        };
+        let lends_callable = outer
+            .blocks
+            .iter()
+            .flat_map(|block| &block.statements)
+            .any(|statement| {
+                matches!(&statement.kind, StatementKind::Assign(_, rvalue)
+                if matches!(&rvalue.kind, RvalueKind::Borrow(place) if lent(place)))
+            });
+        assert!(lends_callable, "{body:?}: {:?}", outer.blocks);
+    }
     Ok(())
 }

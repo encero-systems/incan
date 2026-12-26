@@ -206,7 +206,7 @@ impl TypeChecker {
 }
 
 /// Inspect only structural literal slots; open named types and callable signatures are not bottom evidence.
-fn literal_type_has_unknown(ty: &ResolvedType) -> bool {
+pub(super) fn literal_type_has_unknown(ty: &ResolvedType) -> bool {
     match ty {
         ResolvedType::Unknown => true,
         ResolvedType::Generic(_, args) | ResolvedType::Tuple(args) => args.iter().any(literal_type_has_unknown),

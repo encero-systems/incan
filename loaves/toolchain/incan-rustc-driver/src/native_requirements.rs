@@ -81,7 +81,10 @@ impl LiftedClosure {
         arity: i64,
         lifted: Option<CallableDeclaration<'_>>,
     ) -> Self {
-        let consumes = matches!(frame.return_type, PlanType::ClosureOnce(_));
+        let consumes = matches!(
+            frame.return_type,
+            PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+        );
         let exclusive = matches!(
             frame.return_type,
             PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_)

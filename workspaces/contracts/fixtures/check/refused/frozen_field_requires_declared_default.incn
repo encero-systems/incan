@@ -1,4 +1,4 @@
-# behavior: Frozen fields require declared defaults rather than an unavailable implicit Default
+# behavior: Frozen, decimal, callable, borrowed and anonymous-union fields require declared defaults
 # expect-diagnostic: INCAN-T0001
 
 """Give frozen fields explicit constant defaults when deriving Default."""
@@ -11,3 +11,12 @@ model FrozenFields:
     values: FrozenList[int]
     members: FrozenSet[int]
     lookup: FrozenDict[str, int]
+
+
+@derive(Default)
+model UnselectedDefaults:
+    amount: decimal[10, 2]
+    callback: Callable[() -> int]
+    choice: int | str
+    owner: Borrowed[int]
+    target: Reference[int]

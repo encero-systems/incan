@@ -831,14 +831,30 @@ fn declared_closure_constructors_supply_the_native_callback_abi() -> Result<(), 
         false,
         true,
     );
+    let consuming = ClosureConstructor::new(
+        "scoped_once",
+        "scoped_once_body",
+        &[PlanType::Generator(ListLeaf::Int, 0), PlanType::StringRef],
+        &[PlanType::Unit],
+        true,
+        &span,
+        false,
+        false,
+        false,
+    );
+    assert!(matches!(
+        consuming.signature().return_type,
+        PlanType::BorrowingClosureOnce(_)
+    ));
     let declarations = [
         CallableHeader::try_from((shared.signature(), 0))?,
         CallableHeader::try_from((exclusive.signature(), 0))?,
+        CallableHeader::try_from((consuming.signature(), 0))?,
     ];
     let plan = Plan::new(
         Vec::new(),
         Vec::new(),
-        vec![shared.lower(), exclusive.lower()],
+        vec![shared.lower(), exclusive.lower(), consuming.lower()],
         Vec::new(),
         span,
     );

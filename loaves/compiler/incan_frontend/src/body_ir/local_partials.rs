@@ -202,12 +202,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // ---- Construction-time captures and deferred parameters ----
         let span = hir_span(expr_span);
         let mut frame = self.partial_captures(partial, &target, span, scope, out);
-        // A destination can erase optional slots; construction retains the full checked supplier signature.
-        let callable = self
-            .type_info
-            .expr_type(expr_span)
-            .map(|ty| self.checked_type(ty))
-            .unwrap_or_else(|| self.resolve_ty(expr_span));
+        // A destination can erase optional slots; construction retains the full checked supplier signature. A decorator
+        // applied to a generic function records its own open signature there, such as `(F) -> F`, so only a signature
+        // closed in this body is taken.
+        let callable = match self.type_info.expr_type(expr_span).map(|ty| self.checked_type(ty)) {
+            Some(checked @ IncanType::Function { .. }) if !self.leaves_type_open(&checked) => checked,
+            _ => self.resolve_ty(expr_span),
+        };
         let (checked_params, result) = match &callable {
             IncanType::Function { params, return_type } => (params.clone(), return_type.as_ref().clone()),
             _ => (Vec::new(), target.result.clone()),

@@ -38,13 +38,13 @@ use crate::unit_cells::{is_unit_keyed_runtime_call, rebind_cell_argument};
 use crate::wire::{Wire, admit_root_view, read_wire, write_wire};
 
 /// The root selector of a keyed function product.
-const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
+pub(crate) const PRODUCT_ROOT: &[u8] = b"G\xc7\x7f$\xca!\x00";
 /// The root selector of one runtime dependency signature.
 const EXTERNAL_ROOT: &[u8] = b"t\xaa^\x89\x16D\x00";
 /// The root selector of a bare function record that names no model or enum.
 const FUNCTION_ROOT: &[u8] = b"\x03\xa6%\x81$\xed\x00";
 /// The private product schema version.
-const SCHEMA: i64 = 7;
+pub(crate) const SCHEMA: i64 = 8;
 /// Source import prefixes retained by the scalar product.
 const RUST_BINDING: &str = "rust::";
 const PACKAGE_BINDING: &str = "pub::";
@@ -927,7 +927,7 @@ pub(crate) fn restore_named_binding(identity: &str, remap: &mut NominalRemap) ->
 }
 
 /// Restore a call whose exact recorded demand the consumer will still resolve, or require its linked crate.
-fn restore_runtime_binding(identity: &str, remap: &mut NominalRemap) -> Result<String, String> {
+pub(crate) fn restore_runtime_binding(identity: &str, remap: &mut NominalRemap) -> Result<String, String> {
     if let Some(paths) = &remap.pending_runtime
         && let Some(path) = identity.strip_prefix(RUST_BINDING)
         && paths.contains(path)
@@ -1146,6 +1146,9 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
         CalleeKind::ClosureBody(name, captures) => StoredTarget::ClosureBody(name.clone(), *captures),
         CalleeKind::ClosureBodyOnce(name, captures) => StoredTarget::ClosureBodyOnce(name.clone(), *captures),
         CalleeKind::CallClosure(signature) => StoredTarget::CallClosure(store_types(signature, remap)?),
+        CalleeKind::CallBorrowingClosureOnce(signature) => {
+            StoredTarget::CallBorrowingClosureOnce(store_types(signature, remap)?)
+        }
         CalleeKind::CallClosureOnce(signature) => StoredTarget::CallClosureOnce(store_types(signature, remap)?),
         CalleeKind::CallBorrowingClosure(signature) => {
             StoredTarget::CallBorrowingClosure(store_types(signature, remap)?)
@@ -1191,6 +1194,9 @@ pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) ->
         StoredTarget::ClosureBody(name, captures) => CalleeKind::ClosureBody(name.clone(), *captures),
         StoredTarget::ClosureBodyOnce(name, captures) => CalleeKind::ClosureBodyOnce(name.clone(), *captures),
         StoredTarget::CallClosure(signature) => CalleeKind::CallClosure(restore_types(signature, remap)?),
+        StoredTarget::CallBorrowingClosureOnce(signature) => {
+            CalleeKind::CallBorrowingClosureOnce(restore_types(signature, remap)?)
+        }
         StoredTarget::CallClosureOnce(signature) => CalleeKind::CallClosureOnce(restore_types(signature, remap)?),
         StoredTarget::CallBorrowingClosure(signature) => {
             CalleeKind::CallBorrowingClosure(restore_types(signature, remap)?)

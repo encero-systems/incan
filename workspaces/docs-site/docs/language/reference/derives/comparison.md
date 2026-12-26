@@ -48,7 +48,7 @@ A comparison dunder with an operand type other than `Self` or a return type othe
 - **Behavior**: hashes every field. Two values equal under a derived `Eq` have equal hashes.
 - **Dunder**: none. A method named `__hash__` is an ordinary method, and a set or dict does not call it.
 - **Requires**: every field type implements `Hash`.
-- **Refused**: `value.__hash__()` on a value of a type parameter through its `Hash` bound (`INCAN-T0001`).
+- **Refused**: `value.__hash__()` on a value of a type parameter through its `Hash` bound (`INCAN-T0001`). Beside a `Hash` derive, a `__hash__` the type declares, inherits or gets from a trait's default body, which would never run, and likewise an `__eq__` or `__ne__` with the signature `(self, other: Self) -> bool`, which compares two values of the type, since equal values must hash equally and the derived hash covers every field (`INCAN-T0001`): derive `Eq` together with `Hash` instead, or drop the `Hash` derive and do not use the type as a key. An operator-only `__eq__`, with another operand or result type, such as one that builds a query expression, supplies no `Eq` and stays accepted. A trait's default `__eq__` or `__ne__` is not authored equality where the type writes that derive itself: `@derive(Eq, Hash) model Key with Eq` is accepted, and the trait's default `!=` follows the derived equality.
 
 ## Set elements and dict keys
 
@@ -67,8 +67,6 @@ A comparison dunder with an operand type other than `Self` or a return type othe
 A generic `model`, `class`, `enum` or `newtype` implements `Eq` or `Hash` for an instantiation whose type arguments implement it too.
 
 ```incan
-from std.derives.comparison import Eq
-
 enum Tag:
     A
     B
@@ -78,12 +76,9 @@ enum Label:
     A
     B
 
-@derive(Hash)
-model UserKey with Eq:
+@derive(Eq, Hash)
+model UserKey:
     id: int
-
-    def __eq__(self, other: UserKey) -> bool:
-        return self.id == other.id
 
 def unique[T](items: list[T]) -> set[T]:
     return set(items)

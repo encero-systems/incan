@@ -154,7 +154,26 @@ pub(crate) fn zip_source(
         adapter: LoopAdapter::Zip(right.place.clone()),
         guards: Vec::new(),
     };
-    let value = selected_source(builder, &source, output.local, span)?;
+    assign_lent(builder, output, span, |builder| {
+        selected_source(builder, &source, output.local, span).map(Some)
+    })
+}
+
+/// Overwrite a destination with a lent static cursor. Whatever the destination still owns, an earlier cursor and its
+/// guard included, is dropped first, before the new guard is taken, through the same `drop_owned` an owning overwrite
+/// uses, and its static-loan marker goes with it. Reports whether `lend` selected a cursor; without one the destination
+/// is left to the owning route.
+pub(crate) fn assign_lent(
+    builder: &mut Builder,
+    output: &Place,
+    span: &SourceSpan,
+    lend: impl FnOnce(&mut Builder) -> Result<Option<Operand>, String>,
+) -> Result<bool, String> {
+    crate::frame::drop_owned(builder, output.local, span);
+    builder.static_loop_owners.retain(|(local, _)| *local != output.local);
+    let Some(value) = lend(builder)? else {
+        return Ok(false);
+    };
     builder.locals[crate::plan_indices::table_position(output.local)].ty = crate::frame::value_type(builder, &value)?;
     retain_result(builder, &value, output);
     crate::frame::track_rvalue_moves(builder, &incan_mir_plan_native::RvalueKind::Use(value.clone()));
@@ -459,8 +478,20 @@ pub(crate) fn owns_source(builder: &Builder, local: i64) -> bool {
     builder.static_loop_owners.iter().any(|entry| *entry == (local, local))
 }
 
+/// The input a predicate that only reads an item of this generator element takes: a static's lent item as it is, the
+/// shared loan of an item that owns resources, and nothing for a Copy item, which the predicate reads by value.
+pub(crate) fn lent_input(element: &PlanType) -> Option<PlanType> {
+    if lent_item(element) {
+        return Some(element.clone());
+    }
+    if !snapshot_owns(element) {
+        return None;
+    }
+    shared_receiver_type(element.clone()).ok()
+}
+
 /// A native item can carry one loan directly or independent loans in a normalized enumeration/zip pair.
-fn lent_item(ty: &PlanType) -> bool {
+pub(crate) fn lent_item(ty: &PlanType) -> bool {
     crate::explicit_arguments::reference_contract(ty).is_ok()
         || *ty == PlanType::StrRef
         || matches!(ty, PlanType::Tuple(elements) if elements.iter()
@@ -469,13 +500,13 @@ fn lent_item(ty: &PlanType) -> bool {
 
 /// Keep a deferred step and its constructor on the existing #2426 erased runtime ABI when their inputs retain
 /// loans. A stored environment uses the native owned Callable carrier without auto traits, rather than a
-/// call-scoped borrowed callback. The checked local reader lifetime owns its loans and grants no source escape.
+/// call-scoped borrowed callback. The checked local reader lifetime owns its loans and grants no source escape. A
+/// step's loan of its own environment's list is no such input: the call borrows it and keeps nothing.
 pub(crate) fn retain_step_lifetimes(function: &mut Function) {
-    if function
-        .parameters
-        .iter()
-        .any(|parameter| lent_item(&parameter.ty) || crate::closures::borrowed_capture(&parameter.ty))
-    {
+    if function.parameters.iter().any(|parameter| {
+        !crate::clause_sources::environment_loan(&parameter.ty)
+            && (lent_item(&parameter.ty) || crate::closures::borrowed_capture(&parameter.ty))
+    }) {
         function.signature_lifetimes =
             vec![vec![incan_mir_plan_native::plan::STATIC_SIGNATURE_LIFETIME.into()]; function.parameters.len() + 1];
         if let PlanType::BorrowingClosure(signature) = &function.return_type {
@@ -517,20 +548,10 @@ pub(crate) fn initialize_clause(
     }
     let Rvalue::Use(source) = value else { return Ok(false) };
     let slot = builder.plan_local(local);
-    let Some(lent) = self::source(builder, source, slot, span)? else {
-        return Ok(false);
-    };
     let target = incan_mir_plan_native::place(slot, span);
-    builder.locals[crate::plan_indices::table_position(slot)].ty = crate::frame::value_type(builder, &lent)?;
-    retain_result(builder, &lent, &target);
-    crate::frame::track_rvalue_moves(builder, &incan_mir_plan_native::RvalueKind::Use(lent.clone()));
-    builder.emit(incan_mir_plan_native::assign(
-        target,
-        incan_mir_plan_native::RvalueKind::Use(lent),
-        span,
-    ));
-    builder.owned.push(slot);
-    Ok(true)
+    assign_lent(builder, &target, span, |builder| {
+        self::source(builder, source, slot, span)
+    })
 }
 
 /// Count-limited and predicate adapters retain their source item's native loan. Mapping keeps its independent
@@ -627,18 +648,20 @@ pub(crate) fn callback_storage(actual: &PlanType, declared: &PlanType) -> Option
     .then(|| actual.clone())
 }
 
-/// A one-use mapper with an inferred shared input takes the native item loan directly, including a Callable
-/// promoted to a function item. A retained output is copied by the ordinary return boundary.
+/// A one-use callback with a shared input reads its item where the generator holds it. A mapper over a static's lent
+/// items takes that loan directly, including a Callable promoted to a function item; a retained output is copied by
+/// the ordinary return boundary. A predicate (`filter`, `take_while`, `skip_while`, `find`) that only reads its item is
+/// lent each tested item of any generator, so the adapter keeps the original and copies nothing. A closure binds its
+/// lent input by the ordinary rules, so one that keeps it copies it there; a named function is lent its item only when
+/// its own input is shared. A callback read anywhere else keeps its owned input and the ordinary copy at the call.
 pub(crate) fn lend_callback(
     builder: &mut Builder,
     target: &Place,
     parameters: &[incan_semantics_core::body_ir::CallableParam],
+    closure: bool,
 ) -> Result<(), String> {
     use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
     use incan_semantics_core::body_ir::{Callee, OperandAccess, StorageAccess};
-    if builder.static_loop_owners.is_empty() {
-        return Ok(());
-    }
     let [parameter] = parameters else { return Ok(()) };
     if parameter.mutable
         || parameter.native_owned
@@ -674,7 +697,7 @@ pub(crate) fn lend_callback(
                 args,
                 ..
             } = &statement.kind
-                && method.builtin_iterator().or_else(|| method.builtin_generator()) == Some(IteratorMethodId::Map)
+                && let Some(method) = method.builtin_iterator().or_else(|| method.builtin_generator())
                 && let [receiver, callback] = args.as_slice()
                 && matches!(callback.as_one(), Some(SourceOperand::Place(read))
                     if read.place.local_id().is_some_and(|local| builder.plan_local(local) == target.local))
@@ -685,9 +708,18 @@ pub(crate) fn lend_callback(
                 )
             {
                 let selected = crate::generators::generator_element(&leaf, depth);
-                if lent_item(&selected) {
-                    item = Some(selected);
-                }
+                item = match method {
+                    IteratorMethodId::Map => lent_item(&selected).then_some(selected),
+                    IteratorMethodId::Filter
+                    | IteratorMethodId::TakeWhile
+                    | IteratorMethodId::SkipWhile
+                    | IteratorMethodId::Find
+                        if closure || parameter.input_access.is_shared() =>
+                    {
+                        lent_input(&selected)
+                    }
+                    _ => None,
+                };
             }
             Ok(())
         });

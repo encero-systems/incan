@@ -1,0 +1,20 @@
+# behavior: a function whose only change to its mut parameter is an index read through a mut self __getitem__ changes that parameter, so a closure passing it a captured local is refused at check time instead of changing a copy
+# expect-diagnostic: INCAN-T0117
+
+model Bag:
+    pub items: list[int] = []
+
+    def __getitem__(mut self, key: int) -> int:
+        self.items.append(key)
+        return key
+
+
+def read_into(mut bag: Bag, key: int) -> None:
+    _ = bag[key]
+
+
+def main() -> None:
+    mut bag = Bag()
+    grow = () => read_into(bag, 1)
+    grow()
+    println(len(bag.items))

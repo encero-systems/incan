@@ -3,6 +3,24 @@
 use super::{LoopContext, LoopContextKind, ResolvedType, Span, TypeChecker, builtins, check_expr, errors};
 
 impl TypeChecker {
+    /// Check one branch value of a match or a value `loop`. A destination the construct is written to is every
+    /// branch's expected type. Without one, a branch value takes its type from itself and the other branches: an
+    /// `Ok(...)`, `Err(...)` or `None` written as the whole value leaves its open side to them, never to the enclosing
+    /// function's return type, so the arms of a bound match agree with each other.
+    pub(in crate::typechecker) fn check_branch_value(
+        &mut self,
+        value: &crate::ast::Spanned<crate::ast::Expr>,
+        expected: Option<&ResolvedType>,
+    ) -> ResolvedType {
+        if expected.is_some() {
+            return self.check_expr_with_expected(value, expected);
+        }
+        let enclosing = self.branch_value_without_destination.replace(value.span);
+        let ty = self.check_expr(value);
+        self.branch_value_without_destination = enclosing;
+        ty
+    }
+
     /// Reject a source binding that would replace a protected builtin spelling.
     ///
     /// The registry resolves canonical and alias spellings to one stable builtin identity, while the protected policy

@@ -1,0 +1,33 @@
+# behavior: a local that holds a static's lent generator releases that loan when it is overwritten before any use, by a static iter() or by a static zip(), so a later write to the static goes ahead
+# expect-stdout:
+#   2
+#   3
+#   3
+#   4
+
+static NAMES: list[str] = ["a", "b"]
+
+
+def main() -> None:
+    """Overwrite a lent generator on the path that never polled it, then write the static."""
+    polled = len(NAMES) > 5
+    mut names = NAMES.iter()
+    if polled:
+        for name in names:
+            println(name == "a")
+    names = NAMES.iter()
+    println(names.count())
+    NAMES.append("c")
+    println(len(NAMES))
+    mut pairs = zip(NAMES, NAMES)
+    if polled:
+        for pair in pairs:
+            println(pair[0] == pair[1])
+    pairs = zip(NAMES, NAMES)
+    mut same = 0
+    for pair in pairs:
+        if pair[0] == pair[1]:
+            same += 1
+    println(same)
+    NAMES.append("d")
+    println(len(NAMES))

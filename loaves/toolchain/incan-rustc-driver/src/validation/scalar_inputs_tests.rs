@@ -3,8 +3,8 @@
 use super::{Scalar, source_parameter_type, source_return_type};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 
-/// Scalar parameters and returned reborrows preserve their exact referents; callable objects admit the same numeric
-/// values.
+/// Scalar parameters and returned reborrows preserve their exact referents, frozen values included, so a `mut` frozen
+/// parameter writes through to its caller; callable objects admit the same numeric values.
 #[test]
 fn exclusive_scalar_inputs_keep_exact_referents() {
     for referent in [
@@ -16,6 +16,12 @@ fn exclusive_scalar_inputs_keep_exact_referents() {
         Scalar::Unit,
         Scalar::StringMutRef,
         Scalar::ScalarMutRef(vec![Scalar::Int]),
+        Scalar::FrozenStr,
+        Scalar::FrozenBytes,
+        Scalar::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![Scalar::Int],
+        ),
     ] {
         let borrowed = Scalar::ScalarMutRef(vec![referent]);
         assert!(source_parameter_type(&borrowed));

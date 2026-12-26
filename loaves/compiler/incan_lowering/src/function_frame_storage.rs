@@ -152,9 +152,6 @@ pub(crate) fn frame_parameter_type_for_frame(
     if parameter.input_access == IncanInputAccess::Inferred && parameter.mutable && lacks_exclusive_parameter(&ty) {
         return Err("unsupported Body IR mutable tuple or iterator parameter".into());
     }
-    if parameter.input_access == IncanInputAccess::Inferred && ty == PlanType::FrozenStr && parameter.mutable {
-        return Err("unsupported Body IR mutable FrozenStr parameter: mutable scalar parameter representation".into());
-    }
     crate::call_arguments::stored_parameter_type_for_frame(body, parameter, ty, generator)
 }
 

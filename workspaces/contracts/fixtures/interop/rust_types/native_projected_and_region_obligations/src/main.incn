@@ -7,7 +7,7 @@
 #   true
 
 from rust::std::marker import Sized as RustSized
-from rust::native_obligation_facts import Ordered, Projected, layout, tied
+from rust::native_obligation_facts import Ordered, Projected, layout, tied, projection_owner
 
 
 def admitted[T with Projected[int]](value: T) -> bool:
@@ -34,3 +34,4 @@ def main() -> None:
     println(ordered(pair))
     println(Ordered.ordered(pair))
     println(sized(layout()))
+    assert projection_owner().emit().value == 7

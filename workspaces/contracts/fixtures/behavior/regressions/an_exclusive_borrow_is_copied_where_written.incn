@@ -1,0 +1,38 @@
+# behavior: the `.clone()` a stored exclusive borrow asks for copies it, through a BorrowedMut input and a writable alias of a mut parameter, for a dict and a model; later writes reach only the caller's value (RFC 164, F160, F161)
+# expect-stdout:
+#   1 2 h g 1 2
+
+@derive(Clone)
+model Selected:
+    pub home: str
+
+
+model Holder:
+    pub table: dict[str, int]
+
+
+def keep_table(mut staged: BorrowedMut[dict[str, int]]) -> Holder:
+    return Holder(table=staged.clone())
+
+
+def keep_selected(mut staged: BorrowedMut[Selected]) -> list[Selected]:
+    return [staged.clone()]
+
+
+def keep_alias(mut spans: dict[str, int]) -> Holder:
+    mut modules = spans
+    modules["a"] = 1
+    return Holder(table=modules.clone())
+
+
+def main() -> None:
+    mut table: dict[str, int] = {"x": 1}
+    held = keep_table(table)
+    table["y"] = 2
+    mut selected = Selected(home="h")
+    kept = keep_selected(selected)
+    selected.home = "g"
+    mut spans: dict[str, int] = {}
+    alias = keep_alias(spans)
+    spans["b"] = 2
+    println(f"{len(held.table)} {len(table)} {kept[0].home} {selected.home} {len(alias.table)} {len(spans)}")

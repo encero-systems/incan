@@ -626,7 +626,7 @@ impl TypeChecker {
                     ),
                     arg.value.span,
                 )
-                .with_stable_code("INCAN-T0001")
+                .with_stable_code("INCAN-T0123")
                 .with_hint(format!(
                     "Write a closure that passes the borrow instead, for example `() => {target}({}={})`.",
                     arg.name, arg.name

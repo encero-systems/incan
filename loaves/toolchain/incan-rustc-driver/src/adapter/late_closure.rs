@@ -14,6 +14,7 @@ pub(super) fn signature<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [P
     match function.return_type {
         PlanType::NativeClosure(signature, ..)
         | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::Closure(signature)
         | PlanType::ExclusiveClosure(signature)
         | PlanType::LendingClosure(signature)
@@ -89,7 +90,10 @@ pub(super) fn construct<'tcx>(
     let definition = owner.reserve(call.local_id);
     let declaration = owner.signature(inputs.iter(), result, definition.local_id);
     let params = parameters(owner, definition.local_id, inputs.len());
-    let consumes = matches!(function.return_type, PlanType::ClosureOnce(_));
+    let consumes = matches!(
+        function.return_type,
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+    );
     let value = environment_body(owner, definition.local_id, captures, consumes);
     let tcx = owner.tcx;
     let span = owner.span;

@@ -473,7 +473,10 @@ fn permission_origin(error: CompileError, graph: &Graph, facts: &TypeCheckInfo, 
             match access {
                 Access::Read => "Preserve the source's declared access permission",
                 Access::Write | Access::Replace => "Writing requires a writable owner or a writable exclusive borrow",
-                Access::Move => "A borrowed place does not grant ownership transfer",
+                Access::Move => {
+                    "A borrowed place does not grant ownership transfer: write `.clone()` to store a copy, or store a \
+                     returned view where the store should keep the borrow"
+                }
             }
             .into(),
         ),

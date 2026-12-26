@@ -163,7 +163,8 @@ pub(crate) fn race_evaluator(
 
 /// Lower straight-line winner callbacks; unretained control transfers and suspension remain refused.
 fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Block) -> Result<(), String> {
-    for (index, statement) in body.stmts.iter().enumerate() {
+    for (index, group) in crate::assertion_messages::statement_groups(&body.stmts) {
+        let statement = group.statement;
         match &statement.kind {
             SourceStatementKind::If { .. } | SourceStatementKind::Loop { .. } => {
                 return Err("unsupported Body IR Race callback control flow".into());
@@ -180,9 +181,9 @@ fn lower_race_callback(module: &BodyIrModule, builder: &mut Builder, body: &Bloc
                 if let Rvalue::Match { .. } = rvalue {
                     return Err("unsupported Body IR Race callback Match".into());
                 }
-                lower_statement(module, builder, statement, index)?;
+                lower_statement(module, builder, group, index)?;
             }
-            _ => lower_statement(module, builder, statement, index)?,
+            _ => lower_statement(module, builder, group, index)?,
         }
     }
     Ok(())

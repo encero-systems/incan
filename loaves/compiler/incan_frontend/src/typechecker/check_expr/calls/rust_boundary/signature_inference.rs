@@ -192,13 +192,20 @@ impl TypeChecker {
         if let Some(coercion) = self.type_info.rust_arg_coercion(expression.span) {
             // Builtin boundary types retain unsized text and slices. The source-facing target intentionally
             // normalizes those to source str/List, which would change a second inference pass to &String/&Vec.
-            if matches!(
+            let target = if matches!(
                 coercion.kind,
                 RustArgCoercionKind::Builtin(_) | RustArgCoercionKind::Borrow { mutable: false }
             ) {
-                return Some(self.native_rust_signature_type(&coercion.rust_target_type, ""));
-            }
-            return Some(coercion.target_type.clone());
+                self.native_rust_signature_type(&coercion.rust_target_type, "")
+            } else {
+                coercion.target_type.clone()
+            };
+            // Both targets come from a parameter display, which spells a stored Callable as a function pointer. A
+            // borrowed argument lends its own storage, so its checked Callable storage is kept.
+            return Some(match (&coercion.kind, self.type_info.expr_type(expression.span)) {
+                (RustArgCoercionKind::Borrow { .. }, Some(checked)) => with_callable_storage(target, checked),
+                _ => target,
+            });
         }
         match &expression.node {
             Expr::Paren(inner) => self.rust_argument_native_type(inner),
@@ -968,4 +975,47 @@ impl TypeChecker {
             },
         );
     }
+}
+
+/// Keep a borrowed argument's Callable storage inside a native type read from a parameter display. A display spells
+/// stored Callables as function pointers, so a function leaf takes the argument's storage at the same position when
+/// both spell the same native signature; every other leaf stays the display's.
+fn with_callable_storage(native: ResolvedType, checked: &ResolvedType) -> ResolvedType {
+    let checked = match checked {
+        ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+        other => other,
+    };
+    match native {
+        ResolvedType::Function(..)
+            if checked.stored_callable_signature().is_some()
+                && render_rust_signature_argument(checked) == render_rust_signature_argument(&native) =>
+        {
+            checked.clone()
+        }
+        ResolvedType::Ref(inner) => ResolvedType::Ref(Box::new(with_callable_storage(*inner, checked))),
+        ResolvedType::RefMut(inner) => ResolvedType::RefMut(Box::new(with_callable_storage(*inner, checked))),
+        ResolvedType::Generic(base, arguments) => match checked {
+            ResolvedType::Generic(_, held) => ResolvedType::Generic(base, with_held_storage(arguments, held)),
+            _ => ResolvedType::Generic(base, arguments),
+        },
+        ResolvedType::Tuple(elements) => match checked {
+            ResolvedType::Tuple(held) if held.len() == elements.len() => {
+                ResolvedType::Tuple(with_held_storage(elements, held))
+            }
+            _ => ResolvedType::Tuple(elements),
+        },
+        other => other,
+    }
+}
+
+/// Pair native arguments with the checked ones at the same positions; trailing native defaults stay as they are.
+fn with_held_storage(arguments: Vec<ResolvedType>, held: &[ResolvedType]) -> Vec<ResolvedType> {
+    arguments
+        .into_iter()
+        .enumerate()
+        .map(|(index, argument)| match held.get(index) {
+            Some(checked) => with_callable_storage(argument, checked),
+            None => argument,
+        })
+        .collect()
 }

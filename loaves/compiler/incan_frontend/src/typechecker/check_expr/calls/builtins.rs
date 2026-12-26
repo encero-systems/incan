@@ -58,6 +58,7 @@ impl TypeChecker {
         name: &str,
         args: &[CallArg],
         call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         if core_builtins::from_str(name).is_none() {
             self.check_call_args(args);
@@ -66,7 +67,7 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         }
 
-        self.check_builtin_call_inner(name, args, call_span, None, false)
+        self.check_builtin_call_inner(name, args, call_span, expected_return_ty, false)
             .unwrap_or(ResolvedType::Unknown)
     }
 
@@ -197,7 +198,7 @@ impl TypeChecker {
                 return None;
             }
             self.type_info.record_resolved_builtin_call(call_span, bid);
-            return Some(self.check_builtin_core_call(bid, name, args, call_span));
+            return Some(self.check_builtin_core_call(bid, name, args, call_span, expected_return_ty));
         }
 
         let surface_type = surface_type_binding.or_else(|| {
@@ -230,7 +231,10 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         match cid {
-            ConstructorId::Ok | ConstructorId::Err => self.check_builtin_result_variant(cid, args, expected_return_ty),
+            ConstructorId::Ok | ConstructorId::Err => {
+                let branch_value = self.branch_value_without_destination == Some(call_span);
+                self.check_builtin_result_variant(cid, args, expected_return_ty, branch_value)
+            }
             ConstructorId::Some => self.check_builtin_some_variant(args, call_span, expected_return_ty),
             ConstructorId::None => option_ty(ResolvedType::Unknown),
         }
@@ -242,6 +246,7 @@ impl TypeChecker {
         cid: ConstructorId,
         args: &[CallArg],
         expected_return_ty: Option<&ResolvedType>,
+        branch_value: bool,
     ) -> ResolvedType {
         // The payload is checked against the payload type of the `Result` the destination expects, so an
         // integer literal in `Ok(1)` at a `Result[float, str]` destination takes the float type (#1859).
@@ -267,7 +272,13 @@ impl TypeChecker {
             }
             _ => self.check_call_arg_types(args),
         };
-        let current_result = self.symbols.current_return_type().and_then(|ty| match ty {
+        // A branch value without a destination leaves its open side to the other branches.
+        let enclosing_return = if branch_value {
+            None
+        } else {
+            self.symbols.current_return_type()
+        };
+        let current_result = enclosing_return.and_then(|ty| match ty {
             ResolvedType::Generic(name, args)
                 if collection_type_id(name.as_str()) == Some(CollectionTypeId::Result) && args.len() >= 2 =>
             {
@@ -282,7 +293,7 @@ impl TypeChecker {
         let current_err = current_result
             .as_ref()
             .map(|(_, err_ty)| err_ty.clone())
-            .or_else(|| self.current_return_error_type.clone())
+            .or_else(|| self.current_return_error_type.clone().filter(|_| !branch_value))
             .unwrap_or(ResolvedType::Unknown);
         let inferred_arg = arg_types.first().cloned().unwrap_or(ResolvedType::Unknown);
 
@@ -379,6 +390,7 @@ impl TypeChecker {
         name: &str,
         args: &[CallArg],
         call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         if let Some(argument) = args.iter().find(|argument| !matches!(argument, CallArg::Positional(_))) {
             self.check_call_args(args);
@@ -413,7 +425,7 @@ impl TypeChecker {
             }
             BuiltinFnId::Bool => self.check_builtin_bool(name, args, call_span),
             BuiltinFnId::Range => self.check_builtin_range(name, args, call_span),
-            BuiltinFnId::Enumerate => self.check_builtin_enumerate(name, args, call_span),
+            BuiltinFnId::Enumerate => self.check_builtin_enumerate(name, args, call_span, expected_return_ty),
             BuiltinFnId::Zip => self.check_builtin_zip(name, args, call_span),
             BuiltinFnId::Sorted => self.check_builtin_sorted(name, args, call_span),
             BuiltinFnId::ReadFile | BuiltinFnId::WriteFile => {
@@ -517,7 +529,7 @@ impl TypeChecker {
             receiver_ty = inner.as_ref();
         }
         if self.is_user_operator_receiver(receiver_ty) {
-            let _ = self.resolve_len_dunder(receiver_ty, call_span);
+            let _ = self.resolve_len_dunder(arg_expr, receiver_ty, call_span);
         } else if self.retain_native_length_call(arg_expr, &arg_ty, call_span) {
             self.retain_open_rust_length_use(arg_expr, call_span);
             return ResolvedType::Int;
@@ -644,14 +656,25 @@ impl TypeChecker {
     }
 
     /// Infer enumerate's first iterable item and still check extra arguments after an arity diagnostic.
-    fn check_builtin_enumerate(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
+    fn check_builtin_enumerate(
+        &mut self,
+        name: &str,
+        args: &[CallArg],
+        call_span: Span,
+        expected_return_ty: Option<&ResolvedType>,
+    ) -> ResolvedType {
         if args.len() != 1 {
             self.errors.push(errors::builtin_arity(name, 1, args.len(), call_span));
         }
         // enumerate(xs) -> list[(int, T)]
         let mut inner_ty = ResolvedType::Unknown;
         if let Some(arg) = args.first() {
-            let iter_ty = self.check_expr(Self::call_arg_expr(arg));
+            let expression = Self::call_arg_expr(arg);
+            let context = self.enumeration_source_context(expression, expected_return_ty);
+            let errors_before = self.errors.len();
+            let iter_ty = self.check_expr_with_expected(expression, context.as_ref());
+            let iter_ty = self.settled_empty_collection_receiver(expression).unwrap_or(iter_ty);
+            let iter_ty = self.settle_observed_literal(expression, iter_ty);
             match &iter_ty {
                 ResolvedType::Generic(name, type_args)
                     if (name == surface_types::as_str(SurfaceTypeId::Vec)
@@ -672,14 +695,58 @@ impl TypeChecker {
                 _ => {
                     // Native iterables expose their item through the same checked protocol as a loop;
                     // leaving it unknown hides the actual enumerable carrier from Body IR admission.
-                    inner_ty = self.infer_iterator_element_type_from_expr(Self::call_arg_expr(arg), &iter_ty);
+                    inner_ty = self.infer_iterator_element_type_from_expr(expression, &iter_ty);
                 }
+            }
+            if self.errors.len() == errors_before && super::super::literal_carriers::literal_type_has_unknown(&inner_ty)
+            {
+                self.errors.push(
+                    errors::type_param_not_determined(name, "item", "the iterable argument", expression.span)
+                        .with_hint(
+                            "Annotate the source collection's element or key type before passing it to enumerate.",
+                        ),
+                );
             }
         }
         for argument in args.iter().skip(1) {
             self.check_expr(Self::call_arg_expr(argument));
         }
         list_ty(ResolvedType::Tuple(vec![ResolvedType::Int, inner_ty]))
+    }
+
+    /// Feed an expected indexed item's type into a literal or unshadowed collection constructor. Ordinary calls
+    /// keep their declared result, and dictionary values continue inferring independently of their enumerated keys.
+    fn enumeration_source_context(
+        &self,
+        expression: &Spanned<Expr>,
+        expected: Option<&ResolvedType>,
+    ) -> Option<ResolvedType> {
+        let [pair] = Self::matching_collection_constructor_args(expected, CollectionTypeId::List, 1)? else {
+            return None;
+        };
+        let [ResolvedType::Int, item] = pair.tuple_elements()? else {
+            return None;
+        };
+        let collection = match &expression.node {
+            Expr::Paren(inner) => return self.enumeration_source_context(inner, expected),
+            Expr::List(_) => CollectionTypeId::List,
+            Expr::Set(_) => CollectionTypeId::Set,
+            Expr::Dict(_) => CollectionTypeId::Dict,
+            Expr::Call(callee, _, _) => {
+                let Expr::Ident(name) = &callee.node else { return None };
+                if self.has_non_builtin_call_root_binding(name) {
+                    return None;
+                }
+                collection_type_id(name)?
+            }
+            _ => return None,
+        };
+        match collection {
+            CollectionTypeId::List => Some(list_ty(item.clone())),
+            CollectionTypeId::Set => Some(set_ty(item.clone())),
+            CollectionTypeId::Dict => Some(dict_ty(item.clone(), ResolvedType::Unknown)),
+            _ => None,
+        }
     }
 
     /// Retain zip's two checked item types, preserving diagnostics and unknown slots for refused inputs.

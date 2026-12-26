@@ -422,5 +422,29 @@ fn frozen_fields_require_declared_defaults() -> Result<(), Box<dyn std::error::E
             checker.errors
         );
     }
+    for (ty, value, prefix) in [
+        ("decimal[10, 2]", "0.00d", ""),
+        ("Callable[() -> int]", "seed", "def seed() -> int:\n    return 7\n\n"),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
+        let source = format!("@derive(Default)\nmodel Missing:\n    value: {ty}\n");
+        let checker = checked_with_facts(&source, Arc::clone(&prelude))?;
+        assert!(
+            checker.errors.iter().any(|error| error.message.contains("Default")),
+            "{ty} was accepted"
+        );
+        let source = format!("{prefix}@derive(Default)\nmodel Explicit:\n    value: {ty} = {value}\n");
+        let checker = checked_with_facts(&source, prelude)?;
+        assert!(checker.errors.is_empty(), "{ty}: {:?}", checker.errors);
+    }
+    for ty in ["int | str", "Borrowed[int]", "BorrowedMut[int]", "Reference[int]"] {
+        let source = format!("@derive(Default)\nmodel Missing:\n    value: {ty}\n");
+        let checker = checked(&source)?;
+        assert!(
+            checker.errors.iter().any(|error| error.message.contains("Default")),
+            "{ty} was accepted"
+        );
+    }
     Ok(())
 }

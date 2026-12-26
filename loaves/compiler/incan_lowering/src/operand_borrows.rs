@@ -12,6 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::array_views::borrow_array_slice;
 use crate::builtin_calls::assign_text_result;
 use crate::bytes_plan::bytes_literal;
+use crate::callable_values::owned_callable_value;
 use crate::checked_values::{reference_value_read, scalar_operand, scalar_place};
 use crate::element_borrows::{mutable_element_place, shared_element_place};
 use crate::element_places::is_element_place;
@@ -555,7 +556,18 @@ pub fn borrow_scalar_operand(
                 builder.emit(plan_assign(loan.clone(), RvalueKind::Borrow(owner), span));
                 owner = loan;
             }
-            let actual = place_type(&builder.locals, &owner);
+            let mut actual = place_type(&builder.locals, &owner);
+            // A function, or a closure held as a function pointer, is lent to a borrowed Callable as the owned
+            // Callable it becomes; the borrow then lends that temporary.
+            if let PlanType::Closure(signature) = referent
+                && matches!(actual, PlanType::FunctionItem(..) | PlanType::FunctionPointer(_))
+            {
+                let value = owned_callable_value(builder, read_place(owner, false, span), signature, span)?;
+                let held = temporary(builder, referent.clone(), span);
+                builder.emit(plan_assign(held.clone(), RvalueKind::Use(value), span));
+                owner = held;
+                actual = referent.clone();
+            }
             if let PlanType::NativeTraitObject(..) = referent
                 && actual != *referent
             {
@@ -579,6 +591,15 @@ pub fn borrow_scalar_operand(
                             projection: Projection::Deref(referent.clone()),
                             span: span.clone(),
                         };
+                    }
+                    // A function item read for the call reaches pointer storage through its reified value.
+                    PlanType::FunctionItem(_, signature)
+                        if *referent == PlanType::FunctionPointer(signature.clone()) =>
+                    {
+                        let pointer = temporary(builder, referent.clone(), span);
+                        let item = read_place(owner, false, span);
+                        builder.emit(plan_assign(pointer.clone(), RvalueKind::ReifyFunction(item), span));
+                        owner = pointer;
                     }
                     _ => {
                         return Err(format!(

@@ -1,0 +1,13 @@
+[project]
+name = "data-test-counted-key"
+version = "0.5.0"
+license = "Apache-2.0"
+private = true
+
+[rust]
+name = "data_test_counted_key"
+type = "lib"
+edition = "2024"
+
+[rust.source]
+root = "rust"

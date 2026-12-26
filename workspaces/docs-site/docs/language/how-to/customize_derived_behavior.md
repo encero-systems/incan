@@ -99,7 +99,7 @@ Use values as set elements or dict keys by one part of them (for example, by `id
 
 1. Key the collection by the field that carries the identity: a `dict[int, User]` keyed by `user.id`, or a `set[int]` of ids.
 2. When every field is part of the identity, add `@derive(Eq, Hash)` to the type and use it as the key directly.
-3. Do not rely on a `__hash__` method: a set or dict does not call it. A set element or dict key implements `Eq` and `Hash`, so a type that defines `__eq__` is a key only when it also adopts `Eq` (`model User with Eq`) and derives `Hash`, and is refused otherwise (`INCAN-T0114`). A derived `Hash` covers every field, so when `__eq__` compares only part of the value, key the collection by that part as in step 1.
+3. Do not write a `__hash__` method: a set or dict does not call it, and beside `@derive(Hash)` it is refused (`INCAN-T0001`). A set element or dict key implements `Eq` and `Hash`, so a type that defines `__eq__` is never a key. An `__eq__(self, other: Self) -> bool` that compares two values of the type is refused beside `@derive(Hash)`, since equal values must hash equally and the derived hash covers every field (`INCAN-T0001`); an `__eq__` that serves only the `==` operator, with another operand or result, provides no `Eq`, so the type is refused where it is used as a key (`INCAN-T0114`). Key the collection by the part `__eq__` compares, as in step 1.
 
 ```incan
 model User:

@@ -151,6 +151,7 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         | PlanType::Closure(_)
         | PlanType::ClosureRef(_)
         | PlanType::ClosureOnce(_)
+        | PlanType::BorrowingClosureOnce(_)
         | PlanType::NativeClosure(..)
         | PlanType::SharedCallable(_)
         | PlanType::BorrowingClosure(_)
@@ -206,6 +207,7 @@ fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tc
         }
         PlanType::SharedCallable(signature) => model_type(tcx, &crate::shared_callables::name(signature))?,
         PlanType::ClosureOnce(signature) => Ty::new_box(tcx, consuming_callable_object_type(tcx, signature)?),
+        PlanType::BorrowingClosureOnce(signature) => Ty::new_box(tcx, borrowing_once_object_type(tcx, signature)?),
         PlanType::ClosureRef(signature) => {
             Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, callable_object_type(tcx, signature)?)
         }
@@ -1013,4 +1015,19 @@ pub fn type_token_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType]) -> Result
         tcx.adt_def(definition),
         tcx.mk_args(&[tcx.types.unit.into()]),
     ))
+}
+
+/// Preserve a consuming callback's capture lifetime instead of granting its environment a static bound.
+pub(crate) fn borrowing_once_object_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+) -> Result<Ty<'tcx>, PlanError> {
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Once,
+        false,
+        false,
+        tcx.lifetimes.re_erased,
+    )
 }

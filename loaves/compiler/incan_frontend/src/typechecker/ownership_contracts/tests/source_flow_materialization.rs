@@ -1,6 +1,6 @@
 //! Stored-value and call-result materialization boundaries retained by source flow.
 
-use super::{InputFlow, TypeChecker, checked, flow, flow_summary, source};
+use super::{InputFlow, TypeChecker, checked, flow, flow_summary};
 
 /// An immutable ordinary slot may receive one selected call's fresh closed result. A returned view remains stored
 /// caller-owned state and must not borrow this route merely because its presented value type matches the slot.
@@ -135,7 +135,7 @@ fn constructor_field_index_requires_fresh_transferable_loop_row() -> Result<(), 
         (
             "borrowed row",
             "model Field:\n    value: str\ndef collect(row: Borrowed[list[str]], proof: Owned[int] = 0) -> Field:\n    return Field(value=row[0])\n",
-            source::BORROWED_VALUE_IN_OWNED_FIELD,
+            "",
             "row[0]",
         ),
         (
@@ -166,7 +166,8 @@ fn constructor_field_index_requires_fresh_transferable_loop_row() -> Result<(), 
             .find(|(owner, _)| owner.declaration_name == "collect")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("missing {label} constructor flow"))?;
-        if label == "non-constructor list element" {
+        // A shared borrowed element is stored as a copy (RFC 164).
+        if label == "non-constructor list element" || label == "borrowed row" {
             assert_materialized(&refused, state, label)?;
             continue;
         }

@@ -202,14 +202,35 @@ pub enum HashedCollectionRole {
     DictKey,
 }
 
+/// Where a type gets the equality method a hint asks to replace, which decides where the replacement is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EqualityOwner {
+    /// The type declares the method.
+    Own,
+    /// A class the type extends declares it, by that class's name.
+    Base(String),
+    /// The default body of a trait the type adopts supplies it, by the adopted trait's name.
+    Trait(String),
+}
+
 /// Which remedy a set-element or dict-key refusal can offer for the type that lacks `Eq` or `Hash`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HashRemedy {
     /// A declared type: add the missing derives to its declaration.
     AddDerives,
-    /// A declared type that defines `__eq__`: its custom equality provides neither `Eq` nor `Hash`, and cannot be
-    /// combined with `@derive(Eq)`.
-    CustomEquality,
+    /// A declared type whose `__eq__` or `__ne__` (`dunder`) compares two of its values: a derived `Hash` cannot
+    /// follow that equality, so the method gives way to derived `Eq` and `Hash` where `owner` puts it, and so does a
+    /// `__hash__` the type defines (`authored_hash`).
+    AuthoredEquality {
+        dunder: &'static str,
+        owner: EqualityOwner,
+        authored_hash: bool,
+    },
+    /// A declared type whose `__eq__` serves only its `==` operator: it provides no `Eq`, and blocks `@derive(Eq)`.
+    OperatorEquality,
+    /// A declared type that defines `__hash__`: a set or dict never calls it, and hashes only through the Hash derive.
+    /// A `with Hash` adoption, which requires the method, goes with it (`adopts_hash`).
+    AuthoredHash { adopts_hash: bool },
     /// A builtin such as `float` or `set[int]`, which cannot take derives.
     Builtin,
     /// A native tuple with more elements than the supported Eq and Hash arity.
@@ -225,8 +246,52 @@ fn hash_remedy_hint(holder_type: &str, missing: &[&str], remedy: HashRemedy) -> 
             "Add the derives to the declaration of '{holder_type}': @derive({})",
             missing.join(", ")
         ),
-        HashRemedy::CustomEquality => format!(
-            "'{holder_type}' defines __eq__, which provides neither Eq nor Hash; key by one of its fields instead"
+        HashRemedy::AuthoredEquality {
+            dunder,
+            owner,
+            authored_hash,
+        } => {
+            let hash = if authored_hash {
+                ", remove its __hash__ method"
+            } else {
+                ""
+            };
+            match owner {
+                EqualityOwner::Own => format!(
+                    "'{holder_type}' compares with its own {dunder}, which a derived Hash cannot follow: replace its \
+                     {dunder}{} with @derive(Eq, Hash), or key by one of its fields instead",
+                    if authored_hash {
+                        " and __hash__ methods"
+                    } else {
+                        " method"
+                    }
+                ),
+                EqualityOwner::Base(base) => format!(
+                    "'{holder_type}' compares with the {dunder} it inherits from '{base}', which a derived Hash cannot \
+                     follow: remove {dunder} from '{base}'{hash} and add @derive(Eq, Hash) to '{holder_type}', or key \
+                     by one of its fields instead"
+                ),
+                EqualityOwner::Trait(name) => format!(
+                    "'{holder_type}' compares with the default {dunder} of trait '{name}', which a derived Hash cannot \
+                     follow: stop adopting '{name}'{hash} and add @derive(Eq, Hash) to '{holder_type}', or key by one \
+                     of its fields instead"
+                ),
+            }
+        }
+        HashRemedy::OperatorEquality => format!(
+            "The __eq__ of '{holder_type}' serves only its == operator: it does not compare two '{holder_type}' \
+             values, so it provides no Eq, and '{holder_type}' cannot derive Eq beside it; key by one of its fields \
+             instead"
+        ),
+        HashRemedy::AuthoredHash { adopts_hash } => format!(
+            "Add the derives to the declaration of '{holder_type}': @derive({}), and remove its __hash__ method{}: a \
+             set or dict hashes through the Hash derive and never calls __hash__",
+            missing.join(", "),
+            if adopts_hash {
+                " and the 'with Hash' adoption that requires it"
+            } else {
+                ""
+            }
         ),
         HashRemedy::Builtin => {
             format!("'{holder_type}' cannot derive them; use a type that implements Eq and Hash, such as int or str")
@@ -289,6 +354,50 @@ pub fn collection_member_lacks_hash_derives(
     .with_stable_code(HASHED_COLLECTION_MEMBER_CODE)
     .with_hint(hash_remedy_hint(holder_type, missing, remedy))
     .with_note("A set's elements and a dict's keys are compared and hashed, so their type must implement Eq and Hash")
+}
+
+/// A union member that a hashed key cannot hold yet, whatever it implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnhashedUnionMember {
+    /// A type parameter: the union's carrier cannot carry the parameter's Eq and Hash bounds.
+    TypeParameter,
+    /// An imported Rust type: the union's carrier cannot derive through the Rust type's own Eq and Hash.
+    RustType,
+}
+
+/// Report a set element or dict key whose union holds a type parameter or an imported Rust type, which a union key
+/// cannot hash yet, even where the member itself implements `Eq` and `Hash`.
+pub fn union_key_member_not_hashed_yet(
+    role: HashedCollectionRole,
+    member_type: &str,
+    holder_type: &str,
+    kind: UnhashedUnionMember,
+    span: Span,
+) -> CompileError {
+    let role_text = match role {
+        HashedCollectionRole::SetElement => "a set element",
+        HashedCollectionRole::DictKey => "a dict key",
+    };
+    let kind_text = match kind {
+        UnhashedUnionMember::TypeParameter => "a type parameter",
+        UnhashedUnionMember::RustType => "an imported Rust type",
+    };
+    CompileError::type_error(
+        format!(
+            "'{member_type}' cannot be {role_text}: its union member '{holder_type}' is {kind_text}, and a union key \
+             cannot hash {kind_text} yet"
+        ),
+        span,
+    )
+    .with_stable_code(HASHED_COLLECTION_MEMBER_CODE)
+    .with_hint(format!(
+        "Put a model or enum that derives Eq and Hash in the union in place of '{holder_type}', or key by a type \
+         without the union"
+    ))
+    .with_note(
+        "A union key hashes through its own carrier, which derives Eq and Hash only from members it can see whole: it \
+         cannot carry a type parameter's bounds or derive through a Rust type's implementations",
+    )
 }
 
 /// Report a generic call whose type argument lacks `Eq` or `Hash` where the callee uses that type parameter as a set

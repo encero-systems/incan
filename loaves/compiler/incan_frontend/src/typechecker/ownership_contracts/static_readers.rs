@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use super::static_reader_locks::StaticTouches;
 use super::{CallableSource, TypeCheckInfo, TypeChecker, builtins, flow, report, source};
 use crate::ast::{Declaration, Expr, Program, Span, Spanned, Statement};
 use crate::ast_walk::any_spanned_expr_in_body;
@@ -174,6 +175,8 @@ fn implicit_calls(facts: &TypeCheckInfo) -> BTreeMap<Span, Option<&CanonicalSymb
 #[derive(Default)]
 struct Effects {
     writes: BTreeSet<CanonicalSymbolId>,
+    /// Lockable statics the body reads or writes, its callees included after closing.
+    touches: BTreeSet<CanonicalSymbolId>,
     readers: BTreeSet<usize>,
     unknown: bool,
 }
@@ -192,6 +195,9 @@ struct EffectGraph<'a> {
     sites: BTreeMap<Span, Option<usize>>,
     direct: CallEffects,
     uncertain: BTreeSet<Span>,
+    /// Lockable statics by declaration span, and the direct lockable references by evaluated span.
+    lockable: (HashMap<Span, usize>, Vec<CanonicalSymbolId>),
+    touched: CallEffects,
 }
 
 impl<'a> EffectGraph<'a> {
@@ -219,7 +225,12 @@ impl<'a> EffectGraph<'a> {
                     .method_bindings_by_span
                     .get(&identity.declaration_span)
             });
-        if identity.kind == SemanticSourceTargetKind::Method
+        // A method is judged by its body, as a function is, unless an adopter of its trait can replace that body.
+        let replaceable = identity.kind == SemanticSourceTargetKind::Method
+            && self
+                .checker
+                .method_declared_by_trait(self.program, identity.declaration_span);
+        if replaceable
             || inputs.is_some_and(|binding| binding.params.iter().any(|parameter| deferred_input(&parameter.ty)))
         {
             self.effects[slot].writes.extend(self.roots.iter().cloned());
@@ -247,25 +258,23 @@ impl<'a> EffectGraph<'a> {
                 self.reached_call(*span, *target, Some(slot));
             }
         }
-        let root_slots = self
-            .roots
-            .iter()
-            .enumerate()
-            .filter(|(_, root)| root.origin == identity.origin)
-            .map(|(index, root)| (root.declaration_span, index))
-            .collect();
-        let roots: Vec<_> = self.roots.iter().collect();
+        // One pass names every lockable static the body uses; the retained roots among them also record their writes.
         let mut collector = EffectCollector {
             info: &self.checker.type_info,
             origin: &identity.origin,
-            statics: &root_slots,
+            statics: &self.lockable.0,
             effects: LocalEffects::default(),
         };
         collector.body(body);
         for effect in collector.effects.direct {
-            if let Effect::Write(index, span) = effect {
-                self.effects[slot].writes.insert(roots[index].clone());
-                self.direct.entry(span).or_default().insert(roots[index].clone());
+            let (Effect::Read(index) | Effect::Write(index, _)) = effect;
+            let root = &self.lockable.1[index];
+            self.effects[slot].touches.insert(root.clone());
+            if let Effect::Write(_, span) = effect
+                && self.roots.contains(root)
+            {
+                self.effects[slot].writes.insert(root.clone());
+                self.direct.entry(span).or_default().insert(root.clone());
             }
         }
         any_spanned_expr_in_body(body, |expr, span| {
@@ -278,6 +287,12 @@ impl<'a> EffectGraph<'a> {
     /// Resolve calls from checked identities, preserving builtin dispatch and static receiver writes.
     fn expression(&mut self, expr: &Expr, span: Span, owner: Option<usize>) {
         self.initialization_effects(span, owner);
+        if let Some(identity) = super::static_reader_locks::lockable_reference(&self.checker.type_info, span) {
+            self.touched.entry(span).or_default().insert(identity.clone());
+            if let Some(owner) = owner {
+                self.effects[owner].touches.insert(identity.clone());
+            }
+        }
         let facts = &self.checker.type_info;
         if let Some(target) = self.implicit.get(&span) {
             self.reached_call(span, *target, owner);
@@ -298,10 +313,11 @@ impl<'a> EffectGraph<'a> {
                         else {
                             continue;
                         };
-                        if !matches!(
-                            facts.expr_type(value.span),
-                            Some(crate::symbols::ResolvedType::Function(..))
-                        ) {
+                        // A stored Callable value is invoked through its signature, like a function value.
+                        let callback = facts
+                            .expr_type(value.span)
+                            .map(|ty| ty.stored_callable_signature().unwrap_or(ty));
+                        if !matches!(callback, Some(crate::symbols::ResolvedType::Function(..))) {
                             continue;
                         }
                         if let Some(identity) = facts.resolved_identity(value.span)
@@ -320,11 +336,7 @@ impl<'a> EffectGraph<'a> {
                                     self.effects[owner].unknown = true;
                                 }
                             }
-                        } else if matches!(
-                            facts.expr_type(value.span),
-                            Some(crate::symbols::ResolvedType::Function(..))
-                        ) && !matches!(value.node, Expr::Closure(..))
-                        {
+                        } else if !matches!(value.node, Expr::Closure(..)) {
                             self.sites.insert(span, None);
                             if let Some(owner) = owner {
                                 self.effects[owner].writes.extend(self.roots.iter().cloned());
@@ -494,21 +506,10 @@ impl<'a> EffectGraph<'a> {
         }
     }
 
-    /// Propagate each changed (callable, static) fact to its readers once, including recursive components.
-    fn close(mut self) -> (CallEffects, BTreeSet<Span>) {
-        let mut queue: VecDeque<_> = self
-            .effects
-            .iter()
-            .enumerate()
-            .flat_map(|(slot, effect)| effect.writes.iter().cloned().map(move |root| (slot, root)))
-            .collect();
-        while let Some((slot, root)) = queue.pop_front() {
-            for reader in self.effects[slot].readers.iter().copied().collect::<Vec<_>>() {
-                if self.effects[reader].writes.insert(root.clone()) {
-                    queue.push_back((reader, root.clone()));
-                }
-            }
-        }
+    /// Close writes, lockable accesses and unknown effects over every reached caller.
+    fn close(mut self) -> (CallEffects, BTreeSet<Span>, StaticTouches) {
+        self.propagate(|effect| &mut effect.writes);
+        self.propagate(|effect| &mut effect.touches);
         let mut unknown: VecDeque<_> = self
             .effects
             .iter()
@@ -529,6 +530,21 @@ impl<'a> EffectGraph<'a> {
             .filter_map(|(span, slot)| slot.is_none_or(|slot| self.effects[slot].unknown).then_some(*span))
             .collect();
         unknown_sites.extend(self.uncertain);
+        let mut touches = StaticTouches {
+            calls: self.touched,
+            lockable: self.lockable.1.into_iter().collect(),
+            ..StaticTouches::default()
+        };
+        for (span, slot) in &self.sites {
+            if let Some(slot) = slot {
+                touches
+                    .calls
+                    .entry(*span)
+                    .or_default()
+                    .extend(self.effects[*slot].touches.iter().cloned());
+            }
+        }
+        touches.lockable.extend(touches.calls.values().flatten().cloned());
         let mut calls: CallEffects = self
             .sites
             .into_iter()
@@ -540,7 +556,30 @@ impl<'a> EffectGraph<'a> {
         for (span, writes) in self.direct {
             calls.entry(span).or_default().extend(writes);
         }
-        (calls, unknown_sites)
+        (calls, unknown_sites, touches)
+    }
+
+    /// Propagate each changed (callable, static) fact of one kind to its readers once, including recursive components.
+    fn propagate(&mut self, facts: fn(&mut Effects) -> &mut BTreeSet<CanonicalSymbolId>) {
+        let mut queue: VecDeque<_> = self
+            .effects
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(slot, effect)| {
+                facts(effect)
+                    .iter()
+                    .cloned()
+                    .map(move |root| (slot, root))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        while let Some((slot, root)) = queue.pop_front() {
+            for reader in self.effects[slot].readers.iter().copied().collect::<Vec<_>>() {
+                if facts(&mut self.effects[reader]).insert(root.clone()) {
+                    queue.push_back((reader, root.clone()));
+                }
+            }
+        }
     }
 }
 
@@ -629,16 +668,29 @@ impl TypeChecker {
             sites: BTreeMap::new(),
             direct: BTreeMap::new(),
             uncertain: BTreeSet::new(),
+            lockable: super::static_reader_locks::lockable_statics(&self.type_info, program),
+            touched: BTreeMap::new(),
         };
+        // A retained local root always records its writes, whatever its initializer.
+        for root in effects.roots.iter().filter(|root| root.origin == effects.origin) {
+            if !effects.lockable.0.contains_key(&root.declaration_span) {
+                effects
+                    .lockable
+                    .0
+                    .insert(root.declaration_span, effects.lockable.1.len());
+                effects.lockable.1.push(root.clone());
+            }
+        }
         for candidate in &candidates {
             effects.inventory(candidate.owner, candidate.callable.body());
         }
-        let (calls, unknown) = effects.close();
-        let deferred = deferred_effects(&candidates, &self.type_info, &calls);
+        let (calls, unknown, mut touches) = effects.close();
+        let (deferred, deferred_touches) = deferred_effects(&candidates, &self.type_info, [&calls, &touches.calls]);
+        touches.deferred = deferred_touches;
         let mut errors = Vec::new();
         let mut retained = Vec::new();
         for candidate in candidates {
-            match checked_reader_flow(self, &candidate, &calls, &deferred, &unknown) {
+            match checked_reader_flow(self, &candidate, &calls, &deferred, &unknown, &touches) {
                 Ok(flow) => retained.push((candidate.owner.clone(), std::sync::Arc::new(flow))),
                 Err(conflicts) => errors.extend(conflicts),
             }
@@ -656,6 +708,7 @@ fn checked_reader_flow(
     calls: &CallEffects,
     deferred: &CallEffects,
     unknown: &BTreeSet<Span>,
+    touches: &StaticTouches,
 ) -> Result<StaticReaderFlow, Vec<CompileError>> {
     let graph = source::build_static_reader_graph(
         checker,
@@ -664,23 +717,29 @@ fn checked_reader_flow(
         candidate.owner,
         calls,
         deferred,
+        touches,
     )
     .map_err(|stop| vec![unproven(candidate, stop.span, &stop.reason)])?;
     let analysis = flow::analyze(&graph).map_err(|fault| vec![unproven(candidate, candidate.span, fault.0)])?;
-    let conflicts: Vec<_> = report::conflicts(&graph, &analysis, &checker.type_info)
+    let mut conflicts: Vec<_> = report::conflicts(&graph, &analysis, &checker.type_info)
         .into_iter()
         .map(|error| {
             if unknown.contains(&error.span) {
-                unproven(
-                    candidate,
-                    error.span,
-                    "this operation's static effects are not available",
-                )
+                unproven(candidate, error.span, &unseen_effects(checker, error.span))
             } else {
                 error
             }
         })
         .collect();
+    if conflicts.is_empty() {
+        conflicts = super::static_reader_locks::lock_conflicts(
+            &graph,
+            &analysis,
+            candidate.callable.body(),
+            &checker.type_info,
+            &touches.lockable,
+        );
+    }
     if conflicts.is_empty() {
         Ok(StaticReaderFlow { graph, analysis })
     } else {
@@ -689,9 +748,14 @@ fn checked_reader_flow(
 }
 
 /// Retain possible work for every lazy expression in a candidate frame, including a generator whose own source is
-/// independent. The existing retained loan ancestry carries this environment to its actual poll position.
-fn deferred_effects(candidates: &[ReaderBody<'_>], facts: &TypeCheckInfo, calls: &CallEffects) -> CallEffects {
-    let mut deferred = BTreeMap::new();
+/// independent. The existing retained loan ancestry carries this environment to its actual poll position. One walk of
+/// each candidate body answers both maps: the writes of `maps[0]` and the static touches of `maps[1]`.
+fn deferred_effects(
+    candidates: &[ReaderBody<'_>],
+    facts: &TypeCheckInfo,
+    maps: [&CallEffects; 2],
+) -> (CallEffects, CallEffects) {
+    let mut deferred = [BTreeMap::new(), BTreeMap::new()];
     for candidate in candidates {
         any_spanned_expr_in_body(candidate.callable.body(), |expr, span| {
             let lazy = matches!(expr, Expr::Generator(_) | Expr::Closure(..))
@@ -705,18 +769,21 @@ fn deferred_effects(candidates: &[ReaderBody<'_>], facts: &TypeCheckInfo, calls:
                             == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator))
                     });
             if lazy {
-                let writes = calls
-                    .range(span..)
-                    .take_while(|(site, _)| site.start < span.end)
-                    .filter(|(site, _)| deferred_work(expr, span, **site, facts))
-                    .flat_map(|(_, writes)| writes.iter().cloned())
-                    .collect();
-                deferred.insert(span, writes);
+                for (calls, deferred) in maps.iter().zip(&mut deferred) {
+                    let effects = calls
+                        .range(span..)
+                        .take_while(|(site, _)| site.start < span.end)
+                        .filter(|(site, _)| deferred_work(expr, span, **site, facts))
+                        .flat_map(|(_, effects)| effects.iter().cloned())
+                        .collect();
+                    deferred.insert(span, effects);
+                }
             }
             false
         });
     }
-    deferred
+    let [writes, touches] = deferred;
+    (writes, touches)
 }
 
 /// A generator evaluates its first source eagerly; only its element, filters and later sources execute on polls.
@@ -768,6 +835,19 @@ fn retain_candidate<'a>(
             owner,
             readers,
         });
+    }
+}
+
+/// Why a call at `span` may write the reader's static: the checker cannot see the body it runs, such as a trait
+/// method an adopter can replace, a Callable value, or another module's initializer. The callee is named when the call
+/// resolves to one.
+fn unseen_effects(checker: &TypeChecker, span: Span) -> String {
+    match checker.type_info.resolved_identity(span) {
+        Some(callee) => format!(
+            "the checker cannot see what `{}` does to static storage here",
+            callee.declaration_name
+        ),
+        None => "the checker cannot see what this call does to static storage".to_owned(),
     }
 }
 

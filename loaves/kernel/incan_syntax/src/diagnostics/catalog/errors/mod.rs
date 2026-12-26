@@ -36,11 +36,11 @@ pub use types::{
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};
 pub use capability_requirements::{
-    AUTOMATIC_DERIVE_FIELD_CODE, DerivedMember, HASHED_COLLECTION_MEMBER_CODE, HashRemedy, HashedCollectionRole,
-    TASK_ARGUMENT_CODE, TaskArgument, argument_is_not_a_task, collection_member_lacks_hash_derives,
-    json_stringify_value_lacks_serialize, member_type_has_no_json_form, member_type_lacks_automatic_derives,
-    member_type_lacks_json_protocol, native_field_clone_not_retained, native_tuple_field_copy_not_retained,
-    type_argument_lacks_hash_derives,
+    AUTOMATIC_DERIVE_FIELD_CODE, DerivedMember, EqualityOwner, HASHED_COLLECTION_MEMBER_CODE, HashRemedy,
+    HashedCollectionRole, TASK_ARGUMENT_CODE, TaskArgument, UnhashedUnionMember, argument_is_not_a_task,
+    collection_member_lacks_hash_derives, json_stringify_value_lacks_serialize, member_type_has_no_json_form,
+    member_type_lacks_automatic_derives, member_type_lacks_json_protocol, native_field_clone_not_retained,
+    native_tuple_field_copy_not_retained, type_argument_lacks_hash_derives, union_key_member_not_hashed_yet,
 };
 pub use const_eval::{
     builtin_arity, builtin_bool_type_not_supported, builtin_expects_iterable, builtin_expects_list,
@@ -151,11 +151,12 @@ pub use types::{
     method_decorator_receiver_spelling, missing_field, missing_method, missing_required_argument,
     missing_required_constructor_field, missing_return_type, missing_rust_associated_type, missing_trait_method,
     missing_trait_property, mixed_width_integer_arithmetic, module_not_callable, module_private_method,
-    mut_marker_on_copied_scalar, mutable_c_borrow_requires_mut, mutable_rust_borrow_requires_mut, mutation_without_mut,
-    named_pattern_not_supported, native_attribute_argument_not_scalar, native_attribute_argument_unsupported,
-    newtype_coercion_cycle, newtype_constructor_shape, no_overload_accepts_call,
-    nominal_rust_trait_adoption_unsupported, nominal_rust_trait_method_unsupported, non_exhaustive_match, not_hashable,
-    not_indexable, operator_has_no_type_parameter_bound, pattern_alternation_binding_mismatch,
+    mut_marker_on_copied_scalar, mutable_c_borrow_requires_mut, mutable_callable_lent_shared,
+    mutable_rust_borrow_requires_mut, mutation_without_mut, named_pattern_not_supported,
+    native_attribute_argument_not_scalar, native_attribute_argument_unsupported, newtype_coercion_cycle,
+    newtype_constructor_shape, no_overload_accepts_call, nominal_rust_trait_adoption_unsupported,
+    nominal_rust_trait_method_unsupported, non_exhaustive_match, not_hashable, not_indexable,
+    operator_has_no_type_parameter_bound, pattern_alternation_binding_mismatch,
     pattern_alternation_binding_mutability_mismatch, pattern_alternation_binding_type_mismatch,
     positional_constructor_args_not_supported, positional_pattern_not_supported, private_class_constructor_field,
     private_field, private_method, private_property, property_called_as_method, protected_builtin_binding,
@@ -199,5 +200,7 @@ pub use types::{
     value_has_no_printed_form, value_not_callable, writable_binding_of_copied_element,
     writable_binding_of_read_only_place, yield_outside_generator,
 };
+pub use types::{CallableDefaultRemedy, with_callable_default_remedy};
+pub use types::{HookUse, ImmutableBinding, change_through_immutable_binding};
 pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
 pub use types::{binding_without_type, expression_without_type, trait_used_as_type_argument};

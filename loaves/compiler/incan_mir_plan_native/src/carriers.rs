@@ -287,6 +287,7 @@ fn fold_callee(callee: &mut Callee, remap: &mut NominalRemap) -> Result<(), Stri
         | CalleeKind::SharedCallableBody(types)
         | CalleeKind::CallClosure(types)
         | CalleeKind::CallClosureOnce(types)
+        | CalleeKind::CallBorrowingClosureOnce(types)
         | CalleeKind::CallBorrowingClosure(types)
         | CalleeKind::CallExclusiveClosure(types)
         | CalleeKind::CallLendingClosure(types)

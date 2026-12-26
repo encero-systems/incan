@@ -171,6 +171,47 @@ pub fn call_argument_type_mismatch(
     error
 }
 
+/// What a Callable value can do whose shape lacks a parameter default the expected Callable type promises, so that a
+/// caller may omit that argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallableDefaultRemedy {
+    /// A closure, which cannot declare a default: pass a function that declares it, or drop it from the Callable type.
+    Closure,
+    /// A function that does not declare the default: declare it, or drop it from the Callable type.
+    Function,
+    /// A value the checker cannot trace to a closure or a function, such as a forwarded parameter: declare the default
+    /// where the value is defined, or drop it from the Callable type.
+    Value,
+}
+
+/// Explain a Callable value refused for the parameter defaults (`omitted`, each named as the Callable type names it)
+/// that the expected Callable type lets a caller omit and the value does not declare.
+pub fn with_callable_default_remedy(
+    error: CompileError,
+    omitted: &[String],
+    remedy: CallableDefaultRemedy,
+) -> CompileError {
+    let omitted = omitted
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    error.with_hint(match remedy {
+        CallableDefaultRemedy::Closure => format!(
+            "The Callable type lets a caller omit {omitted}, and a closure cannot declare a default: pass a function \
+             that declares the default, or drop it from the Callable type"
+        ),
+        CallableDefaultRemedy::Function => format!(
+            "The Callable type lets a caller omit {omitted}: declare the default on the function, or drop it from the \
+             Callable type"
+        ),
+        CallableDefaultRemedy::Value => format!(
+            "The Callable type lets a caller omit {omitted}: declare the default where the value is defined, or drop \
+             it from the Callable type"
+        ),
+    })
+}
+
 /// Add smart hints based on the expected and found types.
 fn add_type_mismatch_hints(mut error: CompileError, expected: &str, found: &str) -> CompileError {
     // Result/Option unwrapping hints

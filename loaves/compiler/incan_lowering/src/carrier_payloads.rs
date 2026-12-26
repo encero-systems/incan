@@ -33,7 +33,13 @@ pub(crate) fn carrier_payload_clone_declaration(
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Option<ExternalFunction>, String> {
-    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(ty) {
+    if numeric_carrier(ty)
+        || matches!(
+            ty,
+            PlanType::Bool | PlanType::Unit | PlanType::Decimal | PlanType::TypeToken(_)
+        )
+        || frozen_observation_type(ty)
+    {
         return Ok(None);
     }
     let reference = match ty {

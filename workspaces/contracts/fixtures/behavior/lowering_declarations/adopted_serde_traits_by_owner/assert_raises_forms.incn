@@ -7,8 +7,71 @@ def explode() -> None:
     _ = int("not a number")
 
 
+model Counter:
+    value: int
+
+
+def parse_number(value: str) -> int:
+    """Return a parsed value or raise while the deferred call is running."""
+    return int(value)
+
+
+def change(mut counter: Counter, value: str) -> None:
+    """Show a mutation performed by the asserted call before its failure."""
+    counter.value += 1
+    _ = int(value)
+
+
+def consume(values: Generator[int], label: str) -> None:
+    """Transfer an owned cursor while retaining the other captured input."""
+    assert values.count() == 1
+    _ = int(label)
+
+
+def message_after_failure(counter: Counter) -> str:
+    """Observe the mutation after the asserted call has released its exclusive loan."""
+    assert counter.value == 1
+    return str(int("message failure"))
+
+
+def wrong_category(mut counter: Counter) -> None:
+    """Evaluate the computed message only after the actual ValueError fails to match KeyError."""
+    assert change(counter, "bad") raises KeyError, message_after_failure(counter)
+
+
+def configurable(step: int = 1) -> None:
+    """Keep the source default when the helper takes a zero-argument callable view."""
+    _ = int("bad")
+
+
+def message() -> str:
+    """Evaluate a normal helper argument before invocation."""
+    return "computed"
+
+
 pub def main() -> None:
+    """1. Match the existing statement/helper forms. 2. Verify deferred expressions and call binding."""
+    # 1. Match the existing statement and helper forms.
     assert explode() raises ValueError, "expected failure"
     println("statement form passed")
     assert_raises[ValueError](explode, "expected failure")
     println("helper form passed")
+    # 2. Verify deferred expressions and the helper's normal call binding.
+    label = "bad"
+    assert parse_number(label) raises ValueError, f"invalid {label}"
+    assert parse_number(str(int("bad argument"))) raises ValueError, str(int("unused message"))
+    mut counter = Counter(value=0)
+    assert change(counter, label) raises ValueError
+    assert counter.value == 1
+    mut changed = Counter(value=0)
+    assert wrong_category(changed) raises ValueError
+    assert changed.value == 1
+    values = (value for value in [1])
+    assert consume(values, label) raises ValueError
+    assert label == "bad"
+    assert_raises[ValueError](explode, message())
+    assert_raises[ValueError](msg=message(), block=explode)
+    assert_raises[ValueError](*(explode, "computed"))
+    arguments = (explode, "computed")
+    assert_raises[ValueError](*arguments)
+    assert_raises[ValueError](configurable)

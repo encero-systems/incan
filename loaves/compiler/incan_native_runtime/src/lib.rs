@@ -20,6 +20,9 @@ mod decimals;
 mod diverging_errors;
 mod frozen_collections;
 mod frozen_text;
+#[cfg(test)]
+mod generator_callback_value_tests;
+mod generator_callback_values;
 mod generators;
 mod generic_decorators;
 mod initialization_claims;
@@ -93,6 +96,12 @@ pub use frozen_collections::{
     frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
 pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
+pub use generator_callback_values::{
+    all_value_generator, any_value_generator, filter_lent_generator, filter_value_generator, find_lent_generator,
+    find_static_generator, find_value_generator, flat_map_frozen_list_value_generator,
+    flat_map_frozen_set_value_generator, flat_map_value_generator, fold_value_generator, for_each_value_generator,
+    skip_while_lent_generator, skip_while_value_generator, take_while_lent_generator, take_while_value_generator,
+};
 pub use generators::{
     all_int_generator, any_int_generator, any_text_callable_generator, batch_generator, bool_callable_step_generator,
     bool_step_generator, chain_generators, count_generator, empty_generator, enumerate_generator,
@@ -152,7 +161,7 @@ pub use pattern_assertions::{
     unexpected_some_with, unwrap_err, unwrap_none,
 };
 pub use race::race_pair;
-pub use raises_assertions::assert_raises_deferred;
+pub use raises_assertions::{assert_raises_value, finish_raises_failure, raises_failure};
 pub use seed_calls::{
     borrow_mut_dict, borrow_mut_dict_with_key_text, contains_dict, contains_list, contains_set, count_list,
     default_dict, get_dict, get_dict_with_key_text, index_list, optional_dict, text_items,
@@ -177,8 +186,9 @@ pub use text_codecs::{
     text_codec_errors_valid, validate_encoder_label,
 };
 pub use tuple_iterators::{
-    ZipLists, clone_zip, enumerate_bytes, enumerate_list, enumerate_text, poll_zip, text_scalar_at, text_scalar_width,
-    zip_lists, zip_lists_generator,
+    ZipLists, clone_zip, enumerate_bytes, enumerate_dict, enumerate_frozen_bytes, enumerate_frozen_dict,
+    enumerate_frozen_list, enumerate_frozen_set, enumerate_frozen_text, enumerate_generator_values, enumerate_set,
+    enumerate_slice, enumerate_text, poll_zip, text_scalar_at, text_scalar_width, zip_lists, zip_lists_generator,
 };
 pub use validation_errors::{format_validation_error, make_coded_validation_error, make_validation_error};
 

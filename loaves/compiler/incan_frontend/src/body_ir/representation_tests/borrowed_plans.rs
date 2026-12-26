@@ -163,8 +163,6 @@ fn function<'a>(plans: &'a BTreeMap<String, String>, name: &str) -> Result<&'a S
 /// Operators, a condition and an owned use read a borrowed scalar through its reference.
 #[test]
 fn borrowed_scalars_are_read_through_their_reference() -> Result<(), Box<dyn std::error::Error>> {
-    frozen_empty_queries_have_native_plans()?;
-    integer_helper_widths_have_native_plans()?;
     let template = "def add(x: {borrow:int}) -> int:\n    return x + 1\n\ndef negate(x: {borrow:int}) -> int:\n    return -x\n\ndef less(a: {borrow:int}, b: int) -> bool:\n    return a < b\n\ndef check(flag: {borrow:bool}) -> int:\n    if flag:\n        return 1\n    return 0\n\ndef peek(x: {borrow:int}) -> int:\n    return x\n\ndef copy_out(flag: {borrow_mut:bool}) -> bool:\n    return flag\n";
     for spelling in [EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
@@ -190,7 +188,6 @@ fn borrowed_scalars_are_read_through_their_reference() -> Result<(), Box<dyn std
 /// a list.
 #[test]
 fn writes_through_an_exclusive_borrow_replace_its_referent() -> Result<(), Box<dyn std::error::Error>> {
-    ordinary_async_captures_keep_their_declared_storage()?;
     let template = "def set(mut x: {borrow_mut:int}) -> None:\n    x = 3\n\ndef bump(mut x: {borrow_mut:int}, step: {borrow:int}) -> None:\n    x += step\n\ndef rename(mut text: {borrow_mut:str}) -> None:\n    text = \"changed\"\n\ndef reset(mut items: {borrow_mut:list[int]}) -> None:\n    items = [1]\n";
     for spelling in [EXPLICIT] {
         let plans = planned(&spelled(template, spelling))?;
@@ -206,6 +203,14 @@ fn writes_through_an_exclusive_borrow_replace_its_referent() -> Result<(), Box<d
                 "{name}: {plan}"
             );
         }
+    }
+    // The ownership check tells the author to clone a writable alias before changing it; the clone owns a copy.
+    let aliases = planned(
+        "def grow(mut counts: dict[str, int], mut seen: set[int]) -> int:\n    counts_copy = counts.clone()\n    seen_copy = seen.clone()\n    counts[\"b\"] = 2\n    seen.add(2)\n    return len(counts_copy) + len(seen_copy)\n",
+    )?;
+    let grow = function(&aliases, "grow")?;
+    for referent in ["Deref(Dict(Str, Int))", "Deref(Set(Int))"] {
+        assert!(grow.contains(referent), "{referent}: {grow}");
     }
     let source = r#"
 class Cart:
@@ -636,9 +641,6 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 /// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
-    mutable_rest_packs_have_owned_layouts()?;
-    observed_empty_literals_have_exact_layouts()?;
-    range_observations_have_one_materialization()?;
     let source = r#"
 model Point:
     x: int
@@ -775,10 +777,11 @@ fn a_function_read_as_a_value_registers_its_name_once() -> Result<(), Box<dyn st
 }
 
 /// A list construct without a slice route reads a lent slice through a copy taken at that construct: concatenation,
-/// `min` and `max`, `enumerate`, `zip`, `sum` and `sorted`. `bool` measures the slice in place, and a closure captures
+/// `min` and `max`, `zip`, `sum` and `sorted`. `enumerate` and `bool` read the slice in place, and a closure captures
 /// the slice it reads.
 #[test]
 fn slice_inputs_reach_list_constructs_without_a_slice_route() -> Result<(), Box<dyn std::error::Error>> {
+    super::enumeration_plans::verify_sources()?;
     let source = r#"
 def concat(values: list[int], others: list[int]) -> list[int]:
     return values + others
@@ -832,7 +835,7 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
     let unit = lowered(source)?;
     let plans = rendered(&unit);
     let copied = [
-        "concat", "prefixed", "nested", "largest", "smallest", "pairs", "zipped", "ordered", "total",
+        "concat", "prefixed", "nested", "largest", "smallest", "zipped", "ordered", "total",
     ];
     for name in copied {
         let plan = function(&plans, name)?;
@@ -841,6 +844,11 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
             "{name}: {plan}"
         );
     }
+    let pairs = function(&plans, "pairs")?;
+    assert!(
+        pairs.contains("enumerate_slice") && !pairs.contains("[]::to_vec"),
+        "{pairs}"
+    );
     let truth = function(&plans, "truth")?;
     assert!(truth.contains("[]::len") && !truth.contains("[]::to_vec"), "{truth}");
     // A closure in a loop borrows a field of the slice's element, as a capture of a lent vector did.
@@ -862,8 +870,6 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
 /// it holds. The program is the `dev7_nested_carrier_ownership` library case.
 #[test]
 fn narrowed_lent_carrier_inputs_read_their_payload_through_the_reference() -> Result<(), Box<dyn std::error::Error>> {
-    union_payloads_have_closed_layouts()?;
-    generator_captures_keep_owned_snapshots()?;
     lowered(
         r#"
 @derive(Clone)
@@ -945,6 +951,7 @@ def run() -> None:
 }
 
 /// Ordinary coroutine constructors retain all borrowed models and an evaluator's mutable owned string.
+#[test]
 fn ordinary_async_captures_keep_their_declared_storage() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 model Value:
@@ -970,6 +977,7 @@ async def observe(a: Borrowed[Value], b: Borrowed[Value]) -> int:
 }
 
 /// Frozen emptiness reads each immutable receiver through the same length contract as len.
+#[test]
 fn frozen_empty_queries_have_native_plans() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
 def raw(value: FrozenBytes) -> bool:
@@ -992,6 +1000,7 @@ def unique(value: FrozenSet[int]) -> bool:
 }
 
 /// Overflow policies retain the selected native integer width for every registry-admitted helper.
+#[test]
 fn integer_helper_widths_have_native_plans() -> Result<(), Box<dyn std::error::Error>> {
     use incan_lang::lang::types::numerics::{self, IntegerHelperFamily, IntegerHelperOperation};
     let mut source = String::new();
@@ -1025,6 +1034,7 @@ fn integer_helper_widths_have_native_plans() -> Result<(), Box<dyn std::error::E
 }
 
 /// Empty observed values have no inhabitant in their unconstrained slots; later writes still determine a binding.
+#[test]
 fn observed_empty_literals_have_exact_layouts() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         r#"def observe() -> None:
@@ -1042,6 +1052,7 @@ fn observed_empty_literals_have_exact_layouts() -> Result<(), Box<dyn std::error
 }
 
 /// Every newly admitted union payload has a complete native owner and a closed callable boundary.
+#[test]
 fn union_payloads_have_closed_layouts() -> Result<(), Box<dyn std::error::Error>> {
     for source in [
         r#"def keep(value: decimal[5, 2] | str) -> decimal[5, 2] | str:
@@ -1093,6 +1104,7 @@ def total() -> None:
 }
 
 /// Direct cursors remain lazy, while every list observation consumes one materialized range, not a cursor alias.
+#[test]
 fn range_observations_have_one_materialization() -> Result<(), Box<dyn std::error::Error>> {
     let plans = planned(
         r#"
@@ -1123,6 +1135,7 @@ def deferred() -> int:
 }
 
 /// Owned nominal, collection and tuple captures use the same snapshot policy as a reusable closure environment.
+#[test]
 fn generator_captures_keep_owned_snapshots() -> Result<(), Box<dyn std::error::Error>> {
     lowered(
         r#"
@@ -1138,10 +1151,23 @@ def observe() -> None:
     assert values.collect() == [11, 11]
 "#,
     )?;
+    // A collected generator of owned callables holds what its iterable holds, beside a live local borrow.
+    lowered(
+        r#"
+def observe() -> None:
+    value = 2
+    shared: Borrowed[int] = value
+    step: Callable[(int) -> int] = (item) => item + 1
+    callables = [step]
+    results = (item for item in callables).collect()
+    assert results[0](int(shared)) == 3
+"#,
+    )?;
     Ok(())
 }
 
 /// A mutable rest pack is owned by the callee; changes to it do not change the spread source collections.
+#[test]
 fn mutable_rest_packs_have_owned_layouts() -> Result<(), Box<dyn std::error::Error>> {
     lowered(
         r#"
@@ -1159,6 +1185,112 @@ def observe() -> None:
     assert positional(*values) == 3
     assert keywords(**labels) == 2
     assert values == [1, 2] and labels == {"a": 1}
+"#,
+    )?;
+    Ok(())
+}
+
+/// Iterator callbacks use each owned item layout, rather than a scalar-family guess or an allocated step cursor.
+#[test]
+fn generic_iterator_callbacks_have_closed_layouts() -> Result<(), Box<dyn std::error::Error>> {
+    lowered(
+        r#"
+model Entry:
+    value: int
+
+def entry_value(value: Entry) -> int:
+    return value.value
+
+def keep_entry(value: Entry) -> bool:
+    return value.value > 0
+
+def narrow(value: i16) -> f32:
+    return 2.0f32
+
+def positive(value: float) -> bool:
+    return value > 0.0
+
+def first(value: tuple[int, int]) -> int:
+    return value.0
+
+def present(value: str) -> bool:
+    return len(value) > 0
+
+def expand(value: str) -> set[str]:
+    return {value}
+
+
+def true_value(value: bool) -> bool:
+    return value
+
+def append_text(acc: str, item: str) -> str:
+    return acc + item
+
+
+const NAMES: FrozenList[str] = ["a", "b"]
+const POINTS: FrozenSet[tuple[str, int]] = {("a", 1)}
+
+def names(value: int) -> FrozenList[str]:
+    return NAMES
+
+def points(value: int) -> FrozenSet[tuple[str, int]]:
+    return POINTS
+
+def twice_wide(value: int) -> int:
+    return value * 2
+
+def twice_narrow(value: i16) -> int:
+    return twice_wide(int(value))
+
+
+model Seed:
+    value: int
+
+    def clone(self) -> Self:
+        return Seed(value=self.value + 10)
+
+def add_seed(acc: Seed, item: int) -> Seed:
+    return Seed(value=acc.value + item)
+
+def fold_owned[U](values: Generator[int], initial: U, combine: Callable[(U, int) -> U]) -> U:
+    return values.fold(initial, combine)
+
+
+def held_map(transform: Callable[(int) -> int]) -> list[int]:
+    return (value for value in [1, 2]).map(transform).collect()
+
+def observe() -> None:
+    assert (value for value in [1]).iter().collect() == [1]
+    assert (value for value in [(1, 2)]).iter().collect() == [(1, 2)]
+    assert zip([1], [2]).iter().collect() == [(1, 2)]
+    assert zip([1], [2]).map(first).collect() == [1]
+    assert zip([1], [2]).collect() == [(1, 2)]
+    assert zip([1], [2]).count() == 1
+    callback = twice_wide
+    assert (value for value in [1i16]).map(callback).collect() == [2]
+    assert held_map(twice_wide) == [2, 4]
+    assert (value for value in [1] if false).fold(Seed(value=2), add_seed).value == 12
+    assert fold_owned((value for value in [1]), Seed(value=2), add_seed).value == 13
+    assert (value for value in [1]).flat_map(names).take(1).collect() == ["a"]
+    assert (value for value in [1]).flat_map(points).collect() == [("a", 1)]
+    assert (value for value in [1i16]).map(twice_narrow).collect() == [2]
+    assert (value for value in [1i16]).map(twice_wide).collect() == [2]
+    assert (value for value in [true, true]).all(true_value)
+    assert (value for value in [1.0, 2.0]).any(positive)
+    assert (value for value in ["a", "b"]).fold("x", append_text) == "xab"
+    assert (value for value in ["a", "b"]).reduce("x", append_text) == "xab"
+    assert (value for value in ["", "a"]).find(present) == Some("a")
+    (value for value in ["a"]).fold("", append_text)
+    (value for value in ["a"]).find(present)
+    assert (value for value in [Entry(value=2)]).map(entry_value).collect() == [2]
+    assert len((value for value in [Entry(value=2)]).filter(keep_entry).collect()) == 1
+    assert (value for value in [1i16]).map(narrow).collect() == [2.0f32]
+    assert (value for value in [1.0, 2.0]).take_while(positive).collect() == [1.0, 2.0]
+    assert (value for value in [(1, 2)]).map(first).collect() == [1]
+    assert (value for value in ["a", ""]).filter(present).collect() == ["a"]
+    assert (value for value in ["a"]).flat_map(expand).collect() == ["a"]
+    assert (value for value in [(1, 2)]).enumerate().collect() == [(0, (1, 2))]
+    assert (value for value in [(1, 2)]).zip((value for value in ["a"])).collect() == [((1, 2), "a")]
 "#,
     )?;
     Ok(())

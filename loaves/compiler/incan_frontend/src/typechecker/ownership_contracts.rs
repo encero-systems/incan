@@ -32,6 +32,7 @@ pub(super) mod place_bindings;
 pub(super) mod projection;
 mod report;
 mod source;
+mod static_reader_locks;
 mod static_readers;
 pub(in crate::typechecker) use static_readers::StaticReaderFlow;
 pub(super) mod stored_borrows;
@@ -531,11 +532,12 @@ impl TypeChecker {
             self.refused_ownership_authorities.insert(identity.clone());
             self.errors.push(
                 CompileError::type_error(
-                    "A plain owned field cannot store a borrowed value".to_string(),
+                    "A plain owned field cannot store an exclusive borrow itself".to_string(),
                     unavailable_span,
                 )
                     .with_stable_code("INCAN-T0123")
-                    .with_note("The field's declared type owns its value; the borrowed source is not copied or cloned into it")
+                    .with_note("The field's declared type owns its value; a value read through a borrow is copied into it, an exclusive borrow itself never is")
+                    .with_hint("Write `.clone()` to store a copy")
                     .with_hint("Declare the carrying field as a type parameter and instantiate the carrier as Carrier[Borrowed[T]]"),
             );
             return;

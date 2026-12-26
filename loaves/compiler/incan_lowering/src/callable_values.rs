@@ -1,8 +1,8 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
 use incan_mir_plan_native::{
-    CalleeKind, Constant, ExternalFunction, Function, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind,
-    assign as plan_assign,
+    CalleeKind, Constant, ExternalFunction, Function, Local, Operand, OperandKind, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, BodyIrModule, LocalCallableTarget, MethodTarget, Operand as SourceOperand,
@@ -248,12 +248,24 @@ fn call_callable_place(
     } else {
         scalar_place(builder, &held.place, span)?
     };
+    let callable = lent_callable(&builder.locals, callable);
     let signature = callable_signature(&place_type(&builder.locals, &callable))?;
     let Some(result) = signature.last().cloned() else {
         return Err("invalid Body IR callable signature without return type".into());
     };
     let parameters = &signature[..signature.len() - 1];
-    let operands = if let Some(view) = view.filter(|view| *view != signature) {
+    // A callable whose own inputs are plain, such as a function item's pointer, takes a call that supplies every slot
+    // directly; the bound's presence inputs are for an omitted slot or a callable that holds presence itself.
+    let plain_supply = !has_defaulted_slots(binding)
+        && view.is_some_and(|view| {
+            view.len() == signature.len()
+                && view.iter().zip(&signature).all(|(wanted, held)| {
+                    wanted == held
+                        || crate::callable_optionals::optional_slot(builder, wanted)
+                            .is_some_and(|(_, payload)| payload == *held)
+                })
+        });
+    let operands = if let Some(view) = view.filter(|view| *view != signature && !plain_supply) {
         let (view_result, inputs) = view.split_last().ok_or("invalid callable view without result")?;
         if *view_result != result {
             return Err("invalid callable view result".into());
@@ -280,7 +292,7 @@ fn call_callable_place(
         None => temporary(builder, result.clone(), span),
     };
     match place_type(&builder.locals, &callable) {
-        PlanType::ClosureOnce(_) => {
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
             if held.fact != OwnershipFact::Move || !held.last_use {
                 return Err("unsupported Body IR consuming callable requires a moved last-use invocation".into());
             }
@@ -305,12 +317,20 @@ fn call_callable_place(
     } else {
         held.fact
     };
-    let value = place_read(builder, &held.place, fact, span)?;
+    // A function pointer or item a shared borrow lends is read by copy through the borrow.
+    let value = if matches!(callable.projection, Projection::Deref(_)) {
+        Operand {
+            kind: OperandKind::Copy(callable),
+            span: span.clone(),
+        }
+    } else {
+        place_read(builder, &held.place, fact, span)?
+    };
     lower_callable_result(builder, CalleeKind::Value(value), operands, output, result, span)
 }
 
 /// Transfer an owned callable environment once, preserving packed argument and result ownership.
-fn call_closure_once(
+pub(crate) fn call_closure_once(
     builder: &mut Builder,
     callable: Place,
     signature: &[PlanType],
@@ -319,10 +339,18 @@ fn call_closure_once(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let packed = packed_arguments(builder, signature, operands, span)?;
+    let callee = if matches!(
+        place_type(&builder.locals, &callable),
+        PlanType::BorrowingClosureOnce(_)
+    ) {
+        CalleeKind::CallBorrowingClosureOnce(signature.to_vec())
+    } else {
+        CalleeKind::CallClosureOnce(signature.to_vec())
+    };
     forget_owned(builder, callable.local);
     lower_callable_result(
         builder,
-        CalleeKind::CallClosureOnce(signature.to_vec()),
+        callee,
         vec![read_place(callable, true, span), read_place(packed, true, span)],
         output,
         signature[signature.len() - 1].clone(),
@@ -376,6 +404,29 @@ fn packed_arguments(
     track_rvalue_moves(builder, &tuple);
     builder.emit(plan_assign(packed.clone(), tuple, span));
     Ok(packed)
+}
+
+/// RFC 164: a shared borrow of a held closure, function pointer or function item, such as a payload matched out of a
+/// borrowed `Option` or a `Borrowed[Callable[...]]` parameter, is called through the callable it lends.
+fn lent_callable(locals: &[Local], callable: Place) -> Place {
+    match place_type(locals, &callable) {
+        PlanType::ScalarRef(referent)
+            if callable.projection == Projection::Whole
+                && matches!(
+                    referent.as_slice(),
+                    [PlanType::Closure(_)
+                        | PlanType::BorrowingClosure(_)
+                        | PlanType::FunctionPointer(_)
+                        | PlanType::FunctionItem(..)]
+                ) =>
+        {
+            Place {
+                projection: Projection::Deref(referent[0].clone()),
+                ..callable
+            }
+        }
+        _ => callable,
+    }
 }
 
 /// The exact native view selected from the checked callable's storage.

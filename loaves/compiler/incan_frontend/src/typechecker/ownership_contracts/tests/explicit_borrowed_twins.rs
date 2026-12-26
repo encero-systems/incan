@@ -599,6 +599,22 @@ const TWIN_CASES: &[SourceRow<TypeChecker>] = &[
             Ok(())
         },
     },
+    SourceRow {
+        name: "retained_iterator_items_require_clone",
+        source: "def retained(value: Generator[int]) -> bool:\n    return true\n\ndef callbacks() -> None:\n    first = (value for value in [(item for item in [1])])\n    first.filter(retained)\n    second = (value for value in [(item for item in [1])])\n    second.take_while(retained)\n    third = (value for value in [(item for item in [1])])\n    third.find(retained)\n",
+        check: |_source, checker| {
+            assert_eq!(checker.errors.len(), 3, "{:?}", checker.errors);
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .all(|error| error.message.contains("requires Clone") && !error.hints().is_empty()),
+                "{:?}",
+                checker.errors
+            );
+            Ok(())
+        },
+    },
     // One type (RFC 164): an owned `Err` payload takes a clone of a borrowed value, so a borrowed generic argument
     // whose type parameter has no `Clone` bound is refused in the checker, in both spellings; a borrowed value
     // with a clone, a bounded type parameter's included, is admitted.

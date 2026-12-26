@@ -23,6 +23,7 @@ use thin_vec::{ThinVec, thin_vec};
 fn borrowing_constructor<'a>(function: &CallableDeclaration<'a>) -> Option<&'a [PlanType]> {
     match function.return_type {
         PlanType::BorrowingClosure(signature)
+        | PlanType::BorrowingClosureOnce(signature)
         | PlanType::ExclusiveClosure(signature)
         | PlanType::LendingClosure(signature) => Some(signature),
         _ => None,
@@ -56,6 +57,11 @@ pub(crate) fn constructor_parameter_type(function: &CallableDeclaration<'_>, ind
     {
         return declarations::borrowing_closure_ast(signature, false, "'closure", span);
     }
+    if borrowing_constructor(function).is_some()
+        && let PlanType::BorrowingClosureOnce(signature) = &function.parameters[index].ty
+    {
+        return declarations::borrowing_once_closure_ast(signature, Some("'closure"), span);
+    }
     let mut ty = crate::futures::constructor_parameter_type(function, index, span);
     if borrowing_constructor(function).is_some()
         && let ast::TyKind::Ref(region, _) = &mut ty.kind
@@ -70,6 +76,9 @@ pub(crate) fn constructor_return_type(function: &CallableDeclaration<'_>, span: 
     let signature = borrowing_constructor(function)?;
     Some(match function.return_type {
         PlanType::LendingClosure(_) => declarations::lending_closure_ast(signature, Some("'closure"), span),
+        PlanType::BorrowingClosureOnce(_) => {
+            declarations::borrowing_once_closure_ast(signature, Some("'closure"), span)
+        }
         ty => declarations::borrowing_closure_ast(
             signature,
             matches!(ty, PlanType::ExclusiveClosure(_)),
@@ -146,6 +155,7 @@ pub fn declaration_body(
 ) -> Option<Box<ast::Block>> {
     let (PlanType::Closure(signature)
     | PlanType::ClosureOnce(signature)
+    | PlanType::BorrowingClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
     | PlanType::BorrowingClosure(signature)
     | PlanType::ExclusiveClosure(signature)
@@ -295,7 +305,8 @@ pub(crate) enum CaptureTransfer {
     Reborrow,
     /// Lend the owned receiver's storage for one invocation.
     BorrowOwned,
-    /// Lend an owned borrowing callback to the wrapper once for each invocation.
+    /// Lend an owned capture for one invocation whose lifted function takes its shared loan: a callable it only
+    /// invokes, a borrowing callback, or a partial's preset that its target only borrows.
     BorrowSharedOwner,
     /// Give a reusable snapshot's lifted call its own owned value.
     Clone,
@@ -327,8 +338,7 @@ pub(crate) fn capture_transfer(
         CaptureTransfer::Reborrow
     } else if exclusive && input.is_some_and(|ty| loans_owned_receiver(capture, ty)) {
         CaptureTransfer::BorrowOwned
-    } else if matches!(capture, PlanType::Closure(_) | PlanType::BorrowingClosure(_))
-        && matches!(input, Some(PlanType::ScalarRef(referent)) if matches!(referent.as_slice(), [value] if value == capture))
+    } else if matches!(input, Some(PlanType::ScalarRef(referent)) if matches!(referent.as_slice(), [value] if value == capture))
     {
         CaptureTransfer::BorrowSharedOwner
     } else if crate::plan::owned_capture(capture.clone()) {

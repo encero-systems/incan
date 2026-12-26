@@ -1,4 +1,4 @@
-# Former case receiver_aware_method_kinds_issue1668: contains_key, keys and values classify on a dict and on a mut dict parameter, encode on str and FrozenStr, and decode on a bytes literal, a bytes value and a FrozenBytes const (#1668)
+# Former case receiver_aware_method_kinds_issue1668: contains_key, keys and values classify on a dict and on a mut dict parameter, a clone of that parameter keeps its earlier entries, encode on str and FrozenStr, and decode on a bytes literal, a bytes value and a FrozenBytes const (#1668)
 
 const GREETING: FrozenStr = "héllo"
 const RAW: FrozenBytes = b"raw"
@@ -14,10 +14,12 @@ def render_values(values: list[int]) -> str:
 
 
 def grow(mut table: dict[str, int]) -> None:
+    before = table.clone()
     table["c"] = 3
     println(f"mut {table.contains_key("c")}")
     println(f"mut {render_keys(table.keys())}")
     println(f"mut {render_values(table.values())}")
+    println(f"before {render_keys(before.keys())}")
 
 
 def unwrap_text(decoded: Result[str, ValidationError]) -> str:

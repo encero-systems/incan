@@ -6,6 +6,7 @@ use super::{
     constructors, errors, pattern_binds_whole_value, place_root_name, trailing_value, value_is_bound_by_clauses,
     value_is_rebound_by_pattern, value_is_rebound_in,
 };
+use incan_lang::lang::types::ownership::OwnershipMode;
 
 impl TypeChecker {
     /// Record that the current body changes the place `place` names, when it is rooted at a view or a caller-visible
@@ -251,12 +252,24 @@ impl TypeChecker {
         }
     }
 
-    /// Return how an independent copy of the caller-visible parameter `param` is written: `list(items)` or
-    /// `str(items)` for a list or a string, and a new value built from it otherwise.
+    /// Return how an independent copy of the caller-visible parameter `param` is written: `items.clone()` for an
+    /// explicit exclusive borrow, which is never copied implicitly (RFC 164), `list(items)` or `str(items)` for a list
+    /// or a string, and a new value built from it otherwise.
     pub(super) fn mut_param_copy_route(&self, param: &str) -> MutParameterCopy {
         let Some(SymbolKind::Variable(info)) = self.lookup_symbol(param).map(|symbol| &symbol.kind) else {
             return MutParameterCopy::NewValue;
         };
+        let exclusive = match &info.ty {
+            ResolvedType::RefMut(_) => true,
+            ResolvedType::Generic(name, _) => matches!(
+                self.explicit_ownership_mode(name),
+                Some(OwnershipMode::BorrowedMut | OwnershipMode::Reference)
+            ),
+            _ => false,
+        };
+        if exclusive {
+            return MutParameterCopy::Expression(format!("{param}.clone()"));
+        }
         let constructor = match &info.ty {
             ResolvedType::Str => Some("str"),
             ResolvedType::Generic(name, _) if collection_type_id(name) == Some(CollectionTypeId::List) => Some("list"),

@@ -513,6 +513,7 @@ pub(super) fn owns_values(ty: &Scalar) -> bool {
         | Scalar::StringArray(_)
         | Scalar::Model(_)
         | Scalar::ClosureOnce(_)
+        | Scalar::BorrowingClosureOnce(_)
         | Scalar::Closure(_)
         | Scalar::NativeClosure(..)
         | Scalar::BorrowingClosure(_)

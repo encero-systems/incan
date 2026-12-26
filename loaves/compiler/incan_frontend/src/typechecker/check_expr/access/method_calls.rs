@@ -6,7 +6,9 @@ use super::{
     SymbolKind, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, collection_type_id, errors, substitute_resolved_type,
     type_param_subst_map,
 };
+use crate::diagnostics::errors::HookUse;
 use crate::typechecker::check_expr::calls::ResolvedCallSite;
+use crate::typechecker::receiver_change::ReceiverUse;
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
 impl TypeChecker {
@@ -146,51 +148,40 @@ impl TypeChecker {
         self.check_method_call_with_expected(base, method, type_args, args, span, None)
     }
 
-    /// Refuse a call that changes a place rooted at `self` inside a plain-`self` method (#1723).
+    /// Refuse a call or hook that changes the value `base` evaluates to where that value cannot change (#1561, #1723).
     ///
-    /// `self.items.pop()` in a `def pop(self)` body writes through a receiver the generated code borrows shared, so
-    /// the build would refuse it; reporting it here names the receiver to declare instead. The receiver chain is
-    /// followed the way assignments are (`Self::self_rooted_place`), and the method is judged by its declarations
-    /// ([`Self::method_receiver_change`]): only a call every candidate of which changes the receiver is refused. A
-    /// method the checker cannot classify is left alone, as is a receiver that is not rooted at `self`, which
-    /// [`Self::refuse_mutating_call_through_read_only_binding`] judges instead.
-    pub(super) fn reject_mutating_call_through_immutable_self(
+    /// - A place rooted at `self` in a plain-`self` method: the generated code borrows the receiver shared, so the
+    ///   build would refuse the write; the refusal names the receiver to declare. Where `used` is an index assignment,
+    ///   the place is already refused as an assignment.
+    /// - A place rooted at a binding declared without `mut`, a parameter not marked `mut`, or a Callable's copy of a
+    ///   captured local ([`Self::refuse_change_through_read_only_binding`]). A generator's methods advance it but take
+    ///   it by value, which a binding declared without `mut` hands over, so they are left alone.
+    ///
+    /// `used` names what the author wrote: a refusal reached through an operator quotes that operator and its hook.
+    pub(in crate::typechecker) fn refuse_receiver_change(
         &mut self,
         base: &Spanned<Expr>,
         base_ty: &ResolvedType,
         method: &str,
+        used: ReceiverUse,
         span: Span,
     ) {
-        if self.current_immutable_self_method.is_none() {
-            return;
+        if used != ReceiverUse::IndexAssign
+            && let Some(place) = Self::self_rooted_place(base)
+        {
+            let written = used.written(&place);
+            let mutation = match written.as_deref() {
+                Some(written) => SelfMutation::OperatorHook(HookUse { written, hook: method }),
+                None => SelfMutation::MutatingCall { callee: method },
+            };
+            self.reject_write_through_immutable_self(&place, mutation, span);
         }
-        let Some(place) = Self::self_rooted_place(base) else {
-            return;
-        };
-        if self.method_receiver_change(base_ty, method, span) == ReceiverChange::Changes {
-            self.reject_write_through_immutable_self(&place, SelfMutation::MutatingCall { callee: method }, span);
-        }
-    }
-
-    /// Refuse a call that changes a place rooted at a local declared without `mut` or a parameter not marked `mut`
-    /// (#1561).
-    ///
-    /// A binding is immutable unless declared `mut`, and so is what it holds, so a call that changes its receiver goes
-    /// through the same refusal as a field or element write ([`Self::refuse_write_through_read_only_binding`]). The
-    /// method is judged by its declarations ([`Self::method_receiver_change`]): only a call every candidate of which
-    /// changes the receiver is refused, so a method the checker cannot classify is left alone. A generator's methods
-    /// advance it but take it by value, which a binding declared without `mut` hands over, so they are left alone too.
-    pub(super) fn refuse_mutating_call_through_read_only_binding(
-        &mut self,
-        base: &Spanned<Expr>,
-        base_ty: &ResolvedType,
-        method: &str,
-        span: Span,
-    ) {
         let generator = matches!(base_ty, ResolvedType::Generic(name, _)
             if collection_type_id(name.as_str()) == Some(CollectionTypeId::Generator));
-        if !generator && self.method_receiver_change(base_ty, method, span) == ReceiverChange::Changes {
-            self.refuse_write_through_read_only_binding(base, span);
+        if !generator {
+            let written = Self::written_place(base).and_then(|place| used.written(&place));
+            let hook = written.as_deref().map(|written| HookUse { written, hook: method });
+            self.refuse_change_through_read_only_binding(base, hook, span);
         }
     }
 
@@ -211,6 +202,29 @@ impl TypeChecker {
         if !declared.is_empty() && declared.iter().all(|receiver| *receiver == Some(Receiver::Mutable)) {
             self.type_info.calls.mutable_receiver_method_calls.insert(span);
         }
+    }
+
+    /// Check what a selected call of `method` does to the value `base` evaluates to: the one receiver step for a method
+    /// call and for every operator hook (`base[key]`, `base[key] = value`, `len(base)`, `item in base`, a condition,
+    /// `for item in base`, `base(...)`, unary and binary operators); `used` says which the author wrote.
+    ///
+    /// A call whose declarations all change the receiver is refused where the receiver cannot change
+    /// ([`Self::refuse_receiver_change`]); a source method declared only `mut self` is recorded for lowering; and a
+    /// change to a caller-visible `mut` parameter or view is noted for its callers. It runs after selection, since a
+    /// selected Rust signature supplies the receiver's passing mode.
+    pub(in crate::typechecker) fn check_receiver_change(
+        &mut self,
+        base: &Spanned<Expr>,
+        base_ty: &ResolvedType,
+        method: &str,
+        used: ReceiverUse,
+        span: Span,
+    ) {
+        if self.method_receiver_change(base_ty, method, span) == ReceiverChange::Changes {
+            self.refuse_receiver_change(base, base_ty, method, used, span);
+        }
+        self.record_mutable_receiver_method_call(base_ty, method, span);
+        self.note_mut_param_method_call(base, base_ty, method, span);
     }
 
     /// Classify a checked member-call receiver without recovering ownership from its spelling.
@@ -768,7 +782,7 @@ impl TypeChecker {
         let base_ty = reached.unwrap_or(&base_ty);
         let result =
             registry_result.unwrap_or_else(|| self.resolve_method_on_receiver(call, base_ty, receiver_surface));
-        self.note_mut_param_method_call(call.base, base_ty, call.method, call.span);
+        self.check_receiver_change(call.base, base_ty, call.method, ReceiverUse::MethodCall, call.span);
         result
     }
 

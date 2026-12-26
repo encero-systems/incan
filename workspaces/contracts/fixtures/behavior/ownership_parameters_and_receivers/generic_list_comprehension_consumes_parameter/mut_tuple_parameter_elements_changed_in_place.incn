@@ -9,8 +9,57 @@ def extend(mut pair: tuple[list[int], int], value: int) -> int:
     return len(pair[-2]) + pair[1]
 
 
+
+const FIRST: FrozenStr = "a"
+const SECOND: FrozenStr = "b"
+const FIRST_BYTES: FrozenBytes = b"a"
+const SECOND_BYTES: FrozenBytes = b"b"
+const FIRST_LIST: FrozenList[int] = [1]
+const SECOND_LIST: FrozenList[int] = [2]
+
+def pair(mut value: tuple[int, int]) -> None:
+    value = (3, 4)
+
+def narrow(mut value: i16) -> None:
+    value = 2i16
+
+def text(mut value: FrozenStr) -> None:
+    value = SECOND
+
+def bytes_value(mut value: FrozenBytes) -> None:
+    value = SECOND_BYTES
+
+def frozen(mut value: FrozenList[int]) -> None:
+    value = SECOND_LIST
+
+def copied(mut value: int) -> None:
+    value = 2
+
+def forward(mut value: i16) -> None:
+    narrow(value)
+
+
 pub def main() -> None:
     println(extend(([1], 10), 2))
     mut holder = Holder(pair=([], 0))
     println(extend(holder.pair, 3))
     println(holder.pair[0][0])
+
+    mut tuple_value = (1, 2)
+    pair(tuple_value)
+    assert tuple_value == (3, 4)
+    mut small = 1i16
+    forward(small)
+    assert small == 2i16
+    mut string: FrozenStr = FIRST
+    text(string)
+    assert string == SECOND
+    mut data: FrozenBytes = FIRST_BYTES
+    bytes_value(data)
+    assert data == SECOND_BYTES
+    mut values: FrozenList[int] = FIRST_LIST
+    frozen(values)
+    assert values == SECOND_LIST
+    mut original = 1
+    copied(original)
+    assert original == 1

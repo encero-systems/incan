@@ -500,6 +500,7 @@ fn lower_application(
         );
         builder.type_overrides.insert(decorator.span, builder.checked_type(&ty));
     }
+    let marks = FrameMarks::of(builder, statements);
     let callable = builder.lower_expr_to_operand(&path, scope, statements);
     let callable_type = builder.resolve_ty(decorator.span);
     let IncanType::Function { return_type, .. } = callable_type.callable_view_signature() else {
@@ -526,10 +527,14 @@ fn lower_application(
     };
 
     // ---- Context: apply the returned callable to the current initialized binding ----
-    let callee = bir::Callee::Function(bir::CallableTarget::Local(bir::LocalCallableTarget {
-        operand,
-        binding: bir::ArgumentBinding::resolved_positional(1),
-    }));
+    let target = match marks.forwarded_function(builder, statements, &operand.place) {
+        Some(named) => bir::CallableTarget::Named(named),
+        None => bir::CallableTarget::Local(bir::LocalCallableTarget {
+            operand,
+            binding: bir::ArgumentBinding::resolved_positional(1),
+        }),
+    };
+    let callee = bir::Callee::Function(target);
     Some(builder.push_call_temp(
         callee,
         fixed_elements(vec![value]),
@@ -539,6 +544,108 @@ fn lower_application(
         false,
         statements,
     ))
+}
+
+/// How far a frame's locals, scopes and statements reached before one decorator expression was lowered.
+struct FrameMarks {
+    locals: usize,
+    scopes: usize,
+    statements: usize,
+    next_local: u32,
+    next_scope: u32,
+}
+
+impl FrameMarks {
+    fn of(builder: &BodyBuilder<'_, '_>, statements: &[bir::Statement]) -> Self {
+        Self {
+            locals: builder.locals.len(),
+            scopes: builder.scopes.len(),
+            statements: statements.len(),
+            next_local: builder.next_local,
+            next_scope: builder.next_scope,
+        }
+    }
+
+    /// The named function a decorator expression only forwards to, with the frame taken back to these marks.
+    ///
+    /// A decorator naming a function lowers to a callable value whose one statement calls that function with its one
+    /// input. Applying the function directly evaluates the same call, so the initializer keeps neither the value nor
+    /// its frame: every binding the decorator applies to would otherwise carry its own copy.
+    fn forwarded_function(
+        &self,
+        builder: &mut BodyBuilder<'_, '_>,
+        statements: &mut Vec<bir::Statement>,
+        callable: &bir::Place,
+    ) -> Option<bir::NamedCallableTarget> {
+        let [statement] = &statements[self.statements..] else {
+            return None;
+        };
+        let bir::StatementKind::Assign {
+            place,
+            rvalue:
+                bir::Rvalue::Closure {
+                    params,
+                    captured_operands,
+                    body,
+                },
+        } = &statement.kind
+        else {
+            return None;
+        };
+        // A mutable parameter lends its input; only an input passed as it is forwards unchanged.
+        let [param] = params.as_slice() else {
+            return None;
+        };
+        if param.mutable {
+            return None;
+        }
+        let [call] = body.stmts.as_slice() else {
+            return None;
+        };
+        let bir::StatementKind::Call {
+            destination: Some(destination),
+            callee: bir::Callee::Function(bir::CallableTarget::Named(named)),
+            args,
+            ..
+        } = &call.kind
+        else {
+            return None;
+        };
+        let forwards_its_input = matches!(
+            args.as_slice(),
+            [bir::ArgumentElement::One(bir::Operand::Place(input))]
+                if input.place.projection.is_empty() && input.place.local_id() == Some(param.local)
+        );
+        let returns_the_call = matches!(
+            &body.result,
+            bir::Operand::Place(result) if result.place == *destination
+        );
+        let fresh = |place: &bir::Place| place.local_id().is_some_and(|local| local.0 >= self.next_local);
+        // Locals and scopes are numbered by their position; only a frame whose numbering still is can take them back.
+        if self.next_local as usize != self.locals
+            || self.next_scope as usize != self.scopes
+            || place != callable
+            || !place.projection.is_empty()
+            || !fresh(place)
+            || !captured_operands.is_empty()
+            || !body.function_item
+            || !body.capture_locals.is_empty()
+            || !forwards_its_input
+            || !returns_the_call
+        {
+            return None;
+        }
+        let named = named.clone();
+        statements.truncate(self.statements);
+        builder.locals.truncate(self.locals);
+        builder.scopes.truncate(self.scopes);
+        builder.next_local = self.next_local;
+        builder.next_scope = self.next_scope;
+        builder
+            .function_pointer_locals
+            .retain(|local| local.0 < self.next_local);
+        Some(named)
+    }
 }
 
 /// Recreate only the expression the checker already evaluated at this decorator's own span. Its recorded identities,

@@ -56,7 +56,7 @@ A static also stays locked while other code runs on it: a method called on the s
 
 A generator expression over a static collection, or an iterator adapter chain written directly on that static, can retain the same read loan. The compiler must prove the reader's complete lifetime stays inside one function, including its deferred work and the functions it calls. It lends the collection and read-only items where they are stored. Exhaustion, a consuming terminal, or dropping the reader releases its source guard.
 
-A write while the reader is live, an escaping reader, or an effect the compiler cannot establish is refused. This includes returning or storing the reader elsewhere, sending it to another task, and retaining it in an escaping Callable. The diagnostic names the static and reader and points to the write or escape. Use an explicit snapshot when the reader needs an independent source:
+A write while the reader is live, an escaping reader, or an effect the compiler cannot establish is refused. So is a use of another static whose storage takes a lock while the reader is live, as [static generator sources](generators.md#reading-a-static-source) explains. This includes returning or storing the reader elsewhere, sending it to another task, and retaining it in an escaping Callable. The diagnostic names the static and reader and points to the write or escape. Use an explicit snapshot when the reader needs an independent source:
 
 ```incan
 values = (row for row in ROWS.clone())

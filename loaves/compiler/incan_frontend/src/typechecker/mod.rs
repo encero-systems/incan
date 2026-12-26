@@ -46,6 +46,7 @@ mod async_call_uses;
 pub(crate) mod body_check;
 mod body_ir_classes;
 mod borrowed_results;
+mod callable_defaults;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
@@ -634,6 +635,8 @@ pub struct TypeChecker {
     /// declared without `mut`, by `let` or by a first plain assignment, and a parameter not marked `mut`. Loop and
     /// pattern bindings are not recorded; a write through one follows the place it binds.
     read_only_binding_spans: HashSet<crate::ast::Span>,
+    /// Declaration spans of the locals assigned a closure, which a refusal of a Callable default names as closures.
+    closure_bindings: HashSet<crate::ast::Span>,
     /// How many closure bodies enclose the expression being checked.
     closure_depth: usize,
     /// Spans of the expressions being checked as the receiver of `copy_utf8(max_bytes=...)`, the one position a scoped
@@ -688,6 +691,9 @@ pub struct TypeChecker {
     /// The value span and name of the unannotated assignment whose value is being checked, so an undetermined
     /// construction's hint can spell the annotation that fixes it (#2762).
     unannotated_binding_value: Option<(crate::ast::Span, String)>,
+    /// The branch value, a match arm or a `break` value, being checked without a destination of its own. A Result or
+    /// Option constructor written as that whole value leaves its open side to the other branches.
+    branch_value_without_destination: Option<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.

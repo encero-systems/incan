@@ -539,6 +539,24 @@ impl TypeChecker {
                                 )
                             });
                         let error = self.explain_comparison_bound(error, actual_ty, &bound.name);
+                        let error = match bound.type_args.as_slice() {
+                            [signature] if self.is_callable_bound(bound) => {
+                                // The argument bound to the type parameter: the one of its type, or else the one
+                                // closure whose inferred shape it took.
+                                let closures = arguments
+                                    .iter()
+                                    .filter(|(value, _)| matches!(value.node, crate::ast::Expr::Closure(..)))
+                                    .collect::<Vec<_>>();
+                                let value = arguments
+                                    .iter()
+                                    .find(|(_, argument_ty)| *argument_ty == actual_ty)
+                                    .or_else(|| (closures.len() == 1).then(|| closures[0]))
+                                    .map(|(value, _)| *value);
+                                let promised = substitute_resolved_type(signature, bindings);
+                                self.explain_callable_default(error, &promised, actual_ty, value)
+                            }
+                            _ => error,
+                        };
                         self.errors
                             .push(self.explain_stored_protocol_bound(error, actual_ty, bound));
                     }

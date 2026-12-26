@@ -1,4 +1,4 @@
-# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking and wrong arities
+# behavior: Builtin input contracts reject a collection as a scalar conversion input, text range bounds, unpacking, wrong arities and undetermined enumeration items
 # expect-diagnostic: INCAN-T0001
 
 """Keep builtin input failures in checking at the original source expressions."""
@@ -42,3 +42,10 @@ def unsupported_optional_length() -> int:
 def unsupported_callable_length() -> int:
     """A callable has no collection length."""
     return len(() => 1)
+
+
+def undetermined_enumeration_items() -> None:
+    """Annotate an empty source binding before enumeration needs its result item type."""
+    values = []
+    pairs = enumerate(values)
+    values.append(1)

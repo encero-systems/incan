@@ -119,84 +119,29 @@ pub fn chain_generators<T: 'static>(first: Generator<T>, second: Generator<T>) -
     Generator::new(first.chain(second))
 }
 
-/// The cursor of a predicate prefix: the source, the predicate and whether the prefix has ended.
-struct PrefixCursor {
-    source: Generator<i64>,
-    predicate: fn(i64) -> bool,
-    finished: bool,
-}
-
-/// Yield items until the first rejected one, then stay exhausted; source exhaustion also ends the prefix.
-struct TakePrefix(PrefixCursor);
-
-impl Iterator for TakePrefix {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        let cursor = &mut self.0;
-        if cursor.finished {
-            return None;
-        }
-        if let Some(value) = cursor.source.poll()
-            && (cursor.predicate)(value)
-        {
-            return Some(value);
-        }
-        cursor.finished = true;
-        None
-    }
-}
-
-/// Test only the initial prefix; after the first rejected item the source yields as it ordinarily does.
-struct SkipPrefix(PrefixCursor);
-
-impl Iterator for SkipPrefix {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        let cursor = &mut self.0;
-        while !cursor.finished {
-            let value = cursor.source.poll()?;
-            if !(cursor.predicate)(value) {
-                cursor.finished = true;
-                return Some(value);
-            }
-        }
-        cursor.source.poll()
-    }
-}
-
 /// Yield until the predicate rejects an item, polling lazily on the consumer's thread.
 pub fn take_while_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> Generator<i64> {
-    Generator::new(TakePrefix(PrefixCursor {
-        source: values,
-        predicate,
-        finished: false,
-    }))
+    crate::take_while_value_generator(values, predicate)
 }
 
 /// Skip accepted items, testing no item after the first rejection.
 pub fn skip_while_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> Generator<i64> {
-    Generator::new(SkipPrefix(PrefixCursor {
-        source: values,
-        predicate,
-        finished: false,
-    }))
+    crate::skip_while_value_generator(values, predicate)
 }
 
 /// Expand each integer item into a list when it is polled.
 pub fn flat_map_int_generator<U: 'static>(values: Generator<i64>, expand: fn(i64) -> Vec<U>) -> Generator<U> {
-    Generator::new(values.flat_map(expand))
+    crate::flat_map_value_generator(values, expand)
 }
 
 /// Expand each integer item into a generator when it is polled, drawing its items one at a time.
 pub fn flat_map_int_generators<U: 'static>(values: Generator<i64>, expand: fn(i64) -> Generator<U>) -> Generator<U> {
-    Generator::new(values.flat_map(expand))
+    crate::flat_map_value_generator(values, expand)
 }
 
 /// Expand each integer into a set and yield its distinct values when the expansion is polled.
 pub fn flat_map_int_set_generator(values: Generator<i64>, expand: fn(i64) -> HashSet<i64>) -> Generator<i64> {
-    Generator::new(values.flat_map(expand))
+    crate::flat_map_value_generator(values, expand)
 }
 
 /// Transform owned text through a callable taking each item by value.
@@ -204,7 +149,7 @@ pub fn map_text_callable_generator<U: 'static, F: Fn(String) -> U + 'static>(
     values: Generator<String>,
     transform: F,
 ) -> Generator<U> {
-    Generator::new(values.map(transform))
+    values.map(transform)
 }
 
 /// Expand owned text lazily through a list-returning callable.
@@ -212,13 +157,12 @@ pub fn flat_map_text_callable_generator<U: 'static, F: Fn(String) -> Vec<U> + 's
     values: Generator<String>,
     expand: F,
 ) -> Generator<U> {
-    Generator::new(values.flat_map(expand))
+    crate::flat_map_value_generator(values, expand)
 }
 
 /// Stop at the first accepted text item, leaving later items unpolled.
 pub fn any_text_callable_generator<F: Fn(String) -> bool>(values: Generator<String>, predicate: F) -> bool {
-    let mut values = values;
-    values.any(predicate)
+    crate::any_value_generator(values, predicate)
 }
 
 /// Pair source items with signed positions lazily.
@@ -233,32 +177,32 @@ pub fn zip_generators<T: 'static, U: 'static>(left: Generator<T>, right: Generat
 
 /// Transform each integer item when it is polled.
 pub fn map_int_generator<U: 'static>(values: Generator<i64>, transform: fn(i64) -> U) -> Generator<U> {
-    Generator::new(values.map(transform))
+    values.map(transform)
 }
 
 /// Transform each float item when it is polled.
 pub fn map_float_generator<U: 'static>(values: Generator<f64>, transform: fn(f64) -> U) -> Generator<U> {
-    Generator::new(values.map(transform))
+    values.map(transform)
 }
 
 /// Transform each boolean item when it is polled.
 pub fn map_bool_generator<U: 'static>(values: Generator<bool>, transform: fn(bool) -> U) -> Generator<U> {
-    Generator::new(values.map(transform))
+    values.map(transform)
 }
 
 /// Keep the integer items the predicate accepts, testing each when it is polled.
 pub fn filter_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> Generator<i64> {
-    Generator::new(values.filter(move |value| predicate(*value)))
+    crate::filter_value_generator(values, predicate)
 }
 
 /// Keep the float items the predicate accepts, testing each when it is polled.
 pub fn filter_float_generator(values: Generator<f64>, predicate: fn(f64) -> bool) -> Generator<f64> {
-    Generator::new(values.filter(move |value| predicate(*value)))
+    crate::filter_value_generator(values, predicate)
 }
 
 /// Keep the boolean items the predicate accepts, testing each when it is polled.
 pub fn filter_bool_generator(values: Generator<bool>, predicate: fn(bool) -> bool) -> Generator<bool> {
-    Generator::new(values.filter(move |value| predicate(*value)))
+    crate::filter_value_generator(values, predicate)
 }
 
 /// Drain and count the remaining items.
@@ -273,35 +217,32 @@ pub fn sum_int_generator(values: Generator<i64>) -> i64 {
 
 /// Combine items from `initial`, in order.
 pub fn fold_int_generator(values: Generator<i64>, initial: i64, combine: fn(i64, i64) -> i64) -> i64 {
-    values.fold(initial, combine)
+    crate::fold_value_generator(values, initial, combine)
 }
 
 /// Reduce items from the explicit `initial`, in order.
 pub fn reduce_int_generator(values: Generator<i64>, initial: i64, combine: fn(i64, i64) -> i64) -> i64 {
-    values.fold(initial, combine)
+    crate::fold_value_generator(values, initial, combine)
 }
 
 /// Stop at the first accepted item.
 pub fn any_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> bool {
-    let mut values = values;
-    values.any(predicate)
+    crate::any_value_generator(values, predicate)
 }
 
 /// Stop at the first rejected item.
 pub fn all_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> bool {
-    let mut values = values;
-    values.all(predicate)
+    crate::all_value_generator(values, predicate)
 }
 
 /// The first accepted item, or None at exhaustion.
 pub fn find_int_generator(values: Generator<i64>, predicate: fn(i64) -> bool) -> Option<i64> {
-    let mut values = values;
-    values.find(|value| predicate(*value))
+    crate::find_value_generator(values, predicate)
 }
 
 /// Run the action on every remaining item, in order.
 pub fn for_each_int_generator(values: Generator<i64>, action: fn(i64)) {
-    values.for_each(action);
+    crate::for_each_value_generator(values, action);
 }
 
 #[cfg(test)]

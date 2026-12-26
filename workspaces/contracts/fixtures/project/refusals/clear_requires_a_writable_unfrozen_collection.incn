@@ -4,9 +4,9 @@
 # expect-exit: 1
 # expect-stdout-contains:
 #   {
-#         "message": "Cannot mutate 'items' - variable is immutable",
-#         "message": "Cannot mutate 'counts' - variable is immutable",
-#         "message": "Cannot mutate 'seen' - variable is immutable",
+#         "message": "Cannot mutate 'items' - parameter is immutable",
+#         "message": "Cannot mutate 'counts' - parameter is immutable",
+#         "message": "Cannot mutate 'seen' - parameter is immutable",
 #         "message": "Type 'FrozenList[Str]' has no method 'clear(...)'",
 #         "message": "Type 'FrozenDict[Str, Int]' has no method 'clear(...)'",
 #         "message": "Type 'FrozenSet[Int]' has no method 'clear(...)'",

@@ -89,6 +89,7 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     }
     if let Scalar::Closure(signature)
     | Scalar::ClosureOnce(signature)
+    | Scalar::BorrowingClosureOnce(signature)
     | Scalar::ClosureRef(signature)
     | Scalar::BorrowingClosure(signature)
     | Scalar::BorrowingClosureRef(signature)
@@ -201,9 +202,10 @@ pub(super) fn external_signature_type(ty: &Scalar) -> bool {
         )
 }
 
-/// The scalar reference carrier borrows primitive storage, a checked tuple, a callable owner, a Rust trait object or
-/// a sized reference value. Borrowing an exclusive reference's slot does not copy its access or independently borrow
-/// its referent; the outer reference's mutability still decides whether the stored reference can be reborrowed.
+/// The scalar reference carrier borrows primitive storage, a checked tuple, a frozen collection, a callable owner, a
+/// Rust trait object or a sized reference value. Borrowing an exclusive reference's slot does not copy its access or
+/// independently borrow its referent; the outer reference's mutability still decides whether the stored reference can
+/// be reborrowed.
 pub(super) fn scalar_referent(ty: &Scalar) -> bool {
     if let Scalar::HashedIterator(elements) = ty {
         return matches!(elements.as_slice(), [_] | [_, _]);
@@ -231,6 +233,7 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
             | Scalar::ExclusiveClosure(_)
             | Scalar::LendingClosure(_)
             | Scalar::Tuple(_)
+            | Scalar::FrozenCollection(_, _)
             | Scalar::TypeToken(_)
     ) {
         return source_signature_type(ty);

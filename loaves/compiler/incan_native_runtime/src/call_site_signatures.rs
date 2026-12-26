@@ -53,8 +53,6 @@ fn pin_functions_a_to_h() {
     let _: fn(incan_std_primitives::iter::Generator<i64>, fn(i64) -> bool) -> bool = crate::any_int_generator;
     // Call site: assertions.incn: external_call(.., [PlanType.String], ..).
     let _: fn(String) = crate::assert_failure;
-    // Call site: assertions.incn: [pointer_type, PlanType.String, PlanType.String].
-    let _: fn(fn(), String, String) = crate::assert_raises_deferred;
     let _: fn(u64, i64) -> bool = crate::begin_unit_module_initialization;
     let _: fn(bool, bool) -> bool = crate::boolean_and;
     let _: fn(bool, bool) -> bool = crate::boolean_or;

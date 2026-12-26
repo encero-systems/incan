@@ -250,7 +250,7 @@ fn lower_local_assignment_at(
         && let Some(item) = source_function_item(module, builder, value, span)?
     {
         binding.ok_or("invalid Body IR named callable without a checked expression binding")?;
-        crate::static_generator_loans::lend_callback(builder, &target, params)?;
+        crate::static_generator_loans::lend_callback(builder, &target, params, false)?;
         let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
         return assign_function_item(builder, target, item, span);
     }
@@ -303,7 +303,7 @@ fn lower_local_assignment_at(
                         let pointer_storage = builder.function_pointer_locals.contains(&target.local);
                         assign_callable(builder, target, callable, pointer_storage, span)
                     }
-                    PlanType::ClosureOnce(signature) => {
+                    PlanType::ClosureOnce(signature) | PlanType::BorrowingClosureOnce(signature) => {
                         move_closure(builder, target, callable, signature, true, span, false)
                     }
                     _ => {

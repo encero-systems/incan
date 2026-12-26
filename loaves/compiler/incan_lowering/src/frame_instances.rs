@@ -639,14 +639,35 @@ impl ExternalBatch<'_> {
         merge_indexed(self.values, self.index, additions)
     }
 
-    /// Take the whole ordered roster when it is replaced by a settled one, with every folded site after the rows, so
-    /// merging the roster again folds them again.
-    pub(crate) fn take(&mut self) -> Vec<ExternalFunction> {
+    /// Take the whole ordered roster when it is replaced by a settled one: each row once, with the call sites folded
+    /// into it, so a decision that keys on the path and the type arguments is taken once per declaration. Merging a
+    /// kept row's sites again folds them again.
+    pub(crate) fn take_rows(&mut self) -> Vec<ExternalRow> {
         let mut index = std::mem::take(self.index);
-        let mut values = std::mem::take(self.values);
-        let folded = index.unfold_all(&values);
-        values.extend(folded);
+        let values = std::mem::take(self.values);
+        let mut folded = index.take_folded();
         values
+            .into_iter()
+            .enumerate()
+            .map(|(position, row)| ExternalRow {
+                row,
+                folded: folded.remove(&position).unwrap_or_default(),
+            })
+            .collect()
+    }
+}
+
+/// One declared row of a roster and the further call sites folded into it.
+pub(crate) struct ExternalRow {
+    pub(crate) row: ExternalFunction,
+    folded: BTreeSet<ExternalCallSite>,
+}
+
+impl ExternalRow {
+    /// The row, then its declaration at each folded call site, in call-site order.
+    pub(crate) fn with_sites(self) -> impl Iterator<Item = ExternalFunction> {
+        let sites = at_sites(self.row.clone(), self.folded);
+        std::iter::once(self.row).chain(sites)
     }
 }
 
@@ -757,16 +778,17 @@ impl ExternalIndex {
         }
     }
 
-    /// Release every folded site as a row of its own, after the rows, each declaration's sites in call-site order.
-    fn unfold_all(&mut self, externals: &[ExternalFunction]) -> Vec<ExternalFunction> {
-        let mut released = Vec::new();
+    /// Take every declaration's folded call sites, keyed by the position of the row they share.
+    fn take_folded(&mut self) -> BTreeMap<usize, BTreeSet<ExternalCallSite>> {
+        let mut folded = BTreeMap::new();
         for declaration in self.declarations.values_mut().flatten() {
-            if let Some(row) = declaration.row {
-                let sites = std::mem::take(&mut declaration.folded);
-                released.extend(at_sites(externals[row].clone(), sites));
+            if let Some(row) = declaration.row
+                && !declaration.folded.is_empty()
+            {
+                folded.insert(row, std::mem::take(&mut declaration.folded));
             }
         }
-        released
+        folded
     }
 }
 
@@ -972,7 +994,8 @@ mod tests {
 
     /// Many call sites of one declaration keep one row. Once a site declares another ABI for the same path and type
     /// arguments, every site keeps its own row and const-argument equation, the sites folded earlier included. A
-    /// released suffix and a taken roster return their folded sites, and merging them again folds them again.
+    /// released suffix returns its folded sites, a taken roster returns each row once with the sites folded into it,
+    /// and merging them again folds them again.
     #[test]
     fn one_declaration_keeps_one_row_across_its_call_sites() -> Result<(), String> {
         let at = |line, return_type| ExternalFunction {
@@ -996,7 +1019,10 @@ mod tests {
         };
         batch.merge(released)?;
         assert_eq!(batch.values.len(), 1);
-        let taken = batch.take();
+        let taken = batch.take_rows();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].row, at(1, PlanType::Int));
+        let taken: Vec<_> = taken.into_iter().flat_map(super::ExternalRow::with_sites).collect();
         assert_eq!(taken, sites(1..=50));
         batch.merge(taken)?;
         assert_eq!(batch.values.len(), 1);

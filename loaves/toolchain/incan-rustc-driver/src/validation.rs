@@ -177,6 +177,7 @@ enum Scalar {
     NativeTraitObject(String, bool, bool),
     SharedCallable(Vec<Scalar>),
     ClosureOnce(Vec<Scalar>),
+    BorrowingClosureOnce(Vec<Scalar>),
     ClosureRef(Vec<Scalar>),
     BorrowingClosure(Vec<Scalar>),
     BorrowingClosureRef(Vec<Scalar>),
@@ -378,6 +379,9 @@ fn scalar(ty: &PlanType) -> Scalar {
         }
         PlanType::SharedCallable(signature) => Scalar::SharedCallable(signature.iter().map(scalar).collect()),
         PlanType::ClosureOnce(signature) => Scalar::ClosureOnce(signature.iter().map(scalar).collect()),
+        PlanType::BorrowingClosureOnce(signature) => {
+            Scalar::BorrowingClosureOnce(signature.iter().map(scalar).collect())
+        }
         PlanType::ClosureRef(signature) => Scalar::ClosureRef(signature.iter().map(scalar).collect()),
         PlanType::BorrowingClosure(signature) => Scalar::BorrowingClosure(signature.iter().map(scalar).collect()),
         PlanType::BorrowingClosureRef(signature) => Scalar::BorrowingClosureRef(signature.iter().map(scalar).collect()),

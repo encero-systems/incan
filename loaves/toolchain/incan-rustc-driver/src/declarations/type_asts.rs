@@ -321,6 +321,7 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             crate::cloneable_closures::view_ast(callable_object_ast(signature, span, false), span)
         }
         PlanType::ClosureOnce(signature) => boxed_object_ast(callable_object_ast(signature, span, true), span),
+        PlanType::BorrowingClosureOnce(signature) => borrowing_once_closure_ast(signature, None, span).kind,
         PlanType::NativeClosure(signature, send, sync) => {
             boxed_object_ast(native_callable_object_ast(signature, span, "Fn", *send, *sync), span)
         }
@@ -848,6 +849,18 @@ pub(super) fn placeholder(span: Span) -> Box<ast::Block> {
         }],
         id: ast::DUMMY_NODE_ID,
         rules: ast::BlockCheckMode::Default,
+        span,
+        tokens: None,
+    })
+}
+
+/// Name the exact common capture lifetime of a call-scoped FnOnce environment.
+pub(crate) fn borrowing_once_closure_ast(signature: &[PlanType], lifetime: Option<&str>, span: Span) -> Box<ast::Ty> {
+    let mut object = native_callable_object_ast(signature, span, "FnOnce", false, false);
+    apply_callable_lifetime(&mut object, lifetime, span);
+    Box::new(ast::Ty {
+        id: ast::DUMMY_NODE_ID,
+        kind: boxed_object_ast(object, span),
         span,
         tokens: None,
     })

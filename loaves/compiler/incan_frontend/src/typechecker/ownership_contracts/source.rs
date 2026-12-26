@@ -42,7 +42,7 @@ mod values;
 
 /// Source-analysis refusal for a borrowed place passed into a plain owned nominal field. The caller turns this typed
 /// boundary into the targeted public diagnostic instead of exposing a generic graph-admission failure.
-pub(super) const BORROWED_VALUE_IN_OWNED_FIELD: &str = "a plain owned field cannot store a borrowed value";
+pub(super) const BORROWED_VALUE_IN_OWNED_FIELD: &str = "a plain owned field cannot store an exclusive borrow itself";
 
 /// A source shape whose access behavior has not been projected. The anchor is the unsupported operation itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +136,8 @@ struct Builder<'a> {
     static_effects: Option<&'a super::static_readers::CallEffects>,
     /// Possible deferred work indexed by the retained environment's creation position.
     static_deferred: Option<&'a super::static_readers::CallEffects>,
+    /// Lockable statics reached at each call and in each lazy expression's deferred work.
+    static_touches: Option<&'a super::static_reader_locks::StaticTouches>,
     /// Local Callable invocations whose lexical effects were applied before their captured sources are read.
     static_lexical_calls: BTreeSet<Span>,
     /// Full source-time nominal scope retained for exact comparison while the current checked body is active.
@@ -442,6 +444,7 @@ impl<'a> Builder<'a> {
             checker,
             static_effects: None,
             static_deferred: None,
+            static_touches: None,
             static_lexical_calls: BTreeSet::new(),
             nominal_scope: checker.checked_nominal_type_identities(),
             owner: identity.clone(),

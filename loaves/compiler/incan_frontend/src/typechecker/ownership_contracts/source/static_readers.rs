@@ -13,10 +13,12 @@ pub(in crate::typechecker::ownership_contracts) fn build_static_reader_graph(
     owner: &CanonicalSymbolId,
     effects: &CallEffects,
     deferred: &CallEffects,
+    touches: &super::super::static_reader_locks::StaticTouches,
 ) -> Result<Graph, Unavailable> {
     let mut builder = Builder::new(checker, owner, false, span, true);
     builder.static_effects = Some(effects);
     builder.static_deferred = Some(deferred);
+    builder.static_touches = Some(touches);
     builder.inputs(callable.params(), owner)?;
     builder.receiver_root(callable.receiver())?;
     builder.block(callable.body(), vec![0])?;
@@ -159,21 +161,56 @@ impl Builder<'_> {
             return incoming;
         };
         let mut writes = std::collections::BTreeSet::new();
+        let mut touched = std::collections::BTreeSet::new();
         for origin in environment_origins(&self.graph, loans) {
             if let Some(deferred) = effects.get(&origin) {
                 writes.extend(deferred.iter().cloned());
             }
+            if let Some(deferred) = self.static_touches.and_then(|touches| touches.deferred.get(&origin)) {
+                touched.extend(deferred.iter().cloned());
+            }
         }
+        let incoming = self.static_reads(touched, span, incoming);
         self.static_writes(writes, span, incoming)
     }
 
     /// Execute a known lexical Callable's body effects at its invocation, before the captured-loan reads that keep
     /// those sources live for the complete call. This replaces the unknown function-value effect at that position.
     pub(super) fn static_deferred_effects(&mut self, expression: Span, span: Span, incoming: Vec<usize>) -> Vec<usize> {
+        let touched = self
+            .static_touches
+            .and_then(|touches| touches.deferred.get(&expression))
+            .cloned();
+        let incoming = self.static_reads(touched.into_iter().flatten(), span, incoming);
         let Some(writes) = self.static_deferred.and_then(|effects| effects.get(&expression)) else {
             return incoming;
         };
         self.static_writes(writes.iter().cloned(), span, incoming)
+    }
+
+    /// Record the lockable statics an evaluated position reaches as reads, so a live reader's lock check sees them.
+    /// A read changes nothing the ordinary conflicts check; it only names the storage this position locks.
+    fn static_reads(
+        &mut self,
+        touched: impl IntoIterator<Item = CanonicalSymbolId>,
+        span: Span,
+        mut incoming: Vec<usize>,
+    ) -> Vec<usize> {
+        for identity in touched {
+            let Ok(place) = self.root(&identity, span) else {
+                continue;
+            };
+            incoming = self.event(
+                incoming,
+                Event::Access {
+                    place,
+                    access: Access::Read,
+                    through: None,
+                },
+                span,
+            );
+        }
+        incoming
     }
 
     /// Emit possible source writes only for roots admitted by this source-only static graph.
@@ -209,6 +246,11 @@ impl Builder<'_> {
         if self.static_lexical_calls.contains(&span) {
             return incoming;
         }
+        let touched = self
+            .static_touches
+            .and_then(|touches| touches.calls.get(&span))
+            .cloned();
+        let incoming = self.static_reads(touched.into_iter().flatten(), span, incoming);
         let Some(writes) = self.static_effects.and_then(|effects| effects.get(&span)) else {
             return incoming;
         };

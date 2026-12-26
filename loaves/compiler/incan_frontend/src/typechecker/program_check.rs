@@ -304,6 +304,7 @@ impl TypeChecker {
         self.mutable_bindings.clear();
         self.static_alias_bindings.clear();
         self.read_only_binding_spans.clear();
+        self.closure_bindings.clear();
         self.closure_depth = 0;
         self.scoped_c_string_view_receivers.clear();
         self.unbound_scoped_c_string_views.clear();

@@ -636,9 +636,35 @@ impl TypeChecker {
         implementation: &RustImplementedTrait,
         owner: &ResolvedType,
     ) -> bool {
+        self.rust_impl_may_apply_at_depth(implementation, owner, 0)
+    }
+
+    /// Close qualified bound subjects before inspecting their native owner. The projection budget is shared with the
+    /// caller so recursive impl predicates cannot restart normalization indefinitely; unresolved subjects still grant
+    /// no applicability.
+    pub(in crate::typechecker::check_expr) fn rust_impl_may_apply_at_depth(
+        &self,
+        implementation: &RustImplementedTrait,
+        owner: &ResolvedType,
+        depth: usize,
+    ) -> bool {
+        if depth >= 12 {
+            return false;
+        }
         let Some(bindings) = self.rust_impl_self_bindings(implementation, owner) else {
             return false;
         };
+        let projection_context = implementation
+            .bounds
+            .iter()
+            .any(|bound| bound.self_type.contains(" as "))
+            .then(|| {
+                let substitutions = bindings
+                    .iter()
+                    .map(|(name, ty)| (name.as_str(), render_rust_signature_argument(ty)))
+                    .collect();
+                (substitutions, Self::rust_owner_display(owner, ""))
+            });
         for bound in &implementation.bounds {
             let Some(metadata) = self.rust_item_metadata_for_path(&bound.path) else {
                 return false;
@@ -659,6 +685,15 @@ impl TypeChecker {
                 &implementation.type_params,
                 &bindings,
             );
+            if bound.self_type.contains(" as ")
+                && let Some((substitutions, owner)) = &projection_context
+            {
+                let display = Self::substitute_rust_owner_display(&bound.self_type, substitutions, owner);
+                let Some(projected) = self.rust_projected_type(&display, depth + 1) else {
+                    return false;
+                };
+                actual = projected;
+            }
             if bound.self_type == implementation.self_type {
                 actual = self.rust_native_self_binding(owner, actual);
             }

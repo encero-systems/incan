@@ -70,3 +70,52 @@ pub struct ProjectedLayout<T: Payload>(T::Item);
 pub fn layout() -> ProjectedLayout<i64> {
     ProjectedLayout(4)
 }
+
+/// A projected payload with a method-bearing bound, requiring its exact native owner during normalization.
+pub trait Ready {
+    /// Supply the concrete payload for the native projection regression.
+    fn value() -> Self;
+}
+
+impl Ready for i64 {
+    /// Return the fixed payload checked by the Incan consumer.
+    fn value() -> Self {
+        7
+    }
+}
+
+/// A native generic result whose argument must be fully closed before lowering.
+pub struct Envelope<T> {
+    /// The projected value stored without an Incan wrapper.
+    pub value: T,
+}
+
+/// Select a native output whose implementation depends on another associated output.
+pub trait Emit {
+    /// The closed payload argument of the result.
+    type Output;
+    /// Produce the native result at the implementation's selected output.
+    fn emit(&self) -> Envelope<Self::Output>;
+}
+
+/// A concrete receiver whose implementation has a qualified bound subject.
+pub struct ProjectionOwner<T>(PhantomData<T>);
+
+impl<T: Payload> Emit for ProjectionOwner<T>
+where
+    <T as Payload>::Item: Ready,
+{
+    type Output = <T as Payload>::Item;
+
+    /// Construct the result using the same projected type that authorizes this implementation.
+    fn emit(&self) -> Envelope<Self::Output> {
+        Envelope {
+            value: <T::Item as Ready>::value(),
+        }
+    }
+}
+
+/// Return a closed receiver without any third-party package dependency.
+pub fn projection_owner() -> ProjectionOwner<i64> {
+    ProjectionOwner(PhantomData)
+}

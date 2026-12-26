@@ -127,6 +127,14 @@ impl TypeChecker {
             .get_or_init(|| CallableOwnerDirectory::new(program))
     }
 
+    /// Whether the authored method at `span` is a trait's: an adopter can replace its body, so the body declared here
+    /// does not show what a call through the trait runs.
+    pub(super) fn method_declared_by_trait(&self, program: &Program, span: Span) -> bool {
+        self.callable_owner_directory(program)
+            .method(program, span)
+            .is_some_and(|(owner, _, _)| matches!(owner.node, Declaration::Trait(_)))
+    }
+
     /// Borrow the authored free function supplying a local call owner's source name and visibility.
     pub(super) fn callable_source_function<'program>(
         &self,

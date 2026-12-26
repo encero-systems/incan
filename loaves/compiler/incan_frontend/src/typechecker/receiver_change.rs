@@ -19,7 +19,7 @@
 //! through `self` refuses only a call it can read from a declaration, while the argument check counts an unknown call
 //! as a change, so an immutable argument is never copied when the change would matter.
 
-use crate::ast::{Receiver, Span};
+use crate::ast::{BinaryOp, Receiver, Span, UnaryOp};
 use crate::symbols::{ResolvedType, TypeInfo};
 use crate::typechecker::helpers::collection_type_id;
 use incan_lang::lang::surface::{dict_methods, iterator_methods, list_methods, option_methods, set_methods};
@@ -211,5 +211,55 @@ impl TypeChecker {
             receivers.extend(candidates.iter().map(|info| info.receiver));
         }
         Some((receivers, adoptions.clone()))
+    }
+}
+
+/// How the source reaches a method that may change the value it runs on: a method call the author wrote, or an operator
+/// or statement that calls a hook (`bag[1]` calls `__getitem__`), so a refusal names what the author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::typechecker) enum ReceiverUse {
+    /// `place.method(...)`, a written call.
+    MethodCall,
+    /// `place[...]`, through `__getitem__`.
+    Index,
+    /// `place[...:...]`, through the slice hook.
+    Slice,
+    /// `place[...] = ...`, through `__setitem__`.
+    IndexAssign,
+    /// `len(place)`, through `__len__`.
+    Len,
+    /// `... in place`, through `__contains__`.
+    Contains,
+    /// `place` as a condition, through `__bool__`.
+    Condition,
+    /// `for ... in place`, through `__iter__`.
+    Iteration,
+    /// `place(...)`, through `__call__`.
+    Call,
+    /// A unary operator on `place`.
+    Unary(UnaryOp),
+    /// `place <op> ...`, a binary operator whose left operand is `place`.
+    Binary(BinaryOp),
+}
+
+impl ReceiverUse {
+    /// What the author wrote, quoted as a refusal names it, with `place` as the source spells it; `None` for a written
+    /// method call, which the refusal names by its method.
+    pub(in crate::typechecker) fn written(self, place: &str) -> Option<String> {
+        Some(match self {
+            Self::MethodCall => return None,
+            Self::Index => format!("'{place}[...]'"),
+            Self::Slice => format!("'{place}[...:...]'"),
+            Self::IndexAssign => format!("'{place}[...] = ...'"),
+            Self::Len => format!("'len({place})'"),
+            Self::Contains => format!("'... in {place}'"),
+            Self::Condition => format!("the condition '{place}'"),
+            Self::Iteration => format!("'for ... in {place}'"),
+            Self::Call => format!("'{place}(...)'"),
+            Self::Unary(UnaryOp::Neg) => format!("'-{place}'"),
+            Self::Unary(UnaryOp::Invert) => format!("'~{place}'"),
+            Self::Unary(UnaryOp::Not) => format!("'not {place}'"),
+            Self::Binary(op) => format!("'{place} {op} ...'"),
+        })
     }
 }

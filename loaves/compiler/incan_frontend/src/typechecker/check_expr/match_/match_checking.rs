@@ -195,10 +195,7 @@ impl TypeChecker {
 
             match &arm.node.body {
                 MatchBody::Expr(e) => {
-                    let arm_ty = match expected {
-                        Some(expected) => self.check_expr_with_expected(e, Some(expected)),
-                        None => self.check_expr(e),
-                    };
+                    let arm_ty = self.check_branch_value(e, expected);
                     if arm_ty.has_inference_hole() {
                         open_arm_values.push(e);
                     }

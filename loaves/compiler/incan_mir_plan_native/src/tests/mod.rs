@@ -3,6 +3,7 @@
 
 mod carrier_positions;
 mod closure_products;
+mod external_function_items;
 mod instance_loans;
 mod nominal_operations;
 mod nominal_products;

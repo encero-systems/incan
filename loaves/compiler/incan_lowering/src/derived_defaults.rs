@@ -8,7 +8,9 @@
 use crate::decls::has_derive;
 use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
-use incan_mir_plan_native::{Constant, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    Constant, ExternalFunction, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     BodyIrModule, CallableParamDefault, NamedCallableTarget, Place as SourcePlace, nominal_carrier_key,
 };
@@ -143,6 +145,12 @@ fn default_value(
     let PlanType::Model(owner, _) = ty else {
         return Err("unsupported Body IR derived Default receiver".into());
     };
+    if matches!(
+        builder.nominals()[table_position(*owner)].canonical.origin,
+        SymbolOrigin::RustCrate(_)
+    ) {
+        return native_default(builder, ty, span);
+    }
     if !has_derive(&builder.nominals()[table_position(*owner)].derives, DeriveId::Default) {
         return Err("unsupported Body IR Default of a model that does not derive it".into());
     }
@@ -193,7 +201,8 @@ fn default_fields(
     Ok(operands)
 }
 
-/// The value a field type's own Default gives: zero, empty text or collection, None, or a nested derived default.
+/// The value a field type's own Default gives: zero, an empty owner, None, a typed token, a nested source default,
+/// or the foreign owner's implementation. A field without such a value requires a declared source default.
 pub(crate) fn type_default(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -207,6 +216,8 @@ pub(crate) fn type_default(
         PlanType::Bool => return Ok(literal(Constant::Bool(false), span)),
         PlanType::Unit => return Ok(literal(Constant::Unit, span)),
         PlanType::String => return Ok(read_place(owned_literal(builder, "", span)?, true, span)),
+        PlanType::TypeToken(represented) => return Ok(literal(Constant::TypeToken(represented.clone()), span)),
+        PlanType::Applied(..) => return native_default(builder, ty, span),
         PlanType::List(leaf, depth) => {
             let output = temporary(builder, ty.clone(), span);
             let element = list_element(leaf, *depth);
@@ -258,4 +269,25 @@ pub(crate) fn type_default(
         return Ok(read_place(output, true, span));
     }
     Err("unsupported Body IR derived Default field type".into())
+}
+
+/// Invoke a foreign type's own Default implementation. Its fields and constructor are owned by Rust; source-model
+/// field construction must not reopen that opaque owner or require a source derive inventory.
+fn native_default(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Result<Operand, String> {
+    let path = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Default)
+        .first()
+        .ok_or("Default has no registered native path")?;
+    let declaration = ExternalFunction {
+        path: format!("{path}::default"),
+        type_arguments: vec![ty.clone()],
+        parameters: Vec::new(),
+        return_type: ty.clone(),
+        span: span.clone(),
+    };
+    let output = temporary(builder, ty.clone(), span);
+    builder
+        .claim_declared(declaration, span)?
+        .emit_result(builder, Vec::new(), output.clone(), span)?;
+    builder.owned.push(output.local);
+    Ok(read_place(output, true, span))
 }

@@ -143,20 +143,23 @@ pub(crate) fn declare_compiled_runtime_frames(
     };
     let mut linked = Vec::new();
     let mut positions = BTreeMap::<String, usize>::new();
-    for external in externals.take() {
+    // Every decision keys on the path and the type arguments, so it is taken once per declared row. A kept row keeps
+    // the call sites folded into it, and a row bound away takes them along.
+    for declared in externals.take_rows() {
+        let external = &declared.row;
         if program
             .runtime
             .body_position(module, &program.body_indices, &external.path)?
             .is_some()
         {
-            externals.merge(vec![external])?;
+            externals.merge(declared.with_sites().collect())?;
             continue;
         }
-        if redirects.binds(&external) {
+        if redirects.binds(external) {
             continue;
         }
-        let Some(binding) = declare_runtime_frame_call(&tables, &external)? else {
-            externals.merge(vec![external])?;
+        let Some(binding) = declare_runtime_frame_call(&tables, external)? else {
+            externals.merge(declared.with_sites().collect())?;
             continue;
         };
         if let Some(adapter) = binding.adapter {
@@ -170,7 +173,7 @@ pub(crate) fn declare_compiled_runtime_frames(
                 adapters.push(adapter);
             }
         }
-        redirects.retain(&external, binding.target, &binding.symbol)?;
+        redirects.retain(external, binding.target, &binding.symbol)?;
         linked.push(binding.external);
     }
     externals.merge(linked)?;

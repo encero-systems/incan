@@ -68,6 +68,10 @@ pub use fields_and_aliases::{
 };
 pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
+    CallableDefaultRemedy, binding_without_type, expression_without_type, trait_used_as_type_argument,
+    with_callable_default_remedy,
+};
+pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
     borrowed_value_needs_explicit_clone, borrowed_value_without_clone, break_outside_loop,
@@ -81,13 +85,13 @@ pub use mismatches_and_functions::{
     type_mismatch, type_name_used_as_value, type_token_operation_not_supported, unknown_derive, value_not_callable,
     yield_outside_generator,
 };
-pub use mismatches_and_functions::{binding_without_type, expression_without_type, trait_used_as_type_argument};
 pub use mutability::{
-    MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, ReadOnlyScrutinee, SelfMutation,
-    caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding, capturing_callable_in_function_slot,
-    change_through_binding_of_read_only_place, change_through_closure_capture, const_reassignment_suggests_static,
-    immutable_argument_to_mut_parameter, imported_static_reassignment_not_allowed, local_partial_method_target_refused,
-    mutable_c_borrow_requires_mut, mutable_rust_borrow_requires_mut, mutation_without_mut, non_exhaustive_match,
+    HookUse, ImmutableBinding, MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel,
+    ReadOnlyScrutinee, SelfMutation, caller_visible_mut_parameter_held, caller_visible_mut_parameter_rebinding,
+    capturing_callable_in_function_slot, change_through_binding_of_read_only_place, change_through_closure_capture,
+    change_through_immutable_binding, const_reassignment_suggests_static, immutable_argument_to_mut_parameter,
+    imported_static_reassignment_not_allowed, local_partial_method_target_refused, mutable_c_borrow_requires_mut,
+    mutable_callable_lent_shared, mutable_rust_borrow_requires_mut, mutation_without_mut, non_exhaustive_match,
     reassignment_without_mut, rust_callback_capture_missing_auto_trait, self_mutation_requires_mut_self,
     self_mutation_without_mut, shared_native_field_to_mut_parameter, static_dependency_cycle,
     static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,

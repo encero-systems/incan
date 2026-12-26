@@ -7,10 +7,9 @@ use crate::callable_values::call_closure;
 use crate::closure_constructor::ClosureConstructor;
 use crate::closure_lifting::{adopt_lifted, argument_parameters, lifted_frame, synthesize};
 use crate::closures::{borrowed_capture, callable_signature};
-use crate::collections::is_owned_collection;
 use crate::frame::{Builder, read_place, temporary, terminate_call};
 use crate::plan_indices::plan_index;
-use crate::statements::{finish_return, is_nominal_type, is_owned_callable};
+use crate::statements::{finish_return, owns_resources};
 
 /// Project a compatible prefix view without evaluating any default or copying the supplier's environment.
 /// The owned boundary transfers the supplied operand; a call-only boundary supplies its existing shared loan.
@@ -23,6 +22,9 @@ pub(crate) fn adapt(
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
     let source = crate::frame::value_type(builder, &value)?;
+    if let PlanType::FunctionItem(item, actual) = &source {
+        return crate::callable_optionals::adapt_named_item(builder, item, actual, signature, exclusive, span);
+    }
     if !matches!(
         source,
         PlanType::Closure(_)
@@ -124,7 +126,7 @@ fn lower_adapter(
     let supplied = target[..target.len() - 1]
         .iter()
         .enumerate()
-        .map(|(index, ty)| read_place(place(plan_index(index) + 2, span), owns(ty), span))
+        .map(|(index, ty)| read_place(place(plan_index(index) + 2, span), owns_resources(ty), span))
         .collect();
     let operands = project_inputs(
         &mut lifted,
@@ -135,7 +137,7 @@ fn lower_adapter(
     )?;
     let output = temporary(&mut lifted, result.clone(), span);
     call_closure(&mut lifted, supplier, actual, operands, output.clone(), span)?;
-    finish_return(&mut lifted, read_place(output, owns(result), span), span)?;
+    finish_return(&mut lifted, read_place(output, owns_resources(result), span), span)?;
     for nested in std::mem::take(&mut lifted.synthesized) {
         synthesize(builder, nested);
     }
@@ -178,13 +180,4 @@ pub(crate) fn project_inputs(
         }
     }
     Ok(operands)
-}
-
-/// An argument is transferred only when its carrier owns resources; shared input views remain copies.
-fn owns(ty: &PlanType) -> bool {
-    *ty == PlanType::String
-        || is_nominal_type(ty)
-        || is_owned_collection(ty)
-        || is_owned_callable(ty)
-        || crate::tuples::tuple_has_owners(ty)
 }

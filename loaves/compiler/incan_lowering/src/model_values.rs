@@ -8,12 +8,13 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, Body, BodyIrModule, MethodTarget, NamedCallableTarget, NominalDeclaration,
-    Operand as SourceOperand, Place as SourcePlace,
+    Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
 };
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use crate::checked_values::scalar_place;
 use crate::decls::{has_derive, library_item};
+use crate::element_borrows::shared_element_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::formatting::native_format_text;
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call};
@@ -26,16 +27,22 @@ use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
 
-/// Locate structural model storage or materialize an indexed model once after checking its retained carrier.
+/// Locate structural model storage after checking its retained carrier. An indexed model the checker lends is read
+/// in its stored place; any other indexed model is materialized once.
 pub fn nominal_place(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Option<Place>, String> {
     let SourceOperand::Place(read) = value else {
         return Ok(None);
     };
     if is_element_place(builder, &read.place)? {
-        return match element_place_type(builder, &read.place)? {
-            PlanType::Model(..) => Ok(Some(materialized_receiver(builder, &read.place, span)?)),
-            _ => Ok(None),
-        };
+        if !matches!(element_place_type(builder, &read.place)?, PlanType::Model(..)) {
+            return Ok(None);
+        }
+        if read.fact == OwnershipFact::Borrow
+            && let Some(stored) = shared_element_place(builder, &read.place, span)?
+        {
+            return Ok(Some(stored));
+        }
+        return Ok(Some(materialized_receiver(builder, &read.place, span)?));
     }
     if read.place.local_id().is_none() {
         return Ok(None);

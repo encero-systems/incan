@@ -386,8 +386,8 @@ pub enum PlanType {
     RawPointer(bool, Vec<PlanType>),
     /// A class field that reaches its own class by value is stored on the heap: exactly one owned referent.
     Boxed(Vec<PlanType>),
-    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. This remains last so older
-    /// serialized plan discriminants keep their existing values.
+    /// Canonical source-trait identity admitted only as a `TypeToken`'s represented type. Its existing position is
+    /// retained so older serialized plan discriminants keep their values.
     Trait(SharedPlanValue<CanonicalSymbolId>),
     /// A body-local standard hash iterator lending one value or a key and value from its owner.
     HashedIterator(Vec<PlanType>),
@@ -399,6 +399,9 @@ pub enum PlanType {
     Parameter(u32, String),
     /// Application of the defining Loaf's native generic nominal declaration.
     Applied(String, Vec<PlanType>),
+    /// A call-scoped FnOnce object transfers owned captures while retaining its captures' shared lifetime.
+    /// It cannot escape that lifetime and never acquires the owned ClosureOnce object's static bound.
+    BorrowingClosureOnce(Vec<PlanType>),
 }
 
 impl PlanType {
@@ -420,6 +423,7 @@ impl PlanType {
             | Self::Closure(types)
             | Self::ClosureRef(types)
             | Self::ClosureOnce(types)
+            | Self::BorrowingClosureOnce(types)
             | Self::NativeClosure(types, _, _)
             | Self::SharedCallable(types)
             | Self::BorrowingClosure(types)

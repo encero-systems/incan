@@ -523,16 +523,11 @@ impl TypeChecker {
         let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = input else {
             return None;
         };
-        let (methods, parameters) = match self.lookup_semantic_type_info(owner)? {
-            TypeInfo::Model(model) => (&model.methods, &model.type_params),
-            TypeInfo::Class(class) => (&class.methods, &class.type_params),
-            TypeInfo::Enum(declaration) => (&declaration.methods, &declaration.type_params),
-            TypeInfo::Newtype(newtype) if !newtype.is_rusttype => (&newtype.methods, &newtype.type_params),
-            _ => return None,
-        };
+        let (methods, parameters) =
+            super::super::derive_contract::comparison_methods(self.lookup_semantic_type_info(owner)?)?;
         let method = methods.get(magic_methods::as_str(MagicMethodId::Eq))?;
         if method.owner.as_deref() != Some(owner)
-            || !super::super::derive_contract::standard_comparison_signature(method, owner, parameters)
+            || !super::super::derive_contract::comparison_supplies_trait(method, owner, parameters)
             || !self.value_type_cannot_be_copied(input)
         {
             return None;
