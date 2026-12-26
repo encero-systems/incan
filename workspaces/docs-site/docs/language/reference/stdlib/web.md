@@ -25,3 +25,26 @@ A route handler must be async. Each scalar parameter must match a named path cap
 | `Response.ok() -> Response` | HTTP 200 with an empty body. |
 | `Response.status(code: int, body: str) -> Response` | The selected status and text body. An invalid status code uses HTTP 500. |
 | `Response.redirect(location: str) -> Response` | HTTP 302 with the selected location. An invalid location header uses HTTP 500. |
+
+## Host differences
+
+The addresses below are values of `host` in `App.run`. On Windows, a second server on the same address and port is refused, and the program stops with a runtime error.
+
+### `0.0.0.0` and `127.0.0.1` on one port
+
+| Host | Contract |
+| --- | --- |
+| Windows | Both can be served at the same time, in either order. A connection to `127.0.0.1` goes to the server on `127.0.0.1`. A successful start on `0.0.0.0` therefore does not show that the port was free. |
+| macOS | The second server is refused with "Address already in use", in either order. |
+
+### IPv6 address `[::]`
+
+| Host | Contract |
+| --- | --- |
+| Windows | Serves IPv6 only. A connection to `127.0.0.1` is refused. |
+
+### Ports below 1024
+
+| Host | Contract |
+| --- | --- |
+| Windows | An ordinary account can serve them on `127.0.0.1`. |
