@@ -651,7 +651,13 @@ mod tests {
             }
             let withdrew = idle.withdrawing();
             let home_lock = super::lock_file(&busy.root.join(super::POOL_LOCK))?;
-            let lock_free = super::try_lock(&home_lock)?;
+            // The mark is visible a moment before its writer has reported it and released the lock.
+            let mut lock_free = super::try_lock(&home_lock)?;
+            let released = Instant::now() + Duration::from_millis(100);
+            while !lock_free && Instant::now() < released {
+                std::thread::sleep(Duration::from_millis(1));
+                lock_free = super::try_lock(&home_lock)?;
+            }
             drop(home_lock);
             drop(idle);
             // The one remaining charge is protected by a caller. Readiness must not be announced yet.

@@ -1,0 +1,111 @@
+"""
+A cold build compiles each library once. A program's shared library is compiled through its records in its own request
+before the program is prepared; what that request seals into the Bakery while it runs, its Rust declarations and its
+checked warnings, is the same build's own work, so the library's publication is not a reason to compile it again.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from loaf.engine_protocol_fixtures import json_text_is
+from loaf.json_fields import required_text
+from lowering_record_fixtures import engine_trace_records, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
+
+# The driver request that compiles one unit names its description first.
+const UNIT_REQUEST: str = "--unit "
+
+const VALUES: str = """from rust::std::process import id
+from pub::helper import base
+
+
+pub def answer() -> int:
+    let picked = 5
+    let picked = base() + 1
+    if int(id()) < 0:
+        return 0
+    return picked
+"""
+
+
+pub def test_a_cold_build_compiles_each_library_once() -> Result[None, str]:
+    """
+    One release build of a project with a shared library, a Loaf dependency, a Rust import and a checked warning, on
+    an empty Bakery, compiles every unit once: the dependency, the shared library and the program.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    trace = root.joinpath("trace")
+    make_directory(trace)?
+    project = cold_project(root)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    built = release_build(binary, project, store, trace)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    built?
+    compiles = unit_compiles(trace)?
+    compiled = ", ".join([unit for unit in compiles.keys()])
+    assert len(compiles) >= 3, f"the build compiled {compiled}; expected the dependency, the library and the program"
+    for unit in compiles.keys():
+        assert compiles[unit] == 1, f"{unit} was compiled {compiles[unit]} times in one cold build"
+    return Ok(None)
+
+
+def unit_compiles(trace: Path) -> Result[Dict[str, int], str]:
+    """How many times the build's driver compiled each unit description, from the engine's driver request spans."""
+    mut compiles: Dict[str, int] = {}
+    for record in engine_trace_records(trace)?:
+        if not json_text_is(record, "operation", "driver_request"):
+            continue
+        key = required_text(record, "key")?
+        if not key.startswith(UNIT_REQUEST):
+            continue
+        unit = key[len(UNIT_REQUEST):].split(" ")[0]
+        compiles[unit] = compiles.get(unit, 0) + 1
+    return Ok(compiles)
+
+
+def release_build(binary: str, project: Path, store: Path, trace: Path) -> Result[None, str]:
+    """Build the project once in release against `store`, tracing the engine and its compiler into `trace`."""
+    outcome = Command
+        .new(binary)
+        .args(["build", project.0, "--profile", "release"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("OVEN_ENGINE_BINARY", binary)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+        return Err(f"the cold release build failed: {errors}")
+    return Ok(None)
+
+
+def cold_project(root: Path) -> Result[Path, str]:
+    """The project `cold_library`, whose shared library holds `values` and imports the `helper` Loaf."""
+    helper = root.joinpath("helper")
+    make_directory(helper.joinpath("src"))?
+    write(helper.joinpath("loaf.toml"), "[project]\nname = \"helper\"\nversion = \"0.1.0\"\n")?
+    write(helper.joinpath("src/lib.incn"), "pub def base() -> int:\n    return 6\n")?
+    project = root.joinpath("cold_library")
+    make_directory(project.joinpath("src"))?
+    mut manifest = "[project]\nname = \"cold_library\"\nversion = \"0.1.0\"\n\n"
+    manifest += "[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(project.joinpath("loaf.toml"), manifest + "\n[dependencies]\nhelper = { path = \"../helper\" }\n")?
+    write(project.joinpath("src/values.incn"), VALUES)?
+    program = "from values import answer\n\ndef main() -> None:\n    println(answer())\n"
+    write(project.joinpath("src/main.incn"), program)?
+    return Ok(project)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

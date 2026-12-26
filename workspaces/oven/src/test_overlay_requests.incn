@@ -188,7 +188,10 @@ pub def test_a_keystroke_checks_only_the_function_it_edits() -> Result[None, str
 
 
 def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
-    """A linked executable checks only its entry, and an editor save publishes bodies for the whole source reach."""
+    """
+    A linked executable checks none of its own source: its entries are modules of the project library, which checks
+    every body. An editor save publishes bodies for the whole source reach.
+    """
     source, helper, original = keystroke_package(root)?
     package = source.parent().parent()
     manifest = package.joinpath("loaf.toml")
@@ -205,7 +208,8 @@ def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
         stop_example_engine(binary, store)?
     report, _ = linked?
     native_work = json_text(report)?
-    assert count(report, "all_declarations")? == 1, native_work
+    assert count(report, "all_declarations")? == 0, native_work
+    assert count(report, "body_evaluations")? == 4, native_work
     save = saved?
     saved_text = json_text(save)?
     assert required_flag(save, "ok")?, saved_text

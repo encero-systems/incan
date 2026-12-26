@@ -28,9 +28,9 @@ pub def begin_work() -> Option[Clock]:
     return WORK.begin()
 
 
-pub def record_work(operation: Operation, key: str, clock: Option[Clock]) -> None:
-    """Complete a store operation without importing consumer policy."""
-    WORK.record(operation, key, clock, 0)
+pub def record_work(operation: Operation, key: str, clock: Option[Clock], bytes: int = 0, records: int = 0) -> None:
+    """Complete a store operation, with the bytes and records it wrote, without importing consumer policy."""
+    WORK.record(operation, key, clock, bytes, records)
 
 
 pub model StoreError:

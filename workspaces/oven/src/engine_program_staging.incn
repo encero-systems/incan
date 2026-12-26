@@ -181,7 +181,7 @@ pub def select_program_records(
     if let Some(authority) = plan_modules.authority:
         expected_plan_selection = Some(authority.digest)
         selected_bodies.append(authority)
-    interface = SelectedInterface.select(graph, origin, ready)?
+    interface = SelectedInterface.select(graph, origin, ready, request.record_writer)?
     selected_bodies.extend(interface.inputs(graph, plan_frames)?)
     retained_check = RetainedCheck.selected(
         graph.clone(), origin.clone(), retained_bodies.clone(), reached.cutoff.clone(),

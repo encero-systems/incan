@@ -287,7 +287,7 @@ def start_observation() -> Option[Clock]:
     """Enable the store's manifest-read observer during the collection only."""
     return begin_span(true)
 
-def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int) -> None:
+def count_manifest(operation: Operation, key: str, clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count authenticated manifests by their exact physical filename."""
     if operation == Operation.StoreManifestRead and clock is not None:
         manifests[key] = manifests.get(key, 0) + 1

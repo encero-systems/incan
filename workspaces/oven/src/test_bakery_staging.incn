@@ -13,6 +13,7 @@ from engine_client_fixtures import client_project, running, traced, traced_pid
 from engine_protocol_fixtures import linked_home, owner_stop
 from files import make_directory, write
 from governed_macro_fixtures import REGISTERED, governed_project
+from native_macro_handoff import EXCHANGE_MARK
 from pub::incan_platform.error_text import io_result
 from scratch import scratch_directory
 from storage_admission import tree_bytes
@@ -80,7 +81,7 @@ def compare_registrations(binary: str, home: Path, store: Path, root: Path) -> R
             false => 0
         assert len(started) == expected and len(handoffs) == expected, f"{name}: {started} {handoffs}"
         # The governed compiler and its exchange end with the request that started them.
-        assert len(staging_paths(store)?) == 0, f"{name}: {staging_paths(store)?}"
+        assert withdrawn(store)?, f"{name}: {staging_paths(store)?}"
     return Ok(None)
 
 
@@ -111,7 +112,7 @@ def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) 
     if not initial.status.success():
         return Err(str(from_utf8(initial.stderr).map_err((error) => str(error))?))
     earlier = traced_pid(trace, "native macro compiler started:", "pid")?
-    assert len(staging_paths(store)?) == 0, "the first request left its native exchange behind"
+    assert withdrawn(store)?, "the first request left its native exchange behind"
     write(source, REGISTERED + "\n\ndef main() -> None:\n    println(\"edited request\")\n    _ = offset()\n")?
     mut edit = build(binary, home, store, source)
     edit.env("INCAN_ENGINE_TRACE", trace.0).process_group(0).stdout(Stdio.null()).stderr(Stdio.null())
@@ -140,12 +141,12 @@ def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) 
 
 
 def paused_compiler(mut caller: BorrowedMut[Child], trace: Path, earlier: str, store: Path) -> Result[str, str]:
-    """Stop the compiler the edit's request starts once the engine traces it and its exchange is staged."""
+    """Stop the compiler the edit's request starts once the engine traces it and its own exchange is staged."""
     started = Instant.now()
     while started.elapsed().as_secs() < 60:
         for line in traced(trace, "native macro compiler started:")?:
             pid = line.split("pid=")[1].split(" ")[0]
-            if pid != earlier and len(staging_paths(store)?) > 0:
+            if pid != earlier and len(exchanges(store)?) > 0:
                 send_signal("STOP", pid)?
                 return Ok(pid)
         if caller.try_wait().map_err((error) => str(error))?.is_some():
@@ -155,12 +156,15 @@ def paused_compiler(mut caller: BorrowedMut[Child], trace: Path, earlier: str, s
 
 
 def verify_active_exchange(store: Path) -> Result[Path, str]:
-    """Keep collecting while the kernel still reports the producer's claim as held."""
-    staged = staging_paths(store)?
-    if len(staged) == 0:
-        return Err("the paused compiler holds no native exchange")
+    """
+    Keep collecting while the kernel still reports the producer's claim as held. The request's bakes stage beside
+    the exchange and remove their own staging when they publish, so only the exchange is required to survive.
+    """
+    staged = exchanges(store)?
+    if len(staged) != 1:
+        return Err(f"the paused compiler holds {len(staged)} native exchanges")
     reclaimed = collect(store, 0)?
-    if reclaimed.staging_cleared != 0 or len([path for path in staged if not path.exists()]) != 0:
+    if reclaimed.staging_cleared != 0 or not staged[0].exists():
         return Err("collection removed the active native exchange")
     return Ok(staged[0])
 
@@ -213,6 +217,29 @@ def staging_paths(store: Path) -> Result[list[Path], str]:
     if not staging.is_dir():
         return Ok([])
     return io_result(staging.iterdir())
+
+
+def withdrawn(store: Path) -> Result[bool, str]:
+    """
+    Whether the store's staging empties once the request settles. The engine answers its caller first and then retires
+    the request's compiler and withdraws its exchange, so the build's exit can precede the withdrawal.
+    """
+    started = Instant.now()
+    while len(staging_paths(store)?) > 0:
+        if started.elapsed().as_secs() >= 10:
+            return Ok(false)
+        sleep(Duration.from_millis(10))
+    return Ok(true)
+
+
+def exchanges(store: Path) -> Result[list[Path], str]:
+    """The native compilers' exchanges, each named `<owner>.<EXCHANGE_MARK><suffix>`; bakes stage under other names."""
+    mut found: list[Path] = []
+    for path in staging_paths(store)?:
+        parts = path.name().split(".")
+        if len(parts) == 2 and parts[1].startswith(EXCHANGE_MARK):
+            found.append(path)
+    return Ok(found)
 
 
 def installed_binary() -> str:

@@ -56,6 +56,7 @@ from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain, toolchain_directory
 from unit import UnitDescription, describe, with_c_abi_target
 from engine_unit_options import decode_unit_options
+from engine_unit_route import whole_unit_reason
 from clove_units import serve_c_compiler
 from unit_compiler import (
     CheckerRecordCounts,
@@ -66,15 +67,15 @@ from unit_compiler import (
 )
 from unit_rust import compile_library_unit, keyed_library_is_sealed, prepare_native
 from unit_transport import CompilerSourceCapture
-from callable_products import desugared_by_a_dependency, select_graph_rust_facts
-from compiler_rust_records import bind_program_rust_records, needs_program_rust_records, supports_rust_records
+from callable_products import select_graph_rust_facts
+from compiler_rust_records import bind_program_rust_records, needs_program_rust_records
 from unit_freshness import Key, descriptor_digest, fingerprint, unit_key_and_reach
 from unit_sources import SourceGraph
 from observation import FileMetadata, SourceReading, file_metadata, trace
 from shared_link import development_link, linkage_key
 from rust_activation import ActivationPurpose
 from rust_freshness import RELAXED_MACRO_REFUSAL
-from jec import begin as begin_work, record as record_work
+from jec import begin as begin_work, record as record_work, record_staged
 from pub::incan_platform.trace import Operation
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import RecordKey
@@ -638,20 +639,23 @@ def settle_record_program(
             projected.keys.extend(bodies.changed_records)
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
     retiring = begin_work()
+    mut mark = len(request_transaction.writes)
     selected.stage_next_plan_selection(request_transaction)?
     selected.interface.publish(request_transaction, graph, plan_report)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
-    record_work(Operation.EngineGraphStaging, "program-profile-retirement", retiring)
+    record_staged(Operation.EngineGraphStaging, "program-profile-retirement", retiring, request_transaction, mark)
     superseding = begin_work()
+    mark = len(request_transaction.writes)
     supersede_outputs(graph, request_transaction, selected.body_selection.plan_reads)?
-    record_work(Operation.EngineGraphStaging, "program-output-supersession", superseding)
+    record_staged(Operation.EngineGraphStaging, "program-output-supersession", superseding, request_transaction, mark)
     kept_bodies = [body.identity for body in selected.body_selection.retained]
     reconciling = begin_work()
+    mark = len(request_transaction.writes)
     reconciliation = reconcile_staged_graph(graph, request_transaction, stale_readers_of_changes, set(kept_bodies))?
-    record_work(Operation.EngineGraphStaging, "program-reader-reconciliation", reconciling)
+    record_staged(Operation.EngineGraphStaging, "program-reader-reconciliation", reconciling, request_transaction, mark)
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -914,41 +918,6 @@ def requested_unit(
     if root.name() == "lib.incn":
         described.kind = "library"
     return Ok(described)
-
-
-pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_options: str) -> Result[str, str]:
-    """
-    Why the records producer cannot give this unit per-declaration records, or empty when it can. Each reason is a gap
-    the producer has yet to close; until it does, the engine compiles the unit whole, keyed by its full inputs.
-    """
-    # A project's shared library takes the program's records; one that publishes a surface keeps its own census.
-    recorded_library = ready.kind == "library" and ready.program_checks and ready.publication_profile() is None
-    if ready.kind != "program" and not recorded_library:
-        return Ok(f"{ready.kind} unit")
-    if ready.mixed_rust is not None:
-        return Ok("shared Incan and Rust declarations")
-    if not supports_rust_records(toolchain):
-        return Ok("compiler has no graph Rust record reader")
-    if ready.vocabulary:
-        return Ok("owned vocabulary")
-    if len(ready.contract_models) > 0:
-        return Ok("contract models")
-    if len(ready.c_headers) > 0:
-        return Ok("C headers")
-    if len(ready.cloves) > 0:
-        return Ok("Cloves")
-    if len(ready.program_entries) > 0:
-        return Ok("program entries")
-    if ready.c_abi_target is not None:
-        return Ok("interop target")
-    selected = decode_unit_options(unit_options)?.request
-    if len(selected.features) > 0 or not selected.default_features or selected.all_features:
-        return Ok("feature selection")
-    if ready.checked_context is None:
-        return Ok("no checked-source context")
-    if desugared_by_a_dependency(ready)?:
-        return Ok("dependency vocabulary desugaring")
-    return Ok("")
 
 
 def whole_unit_program(

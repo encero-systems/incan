@@ -107,7 +107,7 @@ from compiler_projection_cache import (
     project_dependency_module,
     projection_cache,
 )
-from jec import begin as begin_work, record as record_work
+from jec import begin as begin_work, record as record_work, record_staged
 from pub::incan_platform.trace import Operation
 from unit import UnitDescription, dependency_source_roots
 from unit_compiler import CompletedPlanEvents, take_completed_plan_events
@@ -260,6 +260,7 @@ pub def prepare_selected_bodies(
 
     # 2. The prepared source authenticates pending values and the request's selected Rust evidence.
     staging = begin_work()
+    staged_from = len(transaction.writes)
     mut staged = prepare_publication_sources(transaction, unit, authenticated, inputs, selection.selected)?
     if len(authenticated.reuse.owners) > 0 or len(authenticated.reuse.namespaces) > 0:
         staged.source.bind_selected(selection.selected, inputs.cutoff)
@@ -270,6 +271,7 @@ pub def prepare_selected_bodies(
     )?
     # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
+    bodies_from = len(staged.transaction.writes)
     mut body_roots = BodyRootSelection(enabled=inputs.report_roots, restored=set(inputs.restored_body_ir))
     staged_values = stage_compiled_body_values(
         staged.transaction,
@@ -295,8 +297,11 @@ pub def prepare_selected_bodies(
                 transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
                 stale=Some(stale),
             ))
-    record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies, staged.transaction, bodies_from,
+    )
     staging_lowering = begin_work()
+    lowering_from = len(staged.transaction.writes)
     mut completed_plan_events = take(inputs.completed_plan_events)
     lowering = prepare_optional_lowering_records(
         staged.transaction,
@@ -321,7 +326,9 @@ pub def prepare_selected_bodies(
         completed_plan_events, body_roots,
         inputs.provider_shapes, authenticated.project_sources, authenticated.reuse.owners,
     )?
-    record_work(Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering, staged.transaction, lowering_from,
+    )
     lowering_demands, selected_roots, lowered_functions = match lowering:
         Ok(stage) => stage
         Err(stale) =>
@@ -339,7 +346,7 @@ pub def prepare_selected_bodies(
             prior, staged.transaction, origin, inputs.changed_sources, authenticated.outputs,
             set(authenticated.reuse.owners.keys()),
         )?
-    record_work(Operation.EngineGraphStaging, output.0, staging)
+    record_staged(Operation.EngineGraphStaging, output.0, staging, staged.transaction, staged_from)
     return Ok(
         PreparedCompiledBodies(
             transaction=staged.transaction,
@@ -364,6 +371,7 @@ def prepare_publication_sources(
     """Stage selected source projections and bind the request's Rust, provider and position evidence."""
     origin = authenticated.origin
     staging_sources = begin_work()
+    sources_from = len(transaction.writes)
     mut staged = stage_compiled_body_sources(
         transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
         inputs.compiler, take(inputs.captured_sources), selected, authenticated.scopes,
@@ -379,7 +387,9 @@ def prepare_publication_sources(
         match inputs.captured_positions[positioned]:
             CapturedPosition.Carried(value) => staged.source.add(positioned, value)
             CapturedPosition.Staged(write) => staged.source.add(positioned, write.as_ref().copy_payload())
-    record_work(Operation.EngineGraphStaging, "compiled-source-staging", staging_sources)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-source-staging", staging_sources, staged.transaction, sources_from,
+    )
     return Ok(staged)
 
 
@@ -392,6 +402,7 @@ def stage_compiled_scope_and_namespaces(
 ) -> Result[ExecutableCallInputs, str]:
     """Stage scope, namespace order and namespaces in the same transaction as their dependent bodies."""
     staging_scope = begin_work()
+    scope_from = len(staged.transaction.writes)
     stage_executable_scopes(staged.transaction, staged.source, authenticated.scopes)
 
     # A cold whole check stages the same graph values later edited activations replace independently.
@@ -430,13 +441,17 @@ def stage_compiled_scope_and_namespaces(
         [item.module for item in authenticated.outputs.namespaces],
         authenticated.documentation, authenticated.outputs.values, dependencies.modules, documentation,
     )?
-    record_work(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope)
+    record_staged(Operation.EngineGraphStaging, "compiled-scope-order", staging_scope, staged.transaction, scope_from)
     staging_namespaces = begin_work()
+    namespaces_from = len(staged.transaction.writes)
     stage_compiled_namespaces(
         staged.transaction, staged.source, staged.scope, staged.projections, authenticated.outputs.namespaces, origin,
         order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
     )?
-    record_work(Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces, staged.transaction,
+        namespaces_from,
+    )
     return Ok(executable)
 
 
@@ -702,9 +717,13 @@ def stage_compiled_body_sources(
     projections = projection_cache(unit, origin, outputs, lookup_modules, project_sources, captured_sources)?
     record_work(Operation.EngineGraphStaging, "compiled-source-projection-cache", projecting)
     staging_projections = begin_work()
+    projections_from = len(prepared.writes)
     rechecked = stage_compiled_projection_sources(prepared, source, projections, outputs, origin, unit)?
-    record_work(Operation.EngineGraphStaging, "compiled-projection-records", staging_projections)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-projection-records", staging_projections, prepared, projections_from,
+    )
     staging_declarations = begin_work()
+    declarations_from = len(prepared.writes)
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     declaration_spans = stage_compiled_dependency_sources(
         prepared, source, projections, outputs, editable_packages, origin, project_sources, items,
@@ -716,7 +735,10 @@ def stage_compiled_body_sources(
         )?
         stage_put(prepared, declaration_key, value.declaration)
         source.add(declaration_key, value.declaration)
-    record_work(Operation.EngineGraphStaging, "compiled-dependency-declarations", staging_declarations)
+    record_staged(
+        Operation.EngineGraphStaging, "compiled-dependency-declarations", staging_declarations, prepared,
+        declarations_from,
+    )
     return Ok(
         StagedCompiledBodySources(
             transaction=prepared,

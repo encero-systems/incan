@@ -3,13 +3,21 @@ A request publishing onto a shared graph view that another request moved after i
 is published when every record it read still holds, and a read that no longer holds is a conflict.
 """
 
+from rust::std::env import current_exe
+from rust::std::process import Command
+from std.environ import get_or
 from std.fs import Path
 from scratch import scratch_directory
 from segment_store_fixtures import write_one
 from pub::incan_platform.store import (
-    HOME_VIEW, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
-    commit, get, stage_delete, stage_put,
+    HOME_VIEW, Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
+    commit, get, read_counts, stage_delete, stage_put,
 )
+from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
+from engine_capture import CaptureCounters
+from engine_program_records import ProgramOutcome
+from graph_publication import GraphAttempts, published_program
 from pub::incan_platform.store.codec import EXPECT_ANY, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.index import Location
 from pub::internal_models import ProducerRank, ProducerStage
@@ -34,6 +42,17 @@ from compiler_source_projection import (
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from pub::incan_platform.error_text import store_result
+
+# The records each writer-lock hold of the observed publication read, in hold order.
+static hold_reads: list[int] = []
+static hold_started: int = -1
+# The store operations a raced publication started, the one a second process writes at, and what that writer did.
+static move_starts: int = 0
+static move_target: int = -1
+static move_lock_start: int = -1
+static move_root: str = ""
+static move_outcome: str = ""
+static move_attempts: int = 0
 
 
 pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() -> Result[None, str]:
@@ -60,6 +79,149 @@ pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() 
     other = encode_record_key(key("source", "other"))?
     assert store_result(get(published.snapshot, other))? == Some(b"after"), "the earlier publication was lost"
     return check_carried_publication(scratch.path().joinpath("carried"))
+
+
+pub def test_a_moved_view_is_validated_before_the_writer_lock() -> Result[None, str]:
+    """
+    A request whose view another writer moved validates its evaluation before it takes the store's writer lock. Its
+    one lock hold reads exactly what the same commit reads onto a view nobody moved, so a second writer waits for the
+    commit, never for the validation.
+    """
+    scratch = scratch_directory()?
+    moved = lock_hold_reads(scratch.path().joinpath("moved"), true)?
+    unmoved = lock_hold_reads(scratch.path().joinpath("unmoved"), false)?
+    assert len(moved) == 1, f"the moved publication took the writer lock {len(moved)} times"
+    assert moved == unmoved, f"the moved publication read {moved} records under the lock, the unmoved one {unmoved}"
+    return Ok(None)
+
+
+def lock_hold_reads(root: Path, moved: bool) -> Result[list[int], str]:
+    """
+    Publish one evaluation onto a view another writer moved, or onto an unmoved one, and return the records each
+    writer-lock hold of that publication read.
+    """
+    read = dependency(root, "read", "before")?
+    _ = dependency(root, "other", "before")?
+    base = store_result(snapshot(root))?
+    transaction = evaluated(base, key("body-ir", "function:main"), [read])?
+    if moved:
+        _ = store_result(write_one(root, encode_record_key(key("source", "other"))?, "after"))?
+    mut produced = ProgramOutcome(code=0, graph_base=Some(base))
+    mut attempts = GraphAttempts()
+    mut admission = SnapshotAdmission.for_store(store_path(root))
+    mut group = [transaction]
+    hold_reads = []
+    hold_started = -1
+    observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_hold)))
+    published = published_program(
+        admission, group, 0, HOME_VIEW, false, "probe", CaptureCounters(), produced, attempts,
+    )
+    observe_work(WorkObserver())
+    match published?:
+        Some(_) => pass
+        None => return Err(f"the publication onto a {moved} moved view did not commit")
+    expected_moves = match moved:
+        true => 1
+        false => 0
+    assert attempts.moves == expected_moves, f"{attempts.moves} validations of a view moved: {moved}"
+    return Ok(hold_reads.clone())
+
+
+def observed_start() -> Option[Clock]:
+    """Use the platform clock without depending on any Oven adapter."""
+    return begin_span(true)
+
+
+def observed_hold(operation: Operation, _key: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
+    """Count the records read between taking the writer lock and releasing it."""
+    if operation == Operation.StoreLock:
+        hold_started = read_counts().records
+    elif operation == Operation.StorePublication and hold_started >= 0:
+        hold_reads.append(read_counts().records - hold_started)
+        hold_started = -1
+
+
+pub def test_a_writer_that_moves_the_view_before_the_lock_sends_the_request_round_again() -> Result[None, str]:
+    """
+    Another process changes the record a request read after the request reconciled with the view and before it took
+    the writer lock. Under the lock the request finds another root, reconciles again, finds its read stale, and runs
+    again: nothing of its evaluation is published.
+    """
+    if get_or("INCAN_GRAPH_MOVE_CHILD", "") == "mover":
+        root = Path(get_or("INCAN_GRAPH_MOVE_ROOT", ""))
+        _ = store_result(write_one(root, encode_record_key(key("source", "read"))?, "after"))?
+        return Ok(None)
+    scratch = scratch_directory()?
+    # The same publication with no second writer finds which store operation starts taking the writer lock.
+    match lock_raced_publication(scratch.path().joinpath("probe"), -1)?:
+        Some(_) => pass
+        None => return Err("the publication with no second writer did not commit")
+    assert move_lock_start > 0, "the publication with no second writer took no writer lock"
+    racing = scratch.path().joinpath("raced")
+    published = lock_raced_publication(racing, move_lock_start)?
+    assert move_outcome == "moved", f"the second writer did not run before the writer lock: {move_outcome}"
+    assert published is None, "a request published an evaluation whose read another writer changed before the lock"
+    assert move_attempts == 1, f"the request reconciled with {move_attempts} moved views"
+    latest = store_result(snapshot(racing))?
+    assert store_result(get(latest, encode_record_key(key("body-ir", "function:main"))?))? is None
+    return Ok(None)
+
+
+def lock_raced_publication(root: Path, move_at: int) -> Result[Option[Publication], str]:
+    """
+    Publish one evaluation reading `source:read` onto an unmoved view. At store operation `move_at`, another process
+    changes that record; a negative `move_at` lets nobody else write and records where the writer lock is taken.
+    """
+    read = dependency(root, "read", "before")?
+    base = store_result(snapshot(root))?
+    transaction = evaluated(base, key("body-ir", "function:main"), [read])?
+    mut produced = ProgramOutcome(code=0, graph_base=Some(base))
+    mut attempts = GraphAttempts()
+    mut admission = SnapshotAdmission.for_store(store_path(root))
+    mut group = [transaction]
+    move_starts = 0
+    move_lock_start = -1
+    move_target = move_at
+    move_root = root.0
+    move_outcome = ""
+    observe_work(WorkObserver(start=Some(racing_start), finish=Some(racing_finish)))
+    published = published_program(
+        admission, group, 0, HOME_VIEW, false, "raced", CaptureCounters(), produced, attempts,
+    )
+    observe_work(WorkObserver())
+    move_attempts = attempts.moves
+    return published
+
+
+def racing_start() -> Option[Clock]:
+    """Count store operations; at the selected one, let another process commit before this one goes on."""
+    move_starts += 1
+    if move_starts == move_target:
+        move_outcome = moved_by_other_process(move_root)
+    return begin_span(true)
+
+
+def racing_finish(operation: Operation, _key: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
+    """Record the operation that started taking the writer lock: the one before the lock's acquired clock."""
+    if operation == Operation.StoreLock and move_lock_start < 0:
+        move_lock_start = move_starts - 1
+
+
+def moved_by_other_process(root: str) -> str:
+    """Run this test again as the second writer that changes `source:read` under `root`, and wait for it."""
+    test = "test_a_writer_that_moves_the_view_before_the_lock_sends_the_request_round_again"
+    executable = match current_exe():
+        Ok(path) => path.to_string_lossy().into_owned()
+        Err(error) => return str(error)
+    mut command = Command.new(executable)
+    command.arg("--exact").arg(test).arg("--nocapture").arg("--test-threads=1")
+    command.env("INCAN_GRAPH_MOVE_CHILD", "mover").env("INCAN_GRAPH_MOVE_ROOT", root)
+    match command.status():
+        Ok(status) =>
+            if status.success():
+                return "moved"
+            return "the second writer failed"
+        Err(error) => return str(error)
 
 
 def check_carried_publication(root: Path) -> Result[None, str]:

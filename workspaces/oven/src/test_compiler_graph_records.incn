@@ -201,7 +201,7 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
     for file in [left, right]:
         scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
-        source = PreparedBodyRecordSource.open(scope)
+        mut source = PreparedBodyRecordSource.open(scope)
         receipt = source.receipt(scope, namespace_key(origin, file), [], order[file].evidence)?
         graph = publish_evaluation(graph, file, rank, b"selected namespace page", receipt)?.snapshot
     mut projections = ReceiptProjectionCache.empty()
@@ -254,7 +254,7 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     event.role = "entry"
     assert selection.covered.lowering_demands([event], set(), set(["left"])) == [owner]
     checking = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
-    checked = PreparedBodyRecordSource.open(checking)
+    mut checked = PreparedBodyRecordSource.open(checking)
     for declaration in [owner, "function:other::read|signature"]:
         for family in ["local", "final", "body-ir"]:
             key = body_key(family, origin, declaration, "checked", token)

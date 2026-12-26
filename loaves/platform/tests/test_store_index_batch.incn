@@ -1,0 +1,105 @@
+"""Count the pages a view's batched replacements write and preserve their exact encoded content."""
+
+from loaf.error_text import store_io_result, store_result
+from loaf.store import begin, commit, get, snapshot, stage_put
+from loaf.store.files import index_failure
+from loaf.store.index import (
+    Entry, Location, REFERENCE_DIGEST_PART, entries, insert, installed_reference, page_directory,
+    pages_written, read_page, write_index,
+)
+from loaf.store.index_page_encoding import encode_page
+from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.memory import root
+from loaf.store.path import StorePath
+
+
+pub def test_batched_replacements_write_each_affected_page_once() -> Result[None, str]:
+    """
+    Publish clustered and scattered changes through the normal view-staging path, then check page content identity.
+
+    1. Sixteen replacements in one leaf write that leaf and its root, once each.
+    2. Replacements in all three leaves write three leaves and one root, once each.
+    3. A leaf built in a batch has the same final bytes and digest as entry-by-entry replacement.
+    """
+    # 1. Ninety-six keys fill three leaves under one root; none of these replacements splits a page.
+    store = root()
+    mut initial = begin(store_result(snapshot(store))?)
+    for number in range(96):
+        stage_put(initial, entry_key(number), b"before")
+    first = store_result(commit(initial))?
+    mut clustered = begin(first)
+    for number in range(8, 24):
+        stage_put(clustered, entry_key(number), b"clustered")
+    mut before = pages_written()
+    second = store_result(commit(clustered))?
+    assert pages_written() - before == 2, "clustered replacements rewrote a shared index path"
+    assert store_result(get(first, entry_key(8)))? == Some(b"before"), "publication changed the pinned reader"
+
+    # 2. One batch touches every old leaf, sharing their ancestor rather than writing it per entry.
+    mut scattered = begin(second)
+    for number in [1, 2, 33, 34, 65, 66]:
+        stage_put(scattered, entry_key(number), b"scattered")
+    before = pages_written()
+    third = store_result(commit(scattered))?
+    assert pages_written() - before == 4, "scattered replacements rewrote a shared ancestor"
+    for number in range(96):
+        mut expected = b"before"
+        if 8 <= number and number < 24:
+            expected = b"clustered"
+        if number in [1, 2, 33, 34, 65, 66]:
+            expected = b"scattered"
+        assert store_result(get(third, entry_key(number)))? == Some(expected)
+
+    # 3. Fixed frame locations separate page content from the segments and generations different commits create.
+    leaf_digest_equivalence()?
+    return Ok(None)
+
+
+def entry_key(number: int) -> str:
+    """Use equal-width lexical keys with predictable leaf boundaries."""
+    return f"key-{1000 + number}"
+
+
+def leaf_digest_equivalence() -> Result[None, str]:
+    """Batching changes neither final leaf encoding nor its content digest, including removals and duplicate keys."""
+    store = root()
+    store_io_result(page_directory(store).store_mkdir(true, true))?
+    original = [index_entry(number, 0) for number in range(16)]
+    initial = store_result(write_index(store, store.joinpath("initial"), original).map_err(index_failure))?
+    mut changes = [index_entry(number, 1) for number in range(16)]
+    changes.append(index_entry(4, 2))
+    changes.append(Entry(key=entry_key(9), location=None, child=""))
+    mut before = pages_written()
+    batched = merge_entries(store, initial, changes, "batch")?
+    assert pages_written() - before == 1, "one leaf's replacements wrote intermediate page versions"
+    mut separate = initial.clone()
+    before = pages_written()
+    for position in range(len(changes)):
+        separate = merge_entries(store, separate, [changes[position]], f"separate-{position}")?
+    assert pages_written() - before == len(changes)
+    batch = store_result(read_page(store, batched).map_err(index_failure))?
+    single = store_result(read_page(store, separate).map_err(index_failure))?
+    assert batch.level == 0 and single.level == 0
+    assert batched.split(":")[REFERENCE_DIGEST_PART] == separate.split(":")[REFERENCE_DIGEST_PART]
+    assert encode_page(batch)? == encode_page(single)?, "batching changed the final leaf bytes"
+    assert len(batch.entries) == 15
+    # The original index remains readable; none of its frame locations were replaced in place.
+    assert len(store_result(entries(store, initial).map_err(index_failure))?) == 16
+    return Ok(None)
+
+
+def merge_entries(store: StorePath, top: str, changes: list[Entry], label: str) -> Result[str, str]:
+    """Install exactly one batch while leaving every earlier root independently readable."""
+    writer = PageWriter()
+    next = store_result(insert(store, top, writer, changes).map_err(index_failure))?
+    pack = store_result(install_pack(store, writer, store.joinpath(label)).map_err(index_failure))?
+    return Ok(installed_reference(next, pack))
+
+
+def index_entry(number: int, revision: int) -> Entry:
+    """Give every logical key a stable, known frame location independent of the test's index placement."""
+    location = Location(
+        segment="".join(list.repeat("0", 64)), offset=number * 10 + revision, length=1,
+        digest=list.repeat(0u8, 32), tombstone=false,
+    )
+    return Entry(key=entry_key(number), location=Some(location), child="")

@@ -152,7 +152,9 @@ def start_publication_observation() -> Option[Clock]:
     return begin_span(true)
 
 
-def block_release_after_current(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def block_release_after_current(
+    operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int,
+) -> None:
     """Replace the queue row with a directory only after the new CURRENT has been flushed."""
     if operation == Operation.StoreDurableSync and path.endswith("/CURRENT"):
         _ = block_queue(path)

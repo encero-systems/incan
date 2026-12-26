@@ -12,30 +12,56 @@ from files import read_bytes
 from graph_read_demands import note_graph_demand
 from unit import UnitDescription
 
-const FAMILY: str = "incan.engine.native-interface/1"
+# Version 2 records the records generation that wrote an interface. A toolchain that reads version 1 never meets a
+# version 2 entry, and this one never reads version 1, so one origin, source and profile holds at most two banks.
+const FAMILY: str = "incan.engine.native-interface/2"
 pub const INDEX: str = "native-interface.parts"
 pub const PART: str = ".interface-part"
 
 
 pub model SelectedInterface:
-    """The predecessor's content bindings in the request's pinned graph."""
+    """
+    The predecessor's content bindings in the request's pinned graph, and whether the records generation that wrote
+    them is this request's. Only an interface of the same generation is offered to the compiler.
+    """
 
     pub key: str
+    pub writer: str
     pub index: bytes = b""
     pub parts: Dict[str, str] = {}
+    # The stored interface was written by `writer`; any other generation's interface is a miss.
+    pub current: bool = false
 
     @staticmethod
-    pub def select(graph: Snapshot, origin: str, unit: Borrowed[UnitDescription]) -> Result[SelectedInterface, str]:
-        """Keep separate banks for program entries and profiles within the same graph view."""
+    pub def select(
+        graph: Snapshot, origin: str, unit: Borrowed[UnitDescription], writer: str,
+    ) -> Result[SelectedInterface, str]:
+        """
+        Keep separate banks for program entries and profiles within the same graph view. The bank is one per entry
+        whoever wrote it: `writer`, the request's records generation (its compiler and Oven), decides whether the
+        stored interface is this generation's. Another generation's parts stay selected only so that publishing
+        this request's interface replaces them; they are never offered to the compiler. An empty `writer` is refused.
+        A toolchain whose Oven keys the bank by version 1 keeps its own bank beside this one: at most two banks per
+        origin, source and profile.
+        """
+        if writer == "":
+            return Err("a native interface is selected only for the records generation that reads it")
         key = f"{FAMILY}\t{origin}\t{unit.source}\t{unit.profile}"
         index_key = key + "\tindex"
         note_graph_demand("native-interface-index", graph, index_key)
         index = store_result(get(graph, index_key))?.unwrap_or(b"")
-        return Ok(SelectedInterface(key=key, index=index, parts=index_parts(index)?))
+        written = store_result(get(graph, writer_key(key)))?
+        return Ok(SelectedInterface(
+            key=key, writer=writer, index=index, parts=index_parts(index)?,
+            current=written == Some(writer.encode("utf-8")),
+        ))
 
     pub def inputs(self, graph: Snapshot, reads: PlanReads) -> Result[list[SelectedBodyPage], str]:
-        """Send the prior index and selected extents, leaving unopened payloads in the store."""
-        if len(self.parts) == 0:
+        """
+        Send the prior index and selected extents, leaving unopened payloads in the store. An interface another
+        records generation wrote sends nothing: its products are not this compiler's.
+        """
+        if not self.current or len(self.parts) == 0:
             return Ok([])
         parts = sorted([part for part in self.parts.keys()])
         keys = [self.part_key(part) for part in parts]
@@ -46,7 +72,11 @@ pub model SelectedInterface:
         return Ok(pages)
 
     pub def publish(self, mut transaction: Transaction, graph: Snapshot, report: Path) -> Result[None, str]:
-        """Commit changed parts and their selection beside the completed unit, retiring removed module slots."""
+        """
+        Commit changed parts and their selection beside the completed unit, retiring removed module slots, and record
+        the records generation that wrote them. A part whose digest is unchanged holds the same bytes, whichever
+        generation stored it, so it stays.
+        """
         root = report.joinpath(INTERFACE_REPORT)
         index = report.joinpath(INDEX)
         # A seed driver can publish the former self-contained interface during toolchain bootstrap.
@@ -68,6 +98,8 @@ pub model SelectedInterface:
                 stage_delete(transaction, self.part_key(part))
         if inventory != self.index:
             stage_put(transaction, self.key + "\tindex", inventory)
+        if not self.current:
+            stage_put(transaction, writer_key(self.key), self.writer.encode("utf-8"))
         note_graph_demand("native-interface", graph, self.key)
         if store_result(get(graph, self.key))? != Some(encoded):
             stage_put(transaction, self.key, encoded)
@@ -94,6 +126,11 @@ pub model SelectedInterface:
         match reads.value(graph, key, "native-interface-part")?:
             Some(value) => return Ok(SelectedBodyPage(key=name, value=value, digest=digest))
             None => return Err("native interface index selects a missing part")
+
+
+def writer_key(key: str) -> str:
+    """Name the slot holding the records generation that wrote the interface stored under `key`."""
+    return key + "\twriter"
 
 
 pub def index_parts(encoded: bytes) -> Result[Dict[str, str], str]:

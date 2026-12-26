@@ -23,6 +23,14 @@ def test_lookup() -> None:
     assert lookup([1, 2], 1) == 2
 """
 
+const OVERLOADED_TEST: str = """from helpers import Writer, lookup
+
+
+def test_lookup_and_write() -> None:
+    assert lookup([1, 2], 1) == 2
+    assert Writer().write(b"ab") + Writer().write(3) == 5
+"""
+
 const SCOPED_HELPERS: str = """\"\"\"Helpers.\"\"\"
 
 
@@ -87,12 +95,16 @@ model Steps:
     pub passes: list[bool] = []
 
 
-pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits() -> Result[None, str]:
+pub def test_a_library_edit_that_moves_a_declaration_checks_the_test_module_again() -> Result[None, str]:
     """
     The test module calls `helpers.lookup` and names no type of its own. Three edits follow a cold `oven test`, each in
     the same Bakery: a body that changes the extent of `lookup`, one that keeps it, and a comment line inside the body.
-    The library's interface stays the same, so each warm run passes with the test module's stored check: it is checked
-    once, on the cold run, and never again.
+    The library's interface stays the same, so each warm run finds the stored check the cold run wrote. A declaration's
+    identity carries its span, and each edit gives `lookup` another extent than it had on the cold run, so the stored
+    check names a position the library no longer has: the test module is checked again after the first edit, and that
+    check replaces the stored one. The second edit keeps the first edit's extent, so it is served the replaced check.
+    The comment line leaves the library's compiled artifact as the second edit left it, so the test executable is
+    reused and nothing is checked.
     """
     header = "\"\"\"Helpers.\"\"\"\n\n\npub def lookup(values: list[int], index: int) -> int:\n"
     bodies = [
@@ -106,9 +118,32 @@ pub def test_a_test_module_is_served_its_stored_check_across_plain_library_edits
         sources=[("tests/test_cells.incn", PLAIN_TEST)],
         command=["test"],
         libraries=[f"{header}{body}" for body in bodies],
-        expected=[1, 0, 0, 0],
+        expected=[1, 1, 0, 0],
     ))
 
+
+pub def test_a_check_redone_after_a_library_edit_serves_the_next_warm_run() -> Result[None, str]:
+    """
+    The test module calls `helpers.lookup` and both overloads of `Writer.write`, which the library declares below
+    `lookup`. A cold `oven test` is followed by two edits in the same Bakery: a body that changes the extent of
+    `lookup`, which moves both overloads, and one that keeps the new extent. The stored check no
+    longer serves the first edit, so the test module is checked again; that check replaces the stored one under the
+    same key, so the second edit is served it and nothing is checked.
+    """
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def lookup(values: list[int], index: int) -> int:\n"
+    writer = (
+        "\n\npub class Writer:\n"
+        + "    pub def write(self, data: bytes) -> int:\n        return len(data)\n\n"
+        + "    pub def write(self, value: int) -> int:\n        return value\n"
+    )
+    bodies = ["    return values[index]\n", "    return values[index + 0]\n", "    return values[index - 0]\n"]
+    return run_steps(Steps(
+        manifest=LIBRARY,
+        sources=[("tests/test_cells.incn", OVERLOADED_TEST)],
+        command=["test"],
+        libraries=[f"{header}{body}{writer}" for body in bodies],
+        expected=[1, 1, 0],
+    ))
 
 pub def test_a_scoped_test_module_is_served_its_stored_check_after_a_library_edit() -> Result[None, str]:
     """

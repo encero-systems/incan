@@ -3,7 +3,9 @@ opaque products reach later producers through bounded selections, and checked in
 extent."""
 
 from compiler_graph_record_fixtures import family_key, key, request
-from pub::incan_platform.store import begin, commit, fork, get, lookup_binding, put, read_counts, BindingLookup
+from pub::incan_platform.store import (
+    begin, commit, fork, get, lookup_binding, put, read_counts, BindingLookup, Snapshot,
+)
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::internal_models.records import (
@@ -12,6 +14,9 @@ from pub::internal_models.records import (
     RecordReads,
     ReadScope,
     ReadWitness,
+    ReadReceipt,
+    RevisionEvidence,
+    READ_SCHEMA,
     RecordKey,
     RecordRequest,
     RecordSelection,
@@ -20,12 +25,15 @@ from pub::internal_models.records import (
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_scope import executable_scope_key
-from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models import ProducerRank, ProducerStage, encode_read_receipt
+from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from pub::incan_platform.store.segment_data import payload_hash_work
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key, namespace_key
 from compiler_graph_records import (
-    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, stale_readers, supersede_outputs,
+    EditCutoff, output_index_key, prepare_evaluation, retire_output, reusable_evaluation, stale_readers,
+    supersede_outputs,
 )
 from compiler_owner_retirement import retire_stale_readers
 from compiler_source_projection import SourceFamily
@@ -308,6 +316,113 @@ pub def test_publication_reads_repeated_checked_inputs_once() -> Result[None, st
     assert len(receipt.witnesses) == 2
     short = RecordRequest(key=key, selection=RecordSelection.Field("value"), byte_limit=3)
     assert staged.receipt(scope, key, [ordinary, short]).is_err()
+    shared_publication_inputs()?
+    return Ok(None)
+
+
+def shared_publication_inputs() -> Result[None, str]:
+    """Eight shared source rows are admitted once across namespace companions, body receipts, and profile changes."""
+    empty = store_result(store_snapshot(memory_root()))?
+    mut writes = begin(empty)
+    mut requests: list[RecordRequest] = []
+    mut witnesses: list[ReadWitness] = []
+    mut physical_bytes = 0
+    mut logical_bytes = 0
+    scope = ReadScope(snapshot="shared-publication-inputs", profile=CHECKER_PROFILE)
+    for index in range(8):
+        key = RecordKey(
+            family=SourceFamily.OwnerSource.value(), identity_profile=SOURCE_PROFILE, origin="app",
+            identity=f"function:app::f{index}", facet="source", context="",
+        )
+        text = f"def f{index}() -> int: return {index}"
+        logical = text.encode("utf-8")
+        physical = encode_source_text(text)?
+        writes = put(writes, encode_record_key(key)?, physical)
+        physical_bytes += len(physical)
+        logical_bytes += len(logical)
+        request = prepared_product_request(key)
+        requests.append(request)
+        digest = hexlify(sha256.digest(logical))
+        evidence = RevisionEvidence(
+            scope=scope, request=request, revision=hexlify(sha256.digest(physical)), semantic_digest=digest,
+        )
+        witnesses.append(ReadWitness.Found(evidence, digest))
+    graph = store_result(commit(writes))?
+    # Native readers can still select a bound supplier directly, without publication receipt preparation.
+    mut standalone = PreparedBodyRecordSource.open(scope)
+    standalone.bind_selected(Some(graph), EditCutoff(active=true))
+    preparation = PreparationEvidence(
+        output=body_key("local", "app", "direct", "checked", "current"),
+        rank_certificate="compiled-check", selector_witnesses="compiled-check",
+    )
+    mut direct = RecordReads.start(scope, preparation, requests)
+    for request in requests:
+        match direct.read(standalone, request):
+            RecordRead.Found(_) => pass
+            _ => return Err("a direct native reader lost its selected supplier")
+    assert direct.finish().map_err((fault) => f"direct selected inputs failed: {fault:?}")?.witnesses == witnesses
+    mut source = PreparedBodyRecordSource.open(scope)
+    source.bind_selected(Some(graph), EditCutoff(active=true))
+    before = read_counts()
+    hashes = payload_hash_work()
+    invalid = body_key("local", "", "src/main.incn", "checked", "current")
+    assert source.receipt(scope, invalid, requests).is_err()
+    assert read_counts().decoded == before.decoded, "an invalid preparation imported selected inputs"
+    for family in ["namespace", "namespace-header", "namespace-interface", "namespace-layout", "local", "final"]:
+        output = body_key(family, "app", "src/main.incn", "checked", "current")
+        receipt = source.receipt(scope, output, requests)?
+        expected = ReadReceipt(
+            schema=READ_SCHEMA, scope=scope,
+            preparation=PreparationEvidence(
+                output=output, rank_certificate="compiled-check", selector_witnesses="compiled-check",
+            ),
+            witnesses=witnesses, operations=8, response_bytes=logical_bytes,
+        )
+        assert encode_read_receipt(receipt)? == encode_read_receipt(expected)?, "shared input changed receipt bytes"
+    after = read_counts()
+    hashed = payload_hash_work()
+    assert after.decoded - before.decoded == physical_bytes, "a shared source row was materialized more than once"
+    assert after.records - before.records <= 8, "a shared source frame was admitted more than once"
+    assert hashed[0] - hashes[0] == 16 and hashed[1] - hashes[1] == physical_bytes + logical_bytes
+    assert not source.holds(encode_record_key(requests[0].key)?), "an imported input became a pending write"
+
+    # A later producer binds its own scope without re-decoding or re-hashing the shared input owners.
+    source.bind_profile(LOWERING_PROFILE)
+    lowering = ReadScope(snapshot=scope.snapshot, profile=LOWERING_PROFILE)
+    output = body_key("plan-function", "app", "function:app::main", "body:main", "current")
+    lowered = source.receipt(lowering, output, requests)?
+    assert lowered.scope == lowering and lowered.operations == 8
+    assert payload_hash_work() == hashed and read_counts().decoded == after.decoded
+    assert source.receipt(scope, output, requests).is_err(), "a profile change kept accepting the old scope"
+    rebound_publication_input(source, graph, lowering, output, requests[0])?
+    return Ok(None)
+
+
+def rebound_publication_input(
+    mut source: PreparedBodyRecordSource, graph: Snapshot, scope: ReadScope, output: RecordKey, request: RecordRequest,
+) -> Result[None, str]:
+    """New graph authority and pending replacements each replace the selected input's evidence, never its neighbors."""
+    written = encode_record_key(request.key)?
+    replacement = encode_source_text("def changed() -> int: return 9")?
+    next = store_result(commit(put(begin(graph), written, replacement)))?
+    source.bind_selected(Some(next), EditCutoff(active=true))
+    mut before = read_counts().decoded
+    changed = source.receipt(scope, output, [request])?
+    assert read_counts().decoded - before == len(replacement), "rebinding did not import the new source exactly once"
+    match changed.witnesses[0]:
+        ReadWitness.Found(found, _) =>
+            assert found.semantic_digest == hexlify(sha256.digest(b"def changed() -> int: return 9"))
+        _ => return Err("rebound source has no value witness")
+    source.bind_selected(Some(next), EditCutoff(active=true, stale=set([written])))
+    before = read_counts().decoded
+    assert source.receipt(scope, output, [request]).is_err(), "rebinding kept a supplier the cutoff now withdraws"
+    assert read_counts().decoded == before, "a withdrawn source was read anyway"
+    source.add(written, encode_source_text("def staged() -> int: return 7")?)
+    staged = source.receipt(scope, output, [request])?
+    assert source.holds(written)
+    source.bind_selected(Some(graph), EditCutoff(active=true))
+    assert encode_read_receipt(source.receipt(scope, output, [request])?)? == encode_read_receipt(staged)?
+    assert read_counts().decoded == before, "a pending replacement reopened the graph"
     return Ok(None)
 
 

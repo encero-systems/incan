@@ -195,7 +195,7 @@ def start_observation() -> Option[Clock]:
     return begin_span(true)
 
 
-def count_reference_write(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def count_reference_write(operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count every write to the unaffected view's physical root reference."""
     if operation == Operation.StoreFileWrite and path == watched:
         rewrites += 1
@@ -230,7 +230,7 @@ def verify_obsolete_manifest_reads(root: StorePath) -> Result[None, str]:
     return Ok(None)
 
 
-def count_manifest_read(operation: Operation, path: str, _clock: Option[Clock], _bytes: int) -> None:
+def count_manifest_read(operation: Operation, path: str, _clock: Option[Clock], _bytes: int, _records: int) -> None:
     """Count only actual admissions of the fixture's obsolete manifest."""
     if operation == Operation.StoreManifestRead and path == watched_manifest:
         manifest_reads += 1

@@ -1,0 +1,42 @@
+"""Whether the records producer can give a unit per-declaration records, or why the engine compiles it whole."""
+
+from callable_products import desugared_by_a_dependency
+from compiler_rust_records import supports_rust_records
+from engine_unit_options import decode_unit_options
+from toolchain import Toolchain
+from unit import UnitDescription
+
+
+pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_options: str) -> Result[str, str]:
+    """
+    Why the records producer cannot give this unit per-declaration records, or empty when it can. Each reason is a gap
+    the producer has yet to close; until it does, the engine compiles the unit whole, keyed by its full inputs.
+    """
+    # A project's shared library takes the program's records; one that publishes a surface keeps its own census.
+    recorded_library = ready.kind == "library" and ready.program_checks and ready.publication_profile() is None
+    if ready.kind != "program" and not recorded_library:
+        return Ok(f"{ready.kind} unit")
+    if ready.mixed_rust is not None:
+        return Ok("shared Incan and Rust declarations")
+    if not supports_rust_records(toolchain):
+        return Ok("compiler has no graph Rust record reader")
+    if ready.vocabulary:
+        return Ok("owned vocabulary")
+    if len(ready.contract_models) > 0:
+        return Ok("contract models")
+    if len(ready.c_headers) > 0:
+        return Ok("C headers")
+    if len(ready.cloves) > 0:
+        return Ok("Cloves")
+    if len(ready.program_entries) > 0:
+        return Ok("program entries")
+    if ready.c_abi_target is not None:
+        return Ok("interop target")
+    selected = decode_unit_options(unit_options)?.request
+    if len(selected.features) > 0 or not selected.default_features or selected.all_features:
+        return Ok("feature selection")
+    if ready.checked_context is None:
+        return Ok("no checked-source context")
+    if desugared_by_a_dependency(ready)?:
+        return Ok("dependency vocabulary desugaring")
+    return Ok("")

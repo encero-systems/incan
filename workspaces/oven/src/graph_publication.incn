@@ -1,0 +1,165 @@
+"""
+Publish a request's staged record group onto the shared graph view.
+
+The store's writer lock is held only to confirm and commit. Work whose cost grows with the request, reconciling its
+transaction with the current view and, after a move by another writer, validating every evaluation against it, runs
+before the lock against the snapshot current at that moment. Under the lock the request checks that the view still has
+that root and commits; if another writer switched it in between, the request reconciles again on the newer view. That
+loop goes round only when another writer actually moved the view, and each round reconciles against a later root.
+"""
+
+from rust::std::mem import take
+from pub::incan_platform.store import (
+    Publication, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, moved_only_by_own,
+)
+from pub::incan_platform.trace import Operation
+from compiler_owner_retirement import retire_stale_readers
+from engine_capture import CaptureCounters
+from engine_program_records import ProgramOutcome
+from engine_proofs import prepare_report
+from graph_view_moves import holding_evaluations, settle_on_moved_view
+from jec import begin, record
+from observation import reasoning_traced, trace
+from pub::incan_platform.error_text import store_result
+
+
+pub model GraphAttempts:
+    """Publication work already performed for a request, including any earlier stale attempts."""
+
+    pub reruns: int = 0
+    pub moves: int = 0
+    pub validations: int = 0
+
+
+pub model LockedPublication:
+    """What the request found under the writer lock: its committed selection, or the root another writer selected."""
+
+    pub published: Option[Publication] = None
+    pub moved: Option[Snapshot] = None
+
+
+model GraphReconciliation:
+    """The graph transaction reconciled with one current root, or the evaluations to keep when a read went stale."""
+
+    transaction: Option[Transaction] = None
+    held: Option[Transaction] = None
+
+
+pub def observe_release_maintenance(publication: Borrowed[Publication]) -> None:
+    """Keep release failures visible without changing the engine's committed selection."""
+    if let Some(notice) = publication.maintenance_notice():
+        trace(notice)
+
+
+pub def published_program(
+    mut admission: SnapshotAdmission, mut group: list[Transaction], graph: int, view: str, proofs: bool,
+    run: str, counters: CaptureCounters,
+    mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
+) -> Result[Option[Publication], str]:
+    """
+    Publish the request's views under one switch. The graph transaction is reconciled with the current view before
+    the writer lock, then committed under it while the view still has the root it was reconciled with. A stale input
+    leaves the independent evaluations available to the next attempt, and the request runs again.
+    """
+    let selected: Borrowed[Option[Snapshot]] = produced.graph_base
+    base = match selected:
+        Some(found) => found.clone()
+        None =>
+            unreconciled = publish_unmoved(admission, group, view, proofs, run, counters, produced, None)?
+            return Ok(unreconciled.published)
+    if graph < 0:
+        return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
+    mut current = store_result(admission.open())?
+    while true:
+        reconciled = reconciled_graph(base, current, group[graph], run, produced, attempts)?
+        match reconciled.transaction:
+            None =>
+                # The held evaluations were checked against `current`; they are kept only while it is still the root.
+                if let Some(held) = reconciled.held:
+                    mut holding = [held]
+                    kept = publish_unmoved(admission, holding, "", false, run, counters, produced, Some(current.index))?
+                    if let Some(publication) = kept.published:
+                        observe_release_maintenance(publication)
+                return Ok(None)
+            Some(transaction) =>
+                mut attempt = group.clone()
+                attempt[graph] = transaction
+                root = Some(current.index)
+                locked = publish_unmoved(admission, attempt, view, proofs, run, counters, produced, root)?
+                if let Some(published) = locked.published:
+                    return Ok(Some(published))
+                match locked.moved:
+                    Some(latest) => current = latest
+                    None => return Err(f"publication for request {run} neither committed nor moved. Report this error.")
+
+
+pub def publish_unmoved(
+    mut admission: SnapshotAdmission, mut group: list[Transaction], view: str, proofs: bool,
+    run: str, counters: CaptureCounters, produced: Borrowed[ProgramOutcome], expected: Option[str],
+) -> Result[LockedPublication, str]:
+    """
+    Take the writer lock and commit `group` while the home view still has the `expected` root. What stays under the
+    lock is what the commit's revision decides: the check of that root, the request's proof report, which records the
+    revision it is published on, and the commit itself. When another writer switched the view, release the lock at
+    once and return its root, so the caller reconciles against it without holding anyone up.
+    """
+    mut order = store_result(PublicationOrder.acquire(admission))?
+    locked = confirmed_commit(order, group, view, proofs, run, counters, produced, expected)
+    order.release()
+    return locked
+
+
+def confirmed_commit(
+    mut order: BorrowedMut[PublicationOrder], mut group: list[Transaction], view: str, proofs: bool,
+    run: str, counters: CaptureCounters, produced: Borrowed[ProgramOutcome], expected: Option[str],
+) -> Result[LockedPublication, str]:
+    """Under the writer lock: confirm the reconciled root, add the proof report, and commit."""
+    if let Some(root) = expected:
+        latest = store_result(order.home())?
+        if latest.index != root:
+            return Ok(LockedPublication(moved=Some(latest)))
+    if proofs and produced.incomplete_provider_proof == "":
+        group.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
+    published = store_result(order.commit(take(group), view))?
+    return Ok(LockedPublication(published=Some(published)))
+
+
+def reconciled_graph(
+    base: Snapshot, current: Snapshot, staged: Borrowed[Transaction], run: str,
+    mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
+) -> Result[GraphReconciliation, str]:
+    """
+    Reconcile a copy of the staged graph transaction with `current`, outside the writer lock. The request stands on
+    what it published itself meanwhile (`moved_only_by_own`); only another writer's move is validated.
+    """
+    mut transaction = staged.clone()
+    kept = set(produced.kept_bodies)
+    if current.index == base.index or moved_only_by_own(base.view, base.index, current.index):
+        transaction.compared = Some(current.index)
+        unchanged_sources: set[str] = set()
+        produced.stale_readers_retired = retire_stale_readers(
+            current, transaction, produced.graph_readers, kept, unchanged_sources,
+        )?
+        return Ok(GraphReconciliation(transaction=Some(transaction)))
+    validating = begin()
+    moved = settle_on_moved_view(
+        base, current, transaction, produced.changed_records, kept, produced.carried_evaluations,
+    )?
+    validation = "publication-moved-view-validation"
+    record(Operation.EngineGraphStaging, validation, validating, records=moved.validated)
+    attempts.moves += 1
+    attempts.validations += moved.validated
+    if len(moved.stale) > 0:
+        # The request runs again on the current view; a trace names the read another writer changed.
+        if reasoning_traced():
+            trace(f"request {run} runs again: {len(moved.stale)} reads moved, first {moved.stale[0]}")
+        mut held: Option[Transaction] = None
+        if not moved.profile_moved:
+            holding = begin()
+            held = holding_evaluations(current, transaction)?
+            record(Operation.EngineGraphStaging, "publication-held-evaluations", holding)
+        return Ok(GraphReconciliation(held=held))
+    produced.graph_view_moves = attempts.moves
+    produced.graph_view_validations = attempts.validations
+    produced.stale_readers_retired = moved.retired
+    return Ok(GraphReconciliation(transaction=Some(transaction)))

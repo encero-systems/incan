@@ -1,0 +1,90 @@
+"""Own one publication input and derive its logical bytes and complete value evidence once on demand."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from std.encoding.hex import hexlify
+from pub::incan_platform.store.segment_data import StagedValue
+from pub::internal_models.overload_members import OVERLOAD_MEMBERS, read_method_members
+from pub::internal_models.records import (
+    ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest, RevisionEvidence, SelectedFact, selected_record_bytes,
+)
+from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
+
+
+model LogicalInput:
+    """The first source projection, including a refusal that every later reader must observe too."""
+
+    value: Option[Result[StagedValue, str]] = None
+
+
+pub class PreparedBodyInput:
+    """Share immutable physical bytes and their logical projection for one supplied value, across receipt scopes."""
+
+    physical: StagedValue
+    logical: Rc[RefCell[LogicalInput]] = Rc.new(RefCell.new(LogicalInput()))
+
+    @staticmethod
+    pub def open(value: bytes) -> PreparedBodyInput:
+        """Take the supplied bytes without projecting, hashing, or copying them until a reader needs evidence."""
+        return PreparedBodyInput(physical=StagedValue.create(value))
+
+    pub def length(self) -> int:
+        """Return the physical extent used to authorize a complete checked-row selection."""
+        return self.physical.payload_length()
+
+    pub def digest(self) -> str:
+        """Derive the physical value digest once, independently of any source row's logical projection."""
+        return hexlify(self.physical.payload_digest())
+
+    pub def matches(self, value: Borrowed[bytes]) -> bool:
+        """Compare a newly supplied physical value without materializing another copy of this input."""
+        if self.length() != len(value):
+            return false
+        match self.physical.payload_view():
+            Ok(Some(view)) => return view.0.as_bytes().starts_with(value.as_slice())
+            _ => return false
+
+    pub def read(self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest]) -> RecordRead:
+        """
+        Select bytes under the key this input was supplied for, with fresh scope and request evidence.
+
+        1. Let the member codec interpret membership selections.
+        2. Project a source row once and select only the requested logical bytes.
+        3. Witness the complete physical and logical values through their shared payload owners.
+        """
+        # 1. Member authority belongs to the existing checked member codec.
+        if request.key.family == OVERLOAD_MEMBERS:
+            match self.physical.payload_view():
+                Ok(Some(view)) => return read_method_members(scope, request, view.0.as_bytes())
+                _ => return RecordRead.Failed(ReadFault.DamagedRecord)
+        # 2. The source projection survives this selection and is shared by later receipt scopes.
+        logical = match self.projected(request.key):
+            Ok(value) => value
+            Err(_) => return RecordRead.Failed(ReadFault.DamagedRecord)
+        view = match logical.payload_view():
+            Ok(Some(value)) => value
+            _ => return RecordRead.Failed(ReadFault.DamagedRecord)
+        selected = match selected_record_bytes(view.0.as_bytes(), request):
+            Some(value) => value
+            None => return RecordRead.Failed(ReadFault.InvalidEvidence)
+        # 3. Selected ranges never replace complete-value evidence, including zero-byte payload selections.
+        semantic = hexlify(logical.payload_digest())
+        evidence = RevisionEvidence(
+            scope=scope.clone(), request=request.clone(), revision=self.digest(), semantic_digest=semantic,
+        )
+        return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
+
+    def projected(self, key: Borrowed[RecordKey]) -> Result[StagedValue, str]:
+        """Project a source row once; opaque values share their physical owner and digest directly."""
+        if key.identity_profile != SOURCE_PROFILE:
+            return Ok(self.physical.clone())
+        mut held = self.logical.as_ref().borrow_mut()
+        if let Some(value) = held.deref().value:
+            return value
+        view = match self.physical.payload_view()?:
+            Some(value) => value
+            None => return Err("prepared source input has no physical extent")
+        projected = source_value(key, view.0.as_bytes()).map((value) => StagedValue.create(value))
+        held.deref_mut().value = Some(projected.clone())
+        return projected

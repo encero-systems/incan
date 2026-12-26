@@ -87,7 +87,9 @@ pub model Emitter:
             Emitter(writer=CHANNELS.writer(destination)?, producer=producer, run=run, request=request, process=int(id())),
         )
 
-    pub def emit(self, clock: Clock, operation: Operation, key: str, bytes: int = 0) -> Result[None, TraceError]:
+    pub def emit(
+        self, clock: Clock, operation: Operation, key: str, bytes: int = 0, records: int = 0,
+    ) -> Result[None, TraceError]:
         """
         Complete a typed operation directly into the bounded native serializer.
 
@@ -96,7 +98,7 @@ pub model Emitter:
         bound keeps its start and a note of its length.
         """
         ended = ORIGIN.now()
-        if bytes < 0 or clock.span <= 0 or clock.start_ns < 0 or ended < clock.start_ns:
+        if bytes < 0 or records < 0 or clock.span <= 0 or clock.start_ns < 0 or ended < clock.start_ns:
             return Err(TraceError.InvalidSpan)
         mut run = self.run.clone()
         if run == "":
@@ -123,7 +125,7 @@ pub model Emitter:
             start_ns=clock.start_ns,
             end_ns=ended,
             bytes=bytes,
-            records=0,
+            records=records,
             calls=1,
             cpu_ns=None,
         )

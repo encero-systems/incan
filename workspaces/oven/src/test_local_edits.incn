@@ -28,6 +28,10 @@ from pub::incan_platform.error_text import io_result
 from bakery_roots import project_roots
 from home_paths import BakeryLocation
 from store_status import Retained, store_status
+from codegen import DEBUG_INFO_SETTING
+
+# The debug information whose declarations carry their authored lines; the default keeps line tables only.
+const FULL_DEBUG_INFO: str = "full"
 
 
 pub def test_collection_keeps_only_the_current_build_and_test_selection() -> Result[None, str]:
@@ -298,15 +302,18 @@ def prepare_position_fixture(root: Path, joined: bool) -> Result[tuple[Path, Pat
 
 
 def check_position_edits(app: Path, library: Path, store: Path, profile: str, joined: bool) -> Result[None, str]:
-    """Build each provider edit and check both program launch routes at the authored failure line."""
+    """
+    Build each provider edit and check both program launch routes at the authored failure line. Every build selects
+    full debug information: a declaration's coordinates are in it, and the default keeps line tables only.
+    """
     baseline_doc = "The first text with padding."
     longer = "A longer docstring on a single line."
     multiline = "A description.\n\n    Another paragraph."
     build = ["build", "src/main.incn", "--profile", profile]
     source = native_documentation_provider(baseline_doc, joined)
     write(library, source)?
-    _ = run(oven(), ["update", "doc_provider"], app, store)?
-    _ = run(binary(), build, app, store)?
+    _ = run(oven(), ["update", "doc_provider"], app, store, debug_info=FULL_DEBUG_INFO)?
+    _ = run(binary(), build, app, store, debug_info=FULL_DEBUG_INFO)?
     final_documentation = native_documentation_provider(multiline, joined)
     above = final_documentation.replace("pub def first", "# Above the next declaration.\npub def first")
     inside = above.replace("    if value < 0:", "    # Inside a body.\n    if value < 0:")
@@ -325,8 +332,8 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
     ]:
         write(library, edited)?
         trace = attempt_trace(app, f"{profile}-{label}")?
-        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
-        _ = run(binary(), build, app, store, Some(trace))?
+        _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
+        _ = run(binary(), build, app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
         expected = len(edited.split("panic_any(\"docstring position probe\")")[0].split("\n"))
         check_docstring_failure(app, store, profile, trace, expected)?
         if OS == "macos" and profile == "debug":
@@ -343,12 +350,13 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
         assert len(operations) == 0, f"{profile} {label}: {operations}"
     write(library, native_documentation_provider(multiline, joined, signature_edit=true))?
     trace = attempt_trace(app, f"{profile}-signature")?
-    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace))?
+    _ = run(oven(), ["update", "doc_provider"], app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
     arguments = ["run", "src/main.incn", "--profile", profile]
     expected_output = match joined:
         true => "5\n4.5"
         false => "7"
-    assert run(binary(), arguments, app, store, Some(trace))?.printed.strip() == expected_output
+    ran = run(binary(), arguments, app, store, Some(trace), debug_info=FULL_DEBUG_INFO)?
+    assert ran.printed.strip() == expected_output
     operations = native_library_work(trace)?
     assert len(operations) == 2, f"{profile}: the signature edit must compile both units: {operations}"
     return Ok(None)
@@ -396,6 +404,7 @@ def check_docstring_failure(app: Path, store: Path, profile: str, trace: Path, l
             _ = command.env_clear()
         else:
             _ = command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+            _ = command.env(DEBUG_INFO_SETTING, FULL_DEBUG_INFO)
         _ = command.env("DOCSTRING_POSITION_PROBE", "1")
         outcome = command.output().map_err((error) => str(error))?
         errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
@@ -953,11 +962,16 @@ def from_root(app: Path, store: Path) -> Result[JsonValue, str]:
 
 
 def run(
-    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None,
+    program: str, arguments: list[str], directory: Path, store: Path, trace: Option[Path] = None, debug_info: str = "",
 ) -> Result[Ran, str]:
-    """Run one command in the fixture's Bakery and optionally retain its compiler-start trace."""
+    """
+    Run one command in the fixture's Bakery and optionally retain its compiler-start trace. A `debug_info` setting is
+    passed as `INCAN_DEBUG_INFO`; the default leaves the caller's.
+    """
     mut command = Command.new(program)
     _ = command.args(arguments).current_dir(directory.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    if debug_info != "":
+        _ = command.env(DEBUG_INFO_SETTING, debug_info)
     if let Some(path) = trace:
         _ = command.env("INCAN_ENGINE_TRACE", path.0)
     outcome = command.output().map_err((error) => str(error))?
