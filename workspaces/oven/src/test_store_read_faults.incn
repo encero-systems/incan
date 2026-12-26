@@ -3,6 +3,7 @@ A file the store names that is there but cannot be read is an I/O failure, which
 are; one that is gone is damage. A store descriptor whose bytes are not text is a format failure.
 """
 
+from rust::std::os::unix::fs import symlink
 from scratch import scratch_directory
 from segment_store_fixtures import text, write_one
 from store_path_conversion import collect_layouts, snapshot
@@ -83,6 +84,25 @@ pub def test_a_pack_the_index_names_that_is_gone_is_damage_to_collection() -> Re
     match collect_layouts(root):
         Ok(_) => return Err("collection measured a pack that is gone")
         Err(error) => assert error.kind == StoreFailure.Integrity, error.message()
+    return Ok(None)
+
+
+pub def test_a_pack_whose_metadata_cannot_be_read_is_an_io_failure_to_collection() -> Result[None, str]:
+    """
+    A pack the index names whose metadata read fails for a cause other than its absence, here a link that names
+    itself, is an I/O failure to collection: the read's own result decides, not a second probe that finds no file.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    key = "a record whose pack cannot be measured"
+    view = store_result(write_one(root, key, "value"))?
+    assert text(lookup(view, key)) == "value"
+    pack = index_pack(view)?
+    store_io_result(pack.store_unlink())?
+    symlink(pack.value, pack.value).map_err((error) => str(error))?
+    match collect_layouts(root):
+        Ok(_) => return Err("collection measured a pack whose metadata cannot be read")
+        Err(error) => assert error.kind == StoreFailure.Io, error.message()
     return Ok(None)
 
 

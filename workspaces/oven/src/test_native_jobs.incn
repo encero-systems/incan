@@ -1,0 +1,198 @@
+"""The request's LLVM job pool: its size follows the memory budget and the kernel's mapping limit."""
+
+from rust::std::mem import drop
+from rust::std::process import Command
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from core_process import CompilerGrant, capture_compiler
+from macro_policy import MacroMode
+from native_jobs import (
+    RUSTC_ANALYSIS_BYTES, RUSTC_JOB_BYTES, WorkerJobs, apply_request_jobs, close_request_jobs, governed_jobs,
+    governed_jobs_ended, governed_share, job_share, job_tokens, join_request_jobs, pool_flags, request_job_flags,
+)
+from pub::incan_platform.error_text import io_result
+from native_macro_handoff import start_pipe
+from request_environment import EnvironmentEntry, begin_environment, end_environment
+from rust_target import decoded
+
+const GIB: int = 1073741824
+
+
+def test_the_job_pool_holds_what_the_budget_and_the_mapping_limit_allow() -> None:
+    """
+    1. A budget that holds one rustc at full width keeps every CPU.
+    2. A smaller one gets the jobs that fit beside one analysis; less than one job's room still runs one.
+    3. The Linux default of 65,530 mappings holds fewer jobs than 96 GiB would.
+    """
+    assert job_tokens(18, 96 * GIB) == 18
+    assert job_tokens(18, RUSTC_ANALYSIS_BYTES + 4 * RUSTC_JOB_BYTES) == 4
+    assert job_tokens(8, 4 * GIB) == 1
+    assert job_tokens(64, 96 * GIB, 65530) == 14
+    assert job_tokens(64, 96 * GIB, 0) == 64
+
+
+def test_a_request_opens_one_job_pool_and_removes_it_when_it_ends() -> None:
+    """The first rustc opens the pool; later ones share it; the request's end removes its pipe; a new one reopens it."""
+    first = request_job_flags()
+    assert first.startswith("-j") and " --jobserver-auth=fifo:" in first, first
+    pipe = Path(first.split("fifo:")[1])
+    assert pipe.exists()
+    assert request_job_flags() == first
+    close_request_jobs()
+    assert not pipe.exists()
+    reopened = request_job_flags()
+    assert reopened != "" and reopened != first
+    close_request_jobs()
+
+
+def test_a_contained_compile_takes_its_share_of_the_round() -> None:
+    """
+    Of 18 tokens, 17 spare: a round of 18 units gives each only its own job, a lone unit takes all 17 spare tokens,
+    and a unit that starts beside two others takes a third of them.
+    """
+    assert job_share(17, 0, 18) == 0
+    assert job_share(17, 0, 1) == 17
+    assert job_share(17, 2, 1) == 5
+    assert job_share(0, 0, 1) == 0
+    assert WorkerJobs.pooled(18, "/pool/jobs").admitted(2, 1).taken_share() == 5
+    assert WorkerJobs().admitted(0, 1).taken_share() == 0
+
+
+def test_no_pool_gives_no_governed_share_and_no_flags() -> None:
+    """
+    1. Without a pool there are no make flags and no share, even one its scheduler gave.
+    2. A pool of 18 tokens is handed over as `-j18`; a lone compile takes its 17 spare tokens, and a given share wins.
+    """
+    assert pool_flags("", 18) == ""
+    assert governed_share(false, 18, 0, 1, -1).is_none()
+    assert governed_share(false, 18, 0, 1, 5).is_none()
+    assert pool_flags("/pool/jobs", 18) == "-j18 --jobserver-auth=fifo:/pool/jobs"
+    assert governed_share(true, 18, 0, 1, -1) == Some(17)
+    assert governed_share(true, 18, 2, 1, -1) == Some(5)
+    assert governed_share(true, 18, 0, 1, 3) == Some(3)
+
+
+def test_a_worker_s_pool_travels_in_one_start_argument() -> None:
+    """The hand-over reads back as written, a pipe path may hold colons, and anything else is refused."""
+    jobs = WorkerJobs.pooled(18, "/pool/a:b", 5)
+    assert jobs.operand() == "5:18:/pool/a:b"
+    match WorkerJobs.from_operand(jobs.operand()):
+        Ok(back) => assert back.operand() == "5:18:/pool/a:b" and back.held_tokens() == 18 and back.taken_share() == 5
+        Err(reason) => assert false, reason
+    assert WorkerJobs().operand() == "-"
+    match WorkerJobs.from_operand("-"):
+        Ok(none) => assert none.operand() == "-" and none.held_tokens() == 0
+        Err(reason) => assert false, reason
+    for refused in ["", "x:18:/pool", "5:18:", "5:/pool", "5::/pool", "5:0:/pool"]:
+        assert WorkerJobs.from_operand(refused).is_err(), refused
+
+
+def named_pipe(directory: Path) -> Result[str, str]:
+    """A fresh named pipe in `directory`, as a parent's pool."""
+    fifo = directory.joinpath("jobs").0
+    made = Command.new("/usr/bin/mkfifo").arg(fifo).status().map_err((error) => str(error))?
+    assert made.success(), fifo
+    return Ok(fifo)
+
+
+def test_a_worker_joins_the_pool_its_scheduler_hands_it_and_leaves_it_in_place() -> Result[None, str]:
+    """A joined worker runs its parent's tokens, takes the share fixed for it, and never removes the parent's pipe."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    fifo = named_pipe(scratch.path())?
+    join_request_jobs(WorkerJobs.pooled(3, fifo, 2).operand())?
+    assert request_job_flags() == f"-j3 --jobserver-auth=fifo:{fifo}"
+    for ready in [1, 5]:
+        match governed_jobs(ready):
+            Some((_, share)) => assert share == 2, str(share)
+            None => assert false, "a joined pool gives a share"
+        governed_jobs_ended()
+    close_request_jobs()
+    assert Path(fifo).exists()
+    return Ok(None)
+
+
+def test_a_contained_compile_counts_against_later_shares_until_it_ends() -> None:
+    """Each running compile divides the spare tokens further; once both end, a lone compile takes them all again."""
+    spare = WorkerJobs.for_request().held_tokens() - 1
+    mut shares: list[int] = []
+    for _ in range(2):
+        match governed_jobs(1):
+            Some((_, share)) => shares.append(share)
+            None => pass
+    governed_jobs_ended()
+    governed_jobs_ended()
+    match governed_jobs(1):
+        Some((_, share)) => shares.append(share)
+        None => pass
+    governed_jobs_ended()
+    close_request_jobs()
+    assert shares == [spare, spare // 2, spare], str(shares)
+
+
+def test_a_pool_path_from_a_caller_or_a_regular_file_is_never_used() -> Result[None, str]:
+    """
+    A caller's environment names no pool: the request opens its own and sizes its own shares. A worker handed a
+    regular file refuses it and runs its rustc processes in a private pool of its share, and the file keeps every byte.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    notes = scratch.path().joinpath("notes.txt")
+    text = "a user's own notes\n"
+    io_result(notes.write_text(text, "utf-8", "strict", None))?
+    begin_environment(Some([
+        EnvironmentEntry(name="INCAN_JOB_POOL".encode(), value=f"4:{notes.0}".encode()),
+        EnvironmentEntry(name="INCAN_JOB_SHARE".encode(), value="512".encode()),
+    ]))
+    flags = request_job_flags()
+    spare = WorkerJobs.for_request().held_tokens() - 1
+    mut share = -1
+    match governed_jobs(1):
+        Some((_, given)) => share = given
+        None => pass
+    governed_jobs_ended()
+    end_environment()
+    close_request_jobs()
+    assert flags != "" and notes.0 not in flags, flags
+    assert share == spare, str(share)
+    join_request_jobs(WorkerJobs.pooled(4, notes.0, 2).operand())?
+    private = request_job_flags()
+    assert private.startswith("-j3 --jobserver-auth=fifo:") and notes.0 not in private, private
+    close_request_jobs()
+    assert io_result(notes.read_text("utf-8", "strict"))? == text
+    return Ok(None)
+
+
+def test_a_governed_compile_reaches_the_pool_only_through_its_private_pipe() -> Result[None, str]:
+    """Whatever a governed command was given, it never keeps the pool's path; with a share it gets its own pipe."""
+    for shared in [false, true]:
+        mut command = Command.new("/usr/bin/env")
+        apply_request_jobs(command)
+        jobs = match shared:
+            true => governed_jobs()
+            false => None
+        grant = CompilerGrant(read=[], write=[], execute=["/usr/bin/env"])
+        output = capture_compiler(command, Some(grant), jobs).map_err((error) => str(error))?
+        environment = decoded(output.stdout)
+        assert "fifo:" not in environment, environment
+        assert ("--jobserver-auth=" in environment) == shared, environment
+    close_request_jobs()
+    return Ok(None)
+
+
+def test_a_retained_compiler_leaves_every_spare_token_to_the_compiles_after_it() -> Result[None, str]:
+    """
+    A retained compiler runs its own job only, so it holds no token while it sits idle between the compiles it serves:
+    started beside the request's pool, it leaves every spare token there, and the next contained compile gets them all.
+    """
+    spare = WorkerJobs.for_request().held_tokens() - 1
+    mut worker = Command.new("/bin/bash")
+    worker.arg("-c").arg("echo incan.rustc-handoff-worker/1; read request")
+    apply_request_jobs(worker)
+    _, retained = start_pipe(worker, CompilerGrant(read=[], write=[], execute=["/bin/bash"]), MacroMode.Governed)?
+    mut command = Command.new("/usr/bin/env")
+    grant = CompilerGrant(read=[], write=[], execute=["/usr/bin/env"])
+    output = capture_compiler(command, Some(grant), governed_jobs()).map_err((error) => str(error))?
+    drop(retained)
+    close_request_jobs()
+    environment = decoded(output.stdout)
+    assert f"-j{spare + 1} --jobserver-auth=" in environment, environment
+    return Ok(None)

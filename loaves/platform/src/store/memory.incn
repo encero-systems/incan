@@ -7,7 +7,7 @@ from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
 from loaf.store.path import (
-    MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StorePath, StorePathOps,
+    MemoryFile, SpoolPolicy, StoreContext, StoreContextRef, StoreIoError, StorePath, StorePathOps,
     child_key, directory_entry_bytes, record_spool_bytes, restore_context as _restore,
     spill_policy, spool_bytes, store_context,
     take_context as _take,
@@ -265,9 +265,11 @@ def append_children(current: Borrowed[StoreContext], path: str, maximum: int, mu
     return true
 
 
-def _length(context: StoreContextRef, path: str) -> Result[int, str]:
-    """Return one memory object's byte length."""
-    return _mapping(context, path).map((mapping) => mapping.len())
+def _length(context: StoreContextRef, path: str) -> Result[int, StoreIoError]:
+    """Return one memory object's byte length; a memory object that cannot be found is gone."""
+    return _mapping(context, path).map((mapping) => mapping.len()).map_err(
+        (detail) => StoreIoError(path=path, detail=detail, missing=true),
+    )
 
 
 def _copy(context: StoreContextRef, source: str, target: str) -> Result[None, str]:

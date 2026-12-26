@@ -64,6 +64,39 @@ pub model LeaseRelease:
     pub admitted: bool = true
 
 
+pub model SlotFacts:
+    """What scheduling decides from about one settlement process, apart from the process itself."""
+
+    # Open, with no request active and no release in flight, so work can take it now.
+    pub free: bool = false
+    # Ending because it stayed idle: its stream is closed and it exits on its own.
+    pub ending: bool = false
+    # Idle as the coordinator judges it (`Coordinator.slot_idle`), and since when; negative while it is not.
+    pub idle: bool = false
+    pub idle_since: int = -1
+
+
+pub def settlement_room(slots: list[SlotFacts], limit: int) -> bool:
+    """
+    Whether work can have a settlement process: one is free, or the processes not ending leave room under `limit`. A
+    process that is ending because it stayed idle holds no reservation and takes no room, so no request waits for it.
+    """
+    for slot in slots:
+        if slot.free:
+            return true
+    return len([slot for slot in slots if not slot.ending]) < max([1, limit])
+
+
+pub def idle_end(slot: SlotFacts, now: int, idle_ms: int) -> tuple[int, bool]:
+    """When the settlement became idle as of `now`, negative while it is not, and whether it has been idle `idle_ms`."""
+    if not slot.idle:
+        return (-1, false)
+    if slot.idle_since >= 0:
+        return (slot.idle_since, now - slot.idle_since >= idle_ms)
+    # It becomes idle now, so it is due only when no idle time is allowed.
+    return (now, idle_ms <= 0)
+
+
 pub class Slot:
     """One resident settlement process, with at most one active unit and one release in flight."""
 
@@ -81,6 +114,10 @@ pub class Slot:
     pub retire_by: int = 0
     # The refusal a retiring process still owes once it releases its reservations and pins.
     pub retirement: Option[Refusal] = None
+    # When the process last became idle, in milliseconds of the coordinator's clock; negative while it is not idle.
+    pub idle_since: int = -1
+    # Whether the process is ending because it stayed idle: its stream is closed and it exits on its own.
+    pub ending: bool = false
 
     @staticmethod
     pub def start(program: SettlementProgram, store: Path, producer: str, records: str) -> Result[Slot, Refusal]:
@@ -105,6 +142,15 @@ pub class Slot:
         """Close the only command stream; the child drops its pins and exits."""
         _ = self.channel.transport.close()
         self.closed = true
+
+    pub def facts(self, idle: bool) -> SlotFacts:
+        """What scheduling decides from, with `idle` as the coordinator judged it."""
+        return SlotFacts(
+            free=not self.closed and self.active is None and self.releasing is None,
+            ending=self.ending,
+            idle=idle,
+            idle_since=self.idle_since,
+        )
 
     pub def retire(mut self, deadline: int) -> None:
         """Close the command stream so the child exits on its own, and end it at `deadline` if it has not."""

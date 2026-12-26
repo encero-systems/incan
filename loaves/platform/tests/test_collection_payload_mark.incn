@@ -1,0 +1,176 @@
+"""
+A payload collection of an unchanged store, under the same owners' codec profile and record prefixes, sweeps payloads
+against the ones the last collection recorded and reads no index page. Every state the record does not prove marks in
+full, and no owned or prepared payload is unlinked.
+"""
+
+from rust::std::mem import drop
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import begin, commit, get, put, snapshot
+from loaf.store.collection import PayloadMarking, collect_layouts, collect_selected_records
+from loaf.store.disk import root as disk_root
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.index import page_reads
+from loaf.store.path import StorePath
+from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
+
+# Records that own one prepared payload each.
+const OWNED: int = 24
+const PROFILE: str = "test.owners/1"
+
+
+model Pass:
+    """What one payload collection read and which payloads it removed."""
+
+    reads: int
+    payloads: int
+
+
+pub def test_a_steady_payload_collection_reads_no_index_page_and_keeps_every_owned_payload() -> Result[None, str]:
+    """
+    The second payload collection of an unchanged store reads no index page. It still removes a payload prepared and
+    abandoned since the first one, and every payload a record owns stays.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    first = collected(store, PROFILE, ["owned-"])?
+    orphan = prepared(store, "orphan")?
+    steady = collected(store, PROFILE, ["owned-"])?
+    println(f"payload collections: first read {first.reads} index pages; steady read {steady.reads}")
+    assert first.reads > 0, "the first payload collection marked nothing"
+    assert steady.reads == 0, f"a steady payload collection read {steady.reads} index pages"
+    assert steady.payloads == 1 and not payload_path(store, orphan).exists(), "the abandoned payload was kept"
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_another_codec_profile_marks_in_full() -> Result[None, str]:
+    """A collection whose owners' codec profile differs from the recorded one reads every owner again."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = collected(store, PROFILE, ["owned-"])?
+    other = collected(store, "test.owners/2", ["owned-"])?
+    assert other.reads > 0, "a collection under another codec profile used the recorded payloads"
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_other_record_prefixes_mark_in_full() -> Result[None, str]:
+    """A collection that reads other record prefixes under the same profile reads every owner again."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = collected(store, PROFILE, ["owned-"])?
+    wider = collected(store, PROFILE, ["owned-", "other-"])?
+    assert wider.reads > 0, "a collection of other prefixes used the recorded payloads"
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_a_collection_without_a_profile_marks_in_full() -> Result[None, str]:
+    """An owners' codec that names no profile records nothing, so each of its collections reads every owner."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = collected(store, "", ["owned-"])?
+    again = collected(store, "", ["owned-"])?
+    assert again.reads > 0, "a collection without a codec profile used a recorded mark"
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_a_layout_mark_is_not_a_payload_mark() -> Result[None, str]:
+    """A payload collection after a layout-only one marks owners in full; the layout mark records no payloads."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = store_result(collect_layouts(store))?
+    after = collected(store, PROFILE, ["owned-"])?
+    assert after.reads > 0, "a payload collection used the mark of a layout-only collection"
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_a_prepared_payload_survives_a_steady_payload_collection() -> Result[None, str]:
+    """A payload whose preparation is still held is kept by a steady collection, as by full marking."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = collected(store, PROFILE, ["owned-"])?
+    source = store.joinpath("input-held")
+    store_io_result(source.store_write_bytes(b"held payload"))?
+    held = store_result(prepare_payloads(store, [PayloadInput(path=source)]))?
+    steady = collected(store, PROFILE, ["owned-"])?
+    assert steady.reads == 0, "the collection was not steady"
+    assert payload_path(store, held[0].digest).exists(), "a steady collection removed a prepared payload"
+    drop(held)
+    payloads_present(store, owned)?
+    return Ok(None)
+
+
+pub def test_a_commit_that_owns_a_new_payload_marks_in_full() -> Result[None, str]:
+    """A commit moves the generation, so the next payload collection reads every owner and keeps the new payload."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store, owned = owned_store(temporary.path().0)?
+    _ = collected(store, PROFILE, ["owned-"])?
+    added = prepared(store, "added")?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "owned-added", added.encode("utf-8"))))?
+    after = collected(store, PROFILE, ["owned-"])?
+    assert after.reads > 0, "a payload collection after a commit used the previous generation's payloads"
+    assert after.payloads == 0, f"the collection removed {after.payloads} payloads"
+    mut all = owned.clone()
+    all.append(added)
+    payloads_present(store, all)?
+    again = collected(store, PROFILE, ["owned-"])?
+    assert again.reads == 0 and again.payloads == 0, "the collection after full marking was not steady"
+    payloads_present(store, all)?
+    return Ok(None)
+
+
+def owned_store(location: str) -> Result[tuple[StorePath, list[str]], str]:
+    """A store whose records each own one prepared payload, beside records that own none."""
+    store = disk_root(location).managed()
+    store_io_result(store.store_mkdir(true, true))?
+    mut owned: list[str] = []
+    mut writes = begin(store_result(snapshot(store))?)
+    for number in range(OWNED):
+        digest = prepared(store, f"owned {number}")?
+        owned.append(digest)
+        writes = put(writes, f"owned-{number}", digest.encode("utf-8"))
+    for number in range(200):
+        writes = put(writes, f"plain-{1000 + number}", f"plain {number}".encode("utf-8"))
+    _ = store_result(commit(writes))?
+    return Ok((store, owned))
+
+
+def prepared(store: StorePath, text: str) -> Result[str, str]:
+    """Prepare one payload and abandon its preparation, returning its digest."""
+    source = store.joinpath(f"input-{len(text)}-{text.replace(' ', '-')}")
+    store_io_result(source.store_write_bytes(text.encode("utf-8")))?
+    payloads = store_result(prepare_payloads(store, [PayloadInput(path=source)]))?
+    return Ok(payloads[0].digest)
+
+
+def collected(store: StorePath, profile: str, prefixes: list[str]) -> Result[Pass, str]:
+    """Run one payload collection and count the index pages it read."""
+    reads = page_reads()
+    marking = PayloadMarking(prefixes=prefixes, references=Some(owned_payloads), profile=profile)
+    reclaimed = store_result(collect_selected_records(store, marking))?
+    return Ok(Pass(reads=page_reads() - reads, payloads=reclaimed.payloads))
+
+
+def owned_payloads(key: str, value: bytes) -> Result[list[str], StoreError]:
+    """An `owned-` record holds the digest of the payload it owns."""
+    if key.startswith("owned-") and len(value) == 64:
+        digest = value.decode("utf-8", "strict").map_err(
+            (_) => failure(StoreFailure.Format, key, "payload reference is not UTF-8"),
+        )?
+        return Ok([digest])
+    return Ok([])
+
+
+def payloads_present(store: StorePath, digests: list[str]) -> Result[None, str]:
+    """Every owned payload is still on disk and its record still reads it."""
+    current = store_result(snapshot(store))?
+    for digest in digests:
+        assert payload_path(store, digest).exists(), f"owned payload {digest} was removed"
+    assert store_result(get(current, "owned-0"))? == Some(digests[0].encode("utf-8")), "a record lost its value"
+    return Ok(None)

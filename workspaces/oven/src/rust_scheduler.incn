@@ -1,6 +1,7 @@
 """Admit ready local Rust units within the host's CPU and declared memory budgets."""
 
 from rust::std::collections import BTreeSet
+from rust::std::env import current_exe
 from rust::std::process import Command, Stdio
 from rust::std::string import String as RustString
 from rust::std::thread import available_parallelism
@@ -200,3 +201,15 @@ def digits_only(value: str) -> bool:
         if character not in "0123456789":
             return false
     return true
+
+
+pub def scheduler_executable() -> Result[str, str]:
+    """
+    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
+    program that cannot be located is refused with the cause.
+    """
+    configured = get_or("OVEN_ENGINE_BINARY", "")
+    if configured != "":
+        return Ok(configured)
+    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+    return Ok(str(found.to_string_lossy().into_owned()))

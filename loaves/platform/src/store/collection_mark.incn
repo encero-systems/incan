@@ -1,0 +1,367 @@
+"""
+The last collection's mark, recorded so that a collection of an unchanged store reads no index page.
+
+A collection that marks layouts records in `MARKED`, after `RETAINED` and `CHECKED`, the generation and manifest digest
+it collected, a digest of the `RETAINED` it wrote, every layout file it kept with that file's identity stamp, the live
+bytes it found in each kept segment, and whether its census of the generation chose no pack to rewrite. It records the
+mark only when no live lease added a selection beyond the current views and the history they retain, so every root in
+`RETAINED` follows from the generation itself.
+
+A collection that also marks payload ownership records the payloads its owners' codec named and that codec's
+`PayloadMarking.profile` with its record prefixes; a later payload collection uses the recorded payloads only when its
+own profile is set and equal, and then sweeps payloads against them as full marking would.
+
+A later collection uses the record only when all of these still hold: the record decodes under this profile, names the
+current generation and manifest and the `RETAINED` now on disk, every kept file is present with its recorded stamp, the
+layout directories hold no file outside the mark, and a scan of the live leases under the registration gate adds no
+selection. The collection then reads no index page and removes no layout file, because there is none outside the
+mark; a payload collection sweeps payloads against the recorded ones. Any other state, and any payload collection
+without a profile or under another, takes the full marking, which reads every live page and records a new mark. A
+stale record can therefore only send a collection to full marking: a collection that uses it unlinks no layout file,
+and only the payloads a full marking under the same codec would unlink.
+"""
+
+from std.primitives.crumb.values import IntegerValue, Value
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from loaf.store import Snapshot
+from loaf.store.collection_names import CollectionNames
+from loaf.store.files import StoreError, io_failure, place_barriered, read_text
+from loaf.store.path import StorePath as Path, directory_entry_bytes
+from loaf.store.record_rows import StoreRow
+from loaf.store.work_budget import WorkBudget, inventory_bytes, reserve_decode
+
+# The record, beside `RETAINED`, of the layout files the last collection kept.
+const MARK_RECORD: str = "MARKED"
+# What a mark means. A toolchain whose marking keeps other files must name another profile, so it never reads this one.
+const MARK_PROFILE: str = "incan.store.collection-mark/2"
+# The layout directories a collection sweeps, and the file names it removes from each.
+const SWEPT: FrozenList[tuple[str, str]] = [
+    ("snapshots", ".manifest"), ("indexes", ".page"), ("indexes", ".pack"), ("segments", ".seg"),
+    ("evacuated", ".frame"),
+]
+
+
+pub model SteadyLayouts:
+    """What a collection that used the recorded mark reports of the segments it kept."""
+
+    pub segment_bytes: int = 0
+    pub live_segment_bytes: int = 0
+
+
+pub model RecordedMark:
+    """
+    The last collection's mark of the current generation, held for one collection: kept files and their stamps, the
+    live bytes of kept segments, the roots `RETAINED` names and whether the census of this generation chose nothing.
+    """
+
+    pub census_clean: bool
+    pub roots: list[str]
+    # The ownership profile the recorded payloads were marked under; empty when payloads were not marked.
+    pub payload_profile: str
+    pub payloads: list[str]
+    files: dict[str, str]
+    live: dict[str, int]
+    charge: int
+
+    @staticmethod
+    pub def open(root: Path, latest: Snapshot, work: WorkBudget) -> Result[Option[RecordedMark], StoreError]:
+        """
+        The recorded mark when it names `latest` and the `RETAINED` on disk; none when it is absent, unreadable, of
+        another profile, generation, manifest or boundary, or too large for half the remaining allowance.
+        """
+        path = root.joinpath(MARK_RECORD)
+        retained = root.joinpath("RETAINED")
+        if not path.is_file() or not retained.is_file():
+            return Ok(None)
+        record_length = match path.store_stat():
+            Ok(found) => found.length
+            Err(_) => return Ok(None)
+        retained_length = match retained.store_stat():
+            Ok(found) => found.length
+            Err(_) => return Ok(None)
+        if 2 * (record_length + retained_length) > work.remaining():
+            return Ok(None)
+        charge = reserve_decode(work, record_length + retained_length, "recorded collection mark")?
+        found = RecordedMark.decoded(root, latest, path, retained, work)
+        work.release(charge)?
+        return found
+
+    @staticmethod
+    def decoded(
+        root: Path, latest: Snapshot, path: Path, retained: Path, work: WorkBudget,
+    ) -> Result[Option[RecordedMark], StoreError]:
+        """Decode the record and `RETAINED` and keep them only when both name `latest` and each other."""
+        data = match path.store_read_bytes():
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        boundary = match read_text(retained):
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        cells = match mark_shape().decode(path.value, data):
+            Ok(found) => found
+            Err(_) => return Ok(None)
+        profile = text_cell(cells[0])
+        generation = integer_cell(cells[1])
+        if profile != MARK_PROFILE or generation != Some(latest.generation) or text_cell(cells[2]) != latest.digest:
+            return Ok(None)
+        if text_cell(cells[3]) != hexlify(sha256.digest(boundary.encode("utf-8"))):
+            return Ok(None)
+        lines = boundary.strip().split("\n")
+        if len(lines) == 0 or lines[0] != str(latest.generation):
+            return Ok(None)
+        names = text_list(cells[5])
+        stamps = text_list(cells[6])
+        segments = text_list(cells[7])
+        amounts = integer_list(cells[8])
+        if len(names) != len(stamps) or len(segments) != len(amounts):
+            return Ok(None)
+        mut charge = 0
+        mut files: dict[str, str] = {}
+        for index in range(len(names)):
+            bytes = inventory_bytes(names[index]) + inventory_bytes(stamps[index])
+            work.reserve(bytes, "recorded collection mark")?
+            charge += bytes
+            files[names[index]] = stamps[index]
+        mut live: dict[str, int] = {}
+        for index in range(len(segments)):
+            bytes = inventory_bytes(segments[index]) + 16
+            work.reserve(bytes, "recorded collection mark")?
+            charge += bytes
+            live[segments[index]] = amounts[index]
+        roots = lines[1:]
+        for token in roots:
+            work.reserve(inventory_bytes(token), "recorded collection roots")?
+            charge += inventory_bytes(token)
+        payloads = text_list(cells[10])
+        for digest in payloads:
+            work.reserve(inventory_bytes(digest), "recorded collection payloads")?
+            charge += inventory_bytes(digest)
+        return Ok(Some(RecordedMark(
+            census_clean=integer_cell(cells[4]) == Some(1), roots=roots, payload_profile=text_cell(cells[9]),
+            payloads=payloads, files=files, live=live, charge=charge,
+        )))
+
+    pub def unchanged(self, root: Path, work: WorkBudget) -> Result[Option[SteadyLayouts], StoreError]:
+        """
+        List the swept directories once: the kept files with their segments' bytes when every recorded file is there
+        with its stamp and no other layout file is; none otherwise.
+        """
+        mut result = SteadyLayouts()
+        mut seen = 0
+        for directory_name in ["snapshots", "indexes", "segments", "evacuated"]:
+            directory = root.joinpath(directory_name)
+            if not directory.is_dir():
+                continue
+            mut entries = directory.store_open_children().map_err((error) => io_failure(directory, error))?
+            while let Some(path) = entries.next().map_err((error) => io_failure(directory, error))?:
+                charge = directory_entry_bytes(path.value)
+                work.reserve(charge, path.value)?
+                name = f"{directory_name}/{path.name()}"
+                kept = self.kept(path, name, result)?
+                work.release(charge)?
+                match kept:
+                    None => return Ok(None)
+                    Some(true) => seen += 1
+                    Some(false) => pass
+        if seen != len(self.files):
+            return Ok(None)
+        return Ok(Some(result))
+
+    def kept(self, path: Path, name: str, mut result: SteadyLayouts) -> Result[Option[bool], StoreError]:
+        """
+        Whether a listed file is a kept file with its recorded stamp (counting a segment's bytes), a file no collection
+        removes, or neither: a layout file outside the mark, or a kept file whose stamp moved, which is none.
+        """
+        if let Some(recorded) = self.files.get(name):
+            stamp = match path.store_file_generation():
+                Ok(Some(found)) => found
+                _ => return Ok(None)
+            if stamp != recorded:
+                return Ok(None)
+            if name.startswith("segments/"):
+                size = match path.store_stat():
+                    Ok(found) => found.length
+                    Err(_) => return Ok(None)
+                mut live = 0
+                if let Some(found) = self.live.get(name):
+                    live = found
+                result.segment_bytes += size
+                result.live_segment_bytes += min([live, size])
+            return Ok(Some(true))
+        if path.is_symlink():
+            return Ok(Some(false))
+        directory = name.split("/")[0]
+        for swept in SWEPT:
+            if swept[0] == directory and path.name().endswith(swept[1]):
+                return Ok(None)
+        return Ok(Some(false))
+
+    pub def payload_names(self, directory: Path, work: WorkBudget) -> Result[CollectionNames, StoreError]:
+        """
+        The recorded payloads as a collection's marked names in `directory`, which a payload sweep protects further
+        with the live groups and preparation guards, as after full marking.
+        """
+        names = CollectionNames.open(directory.joinpath("payloads"), work, 1)
+        for digest in self.payloads:
+            names.add(digest)?
+        return Ok(names)
+
+    pub def release(self, work: WorkBudget) -> Result[None, StoreError]:
+        """Give back the allowance the decoded mark holds."""
+        return work.release(self.charge)
+
+    pub def mark_census_clean(self, root: Path, latest: Snapshot) -> Result[None, StoreError]:
+        """Record that the census of this generation chose nothing, keeping the rest of the mark as it is."""
+        retained = root.joinpath("RETAINED").store_read_bytes().map_err(
+            (error) => io_failure(root.joinpath("RETAINED"), error),
+        )?
+        names = sorted([name for name in self.files.keys()])
+        segments = sorted([name for name in self.live.keys()])
+        return write_mark(
+            root, latest, hexlify(sha256.digest(retained)), true, names, [self.files[name] for name in names],
+            segments, [self.live[name] for name in segments], self.payload_profile, self.payloads,
+        )
+
+
+pub def payload_identity(profile: str, prefixes: Borrowed[list[str]]) -> str:
+    """The owners' codec profile with the record prefixes it reads, or empty when the payloads cannot be recorded."""
+    if len(prefixes) == 0 or profile == "":
+        return ""
+    return profile + "\n" + "\n".join(sorted([prefix for prefix in prefixes]))
+
+
+pub def record_mark(
+    root: Path,
+    latest: Snapshot,
+    mut kept: CollectionNames,
+    live: CollectionNames,
+    census_clean: bool,
+    payload_profile: str,
+    mut marked_payloads: CollectionNames,
+    work: WorkBudget,
+) -> Result[None, StoreError]:
+    """
+    Record the mark of the collection that just wrote `RETAINED` for `latest`: each kept layout file with its stamp,
+    each kept segment's live bytes and, under a known `payload_profile`, the payloads the owners' codec named. A kept
+    file outside the store or without a stamp leaves no record.
+    """
+    retained = root.joinpath("RETAINED").store_read_bytes().map_err(
+        (error) => io_failure(root.joinpath("RETAINED"), error),
+    )?
+    mut files: dict[str, str] = {}
+    mut segments: dict[str, int] = {}
+    mut charge = 0
+    mut cursor = kept.cursor()?
+    while let Some(value) = cursor.next()?:
+        if not value.startswith(root.value + "/"):
+            return work.release(charge)
+        name = value[len(root.value) + 1:]
+        stamp = match root.joinpath(name).store_file_generation():
+            Ok(Some(found)) => found
+            _ => return work.release(charge)
+        bytes = inventory_bytes(name) + inventory_bytes(stamp)
+        work.reserve(bytes, "collection mark record")?
+        charge += bytes
+        files[name] = stamp
+        if name.startswith("segments/") and name.endswith(".seg"):
+            segments[name] = live.value(name[len("segments/"):len(name) - len(".seg")])?
+    mut payloads: list[str] = []
+    if payload_profile != "":
+        mut digests = marked_payloads.cursor()?
+        while let Some(digest) = digests.next()?:
+            work.reserve(inventory_bytes(digest), "collection mark record")?
+            charge += inventory_bytes(digest)
+            payloads.append(digest)
+    names = sorted([name for name in files.keys()])
+    segment_names = sorted([name for name in segments.keys()])
+    write_mark(
+        root, latest, hexlify(sha256.digest(retained)), census_clean, names, [files[name] for name in names],
+        segment_names, [segments[name] for name in segment_names], payload_profile, sorted(payloads),
+    )?
+    return work.release(charge)
+
+
+pub def forget_mark(root: Path) -> Result[None, StoreError]:
+    """Remove the recorded mark before a collection that may replace `RETAINED` without recording a new one."""
+    path = root.joinpath(MARK_RECORD)
+    if not path.exists():
+        return Ok(None)
+    return path.store_unlink().map_err((error) => io_failure(path, error))
+
+
+def write_mark(
+    root: Path,
+    latest: Snapshot,
+    retained: str,
+    census_clean: bool,
+    names: list[str],
+    stamps: list[str],
+    segments: list[str],
+    amounts: list[int],
+    payload_profile: str,
+    payloads: list[str],
+) -> Result[None, StoreError]:
+    """Encode the mark in its typed record and install it with a barrier."""
+    mut census = 0
+    if census_clean:
+        census = 1
+    data = mark_shape().encode(MARK_RECORD, [
+        Value.Text(MARK_PROFILE), integer(latest.generation), Value.Text(latest.digest), Value.Text(retained),
+        integer(census), Value.List([Value.Text(name) for name in names]),
+        Value.List([Value.Text(stamp) for stamp in stamps]), Value.List([Value.Text(name) for name in segments]),
+        Value.List([integer(amount) for amount in amounts]), Value.Text(payload_profile),
+        Value.List([Value.Text(digest) for digest in payloads]),
+    ])?
+    return place_barriered(root.joinpath(MARK_RECORD), data)
+
+
+def mark_shape() -> StoreRow:
+    """The typed record of the layout files one collection kept, bound to its generation and boundary."""
+    return StoreRow.define(b"colmk2\x00", "incan.store.collection-mark/2", [
+        ("profile", "string"), ("generation", "i64"), ("digest", "string"), ("retained", "string"),
+        ("census", "i64"), ("files", "list<string>"), ("stamps", "list<string>"), ("segments", "list<string>"),
+        ("live", "list<i64>"), ("payload_profile", "string"), ("payloads", "list<string>"),
+    ])
+
+
+def integer(value: int) -> Value:
+    """Encode a count in the store's signed range."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def integer_cell(cell: Value) -> Option[int]:
+    """A signed integer cell, or none for any other value."""
+    if let Value.Integer(IntegerValue.Signed(value)) = cell:
+        return Some(value.saturating_resize[int]())
+    return None
+
+
+def text_cell(cell: Value) -> str:
+    """A text cell, or empty for any other value."""
+    if let Value.Text(text) = cell:
+        return text
+    return ""
+
+
+def text_list(cell: Value) -> list[str]:
+    """The texts of a list cell, empty when any member is not text; the typed row decodes a text list, so none is."""
+    mut found: list[str] = []
+    if let Value.List(items) = cell:
+        for item in items:
+            if let Value.Text(text) = item:
+                found.append(text)
+            else:
+                return []
+    return found
+
+
+def integer_list(cell: Value) -> list[int]:
+    """The signed integers of a list cell, empty when any member is not one."""
+    mut found: list[int] = []
+    if let Value.List(items) = cell:
+        for item in items:
+            match integer_cell(item):
+                Some(value) => found.append(value)
+                None => return []
+    return found

@@ -65,6 +65,16 @@ pub def unreadable_failure(object: Path, error: StoreIoError) -> StoreError:
     return failure(unreadable_kind(object), object.value, error.message())
 
 
+pub def stat_failure(object: Path, error: StoreIoError) -> StoreError:
+    """
+    A file the store names whose metadata could not be read: damage, `integrity`, when the read itself found the file
+    gone, and `io` for any other cause, such as a link that loops, whatever a second existence probe would say.
+    """
+    if error.missing:
+        return failure(StoreFailure.Integrity, object.value, error.message())
+    return io_failure(object, error)
+
+
 pub def read_text(path: Path) -> Result[str, StoreError]:
     """
     One store descriptor's text, such as `CURRENT` or `FORMAT`: an I/O failure when it cannot be read, and a format

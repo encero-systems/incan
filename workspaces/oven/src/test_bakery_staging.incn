@@ -79,14 +79,15 @@ def compare_registrations(binary: str, home: Path, store: Path, root: Path) -> R
             true => 1
             false => 0
         assert len(started) == expected and len(handoffs) == expected, f"{name}: {started} {handoffs}"
-        assert len(staging_paths(store)?) == expected, f"{name}: {staging_paths(store)?}"
+        # The governed compiler and its exchange end with the request that started them.
+        assert len(staging_paths(store)?) == 0, f"{name}: {staging_paths(store)?}"
     return Ok(None)
 
 
 pub def test_collection_preserves_active_native_staging_and_reclaims_it_after_term() -> Result[None, str]:
     """
-    1. Start a governed compiler and keep its grant for an edit.
-    2. Pause the compiler with a staged request. Collection must preserve its exchange.
+    1. Build once; the governed compiler and its exchange end with that request.
+    2. Pause the compiler the edit's request starts while it holds its exchange. Collection must preserve it.
     3. End the caller and producer process groups with TERM. Collection must reclaim and count their staging.
     """
     scratch = scratch_directory()?
@@ -109,28 +110,27 @@ def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) 
     initial = first.env("INCAN_ENGINE_TRACE", trace.0).output().map_err((error) => str(error))?
     if not initial.status.success():
         return Err(str(from_utf8(initial.stderr).map_err((error) => str(error))?))
-    pid = traced_pid(trace, "native macro compiler started:", "pid")?
-    group = compiler_group(pid, store)?
-    staged = staging_paths(store)?
-    assert len(staged) == 1
-    exchange = staged[0]
-    packet = exchange.joinpath("in/request.rustc-handoff")
-    assert not packet.exists()
+    earlier = traced_pid(trace, "native macro compiler started:", "pid")?
+    assert len(staging_paths(store)?) == 0, "the first request left its native exchange behind"
     write(source, REGISTERED + "\n\ndef main() -> None:\n    println(\"edited request\")\n    _ = offset()\n")?
     mut edit = build(binary, home, store, source)
     edit.env("INCAN_ENGINE_TRACE", trace.0).process_group(0).stdout(Stdio.null()).stderr(Stdio.null())
-    send_signal("STOP", pid)?
-    mut caller = match edit.spawn():
-        Ok(child) => child
-        Err(error) =>
-            _ = send_signal("CONT", pid)
-            return Err(str(error))
-    verified = verify_active_exchange(caller, packet, store)
+    mut caller = edit.spawn().map_err((error) => str(error))?
+    pid = match paused_compiler(caller, trace, earlier, store):
+        Ok(found) => found
+        Err(reason) =>
+            _ = send_signal("TERM", f"-{caller.id()}")
+            _ = caller.wait()
+            return Err(reason)
+    group = compiler_group(pid, store)
+    verified = group.clone().and_then((_) => verify_active_exchange(store))
     caller_end = send_signal("TERM", f"-{caller.id()}")
-    producer_end = send_signal("TERM", f"-{group}")
+    mut producer_end: Result[None, str] = Ok(None)
+    if let Ok(selected) = group:
+        producer_end = send_signal("TERM", f"-{selected}")
     resumed = send_signal("CONT", pid)
     _ = caller.wait().map_err((error) => str(error))?
-    verified?
+    exchange = verified?
     caller_end?
     producer_end?
     # The engine can reap the compiler after TERM, before CONT reaches it.
@@ -139,17 +139,30 @@ def prove_term(binary: str, home: Path, store: Path, trace: Path, source: Path) 
     return collect_ended_exchange(pid, store, exchange)
 
 
-def verify_active_exchange(mut caller: BorrowedMut[Child], packet: Path, store: Path) -> Result[None, str]:
-    """Keep collecting while the kernel still reports the producer's claim as held."""
+def paused_compiler(mut caller: BorrowedMut[Child], trace: Path, earlier: str, store: Path) -> Result[str, str]:
+    """Stop the compiler the edit's request starts once the engine traces it and its exchange is staged."""
     started = Instant.now()
-    while not packet.is_file():
-        if started.elapsed().as_secs() >= 60 or caller.try_wait().map_err((error) => str(error))?.is_some():
-            return Err("edited build did not stage a request in the retained compiler")
+    while started.elapsed().as_secs() < 60:
+        for line in traced(trace, "native macro compiler started:")?:
+            pid = line.split("pid=")[1].split(" ")[0]
+            if pid != earlier and len(staging_paths(store)?) > 0:
+                send_signal("STOP", pid)?
+                return Ok(pid)
+        if caller.try_wait().map_err((error) => str(error))?.is_some():
+            return Err("the edited build finished before its compiler could be paused")
         sleep(Duration.from_millis(10))
+    return Err("the edited build started no native compiler")
+
+
+def verify_active_exchange(store: Path) -> Result[Path, str]:
+    """Keep collecting while the kernel still reports the producer's claim as held."""
+    staged = staging_paths(store)?
+    if len(staged) == 0:
+        return Err("the paused compiler holds no native exchange")
     reclaimed = collect(store, 0)?
-    if reclaimed.staging_cleared != 0 or not packet.is_file():
+    if reclaimed.staging_cleared != 0 or len([path for path in staged if not path.exists()]) != 0:
         return Err("collection removed the active native exchange")
-    return Ok(None)
+    return Ok(staged[0])
 
 
 def collect_ended_exchange(pid: str, store: Path, exchange: Path) -> Result[None, str]:

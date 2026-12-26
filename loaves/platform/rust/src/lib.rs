@@ -30,7 +30,10 @@ pub use process_boundary::{
 #[cfg(windows)]
 pub use windows_pipes::{CancellablePipe, PipeCancellation};
 
-pub use compiler_containment::{CompilerPipe, ProgramContainment, contained_compiler, contained_program};
+pub use compiler_containment::{
+    CompilerPipe, ProgramContainment, contained_compiler, contained_compiler_with_jobs, contained_program,
+    open_job_pool,
+};
 
 mod compiler_containment;
 #[cfg(unix)]

@@ -1,9 +1,19 @@
 """A view revision uses its own persistent history index."""
 
-from loaf.error_text import store_io_result, store_result
-from loaf.store import begin, commit, commit_group, get, manifest_path, put, snapshot
+from rust::std::rc import Rc
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import (
+    Snapshot, ViewRoot, begin, commit, commit_group, get, manifest_path, put, snapshot, switch_history,
+)
+from loaf.store.collection import collect_layouts
+from loaf.store.disk import root as disk_root
+from loaf.store.files import index_failure
+from loaf.store.history_index import all_revisions
+from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.path import StorePath
 from loaf.store.history import acquire_revision, current_revision, set_history
-from loaf.store.history_state import HistoryPolicy
+from loaf.store.history_state import HistoryPolicy, ViewHistory, with_commits, with_installed_roots
 from loaf.store.index import page_directory
 from loaf.store.memory import root
 
@@ -57,3 +67,109 @@ pub def test_editing_one_view_reuses_other_history_roots() -> Result[None, str]:
     assert store_result(get(old, "value"))? == Some(b"3")
     assert store_result(get(updated, "value"))? == Some(b"next")
     return Ok(None)
+
+
+pub def test_a_view_created_with_a_history_default_starts_with_no_revision() -> Result[None, str]:
+    """
+    A view whose first commit carries a history default did not exist in the manifest before it, so its history names
+    no revision there; a collection, which marks every retained revision, completes and keeps the view's history.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    _ = store_result(commit(put(begin(store_result(snapshot(store, "older"))?), "value", b"first")))?
+    mut created = put(begin(store_result(snapshot(store, "created"))?), "value", b"first")
+    created.history_default = Some(HistoryPolicy(expire_after=None, keep_last=4))
+    first = store_result(commit(created))?
+    revisions = store_result(all_revisions(store, first.histories.as_ref()["created"].clone()))?
+    assert len(revisions) == 0, f"a new view's history names {len(revisions)} revisions before the view existed"
+    mut edited = put(begin(store_result(snapshot(store, "created"))?), "value", b"next")
+    edited.history_default = Some(HistoryPolicy(expire_after=None, keep_last=4))
+    _ = store_result(commit(edited))?
+    _ = store_result(collect_layouts(store))?
+    prior = store_result(acquire_revision(store, "created", current_revision(first), HistoryPolicy(keep_last=4)))?
+    assert store_result(get(prior, "value"))? == Some(b"first"), "the replaced revision was not retained"
+    return Ok(None)
+
+
+pub def test_collection_accepts_the_history_an_earlier_toolchain_began_before_its_view() -> Result[None, str]:
+    """
+    Earlier toolchains numbered the manifest a view's creating commit replaced as the view's first revision, though
+    that manifest has no such view. A collection of such a store keeps that manifest, which the history still names, and
+    completes, and so does the next one.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    created = history_before_its_view(store, None)?
+    opening = store_result(all_revisions(store, created.histories.as_ref()["created"].clone()))?
+    assert len(opening) == 1, f"the fixture's history names {len(opening)} revisions"
+    for edition in range(2):
+        _ = store_result(collect_layouts(store))?
+        changed = put(begin(store_result(snapshot(store, "older"))?), "value", f"edition {edition}".encode("utf-8"))
+        _ = store_result(commit(changed))?
+    _ = store_result(collect_layouts(store))?
+    history = store_result(snapshot(store))?.histories.as_ref()["created"].clone()
+    revisions = store_result(all_revisions(store, history))?
+    assert len(revisions) == 1, f"after the collections the history names {len(revisions)} revisions"
+    assert revisions[0].generation == opening[0].generation, "the history lost the revision the fixture began with"
+    named = manifest_path(store, revisions[0].generation, revisions[0].digest)
+    assert named.exists(), f"the collection removed manifest {revisions[0].generation}, which the history names"
+    assert store_result(get(store_result(snapshot(store, "created"))?, "value"))? == Some(b"first"), "the view was lost"
+    assert created.generation > 0, "the fixture published nothing"
+    return Ok(None)
+
+
+pub def test_collection_refuses_any_other_history_that_names_no_view() -> Result[None, str]:
+    """A revision whose number is not the generation it names, at a manifest without its view, is still refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    _ = history_before_its_view(store, Some(1))?
+    match collect_layouts(store):
+        Ok(_) => return Err("a collection accepted a history revision at a manifest without its view")
+        Err(error) =>
+            assert "names no view" in error.message(), f"the collection failed for another reason: {error.message()}"
+    return Ok(None)
+
+
+pub def test_the_revision_an_earlier_toolchain_began_a_history_with_can_be_acquired() -> Result[None, str]:
+    """
+    The first revision an earlier toolchain wrote for a created view names the manifest before the view existed. The
+    history lists it as readable, so after a collection it is acquired as it was: the view with no value yet.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    created = history_before_its_view(store, None)?
+    policy = HistoryPolicy(expire_after=None, keep_last=4)
+    _ = store_result(collect_layouts(store))?
+    revisions = store_result(all_revisions(store, created.histories.as_ref()["created"].clone()))?
+    assert len(revisions) == 1, f"the history names {len(revisions)} revisions"
+    prior = store_result(acquire_revision(store, "created", revisions[0].revision, policy))?
+    assert store_result(get(prior, "value"))? is None, "the revision before the view existed holds a value"
+    _ = store_result(collect_layouts(store))?
+    assert store_result(get(prior, "value"))? is None, "a held revision changed across a collection"
+    return Ok(None)
+
+
+def history_before_its_view(store: StorePath, head: Option[int]) -> Result[Snapshot, str]:
+    """
+    Publish `older`, then `seed`, then create `created` with the history an earlier toolchain's creating commit wrote:
+    a first revision at the replaced manifest, which has no `created`, numbered `head` when one is given. The creating
+    publication reuses `seed`'s index root, so it switches from the parent manifest as that commit did.
+    """
+    _ = store_result(commit(put(begin(store_result(snapshot(store, "older"))?), "value", b"first")))?
+    parent = store_result(commit(put(begin(store_result(snapshot(store, "seed"))?), "value", b"first")))?
+    policy = HistoryPolicy(expire_after=None, keep_last=4)
+    mut known: dict[str, ViewHistory] = {}
+    if let Some(number) = head:
+        known["created"] = ViewHistory(head=number, policy=policy)
+    writer = PageWriter()
+    written = store_result(with_commits(
+        known, ["created"], {"created": policy}, parent.generation, parent.digest, store, writer, ["created"],
+    ))?
+    pack = store_result(install_pack(store, writer, store.joinpath("fixture-pages")).map_err(index_failure))?
+    histories = Rc.new(with_installed_roots(written, pack))
+    mut views: list[ViewRoot] = []
+    for entry in parent.views.as_ref():
+        if entry.view == "seed":
+            views.append(ViewRoot(view="created", root=entry.root))
+        views.append(entry.clone())
+    return store_result(switch_history(parent, views, begin(parent).id, histories))

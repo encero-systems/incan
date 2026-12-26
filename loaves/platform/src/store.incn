@@ -12,6 +12,11 @@ format bytes without naming host paths:
 - `STORE_ID`: the persistent physical bakery identity; moving its locator does not change the store.
 - `CURRENT`: the committed generation and the digest of its manifest; replaced by rename, never edited.
 - `RETAINED`: collection's generation boundary and exact historical view leases; expired descriptors cannot reopen.
+- `CHECKED`: the identity stamp each index pack had when the last collection checked its pages, for that boundary.
+  The next collection hashes a page `RETAINED`'s selections reach only when its file's stamp differs or is missing.
+- `MARKED`: the layout files the last collection kept, with their stamps, for that boundary, and the payloads its
+  owners' codec named under that codec's profile. A collection that finds them all unchanged and no other layout file
+  reads no index page and removes no layout; a payload collection under the same profile sweeps against those payloads.
 - `snapshots/<generation>.<digest>.manifest`: one generation's parent, transaction and the index root of each view, in
   bytes that do not grow with the generations: the segments a generation reaches are named by its views' indexes.
 - `segments/<sha256>.seg`: immutable segments of frames: full key and value, or full key alone for a tombstone.
@@ -1003,6 +1008,7 @@ def stage_and_switch(
         changed_views = [name for name in staged_roots.keys()]
         histories = Rc.new(with_commits(
             histories.as_ref(), changed_views, defaults, latest.generation, latest.digest, root, writer,
+            [entry.view for entry in latest.views.as_ref()],
         )?)
     installing = begin_work()
     pages = staged.joinpath("pages")
@@ -1247,4 +1253,7 @@ pub def check_retained(view: Snapshot) -> Result[None, StoreError]:
     token = lease_token(view)
     if retained.contains(token)?:
         return Ok(None)
-    return Err(failure(StoreFailure.Expired, token, "snapshot view was not retained by collection"))
+    return Err(failure(
+        StoreFailure.Expired, token,
+        f"snapshot view `{view.view}` of the store at {view.root.value} was not retained by collection",
+    ))

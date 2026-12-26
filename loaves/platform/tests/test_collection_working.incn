@@ -10,11 +10,12 @@ from loaf.store import (
 from loaf.store.collection import collect_layouts, collect_records, inspect_payloads, registered_readers
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames, collection_marks_written
+from loaf.store.collection_verified import PageVisit, VerifiedPages
 from loaf.store.disk import root as disk_root
 from loaf.store.repacking import Repacking
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, observe_work
-from loaf.store.index import page_mappings, page_reads
+from loaf.store.index import page_checked_bytes, page_mappings, page_reads, pages_checked, pages_written
 from loaf.store.path import StorePath
 from loaf.store.payloads import PayloadInput, payload_path, prepare_payloads
 from loaf.store.retention_roots import retention_marker
@@ -298,7 +299,7 @@ def census_keeps_no_file_per_page(store: StorePath) -> Result[None, str]:
     scratch = store.joinpath("census")
     mut census = store_result(Repacking.open(store, scratch, 64 * 1024 * 1024))?
     for entry in store_result(snapshot(store))?.views.as_ref():
-        store_result(census.count(entry.root))?
+        store_result(census.count(PageVisit(reference=entry.root)))?
     files = scratch_files(Path(scratch.value))?
     println(f"repack census scratch files={files}")
     assert files == 0, f"the repack census wrote {files} scratch files"
@@ -315,7 +316,7 @@ def repack_rewrite_keeps_no_file_per_page(store: StorePath) -> Result[None, str]
     mut repack = store_result(Repacking.open(store, scratch, 64 * 1024 * 1024))?
     views = store_result(snapshot(store))?.views.as_ref().clone()
     for entry in views:
-        store_result(repack.count(entry.root))?
+        store_result(repack.count(PageVisit(reference=entry.root)))?
     assert store_result(repack.choose())?, "the fixture did not leave a mostly dead pack"
     for entry in views:
         _ = store_result(repack.replace(entry.root))?
@@ -353,12 +354,118 @@ pub def test_full_repacking_tables_never_stop_an_index_page_from_opening() -> Re
     mut repack = store_result(Repacking.open(store, scratch, 524288))?
     views = store_result(snapshot(store))?.views.as_ref().clone()
     for entry in views:
-        store_result(repack.count(entry.root))?
+        store_result(repack.count(PageVisit(reference=entry.root)))?
     assert store_result(repack.choose())?, "the aged store has no mostly dead pack"
     for entry in views:
         _ = store_result(repack.replace(entry.root))?
     store_result(repack.finish())?
     assert collection_marks_written() > written, "the name tables never reached their allowance"
+    return Ok(None)
+
+
+pub def test_one_collection_settles_the_repack() -> Result[None, str]:
+    """
+    A repack rewrites the pages above every page it moves, so packs it did not choose lose those pages. One collection
+    chooses those packs too, and the next collection of the unchanged store rewrites and removes nothing.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    unsettled_index(store)?
+    first = store_result(collect_layouts(store))?
+    generation = store_result(snapshot(store))?.generation
+    second = store_result(collect_layouts(store))?
+    println(f"repack: first collection removed {first.files} files; second removed {second.files}")
+    assert first.files > 0, "the aged store was not repacked"
+    assert second.files == 0, f"the second collection repacked again and removed {second.files} files"
+    assert store_result(snapshot(store))?.generation == generation, "the second collection published a repack"
+    current = store_result(snapshot(store))?
+    for item in range(2048):
+        assert store_result(get(current, f"key-{100000 + item}"))? is not None, f"key-{100000 + item} was lost"
+    return Ok(None)
+
+
+pub def test_the_collection_after_a_repack_reads_no_index_page() -> Result[None, str]:
+    """
+    A repack leaves no pack mostly dead and writes only live pages, so its collection records the compacted generation
+    as needing no census, and the next collection of the unchanged store reads no index page and removes nothing.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    aged_index(store)?
+    first = store_result(collect_layouts(store))?
+    reads = page_reads()
+    second = store_result(collect_layouts(store))?
+    read = page_reads() - reads
+    println(f"after a repack that removed {first.files} files: next collection read {read} index pages")
+    assert first.files > 0, "the aged store was not repacked"
+    assert read == 0 and second.files == 0, f"the collection after a repack read {read} pages, removed {second.files}"
+    current = store_result(snapshot(store))?
+    for item in range(2048):
+        assert store_result(get(current, f"key-{100000 + item}"))? is not None, f"key-{100000 + item} was lost"
+    return Ok(None)
+
+
+pub def test_settling_a_repack_opens_each_page_once() -> Result[None, str]:
+    """
+    A repack whose rewrite leaves a pack it did not choose mostly dead chooses that pack in a later round. Settling
+    opens each page the census opened once, however many rounds it takes.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    unsettled_index(store)?
+    mut repack = store_result(Repacking.open(store, store.joinpath("settle"), 64 * 1024 * 1024))?
+    roots = [entry.root for entry in store_result(snapshot(store))?.views.as_ref()]
+    counted = page_reads()
+    for reference in roots:
+        store_result(repack.count(PageVisit(reference=reference)))?
+    census = page_reads() - counted
+    assert store_result(repack.choose())?, "the fixture did not leave a mostly dead pack"
+    planned = page_reads()
+    store_result(repack.settle(roots))?
+    settled = page_reads() - planned
+    println(f"repack settlement: census opened {census} pages; settling opened {settled}")
+    assert census > 0, "the census opened no page"
+    assert settled == census, f"settling opened {settled} pages for a census of {census}"
+    return Ok(None)
+
+
+pub def test_a_collection_releases_what_it_knows_of_the_previous_one() -> Result[None, str]:
+    """
+    What a collection holds of the previous collection's boundary, and the pack stamps it observes while reading
+    pages, is charged to its allowance until it releases them; the release returns every byte and drops the stamps.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(temporary.path().0).managed()
+    unsettled_index(store)?
+    _ = store_result(collect_layouts(store))?
+    latest = store_result(snapshot(store))?
+    work = store_result(WorkBudget.open(COLLECTION_WORK_BYTES))?
+    verified = store_result(VerifiedPages.open(store, latest, work))?
+    assert work.remaining() < COLLECTION_WORK_BYTES, "the previous collection's boundary was not charged"
+    root = latest.views.as_ref()[0].root.clone()
+    _ = store_result(verified.read(store, root, "", work))?
+    assert store_result(verified.observed_stamp(store, root))? != "", "reading a packed page observed no stamp"
+    store_result(verified.release())?
+    held = COLLECTION_WORK_BYTES - work.remaining()
+    assert held == 0, f"{held} bytes stayed charged after the release"
+    assert store_result(verified.observed_stamp(store, root))? == "", "the release kept the observed stamps"
+    return Ok(None)
+
+
+def unsettled_index(store: StorePath) -> Result[None, str]:
+    """
+    Write 2,048 keys, then change half the first pack's leaves, so it is mostly dead, and one more key, whose small
+    pack is mostly the path above one leaf, which the rewrite of the first pack's live leaves replaces.
+    """
+    mut writes = begin(store_result(snapshot(store))?)
+    for item in range(2048):
+        writes = put(writes, f"key-{100000 + item}", b"initial")
+    _ = store_result(commit(writes))?
+    mut half = begin(store_result(snapshot(store))?)
+    for leaf in range(32):
+        half = put(half, f"key-{100000 + 32 * leaf}", b"half")
+    _ = store_result(commit(half))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key-101300", b"last")))?
     return Ok(None)
 
 
@@ -375,3 +482,137 @@ def aged_index(store: StorePath) -> Result[None, str]:
             changed = put(changed, f"key-{100000 + 32 * leaf + edit % 32}", f"edit {edit}".encode("utf-8"))
         _ = store_result(commit(changed))?
     return Ok(None)
+
+
+pub def test_collection_hashes_only_the_pages_written_since_the_last_one() -> Result[None, str]:
+    """
+    A second collection of an unchanged store hashes no index page the first one checked. After a commit that changes
+    one key and adds another, the next collection hashes the commit's new pages and no other, and a damaged new page
+    still stops it. The store moves after it is written, so this process has checked none of its pages.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    build = disk_root(temporary.path().0).managed().joinpath("build")
+    store = build.parent().joinpath("collected")
+    store_io_result(build.store_mkdir(true, true))?
+    for batch in range(3):
+        mut writes = begin(store_result(snapshot(build))?)
+        for number in range(800):
+            writes = put(writes, f"key-{batch}-{10000 + number}", f"value {batch} {number}".encode("utf-8"))
+        _ = store_result(commit(writes))?
+    _ = io_result(Path(build.value).rename(store.value))?
+    first = collection_hashes(store)?
+    second = collection_hashes(store)?
+    println(f"index pages hashed: first collection={first}; second={second}")
+    assert first > 0, "the first collection checked no index page"
+    assert second == 0, f"a collection of an unchanged store hashed {second} index pages again"
+
+    # A commit's new pages are checked by the next collection, and only those.
+    written = pages_written()
+    changed = put(begin(store_result(snapshot(store))?), "key-1-10400", b"changed")
+    _ = store_result(commit(put(changed, "key-1-10400-added", b"added")))?
+    new_pages = pages_written() - written
+    # The commit read its paths through this process's page cache, which a collector's own process does not share.
+    edited = store.parent().joinpath("edited")
+    _ = io_result(Path(store.value).rename(edited.value))?
+    third = collection_hashes(edited)?
+    println(f"index pages written by the commit={new_pages}; hashed by the next collection={third}")
+    assert third == new_pages, f"the commit wrote {new_pages} pages; collection hashed {third}"
+
+    # A checked pack changed in place through the filesystem is hashed again, and the collection stops before it
+    # unlinks anything, though the next commit left an obsolete manifest and pages to remove.
+    checked = pack_names(edited)?
+    mut changed_pack = edited.joinpath("indexes").joinpath(checked[0])
+    for name in checked:
+        candidate = edited.joinpath("indexes").joinpath(name)
+        if store_io_result(candidate.store_stat())?.length > store_io_result(changed_pack.store_stat())?.length:
+            changed_pack = candidate
+    _ = store_result(commit(put(begin(store_result(snapshot(edited))?), "key-0-10200", b"changed in turn")))?
+    mut committed_bytes = 0
+    for name in pack_names(edited)?:
+        if name not in checked:
+            committed_bytes += store_io_result(edited.joinpath("indexes").joinpath(name).store_stat())?.length
+    original = store_io_result(changed_pack.store_read_bytes())?
+    # Every leaf entry of the pack that names one segment now names another: the pages still decode, and a collection
+    # that trusted them would no longer reach the first segment.
+    segments = sorted([path.name()[:-4] for path in store_io_result(edited.joinpath("segments").store_children())?])
+    mut dropped = ""
+    for name in segments:
+        if dropped == "" and len(positions(original, name.encode("utf-8"))) > 0:
+            dropped = name
+    assert dropped != "", "the changed pack names no segment"
+    kept = [name for name in segments if name != dropped][0]
+    store_io_result(changed_pack.store_write_bytes(replaced(original, dropped.encode("utf-8"), kept.encode("utf-8"))))?
+    layouts = layout_files(edited)?
+    hashed_bytes = page_checked_bytes()
+    match collect_layouts(edited):
+        Ok(_) => return Err("collection trusted a checked pack changed in place")
+        Err(error) => assert "does not match its digest" in error.message(), error.message()
+    hashed = page_checked_bytes() - hashed_bytes
+    println(f"bytes hashed before the refusal={hashed}; changed pack={len(original)}; new pack={committed_bytes}")
+    assert hashed <= len(original) + committed_bytes, "the refused collection hashed unchanged checked packs"
+    assert layout_files(edited)? == layouts, "a refused collection unlinked layouts"
+    store_io_result(changed_pack.store_write_bytes(original))?
+
+    # A new page that does not match its digest stops the collection.
+    before = pack_names(edited)?
+    _ = store_result(commit(put(begin(store_result(snapshot(edited))?), "key-2-10100", b"changed again")))?
+    for name in pack_names(edited)?:
+        if name not in before:
+            pack = edited.joinpath("indexes").joinpath(name)
+            length = store_io_result(pack.store_stat())?.length
+            store_io_result(pack.store_write_bytes(zeroed(length)))?
+    match collect_layouts(edited):
+        Ok(_) => return Err("collection trusted a damaged index page written since the last collection")
+        Err(error) => assert "does not match its digest" in error.message(), error.message()
+    return Ok(None)
+
+
+def collection_hashes(store: StorePath) -> Result[int, str]:
+    """Collect the store's layouts once and count the index pages that collection hashed."""
+    checked = pages_checked()
+    _ = store_result(collect_layouts(store))?
+    return Ok(pages_checked() - checked)
+
+
+def layout_files(store: StorePath) -> Result[list[str], str]:
+    """The manifests, index files and segments a store holds, sorted."""
+    mut names: list[str] = []
+    for directory in ["snapshots", "indexes", "segments"]:
+        for path in store_io_result(store.joinpath(directory).store_children())?:
+            names.append(path.value)
+    return Ok(sorted(names))
+
+
+def positions(data: bytes, pattern: bytes) -> list[int]:
+    """Where `pattern` starts in `data`, without overlaps."""
+    mut found: list[int] = []
+    mut start = 0
+    while start + len(pattern) <= len(data):
+        mut equal = true
+        for index in range(len(pattern)):
+            if equal and data[start + index] != pattern[index]:
+                equal = false
+        if equal:
+            found.append(start)
+            start += len(pattern)
+        else:
+            start += 1
+    return found
+
+
+def replaced(data: bytes, old: bytes, new: bytes) -> bytes:
+    """`data` with every `old` replaced by `new` of the same length."""
+    mut result: list[u8] = [value.saturating_resize[u8]() for value in data]
+    replacement: list[u8] = [value.saturating_resize[u8]() for value in new]
+    for start in positions(data, old):
+        for index in range(len(replacement)):
+            result[start + index] = replacement[index]
+    return result
+
+
+def zeroed(length: int) -> bytes:
+    """Bytes of the given length, all zero."""
+    mut data: list[u8] = []
+    for _ in range(length):
+        data.append(0)
+    return data

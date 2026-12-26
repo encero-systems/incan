@@ -5,7 +5,7 @@ from rust::std::rc import Rc
 from std.primitives.crumb.values import IntegerValue, Value
 from loaf.store import HOME_VIEW, Snapshot, ViewRoot, lease_coordinates, read_manifest
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_staging, unreadable_failure
+from loaf.store.files import StoreError, ensure_directory, failure, io_failure, publication_staging, stat_failure
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
 from loaf.store.manifest import manifest_path
 from loaf.store.memory import root as memory_root
@@ -86,7 +86,7 @@ pub class CollectionManifests:
                     self.project(admitted, directory)?
         if not directory.is_dir():
             path = manifest_path(root, generation, digest)
-            length = path.store_stat().map_err((error) => unreadable_failure(path, error))?.length
+            length = path.store_stat().map_err((error) => stat_failure(path, error))?.length
             charge = reserve_decode(work, length, "collection manifest projection")?
             admitted = read_manifest(root, generation, digest, HOME_VIEW)?
             self.project(admitted, directory)?
@@ -219,7 +219,7 @@ class CompleteManifests:
         key = f"{generation}-{digest}"
         if key not in self.entries:
             path = manifest_path(root, generation, digest)
-            length = path.store_stat().map_err((error) => unreadable_failure(path, error))?.length
+            length = path.store_stat().map_err((error) => stat_failure(path, error))?.length
             _ = reserve_decode(work, length, "registered reader manifest inventory")?
             admitted = read_manifest(root, generation, digest, HOME_VIEW)?
             work.reserve(inventory_bytes(key), "registered reader manifest inventory")?

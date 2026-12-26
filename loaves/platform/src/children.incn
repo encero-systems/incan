@@ -5,6 +5,7 @@ owner enforces and end in one typed terminal.
 
 from rust::std::cell import RefCell
 from rust::std::ffi import OsString
+from rust::std::fs import File
 from rust::std::io import Error
 from rust::std::os::unix::process import CommandExt, ExitStatusExt
 from rust::std::process import Child, Command, ExitStatus, Output, Stdio
@@ -13,8 +14,10 @@ from rust::std::time import Instant
 from rust::incan_platform_clock import (
     ProgramContainment,
     contained_compiler,
+    contained_compiler_with_jobs,
     contained_program,
     kill_process_group,
+    open_job_pool,
     retain_child as native_retain,
     spawn_unmasked as native_spawn,
 )
@@ -269,6 +272,31 @@ pub def capture_contained(
 ) -> Result[tuple[u32, Output, list[str]], Error]:
     """Collect a contained child and the denied paths the OS can attribute to its own execution domain."""
     return contained_compiler(command, read, directories, write, execute)
+
+
+pub def capture_contained_with_jobs(
+    mut command: BorrowedMut[Command],
+    read: list[str],
+    directories: list[str],
+    write: list[str],
+    execute: list[str],
+    pool: Borrowed[File],
+    most: u32,
+) -> Result[tuple[u32, Output, list[str], u32, u32, str], Error]:
+    """
+    Collect a contained child handed at most `most` extra jobs (512 at most) from `pool` through a private job pipe it
+    creates for itself at start; its own job is free. `pool` must be opened with O_NONBLOCK, so a start never waits
+    for a token. Every job taken returns to `pool` once the child is known to have ended. Adds the jobs it could run,
+    then how many jobs could not be returned to `pool` and why (0 and "" when all were): the compile's result stands
+    either way, and the caller traces the loss. These are scheduling facts that never enter a receipt, record or
+    identity.
+    """
+    return contained_compiler_with_jobs(command, read, directories, write, execute, pool, most)
+
+
+pub def open_job_pool_handle(path: str) -> Result[File, Error]:
+    """Open the job pool at `path` as a handle of its own that never blocks, for a contained start to take jobs."""
+    return open_job_pool(path)
 
 
 pub def start_contained_program(

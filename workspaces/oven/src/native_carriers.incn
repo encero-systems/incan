@@ -18,6 +18,7 @@ from pub::incan_platform.error_text import io_result
 from request_environment import get_or
 from retained_readings import installed_digest
 from macro_compiler_support import link_tool_libraries, macro_host_linker, selected_reads
+from native_jobs import governed_jobs
 from rust_target import decoded
 from toolchain_types import Toolchain
 
@@ -125,7 +126,8 @@ def produce_carrier(toolchain: Toolchain, work: Path, output: Path, request: Jso
         read=sorted(list(set(reads))), directories=directories, write=[output.0],
         execute=compiler_executables(reads, programs)?,
     )
-    result = capture_compiler(command, Some(grant)).map_err((error) => str(error))?
+    # The producer compiles with rustc, so it takes its share of the request's jobs as every governed compile does.
+    result = capture_compiler(command, Some(grant), governed_jobs()).map_err((error) => str(error))?
     if not result.terminal.succeeded():
         return Err(f"installed native carrier producer {result.terminal.describe()}: {decoded(result.stderr)}")
     return Ok(None)

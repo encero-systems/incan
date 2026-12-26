@@ -11,6 +11,7 @@ from std.fs import Path
 from files import write, json_text, parse_json
 from bakery import find
 from bakery_roots import Collected, collect, leased_units
+from bakery_selection_roots import native_selection_roots
 from compiler_graph_records import ReceiptProjectionCache
 from engine_programs import (
     read_program,
@@ -21,7 +22,7 @@ from engine_programs import (
     selected_program,
     view_sealed,
 )
-from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection
+from engine_program_records import SELECTION_KEY, decode_program, decode_selection, encode_selection, program_key
 from engine_epochs import prepare_admitted_submit, prepare_submit
 from engine_client import service_generation, service_identity
 from engine_environment import encode_entries
@@ -1144,3 +1145,39 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+pub def test_a_positioned_native_selection_keeps_its_unit_and_warnings_through_the_retention_scan() -> Result[None, str]:
+    """
+    The retention scan that Bakery status and collection share reads a positioned selection and one that names its bound
+    views, keeps both of its units, and refuses a descriptor that names another key than the one it is stored under.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    positioned = NativeUnit(
+        identity="positioned-unit", payload="payload", binary="program", warnings="positioned-warnings",
+        position_sources=["library\tselected.incnlib"],
+    )
+    viewed = NativeUnit(
+        identity="viewed-unit", payload="payload", binary="program", warnings="viewed-warnings",
+        position_sources=["library\tselected.incnlib"], views=["target/library\tselected"],
+    )
+    mut stored: list[tuple[str, str]] = []
+    for name, unit in [("prior-positioned-selection", positioned), ("prior-viewed-selection", viewed)]:
+        handle = program_handle("positioned epoch", "compiler", name)?
+        key = program_key(handle)
+        mut transaction = put(begin(store_result(snapshot(store, name))?), key, unit.encoded(key)?)
+        transaction = put(transaction, SELECTION_KEY, encode_selection(name, handle)?)
+        _ = store_result(commit(transaction))?
+        stored.append((name, key))
+    roots = native_selection_roots(store_result(snapshot(store))?)?
+    for identity in ["positioned-unit", "positioned-warnings", "viewed-unit", "viewed-warnings"]:
+        assert identity in roots, f"the retention scan dropped {identity}: {roots}"
+
+    name, key = stored[0]
+    swapped = put(begin(store_result(snapshot(store, name))?), key, positioned.encoded(key + "-other")?)
+    _ = store_result(commit(swapped))?
+    match native_selection_roots(store_result(snapshot(store))?):
+        Ok(_) => return Err("the retention scan accepted a positioned descriptor stored under another key")
+        Err(reason) => assert "native descriptor was stored under a different key" in reason, reason
+    return Ok(None)

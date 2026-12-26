@@ -31,6 +31,7 @@ pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 # How long one release step may run unless `--timeout` says otherwise. The longest step a release runs, the seed's
 # support-tool build, takes about 1,200 s on the Mac and longer on Linux; the release workflow passes the same value.
 pub const DEFAULT_STEP_TIMEOUT_SECONDS: int = 3600
+const MIB: int = 1048576
 pub const TREE_SAMPLES: str = "tree-samples.tsv"
 pub const TREE_PEAK: str = "tree-peak.txt"
 pub const FAMILIES: FrozenList[str] = [
@@ -712,9 +713,13 @@ pub def run_reserved_steps(
     """
     Run every child within count and memory budgets and retain each wall duration and any failure.
 
-    A reservation larger than the available memory still runs when it is the only active child. Unknown memory, encoded
-    as zero, leaves the positive job count as the bound. Failures name each cause and log in the original plan order.
+    A child whose reservation is larger than the available memory is refused before any child starts, naming what it
+    needs and what the host allows, instead of being started. Unknown memory, encoded as zero, leaves the positive job
+    count as the bound. Failures name each cause and log in the original plan order.
     """
+    oversized = oversized_reservations(planned, memory)
+    if len(oversized) > 0:
+        return Err("\n".join(oversized))
     reservations = [item.reservation for item in planned]
     mut waiting = [index for index in range(len(planned))]
     mut active: list[RunningStep] = []
@@ -757,6 +762,20 @@ pub def run_reserved_steps(
         if let Err(reason) = end_step_work(worker):
             failed[position] = failed[position] + "\n" + reason
     return Ok([failed[position] for position in sorted([position for position in failed.keys()])])
+
+
+pub def oversized_reservations(planned: list[ReservedStep], memory: int) -> list[str]:
+    """One refusal for each child that needs more memory than the host allows; none when memory is unknown (zero)."""
+    if memory <= 0:
+        return []
+    mut refusals: list[str] = []
+    for item in planned:
+        if item.reservation > memory:
+            refusals.append(
+                f"{item.child.name} needs {item.reservation // MIB} MiB of memory and this host allows "
+                + f"{memory // MIB} MiB; it was not started",
+            )
+    return refusals
 
 
 def reserved_failure(reason: str, log: Path) -> str:

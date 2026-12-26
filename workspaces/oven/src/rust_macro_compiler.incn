@@ -9,6 +9,7 @@ from apple_sdk_receipt import SdkCapture, SdkReceipt, compiler_dependency_paths
 from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, CompilerOutput, capture_compiler, joined_streams, set_environment
 from macro_policy import MacroMode
+from native_jobs import governed_jobs
 from macro_compiler_support import link_tool_libraries, macro_host_linker, selected_reads, write_macro_receipt
 from native_macro_handoff import capture_native_macro_handoff, native_handoff_path
 from observation import trace
@@ -124,7 +125,9 @@ pub def capture_selected_macro_compiler(
     grant = CompilerGrant(
         read=inputs, directories=directories, write=writes, execute=compiler_executables(inputs, execution)?,
     )
-    result = capture_compiler(command, Some(grant)).map_err(
+    # A governed compiler takes its share of the request's jobs through a private pipe, as every rustc of the request
+    # shares the pool.
+    result = capture_compiler(command, Some(grant), governed_jobs()).map_err(
         (error) => f"{unit}: cannot start a governed procedural macro compiler: {error}",
     )?
     if let Some(settled) = settle_foreground_unit(

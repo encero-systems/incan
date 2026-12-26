@@ -10,7 +10,7 @@ use super::{Grant, capture};
 /// Wrap the already selected executable and its arguments, directory, and explicit environment in the launcher.
 pub(super) fn run(command: &Command, grant: &Grant) -> io::Result<(u32, Output)> {
     let mut wrapped = prepare_compiler(command, grant)?;
-    capture(&mut wrapped).map_err(|error| io::Error::new(error.kind(), format!("sandbox-exec: {error}")))
+    capture(&mut wrapped).map_err(|error| super::start_error(error, "sandbox-exec"))
 }
 
 /// Prepare the compiler launcher before the caller attaches its pipes.
@@ -43,9 +43,12 @@ fn prepare(command: &Command, grant: &Grant, compiler: bool, may_spawn: bool) ->
         }
     }
 
-    // SAFETY: the callback only reads the captured numeric bound and calls async-signal-safe fcntl. Marking each
-    // extra descriptor close-on-exec preserves Rust's error pipe if the exec fails.
+    // SAFETY: getdtablesize only reads this process's descriptor table size.
     let ceiling = unsafe { libc::getdtablesize() };
+    let pipe = grant.child_pipe();
+    // SAFETY: the callback runs in the forked child before exec. It only reads the captured numeric bound and plain
+    // pipe numbers and calls async-signal-safe fcntl, then `create_job_pipe` after that sweep. Marking each extra
+    // descriptor close-on-exec preserves Rust's error pipe if the exec fails.
     unsafe {
         wrapped.pre_exec(move || {
             for fd in 3..ceiling {
@@ -56,7 +59,8 @@ fn prepare(command: &Command, grant: &Grant, compiler: bool, may_spawn: bool) ->
                     }
                 }
             }
-            Ok(())
+            // The grant's private job pipe is created here, after the sweep, and is the only descriptor kept.
+            super::create_job_pipe(pipe)
         });
     }
     Ok(wrapped)

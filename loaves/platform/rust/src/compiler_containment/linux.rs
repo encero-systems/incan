@@ -33,8 +33,8 @@ struct PathBeneath {
 /// Attach one prepared ruleset and one seccomp filter to the child before executing rustc.
 pub(super) fn run(command: &mut Command, grant: &Grant) -> io::Result<(u32, Output, Vec<String>)> {
     let audit = configure(command, grant, true)?;
-    let (pid, output) = capture(command)
-        .map_err(|error| io::Error::new(error.kind(), format!("Landlock/seccomp compiler start: {error}")))?;
+    let (pid, output) =
+        capture(command).map_err(|error| super::start_error(error, "Landlock/seccomp compiler start"))?;
     let denied = match audit {
         Some(audit) if !output.status.success() => audit.denied_reads(pid),
         _ => Vec::new(),
@@ -56,10 +56,12 @@ fn configure(command: &mut Command, grant: &Grant, report_denials: bool) -> io::
     // LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON enables denial records after exec on ABI 7 and later.
     let flags = if audit.is_some() { 1u32 << 1 } else { 0 };
     let filter = filter(true)?;
-    // SAFETY: owned rules and instructions were prepared in the parent and outlive the child callback. The
-    // callback uses raw syscalls with live arguments and returns a raw OS error through Rust's spawn pipe.
+    let pipe = grant.child_pipe();
+    // SAFETY: owned rules and instructions were prepared in the parent and outlive the child callback, which runs
+    // `restrict` in the forked child before exec, as its contract requires. It uses raw syscalls with live arguments
+    // and returns a raw OS error through Rust's spawn pipe.
     unsafe {
-        command.pre_exec(move || restrict(&rules, &filter, flags));
+        command.pre_exec(move || restrict(&rules, &filter, flags, pipe));
     }
     Ok(audit)
 }
@@ -71,9 +73,10 @@ pub(super) fn prepare_program(command: &mut Command, program: &Path, grant: &Gra
     admit_program_startup(&rules, program, grant, may_spawn)
         .map_err(|error| io::Error::new(error.kind(), format!("governed program loader: {error}")))?;
     let filter = filter(may_spawn)?;
-    // SAFETY: the callback owns the prepared kernel rules and uses the same post-fork setup as the compiler.
+    // SAFETY: the callback owns the prepared kernel rules and runs `restrict` in the forked child before exec, the
+    // same post-fork setup as the compiler.
     unsafe {
-        command.pre_exec(move || restrict(&rules, &filter, 0));
+        command.pre_exec(move || restrict(&rules, &filter, 0, None));
     }
     Ok(())
 }
@@ -236,8 +239,19 @@ fn add_path(rules: &OwnedFd, path: &Path, access: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove authority from extra inherited descriptors, then install the irreversible filesystem and syscall rules.
-fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter], landlock_flags: u32) -> io::Result<()> {
+/// Remove authority from extra inherited descriptors, create the grant's job pipe if it has one, then install the
+/// irreversible filesystem and syscall rules.
+///
+/// # Safety
+///
+/// Call it only in a forked child before exec, from a `pre_exec` callback: it places the job pipe on descriptor
+/// numbers that, in any other process, may belong to someone else.
+unsafe fn restrict(
+    rules: &OwnedFd,
+    filter: &[libc::sock_filter],
+    landlock_flags: u32,
+    pipe: Option<super::ChildJobPipe>,
+) -> io::Result<()> {
     let program = libc::sock_fprog {
         len: filter
             .len()
@@ -245,7 +259,8 @@ fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter], landlock_flags: u32) 
             .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?,
         filter: filter.as_ptr().cast_mut(),
     };
-    // SAFETY: the scalar kernel arguments have their documented widths, and the filter slice stays live throughout.
+    // SAFETY: close_range takes three scalar arguments of their documented widths and only marks this child's own
+    // descriptors close-on-exec.
     unsafe {
         checked(libc::syscall(
             libc::SYS_close_range,
@@ -253,6 +268,11 @@ fn restrict(rules: &OwnedFd, filter: &[libc::sock_filter], landlock_flags: u32) 
             u32::MAX,
             CLOSE_RANGE_CLOEXEC,
         ))?;
+    }
+    // SAFETY: `restrict`'s own contract places this in the forked child before exec, and the sweep above has run.
+    unsafe { super::create_job_pipe(pipe)? };
+    // SAFETY: the scalar kernel arguments have their documented widths, and the filter slice stays live throughout.
+    unsafe {
         checked(libc::syscall(
             libc::SYS_prctl,
             libc::PR_SET_NO_NEW_PRIVS,

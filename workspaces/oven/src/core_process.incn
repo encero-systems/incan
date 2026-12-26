@@ -5,15 +5,17 @@ from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Error, Read
 from rust::std::os::unix::process import CommandExt
-from rust::std::process import Child, Command, ExitStatus, Stdio
+from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from std.io import BytesIO
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import open_stream
 from home_paths import home, release_directory
+from native_jobs import governed_jobs_ended, withhold_request_jobs
+from observation import trace
 from request_environment import issuing_executable, temporary_root
 from pub::incan_platform.children import (
-    ChildTerminal, OwnedChild, capture_contained, spawn_unmasked, terminal_from_status,
+    ChildTerminal, OwnedChild, capture_contained, capture_contained_with_jobs, spawn_unmasked, terminal_from_status,
 )
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
 from pub::incan_platform.error_text import io_result
@@ -53,16 +55,24 @@ pub model CompilerOutput:
 
 
 pub def capture_compiler(
-    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None,
+    mut command: BorrowedMut[Command], grant: Option[CompilerGrant] = None, jobs: Option[tuple[File, int]] = None,
 ) -> Result[CompilerOutput, Error]:
     """
     Start and capture a foreground compiler. Its typed terminal distinguishes an exit code from a signal.
 
     A governed request installs its complete grant before the compiler can run, and carries the enforcing
-    mechanism and the retained child's PID with its result.
+    mechanism and the retained child's PID with its result. With `jobs`, from `governed_jobs`, a governed compiler
+    is handed that share of the request's pool through a private job pipe; the counts are traced, never recorded
+    with the result. The pipe needs no entry in the grant: it is a channel Oven hands the process at start, which the
+    containment model allows, and it comes only from this request's own pool. A governed command never keeps the
+    pool's path, whatever it was given before; a share given for an uncontained start is released unused.
     """
     if let Some(selected) = grant:
-        pid, output, denied = capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)?
+        withhold_request_jobs(command)
+        started = match jobs:
+            Some(taken) => capture_with_jobs(command, selected, taken)
+            None => capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)
+        pid, output, denied = started?
         mut mechanism = "Landlock/seccomp"
         if OS == "macos":
             mechanism = "sandbox-exec"
@@ -72,10 +82,33 @@ pub def capture_compiler(
             stderr=output.stderr,
             containment=Some(CompilerContainment(pid=int(pid), mechanism=mechanism, grant=selected, denied_reads=denied)),
         ))
+    if let Some(_) = jobs:
+        governed_jobs_ended()
     output = command.output()?
     return Ok(
         CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
     )
+
+
+def capture_with_jobs(
+    mut command: BorrowedMut[Command], grant: CompilerGrant, jobs: tuple[File, int],
+) -> Result[tuple[u32, Output, list[str]], Error]:
+    """
+    Start a governed compiler with its share of the request's jobs and trace what it ran with. Jobs the pool could not
+    take back are traced beside a compile whose own result stands.
+    """
+    pool, share = jobs
+    most: u32 = min([max([0, share]), 512]).wrapping_resize()
+    started = capture_contained_with_jobs(
+        command, grant.read, grant.directories, grant.write, grant.execute, pool, most,
+    )
+    governed_jobs_ended()
+    pid, output, denied, ran, lost, reason = started?
+    # The share it got: an emptier pool than its share hands it fewer tokens.
+    trace(f"native job pipe: pid={pid} share={ran - 1} offered={share} jobs={ran} lost={lost}")
+    if lost > 0:
+        trace(f"native job pool: {reason}")
+    return Ok((pid, output, denied))
 
 
 pub class Process:
@@ -217,8 +250,11 @@ pub def service_inputs(compiler: bool = false) -> Result[dict[str, str], str]:
         "INCAN_WORKER_RETENTION_BYTES", "INCAN_WORKER_FOOTPRINT_BOUND", "INCAN_WORKER_RELEASE_BOUND_MILLIS",
     ]
     if not compiler:
-        # The coordinator reserves its working budget at launch. The crash matrix arms the internal roles before work.
-        names.extend(["INCAN_WORKING_MEMORY_BYTES", "INCAN_ENGINE_INTERNAL_FAULT"])
+        # The coordinator reserves its working budget and reads how long a settlement may stay idle at launch. The
+        # crash matrix arms the internal roles before work.
+        names.extend(
+            ["INCAN_WORKING_MEMORY_BYTES", "INCAN_ENGINE_SETTLEMENT_IDLE_MILLIS", "INCAN_ENGINE_INTERNAL_FAULT"],
+        )
     for name in names:
         match launch_variable(name):
             Ok(value) => selected[name] = launch_value(name, str(value))?

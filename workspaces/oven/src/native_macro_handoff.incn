@@ -31,6 +31,7 @@ from native_carriers import admit_carriers, driver_identity_reads, native_sdk
 from native_link_admission import link_object_mirror, publish_link_objects, stage_link_objects, withdraw_link_objects
 from native_macro_session import MacroSession
 from native_products import publish_native_product, publish_native_report, verify_native_product
+from native_jobs import withhold_request_jobs
 from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
@@ -330,7 +331,7 @@ model GrantInputs:
 
 
 model WorkerSlot:
-    """Retain at most one idle native child in a serial Oven settlement."""
+    """Retain at most one native child between the handoffs of one request in a serial Oven settlement."""
 
     worker: Option[Worker] = None
     inputs: GrantInputs = GrantInputs()
@@ -394,17 +395,17 @@ model WorkerSlot:
         retire_worker(worker)
 
     def retire(mut self) -> None:
-        """Withdraw this settlement's retained child and scratch before it exits."""
+        """Withdraw the retained child and its scratch when the request that started it ends."""
         if let Some(worker) = take(self.worker):
+            trace(f"native macro compiler retired: pid={worker.pid} request ended")
             retire_worker(worker)
-        self.inputs = GrantInputs()
 
 
 static WORKER: WorkerSlot = WorkerSlot()
 
 
 pub def retire_native_macro_worker() -> None:
-    """Reap the serial native compiler pool before its settlement closes."""
+    """Reap the request's native compiler, if it started one, as the request ends."""
     WORKER.retire()
 
 
@@ -742,11 +743,16 @@ def start_exchange(parent: Path) -> Result[tuple[TemporaryDirectory, Option[File
     return Ok((temporary, Some(guard)))
 
 
-def start_pipe(
+pub def start_pipe(
     mut command: BorrowedMut[Command], grant: CompilerGrant, mode: MacroMode,
 ) -> Result[tuple[int, Arc[Mutex[Option[CompilerPipe]]]], str]:
-    """Move the native child into the same owned, shared slot used by Oven's other process handles."""
+    """
+    Move the native child into the same owned, shared slot used by Oven's other process handles. A governed compiler
+    runs its own job only and never reaches the request's pool: it lives across the compiles it serves, and its job
+    pipe is fixed at its start, so any tokens it took would stay out of the pool while it sits idle.
+    """
     if mode == MacroMode.Governed:
+        withhold_request_jobs(command)
         compiler = CompilerPipe.governed(command, grant.read, grant.directories, grant.write, grant.execute).map_err(
             (error) => str(error),
         )?
