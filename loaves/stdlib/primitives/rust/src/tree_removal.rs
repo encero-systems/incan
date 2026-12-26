@@ -138,4 +138,18 @@ mod tests {
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
         Ok(())
     }
+
+    /// What an earlier removal left aside goes with a later one, also where that spells the folder in other case.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_left_aside_goes_with_a_later_call() -> TestResult {
+        let directory = tempdir()?;
+        for name in ["Tree", ".Tree.old-1-0", ".Tree.old-kept"] {
+            tree(&directory.path().join(name))?;
+        }
+        remove_tree_when_free(&directory.path().join("tREE"))?;
+        assert_eq!(entries(directory.path())?, 1);
+        assert!(directory.path().join(".Tree.old-kept").exists());
+        Ok(())
+    }
 }

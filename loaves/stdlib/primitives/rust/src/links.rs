@@ -4,8 +4,10 @@
 //! name for an existing folder makes a junction there. A junction holds an absolute path on a disk of this computer:
 //! moving the folder breaks it, and a network folder cannot be its target.
 
+use crate::environment_names::same_environment_name;
 use crate::file_status::FileStatus;
 use crate::path_spelling::check_new_name;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 
@@ -53,6 +55,12 @@ pub fn remove_hard_link<L: AsRef<Path>, O: AsRef<Path>>(link: L, original: O) ->
     std::fs::remove_file(link)
 }
 
+/// Whether Windows takes `left` and `right` for one file name: they differ at most in case, by the system's own table.
+/// Unicode's rules would also join names that Windows keeps apart, such as `k` and the Kelvin sign.
+fn same_file_name(left: &OsStr, right: &OsStr) -> bool {
+    same_environment_name(&left.to_string_lossy(), &right.to_string_lossy())
+}
+
 /// Whether two paths of one file are the same directory entry: the same folder, and the same name in it. On Windows
 /// names that differ only in case are taken as the same entry, the answer that removes nothing. A Windows file can also
 /// have a short name, such as `ORIGIN~1.TXT`, in the same entry; the resolved path has the long one.
@@ -67,9 +75,7 @@ fn same_name(left: &Path, right: &Path) -> io::Result<bool> {
     let (left, right) = (resolved(left)?, resolved(right)?);
     let names = (left.file_name(), right.file_name());
     let same = match names {
-        (Some(left), Some(right)) if cfg!(windows) => {
-            left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
-        }
+        (Some(left), Some(right)) if cfg!(windows) => same_file_name(left, right),
         (left, right) => left == right,
     };
     let (Some(left), Some(right)) = (left.parent(), right.parent()) else {
@@ -484,6 +490,21 @@ mod tests {
         let error = remove_junction(&mount).err().ok_or("removed a mounted volume")?;
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(fs::symlink_metadata(&mount).is_ok());
+        Ok(())
+    }
+
+    /// Two names that differ in the way Windows itself compares names are two names, also where Unicode has one small
+    /// letter for both: the Kelvin sign and `k`.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_is_compared_as_the_host_compares_it() -> TestResult {
+        let directory = tempdir()?;
+        let (original, link) = (directory.path().join("k"), directory.path().join("\u{212a}"));
+        fs::write(&original, "x")?;
+        create_hard_link(&original, &link)?;
+        remove_hard_link(&link, &original)?;
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+        assert_eq!(fs::read(&original)?, b"x");
         Ok(())
     }
 }

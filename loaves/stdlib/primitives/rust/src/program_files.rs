@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 ///
 /// The old program runs to its end from its new name. Each call first deletes the old files of this program that are
 /// free; one that still runs, or that belongs to another process that still runs, stays for a later call. To find them,
-/// each call on Windows lists the folder of `destination`.
+/// each call on Windows lists the folder of `destination`. A name of more than about 230 characters leaves no room for
+/// that ending, so such a program is replaced only while it does not run and is not read-only.
 ///
 /// 1. A failure of the first rename for any other reason is returned as it is, and so is a refusal when `destination`
 ///    is not a regular file or cannot be renamed. Nothing has changed then.
@@ -58,6 +59,7 @@ mod host {
 pub(crate) mod host {
     //! Move the old file aside where Windows refuses to replace it.
 
+    use crate::environment_names::environment_name_key;
     use crate::file_status::FileStatus;
     use std::ffi::{OsStr, OsString, c_void};
     use std::fs;
@@ -260,12 +262,14 @@ pub(crate) mod host {
         let (Ok(prefix), Ok(entries)) = (old_prefix(path), fs::read_dir(folder(path))) else {
             return Vec::new();
         };
+        // Windows compares names without case, so an old file is found under every spelling of its program.
+        let key = |name: &OsStr| environment_name_key(&name.to_string_lossy());
+        let prefix = key(&prefix);
         entries
             .flatten()
             .filter_map(|entry| {
-                let name = entry.file_name();
-                let rest = name.as_encoded_bytes().strip_prefix(prefix.as_encoded_bytes())?;
-                let (process, number) = std::str::from_utf8(rest).ok()?.split_once('-')?;
+                let name = key(&entry.file_name());
+                let (process, number) = name.strip_prefix(&prefix)?.split_once('-')?;
                 number.parse::<u32>().ok()?;
                 Some((entry.path(), process.parse().ok()?))
             })
@@ -427,5 +431,24 @@ mod tests {
         ] {
             assert_eq!(startable_program(Path::new(&kept)).as_os_str(), kept.as_str(), "{kept}");
         }
+    }
+
+    /// The old file of a program goes with the next call, also where that spells the program with other letter case,
+    /// which names the same program on Windows; what belongs to another name stays.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_file_goes_whatever_the_case_of_the_name() -> TestResult {
+        let directory = tempdir()?;
+        let at = |name: &str| directory.path().join(name);
+        let gone = format!(".Tool.exe.old-{}-7", std::process::id());
+        let other = format!(".Tool2.exe.old-{}-7", std::process::id());
+        for name in ["Tool.exe", &gone, &other] {
+            fs::write(at(name), "old")?;
+        }
+        fs::write(at("staged"), "new")?;
+        replace_running_program(&at("staged"), &at("tOOL.EXE"))?;
+        assert!(!at(&gone).exists() && at(&other).exists());
+        assert_eq!(fs::read(at("Tool.exe"))?, b"new");
+        Ok(())
     }
 }

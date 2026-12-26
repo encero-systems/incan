@@ -13,7 +13,7 @@ pub fn same_environment_name(a: &str, b: &str) -> bool {
 /// Unix returns the name unchanged. Windows replaces each UTF-16 unit by its uppercase in the system's own table,
 /// which is what the lookup compares. The table maps one unit to one unit in every language: `é` and `É` are one name,
 /// `ß` and `SS` are two, and characters beyond the first 65,536 have no case. It is for comparing only: the program
-/// sets and reads a variable by its own spelling.
+/// sets and reads a variable by its own spelling. Windows compares file names by the same table.
 pub fn environment_name_key(name: &str) -> String {
     #[cfg(not(windows))]
     {
