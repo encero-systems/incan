@@ -236,8 +236,20 @@ impl Builder<'_> {
                     span: value.span,
                     reason: "classified move has no checked source place".into(),
                 })?;
-                self.constrained.insert(path.place.root);
-                self.expression(value, incoming, true)?
+                // An inferred transfer of a plain value is the program's last use of its name; a live loan of the
+                // value at the transfer turns it into a copy (`flow::copied_transfers`).
+                let copyable = self
+                    .checker
+                    .type_info
+                    .expr_type(value.span)
+                    .is_some_and(|ty| self.plain_whole_value(&path, ty));
+                self.constrained.insert(path.place.root.clone());
+                let first = self.graph.nodes.len();
+                let outgoing = self.expression(value, incoming, true)?;
+                if copyable {
+                    self.record_copyable_transfer(&path.place, first);
+                }
+                outgoing
             }
             ValueUseKind::CallResult => {
                 let call_span = plan.call_result.ok_or(Unavailable {

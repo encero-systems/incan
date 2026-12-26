@@ -607,6 +607,12 @@ impl SourceAccesses<'_, '_> {
                     self.expression(awaited, consume)?;
                 }
             }
+            // `yield` hands its value to the reader, as the source flow evaluates it: the value is consumed.
+            Expr::Yield(value) => {
+                if let Some(value) = value {
+                    self.expression(value, true)?;
+                }
+            }
             _ => return Err("source access coverage requires the supported expression profile"),
         }
         Ok(())

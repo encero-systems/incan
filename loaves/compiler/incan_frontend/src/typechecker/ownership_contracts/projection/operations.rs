@@ -341,10 +341,25 @@ impl CheckedInputBody<'_> {
             // A bound closure's body runs in its own frame when the closure is called; building it reads or borrows
             // only its captures, which its retained closure record covers.
             Expr::Closure(..) if self.graph.closures.contains_key(&expression.span) => {}
+            // Building a local partial evaluates its receiver and its presets; a call through it is the operation.
+            Expr::Partial(partial) => {
+                if let Expr::Field(receiver, _) = &partial.target.node {
+                    self.visit_operation_expression(receiver, parameters, execution, seen)?;
+                }
+                for argument in &partial.args {
+                    self.visit_operation_expression(&argument.value, parameters, execution, seen)?;
+                }
+            }
             // `await` suspends on its call; the call is the operation.
             Expr::Surface(surface) if super::super::builtins::awaited(surface).is_some() => {
                 if let Some(awaited) = super::super::builtins::awaited(surface) {
                     self.visit_operation_expression(awaited, parameters, execution, seen)?;
+                }
+            }
+            // `yield` hands its value to the reader as `return` hands it to the caller; evaluating it is the operation.
+            Expr::Yield(value) => {
+                if let Some(value) = value {
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
             }
             _ => return Err("operation coverage requires an admitted expression"),

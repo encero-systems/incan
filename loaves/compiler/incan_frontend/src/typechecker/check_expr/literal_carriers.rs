@@ -38,12 +38,14 @@ impl TypeChecker {
         let Some(mut checked) = self.type_info.expr_type(value.span).cloned() else {
             return;
         };
-        if !self.types_compatible(&checked, settled) {
-            return;
-        }
         Self::refine_empty_collection_member(&mut checked, settled, &value.node);
         let uninhabited = empty_collection || self.observation_holes_are_uninhabited(value);
         fill_open_result_parts(&mut checked, settled, uninhabited);
+        // Compared after the fill: filling a hole keeps compatibility, and an open `None` filled as the unit value
+        // (`Ok(None)` settled as a `Result[None, E]`) becomes compatible only then.
+        if !self.types_compatible(&checked, settled) {
+            return;
+        }
         if self.type_info.expr_type(value.span) != Some(&checked) {
             self.retain_body_ir_value_type(value.span, checked.clone());
             self.record_expr_type(value.span, checked.clone());

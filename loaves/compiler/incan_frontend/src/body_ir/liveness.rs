@@ -55,6 +55,8 @@ struct Liveness<'a> {
     cursor_payloads: &'a HashSet<bir::LocalId>,
     /// Evaluated indexed aliases retain their physical roots while their reference locals are in use.
     indexed_alias_sources: &'a HashMap<bir::LocalId, bir::Place>,
+    /// The owners each loan holder may read in place, which stay in use while a value carrying the holder is live.
+    held_owners: &'a super::loan_holders::HeldOwners,
     /// Checked call inputs that may supply an independent value if a later phase settles an owning slot.
     facts: &'a TypeCheckInfo,
     /// Enclosing loops of the statement being visited, innermost last.
@@ -94,6 +96,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if owners.is_empty() {
             return;
         }
+        let held_owners = super::loan_holders::held_owners(statements, &owners, &self.locals);
         let mut liveness = Liveness {
             owners: &owners,
             owned_captures: Live::new(),
@@ -103,6 +106,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             unobservable_clones: &self.unobservable_clone_calls,
             cursor_payloads: &cursor_payloads,
             indexed_alias_sources: &self.indexed_alias_sources,
+            held_owners: &held_owners,
             facts: self.type_info,
             loops: Vec::new(),
             loop_transfers: HashMap::new(),
@@ -265,6 +269,7 @@ impl Liveness<'_> {
             unobservable_clones: self.unobservable_clones,
             cursor_payloads: self.cursor_payloads,
             indexed_alias_sources: self.indexed_alias_sources,
+            held_owners: self.held_owners,
             facts: self.facts,
             loops: Vec::new(),
             loop_transfers: HashMap::new(),
@@ -294,7 +299,8 @@ impl Liveness<'_> {
         let Some(owner) = read.place.local_id() else {
             return;
         };
-        if !live.contains(&owner) && self.transfers_owner(owner, &read.place) {
+        if !live.contains(&owner) && !self.read_by_live_holder(owner, live) && self.transfers_owner(owner, &read.place)
+        {
             statement.kind = bir::StatementKind::Assign {
                 place: destination.clone(),
                 rvalue: bir::Rvalue::Use(bir::Operand::place(read.place.clone(), bir::OwnershipFact::Move, true)),
@@ -546,6 +552,7 @@ impl Liveness<'_> {
             && read.fact == bir::OwnershipFact::Clone
             && !live.contains(&local)
             && !lent.contains(&local)
+            && !self.read_by_live_holder(local, live)
             && self.apply
             && (self.transfers_owner(local, &read.place)
                 || self.transfers_field(local, &read.place)
@@ -555,6 +562,15 @@ impl Liveness<'_> {
             read.last_use = true;
         }
         self.read_place(&read.place, live);
+    }
+
+    /// Whether a live value carries a loan holder that may still read `owner` in place: a generator or iterator, a
+    /// partial or closure that borrows it, or a reference to it. Moving the owner there would leave the holder
+    /// reading storage that moved away, so the read keeps its copy. A holder's own construction writes the holder
+    /// first, so the read that builds it at the owner's last use still transfers.
+    fn read_by_live_holder(&self, owner: bir::LocalId, live: &Live) -> bool {
+        live.iter()
+            .any(|carrier| self.held_owners.get(carrier).is_some_and(|read| read.contains(&owner)))
     }
 
     /// Keep a retained indexed alias's owner live without evaluating its original index again.

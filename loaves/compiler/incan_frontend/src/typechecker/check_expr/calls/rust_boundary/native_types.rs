@@ -3,7 +3,8 @@
 use super::{
     CollectionTypeId, Expr, HashMap, ResolvedType, RustFunctionSig, RustItemKind, Span, Spanned, ToTokens, TypeChecker,
 };
-use crate::symbols::source_nominal_argument;
+use crate::resolved_type_subst::map_resolved_type_leaves;
+use crate::symbols::{render_rust_signature_argument, source_nominal_argument};
 use incan_lang::lang::types::collections;
 use incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX;
 
@@ -38,7 +39,8 @@ impl TypeChecker {
     /// native substitution. Rendering an inferred source model to a Rust display must not turn it into a foreign
     /// item; native references and collection views keep the source projection already selected for this call.
     /// An applied Rust owner keeps checked source arguments when its display names that same owner. A separately
-    /// selected source alias keeps its own path.
+    /// selected source alias keeps its own path. A rendered display spells a stored Callable as a function pointer, so
+    /// a result that holds one keeps the native structure, whose binders carry the argument's own Callable storage.
     pub(in crate::typechecker::check_expr) fn rust_source_result_type(
         &self,
         native: &ResolvedType,
@@ -46,6 +48,12 @@ impl TypeChecker {
     ) -> ResolvedType {
         match (native, source) {
             (ResolvedType::Named(_) | ResolvedType::TypeVar(_), _) => native.clone(),
+            (_, ResolvedType::Function(..))
+                if native.stored_callable_signature().is_some()
+                    && render_rust_signature_argument(native) == render_rust_signature_argument(source) =>
+            {
+                native.clone()
+            }
             (ResolvedType::Generic(base, arguments), ResolvedType::RustPath(display))
                 if base == "[]"
                     || self.lookup_semantic_type_info(base).is_some()
@@ -61,7 +69,7 @@ impl TypeChecker {
                                 name.starts_with(NOMINAL_CARRIER_KEY_PREFIX)
                                     || self.public_library_type_identities.contains_key(name)
                                     || self.transitive_pub_types.contains_key(name)
-                            })
+                            }) || holds_stored_callable(argument)
                         })) =>
             {
                 native.clone()
@@ -399,4 +407,16 @@ fn native_borrowed_carrier_payload_type(ty: ResolvedType) -> ResolvedType {
         ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => native_borrowed_carrier_payload_type(*inner),
         other => native_borrowed_surface_type(other),
     }
+}
+
+/// Whether a native type stores a Callable at any position, which a rendered Rust display cannot spell.
+fn holds_stored_callable(ty: &ResolvedType) -> bool {
+    let found = std::cell::Cell::new(false);
+    map_resolved_type_leaves(ty, &|leaf| {
+        if leaf.stored_callable_signature().is_some() {
+            found.set(true);
+        }
+        None
+    });
+    found.get()
 }

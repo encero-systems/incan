@@ -214,6 +214,7 @@ pub fn lower_local_assignment(
 }
 
 /// Keep callable moves and nominal or tuple materialization under the same checked store site.
+/// A call-once callable, such as a partial with an `Owned[T]` preset, keeps its presence inputs as a reusable one does.
 fn lower_local_assignment_at(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -307,6 +308,9 @@ fn lower_local_assignment_at(
                         assign_callable(builder, target, callable, pointer_storage, span)
                     }
                     PlanType::ClosureOnce(signature) | PlanType::BorrowingClosureOnce(signature) => {
+                        // A call-once partial keeps its presence inputs in the binding, as a reusable one does.
+                        let source = PlanType::ClosureOnce(signature.clone());
+                        crate::partial_callables::retain_local_presence(builder, &target, &source)?;
                         move_closure(builder, target, callable, signature, true, span, false)
                     }
                     _ => {

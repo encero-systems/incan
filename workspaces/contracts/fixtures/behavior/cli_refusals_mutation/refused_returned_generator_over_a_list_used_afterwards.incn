@@ -1,0 +1,16 @@
+# behavior: a generator that reads a local list in place cannot be returned when the list is used after the generator is built: the list ends when the function returns, and the released dev.16 toolchain accepted this program and read freed memory
+# expect-diagnostic: INCAN-T0001
+
+def build() -> Generator[str]:
+    inner = ["first-item-of-a-long-string", "second-item-of-a-long-string"]
+    g = (y for y in inner)
+    println(len(inner))
+    return g
+
+
+def main() -> None:
+    g = build()
+    mut junk: list[str] = []
+    for i in range(50):
+        junk.append(f"junk-{i}-overwriting-the-freed-buffer")
+    println(g.collect())

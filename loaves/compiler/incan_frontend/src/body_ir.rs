@@ -592,6 +592,7 @@ mod class_inheritance;
 pub use class_inheritance::{retained_receiver_argument_call, visit_receiver_argument_calls};
 mod literals;
 mod liveness;
+mod loan_holders;
 mod nominal_carriers;
 
 mod calls;

@@ -360,6 +360,50 @@ impl Builder<'_> {
         self.checker.input_copy_value(ty)
     }
 
+    /// Whether a transfer of `path` takes a plain value the program may copy instead: a whole local or parameter
+    /// read directly, of a type the compiler can copy, with no ownership written on its declaration. A transfer of
+    /// such a value while a partial, view or reader still reads it copies it field by field instead, as a later use
+    /// of its name would (derives_and_traits.md). An explicit `Owned`, `Borrowed` or `BorrowedMut` declaration is a
+    /// contract the compiler never repairs with a copy.
+    pub(super) fn plain_whole_value(&self, path: &Path, ty: &ResolvedType) -> bool {
+        let Root::Binding(identity) = &path.place.root else {
+            return false;
+        };
+        path.through.is_none()
+            && path.place.projection.is_empty()
+            && matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
+            )
+            && !self.declared_constrained_inputs.contains(&path.place.root)
+            && !self.graph.owned_locals.contains_key(identity)
+            && !self.aliases.contains_key(identity)
+            && !self
+                .checker
+                .type_info
+                .protocols
+                .explicit_local_modes
+                .contains_key(identity)
+            && !self.checker.type_holds_borrow(ty)
+            && !self.checker.type_holds_native_loan(ty)
+            && self.source_can_copy(ty)
+    }
+
+    /// Record each move of `place` emitted since node `first` as a transfer that a live loan of the place turns into
+    /// a copy (`flow::copied_transfers`).
+    pub(super) fn record_copyable_transfer(&mut self, place: &super::Place, first: usize) {
+        for node in first..self.graph.nodes.len() {
+            if matches!(&self.graph.nodes[node].event, Event::Access {
+                place: moved,
+                access: super::Access::Move,
+                through: None,
+            } if moved == place)
+            {
+                self.graph.copyable_moves.insert(node);
+            }
+        }
+    }
+
     /// A statement `if` evaluates each condition on the path where the previous ones were false, and its branches,
     /// including an absent `else`, join after it. Each branch starts from the carriers as that path left them.
     pub(super) fn if_statement(&mut self, branch: &IfStmt, incoming: Vec<usize>) -> Result<Vec<usize>, Unavailable> {

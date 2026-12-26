@@ -1,0 +1,12 @@
+# behavior: a plain list parameter is the function's own, so a generator over it cannot be returned when the parameter is used after the generator is built
+# expect-diagnostic: INCAN-T0001
+
+def build(inner: list[int]) -> Generator[int]:
+    g = (y for y in inner)
+    println(len(inner))
+    return g
+
+
+def main() -> None:
+    held = [1, 2]
+    println(build(held).collect())

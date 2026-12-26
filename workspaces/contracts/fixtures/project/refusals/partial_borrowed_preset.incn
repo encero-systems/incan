@@ -1,19 +1,17 @@
-# behavior: A local partial refuses a preset of a borrowed parameter and names the closure that lends the value instead
+# behavior: A local partial borrows a place preset of a borrowed parameter, so a returned partial that would outlive the place is refused and names the copy the partial could own instead
 # cli-commands:
 #   check src/main.incn
 # expect-exit: 1
 # expect-stderr-contains:
-#   A partial cannot preset the borrowed parameter `value` of type 'Borrowed[Int]'
-#   Write a closure that passes the borrow instead, for example `() => read_partial_loan(value=value)`.
-#   --> <project>/src/main.incn:18:44
+#   This partial borrows `name` and outlives it
+#   Preset a copy the partial owns, `name=name.clone()`, or take the value as `Owned[...]`
 
 
-def read_partial_loan(value: Borrowed[int]) -> int:
+def label(name: Borrowed[str], width: int) -> int:
     """Read an explicitly borrowed input."""
-    return int(value)
+    return len(name) + width
 
 
-def invoke_loan_partial(value: Borrowed[int]) -> int:
-    """A preset is held by the partial; a borrowed input has no preset layout."""
-    held = partial read_partial_loan(value=value)
-    return held()
+def held_label(name: Borrowed[str]) -> Callable[(int) -> int]:
+    """The returned partial would borrow `name` past this call."""
+    return partial label(name=name)

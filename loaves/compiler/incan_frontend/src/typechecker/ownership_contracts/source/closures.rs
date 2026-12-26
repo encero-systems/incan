@@ -1,6 +1,7 @@
 //! Closures bound to a local of an explicit body. Construction copies scalar captures, lends read-only storage,
 //! and transfers captures the invocation takes by ownership. A capture through an alias reborrows the original
-//! loan. A call uses the retained loans and transfers a consuming environment exactly once.
+//! loan. A call uses the retained loans and transfers a consuming environment exactly once. A local partial holds
+//! the loans and transfers its checked presets select (`PresetHold`), as a bound method holds its receiver's loan.
 
 use super::super::flow::{ClosureCaptures, InputEvaluation, InvocationArgument};
 use super::retained_results::RetainedResult;
@@ -48,7 +49,12 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
-        let method_receiver = self.bound_method_value(closure);
+        // A bound closure or partial is a loan holder without a written contract (`flow::copied_transfers`).
+        self.graph
+            .copy_holder_loans
+            .extend(captured.loans.iter().map(|(_, loan)| *loan));
+        // A bound method and a local partial keep their loans as a stored dependency of the local.
+        let method_receiver = self.bound_method_value(closure) || matches!(closure.node, Expr::Partial(_));
         if self.static_effects.is_some() && !method_receiver {
             self.root(&local, closure.span)?;
             self.graph
@@ -59,8 +65,11 @@ impl Builder<'_> {
             // A bound receiver is a stored dependency. Lexical closure records would require an exclusive
             // capture to be a reborrow of a previously declared local alias.
             self.root(&local, closure.span)?;
-            let loans = captured.loans.iter().map(|(_, loan)| *loan).collect();
-            self.graph.dependent_locals.insert(local.clone(), loans);
+            let loans = captured.loans.iter().map(|(_, loan)| *loan).collect::<Vec<_>>();
+            // A partial that holds only values of its own has no loan to keep.
+            if !loans.is_empty() {
+                self.graph.dependent_locals.insert(local.clone(), loans);
+            }
         } else {
             let record = ClosureCaptures {
                 local: Some(local.clone()),
@@ -190,6 +199,9 @@ impl Builder<'_> {
     ) -> Result<EvaluatedCaptures, Unavailable> {
         if self.bound_method_value(closure) {
             return self.evaluate_method_capture(closure, incoming);
+        }
+        if let Expr::Partial(partial) = &closure.node {
+            return self.evaluate_partial_presets(partial, closure.span, incoming);
         }
         let refuse = |reason: &str| Unavailable {
             span: closure.span,
@@ -432,6 +444,105 @@ impl Builder<'_> {
             snapshot_candidates: Vec::new(),
             consumes_environment: false,
         })
+    }
+
+    /// Evaluate a local partial's receiver and presets in source order. A lent place is borrowed through the
+    /// partial's last use, shared or exclusive as its hold says; a kept place is moved in, so a later use of it is a
+    /// use after a move; every other preset is an ordinary value read or a fresh value the partial owns.
+    fn evaluate_partial_presets(
+        &mut self,
+        partial: &crate::ast::PartialExpr,
+        span: Span,
+        incoming: Vec<usize>,
+    ) -> Result<EvaluatedCaptures, Unavailable> {
+        use crate::typechecker::type_info::PresetHold;
+
+        let mut captured = EvaluatedCaptures {
+            incoming,
+            identities: Vec::new(),
+            borrowed: Vec::new(),
+            loans: Vec::new(),
+            reads: Vec::new(),
+            snapshot_candidates: Vec::new(),
+            consumes_environment: false,
+        };
+        let receiver = match &partial.target.node {
+            Expr::Field(receiver, _) => Some(receiver.as_ref()),
+            _ => None,
+        };
+        let values = receiver.into_iter().chain(partial.args.iter().map(|arg| &arg.value));
+        for value in values {
+            let hold = self
+                .checker
+                .type_info
+                .expressions
+                .local_partial_presets
+                .get(&value.span)
+                .copied();
+            let incoming = std::mem::take(&mut captured.incoming);
+            captured.incoming = match hold {
+                Some(hold) if hold.lends() => {
+                    let exclusive = hold == PresetHold::LentExclusive;
+                    self.lend_partial_preset(value, exclusive, span, incoming, &mut captured)?
+                }
+                Some(_) => match self.optional_place(value)? {
+                    Some(source) => {
+                        let incoming = self.evaluate_place(value, incoming)?;
+                        self.constrained.insert(source.place.root.clone());
+                        let moved = Event::Access {
+                            place: source.place,
+                            access: Access::Move,
+                            through: source.through,
+                        };
+                        self.event(incoming, moved, value.span)
+                    }
+                    None => self.expression(value, incoming, true)?,
+                },
+                None => self.expression(value, incoming, false)?,
+            };
+        }
+        Ok(captured)
+    }
+
+    /// Whether a local partial borrows its receiver or one of its presets.
+    pub(super) fn partial_lends(&self, partial: &crate::ast::PartialExpr) -> bool {
+        let presets = &self.checker.type_info.expressions.local_partial_presets;
+        let receiver = match &partial.target.node {
+            Expr::Field(receiver, _) => Some(receiver.span),
+            _ => None,
+        };
+        receiver
+            .into_iter()
+            .chain(partial.args.iter().map(|arg| arg.value.span))
+            .any(|span| presets.get(&span).is_some_and(|hold| hold.lends()))
+    }
+
+    /// Borrow one preset's place for the partial and keep the loan as the partial's dependency.
+    fn lend_partial_preset(
+        &mut self,
+        value: &Spanned<Expr>,
+        exclusive: bool,
+        span: Span,
+        incoming: Vec<usize>,
+        captured: &mut EvaluatedCaptures,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let source = self.place(value)?;
+        let Root::Binding(identity) = &source.place.root else {
+            return Err(Unavailable {
+                span: value.span,
+                reason: "a partial preset needs a checked local place".into(),
+            });
+        };
+        let identity = identity.clone();
+        let incoming = self.evaluate_place(value, incoming)?;
+        let loan = self.call_loan(source.clone(), exclusive, exclusive, span);
+        captured.identities.push(identity.clone());
+        captured.borrowed.push(Path {
+            place: source.place,
+            through: Some(loan),
+        });
+        captured.loans.push((identity, loan));
+        Ok(self.event(incoming, Event::Borrow(loan), span))
     }
 
     /// The closure local an expression names, if it names one: a callee, or an argument passed on.

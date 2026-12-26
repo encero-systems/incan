@@ -235,7 +235,8 @@ impl TypeChecker {
     /// # Returns
     ///
     /// The selected owner's return template stays open until argument and bound inference have settled. In a call
-    /// followed by `?`, context may supply an open error channel that an argument's trait adoption later closes.
+    /// followed by `?`, context may supply an open error channel that an argument's trait adoption later closes. A
+    /// call written as a statement settles a method type parameter no parameter names to `None`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::typechecker::check_expr) fn check_generic_method_call(
         &mut self,
@@ -302,6 +303,7 @@ impl TypeChecker {
         self.infer_type_param_bindings_from_source_bounds(&method_info.type_param_bound_details, &mut type_bindings);
         let arguments = Self::arguments_with_parameter_types(&params, args);
         self.unify_argument_type_bindings(&method_info.type_params, &arguments, &mut type_bindings);
+        self.settle_discarded_result_type_params(&method_info.type_params, &params, &mut type_bindings, call_site_span);
         let mut instantiation =
             self.bindings_closed_by_literal_arguments(&method_info.type_params, &params, args, &type_bindings);
         if self.errors.len() == errors_before_call {

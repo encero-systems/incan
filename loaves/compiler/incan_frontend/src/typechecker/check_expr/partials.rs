@@ -106,11 +106,11 @@ impl TypeChecker {
         let mut inferred = HashMap::new();
         for arg in &partial.args {
             let expected = param_named(arg.name.as_str())
-                .map(|param| substitute_resolved_type(&param.ty, &bindings))
+                .map(|param| substitute_resolved_type(self.preset_value_type(&param.ty), &bindings))
                 .filter(|expected| calls::first_open_type_param(expected, &type_params).is_none());
             let actual = self.check_expr_with_expected(&arg.value, expected.as_ref());
             if let Some(param) = param_named(arg.name.as_str()) {
-                self.infer_type_param_bindings(&param.ty, &actual, &mut inferred);
+                self.infer_type_param_bindings(self.preset_value_type(&param.ty), &actual, &mut inferred);
             }
             preset_types.push(actual);
         }
@@ -132,11 +132,33 @@ impl TypeChecker {
         };
 
         self.validate_partial_presets(partial, &projected, &preset_types);
-        self.refuse_borrowed_presets(partial, &projected);
+        let presets_exclusive = self.record_partial_presets(partial, &projected);
+        let receiver_exclusive = self
+            .type_info
+            .expressions
+            .local_partial_presets
+            .get(&Self::partial_receiver_span(partial))
+            .is_some_and(|hold| *hold == crate::typechecker::type_info::PresetHold::LentExclusive);
 
         // A local partial retains its complete callable signature. Presets become defaulted, name-overrideable
         // slots; `is_partial_preset` preserves the separate positional rule that starts at the residual arguments.
-        ResolvedType::Function(Self::local_partial_params(projected, &partial.args), Box::new(ret))
+        let signature = ResolvedType::Function(Self::local_partial_params(projected, &partial.args), Box::new(ret));
+        // An exclusive loan makes the partial a callable that changes what it holds, as a bound `mut self` method is.
+        if presets_exclusive || receiver_exclusive {
+            return ResolvedType::Generic(
+                incan_semantics_core::MUTABLE_CALLABLE_STORAGE.to_owned(),
+                vec![signature],
+            );
+        }
+        signature
+    }
+
+    /// The span of a method-of-value partial's receiver, at which its hold is recorded; another target's own span.
+    pub(in crate::typechecker) fn partial_receiver_span(partial: &PartialExpr) -> Span {
+        match &partial.target.node {
+            Expr::Field(base, _) => base.span,
+            _ => partial.target.span,
+        }
     }
 
     /// Validate previously checked preset values against the final projected parameter types. This runs after
@@ -149,14 +171,25 @@ impl TypeChecker {
     ) {
         for (arg, actual) in partial.args.iter().zip(preset_types) {
             if let Some(param) = projected.iter().find(|param| param.name() == Some(arg.name.as_str()))
+                && !self.types_compatible(actual, self.preset_value_type(&param.ty))
                 && !self.types_compatible(actual, &param.ty)
             {
                 self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&param.ty),
+                    &self.diagnostic_type(self.preset_value_type(&param.ty)),
                     &self.diagnostic_type(&actual),
                     arg.value.span,
                 ));
             }
+        }
+    }
+
+    /// The type a preset's value has: the value type of a `Borrowed[T]`, `BorrowedMut[T]` or `Owned[T]` parameter, as
+    /// a direct call's argument has, and the parameter's own type otherwise. How the partial holds the value is the
+    /// parameter's input mode ([`Self::record_partial_presets`]).
+    pub(super) fn preset_value_type<'a>(&self, ty: &'a ResolvedType) -> &'a ResolvedType {
+        match ty {
+            ResolvedType::Ref(value) | ResolvedType::RefMut(value) => value,
+            _ => self.function_input_mode(ty).map_or(ty, |(_, value)| value),
         }
     }
 
@@ -275,12 +308,12 @@ impl TypeChecker {
     /// Return the callable type of a local partial's target that is a method of a value (`partial user.label(...)`),
     /// with the receiver's type substituted for `Self` and for the type's own type parameters (RFC 084).
     ///
-    /// The receiver is a place: a local, `self`, or a field of one. The partial evaluates it once, when it is built,
-    /// and holds its own copy, as a closure holds a local it captures, so a method that changes its receiver (`mut
-    /// self`) is refused: its change would reach only the copy. An overloaded method, which RFC 084 does not admit as a
-    /// target, and a generic method, whose type arguments nothing could fix, are refused too. Each refusal is reported
-    /// here and answers `Err`. Any other target answers `Ok(None)`, for the ordinary target rules. The method's
-    /// identity and its resolved name are recorded at the target for lowering, which calls it on the held receiver.
+    /// The receiver is a place: a local, `self`, or a field of one. The partial borrows it through its last call, as a
+    /// bound method value does: a `self` method shares it, and a `mut self` method borrows it exclusively, so its
+    /// changes reach the receiver. An overloaded method, which RFC 084 does not admit as a target, and a generic
+    /// method, whose type arguments nothing could fix, are refused. Each refusal is reported here and answers `Err`.
+    /// Any other target answers `Ok(None)`, for the ordinary target rules. The method's identity and its resolved
+    /// name are recorded at the target for lowering, which calls it on the held receiver.
     pub(super) fn partial_method_target_type(&mut self, target: &Spanned<Expr>) -> Result<Option<ResolvedType>, ()> {
         let Expr::Field(base, member) = &target.node else {
             return Ok(None);
@@ -308,10 +341,6 @@ impl TypeChecker {
             Some("it is overloaded, and a partial presets one callable")
         } else if !info.type_params.is_empty() {
             Some("it is generic, and nothing the partial writes fixes its type parameters")
-        } else if info.receiver == Some(Receiver::Mutable) {
-            Some(
-                "it takes 'mut self', and the partial holds its own copy of the receiver, so the change would not reach it",
-            )
         } else {
             None
         };
@@ -323,6 +352,7 @@ impl TypeChecker {
         if info.receiver.is_none() {
             return Ok(None);
         }
+        self.record_partial_receiver(base, matches!(info.receiver, Some(Receiver::Mutable)));
         let bindings = type_param_subst_map_call_site(&owner_parameters, &receiver_args);
         let method_ty = self.method_value_type(&receiver_ty, &bindings, &info);
         if let Some(identity) = info.identity {
@@ -599,39 +629,5 @@ impl TypeChecker {
         let constructor_ty = ResolvedType::Function(params, Box::new(return_type));
         self.record_expr_type(target.span, constructor_ty.clone());
         Some((constructor_ty, generic_target))
-    }
-}
-
-impl TypeChecker {
-    /// A preset is held in the partial's presence carrier, which has no layout for a borrowed input; a closure that
-    /// calls the target lends the value instead.
-    fn refuse_borrowed_presets(&mut self, partial: &PartialExpr, projected: &[CallableParam]) {
-        let target = match &partial.target.node {
-            Expr::Ident(name) => name.to_string(),
-            _ => "target".to_string(),
-        };
-        for arg in &partial.args {
-            let Some(param) = projected.iter().find(|param| param.name() == Some(arg.name.as_str())) else {
-                continue;
-            };
-            if !self.type_holds_borrow(&param.ty) && !self.type_holds_native_signature_loan(&param.ty) {
-                continue;
-            }
-            self.errors.push(
-                CompileError::type_error(
-                    format!(
-                        "A partial cannot preset the borrowed parameter `{}` of type '{}'",
-                        arg.name,
-                        self.diagnostic_type(&param.ty)
-                    ),
-                    arg.value.span,
-                )
-                .with_stable_code("INCAN-T0123")
-                .with_hint(format!(
-                    "Write a closure that passes the borrow instead, for example `() => {target}({}={})`.",
-                    arg.name, arg.name
-                )),
-            );
-        }
     }
 }

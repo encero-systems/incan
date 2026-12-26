@@ -96,7 +96,16 @@ pub(crate) fn named_default_suppliers(
 
 /// Read a named item or a frame parameter that still holds the exact statically selected item.
 fn argument_supplier<'a>(builder: &'a Builder, argument: &ArgumentElement) -> Option<(&'a ItemDefaultSource, usize)> {
-    let (source, signature) = match argument_storage(builder, argument)? {
+    let storage = argument_storage(builder, argument)?;
+    // A `mut` parameter holds its function pointer behind an exclusive loan; the selected item is the same.
+    let storage = match storage {
+        PlanType::ScalarMutRef(held) => match held.as_slice() {
+            [pointer @ PlanType::FunctionPointer(_)] => pointer,
+            _ => return None,
+        },
+        other => other,
+    };
+    let (source, signature) = match storage {
         PlanType::FunctionItem(item, signature) => (builder.item_defaults.get(item)?, signature),
         PlanType::FunctionPointer(signature) => {
             let Some(Operand::Place(read)) = argument.as_one() else {

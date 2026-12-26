@@ -730,6 +730,9 @@ fn has_open_part(ty: &ResolvedType) -> bool {
 /// The branches of a value-producing construct share one type the same way (see
 /// [`TypeChecker::unify_branch_value_types`]): `None` and `Some("a")` as two `match` arms are one `Option[str]`,
 /// whichever arm comes first.
+///
+/// An open `None` (an `Option` whose payload is unknown) where the same part of `observed` is `None`, the unit type,
+/// is that unit value: `Ok(None)` beside a `Result[None, str]` is a `Result[None, str]`.
 pub(in crate::typechecker) fn fill_open_result_parts(
     member: &mut ResolvedType,
     observed: &ResolvedType,
@@ -738,6 +741,14 @@ pub(in crate::typechecker) fn fill_open_result_parts(
     match (member, observed) {
         (ResolvedType::Unknown, ResolvedType::Unknown) => {}
         (member @ ResolvedType::Unknown, observed) if within_result => *member = observed.clone(),
+        (member, ResolvedType::Unit)
+            if within_result
+                && member
+                    .option_inner_type()
+                    .is_some_and(|inner| *inner == ResolvedType::Unknown) =>
+        {
+            *member = ResolvedType::Unit
+        }
         (ResolvedType::Generic(name, args), ResolvedType::Generic(observed_name, observed_args))
             if args.len() == observed_args.len()
                 && (name == observed_name

@@ -1,0 +1,10 @@
+# behavior: a local list a generator's later for clause reads cannot be assigned a new value while the generator is still used
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    outer = [10, 20]
+    mut inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    inner = [5]
+    println(g.collect())
+    println(len(inner))

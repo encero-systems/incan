@@ -22,6 +22,7 @@ pub(super) mod defaults;
 mod dictionary;
 pub(super) mod flow;
 mod iteration;
+mod lazy_exits;
 pub(super) mod lending;
 mod local_sources;
 pub(in crate::typechecker) mod loop_items;
@@ -164,9 +165,12 @@ impl TypeCheckInfo {
 }
 
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
-fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict) -> bool {
+fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict, facts: &TypeCheckInfo) -> bool {
     match conflict.kind {
-        flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) => true,
+        flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) | flow::ConflictKind::Escapes(..) => true,
+        // A local partial's kept preset moves its place in; an ordinary body reports a later use of that place, as it
+        // reports a conflict with a partial's loan.
+        flow::ConflictKind::Moved(origin) => report::partial_kept_preset(graph, origin, facts),
         flow::ConflictKind::Permission => {
             let flow::Event::Borrow(id) = graph.nodes[conflict.node].event else {
                 return false;
@@ -397,6 +401,7 @@ impl TypeChecker {
             }),
             _ => None,
         };
+        self.check_partial_uses(callable.body());
         self.collect_type_answers();
         if let Some(body) = body {
             self.keep_closure_thread_answers(body);
@@ -405,7 +410,8 @@ impl TypeChecker {
         self.retain_type_answers(&identity);
     }
 
-    /// Build and publish the input flow of the callable `identity`, when its `body` needs one. A body
+    /// Build and publish the input flow of the callable `identity`, when its `body` needs one. A call through a local
+    /// partial needs the explicit flow only for what it supplies itself, not for the presets the partial holds. A body
     /// that needs the flow only for a local bound to a `setdefault` entry is projected as an ordinary place body.
     fn record_input_flow(
         &mut self,
@@ -442,9 +448,11 @@ impl TypeChecker {
                                 .resolved_operator_call(call.site)
                                 .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)
                                 || call.parameters.iter().any(|parameter| {
-                                    self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
-                                        access == incan_semantics_core::IncanInputAccess::Owned
-                                    })
+                                    // A local partial's preset was given when the partial was built, not by this call.
+                                    !parameter.is_partial_preset
+                                        && self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
+                                            access == incan_semantics_core::IncanInputAccess::Owned
+                                        })
                                 })))
                 });
         let requires_explicit_flow = requires_explicit_inputs || binds_entry_view;
@@ -647,7 +655,7 @@ impl TypeChecker {
                             let mut loans = flow::Analysis::clone(&analysis);
                             loans
                                 .conflicts
-                                .retain(|conflict| native_borrow_conflict(&graph, conflict));
+                                .retain(|conflict| native_borrow_conflict(&graph, conflict, &self.type_info));
                             report::conflicts(&graph, &loans, &self.type_info)
                         } else {
                             report::conflicts(&graph, &analysis, &self.type_info)
@@ -836,7 +844,7 @@ fn body_retains_lazy_result(body: &[Spanned<Statement>], facts: &TypeCheckInfo) 
         let retains = match &statement.node {
             Statement::Assignment(assignment) => {
                 value_retains_lazy_result(&assignment.value, facts, false)
-                    && lazy_value_conflicts_later(&assignment.value, tail, facts)
+                    && (lazy_value_conflicts_later(&assignment.value, tail, facts) || reader_may_leave(tail, facts))
             }
             Statement::Return(Some(value)) => value_retains_lazy_result(value, facts, true),
             Statement::For(loop_) => {
@@ -894,6 +902,52 @@ fn lazy_value_conflicts_later(value: &Spanned<Expr>, tail: &[Spanned<Statement>]
     sources
         .iter()
         .any(|source| body_conflicts_with_binding(tail, source, facts))
+}
+
+/// Whether a later statement returns or yields a value that carries a lazy reader: a local holding a generator or
+/// iterator, alone or inside a tuple or list display. The flow then checks that the reader holds no loan of storage
+/// that ends with the body (`flow::lazy_escapes`).
+fn reader_may_leave(body: &[Spanned<Statement>], facts: &TypeCheckInfo) -> bool {
+    body.iter().any(|statement| match &statement.node {
+        Statement::Return(Some(value)) => carries_reader(value, facts),
+        Statement::Expr(expression) => {
+            matches!(&expression.node, Expr::Yield(Some(value)) if carries_reader(value, facts))
+        }
+        Statement::If(branch) => {
+            reader_may_leave(&branch.then_body, facts)
+                || branch
+                    .elif_branches
+                    .iter()
+                    .any(|(_, body)| reader_may_leave(body, facts))
+                || branch
+                    .else_body
+                    .as_deref()
+                    .is_some_and(|body| reader_may_leave(body, facts))
+        }
+        Statement::For(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::While(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::Loop(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::Unsafe(block) => reader_may_leave(&block.body, facts),
+        Statement::VocabBlock(block) => reader_may_leave(&block.body, facts),
+        _ => false,
+    })
+}
+
+/// Whether a leaving value names a lazy reader local, directly or as an element of a tuple or list display.
+fn carries_reader(value: &Spanned<Expr>, facts: &TypeCheckInfo) -> bool {
+    match &value.node {
+        Expr::Paren(inner) => carries_reader(inner, facts),
+        Expr::Tuple(items) => items.iter().any(|item| carries_reader(item, facts)),
+        Expr::List(entries) => entries.iter().any(|entry| match entry {
+            crate::ast::ListEntry::Element(item) | crate::ast::ListEntry::Spread(item) => carries_reader(item, facts),
+        }),
+        Expr::Ident(_) => facts.expr_type(value.span).is_some_and(|ty| {
+            ty.iterator_item_type().is_some()
+                || matches!(ty, ResolvedType::Generic(name, _)
+                    if collections::from_str(name) == Some(CollectionTypeId::Generator))
+        }),
+        _ => false,
+    }
 }
 
 /// Activate direct-loop lazy flow only when the body reaches the same stored source. Iteration replacement uses the

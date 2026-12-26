@@ -411,9 +411,12 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
         place_binding_read_only_indices: BTreeMap::new(),
         prospective_store_reads: BTreeSet::new(),
         builtin_store_reads: BTreeSet::new(),
+        copyable_moves: BTreeSet::new(),
+        copy_holder_loans: BTreeSet::new(),
         pattern_reads: BTreeMap::new(),
         dependent_locals: BTreeMap::new(),
         held: BTreeMap::new(),
+        lazy_escapes: Vec::new(),
         dependent_values: BTreeSet::new(),
         owned_locals: BTreeMap::new(),
         value_uses: BTreeMap::new(),
@@ -640,6 +643,9 @@ impl<'a> Builder<'a> {
                 self.awaited_expression(expression, surface, incoming)
             }
             Expr::Yield(Some(value)) if self.is_loop_item_value(value) => self.expression(value, incoming, true),
+            Expr::Yield(Some(value)) if !self.leaving_holders(value).is_empty() => {
+                self.leaving_value(value, incoming, true)
+            }
             Expr::Yield(None) => Ok(incoming),
             Expr::Tuple(items) | Expr::Set(items) if items.iter().any(|item| self.is_loop_item_value(item)) => {
                 self.consumed_values(items, incoming)

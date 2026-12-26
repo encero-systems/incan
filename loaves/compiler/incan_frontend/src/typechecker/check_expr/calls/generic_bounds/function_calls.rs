@@ -170,7 +170,8 @@ impl TypeChecker {
     /// Bounds and hashed type parameters (#1758) are checked against what the call instantiates the callee with: the
     /// inferred bindings, with any binding a literal argument leaves open closed from the literal's elements, and the
     /// side an `Ok(...)` or `Err(...)` argument leaves open settled. The arguments that bind one type parameter bind it
-    /// to one type, and a type parameter that no argument or expected type fixes is refused (#1561, #2762).
+    /// to one type, and a type parameter that no argument or expected type fixes is refused (#1561, #2762), unless the
+    /// call is written as a statement and no parameter names it: then it takes `None`.
     /// Successful calls share the fully checked native result with enclosing expressions and Body IR, preserving
     /// associated outputs inferred from future and callable bounds.
     pub(in crate::typechecker::check_expr::calls) fn validate_function_call(
@@ -275,6 +276,12 @@ impl TypeChecker {
         self.infer_type_param_bindings_from_source_bounds(&info.type_param_bound_details, &mut type_bindings);
         let arguments = Self::arguments_with_parameter_types(&params_with_explicit, args);
         self.unify_argument_type_bindings(&info.type_params, &arguments, &mut type_bindings);
+        self.settle_discarded_result_type_params(
+            &info.type_params,
+            &params_with_explicit,
+            &mut type_bindings,
+            call_span,
+        );
         let mut instantiation =
             self.bindings_closed_by_literal_arguments(&info.type_params, &params_with_explicit, args, &type_bindings);
         if self.errors.len() == errors_before_call {

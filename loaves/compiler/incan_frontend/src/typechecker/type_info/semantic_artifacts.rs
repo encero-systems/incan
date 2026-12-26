@@ -226,11 +226,39 @@ pub struct ExpressionArtifacts {
     ///
     /// Lowering evaluates the target's receiver once, when the partial is built, and calls this method on it.
     pub local_partial_method_targets: HashMap<crate::ast::Span, String>,
+    /// How a local partial holds each preset, or its receiver, that it does not hold by value, keyed by the preset
+    /// expression's span (RFC 154, presets are captures). A preset absent here is a Copy value, a fresh value the
+    /// partial owns, or a place read by value.
+    pub local_partial_presets: HashMap<crate::ast::Span, PresetHold>,
     /// Methods read from already evaluated nominal values, with the receiver access their declaration requires.
     pub bound_method_values: HashMap<crate::ast::Span, BoundMethodValue>,
     /// Callable descriptions selected by compiler-known signature queries.
     pub(crate) signature_reflections:
         HashMap<crate::ast::Span, crate::typechecker::signature_reflection::CheckedSignatureReflection>,
+}
+
+/// How a local partial holds one preset of a place, by the access its target's parameter declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PresetHold {
+    /// The partial borrows the place through its last call and lends it to each call: the target's parameter is an
+    /// explicit borrow (`Borrowed[T]`, a native `&T`) or the receiver of a `self` method.
+    Lent,
+    /// The partial borrows the place through its last call for a plain `T` input. Each call lends it on, or copies it
+    /// once when the target turns out to keep it, as a direct call does. A partial that is returned moves the place
+    /// in instead.
+    LentPlain,
+    /// The partial borrows the place exclusively through its last call (`BorrowedMut[T]`, a `mut self` receiver).
+    LentExclusive,
+    /// The target keeps the value (`Owned[T]`): the partial gives it to its one call, so it is callable once. The
+    /// preset of a place moves the place in.
+    Kept,
+}
+
+impl PresetHold {
+    /// Whether the partial holds a loan of the preset's place.
+    pub fn lends(self) -> bool {
+        matches!(self, Self::Lent | Self::LentPlain | Self::LentExclusive)
+    }
 }
 
 /// An instance method selected at a value read. Its resolved identity is retained at the same expression span.

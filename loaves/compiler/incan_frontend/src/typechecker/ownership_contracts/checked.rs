@@ -161,6 +161,7 @@ impl TypeChecker {
 
     /// Retain a successful call through a callable parameter or an explicitly typed held value. Ordinary local
     /// closures keep the existing capture-aware route.
+    /// A local partial's presets are not inputs of the call, so they never make it an explicit input call.
     pub(in crate::typechecker) fn record_indirect_input_call(
         &mut self,
         expression: Option<&Spanned<crate::ast::Expr>>,
@@ -171,7 +172,13 @@ impl TypeChecker {
         let Some(owner) = self.current_body_identity().cloned() else {
             return;
         };
-        let explicit = self.note_held_function_input_modes(parameters);
+        // A partial's presets are bound when it is built, so only the slots this call supplies set its input modes.
+        let supplied: Vec<CallableParam> = parameters
+            .iter()
+            .filter(|parameter| !parameter.is_partial_preset)
+            .cloned()
+            .collect();
+        let explicit = self.note_held_function_input_modes(&supplied);
         let callee = expression
             .and_then(|value| self.held_function_source(value))
             .or_else(|| self.type_info.resolved_identity(callee_span));

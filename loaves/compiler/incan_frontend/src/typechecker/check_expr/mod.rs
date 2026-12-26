@@ -50,6 +50,7 @@ mod never_operands;
 mod numeric_literals;
 mod ops;
 pub(super) use ops::binary_operator_dunder;
+mod partial_presets;
 mod partials;
 mod printed_form;
 mod uncallable_values;

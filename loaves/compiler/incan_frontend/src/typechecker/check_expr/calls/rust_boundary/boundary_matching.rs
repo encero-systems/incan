@@ -251,6 +251,9 @@ impl TypeChecker {
             {
                 return RustArgBoundaryMatch::Exact;
             }
+            if !is_mut && let Some(matched) = self.known_rust_referent_match(arg_ty, inner, &target_inner_ty) {
+                return matched;
+            }
             if !is_mut && self.types_compatible(arg_ty, &target_inner_ty) {
                 return RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false });
             }
@@ -298,6 +301,51 @@ impl TypeChecker {
             return RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Builtin(policy));
         }
         RustArgBoundaryMatch::NoMatch
+    }
+
+    /// Match a builtin Incan value against a shared reference to a Rust type the checker knows: one of the
+    /// [`incan_lang::interop::TEXT_VIEW_REFERENTS`], or a Rust item with facts. Ordinary comparison admits any value
+    /// for an opaque Rust path, so without this a value of an unrelated type reached the build. Text satisfies a
+    /// text-view referent as a borrow that lowering takes with `AsRef`, as it satisfies `&str`; any other builtin value
+    /// is not the referent and is refused. `None` leaves the argument, and every non-builtin value, to the ordinary
+    /// matching.
+    fn known_rust_referent_match(
+        &self,
+        arg_ty: &ResolvedType,
+        referent_display: &str,
+        referent: &ResolvedType,
+    ) -> Option<RustArgBoundaryMatch> {
+        let ResolvedType::RustPath(path) = referent else {
+            return None;
+        };
+        Self::incan_boundary_type_display(arg_ty)?;
+        let value = match arg_ty {
+            ResolvedType::Ref(inner) => inner.as_ref(),
+            other => other,
+        };
+        if incan_lang::interop::rust_display_is_text_view_referent(&Self::compact_rust_display(referent_display)) {
+            return Some(if matches!(value, ResolvedType::Str | ResolvedType::FrozenStr) {
+                RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false })
+            } else {
+                RustArgBoundaryMatch::NoMatch
+            });
+        }
+        self.lookup_rust_item_metadata_for_path(path)?;
+        Some(RustArgBoundaryMatch::NoMatch)
+    }
+
+    /// The referent a refused builtin value was given for, when [`Self::known_rust_referent_match`] refused it.
+    fn refused_known_rust_referent(&self, arg_ty: &ResolvedType, param_display: &str) -> Option<String> {
+        let display = Self::rust_display_without_lifetimes(param_display);
+        let (false, inner) = Self::rust_display_borrow_kind(display.as_str())? else {
+            return None;
+        };
+        let referent = self.resolved_type_from_rust_display(inner);
+        matches!(
+            self.known_rust_referent_match(arg_ty, inner, &referent),
+            Some(RustArgBoundaryMatch::NoMatch)
+        )
+        .then(|| Self::compact_rust_display(inner))
     }
 
     /// Return whether complete Rust metadata proves that an argument type implements a trait-object boundary.
@@ -397,12 +445,15 @@ impl TypeChecker {
             arg_ty,
             record_exact_builtin_coercion,
             None,
+            None,
         );
     }
 
     /// Preserve an instantiated checked parameter alongside its display when validating a generic argument. An exact
     /// structural match needs no conversion; all other arguments still require the ordinary native boundary plan.
-    /// The optional target never authorizes a new borrow, numeric widening, or nominal-name equivalence.
+    /// The optional target never authorizes a new borrow, numeric widening, or nominal-name equivalence. A refused
+    /// value for a shared reference to a Rust type the checker knows names `parameter`, when the signature names it.
+    #[allow(clippy::too_many_arguments)] // The parameter's display, name and instantiation are independent facts.
     pub(super) fn validate_rust_boundary_value_with_target(
         &mut self,
         owner_path: &str,
@@ -411,6 +462,7 @@ impl TypeChecker {
         arg_ty: &ResolvedType,
         record_exact_builtin_coercion: bool,
         instantiated: Option<&ResolvedType>,
+        parameter: Option<&str>,
     ) {
         self.record_rust_callable_parameter_displays(rust_type_display, owner_path, arg_expr, arg_ty);
         let param_display = self.rust_display_for_owner_path(rust_type_display, owner_path);
@@ -475,11 +527,23 @@ impl TypeChecker {
                 );
             }
             RustArgBoundaryMatch::NoMatch => {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_rust_syntax(rust_type_display),
-                    &self.diagnostic_type(&arg_ty),
-                    arg_expr.span,
-                ));
+                let wanted = self.diagnostic_rust_syntax(rust_type_display);
+                let given = self.diagnostic_type(arg_ty);
+                let mut error = errors::type_mismatch(&wanted, &given, arg_expr.span);
+                if let Some(referent) = self.refused_known_rust_referent(arg_ty, param_display.as_str()) {
+                    error = error.with_note(match parameter {
+                        Some(name) => format!("The Rust parameter `{name}` takes `{wanted}`, and `{given}` is not one"),
+                        None => format!("This Rust parameter takes `{wanted}`, and `{given}` is not one"),
+                    });
+                    error = error.with_hint(if incan_lang::interop::rust_display_is_text_view_referent(&referent) {
+                        "Pass the path as text, which is borrowed as the Rust path with no copy: `str(...)` makes text \
+                         of a value"
+                            .to_owned()
+                    } else {
+                        format!("Pass a `{referent}` value, made with one of its Rust constructors")
+                    });
+                }
+                self.errors.push(error);
             }
         }
     }

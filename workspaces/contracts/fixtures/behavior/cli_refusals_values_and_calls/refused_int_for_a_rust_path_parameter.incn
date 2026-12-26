@@ -1,0 +1,10 @@
+# behavior: a value that is not text and not a Rust Path is refused for a Rust `&Path` parameter by the checker, naming the parameter, the type given and the type wanted, instead of failing in the build
+# expect-diagnostic: INCAN-T0001
+
+from rust::incan_std_primitives::filesystem import set_file_mode
+
+
+def main() -> None:
+    match set_file_mode(5, 448):
+        Ok(_) => println("changed")
+        Err(error) => println(str(error))

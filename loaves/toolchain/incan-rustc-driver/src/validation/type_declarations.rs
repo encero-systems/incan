@@ -46,13 +46,16 @@ pub(super) fn hashed_model_layout(plan: &DeclarationInputs<'_>, index: i64) -> b
 ///
 /// A source enum must derive Eq and Hash. An `Option` or `Result` carrier aliases the standard type, which hashes when
 /// every payload does; a payload enum must precede its carrier, as nested carriers are planned first, so the check
-/// always terminates. A stdlib enum's derives belong to its compiled crate and never qualify.
+/// always terminates. A Loaf's enum otherwise never qualifies by its derives, which belong to its compiled crate; the
+/// one exception is a Loaf's alias of an anonymous union, such as the `int | str` a standard Loaf publishes and a
+/// program then shares. Its owner derived Eq and Hash where it was compiled exactly when every member hashes, so it
+/// qualifies when every payload hashes, and rustc verifies the owner's implementations.
 pub(super) fn hashable_enum(plan: &DeclarationInputs<'_>, index: i64) -> bool {
     let Some(declaration) = enum_declaration(plan.enums, index) else {
         return false;
     };
     if !declaration.library_item.is_empty() {
-        return false;
+        return library_union_alias(declaration) && hashable_payloads(plan, declaration, index);
     }
     if declaration.carrier == Carrier::Declared {
         return [DeriveId::Eq, DeriveId::Hash].iter().all(|required| {
@@ -62,12 +65,25 @@ pub(super) fn hashable_enum(plan: &DeclarationInputs<'_>, index: i64) -> bool {
                 .any(|derive| derives::from_str(derive) == Some(*required))
         });
     }
-    declaration.carrier != Carrier::Declared
-        && declaration
-            .variants
-            .iter()
-            .flat_map(|variant| &variant.fields)
-            .all(|field| hashable_payload(plan, &scalar(field), index))
+    declaration.carrier != Carrier::Declared && hashable_payloads(plan, declaration, index)
+}
+
+/// Whether every payload of the enum planned at `index` hashes.
+fn hashable_payloads(plan: &DeclarationInputs<'_>, declaration: &crate::plan::EnumDeclaration, index: i64) -> bool {
+    declaration
+        .variants
+        .iter()
+        .flat_map(|variant| &variant.fields)
+        .all(|field| hashable_payload(plan, &scalar(field), index))
+}
+
+/// Whether a Loaf's enum is its alias of an anonymous union, read from the checked carrier identity it records.
+fn library_union_alias(declaration: &crate::plan::EnumDeclaration) -> bool {
+    matches!(
+        &declaration.semantic_key,
+        Some(incan_mir_plan_native::record_types::CheckedType::Generic(base, _))
+            if base == incan_lang::lang::types::UNION_TYPE_NAME
+    )
 }
 
 /// Admit hashing for uninhabited payloads, supported scalars or text, tuples of those, and nominal carriers with

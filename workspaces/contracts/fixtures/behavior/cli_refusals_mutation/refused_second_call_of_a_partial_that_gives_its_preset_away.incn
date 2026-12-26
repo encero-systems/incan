@@ -1,0 +1,12 @@
+# behavior: a local partial whose Owned preset the target keeps gives the preset to its first call, so a second call is refused at check time with the closure that copies at each call
+# expect-diagnostic: INCAN-T0126
+
+def keep(items: Owned[list[str]]) -> list[str]:
+    return items
+
+
+def main() -> None:
+    items = ["a"]
+    once = partial keep(items=items)
+    println(len(once()))
+    println(len(once()))

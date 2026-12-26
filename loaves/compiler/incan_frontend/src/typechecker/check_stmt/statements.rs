@@ -208,7 +208,9 @@ impl TypeChecker {
                     self.check_expr_with_expected(expr, Some(&ResolvedType::Unit));
                     self.discarded_match = enclosing;
                 } else {
+                    let enclosing = self.discarded_value.replace(expr.span);
                     self.check_expr(expr);
+                    self.discarded_value = enclosing;
                 }
                 self.discard_async_call(expr);
                 self.reject_discarded_open_rust_generic_call(expr.span);

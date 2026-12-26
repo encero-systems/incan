@@ -206,10 +206,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // applied to a generic function records its own open signature there, such as `(F) -> F`, so only a signature
         // closed in this body is taken.
         let callable = match self.type_info.expr_type(expr_span).map(|ty| self.checked_type(ty)) {
-            Some(checked @ IncanType::Function { .. }) if !self.leaves_type_open(&checked) => checked,
+            Some(checked)
+                if matches!(checked.callable_view_signature(), IncanType::Function { .. })
+                    && !self.leaves_type_open(&checked) =>
+            {
+                checked
+            }
             _ => self.resolve_ty(expr_span),
         };
-        let (checked_params, result) = match &callable {
+        let consumes_environment = self.partial_consumes_environment(partial);
+        let (checked_params, result) = match callable.callable_view_signature() {
             IncanType::Function { params, return_type } => (params.clone(), return_type.as_ref().clone()),
             _ => (Vec::new(), target.result.clone()),
         };
@@ -218,11 +224,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // ---- Forward through the checked target and borrowed receiver ----
         let mut arguments = Vec::with_capacity(params.len() + usize::from(frame.receiver.is_some()));
         if let Some(receiver) = frame.receiver {
-            arguments.push(bir::Operand::place(
-                bir::Place::from_local(receiver),
-                bir::OwnershipFact::Borrow,
-                false,
-            ));
+            // A `mut self` method borrows the receiver the partial holds exclusively, as the partial holds it.
+            let exclusive = target.receiver.is_some_and(|receiver| {
+                self.type_info.expressions.local_partial_presets.get(&receiver.span)
+                    == Some(&crate::typechecker::PresetHold::LentExclusive)
+            });
+            let fact = if exclusive {
+                bir::OwnershipFact::MutBorrow
+            } else {
+                bir::OwnershipFact::Borrow
+            };
+            arguments.push(bir::Operand::place(bir::Place::from_local(receiver), fact, false));
         }
         for param in &params {
             let place = bir::Place::from_local(param.local);
@@ -266,7 +278,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 body: Box::new(bir::ClosureBody {
                     native_storage: None,
                     original_callable: None,
-                    consumes_environment: false,
+                    consumes_environment,
                     function_item: false,
                     capture_locals: frame.captures,
                     stmts: statements,
@@ -292,11 +304,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // ---- Snapshot values before later expressions can mutate their source places ----
         let mut values = Vec::with_capacity(partial.args.len() + usize::from(target.receiver.is_some()));
         if let Some(receiver) = target.receiver {
-            let (ty, operand) = self.snapshot_partial_value(receiver, scope, out);
+            let (ty, operand) = self.partial_preset_capture(receiver, scope, out);
             values.push((None, ty, operand));
         }
         for arg in &partial.args {
-            let (ty, operand) = self.snapshot_partial_value(&arg.value, scope, out);
+            let (ty, operand) = self.partial_preset_capture(&arg.value, scope, out);
             values.push((Some(arg.name.clone()), ty, operand));
         }
 
@@ -328,6 +340,43 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         }
         frame
+    }
+
+    /// Capture one preset, or a method partial's receiver, as the checker's hold for it selects (RFC 154): a lent place
+    /// is captured as a shared or exclusive loan of that place, with no copy, and every other preset is a value the
+    /// partial holds ([`Self::snapshot_partial_value`]).
+    pub(super) fn partial_preset_capture(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> (IncanType, bir::Operand) {
+        use crate::typechecker::PresetHold;
+        let fact = match self.type_info.expressions.local_partial_presets.get(&expression.span) {
+            Some(PresetHold::Lent | PresetHold::LentPlain) => bir::OwnershipFact::Borrow,
+            Some(PresetHold::LentExclusive) => bir::OwnershipFact::MutBorrow,
+            Some(PresetHold::Kept) | None => return self.snapshot_partial_value(expression, scope, out),
+        };
+        let ty = self.resolve_ty(expression.span);
+        let place = self.lower_expr_to_place(expression, scope, out);
+        (ty, bir::Operand::place(place, fact, false))
+    }
+
+    /// Whether a partial gives a preset to a target that keeps it, which makes its environment consumed by its one
+    /// call.
+    ///
+    /// Such a partial's one call gives its preset to the target's owned input. The checker proved that transfer when it
+    /// checked the partial (its move out of the source place and its single call), so the enclosing frame attests a
+    /// checked nested callable, which lets the partial's invocation make that owned call.
+    pub(super) fn partial_consumes_environment(&mut self, partial: &ast::PartialExpr) -> bool {
+        let consumes = partial.args.iter().any(|arg| {
+            self.type_info.expressions.local_partial_presets.get(&arg.value.span)
+                == Some(&crate::typechecker::PresetHold::Kept)
+        });
+        if consumes {
+            self.nested_input_requirements.get_or_insert_with(Vec::new);
+        }
+        consumes
     }
 
     /// Materialize a checked value immediately, so later presets cannot change a retained place before it is read.
@@ -419,6 +468,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.owned_parameters.insert(local);
             } else if param.is_mut {
                 self.borrowed_parameters.insert(local);
+            } else {
+                // The partial's frame owns what it binds: its preset, or a copy of a borrowed one that the target
+                // keeps, so the forwarded call moves it at its last use instead of copying it again.
+                self.owned_parameters.insert(local);
             }
             frame.saved.push((name.clone(), previous));
         }

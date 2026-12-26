@@ -457,6 +457,16 @@ pub(crate) fn input_field_end(field: &CanonicalField) -> Checked<usize> {
                 r.handle()?;
             }
         }
+        ("input-flow", "transfer-copies") => {
+            for _ in 0..r.count()? {
+                r.node()?;
+            }
+        }
+        ("input-flow", "transfer-holders") => {
+            for _ in 0..r.count()? {
+                r.number()?;
+            }
+        }
         ("input-flow", "value-uses") => r.map(Reader::handle, Reader::value_use)?,
         _ => return Err(Malformed),
     }

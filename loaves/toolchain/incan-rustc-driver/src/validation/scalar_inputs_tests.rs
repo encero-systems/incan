@@ -165,3 +165,29 @@ fn validate_native_call_sites() -> Result<(), Box<dyn std::error::Error>> {
     assert!(validate(&plan).is_err());
     Ok(())
 }
+
+/// The lent list carrier is an input only of `lent_list`, of a generator expression's lifted step and of that step's
+/// environment constructor; any other function, and any other pointer shape, refuses it.
+#[test]
+fn the_lent_list_carrier_is_an_input_of_generator_steps_only() {
+    use super::signature_types::lent_list_input;
+    let lent = Scalar::RawPointer(false, vec![Scalar::NativeSlice(vec![Scalar::String])]);
+    for holder in [
+        incan_mir_plan_native::plan::LENT_LIST_PATH,
+        "__incan_generator_step_main",
+        "__incan_generator_step_main_new",
+    ] {
+        assert!(lent_list_input(holder, &lent), "{holder}");
+    }
+    for holder in ["main", "helper", "incan_std_primitives::iter::borrowed_list"] {
+        assert!(!lent_list_input(holder, &lent), "{holder}");
+        assert!(!source_parameter_type(&lent), "{holder}");
+    }
+    for other in [
+        Scalar::RawPointer(true, vec![Scalar::NativeSlice(vec![Scalar::String])]),
+        Scalar::RawPointer(false, vec![Scalar::String]),
+        Scalar::RawPointer(false, vec![Scalar::NativeSlice(vec![])]),
+    ] {
+        assert!(!lent_list_input("__incan_generator_step_main", &other), "{other:?}");
+    }
+}

@@ -16,6 +16,12 @@ use crate::types::{PlanType, SourceSpan, TupleElement};
 /// This native lifetime never grants a source value permission to escape its retained reader.
 pub const STATIC_SIGNATURE_LIFETIME: &str = "'static";
 
+/// The name prefix of a generator expression's lifted step; its environment constructor adds `_new`.
+pub const GENERATOR_STEP_PREFIX: &str = "__incan_generator_step_";
+
+/// The runtime boundary that reads a lent list in place through the address of its elements (#2426).
+pub const LENT_LIST_PATH: &str = "incan_std_primitives::iter::lent_list";
+
 /// A literal an attribute macro receives as a Rust literal; a list keeps its elements in written order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttributeValue {

@@ -326,11 +326,14 @@ pub(crate) fn loans_owned_receiver(owner: &PlanType, input: &PlanType) -> bool {
 }
 
 /// Whether a lifted input is the shared reference to an owned capture that a call borrows from its environment: a
-/// scalar reference to exactly that carrier, or the list reference to an owned list.
+/// scalar reference to exactly that carrier, or the collection reference to an owned list, set or dict of the same
+/// layout.
 fn lends_shared_owner(capture: &PlanType, input: &PlanType) -> bool {
     match (capture, input) {
         (_, PlanType::ScalarRef(referent)) => matches!(referent.as_slice(), [value] if value == capture),
         (PlanType::List(leaf, depth), PlanType::ListRef(lent, lent_depth)) => leaf == lent && depth == lent_depth,
+        (PlanType::Set(leaf), PlanType::SetRef(lent)) => leaf == lent,
+        (PlanType::Dict(key, value), PlanType::DictRef(lent_key, lent_value)) => key == lent_key && value == lent_value,
         _ => false,
     }
 }

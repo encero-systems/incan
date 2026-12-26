@@ -523,6 +523,12 @@ fn inferred_argument_operand(
         return Ok(read_place(text, true, span));
     }
     match ty {
+        PlanType::ModelRef(_, name) if crate::operand_borrows::is_text_view_referent(name) => {
+            if crate::operand_borrows::is_text(&crate::sequence_builtins::source_operand_type(builder, value, span)?) {
+                return crate::operand_borrows::text_view_argument(builder, value, ty, span);
+            }
+            return shared_nominal_argument(builder, value, ty, span);
+        }
         PlanType::ModelRef(..) | PlanType::EnumRef(..) | PlanType::TupleRef(_) => {
             return shared_nominal_argument(builder, value, ty, span);
         }
