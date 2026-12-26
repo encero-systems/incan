@@ -20,6 +20,7 @@ from observation import ObservationClock, settle_source_publication, trace
 from publication import publish
 from request_environment import GIT_CONFIG_INPUTS, environment_value
 from source_archive_codec import TarEntry, archive_digest, read_archive
+from source_archive_stage import write_entries
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.path_places import joined_place, place_parts
 from pub::incan_platform.error_text import io_result
@@ -207,7 +208,7 @@ pub class GitStore:
         # 4. A tree that exists is complete: it is placed by one rename of a finished stage.
         target = self.tree_path(pin.repository, pin.commit)
         if not target.is_dir():
-            self.place(target, entries)?
+            self.place(target, entries).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
         origin = JsonValue.object(
             {
                 "repository": JsonValue.string(pin.repository),
@@ -484,14 +485,12 @@ def local_record(copy: Path) -> Path:
 
 
 def write_tree(tree: Path, entries: list[TarEntry]) -> Result[None, str]:
-    """Materialize the archive's selected files and modes in a private stage."""
+    """
+    Materialize the archive's admitted files and modes in a private stage, each created new, and check the written
+    tree against the entries, as a source Loaf is written.
+    """
     make_directory(tree)?
-    for entry in entries:
-        file = tree.joinpath(entry.path)
-        make_directory(file.parent())?
-        io_result(file.write_bytes(entry.data))?
-        set_unix_source_mode(file, entry.executable)?
-    return Ok(None)
+    return write_entries(tree, entries, (file, executable) => set_unix_source_mode(file, executable))
 
 
 def place_directory(staged: Path, target: Path) -> Result[None, str]:

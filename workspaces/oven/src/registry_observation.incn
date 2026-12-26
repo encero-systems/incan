@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, begin, commit, get, put
-from home_paths import written_installation_catalog
+from home_paths import installation_catalog, written_installation_catalog
 from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Root

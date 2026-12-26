@@ -421,6 +421,7 @@ impl Builder<'_> {
             if result.loans.is_empty() {
                 return self.bind_evaluated_local(assignment, root, result.incoming);
             }
+            self.graph.copy_holder_loans.extend(result.loans.iter().copied());
             self.retain_dependent_local(assignment, root, result.loans, "retained result")?;
             return Ok((result.incoming, true));
         }
@@ -428,6 +429,7 @@ impl Builder<'_> {
             if result.loans.is_empty() {
                 return self.bind_evaluated_local(assignment, root, result.incoming);
             }
+            self.graph.copy_holder_loans.extend(result.loans.iter().copied());
             self.retain_dependent_local(assignment, root, result.loans, "lazy carrier")?;
             self.graph.dependent_values.insert(assignment.value.span);
             return Ok((result.incoming, true));
@@ -446,8 +448,15 @@ impl Builder<'_> {
             return Ok((incoming, true));
         }
         // A new local initialized by `setdefault` aliases the stored entry under the call's exclusive loan, as a local
-        // initialized by a declared returned view aliases its substituted place.
-        if let Some((path, incoming)) = self.setdefault_receiver(value, &incoming)? {
+        // initialized by a declared returned view aliases its substituted place. A local not marked `mut` cannot
+        // change a copyable entry, so it holds the value's copy and the loan ends with the call.
+        let copies_entry = assignment.binding != BindingKind::Mutable
+            && self
+                .checker
+                .type_info
+                .expr_type(value.span)
+                .is_some_and(|ty| self.copy_value(ty));
+        if !copies_entry && let Some((path, incoming)) = self.setdefault_receiver(value, &incoming)? {
             let loan = path.through.ok_or(Unavailable {
                 span: value.span,
                 reason: "setdefault entry has no loan".into(),
@@ -1222,11 +1231,11 @@ impl Builder<'_> {
                 {
                     self.return_closure(expression, incoming)?;
                 } else if let Some(result) = self.retained_result(value, incoming.clone(), true)? {
-                    self.escape_retained_result(result, value.span)?;
+                    self.escape_leaving_result(value, result)?;
                 } else if let Some(result) = self.stored_result(value, incoming.clone())? {
-                    self.escape_retained_result(result, value.span)?;
+                    self.escape_leaving_result(value, result)?;
                 } else {
-                    self.expression(value, incoming, true)?;
+                    self.leaving_value(value, incoming, false)?;
                 }
             }
             (None, None, None) => {}

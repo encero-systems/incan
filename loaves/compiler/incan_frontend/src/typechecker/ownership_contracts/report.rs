@@ -31,6 +31,14 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             continue;
         }
         let operation = &graph.nodes[conflict.node];
+        if let ConflictKind::Escapes(loan, used) = conflict.kind {
+            projected.push(ProjectedConflict {
+                error: super::lazy_exits::escaped_reader(graph, conflict.node, loan, used),
+                priority: 0,
+                builtin: None,
+            });
+            continue;
+        }
         if let Some(error) = super::iteration::conflict(graph, facts, conflict) {
             projected.push(ProjectedConflict {
                 error,
@@ -85,7 +93,9 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             ConflictKind::ActiveLoan(_) => "This operation conflicts with a live borrow of the same storage",
             ConflictKind::Moved(_) => "This storage may already have been moved on a path reaching this operation",
             ConflictKind::UnavailableLoan(_) => "This borrow has not been established on every path reaching its use",
-            ConflictKind::Outlives(_) => "This stored value keeps a borrow that ends before its holder",
+            ConflictKind::Outlives(_) | ConflictKind::Escapes(..) => {
+                "This stored value keeps a borrow that ends before its holder"
+            }
         };
         let error = CompileError::type_error(message.into(), operation.span).with_stable_code("INCAN-T0126");
         let error = match conflict.kind {
@@ -104,9 +114,15 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
             ConflictKind::UnavailableLoan(loan) => error
                 .with_related_span(graph.loans[loan.0].span, "this borrow is established here")
                 .with_hint("Establish the borrow on every path that reaches its use"),
-            ConflictKind::Outlives(loan) => error
+            ConflictKind::Outlives(loan) | ConflictKind::Escapes(loan, _) => error
                 .with_related_span(graph.loans[loan.0].span, "the borrowed storage is reached here")
                 .with_hint("Store a value that owns what it holds, or keep the holder local to this function"),
+            ConflictKind::ActiveLoan(loan) if partial_loan(graph, facts, loan).is_some() => {
+                partial_conflict(graph, analysis, facts, conflict.node, loan).unwrap_or(error)
+            }
+            ConflictKind::ActiveLoan(loan) if entry_loan(graph, facts, loan).is_some() => {
+                entry_conflict(graph, analysis, facts, conflict.node, loan).unwrap_or(error)
+            }
             ConflictKind::ActiveLoan(loan) => {
                 let use_ = dependent_use(graph, analysis, conflict.node, loan);
                 let mut error = error;
@@ -210,6 +226,7 @@ fn builtin_conflict_loan(
         ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) | ConflictKind::Outlives(loan) => {
             Some(loan)
         }
+        ConflictKind::Escapes(..) => None,
         ConflictKind::Permission | ConflictKind::Moved(_) => match graph.nodes[conflict.node].event {
             Event::Access {
                 through: Some(loan), ..
@@ -657,6 +674,164 @@ pub(super) struct DependentUse {
     pub(super) span: Span,
     loan: LoanId,
     holder: Option<incan_semantics_core::CanonicalSymbolId>,
+}
+
+/// The local partial that holds a loan of one of its presets or its receiver, and that preset's source span. The
+/// partial's local keeps the loan, or one taken from it, as a dependent local or as its declared loan. The preset is
+/// the lent one inside the partial whose own read names the borrowed place, or the only lent one there.
+fn partial_loan(
+    graph: &Graph,
+    facts: &TypeCheckInfo,
+    loan: LoanId,
+) -> Option<(incan_semantics_core::CanonicalSymbolId, Span)> {
+    let held = graph.loans.get(loan.0)?;
+    let keeps = |kept: LoanId| keeps_loan(graph, kept, loan);
+    let holder = graph
+        .dependent_locals
+        .iter()
+        .find_map(|(local, loans)| loans.iter().any(|&kept| keeps(kept)).then(|| local.clone()))
+        .or_else(|| {
+            graph
+                .local_loans
+                .iter()
+                .find_map(|(local, &kept)| keeps(kept).then(|| local.clone()))
+        })?;
+    let lent = facts
+        .expressions
+        .local_partial_presets
+        .iter()
+        .filter(|(span, hold)| hold.lends() && held.span.start <= span.start && span.end <= held.span.end)
+        .map(|(span, _)| *span)
+        .collect::<Vec<_>>();
+    let named = lent.iter().copied().find(|span| {
+        graph.nodes.iter().any(|node| {
+            node.span == *span
+                && match &node.event {
+                    Event::Access { place, .. } => place.root == held.source.root,
+                    Event::Borrow(read) => graph.loans[read.0].source.root == held.source.root,
+                    Event::Nothing => false,
+                }
+        })
+    });
+    let preset = match (named, lent.as_slice()) {
+        (Some(span), _) => span,
+        (None, [only]) => *only,
+        _ => return None,
+    };
+    Some((holder, preset))
+}
+
+/// Refuse a change of a place a local partial borrows while the partial may still be called (RFC 154: a preset is a
+/// capture, and a borrowed capture cannot change while its callable is live). The error names the partial, the place
+/// and the line that changes it, and shows both ways out in the program's own words: a copy written at the preset,
+/// which the partial then owns, or the change moved after the partial's last call.
+fn partial_conflict(
+    graph: &Graph,
+    analysis: &Analysis,
+    facts: &TypeCheckInfo,
+    conflict: usize,
+    loan: LoanId,
+) -> Option<CompileError> {
+    let (holder, preset) = partial_loan(graph, facts, loan)?;
+    let place = display_place(&graph.loans[loan.0].source);
+    let partial = &holder.declaration_name;
+    let operation = &graph.nodes[conflict];
+    let verb = match operation.event {
+        Event::Access {
+            access: Access::Move, ..
+        } => "moves",
+        Event::Access {
+            access: Access::Read, ..
+        } => "is read",
+        _ => "changes",
+    };
+    let held = if graph.loans[loan.0].kind == LoanKind::Exclusive {
+        "holds"
+    } else {
+        "borrows"
+    };
+    let mut error = CompileError::type_error(
+        format!("`{place}` {verb} here while the partial `{partial}` {held} it"),
+        operation.span,
+    )
+    .with_stable_code("INCAN-T0126")
+    .with_related_span(
+        preset,
+        format!("`{partial}` {held} `{place}` here; `{place}.clone()` here keeps a copy of the old value instead"),
+    );
+    if let Some(use_) = dependent_use(graph, analysis, conflict, loan) {
+        error = error.with_related_span(use_.span, format!("`{partial}` is called again here"));
+    }
+    Some(error.with_hint(format!(
+        "Write `{place}.clone()` in the partial to keep the old value, or change `{place}` after the last call of \
+         `{partial}`"
+    )))
+}
+
+/// Whether `kept` is `loan` or a loan taken from it.
+fn keeps_loan(graph: &Graph, kept: LoanId, loan: LoanId) -> bool {
+    let mut current = Some(kept);
+    while let Some(id) = current {
+        if id == loan {
+            return true;
+        }
+        current = graph.loans.get(id.0).and_then(|kept| kept.parent);
+    }
+    false
+}
+
+/// The local bound to the entry a `setdefault` call selects, when it holds `loan` or a loan taken from it.
+fn entry_loan(graph: &Graph, facts: &TypeCheckInfo, loan: LoanId) -> Option<incan_semantics_core::CanonicalSymbolId> {
+    let held = graph.loans.get(loan.0)?;
+    if !super::builtins::selects_dictionary_entry(facts, held.span) {
+        return None;
+    }
+    graph
+        .local_loans
+        .iter()
+        .find_map(|(local, &kept)| keeps_loan(graph, kept, loan).then(|| local.clone()))
+}
+
+/// Refuse a use of a dict while a local bound to one of its `setdefault` entries may still be used. The entry holds
+/// the dict exclusively, because the call may insert into it, so the dict is neither copied nor read until the
+/// entry's last use. The error names the entry and the dict and shows both ways out: use the entry for the last time
+/// first, or read the value again through the dict after the change.
+fn entry_conflict(
+    graph: &Graph,
+    analysis: &Analysis,
+    facts: &TypeCheckInfo,
+    conflict: usize,
+    loan: LoanId,
+) -> Option<CompileError> {
+    let holder = entry_loan(graph, facts, loan)?;
+    let entry = &holder.declaration_name;
+    let operation = &graph.nodes[conflict];
+    let (dict, verb) = match &operation.event {
+        Event::Access { place, access, .. } => (
+            display_place(place),
+            match access {
+                Access::Move => "moves",
+                Access::Read => "is read",
+                _ => "changes",
+            },
+        ),
+        _ => (display_place(&graph.loans[loan.0].source), "is used"),
+    };
+    let mut error = CompileError::type_error(
+        format!("`{dict}` {verb} here while `{entry}`, an entry of it from `setdefault`, is still used"),
+        operation.span,
+    )
+    .with_stable_code("INCAN-T0126")
+    .with_related_span(
+        graph.loans[loan.0].span,
+        format!("`{entry}` holds `{dict}` from here, because `setdefault` may insert into it"),
+    );
+    if let Some(use_) = dependent_use(graph, analysis, conflict, loan) {
+        error = error.with_related_span(use_.span, format!("`{entry}` is used again here"));
+    }
+    Some(error.with_hint(format!(
+        "Use `{entry}` for the last time before this line, or read the value again with `{dict}[key]` after it"
+    )))
 }
 
 /// Whether a graph node is the move of a local partial's preset into a partial whose target keeps it.

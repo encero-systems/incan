@@ -4,8 +4,8 @@ use super::super::match_coverage::CoverageProof;
 
 use super::{
     ConstructorId, Expr, HashSet, Literal, MatchArm, MatchBody, Pattern, PatternArg, ResolvedType, ScopeKind, Span,
-    Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, block_cannot_complete, constructors,
-    coverage_row_head_is_wild, errors, expand_coverage_heads, resolve_type, union_ty,
+    Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, constructors, coverage_row_head_is_wild, errors,
+    expand_coverage_heads, resolve_type, union_ty,
 };
 
 impl TypeChecker {
@@ -123,7 +123,8 @@ impl TypeChecker {
     /// `continue` cannot. The arm types unify as [`Self::unify_branch_value_types`] states: a narrower numeric arm is
     /// widened and a payload arm is wrapped in `Some` in the arm itself, and arms that share no type are refused with
     /// a type mismatch. A match written as a statement discards its value, as an `if` statement does: its arms are
-    /// checked on their own and do not unify, and the match has no value. Each arm is written to the expected type
+    /// checked on their own and do not unify, and the match has no value; an expression arm is a value written as a
+    /// statement, so a generic call there settles as one does. Each arm is written to the expected type
     /// directly when that type is numeric or an `Option` that holds no union, the adaptations lowering makes in an
     /// arm; otherwise the arms unify among themselves and the whole match is written to the place, since an arm is
     /// not made a union member or any other type in place. The joined type settles the open carrier of each
@@ -200,7 +201,13 @@ impl TypeChecker {
 
             match &arm.node.body {
                 MatchBody::Expr(e) => {
+                    // An arm of a match written as a statement is itself a value written as a statement.
+                    let enclosing = self.discarded_value;
+                    if discarded {
+                        self.discarded_value = Some(e.span);
+                    }
                     let arm_ty = self.check_branch_value(e, expected);
+                    self.discarded_value = enclosing;
                     if arm_ty.has_inference_hole() {
                         open_arm_values.push(e);
                     }
@@ -208,7 +215,7 @@ impl TypeChecker {
                 }
                 MatchBody::Block(stmts) => {
                     self.check_statement_block(stmts);
-                    if !block_cannot_complete(stmts) {
+                    if !crate::typechecker::reachability::block_leaves(stmts) {
                         arm_values.push((ResolvedType::Unit, arm.span));
                     }
                 }

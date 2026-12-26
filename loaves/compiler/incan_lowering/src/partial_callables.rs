@@ -176,7 +176,7 @@ pub(crate) enum PresetBinding {
     /// borrowed place once, as a direct call with that place copies it.
     CopyAtCall,
     /// The environment owns the preset: the invocation takes its own snapshot of it, or lends it when
-    /// [`lends_preset`] selects that.
+    /// [`lent_preset`] selects that.
     Own,
 }
 
@@ -278,23 +278,27 @@ fn copy_lent_preset(
     Ok(())
 }
 
-/// Whether a partial lends this capture to each call: it is the preset of one parameter whose frame storage is a shared
-/// loan. Such a target is lent its argument by every caller, and one that keeps it copies it itself, once per call, as
-/// it does for a direct call; the environment adds no copy. An `Owned[T]` or changing parameter is never lent.
-pub(crate) fn lends_preset(parameters: &[CallableParam], capture: LocalId, carrier: &PlanType) -> bool {
+/// The capture type each call of a partial receives for a preset it lends, or `None` when it does not lend it. A preset
+/// is lent when it is the preset of one parameter whose frame storage is a shared loan. Such a target is lent its
+/// argument by every caller, and one that keeps it copies it itself, once per call, as it does for a direct call; the
+/// environment adds no copy. An `Owned[T]` or changing parameter is never lent. The call receives the collection's own
+/// shared reference, the type a parameter that borrows it has.
+pub(crate) fn lent_preset(parameters: &[CallableParam], capture: LocalId, carrier: &PlanType) -> Option<PlanType> {
     let mut presets = parameters.iter().filter(|parameter| {
         matches!(parameter.default, CallableParamDefault::PartialPreset { capture: preset } if preset == capture)
     });
     let (Some(parameter), None) = (presets.next(), presets.next()) else {
-        return false;
+        return None;
     };
-    !matches!(
+    let lent = list_parameter_type(carrier, false);
+    let lends = !matches!(
         parameter.input_access,
         IncanInputAccess::Owned | IncanInputAccess::Exclusive
     ) && !parameter.mutable
         && !parameter.native_owned
         && owns_resources(carrier)
-        && list_parameter_type(carrier, false) != *carrier
+        && lent != *carrier;
+    lends.then_some(lent)
 }
 
 /// Transfer this invocation's preset snapshot or evaluate a source default into the existing presence carrier.
@@ -307,7 +311,27 @@ fn default_value(
 ) -> Result<Operand, String> {
     match &parameter.default {
         CallableParamDefault::PartialPreset { capture } => {
-            let source = plan_place(i64::from(capture.0) + 1 + lifted.local_offset, span);
+            let preset = i64::from(capture.0) + 1 + lifted.local_offset;
+            let source = plan_place(preset, span);
+            // A parameter that borrows a copyable preset the partial owns, such as a `Borrowed[int]` preset copied
+            // when the partial was built, is lent the preset itself; the frame keeps nothing to release.
+            if let Ok((referent, writable)) = crate::explicit_arguments::reference_contract(ty)
+                && lifted.locals[table_position(preset)].ty == referent
+                && !owns_resources(&referent)
+            {
+                let (fact, access) = if writable {
+                    (
+                        incan_semantics_core::body_ir::OwnershipFact::MutBorrow,
+                        IncanInputAccess::Exclusive,
+                    )
+                } else {
+                    (
+                        incan_semantics_core::body_ir::OwnershipFact::Borrow,
+                        IncanInputAccess::Shared,
+                    )
+                };
+                return crate::explicit_arguments::explicit_place_argument(lifted, source, fact, ty, access, span);
+            }
             Ok(read_place(source, owns_resources(ty), span))
         }
         CallableParamDefault::Source(computation) => {

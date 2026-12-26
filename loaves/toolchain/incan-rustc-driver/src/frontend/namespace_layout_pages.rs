@@ -8,6 +8,7 @@ use incan_frontend::checker_records::{
     NamespaceDeclarationUse, NamespacePlanningError, NamespacePlanningSource, NamespaceReceiverDemand,
     NamespaceReceiverRow,
 };
+use incan_frontend::package_paths::read_identity_text;
 use incan_frontend::typechecker::executable_frames::nominal_planning::{decode_nominal_frames, encode_nominal_frames};
 use incan_frontend::typechecker::executable_frames::{
     ExecutableItemAddress, NamespaceDefaultRows, NamespacePlanRoster, PositionedDeclarations,
@@ -239,7 +240,9 @@ impl NamespacePlanningSource for SelectedPlanning {
             module = self.reference.key.identity.as_str(),
         )
         .entered();
-        self.read()?.call_targets().map_err(NamespacePlanningError::Projection)
+        self.read()?
+            .call_targets(&read_identity_text)
+            .map_err(NamespacePlanningError::Projection)
     }
 
     /// Inventory positioned native frames and join the full scopes selected by the checked consumer.
@@ -287,7 +290,9 @@ impl NamespacePlanningSource for SelectedPlanning {
                     module = self.reference.key.identity.as_str(),
                 )
                 .entered();
-                self.read()?.preparation().map_err(NamespacePlanningError::Projection)
+                self.read()?
+                    .preparation(&read_identity_text)
+                    .map_err(NamespacePlanningError::Projection)
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -377,10 +382,13 @@ impl LayoutPages {
         layouts.sort_unstable_by(|left, right| left.identity.cmp(&right.identity));
         let call_targets = std::mem::take(&mut preparation.call_targets);
         let nominal_frames = std::mem::take(&mut preparation.nominal_frames);
-        let nominal_payload = if nominal_frames.is_empty() {
+        // A producer with names wrote the frames with their package declarations named by path.
+        let nominal_payload = if let Some(payload) = preparation.nominal_payload.take() {
+            payload
+        } else if nominal_frames.is_empty() {
             Vec::new()
         } else {
-            encode_nominal_frames(&nominal_frames)
+            encode_nominal_frames(&nominal_frames, None)
                 .map_err(|why| format!("publish nominal frames for {}: {why}", ir.module_id.path()))?
         };
         let bytes = encode_namespace_layouts(

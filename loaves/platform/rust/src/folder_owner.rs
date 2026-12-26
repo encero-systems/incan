@@ -8,10 +8,12 @@
 //!
 //! Whoever may replace a folder on the way to it could swap the whole home after the check, so the folders that hold
 //! it are judged too, as ssh judges the folders that hold a user's keys: each belongs to this user or to the system,
-//! and none lets others replace what it holds. On Unix a group counts among the others only when it has a member
-//! besides this user and root, so a folder made under a umask of 002 in a user's private group passes, and a folder a
-//! shared group may change is refused. A folder whose group may change it and whose members cannot be read is refused.
-//! The caller remembers the identity a check returns and compares it at its next resolution.
+//! and none lets others replace what it holds. On Unix a group counts among the others unless no account besides this
+//! user and root is found in it, and that answer is trusted only on a host whose account sources are all local or for
+//! the user's private group, the user's primary group named as the user is. So a folder made under a umask of 002 in a
+//! user's private group passes, and a folder a shared group such as `users` may change is refused on a host with a
+//! directory service. A folder whose group may change it and whose members cannot be read is refused. The caller
+//! remembers the identity a check returns and compares it at its next resolution.
 //!
 //! The routine that creates a home also writes the file [`HOME_MARK`] into it, which says that the folder is a home.
 
@@ -27,6 +29,10 @@ use incan_std_primitives::ownership::others_who_may_replace;
 use crate::{EntryStatus, entry_status, own_owner};
 
 #[cfg(unix)]
+mod access_list;
+#[cfg(unix)]
+mod account_sources;
+#[cfg(unix)]
 mod group_members;
 mod refusals;
 #[cfg(unix)]
@@ -38,7 +44,7 @@ use refusals::role_name;
 use refusals::without_access_lists;
 pub use refusals::{foreign_folder, foreign_holder, open_holder, writable_folder};
 #[cfg(unix)]
-use refusals::{modeless_folder, own_open_holder, unreadable_group};
+use refusals::{listed_access, modeless_folder, own_open_holder, unreadable_access_list, unreadable_group};
 
 /// The Windows group that owns what an elevated process creates (`DOMAIN_ALIAS_RID_ADMINS`).
 const ADMINISTRATORS: &str = "S-1-5-32-544";
@@ -261,6 +267,9 @@ fn only_owner_changes(found: &EntryStatus, path: &str, named: &str, role: &str, 
         if !others.is_empty() && !fixable {
             return Err(modeless_folder(named, role, &others));
         }
+        if others.is_empty() {
+            only_owner_listed(found, path, None, named, role, running)?;
+        }
         others
     };
     #[cfg(not(unix))]
@@ -272,6 +281,27 @@ fn only_owner_changes(found: &EntryStatus, path: &str, named: &str, role: &str, 
         Ok(())
     } else {
         Err(writable_folder(named, role, &others))
+    }
+}
+
+/// Refuse the folder at `path` that `found` observed when its access list gives an account besides its owner rights to
+/// it, beyond what its mode says; `holder` names it where it holds the folder `named`. A list that cannot be read
+/// refuses. Removing the list is a remedy only for a folder of the running user.
+#[cfg(unix)]
+fn only_owner_listed(
+    found: &EntryStatus,
+    path: &str,
+    holder: Option<&str>,
+    named: &str,
+    role: &str,
+    running: &str,
+) -> Result<(), String> {
+    // An owner that is no number is nobody the directory knows.
+    let owner = found.owner.parse::<u32>().unwrap_or(u32::MAX);
+    match access_list::others_listed(Path::new(path), owner) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(listed_access(holder, named, role, found.owner == running)),
+        Err(error) => Err(unreadable_access_list(holder, named, role, &error)),
     }
 }
 
@@ -313,7 +343,7 @@ fn trusted_holder(holder: &Path, named: &str, role: &str, running: &str) -> Resu
         let others = unix_changes::others_who_may_replace(&found, running)
             .map_err(|unreadable| unreadable_group(Some(&path), named, role, &unreadable, fixable))?;
         if others.is_empty() {
-            return Ok(());
+            return only_owner_listed(&found, &path, Some(&path), named, role, running);
         }
         if fixable {
             return Err(own_open_holder(&path, named, role, &others));
@@ -520,22 +550,38 @@ fn kept_no_mode(level: &str, role: &str, created: bool) -> Option<String> {
     (created && !words.is_empty()).then(|| modeless_folder(level, role, &words))
 }
 
-/// Write [`HOME_MARK`] into the home `home` that this user's routine created or judged, unless it is there already.
+/// Make [`HOME_MARK`] whole in the home `home` that this user's routine created or judged.
+///
+/// A mark that is already whole is only read. A missing one, and one whose content is anything else, as an empty one
+/// that a process ending midway would have left, is written whole to a private name in the home and moved into place
+/// in one step, so a reader finds no mark or the whole one.
 fn mark_home(home: &str) -> Result<(), String> {
     let (name, line) = HOME_MARK;
     let mark = Path::new(home).join(name);
-    if std::fs::symlink_metadata(&mark).is_ok() {
+    let shown = mark.display().to_string();
+    if std::fs::read(&mark).is_ok_and(|found| found == line.as_bytes()) {
         return Ok(());
     }
-    let shown = mark.display().to_string();
-    let written = incan_std_primitives::ownership::create_private(&shown)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
-    match written {
-        Ok(()) => Ok(()),
-        // A second command that marks the same home at once.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(format!("cannot write {shown}: {error}")),
-    }
+    let staged = Path::new(home).join(staged_mark_name(name));
+    let written = write_staged_mark(&staged, line)
+        .and_then(|()| incan_std_primitives::held_files::replace_file_when_free(&staged, &mark));
+    written.map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        format!("cannot write {shown}: {error}")
+    })
+}
+
+/// A private name in the home for a mark being written, apart from any other process's and from this one's others.
+fn staged_mark_name(name: &str) -> String {
+    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(".{name}.{}.{count}", std::process::id())
+}
+
+/// Write `line` into the new private file `staged`, closed before it is moved.
+fn write_staged_mark(staged: &Path, line: &str) -> io::Result<()> {
+    let mut file = incan_std_primitives::ownership::create_private(&staged.display().to_string())?;
+    std::io::Write::write_all(&mut file, line.as_bytes())
 }
 
 #[cfg(all(test, unix))]

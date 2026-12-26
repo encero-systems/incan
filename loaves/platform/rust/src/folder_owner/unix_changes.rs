@@ -1,13 +1,14 @@
 //! Who besides its owner may change a folder on Unix, read from the one observation that also gave its kind and owner:
-//! its write bits, its sticky bit and its group. A group counts only when it has a member besides the running user and
-//! root, so a folder of a group only that user is in, as a user's private group is, is that user's alone.
+//! its write bits, its sticky bit and its group. A group counts unless no account besides the running user and root is
+//! found in it, on a host whose account sources can all be listed or in the user's private group, so such a folder is
+//! that user's alone.
 
 use std::io;
 use std::path::Path;
 
 use crate::EntryStatus;
 
-use super::group_members::others_in_group;
+use super::group_members::{GroupReach, others_in_group};
 
 /// The write bit of the group.
 const GROUP_WRITES: i64 = 0o020;
@@ -28,8 +29,8 @@ pub(super) struct UnreadableGroup {
 }
 
 /// Who besides `running` may change the folder `found` observed, add to it or replace what it holds, in words: the
-/// other members of its group where the group may write and has a member besides `running` and root, and `others`
-/// where every account may write. Empty when nobody else may.
+/// other members of its group where the group may write and may hold an account besides `running` and root, and
+/// `others` where every account may write. Empty when nobody else may.
 pub(super) fn others_who_may_change(found: &EntryStatus, running: &str) -> Result<Vec<String>, UnreadableGroup> {
     let mode = found.status.mode;
     let mut others = Vec::new();
@@ -40,12 +41,14 @@ pub(super) fn others_who_may_change(found: &EntryStatus, running: &str) -> Resul
         })?;
         // A seam user that is no number is nobody the directory knows.
         let user = running.parse::<u32>().unwrap_or(u32::MAX);
-        let (name, shared) = others_in_group(gid, user).map_err(|error| UnreadableGroup {
+        let (name, reach) = others_in_group(gid, user).map_err(|error| UnreadableGroup {
             group: found.group.clone(),
             error,
         })?;
-        if shared {
-            others.push(group_word(&name));
+        match reach {
+            GroupReach::Alone => {}
+            GroupReach::Members => others.push(group_word(&name)),
+            GroupReach::Unlisted => others.push(unlisted_group_word(&name)),
         }
     }
     if mode & OTHERS_WRITE != 0 {
@@ -66,6 +69,14 @@ pub(super) fn others_who_may_replace(found: &EntryStatus, running: &str) -> Resu
 /// The words for the other members of the group `name`.
 pub(super) fn group_word(name: &str) -> String {
     format!("the other members of its group {name}")
+}
+
+/// The words for the members of the group `name` that a directory service of the host may hold without listing them.
+pub(super) fn unlisted_group_word(name: &str) -> String {
+    format!(
+        "{} (this host has account sources whose accounts cannot all be listed)",
+        group_word(name)
+    )
 }
 
 /// The `chmod` argument that ends what `others` may do: `g-w`, `o-w` or `go-w`.

@@ -195,6 +195,8 @@ pub def convertbits(
             bits -= to_bits
             # Emit the highest complete output group currently in the accumulator.
             out.append((acc // _pow2(bits)) % _pow2(to_bits))
+            # Only the bits not yet emitted stay, so the accumulator stays below `from_bits + to_bits` bits.
+            acc = acc % _pow2(bits)
     if pad:
         if bits > 0:
             out.append((acc * _pow2(to_bits - bits)) % _pow2(to_bits))

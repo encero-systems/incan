@@ -97,22 +97,53 @@ pub(super) fn project(
     source: &str,
     module: &mut BodyIrModule,
     scopes: &ExecutableScopeRecords,
+    names: Option<&incan_frontend::package_paths::PackagePathNames<'_>>,
 ) -> Result<NamespacePlanningProjection, String> {
     let mut constructed_rust = BTreeSet::new();
     constructed_rust_items(module, &mut constructed_rust);
     let nominal_frames = namespace_nominal_frames(module);
-    let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames)
+    let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames, names)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
+    let preparation = NamespacePreparationRecord {
+        calls: call_sites(module),
+        constructed_rust,
+        receiver_calls: receiver_calls(module),
+    };
+    let call_targets = retained_dependency_call_targets(module);
+    // With names, the companion names each package declaration by its stable path.
+    let (identity_texts, nominal_payload) = match names {
+        Some(names) => {
+            let named = call_targets
+                .iter()
+                .chain(preparation.calls.iter().map(|call| &call.target))
+                .chain(
+                    preparation
+                        .receiver_calls
+                        .iter()
+                        .flat_map(|call| [&call.method, &call.target]),
+                )
+                .map(|identity| (identity.clone(), names.identity_text(identity)))
+                .collect();
+            let payload = (!nominal_frames.is_empty())
+                .then(|| {
+                    incan_frontend::typechecker::executable_frames::nominal_planning::encode_nominal_frames(
+                        &nominal_frames,
+                        Some(names),
+                    )
+                })
+                .transpose()?;
+            (named, payload)
+        }
+        None => Default::default(),
+    };
     Ok(NamespacePlanningProjection {
         declarations: declarations.directory,
         declaration_items: declarations.items,
         nominal_frames,
-        call_targets: retained_dependency_call_targets(module),
-        preparation: NamespacePreparationRecord {
-            calls: call_sites(module),
-            constructed_rust,
-            receiver_calls: receiver_calls(module),
-        },
+        call_targets,
+        preparation,
+        identity_texts,
+        nominal_payload,
     })
 }
 

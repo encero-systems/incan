@@ -8,7 +8,7 @@ from pub::internal_models.executable_items import executable_item_key
 from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
 from compiler_body_keys import body_key
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys
+from compiler_body_projection import dependency_read_keys, dependency_signature_key
 from compiler_body_row_headers import CompiledRowHeader
 from compiler_body_values import select_checking_pairs
 from compiler_executable_scopes import ExecutableScopeInputs
@@ -105,8 +105,6 @@ pub def stage_compiled_body_values(
                 environment.add(dependency.identity)
             offered.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
-                local_reads.append(prepared_product_request(key))
-            for key in dependency_span_keys(projections, dependency, editable_packages)?:
                 local_reads.append(prepared_product_request(key))
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>

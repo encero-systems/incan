@@ -29,26 +29,45 @@ fn map_method(name: &str, receiver: &str, result: &str) -> RustMethodSig {
 }
 
 /// `std::collections::HashMap<K, V, S>` with a defaulted hasher parameter, as Rust declares it, and its
-/// `len(&self)`, `clear(&mut self)` and a `peek(&self) -> &V` lending a stored value, as `OccupiedEntry.get` does.
+/// `len(&self)`, `clear(&mut self)`, a `peek(&self) -> &V` lending a stored value, as `OccupiedEntry.get` does, and
+/// two results that hold the value type: `slot(&self) -> Option<V>` and `holder(&self) -> Holder<K, V>`, a native
+/// generic owner as `entry` returns one.
 fn map_facts() -> BTreeMap<String, RustItemMetadata> {
-    BTreeMap::from([(
-        "std::collections::HashMap".to_owned(),
-        RustItemMetadata {
-            canonical_path: "std::collections::HashMap".into(),
-            definition_path: None,
-            visibility: RustVisibility::Public,
-            kind: RustItemKind::Type(RustTypeInfo {
-                type_params: vec!["K".into(), "V".into(), "S".into()],
-                type_param_defaults: vec![None, None, Some("i64".into())],
-                methods: vec![
-                    map_method("len", "&Self", "usize"),
-                    map_method("clear", "&mut Self", "()"),
-                    map_method("peek", "&Self", "&V"),
-                ],
-                ..RustTypeInfo::default()
-            }),
-        },
-    )])
+    BTreeMap::from([
+        (
+            "std::collections::HashMap".to_owned(),
+            RustItemMetadata {
+                canonical_path: "std::collections::HashMap".into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind: RustItemKind::Type(RustTypeInfo {
+                    type_params: vec!["K".into(), "V".into(), "S".into()],
+                    type_param_defaults: vec![None, None, Some("i64".into())],
+                    methods: vec![
+                        map_method("len", "&Self", "usize"),
+                        map_method("clear", "&mut Self", "()"),
+                        map_method("peek", "&Self", "&V"),
+                        map_method("slot", "&Self", "std::option::Option<V>"),
+                        map_method("holder", "&Self", "std::collections::hash_map::Holder<K, V>"),
+                    ],
+                    ..RustTypeInfo::default()
+                }),
+            },
+        ),
+        (
+            "std::collections::hash_map::Holder".to_owned(),
+            RustItemMetadata {
+                canonical_path: "std::collections::hash_map::Holder".into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind: RustItemKind::Type(RustTypeInfo {
+                    type_params: vec!["K".into(), "V".into()],
+                    type_param_defaults: vec![None, None],
+                    ..RustTypeInfo::default()
+                }),
+            },
+        ),
+    ])
 }
 
 /// Map values that store a Callable: an Option of one, and a plain one.
@@ -93,9 +112,8 @@ def count() -> int:
     return int(HashMap.len(table))
 "#;
 
-/// Check and lower `source` against the map facts, and return its plan with the type arguments of its
-/// `HashMap.<method>(table)` call as the plan spells them.
-fn map_call(source: &str, method: &str) -> Result<(incan_lowering::Plan, String), Box<dyn std::error::Error>> {
+/// Check `source` against the map facts and build its Body IR module.
+fn map_module(source: &str) -> Result<super::bir::BodyIrModule, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
     let mut loaves = Arc::try_unwrap(prelude).map_err(|_| "shared callable prelude")?;
@@ -117,7 +135,13 @@ fn map_call(source: &str, method: &str) -> Result<(incan_lowering::Plan, String)
         include_inline_tests: false,
         stored_callable_contracts: None,
     };
-    let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
+    Ok(crate::body_ir::build_body_ir_module(&program, &[], &facts, &context))
+}
+
+/// Check and lower `source` against the map facts, and return its plan with the type arguments of its
+/// `HashMap.<method>(table)` call as the plan spells them.
+fn map_call(source: &str, method: &str) -> Result<(incan_lowering::Plan, String), Box<dyn std::error::Error>> {
+    let module = map_module(source)?;
     let plan = super::borrowed_plans::lower_modules(source, std::slice::from_ref(&module))?;
     let count = plan
         .functions
@@ -230,5 +254,41 @@ fn a_callable_a_rust_method_lends_is_cloned_into_an_owned_binding() -> Result<()
     let tail = "    factory: Callable[() -> int] = HashMap.peek(table)\n    return factory()\n";
     let (plan, _) = map_call(&lending(tail), "peek")?;
     assert!(count_body(&plan)?.contains("CloneClosure"));
+    Ok(())
+}
+
+/// A Rust method whose result holds the map's value type, an `Option` of it or a native generic owner of it as
+/// `HashMap.entry` returns one, gives its result the map's own Callable storage. The result was read back from the
+/// specialized Rust display, which spells a stored Callable as a function pointer, so a local bound to it, or a
+/// pattern over it, named a second layout of the call's own result.
+#[test]
+fn a_rust_result_holding_stored_callables_keeps_their_storage() -> Result<(), Box<dyn std::error::Error>> {
+    for method in ["slot", "holder"] {
+        let source = OPTIONAL.replace(
+            "    return int(HashMap.len(table))\n",
+            &format!("    kept = HashMap.{method}(table)\n    return int(HashMap.len(table))\n"),
+        );
+        let module = map_module(&source)?;
+        let count = module
+            .bodies
+            .iter()
+            .find(|body| body.name == "count")
+            .ok_or("missing count")?;
+        let kept = count
+            .locals
+            .iter()
+            .find(|local| local.name.as_deref() == Some("kept"))
+            .ok_or("missing kept")?;
+        let rendered = format!("{:?}", kept.ty);
+        assert!(
+            rendered.contains(incan_semantics_core::OWNED_CALLABLE_STORAGE),
+            "{method}: {rendered}"
+        );
+        // The test's `Holder` declares no native layout, so only the `Option` result is lowered as well.
+        if method == "slot" {
+            let (_, arguments) = map_call(&source, method)?;
+            assert!(!arguments.is_empty(), "{method}");
+        }
+    }
     Ok(())
 }

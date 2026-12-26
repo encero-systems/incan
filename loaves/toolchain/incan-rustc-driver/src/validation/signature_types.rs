@@ -319,3 +319,14 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
                 | Scalar::Never
         )
 }
+
+/// Whether one input of `holder` is the lent list carrier, the address of a list's elements (#2426). Only the
+/// runtime's `lent_list`, a generator expression's lifted step and that step's environment constructor take it: the
+/// checker keeps the list in place while the generator that reads it is used. Every other input refuses it.
+pub(super) fn lent_list_input(holder: &str, ty: &Scalar) -> bool {
+    let lent = matches!(ty, Scalar::RawPointer(false, pointee)
+        if matches!(pointee.as_slice(), [Scalar::NativeSlice(elements)]
+            if matches!(elements.as_slice(), [element] if native_sequence_element(element))));
+    lent && (holder == incan_mir_plan_native::plan::LENT_LIST_PATH
+        || holder.starts_with(incan_mir_plan_native::plan::GENERATOR_STEP_PREFIX))
+}

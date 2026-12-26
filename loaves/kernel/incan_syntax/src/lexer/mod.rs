@@ -165,6 +165,7 @@ impl<'a> Lexer<'a> {
         iter.next().map(|(_, c)| c)
     }
 
+    /// Takes the next character and moves the position past it.
     fn advance(&mut self) -> Option<char> {
         if let Some((pos, c)) = self.chars.next() {
             self.current_pos = pos + c.len_utf8();

@@ -1,12 +1,14 @@
-//! The folder rule on Unix: who may change a folder, read from one observation, with a group counted only when it has
-//! another member; the texts that fit what a command meets; and the mark a created home carries.
+//! The folder rule on Unix: who may change a folder, read from one observation, with a group counted unless it is
+//! found to hold only the user; the texts that fit what a command meets; and the mark a created home carries.
 
 use std::path::Path;
 
-use super::group_members::others_in_group;
+use super::group_members::{GroupReach, others_in_group};
 use super::refusals::{as_root, modeless_folder, own_open_holder, unreadable_group};
 use super::tests::{TestResult, in_fresh, mode, set_mode, text};
-use super::unix_changes::{OTHERS, group_word, keeps_modes, others_who_may_change, others_who_may_replace};
+use super::unix_changes::{
+    OTHERS, group_word, keeps_modes, others_who_may_change, others_who_may_replace, unlisted_group_word,
+};
 use super::{
     HOME_MARK, foreign_folder, kept_no_mode, make_own_folder, own_folder, require_own_folder, writable_folder,
 };
@@ -17,7 +19,7 @@ fn group_of(path: &Path) -> Result<u32, Box<dyn std::error::Error>> {
     Ok(entry_status(text(path)?)?.group.parse()?)
 }
 
-/// A group of this process that has a member besides its user and root, by number and name; none on a host where
+/// A group of this process that counts as others, by number and the words a refusal names it with; none on a host where
 /// every group of the process is its own.
 fn shared_group() -> Result<Option<(u32, String)>, Box<dyn std::error::Error>> {
     let running: u32 = own_owner()?.parse()?;
@@ -28,8 +30,10 @@ fn shared_group() -> Result<Option<(u32, String)>, Box<dyn std::error::Error>> {
     let read = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
     groups.truncate(usize::try_from(read)?);
     for gid in groups {
-        if let Ok((name, true)) = others_in_group(gid, running) {
-            return Ok(Some((gid, name)));
+        match others_in_group(gid, running) {
+            Ok((name, GroupReach::Members)) => return Ok(Some((gid, group_word(&name)))),
+            Ok((name, GroupReach::Unlisted)) => return Ok(Some((gid, unlisted_group_word(&name)))),
+            _ => {}
         }
     }
     Ok(None)
@@ -41,13 +45,13 @@ fn set_group(path: &Path, gid: u32) -> TestResult {
     Ok(())
 }
 
-/// A folder that holds a home and that a group with another member may change is refused before anything is made,
-/// naming the folder, its group and `chmod g-w`; sticky, it passes, since others may only add there. The same folder
-/// with a group only this user and root are in passes, as a folder made under a umask of 002 does.
+/// A folder that holds a home and that a shared group may change is refused before anything is made, naming the
+/// folder, its group and `chmod g-w`; sticky, it passes, since others may only add there. The same folder in a group
+/// that holds only this user passes, as a folder made under a umask of 002 does.
 #[test]
 fn a_holder_a_shared_group_can_change_is_refused() -> TestResult {
-    let Some((shared, name)) = shared_group()? else {
-        eprintln!("no group of this process has another member; the refusal is covered through the seam only");
+    let Some((shared, words)) = shared_group()? else {
+        eprintln!("no group of this process counts as others; the refusal is covered through the seam only");
         return Ok(());
     };
     in_fresh("shared-holder", |root, _| {
@@ -59,7 +63,7 @@ fn a_holder_a_shared_group_can_change_is_refused() -> TestResult {
         set_group(&holder, shared)?;
         set_mode(&holder, 0o775)?;
         let resolved = std::fs::canonicalize(&holder)?;
-        let expected = own_open_holder(text(&resolved)?, named, "home", &[group_word(&name)]);
+        let expected = own_open_holder(text(&resolved)?, named, "home", &[words]);
         assert_eq!(make_own_folder(named, "home"), Err(expected.clone()));
         assert!(
             expected.contains(&format!("run `chmod g-w {}`", resolved.display())),
@@ -75,7 +79,7 @@ fn a_holder_a_shared_group_can_change_is_refused() -> TestResult {
         std::fs::remove_dir_all(&folder)?;
         set_mode(&holder, 0o775)?;
         let running: u32 = own_owner()?.parse()?;
-        if !others_in_group(own_group, running)?.1 {
+        if others_in_group(own_group, running)?.1 == GroupReach::Alone {
             set_group(&holder, own_group)?;
             make_own_folder(named, "home")?;
             require_own_folder(named, "home")?;
@@ -113,14 +117,14 @@ fn a_holder_others_can_change_is_refused_unless_sticky() -> TestResult {
     })
 }
 
-/// A home, bakery or store that others, or a group with another member, can write is refused with the `chmod` that
-/// ends it; one its group can write passes where the group has no member but this user and root. A folder of no such
-/// role is not judged by its mode here.
+/// A home, bakery or store that others, or a shared group, can write is refused with the `chmod` that ends it; one its
+/// group can write passes where no other account is found in the group and that answer can be trusted. A folder of no
+/// such role is not judged by its mode here.
 #[test]
 fn a_folder_others_can_write_is_refused() -> TestResult {
     in_fresh("writable-folder", |root, path| {
         let running = own_owner()?;
-        let private = !others_in_group(group_of(root)?, running.parse()?)?.1;
+        let private = others_in_group(group_of(root)?, running.parse()?)?.1 == GroupReach::Alone;
         for bits in [0o775, 0o757, 0o777] {
             set_mode(root, bits)?;
             let others = others_who_may_change(&entry_status(path)?, &running).map_err(|group| group.error)?;
@@ -236,6 +240,52 @@ fn a_created_home_says_it_is_one() -> TestResult {
         make_own_folder(text(&existing)?, "home")?;
         assert_eq!(std::fs::read_to_string(existing.join(name))?, line);
         make_own_folder(text(&existing)?, "home")?;
+        Ok(())
+    })
+}
+
+/// A mark is whole or absent: an empty one, as a process that ended midway would have left, and one with other content
+/// are replaced whole by the next writing call and left as they are by a reading one; a whole mark is only read.
+#[test]
+fn a_home_mark_is_made_whole_and_a_whole_one_is_not_rewritten() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+    in_fresh("home-mark-whole", |root, _| {
+        let (name, line) = HOME_MARK;
+        let home = root.join("home");
+        std::fs::create_dir(&home)?;
+        set_mode(&home, 0o700)?;
+        let mark = home.join(name);
+        for found in ["", "incan.home/0\n", "incan.home/1"] {
+            std::fs::write(&mark, found)?;
+            require_own_folder(text(&home)?, "home")?;
+            assert_eq!(
+                std::fs::read_to_string(&mark)?,
+                found,
+                "a reading check changed the mark"
+            );
+            make_own_folder(text(&home)?, "home")?;
+            assert_eq!(
+                std::fs::read_to_string(&mark)?,
+                line,
+                "the mark {found:?} was not made whole"
+            );
+            assert_eq!(mode(&mark)?, 0o600);
+        }
+        let whole = std::fs::metadata(&mark)?;
+        make_own_folder(text(&home)?, "home")?;
+        let after = std::fs::metadata(&mark)?;
+        assert_eq!(
+            (after.ino(), after.mtime(), after.mtime_nsec()),
+            (whole.ino(), whole.mtime(), whole.mtime_nsec())
+        );
+        let names = std::fs::read_dir(&home)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(
+            names,
+            [std::ffi::OsString::from(name)],
+            "a staged mark was left in the home"
+        );
         Ok(())
     })
 }

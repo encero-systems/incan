@@ -28,7 +28,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
     if let Some(selected) = unit.mixed_rust:
         # 1. The preceding list is a hint, and the rechecked key must still match its original producer.
         project = Path(unit.project_root)
-        directory = project.joinpath("target/incan/mixed")
+        directory = unit.build_directory().joinpath("mixed")
         make_directory(directory)?
         selection = directory.joinpath(selector_of(unit, selected)?)
         make_directory(selection)?
@@ -96,7 +96,7 @@ pub def mixed_rust_arguments(
 pub def verify_mixed_rust(unit: UnitDescription, toolchain: Toolchain, output: Path) -> Result[None, str]:
     """Prove the linked Rust crate selected the same inputs as its scoped dependency discovery."""
     if let Some(selected) = unit.mixed_rust:
-        directory = Path(unit.project_root).joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+        directory = unit.build_directory().joinpath("mixed").joinpath(selector_of(unit, selected)?)
         let held = io_result(directory.joinpath("inputs.d").lock_exclusive())?
         key = observed(
             unit, toolchain, selected, dependency_path(output), selection_arguments(unit, selected)?,
@@ -120,7 +120,7 @@ def observed(
 ) -> Result[Key, str]:
     """Key exactly the selected physical Rust files, remapped arguments and observed environment variables."""
     project = Path(unit.project_root)
-    directory = project.joinpath("target/incan/mixed").joinpath(selector_of(unit, selected)?)
+    directory = unit.build_directory().joinpath("mixed").joinpath(selector_of(unit, selected)?)
     return library_key(
         project, directory, dependencies, arguments, environment, [],
         toolchain, compiler, source_root=selected.source_root, source_pass=unit.source_pass,

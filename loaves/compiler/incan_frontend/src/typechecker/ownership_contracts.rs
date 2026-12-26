@@ -22,6 +22,7 @@ pub(super) mod defaults;
 mod dictionary;
 pub(super) mod flow;
 mod iteration;
+mod lazy_exits;
 pub(super) mod lending;
 mod local_sources;
 pub(in crate::typechecker) mod loop_items;
@@ -139,10 +140,17 @@ impl TypeCheckInfo {
             .find_map(|(local, mode)| (mode.annotation == local.declaration_span).then_some(mode.annotation))
     }
 
-    /// Ordinary place aliases use the checked graph without giving the whole callable an explicit input ABI.
+    /// Ordinary place aliases use the checked graph without giving the whole callable an explicit input ABI. A body
+    /// that declares no place mode is one when its recorded flow was projected as one: a body that needs its flow only
+    /// for a local bound to a `setdefault` entry.
     pub(crate) fn ordinary_place_body(&self, owner: &CanonicalSymbolId) -> bool {
-        self.place_mode_span(owner).is_some()
-            && !self.declarations.ownership_contracts.contains_key(owner)
+        if self.place_mode_span(owner).is_none() {
+            return matches!(
+                self.protocols.explicit_input_flow.get(owner),
+                Some(InputFlow::Checked { graph, .. }) if graph.ordinary_place_aliases
+            );
+        }
+        !self.declarations.ownership_contracts.contains_key(owner)
             && !self
                 .protocols
                 .explicit_local_modes
@@ -159,7 +167,7 @@ impl TypeCheckInfo {
 /// An indexed local must have the permission to take its loan even in a body checked with ordinary native ownership.
 fn native_borrow_conflict(graph: &flow::Graph, conflict: &flow::Conflict, facts: &TypeCheckInfo) -> bool {
     match conflict.kind {
-        flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) => true,
+        flow::ConflictKind::ActiveLoan(_) | flow::ConflictKind::Outlives(_) | flow::ConflictKind::Escapes(..) => true,
         // A local partial's kept preset moves its place in; an ordinary body reports a later use of that place, as it
         // reports a conflict with a partial's loan.
         flow::ConflictKind::Moved(origin) => report::partial_kept_preset(graph, origin, facts),
@@ -403,7 +411,8 @@ impl TypeChecker {
     }
 
     /// Build and publish the input flow of the callable `identity`, when its `body` needs one. A call through a local
-    /// partial needs the explicit flow only for what it supplies itself, not for the presets the partial holds.
+    /// partial needs the explicit flow only for what it supplies itself, not for the presets the partial holds. A body
+    /// that needs the flow only for a local bound to a `setdefault` entry is projected as an ordinary place body.
     fn record_input_flow(
         &mut self,
         callable: CallableSource<'_>,
@@ -424,9 +433,8 @@ impl TypeChecker {
                         .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))
             })
         });
-        let requires_explicit_flow = requires_declared_flow
+        let requires_explicit_inputs = requires_declared_flow
             || checked_environment
-            || binds_entry_view
             || self
                 .type_info
                 .protocols
@@ -447,6 +455,7 @@ impl TypeChecker {
                                         })
                                 })))
                 });
+        let requires_explicit_flow = requires_explicit_inputs || binds_entry_view;
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);
         let may_classify_dictionary_lookup = self.dictionary_lookup_bodies.remove(&identity);
@@ -459,7 +468,11 @@ impl TypeChecker {
             || may_take_loop_items
             || retains_lazy_result
             || may_conflict_through_borrows;
-        let ordinary_places = self.type_info.ordinary_place_body(&identity);
+        // A local bound to a `setdefault` entry aliases the stored value as an ordinary place alias does, so a body
+        // that needs its proof for that alone is projected in the ordinary-place profile: a builtin that only
+        // observes its inputs, such as `get` or `upper`, is read there without explicit input facts.
+        let ordinary_places =
+            self.type_info.ordinary_place_body(&identity) || (binds_entry_view && !requires_explicit_inputs);
         if !needs_input_flow {
             self.drop_ordinary_input_calls(&identity);
             return;
@@ -493,6 +506,7 @@ impl TypeChecker {
             &reports.call_alias_overlaps,
             view_refused,
             borrow_conflicts_only,
+            ordinary_places,
             span,
         );
         for (site, pairs) in reports.call_alias_overlaps {
@@ -604,13 +618,15 @@ impl TypeChecker {
 
     /// Settle a built source graph into its recorded flow. A graph whose returned view was refused has no proof; an
     /// analyzed graph records its read-only dictionary lookups and reports its conflicts, only its active-loan
-    /// conflicts when the body is checked for borrow conflicts alone.
+    /// conflicts when the body is checked for borrow conflicts alone. `ordinary_places` marks a graph projected as an
+    /// ordinary place body, which [`TypeCheckInfo::ordinary_place_body`] reads back from the recorded flow.
     fn settled_input_flow(
         &mut self,
         graph: Result<flow::Graph, Unavailable>,
         call_alias_overlaps: &[(Span, Vec<CallInputOverlap>)],
         view_refused: bool,
         borrow_conflicts_only: bool,
+        ordinary_places: bool,
         span: Span,
     ) -> InputFlow {
         match graph {
@@ -621,7 +637,7 @@ impl TypeChecker {
             }),
             Ok(mut graph) => {
                 self.errors.extend(loop_items::settle(&mut graph, &mut self.type_info));
-                graph.ordinary_place_aliases = self.type_info.ordinary_place_body(&graph.owner);
+                graph.ordinary_place_aliases = ordinary_places || self.type_info.ordinary_place_body(&graph.owner);
                 if graph.ordinary_place_aliases {
                     graph.retain_observable_store_accesses();
                 }
@@ -828,7 +844,7 @@ fn body_retains_lazy_result(body: &[Spanned<Statement>], facts: &TypeCheckInfo) 
         let retains = match &statement.node {
             Statement::Assignment(assignment) => {
                 value_retains_lazy_result(&assignment.value, facts, false)
-                    && lazy_value_conflicts_later(&assignment.value, tail, facts)
+                    && (lazy_value_conflicts_later(&assignment.value, tail, facts) || reader_may_leave(tail, facts))
             }
             Statement::Return(Some(value)) => value_retains_lazy_result(value, facts, true),
             Statement::For(loop_) => {
@@ -886,6 +902,52 @@ fn lazy_value_conflicts_later(value: &Spanned<Expr>, tail: &[Spanned<Statement>]
     sources
         .iter()
         .any(|source| body_conflicts_with_binding(tail, source, facts))
+}
+
+/// Whether a later statement returns or yields a value that carries a lazy reader: a local holding a generator or
+/// iterator, alone or inside a tuple or list display. The flow then checks that the reader holds no loan of storage
+/// that ends with the body (`flow::lazy_escapes`).
+fn reader_may_leave(body: &[Spanned<Statement>], facts: &TypeCheckInfo) -> bool {
+    body.iter().any(|statement| match &statement.node {
+        Statement::Return(Some(value)) => carries_reader(value, facts),
+        Statement::Expr(expression) => {
+            matches!(&expression.node, Expr::Yield(Some(value)) if carries_reader(value, facts))
+        }
+        Statement::If(branch) => {
+            reader_may_leave(&branch.then_body, facts)
+                || branch
+                    .elif_branches
+                    .iter()
+                    .any(|(_, body)| reader_may_leave(body, facts))
+                || branch
+                    .else_body
+                    .as_deref()
+                    .is_some_and(|body| reader_may_leave(body, facts))
+        }
+        Statement::For(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::While(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::Loop(loop_) => reader_may_leave(&loop_.body, facts),
+        Statement::Unsafe(block) => reader_may_leave(&block.body, facts),
+        Statement::VocabBlock(block) => reader_may_leave(&block.body, facts),
+        _ => false,
+    })
+}
+
+/// Whether a leaving value names a lazy reader local, directly or as an element of a tuple or list display.
+fn carries_reader(value: &Spanned<Expr>, facts: &TypeCheckInfo) -> bool {
+    match &value.node {
+        Expr::Paren(inner) => carries_reader(inner, facts),
+        Expr::Tuple(items) => items.iter().any(|item| carries_reader(item, facts)),
+        Expr::List(entries) => entries.iter().any(|entry| match entry {
+            crate::ast::ListEntry::Element(item) | crate::ast::ListEntry::Spread(item) => carries_reader(item, facts),
+        }),
+        Expr::Ident(_) => facts.expr_type(value.span).is_some_and(|ty| {
+            ty.iterator_item_type().is_some()
+                || matches!(ty, ResolvedType::Generic(name, _)
+                    if collections::from_str(name) == Some(CollectionTypeId::Generator))
+        }),
+        _ => false,
+    }
 }
 
 /// Activate direct-loop lazy flow only when the body reaches the same stored source. Iteration replacement uses the

@@ -46,8 +46,12 @@ from pub::internal_models.records import (
     encode_record_key,
 )
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
-pub from compiler_receipt_projections import ReceiptProjectionCache
-from compiler_receipt_projections import authenticated_receipt, receipt_record_key, validate_receipt_authority
+from compiler_receipt_projections import (
+    authenticated_receipt, receipt_certificate, receipt_record_key, validate_receipt_authority,
+)
+from compiler_namespace_certificates import (
+    CertificateHealing, certified_family, recorded_certificate, stage_namespace_certificate,
+)
 from compiler_evaluation_history import SupersededOutput, retained_evaluation, stage_superseded
 from compiler_slot_renewal import SlotRenewal
 from compiler_graph_rows import (
@@ -121,6 +125,9 @@ pub model PreparedEvaluation:
     pub receipt_root: str
     pub evaluation_key: str
     pub edge_count: int
+    # The revisions the staged pointer and evaluation take in the index: digests of their bytes.
+    pub pointer_revision: str = ""
+    pub evaluation_revision: str = ""
 
 
 pub model ReusableEvaluation:
@@ -228,8 +235,15 @@ pub def prepare_staged_evaluation(
 
     stage_value(transaction, value_key, value)
     stage_value(transaction, receipt_key, receipt_value)
+    pointer = encode_pointer(value_key)?
+    staged_pointer = hexlify(sha256.digest(pointer))
+    staged_evaluation = hexlify(sha256.digest(evaluation))
     stage_put(transaction, evaluation_key, evaluation)
-    stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, encode_pointer(value_key)?)
+    stage_put(transaction, output_index_key(receipt.scope.profile, value_key)?, pointer)
+    if certified_family(receipt.preparation.output.family):
+        stage_namespace_certificate(
+            transaction, receipt.scope.profile, value_key, staged_evaluation, receipt.preparation.rank_certificate,
+        )?
     forward = forward_reads(value_key, receipt.scope.profile, edges)
     incoming = incoming_keys(forward)?
     slot = record_slot(value_key)?
@@ -244,6 +258,8 @@ pub def prepare_staged_evaluation(
             receipt_root=receipt_root,
             evaluation_key=evaluation_key,
             edge_count=len(edges),
+            pointer_revision=staged_pointer,
+            evaluation_revision=staged_evaluation,
         ),
     )
 
@@ -565,25 +581,29 @@ pub model NamespaceRecordSelection:
 
 
 pub def reusable_namespace_records(
-    selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    selected: Snapshot, profile: str, slots: OutputSlots, cutoff: EditCutoff, mut healing: CertificateHealing,
     frames: PlanReads,
 ) -> Result[NamespaceRecordSelection, str]:
     """Verify all selected namespace records under one shared set of witness reads."""
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    namespaces = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, receipts, frames)?
-    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, receipts, frames)?
+    namespaces = select_namespace_records(selected, "namespace", profile, slots, verified, cutoff, healing, frames)?
+    headers = select_namespace_records(selected, "namespace-header", profile, slots, verified, cutoff, healing, frames)?
     interfaces = select_namespace_records(
-        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, receipts, frames,
+        selected, NAMESPACE_INTERFACE_FAMILY, profile, slots, verified, cutoff, healing, frames,
     )?
     return Ok(NamespaceRecordSelection(frames=namespaces, headers=headers, interfaces=interfaces))
 
 
 pub def select_namespace_records(
     selected: Snapshot, family: str, profile: str, slots: OutputSlots,
-    mut verified: Dict[str, tuple[RecordRequest, str]], cutoff: EditCutoff, mut receipts: ReceiptProjectionCache,
+    mut verified: Dict[str, tuple[RecordRequest, str]], cutoff: EditCutoff, mut healing: CertificateHealing,
     frames: PlanReads,
 ) -> Result[list[NamespaceRecord], str]:
-    """Defer namespace payloads and retain only their certified metadata when witnesses need no recheck."""
+    """
+    Defer namespace payloads and retain only their certified metadata when witnesses need no recheck. A slot's rank
+    certificate is its recorded one while that belongs to the current evaluation; otherwise it is read through the
+    receipt and recorded with the request.
+    """
     outputs = family_outputs(selected, family, profile, Some(slots), frames)?
     ordinary = [output for output in outputs if not cutoff.revalidates(output) and slots.plan_reach is None]
     frames.select_locations(selected, ordinary + [evaluation_record_key(profile, output) for output in ordinary])?
@@ -606,7 +626,7 @@ pub def select_namespace_records(
             evaluation = match completed.get(output):
                 Some(value) => value
                 None => continue
-            certificate = receipts.certificate(selected, evaluation, frames)?
+            certificate = slot_certificate(selected, profile, output, evaluation, healing, frames)?
             note_graph_demand("evaluation-frame", selected, output)
             location = match frames.location(selected, output)?:
                 Some(found) if not found.tombstone => found
@@ -614,6 +634,28 @@ pub def select_namespace_records(
             records.append(NamespaceRecord(key=key, value_digest=evaluation.value_digest, location=Some(location),
                 rank_certificate=certificate, namespace=evaluation.namespace))
     return Ok(records)
+
+
+def slot_certificate(
+    selected: Snapshot, profile: str, output: str, evaluation: Evaluation, mut healing: CertificateHealing,
+    frames: PlanReads,
+) -> Result[str, str]:
+    """
+    One kept slot's rank certificate. The receipt must be in the index; it is read only when the slot has no recorded
+    certificate of its current evaluation, and the certificate read through it is then recorded.
+    """
+    match frames.location(selected, receipt_record_key(evaluation.receipt_root))?:
+        Some(found) if not found.tombstone => pass
+        _ => return Err("selected compiler evaluation is incomplete")
+    revision = match frames.location(selected, evaluation_record_key(profile, output))?:
+        Some(found) => hexlify(found.digest)
+        None => return Err("selected compiler evaluation is incomplete")
+    if let Some(recorded) = recorded_certificate(selected, profile, output, revision, frames)?:
+        return Ok(recorded)
+    certificate = receipt_certificate(selected, evaluation, frames)?
+    healing.heal(profile, output, revision, certificate)?
+    return Ok(certificate)
+
 
 pub def reusable_checker_records(
     selected: Snapshot, profile: str, slots: Option[OutputSlots], executable: bool = true, cutoff: EditCutoff = EditCutoff(),
@@ -1078,7 +1120,7 @@ def retire_edges(
         if let Some(pointer) = prior_pointer:
             if renewal.keeps_slot(
                 selected, transaction, profile, slot, pointer, prior.evaluation_key, prior.receipt_key, prior.output,
-                incoming_edges, plan_reads,
+                incoming_edges,
             )?:
                 return Ok(None)
     renewal.keep_held_edges(transaction, profile, earlier, incoming_edges, writing)?

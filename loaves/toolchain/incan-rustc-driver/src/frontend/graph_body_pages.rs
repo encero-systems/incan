@@ -92,6 +92,7 @@ pub(super) fn decode_body_page(
         stored,
         scope_digest,
         item_bytes: 0,
+        tables: None,
     })
 }
 
@@ -179,6 +180,11 @@ impl GraphBodyRecordPages {
 }
 
 impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordPages {
+    /// Resolve the package paths of every page this request reads against the Loaves it checks against.
+    fn bind_resolver(&self, resolver: &Arc<incan_frontend::package_paths::PackagePathResolver>) {
+        self.namespaces.scope_access.bind_resolver(resolver);
+    }
+
     fn has_owner(&self, identity: &str) -> bool {
         self.owner_page(identity).try_exists().unwrap_or(true)
     }
@@ -208,8 +214,12 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             ));
         }
         let generation = crate::native_search::FileGeneration::observe(&status);
+        let resolver = self.namespaces.scope_access.resolver();
+        let current = |tables: &incan_frontend::package_paths::AdoptedTables| {
+            resolver.map_or(tables.paths.is_empty(), |resolver| resolver.current(tables))
+        };
         if let Some(generation) = generation
-            && let Some(record) = decoded_pages::observed(generation, identity)
+            && let Some(record) = decoded_pages::observed(generation, identity, &current)
         {
             tracing::trace!(target: "incan::invocation", phase = "checker_page_retained", owner = identity);
             return self.bind_executable_scope(record).map(Some);
@@ -219,10 +229,31 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         .entered();
         let (encoded, generation) = read_checker_page(&path, generation, MAX_PAGE_BYTES)?;
         let digest: [u8; 32] = Sha256::digest(&encoded).into();
-        if let Some(record) = decoded_pages::decoded(digest, identity, generation) {
+        if let Some(record) = decoded_pages::decoded(digest, identity, generation, &current) {
             return self.bind_executable_scope(record).map(Some);
         }
-        let (page, bound) = self.open_named_body(decode_body_page(&encoded, identity)?)?;
+        let read = || self.open_named_body(decode_body_page(&encoded, identity)?);
+        let (page, bound) = match resolver {
+            None => read()?,
+            Some(resolver) => match resolver.read(read) {
+                Ok((opened, tables)) => {
+                    let (mut page, bound) = opened?;
+                    page.tables = Some(tables);
+                    (page, bound)
+                }
+                // A path the page names refers to no current declaration, or to more than one: the owner is checked.
+                Err(incan_frontend::typechecker::CheckedNamespaceError::PackagePath(refusal)) => {
+                    tracing::trace!(target: "incan::invocation", phase = "checker_page_path_refused", owner = identity,
+                        reason = %refusal);
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
+                        error.to_string(),
+                    ));
+                }
+            },
+        };
         decoded_pages::remember(digest, generation, &page, encoded.len());
         match bound {
             Some(record) => Ok(Some(record)),
@@ -319,10 +350,11 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         value: String,
         body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<incan_frontend::checker_records::ExecutableScopeWitness>,
+        tables: Option<incan_frontend::package_paths::AdoptedTables>,
         preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         self.namespaces
-            .publish(header, value, body_ir, executable_scopes, preparation);
+            .publish(header, value, body_ir, executable_scopes, tables, preparation);
     }
 
     fn retains_namespace(&self, source: &str) -> bool {

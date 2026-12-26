@@ -332,25 +332,29 @@ pub fn lower_closure(
 }
 
 /// Select how each call receives the environment's captures. A callable the closure only invokes is lent from the
-/// environment, and so is one that holds loans, because it has no clone. A partial's preset that its target only
-/// borrows is lent too, so a call copies nothing (`partial_callables::bind_defaulted_parameter`). The other captures
-/// keep their carrier, and a reusable call receives its own copy of each.
+/// environment, and so is one that holds loans, because it has no clone: the call takes a reference to the callable. A
+/// partial's preset that its target only borrows is lent too, so a call copies nothing
+/// (`partial_callables::bind_defaulted_parameter`): the call takes the collection's own shared reference, as a
+/// parameter that borrows it does. The other captures keep their carrier, and a reusable call receives its own copy of
+/// each.
 fn evaluator_captures(closure: &ClosureExpression<'_>, carriers: &[PlanType]) -> Vec<PlanType> {
     carriers
         .iter()
         .zip(closure.capture_locals)
         .map(|(carrier, &binding)| {
-            let lent = !closure.consumes_environment
-                && match carrier {
-                    PlanType::BorrowingClosure(_) => true,
-                    PlanType::Closure(_) => only_invokes_capture(closure, binding),
-                    _ => crate::partial_callables::lends_preset(closure.parameters, binding, carrier),
-                };
-            if lent {
-                PlanType::ScalarRef(vec![carrier.clone()])
-            } else {
-                carrier.clone()
+            if closure.consumes_environment {
+                return carrier.clone();
             }
+            let lent_callable = match carrier {
+                PlanType::BorrowingClosure(_) => true,
+                PlanType::Closure(_) => only_invokes_capture(closure, binding),
+                _ => false,
+            };
+            if lent_callable {
+                return PlanType::ScalarRef(vec![carrier.clone()]);
+            }
+            crate::partial_callables::lent_preset(closure.parameters, binding, carrier)
+                .unwrap_or_else(|| carrier.clone())
         })
         .collect()
 }
@@ -808,7 +812,9 @@ pub fn lifted_frame<'a>(
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
-        anchor: None,
+        // A closure lifted from a library default inlined at a call reports that call, as the default's statements do:
+        // its own spans are offsets into the library's source, not into this frame's.
+        anchor: builder.anchor.clone(),
         iteration_locals: Default::default(),
         walked_entries: Vec::new(),
         static_loop_candidates: Default::default(),
@@ -1164,7 +1170,8 @@ pub fn lower_later_clause(
 /// Identify a generated step by its checked position within the enclosing native frame.
 fn generator_step_name(builder: &Builder) -> String {
     format!(
-        "__incan_generator_step_{}{}",
+        "{}{}{}",
+        incan_mir_plan_native::plan::GENERATOR_STEP_PREFIX,
         builder.name,
         builder.helper_site_suffix()
     )
@@ -1203,7 +1210,10 @@ fn bind_step_arguments(
         let storage = &mut lifted.locals[table_position(destination)].ty;
         if *storage != *argument {
             let lent = matches!((&*storage, argument), (PlanType::List(leaf, depth), PlanType::ListRef(lent, lent_depth))
-                if leaf == lent && depth == lent_depth);
+                if leaf == lent && depth == lent_depth)
+                || crate::lent_lists::lent_list_element(argument).is_some_and(|element| {
+                    crate::lists::list_type_for_element(element).ok().as_ref() == Some(&*storage)
+                });
             if index >= capture_count
                 || !lent
                     && !matches!((&*storage, argument), (PlanType::FunctionPointer(checked), PlanType::Closure(captured)) if checked == captured)

@@ -1,0 +1,13 @@
+# behavior: a generator function cannot yield a generator that reads one of its local lists while the list is still used
+# expect-diagnostic: INCAN-T0001
+
+def readers() -> Generator[Generator[int]]:
+    inner = [1, 2]
+    g = (y for y in inner)
+    yield g
+    println(len(inner))
+
+
+def main() -> None:
+    for reader in readers():
+        println(reader.collect())

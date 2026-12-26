@@ -190,7 +190,7 @@ fn counted(items: RosterItems, demands: Arc<AtomicUsize>) -> RosterItems {
 /// namespace that read back whole and by one declaration.
 #[test]
 fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let mut module = repeated(PAST_ONE_WRITE, 1)?;
     // Each function gets its own canonical identity, so the roster's body lookup holds one key per function.
     for body in &mut module.bodies {
@@ -198,9 +198,9 @@ fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn 
             canonical.declaration_name = body.name.clone();
         }
     }
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
 
-    let namespace = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots)?;
+    let namespace = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None)?;
     assert!(namespace.items.len() > PAST_ONE_WRITE + 1);
     let items = NamespaceItems::new(&namespace);
     let restored = restore_graph_executable_namespace(
@@ -218,7 +218,7 @@ fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn 
     // One demand for the pages of every list, one for the items.
     assert_eq!(items.demands(), 2);
 
-    let roster = encode_namespace_plan_roster(SOURCE, &mut module, &scopes, &[])?;
+    let roster = encode_namespace_plan_roster(SOURCE, &mut module, &scopes, &[], None)?;
     let demands = Arc::new(AtomicUsize::new(0));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
@@ -255,10 +255,10 @@ fn a_module_past_one_stored_write_stores_and_reads_back() -> Result<(), Box<dyn 
 
 /// Encode a module's namespace and roster, returning each directory and the set of everything written beside it.
 fn stored(module: &mut BodyIrModule) -> Result<(Vec<u8>, BTreeSet<Vec<u8>>, Vec<u8>, BTreeSet<Vec<u8>>), String> {
-    let scopes = ExecutableScopeRecords::pack(SOURCE, module)?;
-    let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)
+    let scopes = ExecutableScopeRecords::pack(SOURCE, module, None)?;
+    let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots, None)
         .map_err(|error| format!("{error:?}"))?;
-    let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[])?;
+    let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[], None)?;
     Ok((
         namespace.directory,
         namespace.items.into_iter().collect(),

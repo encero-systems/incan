@@ -6,10 +6,9 @@ view already holds, and each reverse edge a changed slot writes with the bytes i
 from rust::std::rc import Rc
 from compiler_graph_readers import record_slot
 from compiler_graph_rows import IncomingEdge, OutgoingEdge, encode_incoming
-from compiler_plan_reads import LOWERING_PROFILE, PlanReads
-from graph_read_demands import note_graph_demand
+from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Snapshot, Transaction, get
+from pub::incan_platform.store import Snapshot, Transaction, locate_value
 from pub::incan_platform.store.codec import KIND_VALUE, Write
 
 
@@ -36,27 +35,22 @@ pub model SlotRenewal:
     pub def keeps_slot(
         mut self, selected: Snapshot, transaction: Borrowed[Transaction], profile: str, slot: str,
         prior_pointer: Borrowed[bytes], evaluation_key: str, receipt_key: str, output: str,
-        earlier_incoming: Borrowed[list[str]], plan_reads: PlanReads,
+        earlier_incoming: Borrowed[list[str]],
     ) -> Result[bool, str]:
         """
         Whether `slot` is evaluated again to exactly what the view holds: its output entry names the same record and
         its evaluation record is byte-identical. The evaluation names the receipt and the value by digest, and the
         receipt holds every read the reverse edges derive from, so then none of the slot's records changes and none is
-        published again.
+        published again. The held evaluation is compared by the digest its index entry names: the supersession has
+        already read its bytes once, and reads them no second time.
         """
         if not self.stages_bytes(transaction, slot, prior_pointer):
             return Ok(false)
-        mut held: Option[bytes] = None
-        if profile == LOWERING_PROFILE or plan_reads.shared_graph_inputs:
-            held = plan_reads.value(selected, evaluation_key, "evaluation")?
-        else:
-            note_graph_demand("evaluation", selected, evaluation_key)
-            held = store_result(get(selected, evaluation_key))?
-        match held:
-            Some(evaluation) =>
-                if not self.stages_bytes(transaction, evaluation_key, evaluation):
+        match store_result(locate_value(selected, evaluation_key))?:
+            Some(found) if found.inline_value and not found.tombstone =>
+                if not self.stages_digest(transaction, evaluation_key, found.digest):
                     return Ok(false)
-            None => return Ok(false)
+            _ => return Ok(false)
         for key in [evaluation_key, receipt_key, output]:
             self.held_records.add(key)
         for key in earlier_incoming:
@@ -93,6 +87,13 @@ pub model SlotRenewal:
                 continue
             kept.append(staged.clone())
         transaction.writes = kept
+
+    def stages_digest(self, transaction: Borrowed[Transaction], key: str, digest: Borrowed[bytes]) -> bool:
+        """Whether the transaction's last write of `key` is a value whose sha256 is `digest`."""
+        if key not in self.positions:
+            return false
+        let write: Borrowed[Write] = transaction.writes[self.positions[key]].as_ref()
+        return write.kind == KIND_VALUE and sha256.digest(write.copy_payload()) == digest
 
     def stages_bytes(self, transaction: Borrowed[Transaction], key: str, held: Borrowed[bytes]) -> bool:
         """Whether the transaction's last write of `key` is a value with exactly `held`'s bytes."""

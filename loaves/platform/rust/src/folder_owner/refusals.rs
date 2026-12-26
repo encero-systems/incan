@@ -120,15 +120,7 @@ pub(super) fn unreadable_group(
     unreadable: &super::unix_changes::UnreadableGroup,
     fixable: bool,
 ) -> String {
-    let name = role_name(role);
-    let (subject, changed, place) = match holder {
-        Some(holder) => (
-            format!("the folder {holder}, which holds this {name} {folder},"),
-            holder,
-            " in a folder",
-        ),
-        None => (format!("this {name} {folder}"), folder, ""),
-    };
+    let (subject, changed, place) = subject(holder, folder, role);
     let chmod = if fixable {
         format!("run `chmod g-w {changed}`, or ")
     } else {
@@ -142,6 +134,53 @@ pub(super) fn unreadable_group(
         role_variable(role),
         role_selected(role)
     )
+}
+
+/// Why the folder `folder`, or the folder `holder` that holds it, is refused when its access list gives other accounts
+/// rights to it. Removing the list is offered where `fixable`.
+#[cfg(unix)]
+pub(super) fn listed_access(holder: Option<&str>, folder: &str, role: &str, fixable: bool) -> String {
+    let (subject, changed, place) = subject(holder, folder, role);
+    let remedy = if !fixable {
+        String::new()
+    } else if cfg!(target_os = "macos") {
+        format!("run `chmod -N {changed}` to remove the list, or ")
+    } else {
+        format!("run `setfacl -b {changed}` to remove the entries beyond its mode, or ")
+    };
+    format!(
+        "{subject} has an access list that gives other accounts rights to it, so it is not only yours; {remedy}set {} \
+         to a {}{place} only you can change",
+        role_variable(role),
+        role_selected(role)
+    )
+}
+
+/// Why the folder `folder`, or the folder `holder` that holds it, is refused when its access list cannot be read.
+#[cfg(unix)]
+pub(super) fn unreadable_access_list(holder: Option<&str>, folder: &str, role: &str, error: &io::Error) -> String {
+    let (subject, _, place) = subject(holder, folder, role);
+    format!(
+        "the access list of {subject} cannot be read ({error}), so who may change it is unknown; set {} to a {}{place} \
+         only you can change",
+        role_variable(role),
+        role_selected(role)
+    )
+}
+
+/// The words for the folder a refusal is about, the folder a remedy changes, and where another folder goes: the folder
+/// `folder` of `role`, or the folder `holder` that holds it.
+#[cfg(unix)]
+fn subject<'a>(holder: Option<&'a str>, folder: &'a str, role: &str) -> (String, &'a str, &'static str) {
+    let name = role_name(role);
+    match holder {
+        Some(holder) => (
+            format!("the folder {holder}, which holds this {name} {folder},"),
+            holder,
+            " in a folder",
+        ),
+        None => (format!("this {name} {folder}"), folder, ""),
+    }
 }
 
 /// Why a drive's root is no home or bakery on Windows: its access list lets every account add to it.

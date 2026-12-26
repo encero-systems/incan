@@ -61,6 +61,9 @@ mod roster_programs;
 #[path = "active_plan_checked_lent_reads_tests.rs"]
 mod lent_reads;
 
+#[path = "active_plan_checked_test_helpers.rs"]
+mod test_helpers;
+
 #[path = "active_plan_checked_library_layouts.rs"]
 mod library_layouts;
 
@@ -305,7 +308,7 @@ fn issue_fixture_module(
     source: &str,
     module: BodyIrModule,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module))?;
+    let nominal = encode_nominal_frames(&namespace_nominal_frames(&module), None)?;
     let receipt = CheckedModuleArchive::stage(directory, "lease", module, &nominal)?;
     std::fs::write(directory.join("lease.incn"), source)?;
     std::fs::write(directory.join("receipt"), postcard::to_allocvec(&receipt)?)?;

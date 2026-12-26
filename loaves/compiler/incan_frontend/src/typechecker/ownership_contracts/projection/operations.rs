@@ -356,6 +356,12 @@ impl CheckedInputBody<'_> {
                     self.visit_operation_expression(awaited, parameters, execution, seen)?;
                 }
             }
+            // `yield` hands its value to the reader as `return` hands it to the caller; evaluating it is the operation.
+            Expr::Yield(value) => {
+                if let Some(value) = value {
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
+                }
+            }
             _ => return Err("operation coverage requires an admitted expression"),
         }
         Ok(())

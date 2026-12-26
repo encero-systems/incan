@@ -588,8 +588,9 @@ impl TypeChecker {
         self.symbols.exit_scope();
     }
 
-    /// Check one callable's statements inside its already bound declaration frame. Defaults and declaration validation
-    /// remain with the caller and are not repeated here. Iterator, C-span and local callable state belongs to this body
+    /// Check one callable's statements inside its already bound declaration frame, and refuse a value-returning body
+    /// that can reach its end without a value. Defaults and declaration validation remain with the caller and are not
+    /// repeated here. Iterator, C-span and local callable state belongs to this body
     /// and is restored before another body enters; checked output and pending decisions stay in the active body's
     /// writer.
     pub(in crate::typechecker) fn check_callable_body_in_frame(
@@ -607,8 +608,23 @@ impl TypeChecker {
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
         let previous_function_values = self.mutation.replace_function_values(Default::default());
+        let returns_value = !matches!(self.current_yield_context, YieldContext::Generator { .. })
+            && self
+                .symbols
+                .current_return_type()
+                .is_some_and(|ty| !matches!(ty, ResolvedType::Unit | ResolvedType::Never | ResolvedType::Unknown));
+        let trailing = if returns_value {
+            super::super::reachability::trailing_value_matches(body)
+        } else {
+            Vec::new()
+        };
+        let previous_trailing = std::mem::replace(&mut self.trailing_value_matches, trailing);
 
         self.check_statement_block(body);
+        self.trailing_value_matches = previous_trailing;
+        if returns_value && let Some(declared) = self.symbols.current_return_type().cloned() {
+            self.refuse_value_body_fall_through(body, &declared);
+        }
         self.finalize_comprehension_collection_sources();
 
         self.consumed_iterator_bindings = previous_iterators;

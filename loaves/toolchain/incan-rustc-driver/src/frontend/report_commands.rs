@@ -102,9 +102,10 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     }
     // A runtime operation's site is shown with its column in characters, read from its file's checked text.
     let sources = program
-        .modules
+        .files
         .iter()
-        .map(|module| (module.file_path.to_string_lossy().into_owned(), module.source.as_str()))
+        .cloned()
+        .zip(program.sources.iter().map(String::as_str))
         .collect();
     print!(
         "{}",

@@ -113,6 +113,8 @@ def build_standalone(binary: str, project: Path, store: Path, trace: Path) -> Re
     """Project the ordinary CLI output and return the native executable selected for the project."""
     mut command = Command.new(binary)
     command.current_dir(project.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    # A standalone program is indexed only on the installed standard library; these tests run with the checkout's.
+    command.env_remove("INCAN_STDLIB")
     command.args(["build", "hello.incn", "out", "--profile", "release"])
     result = command.output().map_err((error) => str(error))?
     assert result.status.success(), result.stderr.decode("utf-8", "replace").unwrap_or("")

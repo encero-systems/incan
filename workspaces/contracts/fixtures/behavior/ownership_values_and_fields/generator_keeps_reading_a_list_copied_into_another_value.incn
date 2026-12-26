@@ -1,0 +1,20 @@
+# behavior: a local list a generator still reads, by its first source or by a later for clause, is copied when it is put into another value before the generator's last use, so changing that value leaves what the generator reads unchanged; the released dev.16 toolchain moved the list there and the generator read freed memory
+# expect-stdout:
+#   ["first-item-of-a-long-string", "second-item-of-a-long-string"]
+#   [11, 12, 21, 22]
+#   52
+
+def main() -> None:
+    inner = ["first-item-of-a-long-string", "second-item-of-a-long-string"]
+    g = (y for y in inner)
+    mut held = [inner]
+    for i in range(50):
+        held[0].append(f"junk-{i}-overwriting-any-freed-buffer")
+    println(g.collect())
+    outer = [10, 20]
+    numbers = [1, 2]
+    sums = (x + y for x in outer for y in numbers)
+    mut kept = [numbers]
+    kept[0].append(3)
+    println(sums.collect())
+    println(len(held[0]))

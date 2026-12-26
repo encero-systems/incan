@@ -100,7 +100,7 @@ from compiler_body_authentication import authenticate_compiled_bodies
 from compiler_body_keys import body_key
 from compiler_body_publication import BodyPublicationSelection
 from compiler_body_values import CoveredBodyOwners, select_body_inventory_except, select_namespace_inventory_except
-from compiler_graph_records import EditCutoff, ReceiptProjectionCache, edit_cutoff, evaluation_authority, evaluation_record_key
+from compiler_graph_records import EditCutoff, edit_cutoff, evaluation_authority, evaluation_record_key
 from files import read, write
 from graph_read_demands import begin_graph_demands, finish_graph_demands
 from unit_compiler import CompletedPlanEvents
@@ -1231,8 +1231,7 @@ def verify_namespace_publication(unit: UnitDescription, directory: Path) -> Resu
         compiled_owner_rows(directory, "namespace-prime", [], [namespace])?)?
     graph = store_result(commit(seeded.transaction))?
     cutoff = EditCutoff(active=true)
-    mut receipts = ReceiptProjectionCache.empty()
-    inventory = select_namespace_inventory_except(graph, CHECKER_PROFILE, "publication", [], receipts,
+    inventory = select_namespace_inventory_except(graph, CHECKER_PROFILE, "publication", [],
         use_references=true, cutoff=cutoff)?
     assert module in inventory.ranks
     before = match evaluation_authority(graph, namespace_key("publication", module), CHECKER_PROFILE)?:

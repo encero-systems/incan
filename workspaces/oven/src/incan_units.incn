@@ -103,6 +103,7 @@ from keyed_test_namespaces import TestNamespaces, publish_test_namespaces, selec
 from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
+from library_preparation import PreparedLibrary
 from unit_transport import captured_check_arguments
 from retained_receipt_selection import RetainedCheck
 from shared_link import carrier_paths, carriers_present, development_link, library_witness, linkage_key
@@ -274,6 +275,7 @@ pub def make_unit(
     provider_body_work: Option[ProviderBodyWork] = None,
     for_execution: bool = false,
     test_worker: Option[Rc[TestWorker]] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """
     Compile the described program, library or test unit to `output`, and name the file that starts it.
@@ -285,11 +287,18 @@ pub def make_unit(
     3. Compile a library, or reuse an executable whose inputs have not changed.
     """
     # 1. The shared library is compiled once per project and profile.
-    described, library_code = prepare_project_library(unit, toolchain, provider_body_work)?
+    described, library_code = prepare_project_library(unit, toolchain, provider_body_work, prepared_library)?
     if library_code != 0:
         return Ok(Made(code=library_code, launch=output))
-    # 2. Every provider is current before the unit receives the exact artifacts and ABI caches it reads.
-    ready = prepare_native(described, toolchain, provider_body_work=provider_body_work)?
+    # 2. Every provider is current before the unit receives the exact artifacts and ABI caches it reads. A library this
+    #    command already prepared, to ask whether it is sealed, is not prepared again.
+    mut reused: Option[UnitDescription] = None
+    if let Some(preparation) = prepared_library:
+        if provider_body_work is None:
+            reused = preparation.reused_for(described, toolchain)?
+    ready = match reused:
+        Some(prepared) => prepared
+        None => prepare_native(described, toolchain, provider_body_work=provider_body_work)?
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
         built = obtain_library_unit(ready, toolchain, output)?
@@ -306,6 +315,7 @@ pub def make_unit(
 pub def prepare_project_library(
     unit: UnitDescription, toolchain: Toolchain,
     provider_body_work: Option[ProviderBodyWork] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[tuple[UnitDescription, i32], str]:
     """
     Bind the exact shared library when the planner selected one. A program whose provider refuses returns its own
@@ -319,7 +329,9 @@ pub def prepare_project_library(
         mut library = shared_library(unit, key)?
         if program:
             library.preparation = None
-        built = compile_project_library(library, toolchain, library_path, program, provider_body_work)?
+        built = compile_project_library(
+            library, toolchain, library_path, program, provider_body_work, prepared_library,
+        )?
         if built.code == 0:
             mut loaf = library_loaf(unit, key, library_path)
             if let Some(fact) = built.fact:
@@ -350,10 +362,13 @@ def compile_project_library(
     output: Path,
     program: bool,
     provider_body_work: Option[ProviderBodyWork],
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """Compile the shared provider. A program reports diagnostics from its own build if the provider is refused."""
     if not program:
-        return make_unit(library, toolchain, output, provider_body_work=provider_body_work)
+        return make_unit(
+            library, toolchain, output, provider_body_work=provider_body_work, prepared_library=prepared_library,
+        )
     scratch = scratch_directory()?
     mut capturing = toolchain.clone()
     library_console = scratch.path().joinpath("library").0
@@ -613,6 +628,7 @@ def bake_executable(
         staged_warnings,
         report_directory,
         test_worker,
+        baked_store=Some(store),
     )?
     if completed.code != 0:
         _ = staged.remove_tree()
@@ -790,9 +806,11 @@ def compile_staged(
     checked_warnings: Option[Path] = None,
     report_directory: Option[Path] = None,
     test_worker: Option[Rc[TestWorker]] = None,
+    baked_store: Option[Path] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """
-    Compile a unit to its staged name and retain its successful dispatch authority.
+    Compile a unit to its staged name and retain its successful dispatch authority. A development link keeps its
+    objects in `baked_store`, the store the unit is baked into, or in this process's bakery when none is named.
 
     A keyed test unit is offered its stored namespaces, or publishes the ones its compile checked (see
     `keyed_test_namespaces`). A unit whose inputs cannot be named portably is never keyed.
@@ -810,7 +828,7 @@ def compile_staged(
         unit, toolchain, staged, Some(key), UnitCompileOptions(
             reason=reason, development=shared, graph_body_records=offered,
             records_directory=records_directory, checked_warnings=checked_warnings,
-            report_directory=report_directory, test_worker=test_worker,
+            report_directory=report_directory, test_worker=test_worker, shared_store=baked_store,
         ),
     )?
     if completed.code == 0:
@@ -987,8 +1005,13 @@ pub class ProgramLaunch:
             baked=Some((store, identity, digest)),
         ))
 
-    pub def select_authority(mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None) -> Result[None, str]:
-        """Resolve launch-only policy against the selected executable's catalog under its retained lease."""
+    pub def select_authority(
+        mut self, policy: ProgramPolicy, rust_catalog: Option[str] = None, test: bool = false,
+    ) -> Result[None, str]:
+        """
+        Resolve launch-only policy against the selected executable's catalog under its retained lease. A contained
+        `test` launch may also start its own program file (`ProgramPolicy.resolve_test`).
+        """
         if not policy.requested():
             return Ok(None)
         if self.digest == "":
@@ -997,7 +1020,9 @@ pub class ProgramLaunch:
         catalog = match rust_catalog:
             Some(document) => document
             None => self.authority_catalog(fact)?
-        resolved = policy.resolve(catalog, self.digest)?
+        resolved = match test:
+            true => policy.resolve_test(catalog, self.digest, io_result(Path(self.program).resolve())?)?
+            false => policy.resolve(catalog, self.digest)?
         if resolved.contained:
             if let Some(witness) = self.launch_companion(library_witness(Path(self.program)), fact):
                 self.loader_files = carrier_paths(witness)?
@@ -1008,6 +1033,15 @@ pub class ProgramLaunch:
         """Whether the selected policy contains this launch: governed mode or a host ceiling."""
         return match self.authority:
             Some(selected) => selected.contained
+            None => false
+
+    pub def takes_private_directory(self) -> bool:
+        """
+        Whether a test launch gets a private temporary directory: it runs contained and its executable's catalog
+        declares reading or writing files or reading the environment.
+        """
+        return match self.authority:
+            Some(selected) => selected.takes_private_directory()
             None => false
 
     pub def check_test_provision(self) -> Result[None, str]:

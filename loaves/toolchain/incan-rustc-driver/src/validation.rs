@@ -566,12 +566,10 @@ fn validate_declarations(
             });
         }
         site.push(arguments);
-        if external
-            .parameters
-            .iter()
-            .any(|ty| !external_signature_type(&scalar(ty)))
-            || (!matches!(external.return_type, PlanType::Never)
-                && !external_signature_type(&scalar(&external.return_type)))
+        if external.parameters.iter().any(|ty| {
+            !external_signature_type(&scalar(ty)) && !signature_types::lent_list_input(&external.path, &scalar(ty))
+        }) || (!matches!(external.return_type, PlanType::Never)
+            && !external_signature_type(&scalar(&external.return_type)))
         {
             return Err(PlanError::Invalid {
                 function: external.path.clone(),

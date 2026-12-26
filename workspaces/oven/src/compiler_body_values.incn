@@ -24,6 +24,7 @@ from compiler_source_projection import SourceFamily, project_span
 from compiler_namespace_layouts import select_layout_references
 from compiler_owner_records import read_body_frame
 from compiler_plan_reads import PlanReads
+from compiler_namespace_certificates import CertificateHealing
 from compiler_graph_records import (
     EditCutoff,
     InputReaders,
@@ -33,7 +34,6 @@ from compiler_graph_records import (
     PlanImportReach,
     PublishedEvaluation,
     ReusableRecord,
-    ReceiptProjectionCache,
     publish_evaluation,
     readers_of,
     select_edit_readers,
@@ -110,6 +110,8 @@ pub model NamespaceInventory:
     pub pages: list[SelectedBodyPage] = []
     pub complete: Dict[str, str] = {}
     pub ranks: Dict[str, tuple[int, str]] = {}
+    # The certificate records of slots whose certificates were read through their receipts, to stage with the request.
+    pub healed: Dict[str, bytes] = {}
 
 
 pub def select_namespace_inventory_except(
@@ -117,7 +119,6 @@ pub def select_namespace_inventory_except(
     profile: str,
     origin: str,
     invalid: list[str],
-    mut receipts: BorrowedMut[ReceiptProjectionCache],
     use_references: bool = false,
     cutoff: EditCutoff = EditCutoff(),
     use_layouts: bool = false,
@@ -132,9 +133,9 @@ pub def select_namespace_inventory_except(
     mut references: list[NamespaceReference] = []
     mut selection = NamespaceRecordSelection()
     frames = PlanReads(shared_graph_inputs=true)
+    mut healing = CertificateHealing.empty()
     if use_references:
-        receipts.select_view(selected)
-        selection = reusable_namespace_records(selected, profile, slots, cutoff, receipts, frames)?
+        selection = reusable_namespace_records(selected, profile, slots, cutoff, healing, frames)?
     else:
         legacy = reusable_family_records(selected, "namespace", profile, Some(slots), false, cutoff)?
         selection.frames = [
@@ -188,7 +189,7 @@ pub def select_namespace_inventory_except(
             key=namespace_interface_reference_filename(), value=encode_namespace_references(interfaces)?,
         ))
     if use_references and use_layouts:
-        layouts, previous = select_layout_references(selected, profile, origin, references, invalid, receipts, frames)?
+        layouts, previous = select_layout_references(selected, profile, origin, references, invalid, healing, frames)?
         inventory.pages.append(SelectedBodyPage(key=namespace_layout_reference_filename(), value=encode_namespace_references(layouts)?))
         if len(previous) > 0:
             inventory.pages.append(SelectedBodyPage(key=namespace_layout_candidate_filename(), value=encode_namespace_references(previous)?))
@@ -200,6 +201,7 @@ pub def select_namespace_inventory_except(
                 complete = false
         if complete:
             inventory.complete[module] = digest
+    inventory.healed = healing.healed()
     return Ok(inventory)
 
 
@@ -438,7 +440,9 @@ def staged_body_item(selected: Snapshot, receipt: Borrowed[ReadReceipt]) -> Resu
     for witness in receipt.witnesses:
         if let ReadWitness.Found(found, _) = witness:
             if found.request.key.family == EXECUTABLE_ITEM_FAMILY:
-                match store_result(get(selected, encode_record_key(found.request.key)?))?:
+                item_key = encode_record_key(found.request.key)?
+                note_graph_demand("owner-body-item", selected, item_key)
+                match store_result(get(selected, item_key))?:
                     Some(item) =>
                         if hexlify(sha256.digest(item)) == found.request.key.facet:
                             return Ok(item)
@@ -496,7 +500,7 @@ pub def reached_body_owners(inputs: Borrowed[list[InputReaders]], profile: str) 
     """Distinguish changes requiring checked facts from project locators that affect only the executable frame."""
     # A position edit can restamp a selected executable frame against today's syntax.
     # A moved project declaration locator withdraws its executable frame while the semantic checker pair can bind the
-    # current declaration. Existing path dependency spans also witness the checked pair.
+    # current declaration. A dependency declaration is named by its path, so its position is never an input here.
     mut owners: set[str] = set()
     mut frames: set[str] = set()
     for input in inputs:

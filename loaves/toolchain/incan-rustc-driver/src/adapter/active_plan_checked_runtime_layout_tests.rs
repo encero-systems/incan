@@ -171,7 +171,7 @@ fn verify_collection_nominal_demands(module: &BodyIrModule) -> Result<(), Box<dy
 
     let demands = incan_lowering::namespace_nominal_frames(module);
     assert!(demands.iter().any(|frame| !frame.demands.callable_uses.is_empty()));
-    let encoded = encode_nominal_frames(&demands).map_err(|why| format!("encode nominal frames: {why}"))?;
+    let encoded = encode_nominal_frames(&demands, None).map_err(|why| format!("encode nominal frames: {why}"))?;
     assert_eq!(
         decode_nominal_frames(&encoded).map_err(|why| format!("decode nominal frames: {why}"))?,
         demands

@@ -3,10 +3,13 @@
 from host_programs import program_name
 from rust::std::env import args
 from rust::std::process import Command, exit
+from std.fs import Path
 from bootstrap_io import io_result, make_directory, write_stderr
 from bootstrap_selection import select_bootstrap
+from check_after import CHECK_AFTER_OPTION, check_after
+from home_bootstrap import HOME_BOOTSTRAP_OPTION, committed_generation, home_bootstrap
 from options import relink_location
-from projection import BOOTSTRAP_PACKAGE, prepare_bootstrap
+from projection import BOOTSTRAP_PACKAGE, bootstrap_build, prepare_bootstrap
 from seed_scripts import seed_script
 
 
@@ -25,6 +28,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     1. Select the same installed source generation for the relink and its first support tool.
     2. Build their shared executable from the selected providers and current scripts.
     3. Start the relink. Later support calls use the same executable.
+    4. When the relink committed a new generation, the home builds its own bootstrap (`home_bootstrap`).
     """
     # 1. A bootstrap selects a physical source generation before using any checkout providers.
     location = relink_location()?
@@ -34,16 +38,26 @@ def start(arguments: list[str]) -> Result[i32, str]:
         return seed_script(location, "check", arguments[2], [])
     make_directory(location.lane)?
     held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
+    if len(arguments) > 0 and arguments[0] == HOME_BOOTSTRAP_OPTION:
+        if len(arguments) != 1:
+            return Err(f"{HOME_BOOTSTRAP_OPTION} takes no other option")
+        home_bootstrap(location)?
+        _ = held
+        return Ok(0)
+    before = committed_generation(location.home)?
     selection = select_bootstrap(location)?
     seed = selection.seed
 
     # 2. The projected workspace binds every platform edge to the installed sources.
     project = prepare_bootstrap(location, selection.platform, seed)?
     bootstrap_home = location.helper_home.clone()
-    incan = bootstrap_home.joinpath(program_name("bin/incan"))
-    mut build = Command.new(incan.0)
-    build.env("INCAN_HOME", bootstrap_home.0).env_remove("INCAN_STDLIB")
-    build.args(["build", project.joinpath("src/main.incn").0, "--profile", "release"])
+    mut build = bootstrap_build(bootstrap_home, project)
+    if len(arguments) > 0 and arguments[0] == CHECK_AFTER_OPTION:
+        if len(arguments) != 1:
+            return Err(f"{CHECK_AFTER_OPTION} takes no other option")
+        check_after(location, build)?
+        _ = held
+        return Ok(0)
     compiled = build.status().map_err((error) => f"cannot build the relink bootstrap: {error}")?
     if not compiled.success():
         return Err(f"the relink bootstrap build failed: {compiled}")
@@ -57,5 +71,8 @@ def start(arguments: list[str]) -> Result[i32, str]:
     relink.args(["--relink-home", location.repo.0, location.lane.0, location.home.0, location.builder.0, seed])
     relink.arg(str(selection.rebuild)).args(arguments)
     status = relink.status().map_err((error) => f"cannot start the relink bootstrap: {error}")?
+    # 4. Every clone of a committed home replays the bootstrap its next relink builds.
+    if status.success() and committed_generation(location.home)? != before:
+        home_bootstrap(location)?
     _ = held
     return Ok(status.code().unwrap_or(1))

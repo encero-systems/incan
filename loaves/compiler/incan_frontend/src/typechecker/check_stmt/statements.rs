@@ -198,13 +198,19 @@ impl TypeChecker {
             Statement::Assert(assert_stmt) => self.check_assert_stmt(assert_stmt),
             Statement::Surface(surface_stmt) => self.check_surface_stmt(surface_stmt, stmt.span),
             Statement::Expr(expr) => {
-                if matches!(expr.node, Expr::Match(..)) {
+                if matches!(expr.node, Expr::Match(..)) && self.trailing_value_matches.contains(&expr.span) {
+                    // A body's trailing match is its result, as a returned match is.
+                    let expected = self.symbols.current_return_type().cloned();
+                    self.check_expr_with_expected(expr, expected.as_ref());
+                } else if matches!(expr.node, Expr::Match(..)) {
                     // A match written as a statement discards its value, as an `if` statement does.
                     let enclosing = self.discarded_match.replace(expr.span);
                     self.check_expr_with_expected(expr, Some(&ResolvedType::Unit));
                     self.discarded_match = enclosing;
                 } else {
+                    let enclosing = self.discarded_value.replace(expr.span);
                     self.check_expr(expr);
+                    self.discarded_value = enclosing;
                 }
                 self.discard_async_call(expr);
                 self.reject_discarded_open_rust_generic_call(expr.span);

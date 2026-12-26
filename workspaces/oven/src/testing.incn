@@ -7,8 +7,7 @@ from rust::std::cell import RefCell
 from rust::std::env import var_os
 from rust::std::ffi import OsString
 from rust::std::fs import File
-from rust::std::mem import take
-from rust::std::ops import Deref, DerefMut
+from rust::std::ops import DerefMut
 from rust::std::process import Child, Command, Stdio
 from rust::std::io import BufRead, BufReader, Write, stderr, stdout
 from rust::std::rc import Rc
@@ -25,6 +24,7 @@ from bakery import bakery, fact_file
 from compiler_worker import TestWorker
 from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
+from library_preparation import PreparedLibrary
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
 from exit_status import signal_text
 from program_authority import ProgramPolicy, rust_harness_catalog
@@ -34,7 +34,8 @@ from intake import read_project, source_root_of
 from json_fields import array, text_field
 from observation import trace_launch
 from project_library import with_project_library
-from runner_options import ReportFormat, RunnerOptions, count
+from runner_options import ReportFormat, RunnerOptions
+from group_transcript import GroupCase, GroupTranscript
 from runner_reports import Outcome, Status, json_record, json_summary, junit, slowest, summary_line
 from runner_selection import keyword_matches, keyword_may_select, markers_match, shuffle_seed, shuffled
 from rust_target import decoded
@@ -139,6 +140,7 @@ pub def tests_binary(unit: UnitDescription) -> Path:
 
 pub def compile_tests(
     unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """
     Compile a test unit once, unless its stored executable is current; the compiler's status and the executable. A
@@ -146,6 +148,7 @@ pub def compile_tests(
     """
     return make_unit(
         with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true, test_worker=test_worker,
+        prepared_library=prepared_library,
     )
 
 
@@ -228,22 +231,26 @@ pub model TestCase:
             return self.timeout_ms
         return runner.timeout_ms
 
-    pub def contained(self) -> bool:
-        """Whether this test's executable launches contained, so it gets a private temporary directory."""
+    pub def takes_private_directory(self) -> bool:
+        """
+        Whether this test's executable launches contained and declares reading and writing files and reading the
+        environment, so it gets a private temporary directory.
+        """
         return match self.selected:
-            Some(launch) => launch.contained()
+            Some(launch) => launch.takes_private_directory()
             None => false
 
-    pub def group_stop(self, scratch: Path, position: int) -> Result[tuple[Path, Option[Path]], str]:
+    pub def group_stop(self, scratch: Path, position: int) -> Result[tuple[Option[Path], Option[Path]], str]:
         """
-        Where the file group this test leads finds its stop marker, and the private temporary directory made for it.
-        A contained group's harness may write only in its private directory, so its marker is there; any other
-        group's marker lies beside its output files in the run's scratch, and it gets no private directory.
+        Where the file group this test leads finds the stop marker the runner writes to stop it, and the private
+        temporary directory made for it. Only a group that gets a private directory finds a marker, there: any other
+        group may run contained without reading files, so the runner stops it by ending it. A group that stops itself
+        writes no file: it reports the stop on its output stream.
         """
-        if self.contained():
+        if self.takes_private_directory():
             made = private_directory(scratch, f"{position}.tmp")?
-            return Ok((made.joinpath("stop"), Some(made)))
-        return Ok((scratch.joinpath(f"{position}.stop"), None))
+            return Ok((Some(made.joinpath("stop")), Some(made)))
+        return Ok((None, None))
 
     pub def launch(self, position: int, scratch: Path) -> Result[Running, str]:
         """Start one exact native test with its streams in files of its own, so no pipe can fill and stall it."""
@@ -329,14 +336,15 @@ pub model TestCase:
     ) -> Result[Child, str]:
         """
         Use the selected executable's launch request while retaining the runner's output files in the run's physical
-        scratch. Only a contained test gets a private temporary directory beside them, `private` when the caller has
-        made it, otherwise made here, which the runner's scratch removes with them.
+        scratch. Only a contained test that declares file or environment access gets a private temporary directory
+        beside them, `private` when the caller has made it, otherwise made here, which the runner's scratch removes
+        with them.
         """
         printed = Stdio.from(File.create(output.0).map_err((error) => f"{output.0}: {error}")?)
         complained = Stdio.from(File.create(errors.0).map_err((error) => f"{errors.0}: {error}")?)
         if let Some(selected) = self.selected:
             mut temporary: Option[tuple[str, str]] = None
-            if selected.contained():
+            if selected.takes_private_directory():
                 scratch = output.parent()
                 directory = match private:
                     Some(made) => made
@@ -456,7 +464,7 @@ pub def selected_cases(
     `project`.
     """
     mut launch = ProgramLaunch.from_compilation(made, binary)?
-    launch.select_authority(policy)?
+    launch.select_authority(policy, test=true)?
     launch.check_test_provision()?
     mut report = test_report(made.launch)
     if let Some(fact) = made.fact:
@@ -556,7 +564,7 @@ pub def selected_rust_cases(
     """List and run the same Rust harness with its build compiler and selected authority."""
     mut selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
     if policy.requested():
-        selected.select_authority(policy, Some(rust_harness_catalog(profile)?))?
+        selected.select_authority(policy, Some(rust_harness_catalog(profile)?), test=true)?
         selected.check_test_provision()?
     return listed_rust_cases(Path(built.view), project, selected, rustc)
 
@@ -845,7 +853,10 @@ def execute_jobs(
             stopping = true
             for item in active:
                 if let Some(group) = item.group:
-                    group.borrow().deref().stop()?
+                    mut held = group.borrow_mut()
+                    mut capture: BorrowedMut[GroupCapture] = held.deref_mut()
+                    if not capture.stop()?:
+                        _ = item.child.borrow_mut().kill()
         while printed < len(selected):
             match settled[printed]:
                 None =>
@@ -1023,7 +1034,11 @@ def launch_group(
     marker, private = lead.group_stop(scratch, members[0])?
     mut positions: Dict[str, int] = {}
     mut has_deadline = false
-    mut rules = [",".join([selected[member].member for member in members]) + ",", marker.0]
+    # A group without a marker gets an empty second line: nothing tells it to stop but its own policy.
+    written = match marker:
+        Some(path) => path.0
+        None => ""
+    mut rules = [",".join([selected[member].member for member in members]) + ",", written]
     for member in members:
         test_case = selected[member]
         positions[test_case.member] = member
@@ -1063,80 +1078,15 @@ def launch_group(
     )
 
 
-pub model GroupCase:
-    """What a file group printed for one case: its own output, whether it finished, and its failure message."""
-
-    pub output: str = ""
-    pub finished: bool = false
-    pub passed: bool = false
-    pub message: str = ""
-    # The case's own duration, as the group measured it.
-    pub duration_ms: int = 0
-    pub timed_out: bool = false
-
-
-pub def group_case(printed: str, entry: str, native: str) -> GroupCase:
-    """Return one grouped case's captures and verdict for the indicated harness entry."""
-    return group_transcript(printed, native).cases.get(entry, GroupCase())
-
-
-model GroupTranscript:
-    """Assign output and verdicts to cases while retaining the final fixture teardown."""
-
-    pub cases: Dict[str, GroupCase] = {}
-    active: str = ""
-    last: str = ""
-    pending: list[str] = []
-    lines: list[str] = []
-
-    def push(mut self, line: str, native: str) -> Option[str]:
-        """Accept one line, returning the marker of a completed case."""
-        text = harness_free(line, native)
-        start = "incan-case-start "
-        end = "incan-case-end "
-        if self.active == "" and text.startswith(start):
-            self.active = text[len(start):]
-            self.lines = take(self.pending)
-        elif self.active != "" and text.startswith(end + self.active + " "):
-            self.last = self.active
-            verdict = text[len(end) + len(self.active) + 1:]
-            self.cases[self.active] = completed_group_case(joined(self.lines), verdict)
-            self.active = ""
-            return Some(self.last)
-        elif self.active != "":
-            self.lines.append(text)
-        elif text.startswith(end):
-            self.pending = []
-        else:
-            self.pending.append(line)
-        return None
-
-    def close(mut self) -> None:
-        """Keep the output of the last started case even if its process had to be killed."""
-        if self.active != "":
-            self.last = self.active
-            self.cases[self.active] = GroupCase(output=joined(self.lines))
-
-    def tail(self) -> str:
-        """The output following the last verdict, including shared fixture teardown."""
-        return joined(self.pending)
-
-
-def group_transcript(printed: str, native: str) -> GroupTranscript:
-    """Decode a complete capture through the same parser as the live runner."""
-    mut result = GroupTranscript()
-    for line in printed_lines(printed):
-        _ = result.push(line, native)
-    result.close()
-    return result
-
-
 model GroupCapture:
     """One group's incrementally read output, pending deadline, and stop instruction."""
 
     reader: Rc[RefCell[BufReader[File]]]
-    marker: Path
+    # Where the runner writes the group's stop instruction; a group without one is stopped by ending it.
+    marker: Option[Path]
     positions: Dict[str, int]
+    # Whether the runner stopped the group: it wrote the marker or will end the group.
+    stopped: bool = false
     transcript: GroupTranscript = GroupTranscript()
     partial: bytes = b""
     started: Option[Instant] = None
@@ -1144,11 +1094,18 @@ model GroupCapture:
     timed_out: str = ""
     failed: bool = false
 
-    def stop(self) -> Result[None, str]:
-        """Stop the group at its next case boundary so responsive fixtures can unwind."""
-        if self.marker.is_file():
-            return Ok(None)
-        return write(self.marker, "")
+    def stop(mut self) -> Result[bool, str]:
+        """
+        Stop the group at its next case boundary so responsive fixtures can unwind, and say whether its harness learns
+        of it there: a group without a marker does not, and only ending it stops it.
+        """
+        self.stopped = true
+        match self.marker:
+            Some(marker) =>
+                if not marker.is_file():
+                    write(marker, "")?
+                return Ok(true)
+            None => return Ok(false)
 
     def observe(
         mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, ended: Option[ChildTerminal],
@@ -1172,7 +1129,7 @@ model GroupCapture:
                     self.timed_out = self.transcript.active
                     self.deadline = Some(Instant.now())
                     self.failed = true
-                    self.stop()?
+                    _ = self.stop()?
         return Ok(None)
 
     def read_cases(
@@ -1207,61 +1164,24 @@ model GroupCapture:
             self.started = Some(Instant.now())
 
 
-def completed_group_case(output: str, verdict: str) -> GroupCase:
-    """Decode a case's verdict and optional duration without including the marker in its captured output."""
-    parts = verdict.split(" ")
-    mut found = GroupCase(
-        output=output, finished=true, passed=parts[0] == "passed", timed_out=parts[0] == "timed-out",
-    )
-    if len(parts) > 1:
-        found.duration_ms = count("duration", parts[1]).unwrap_or(0)
-    if len(parts) > 2:
-        found.message = " ".join(parts[2:])
-    return found
-
-
-pub def group_tail(printed: str, native: str) -> str:
-    """
-    What a file group printed after its last case ended, such as a shared fixture's teardown and the native harness's
-    own closing lines; the last case's output ends with it.
-    """
-    return group_transcript(printed, native).tail()
-
-
-def printed_lines(printed: str) -> list[str]:
-    """A process's printed text as lines, without the empty one after its final line feed."""
-    mut lines = printed.split("\n")
-    if len(lines) > 0 and lines[len(lines) - 1] == "":
-        lines = lines[0:len(lines) - 1]
-    return lines
-
-
-def harness_free(line: str, native: str) -> str:
-    """A printed line without the `test NAME ... ` prefix the native harness writes before a test's own output."""
-    prefix = f"test {native} ... "
-    if line.startswith(prefix):
-        return line[len(prefix):]
-    return line
-
-
-def joined(lines: list[str]) -> str:
-    """Lines as printed text, each ending its line."""
-    if len(lines) == 0:
-        return ""
-    return "\n".join(lines) + "\n"
-
-
 def settle_group(
     selected: list[TestCase], item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
     capture: Borrowed[GroupCapture], mut settled: list[Option[Finished]],
 ) -> Result[None, str]:
-    """Keep finished cases, report the overrun once, and skip cases the stop instruction prevented."""
+    """
+    Keep finished cases, report the overrun once, and report as not run the cases a stop prevented: those that had not
+    started when the group stopped, and every unfinished one when it stopped by itself or the runner ended it to stop
+    it.
+    """
     transcript = capture.transcript
-    stopped = capture.marker.is_file()
+    stopped = capture.stopped or transcript.stopped
+    # A group the runner ended to stop it, not for a case's time limit, ran no unfinished case to an end of its own.
+    halted = capture.stopped and capture.marker is None and capture.timed_out == ""
     mut errors: Option[bytes] = None
     for member in item.members:
         test_case = selected[member]
         found = transcript.cases.get(test_case.member, GroupCase())
+        started = test_case.member in transcript.cases
         tail = match test_case.member == transcript.last:
             true => transcript.tail()
             false => ""
@@ -1274,7 +1194,7 @@ def settle_group(
                 outcome=test_case.outcome(Status.Failed, reason, duration),
                 output=RustString.from(found.output + tail).into_bytes(),
             ))
-        elif stopped and not found.finished and terminal.succeeded():
+        elif stopped and not found.finished and (terminal.succeeded() or halted or not started):
             settled[member] = Some(Finished(outcome=test_case.outcome(Status.Skipped, "group stopped", 0)))
         else:
             if not found.finished and errors is None:

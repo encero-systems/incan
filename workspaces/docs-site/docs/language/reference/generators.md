@@ -64,7 +64,7 @@ Rules:
 - Each `if` clause must type-check as `bool`.
 - A generator expression may have several `for` clauses and trailing `if` filters.
 - A generator expression is lazy; a list comprehension builds its list when it is evaluated.
-- A generator expression over a list place reads that list in place and yields a copy of each requested item. The generator and every value that carries it retain a shared dependency on the list until their last dependent use. Mutation, replacement or transfer of the list while that dependency remains live is refused with `INCAN-T0001`; no whole-list snapshot is made implicitly. A moved list or a temporary list transfers its storage to the generator instead.
+- A generator expression over a list place reads that list in place and yields a copy of each requested item. The generator and every value that carries it retain a shared dependency on the list until their last dependent use. Mutation, replacement or transfer of the list while that dependency remains live is refused with `INCAN-T0001`; no whole-list snapshot is made implicitly. A moved list or a temporary list transfers its storage to the generator instead. A list read in place ends with the function that owns it, so a generator that still reads a local list, or a list parameter, cannot be returned or yielded out of that function, alone or inside a tuple or list: this is refused with `INCAN-T0001`. Building the generator at the list's last use moves the list into it, and then the generator may be returned. A task cannot take a generator (`INCAN-T0123`); pass its collected values instead.
 
 ```incan
 def accepted() -> None:

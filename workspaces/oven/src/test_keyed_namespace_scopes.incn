@@ -71,6 +71,15 @@ def test_open() -> Result[None, str]:
     return Ok(None)
 """
 
+const MOVED_DECLARATIONS_TEST: str = """from helpers import first, lookup, scaled
+
+
+def test_library_calls() -> None:
+    assert lookup([1, 2], 1) == 2
+    assert scaled(3) == 6
+    assert first([4, 5]) == 4
+"""
+
 const GENERIC_TEST: str = """from helpers import pick
 
 
@@ -93,18 +102,18 @@ model Steps:
     pub collect: bool = false
     # Whether each run's tests pass; every run passes when this is empty.
     pub passes: list[bool] = []
+    # How many bodies of the test module each run lowers; not counted when this is empty.
+    pub lowered: list[int] = []
 
 
-pub def test_a_library_edit_that_moves_a_declaration_checks_the_test_module_again() -> Result[None, str]:
+pub def test_a_library_edit_that_moves_a_declaration_keeps_the_stored_check() -> Result[None, str]:
     """
     The test module calls `helpers.lookup` and names no type of its own. Three edits follow a cold `oven test`, each in
     the same Bakery: a body that changes the extent of `lookup`, one that keeps it, and a comment line inside the body.
-    The library's interface stays the same, so each warm run finds the stored check the cold run wrote. A declaration's
-    identity carries its span, and each edit gives `lookup` another extent than it had on the cold run, so the stored
-    check names a position the library no longer has: the test module is checked again after the first edit, and that
-    check replaces the stored one. The second edit keeps the first edit's extent, so it is served the replaced check.
-    The comment line leaves the library's compiled artifact as the second edit left it, so the test executable is
-    reused and nothing is checked.
+    The library's interface stays the same, so each warm run finds the stored check the cold run wrote. The stored
+    check names `lookup` by its path, not by its position, and the path names the same declaration after each edit:
+    the test module is served the stored check every time and is not checked again. The comment line leaves the
+    library's compiled artifact as the second edit left it, so the test executable is reused too.
     """
     header = "\"\"\"Helpers.\"\"\"\n\n\npub def lookup(values: list[int], index: int) -> int:\n"
     bodies = [
@@ -118,17 +127,17 @@ pub def test_a_library_edit_that_moves_a_declaration_checks_the_test_module_agai
         sources=[("tests/test_cells.incn", PLAIN_TEST)],
         command=["test"],
         libraries=[f"{header}{body}" for body in bodies],
-        expected=[1, 1, 0, 0],
+        expected=[1, 0, 0, 0],
     ))
 
 
-pub def test_a_check_redone_after_a_library_edit_serves_the_next_warm_run() -> Result[None, str]:
+pub def test_a_library_edit_that_moves_overloads_keeps_the_stored_check() -> Result[None, str]:
     """
     The test module calls `helpers.lookup` and both overloads of `Writer.write`, which the library declares below
     `lookup`. A cold `oven test` is followed by two edits in the same Bakery: a body that changes the extent of
-    `lookup`, which moves both overloads, and one that keeps the new extent. The stored check no
-    longer serves the first edit, so the test module is checked again; that check replaces the stored one under the
-    same key, so the second edit is served it and nothing is checked.
+    `lookup`, which moves both overloads, and one that keeps the new extent. The stored check names each overload by
+    its path, which tells the two apart by signature, so both still name one declaration each: the test module is
+    served the stored check after each edit and is not checked again.
     """
     header = "\"\"\"Helpers.\"\"\"\n\n\npub def lookup(values: list[int], index: int) -> int:\n"
     writer = (
@@ -142,8 +151,33 @@ pub def test_a_check_redone_after_a_library_edit_serves_the_next_warm_run() -> R
         sources=[("tests/test_cells.incn", OVERLOADED_TEST)],
         command=["test"],
         libraries=[f"{header}{body}{writer}" for body in bodies],
-        expected=[1, 1, 0],
+        expected=[1, 0, 0],
     ))
+
+pub def test_a_line_added_above_library_declarations_lowers_no_test_module_body() -> Result[None, str]:
+    """
+    The test module calls `helpers.lookup` by its name, takes the default of `helpers.scaled`, whose computation holds a
+    Callable, and instantiates the generic `helpers.first`. After a cold `oven test`, a line is added above all three
+    declarations. The test module is not checked again, and none of its bodies is lowered again: what it lowered names
+    the library by path and by instance request, and the default's statements report the call.
+    """
+    declarations = (
+        "pub def lookup(values: list[int], index: int) -> int:\n    return values[index]\n\n\n"
+        + "pub def apply(f: Callable[(int) -> int], value: int) -> int:\n    return f(value)\n\n\n"
+        + "pub def scaled(value: int, factor: int = apply((x) => x + 0, 2)) -> int:\n"
+        + "    return value * factor\n\n\n"
+        + "pub def first[T](values: list[T]) -> T:\n    return values[0]\n"
+    )
+    header = "\"\"\"Helpers.\"\"\"\n\n\n"
+    return run_steps(Steps(
+        manifest=LIBRARY,
+        sources=[("tests/test_cells.incn", MOVED_DECLARATIONS_TEST)],
+        command=["test"],
+        libraries=[f"{header}{declarations}", f"{header}# a line above\n{declarations}"],
+        expected=[1, 0],
+        lowered=[-1, 0],
+    ))
+
 
 pub def test_a_scoped_test_module_is_served_its_stored_check_after_a_library_edit() -> Result[None, str]:
     """
@@ -238,6 +272,7 @@ def run_steps(steps: Steps) -> Result[None, str]:
 def run_libraries(binary: str, root: Path, store: Path, observations: Path, steps: Steps) -> Result[None, str]:
     """Write each library text, test, and compare the test module's new checks with the expected count."""
     mut before = 0
+    mut lowered_before = 0
     for step, library in enumerate(steps.libraries):
         write(root.joinpath("src/helpers.incn"), library)?
         ran = Command.new(binary).args(steps.command).current_dir(root.0).env("INCAN_BAKERY", store.0)
@@ -254,6 +289,14 @@ def run_libraries(binary: str, root: Path, store: Path, observations: Path, step
         wanted = steps.expected[step]
         assert checked == wanted, f"run {step} checked the test module {checked} times, not {wanted}"
         before = after
+        if len(steps.lowered) > 0:
+            lowered_now = lowerings_of_the_test_module(observations)?
+            fresh = lowered_now - lowered_before
+            # A negative count asks only that the run lowered some body.
+            wanted_lowered = steps.lowered[step]
+            matched = fresh == wanted_lowered or (wanted_lowered < 0 and fresh > 0)
+            assert matched, f"run {step} lowered {fresh} test module bodies, not {wanted_lowered}"
+            lowered_before = lowered_now
     return Ok(None)
 
 
@@ -266,6 +309,18 @@ def checks_of_the_test_module(observations: Path) -> Result[int, str]:
             if "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::typecheck_module\"" in line:
                 if "test_cells.incn\"" in line:
                     count += 1
+    return Ok(count)
+
+
+def lowerings_of_the_test_module(observations: Path) -> Result[int, str]:
+    """How many bodies of the test module `test_cells` the traced compilers have lowered."""
+    mut count = 0
+    for entry in observations.iterdir().map_err((error) => error.message())?:
+        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        for line in text.split("\n"):
+            parts = line.split("\"key\":\"lowering: body ")
+            if len(parts) > 1 and parts[1].split(" ")[0].endswith("test_cells"):
+                count += 1
     return Ok(count)
 
 

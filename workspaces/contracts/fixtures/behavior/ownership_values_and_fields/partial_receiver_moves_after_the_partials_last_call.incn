@@ -1,0 +1,21 @@
+# behavior: after a partial's last call the model it borrowed moves into a list with no copy, and the list owns it
+# expect-stdout:
+#   ["first", "second"]
+#   3
+#   ["first", "second", "third"]
+
+model User:
+    names: list[str]
+
+    def label(self, width: int, pad: int) -> int:
+        println(self.names)
+        return len(self.names) + width + pad
+
+
+def main() -> None:
+    user = User(names=["first", "second"])
+    call = partial user.label(pad=0)
+    println(call(width=1))
+    mut held = [user]
+    held[0].names.append("third")
+    println(held[0].names)

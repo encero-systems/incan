@@ -49,6 +49,10 @@ impl Builder<'_> {
         incoming: Vec<usize>,
     ) -> Result<Vec<usize>, Unavailable> {
         let captured = self.evaluate_closure_captures(closure, false, incoming)?;
+        // A bound closure or partial is a loan holder without a written contract (`flow::copied_transfers`).
+        self.graph
+            .copy_holder_loans
+            .extend(captured.loans.iter().map(|(_, loan)| *loan));
         // A bound method and a local partial keep their loans as a stored dependency of the local.
         let method_receiver = self.bound_method_value(closure) || matches!(closure.node, Expr::Partial(_));
         if self.static_effects.is_some() && !method_receiver {

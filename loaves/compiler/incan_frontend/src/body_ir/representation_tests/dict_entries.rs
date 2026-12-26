@@ -246,3 +246,36 @@ fn the_dict_is_not_written_while_a_bound_entry_lives() -> Result<(), Box<dyn std
     assert!(errors.iter().any(|error| error.contains("INCAN-T0126")), "{errors:?}");
     Ok(())
 }
+
+const SETDEFAULT_COPIES: &str = r#"
+def both(mut counts: dict[int, int]) -> int:
+    first = counts.setdefault(3, 10)
+    second = counts.setdefault(3, 20)
+    return first + second
+"#;
+
+/// A local not marked `mut` cannot change a copyable entry, so it holds the value's copy and the loan ends with the
+/// call: two `setdefault` calls in a row on one dict are accepted, and neither local is a view of the entry.
+#[test]
+fn a_local_not_marked_mut_holds_a_copy_of_a_copyable_entry() -> Result<(), Box<dyn std::error::Error>> {
+    let errors = refusals(SETDEFAULT_COPIES)?;
+    assert!(errors.is_empty(), "{errors:?}");
+    let module = super::borrowed_plans::body_ir_module(SETDEFAULT_COPIES)?;
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "both")
+        .ok_or("missing both")?;
+    assert!(
+        !body
+            .explicit_input_bindings
+            .iter()
+            .any(|binding| binding.access == incan_semantics_core::IncanInputAccess::Exclusive),
+        "{:?}",
+        body.explicit_input_bindings
+    );
+    let plan = lowered(SETDEFAULT_COPIES)?;
+    let both = blocks(&plan, "both")?;
+    assert_eq!(calls(&both, "incan_native_runtime::setdefault_dict"), 2, "{both}");
+    Ok(())
+}

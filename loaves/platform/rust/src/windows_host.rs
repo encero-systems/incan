@@ -14,8 +14,12 @@ const CREATE_SUSPENDED: u32 = 0x4;
 const JOB_EXTENDED_LIMITS: i32 = 9;
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 const JOB_KILL_ON_CLOSE: u32 = 0x2000;
-/// Select the threads of every process for a snapshot; Windows offers no narrower choice.
+/// Select the threads of every process for a system-wide snapshot, which has no narrower choice.
 const SNAPSHOT_THREADS: u32 = 0x4;
+/// `PSS_CAPTURE_THREADS`: select the threads of one process for a snapshot of it.
+const CAPTURE_THREADS: u32 = 0x80;
+/// `PSS_WALK_THREADS`: read the threads of a process snapshot.
+const WALK_THREADS: i32 = 3;
 /// The right to resume a thread.
 const THREAD_SUSPEND_RESUME: u32 = 0x2;
 /// `POLLRDNORM | POLLRDBAND`: what `POLLIN` means to `WSAPoll`.
@@ -41,6 +45,29 @@ struct ThreadEntry {
     base_priority: i32,
     delta_priority: i32,
     flags: u32,
+}
+
+/// `PSS_THREAD_ENTRY`: one thread of a process snapshot. The call refuses a buffer of any other size.
+#[repr(C)]
+#[derive(Default)]
+struct CapturedThread {
+    exit_status: u32,
+    environment_block: usize,
+    process: u32,
+    thread: u32,
+    affinity: usize,
+    priority: i32,
+    base_priority: i32,
+    last_call_argument: usize,
+    last_call: u16,
+    /// The creation, exit, kernel and user times, each as its low and high half.
+    times: [u32; 8],
+    start_address: usize,
+    capture_time: [u32; 2],
+    flags: u32,
+    suspend_count: u16,
+    context_size: u16,
+    context: usize,
 }
 
 /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`: what a job limits, as its flags say.
@@ -81,7 +108,17 @@ unsafe extern "system" {
     fn TerminateProcess(process: RawHandle, exit_code: u32) -> i32;
     /// End every process in a job with one exit code.
     fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
-    /// Take a snapshot of the threads of every process, to find the started child's first thread.
+    /// Take a snapshot of one process, here of its threads; the result is an error code.
+    fn PssCaptureSnapshot(process: RawHandle, flags: u32, context_flags: u32, snapshot: *mut RawHandle) -> u32;
+    /// Release a snapshot that `process` holds; the result is an error code.
+    fn PssFreeSnapshot(process: RawHandle, snapshot: RawHandle) -> u32;
+    /// Create the position from which a snapshot is read, with the default allocator; the result is an error code.
+    fn PssWalkMarkerCreate(allocator: *const c_void, marker: *mut RawHandle) -> u32;
+    /// Release a reading position; the result is an error code.
+    fn PssWalkMarkerFree(marker: RawHandle) -> u32;
+    /// Read the next record of a snapshot and move the position on; the result is an error code.
+    fn PssWalkSnapshot(snapshot: RawHandle, kind: i32, marker: RawHandle, record: *mut c_void, size: u32) -> u32;
+    /// Take a snapshot of the threads of every process, for a child whose own snapshot is refused.
     fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> RawHandle;
     /// Read the first thread of a snapshot.
     fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
@@ -187,7 +224,7 @@ pub(crate) fn spawn_in_job(command: &mut Command, window: bool) -> io::Result<(C
     let entered = if assigned == 0 {
         Err(io::Error::last_os_error())
     } else {
-        resume(child.id())
+        resume(&child)
     };
     if let Err(error) = entered {
         let _ = child.kill();
@@ -197,8 +234,75 @@ pub(crate) fn spawn_in_job(command: &mut Command, window: bool) -> io::Result<(C
     Ok((child, job))
 }
 
-/// Resume the only thread of the process `process`, which was created suspended and has run nothing.
-fn resume(process: u32) -> io::Result<()> {
+/// Resume the first thread of `child`, which was created suspended and has run nothing.
+///
+/// The child's own threads are listed, which takes a fraction of a millisecond. Only where that is refused are the
+/// threads of every process listed, which takes longer than the start itself.
+fn resume(child: &Child) -> io::Result<()> {
+    let first = first_captured_thread(child.as_raw_handle()).or_else(|_| first_listed_thread(child.id()))?;
+    // SAFETY: the call takes plain integers.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, first) };
+    if thread.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned a new handle that nothing else owns.
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    // SAFETY: the thread handle is owned and carries the resume right.
+    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Turn the error code that a process snapshot call returns into a result.
+fn snapshot_result(code: u32) -> io::Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    Err(io::Error::from_raw_os_error(code.cast_signed()))
+}
+
+/// A snapshot of one process's threads, released when dropped.
+struct ThreadCapture(RawHandle);
+
+impl Drop for ThreadCapture {
+    /// Release the snapshot, which belongs to this process and not to the one it shows.
+    fn drop(&mut self) {
+        // SAFETY: this process captured the snapshot and releases it once.
+        unsafe { PssFreeSnapshot(GetCurrentProcess(), self.0) };
+    }
+}
+
+/// A position in a snapshot, released when dropped.
+struct CapturePosition(RawHandle);
+
+impl Drop for CapturePosition {
+    /// Release the position; the snapshot it read is unaffected.
+    fn drop(&mut self) {
+        // SAFETY: the position was created by this process and is released once.
+        unsafe { PssWalkMarkerFree(self.0) };
+    }
+}
+
+/// The id of the first thread of `process`, read from a snapshot of that process alone.
+fn first_captured_thread(process: RawHandle) -> io::Result<u32> {
+    let mut snapshot = std::ptr::null_mut();
+    // SAFETY: `snapshot` is writable for the call; an invalid process handle is refused with an error code.
+    snapshot_result(unsafe { PssCaptureSnapshot(process, CAPTURE_THREADS, 0, &raw mut snapshot) })?;
+    let snapshot = ThreadCapture(snapshot);
+    let mut position = std::ptr::null_mut();
+    // SAFETY: a null allocator selects the default one, and `position` is writable for the call.
+    snapshot_result(unsafe { PssWalkMarkerCreate(std::ptr::null(), &raw mut position) })?;
+    let position = CapturePosition(position);
+    let mut entry = CapturedThread::default();
+    let size = u32::try_from(size_of::<CapturedThread>()).map_err(io::Error::other)?;
+    // SAFETY: the snapshot and the position are open, and `entry` is a whole writable record of the size given.
+    snapshot_result(unsafe { PssWalkSnapshot(snapshot.0, WALK_THREADS, position.0, (&raw mut entry).cast(), size) })?;
+    Ok(entry.thread)
+}
+
+/// The id of the first thread of the process `process`, found among the threads of every process.
+fn first_listed_thread(process: u32) -> io::Result<u32> {
     // SAFETY: the call takes plain integers.
     let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_THREADS, 0) };
     if snapshot.addr() == usize::MAX {
@@ -219,18 +323,7 @@ fn resume(process: u32) -> io::Result<()> {
     let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
     while found != 0 {
         if entry.process == process {
-            // SAFETY: the call takes plain integers.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.thread) };
-            if thread.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: the call returned a new handle that nothing else owns.
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            // SAFETY: the thread handle is owned and carries the resume right.
-            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok(());
+            return Ok(entry.thread);
         }
         // SAFETY: as for the first entry.
         found = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
@@ -334,9 +427,15 @@ pub(crate) fn start_winsock() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOFILE_UNLIMITED, read_nofile, set_nofile, spawn_in_job};
+    use super::{
+        CREATE_SUSPENDED, GetCurrentProcess, NOFILE_UNLIMITED, first_captured_thread, first_listed_thread, read_nofile,
+        resume, set_nofile, spawn_in_job,
+    };
     use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+    use std::sync::mpsc;
 
     /// Windows has no open-file limit: both limits read as equal and unlimited, and none can be set.
     #[test]
@@ -357,5 +456,50 @@ mod tests {
         assert!(spawn_in_job(&mut command, true)?.0.wait()?.success());
         assert!(command.spawn()?.wait()?.success());
         Ok(())
+    }
+
+    /// The child's own thread list and the system's name the same thread of a suspended child, and resuming the child
+    /// lets it run to its end.
+    #[test]
+    fn a_suspended_child_is_resumed_by_its_own_thread() -> io::Result<()> {
+        let mut command = Command::new("cmd");
+        command.args(["/d", "/c", "exit 7"]).creation_flags(CREATE_SUSPENDED);
+        let mut child = command.spawn()?;
+        let captured = first_captured_thread(child.as_raw_handle());
+        let listed = first_listed_thread(child.id());
+        let still_suspended = child.try_wait()?.is_none();
+        if let Err(error) = resume(&child) {
+            child.kill()?;
+            return Err(error);
+        }
+        assert_eq!(child.wait()?.code(), Some(7));
+        assert!(still_suspended);
+        assert_eq!(captured?, listed?);
+        Ok(())
+    }
+
+    /// In a process with several threads both lists begin with the same one, so a child that another program gave a
+    /// thread before it was resumed is treated alike by either.
+    #[test]
+    fn both_thread_lists_begin_with_the_same_thread() -> io::Result<()> {
+        std::thread::scope(|threads| {
+            // Every added thread waits until its sender is dropped, also when an assertion fails.
+            let mut holders = Vec::new();
+            for _ in 0..4 {
+                let (holder, held) = mpsc::channel::<()>();
+                threads.spawn(move || held.recv());
+                holders.push(holder);
+            }
+            // SAFETY: the call only names this process, and that name is valid while the process runs.
+            let captured = first_captured_thread(unsafe { GetCurrentProcess() })?;
+            assert_eq!(captured, first_listed_thread(std::process::id())?);
+            Ok(())
+        })
+    }
+
+    /// A process whose own snapshot is refused has an error to fall back on, not a wrong thread.
+    #[test]
+    fn a_refused_snapshot_is_an_error() {
+        assert!(first_captured_thread(std::ptr::null_mut()).is_err());
     }
 }

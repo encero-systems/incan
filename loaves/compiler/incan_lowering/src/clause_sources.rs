@@ -35,9 +35,10 @@ pub(crate) fn step_loans(block: &Block, captures: &[PlanType], bindings: &[i64])
 }
 
 /// Lend the enclosing frame's list to a generator whose later clause iterates it, as the first source is lent
-/// (generators.md: a generator over a list place reads it in place, no whole-list snapshot): the capture holds a shared
-/// reference, and the checker retains the list's dependency for as long as the generator is used. A capture the frame
-/// moves at its last use keeps its owned storage, and any other capture keeps its carrier. Nothing is copied.
+/// (generators.md: a generator over a list place reads it in place, no whole-list snapshot): the capture holds the lent
+/// list carrier (`lent_lists`), and the checker retains the list's dependency for as long as the generator is used. A
+/// capture the frame moves at its last use keeps its owned storage, and any other capture keeps its carrier. A step
+/// that reads the list in another way as well keeps a shared reference to it. Nothing is copied.
 pub(crate) fn outer_list_loan(
     builder: &mut Builder,
     block: &Block,
@@ -60,7 +61,17 @@ pub(crate) fn outer_list_loan(
         return Ok(None);
     };
     let reference = crate::list_values::list_borrow(builder, root, false, span)?;
-    Ok(Some((reference, PlanType::ListRef(leaf, depth))))
+    // A step that also reads the list another way needs the list itself, so it keeps the reference.
+    let sources = crate::generator_clauses::later_clauses(block)
+        .iter()
+        .filter(|(_, source, _)| names_whole(source, binding))
+        .count();
+    if reads(block, binding) != sources {
+        return Ok(Some((reference, PlanType::ListRef(leaf, depth))));
+    }
+    let pointer = crate::lent_lists::lend_list(builder, reference, &leaf, depth, span)?;
+    let carrier = crate::lent_lists::lent_list_type(&crate::lists::list_element(&leaf, depth));
+    Ok(Some((pointer, carrier)))
 }
 
 /// The input types of a step's captures: a shared list reference for a capture the step lends (`step_loans`), the
@@ -76,10 +87,12 @@ pub(crate) fn step_inputs(captures: &[PlanType], loans: &[bool]) -> Vec<PlanType
         .collect()
 }
 
-/// Whether a step's capture binding holds a shared list reference, as a loan of its own environment's list does: the
-/// environment outlives the clause's chain, and so does a static's loan, so the clause can read the list in place.
+/// Whether a step's capture binding lends a list: a shared reference to its own environment's list, or the lent list
+/// carrier of the enclosing frame's list. The environment outlives the clause's chain, and the checker keeps the
+/// frame's list in place while the generator is used, so the clause can read the list in place.
 fn lent_capture(builder: &Builder, slot: i64, ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ListRef(..)) && builder.step_bindings.contains(&(slot - 1 - builder.local_offset))
+    (matches!(ty, PlanType::ListRef(..)) || crate::lent_lists::lent_list_element(ty).is_some())
+        && builder.step_bindings.contains(&(slot - 1 - builder.local_offset))
 }
 
 /// Read a later clause's source: a lent environment list through a borrowed cursor, a dictionary, a frozen collection
@@ -91,6 +104,16 @@ pub(crate) fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan)
     }
     let place = plan_place(slot, span);
     let ty = builder.locals[table_position(slot)].ty.clone();
+    if lent_capture(builder, slot, &ty)
+        && let Some(element) = crate::lent_lists::lent_list_element(&ty).cloned()
+    {
+        let (leaf, depth) = list_shape(&crate::lists::list_type_for_element(&element)?)
+            .ok_or("invalid Body IR lent generator clause list")?;
+        let output = temporary(builder, PlanType::Generator(leaf, depth - 1), span);
+        crate::lent_lists::lent_list_generator(builder, read_place(place, false, span), &element, &output, span)?;
+        builder.owned.push(output.local);
+        return Ok(read_place(output, true, span));
+    }
     if lent_capture(builder, slot, &ty) {
         let (leaf, depth) = list_shape(&ty).ok_or("invalid Body IR lent generator clause list")?;
         let output = temporary(builder, PlanType::Generator(leaf.clone(), depth - 1), span);

@@ -35,7 +35,8 @@ from testing import (
 from toolchain import Toolchain
 from unit import UnitDescription, describe, with_c_abi_target
 from unit_options import Options
-from unit_rust import library_is_sealed, toolchain_for
+from unit_rust import toolchain_for
+from library_preparation import PreparedLibrary, prepare_sealed_library
 from unit_transport import descriptor_path, publish_unit_document
 
 
@@ -61,6 +62,8 @@ model ModuleCollection:
     partitions: Dict[int, Collected] = {}
     # The collection keeps a zero-idle engine available between contexts, without owning any request or pin.
     engine: Option[Channel] = None
+    # The context's shared library as the sealed question prepared it, which its test units' compile then reuses.
+    library: Option[PreparedLibrary] = None
 
     def ordered(self, count: int) -> Collected:
         """Return the cases and the first compilation status in source order."""
@@ -138,6 +141,7 @@ model ModuleCollection:
                 if len(found[index]) > 0:
                     self.partitions[members[index].position] = Collected(cases=found[index])
             return Ok(None)
+        self.library = None
         mut selected: list[list[TestCase]] = []
         for cases in found:
             selected.append(matching_cases(cases, runner)?)
@@ -156,7 +160,9 @@ model ModuleCollection:
             if refused != 0 and len(partition) == 1:
                 self.partitions[lead] = Collected(compiled=refused)
                 continue
-            self.partitions[lead] = compile_partition(options, members, partition, root, here, toolchain, worker)?
+            self.partitions[lead] = compile_partition(
+                options, members, partition, root, here, toolchain, worker, self.library.clone(),
+            )?
         return Ok(None)
 
     def settle_shared_library(mut self, options: Options, unit: UnitDescription, toolchain: Toolchain) -> i32:
@@ -184,7 +190,9 @@ model ModuleCollection:
         match linked.project_library:
             None => return Ok(0)
             Some(key) =>
-                if library_is_sealed(shared_library(linked, key)?, toolchain)?:
+                checked = prepare_sealed_library(shared_library(linked, key)?, toolchain)?
+                self.library = Some(checked.preparation)
+                if checked.sealed:
                     return Ok(0)
         if self.contexts_left > 0 and self.engine is None:
             self.engine = Some(test_collection_interest()?)
@@ -253,13 +261,14 @@ def execution_partitions(found: list[list[TestCase]], batch: bool) -> list[list[
 def compile_partition(
     options: Options, modules: Borrowed[list[TestModule]], partition: list[int], root: Path, here: Path,
     toolchain: Toolchain, worker: Option[Rc[TestWorker]],
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Collected, str]:
     """Admit one complete unit and attach the exact selected executable to its compiler-reported cases."""
     lead = modules[partition[0]].source
     mut unit = modules[partition[0]].unit.clone()
     unit.test_batch = [modules[member].unit.source for member in partition[1:]]
     binary = tests_binary(unit)
-    made = compile_tests(unit, toolchain, worker)?
+    made = compile_tests(unit, toolchain, worker, prepared_library)?
     if made.code != 0:
         return Ok(Collected(compiled=made.code))
     policy = program_policy(options, lead, "test")?

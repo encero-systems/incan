@@ -442,6 +442,7 @@ def reconcile(
         facets,
         toolchain.native_closures,
         support_producers(facets, toolchain, reader)?,
+        reader,
     )?
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?

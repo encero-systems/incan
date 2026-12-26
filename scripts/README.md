@@ -89,6 +89,30 @@ The private home builds debug standard Loaves for support tests. When the reques
 
 The crates are all the native crates the support closure names, the kernel ones (`incan_authority`, `incan_crumb_codec`, `incan_frozen_index`, `incan_platform_clock`) among them, so `--support loaves/kernel/incan_authority` runs that crate's tests. Uncommitted and untracked edits count. When the seed's standard modules differ from the checkout's, the standard Loaves are built from a private checkout that holds the seed's modules and the working tree's other changes, so a one-line red edit reaches both the support crates and the standard Loaves that link them.
 
+Two batch forms run in the same private home with one bootstrap, and install nothing. `--check-rust --since COMMIT` runs the Rust suites a batch can have changed: those of every Loaf with a Rust facet (the rule installed verification uses, `rust_facets.incn`) that has a changed file under it since `COMMIT`, committed or not, and of every such Loaf whose path dependencies, followed through the Loaves they name, reach a Loaf with a changed file. Run it once per batch, on the batch's tip. `--check-before --since COMMIT` first reads every manifest the workspace builds with Oven's TOML reader and stops at the first one it refuses, before anything is built; it then names each registry crate the checkout declares that the home holds no compiled entry for, and checks each standard Loaf of the checkout against the checkout's Rust facets just published (a whole relink meets all three only after building its driver and Oven), then runs the same suites. Every check and every suite runs; each is a row in the step table, and the refusal names each failed one with its log. A standard Loaf's refusal can also be a language form the installed compiler does not know yet; its log says which.
+
+```sh
+incan run scripts/relink_start/relink_driver.incn --profile release -- --release --check-before --since BASE_COMMIT
+```
+
+`--check-compiler` checks the checkout's Incan sources with the checkout's own compiler, the check `--check-before` cannot make with the home's. It builds the checkout's driver and Oven as `INCAN_DRIVER_INSTALL=oven` does, which it requires, selects that driver in the private home, and checks with that Oven each standard Loaf, the Platform, and each kernel and compiler Loaf with an Incan source under `src` other than a test. The standard Loaves and the Platform go in the order the relink's candidate builds them, and each one checked is published in the private home as the debug standard package the next ones read; the kernel and compiler Loaves come last. It goes on past a refused Loaf, ends with one list of every refusal and its log, and fails when the list is not empty. A refused standard Loaf is not published, so a Loaf that reads it is refused too; its log names what it cannot read. It installs and commits nothing in the home:
+
+```sh
+INCAN_DRIVER_INSTALL=oven incan run scripts/relink_start/relink_driver.incn --profile release -- --release --check-compiler
+```
+
+`--check-after` checks a home a whole relink has just built, on a clone of it and from the checkout it was built from, before anyone builds on it: the relink bootstrap's own build, as the next rebuild runs it first; one Oven test file; and the contract runner on one case, whose exit status must be 0. Each step's log and row are in `relink-work/check-after/`. It stops the home's engines and compiler workers at the end on every outcome, and writes nothing in the home but what those builds write. Run it in a clone, never in a home others clone from:
+
+```sh
+incan run scripts/relink_start/relink_driver.incn --profile release -- --check-after
+```
+
+After a relink commits a new generation, the home builds its own relink bootstrap with that generation and stops its engines, so every clone of the home replays the bootstrap instead of building it. The step writes only under `relink-work/relink-bootstrap`, where its log and row (`home-bootstrap`) are kept, and into the home's Bakery; the relink prints `relink timing home-bootstrap` after its other timings. A home that cannot build its own bootstrap fails the relink with that message. `--home-bootstrap` runs the step alone, for a home built before it existed:
+
+```sh
+incan run scripts/relink_start/relink_driver.incn --profile release -- --home-bootstrap
+```
+
 `INCAN_DRIVER_INSTALL=oven` builds the driver and then this tree's Oven, and installs nothing: the compile proof of an Oven-only or Platform-only change before a whole relink. The Oven is built by the home's Oven and compiler, as a relink builds it when the home's Oven sources differ, so it does not prove that the new driver compiles the Oven, anything a relink does from its candidate on, the candidate's support reader, or that the Oven runs a program (`relink_install_mode.incn` says why).
 
 A relink builds the home's next generation in a candidate home beside the installation, as a release builds its own from its seed, and commits it last. It leaves the home's Oven and compiler of one generation:
@@ -102,7 +126,7 @@ A relink builds the home's next generation in a candidate home beside the instal
 
 6. The commit, as a release install does: the candidate's Oven installs the same archive into the home, prepares a complete generation with its own Oven and switches `bin/incan` to it in one rename. The relink removes the candidate and runs the program again through the home's Oven and compiler. A refusal names both and their generations.
 
-A relink that stops before its commit says so and names its candidate. Nothing the candidate builds reaches the home's `toolchains/` or `bin/`, so the home keeps its manifest, driver, standard Loaves and Oven. The home's own builds in step 1 record what they observed in its toolchain, as any build with the home does: Rust ABI observations and the installed native producers' unit records. The candidate stays until the next relink, which removes it before it starts its own, so a home holds at most one. While it exists, a candidate holds its own driver, support crates, standard Loaves and archive.
+A relink that stops before its commit says so, names its candidate and stops the candidate's engines and compiler workers. Nothing the candidate builds reaches the home's `toolchains/` or `bin/`, so the home keeps its manifest, driver, standard Loaves and Oven. The home's own builds in step 1 record what they observed in its toolchain, as any build with the home does: Rust ABI observations and the installed native producers' unit records. The candidate stays until the next relink, which removes it before it starts its own, so a home holds at most one. While it exists, a candidate holds its own driver, support crates, standard Loaves and archive.
 
 A stop inside the commit leaves the home on either the earlier complete generation or the new one, with the Oven that belongs to it. The next install clears an unfinished generation or retires one left behind after the switch. The commit repeats an install the candidate has just passed with the same Oven and archive.
 

@@ -294,7 +294,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
             "typed_list_membership",
             "incan_std_primitives::collections::list_contains",
         ),
-        ("typed_borrowed_iterator", "incan_std_primitives::iter::borrowed_list"),
+        ("typed_borrowed_iterator", "incan_std_primitives::iter::lent_list"),
         ("typed_text_enumeration", "incan_native_runtime::enumerate_text"),
         ("typed_bytes_enumeration", "incan_native_runtime::enumerate_bytes"),
         ("typed_text_checkpoints", "incan_native_runtime::empty_list"),

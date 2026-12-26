@@ -3,7 +3,7 @@
 from std.fs import Path
 from pub::internal_models.rust_fact_sets import RustCrateTable, RustSetCrate, write_crate_table_fixture
 from files import make_directory, write
-from rust_library_items import append_linked_record_sets
+from rust_library_items import append_linked_record_sets, forget_set_tables
 from rust_library_item_paths import linked_record_path
 from scratch import scratch_directory
 from toolchain_types import NativeCrate
@@ -175,4 +175,32 @@ pub def test_a_librarys_forward_to_a_crate_only_its_dependency_links_is_admitted
         printed = output.stdout.decode("utf-8", "replace").map_err((error) => str(error))?
         failure = output.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
         return Err(f"the program printed {printed} and {failure}")
+    return Ok(None)
+
+
+pub def test_a_request_reads_each_set_once_for_every_library_it_prepares() -> Result[None, str]:
+    """
+    Every library a request prepares reads a set's crate table from the request's own reading of it; a new request
+    reads the set again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    leaf = library(root, "leaf", "03", [], true)?
+    numbers = library(root, "numbers", "02", [("leaf", "03")], true)?
+    facade = library(root, "facade", "01", [("numbers", "02")], true)?
+    mut first = ["rust-abi/std/std.incnlib"]
+    append_linked_record_sets([facade], ["facade"], first, "driver", [leaf, numbers])?
+    # The set is rewritten under the request; the request's reading stands for the rest of it.
+    unlinked = RustCrateTable(held=[RustSetCrate(name="facade", crate_id="01")], linked=[])
+    write_crate_table_fixture(set_of(facade), unlinked)?
+    record_payload(Path(set_of(facade)), "facade-01-producer")?
+    mut second = ["rust-abi/std/std.incnlib"]
+    append_linked_record_sets([facade], ["facade"], second, "driver", [leaf, numbers])?
+    if second != first:
+        return Err(f"a second library of the request read the set again: {second}, not {first}")
+    forget_set_tables()
+    mut next = ["rust-abi/std/std.incnlib"]
+    append_linked_record_sets([facade], ["facade"], next, "driver", [leaf, numbers])?
+    if next != ["rust-abi/std/std.incnlib", set_of(facade)]:
+        return Err(f"a new request kept the previous request's reading: {next}")
     return Ok(None)

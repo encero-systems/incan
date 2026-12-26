@@ -60,9 +60,19 @@ fn a_returned_partial_cannot_outlive_its_borrowed_preset() -> Result<(), Box<dyn
 /// allowed and does not reach the partial.
 #[test]
 fn a_copy_preset_of_a_borrowed_parameter_is_copied() -> Result<(), Box<dyn std::error::Error>> {
-    lowered(
+    let plan = lowered(
         "def read(value: Borrowed[int]) -> int:\n    return int(value)\n\ndef changed() -> int:\n    mut value = 2\n    call = partial read(value=value)\n    value = 3\n    return call() + value\n",
     )?;
+    // The partial owns its copy, and an omitted call lends that copy to the borrowing parameter: the presence carrier
+    // holds a loan of the preset, not the preset's value where the parameter's loan belongs.
+    let evaluator = plan
+        .functions
+        .iter()
+        .find(|function| function.name.starts_with("__incan_closure") && !function.name.ends_with("_new"))
+        .ok_or("missing the partial's evaluator")?;
+    assert_eq!(format!("{:?}", evaluator.parameters[0].ty), "Int", "{evaluator:#?}");
+    let rendered = format!("{:?}", evaluator.blocks);
+    assert!(rendered.contains("Borrow("), "{rendered}");
     Ok(())
 }
 
@@ -114,16 +124,24 @@ fn a_kept_plain_preset_is_copied_once_per_call() -> Result<(), Box<dyn std::erro
 }
 
 /// How each partial evaluator of a plan holds its first capture, the preset: `true` when the environment lends it to
-/// the call, `false` when each call of the reusable environment receives its own copy of it.
+/// the call, `false` when each call of the reusable environment receives its own copy of it. A lent list is received
+/// as the list's own shared reference, the type a parameter that borrows it has; a reference to the carrier, which no
+/// source signature admits, is refused here.
 fn lent_presets(plan: &incan_lowering::Plan) -> Vec<bool> {
     plan.functions
         .iter()
         .filter(|function| function.name.starts_with("__incan_closure") && !function.name.ends_with("_new"))
         .map(|function| {
-            function
+            let preset = function
                 .parameters
                 .first()
-                .is_some_and(|parameter| format!("{:?}", parameter.ty).starts_with("ScalarRef"))
+                .map(|parameter| format!("{:?}", parameter.ty))
+                .unwrap_or_default();
+            assert!(
+                !preset.starts_with("ScalarRef([List"),
+                "a list preset is lent as a reference to its carrier: {preset}"
+            );
+            preset.starts_with("ListRef")
         })
         .collect()
 }
@@ -295,5 +313,14 @@ fn a_method_partial_borrows_its_receiver() -> Result<(), Box<dyn std::error::Err
         "{target}def changed() -> int:\n    mut user = User(name=\"ada\")\n    call = partial user.label(width=1)\n    user = User(name=\"bo\")\n    return call(pad=1)\n"
     ))?;
     assert!(message.contains("INCAN-T0126"), "{message}");
+    // The refusal names the partial, the place and the change, and both ways out in the program's own words.
+    for expected in [
+        "`user` changes here while the partial `call` borrows it",
+        "`call` borrows `user` here; `user.clone()` here keeps a copy of the old value instead",
+        "`call` is called again here",
+        "Write `user.clone()` in the partial to keep the old value, or change `user` after the last call of `call`",
+    ] {
+        assert!(message.contains(expected), "{expected}: {message}");
+    }
     Ok(())
 }

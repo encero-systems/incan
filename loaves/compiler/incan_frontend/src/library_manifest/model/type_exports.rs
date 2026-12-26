@@ -79,9 +79,20 @@ pub struct NominalTypeOriginExport {
 }
 
 impl NominalTypeOriginExport {
-    /// Return an opaque checker binding key; this is never emitted as a Rust path or resolved by source spelling.
+    /// Return an opaque checker binding key; this is never emitted as a Rust path or resolved by source spelling. It
+    /// names the selected package by name, version and features, and the declaration by namespace, origin, name and
+    /// kind: neither the package's manifest digest nor the declaration's position, so an edit of the package that
+    /// keeps the declaration keeps its key. A second artifact of one package and version is refused by the selection.
     pub fn binding_key(&self) -> String {
-        format!("__incan_nominal::{}::{:?}", self.provider.stable_key(), self.canonical)
+        let canonical = &self.canonical;
+        format!(
+            "__incan_nominal::{}::{:?}::{:?}::{}::{}",
+            self.provider.selection_key(),
+            canonical.namespace,
+            canonical.origin,
+            canonical.declaration_name,
+            canonical.kind
+        )
     }
 }
 
@@ -409,4 +420,51 @@ pub enum ReceiverExport {
     Immutable,
     /// Method takes a mutable receiver.
     Mutable,
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_semantics_core::{
+        CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+    };
+
+    use super::NominalTypeOriginExport;
+    use crate::library_manifest::model::identity_graph::CanonicalIdentityExport;
+    use crate::loaf_index::LoafIdentity;
+
+    /// The origin of the type `name` declared at `start..end` in a Loaf whose manifest has `digest`.
+    fn origin(name: &str, start: usize, digest: &str) -> Result<NominalTypeOriginExport, String> {
+        let identity = CanonicalSymbolId {
+            namespace: SymbolNamespace::OrdinaryLexical,
+            origin: SymbolOrigin::Package {
+                library: "remote".into(),
+                module_path: vec!["shapes".into()],
+            },
+            declaration_name: name.into(),
+            kind: SemanticSourceTargetKind::Model,
+            scope_discriminant: None,
+            declaration_span: HirSourceSpan::new(start, start + 20),
+        };
+        Ok(NominalTypeOriginExport {
+            provider: LoafIdentity {
+                name: "remote".into(),
+                version: "1.0.0".into(),
+                digest: digest.into(),
+                feature_projection: ["fast".to_owned()].into(),
+            },
+            canonical: CanonicalIdentityExport::from_canonical("remote", &identity).ok_or("no canonical export")?,
+        })
+    }
+
+    /// An edit that moves a library's type and so changes its manifest keeps the key a consumer binds it by; another
+    /// type has another key.
+    #[test]
+    fn a_moved_type_keeps_its_nominal_key() -> Result<(), String> {
+        let before = origin("Point", 10, "aaaa")?.binding_key();
+        assert_eq!(before, origin("Point", 300, "bbbb")?.binding_key());
+        assert_ne!(before, origin("Line", 10, "aaaa")?.binding_key());
+        assert!(before.starts_with("__incan_nominal::remote@1.0.0[fast]::"), "{before}");
+        assert!(!before.contains("aaaa") && !before.contains("10"), "{before}");
+        Ok(())
+    }
 }

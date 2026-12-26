@@ -2,6 +2,9 @@
 
 from relink_support_check import outcome_counts, support_profiles
 from native_build import StandardProfile
+from relink_graph_check import compare_origins
+from std.json import JsonValue
+from check_support import json_result
 
 
 def test_the_support_check_counts_each_outcome_of_a_report() -> None:
@@ -90,8 +93,21 @@ def test_libtest_lines_of_every_outcome_add_nothing() -> None:
         assert counts == expected[index], f"{word}: {counts}"
 
 
-def test_support_builds_only_the_standard_profiles_its_requested_tests_read() -> None:
-    """Ordinary support tests keep their debug build; native-driver fixtures also need release unit descriptors."""
+def test_support_builds_only_the_standard_profiles_its_requested_tests_read() -> Result[None, str]:
+    """Support checks select only needed profiles and qualify installed graph origins outside Loaf tests."""
     assert support_profiles([]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/platform"]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/toolchain/incan-rustc-driver"]) == [StandardProfile.Debug, StandardProfile.Release]
+    first = "{\"kind\":\"package\",\"library\":\"first\",\"module_path\":[\"a\"]}"
+    second = "{\"kind\":\"package\",\"library\":\"second\",\"module_path\":[\"b\"]}"
+    canonical = f"{{\"canonical_identity\":{{\"origin\":{first}}}}}"
+    stable = f"{{\"stable_identity\":{{\"origin\":{second}}}}}"
+    records = canonical + "\n" + f"{{\"bindings\":[{stable},{canonical}]}}\n{{}}\n"
+    origins = [json_result(JsonValue.parse(first))?, json_result(JsonValue.parse(second))?]
+    compare_origins(origins, records)?
+    assert compare_origins([], records).is_err()
+    assert compare_origins(origins, canonical).is_err()
+    assert compare_origins([origins[0]], records).is_err()
+    assert compare_origins(origins, "damaged").is_err()
+    assert compare_origins(origins + [origins[0]], records).is_err()
+    return Ok(None)

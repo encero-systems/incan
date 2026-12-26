@@ -137,10 +137,13 @@ impl ResolvedRows {
     }
 }
 
-/// The open scope of this thread: the table a write is filling, or the identities a restore's rows resolved to.
-enum Scope {
+/// The open scope of this thread: the table a write is filling, the identities a restore's rows resolved to, the
+/// paths of a projection's rows while its values are split into their own tables, or the rows a read has adopted.
+pub(super) enum Scope {
     Writing(PackageRows),
     Restoring(std::sync::Arc<[CanonicalSymbolId]>),
+    Naming(std::sync::Arc<super::package_tables::NamedRows>),
+    Reading(super::package_tables::ReadingRows),
 }
 
 thread_local! {
@@ -148,11 +151,11 @@ thread_local! {
 }
 
 /// Closes this thread's scope however the projection or restore it surrounds ends.
-struct OpenScope;
+pub(super) struct OpenScope;
 
 impl OpenScope {
     /// Open `scope` on this thread; scopes do not nest.
-    fn enter(scope: Scope) -> Result<Self, String> {
+    pub(super) fn enter(scope: Scope) -> Result<Self, String> {
         SCOPE.with(|open| {
             let mut open = open.borrow_mut();
             if open.is_some() {
@@ -164,7 +167,7 @@ impl OpenScope {
     }
 
     /// Close the scope and return what it holds.
-    fn close(self) -> Option<Scope> {
+    pub(super) fn close(self) -> Option<Scope> {
         SCOPE.with(|open| open.borrow_mut().take())
     }
 }
@@ -237,6 +240,11 @@ pub(super) fn restored_identity(stored: CanonicalSymbolId, row: usize) -> Result
             }
             Ok(current.clone())
         }
+        // A value being encoded reads back the identity each row was written for.
+        Some(Scope::Naming(named)) => named
+            .written_for(row)
+            .cloned()
+            .ok_or_else(|| "a package path row past its table".into()),
         _ => Err("a package path row outside a package path scope".into()),
     })
 }
@@ -276,35 +284,54 @@ pub(super) fn restore_with_package_paths<T>(
 
 /// Rewrite each marked span's row by `renumbered`.
 fn renumber_rows(cell: &mut Cell, renumbered: &[usize]) {
+    for_each_mark(cell, &mut |fields, row| {
+        set_row(fields, renumbered.get(row).copied().unwrap_or(row));
+    });
+}
+
+/// Call `visit` with the fields and the row of each span record in `cell` that carries the marker, once each.
+pub(super) fn for_each_mark(cell: &mut Cell, visit: &mut dyn FnMut(&mut Vec<(u64, Cell)>, usize)) {
     match cell {
         Cell::Record(fields) => {
             if let Some(row) = marked_row(fields) {
-                let [start, end, _] = source_span_field_ids();
-                let row = renumbered.get(row).copied().unwrap_or(row).project();
-                for (id, value) in fields.iter_mut() {
-                    if *id == start || *id == end {
-                        *value = row.clone();
-                    }
-                }
+                visit(fields, row);
                 return;
             }
-            fields
-                .iter_mut()
-                .for_each(|(_, value)| renumber_rows(value, renumbered));
+            fields.iter_mut().for_each(|(_, value)| for_each_mark(value, visit));
         }
-        Cell::Variant(_, fields) => fields
-            .iter_mut()
-            .for_each(|(_, value)| renumber_rows(value, renumbered)),
-        Cell::Some(value) => renumber_rows(value, renumbered),
-        Cell::List(values) | Cell::Tuple(values) => {
-            values.iter_mut().for_each(|value| renumber_rows(value, renumbered));
-        }
+        Cell::Variant(_, fields) => fields.iter_mut().for_each(|(_, value)| for_each_mark(value, visit)),
+        Cell::Some(value) => for_each_mark(value, visit),
+        Cell::List(values) | Cell::Tuple(values) => values.iter_mut().for_each(|value| for_each_mark(value, visit)),
         Cell::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
-            renumber_rows(key, renumbered);
-            renumber_rows(value, renumbered);
+            for_each_mark(key, visit);
+            for_each_mark(value, visit);
         }),
         _ => {}
     }
+}
+
+/// Make a marked span record name `row`.
+pub(super) fn set_row(fields: &mut [(u64, Cell)], row: usize) {
+    let [start, end, _] = source_span_field_ids();
+    let row = row.project();
+    for (id, value) in fields.iter_mut() {
+        if *id == start || *id == end {
+            *value = row.clone();
+        }
+    }
+}
+
+/// Run `inside` with `scope` open on this thread, then close it and return what it holds. A scope already open
+/// refuses.
+pub(super) fn within<T>(scope: Scope, inside: impl FnOnce() -> T) -> Result<(T, Option<Scope>), String> {
+    let open = OpenScope::enter(scope)?;
+    let value = inside();
+    Ok((value, open.close()))
+}
+
+/// Run `visit` on this thread's open scope, or with `None` when no scope is open.
+pub(super) fn with_scope<T>(visit: impl FnOnce(Option<&mut Scope>) -> T) -> T {
+    SCOPE.with(|open| visit(open.borrow_mut().as_mut()))
 }
 
 /// The row a span record's fields carry, if its expansion is the marker.

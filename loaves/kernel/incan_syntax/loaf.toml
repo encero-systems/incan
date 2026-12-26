@@ -21,7 +21,11 @@ type = "lib"
 
 # The parser harness checks the repository's example sources at test time.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read"]
+allow = [
+    "host.fs.read:path=../../../examples/pro/vocab_styleforge/consumer/src",
+    "host.fs.read:path=../../../examples/pro/vocab_markform/consumer/src",
+    "host.fs.read:path=../../../examples/pro/vocab_scriptkit/consumer/src",
+]
 
 [envs.test.dependencies]
 incan_test_rows = { path = "../incan_test_rows" }

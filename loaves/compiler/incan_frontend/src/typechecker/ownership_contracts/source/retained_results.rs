@@ -21,6 +21,91 @@ pub(super) struct RetainedResult {
 }
 
 impl Builder<'_> {
+    /// Evaluate a value that leaves the body by `return` or `yield`. Each local lazy reader the value carries is
+    /// recorded as leaving, so the flow analysis refuses the exit while that reader still holds a loan of a local
+    /// (`flow::lazy_escapes`).
+    pub(super) fn leaving_value(
+        &mut self,
+        value: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        yielded: bool,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let incoming = self.expression(value, incoming, true)?;
+        Ok(self.record_leaving(value, incoming, yielded))
+    }
+
+    /// Return a value whose retained loans leave with it: record its lazy readers leaving first, while they still
+    /// hold their loans, then hand the remaining loans to the caller. A loan a leaving reader holds is judged once,
+    /// by the leaving rule (`flow::lazy_escapes`): it refuses the exit when the source is used after the reader was
+    /// built, and otherwise the source moves into the reader, so the end of the source's scope is no conflict.
+    pub(super) fn escape_leaving_result(
+        &mut self,
+        value: &Spanned<Expr>,
+        mut result: RetainedResult,
+    ) -> Result<Vec<usize>, Unavailable> {
+        let holders = self.leaving_holders(value);
+        result.incoming = self.record_leaving(value, result.incoming, false);
+        let judged: Vec<LoanId> = holders
+            .iter()
+            .filter_map(|holder| self.graph.dependent_locals.get(holder))
+            .flatten()
+            .copied()
+            .collect();
+        result.loans.retain(|loan| !judged.contains(loan));
+        self.escape_retained_result(result, value.span)
+    }
+
+    /// Record each local lazy reader an evaluated value carries as leaving the body at one new node after it.
+    fn record_leaving(&mut self, value: &Spanned<Expr>, incoming: Vec<usize>, yielded: bool) -> Vec<usize> {
+        let holders = self.leaving_holders(value);
+        if holders.is_empty() {
+            return incoming;
+        }
+        let incoming = self.event(incoming, Event::Nothing, value.span);
+        for holder in holders {
+            self.graph.lazy_escapes.push(super::super::flow::LazyEscape {
+                node: incoming[0],
+                holder,
+                yielded,
+            });
+        }
+        incoming
+    }
+
+    /// The locals a leaving value carries that hold a generator or iterator, which may read storage lazily: the value
+    /// itself when it names such a local, and the elements of a tuple or list literal written in its place.
+    pub(super) fn leaving_holders(&self, value: &Spanned<Expr>) -> Vec<incan_semantics_core::CanonicalSymbolId> {
+        match &value.node {
+            Expr::Paren(inner) => self.leaving_holders(inner),
+            Expr::Tuple(items) => items.iter().flat_map(|item| self.leaving_holders(item)).collect(),
+            Expr::List(entries) => entries
+                .iter()
+                .flat_map(|entry| match entry {
+                    crate::ast::ListEntry::Element(item) | crate::ast::ListEntry::Spread(item) => {
+                        self.leaving_holders(item)
+                    }
+                })
+                .collect(),
+            Expr::Ident(_) => {
+                let Some(place) = super::super::checked_graph_place(value, &self.checker.type_info) else {
+                    return Vec::new();
+                };
+                let Root::Binding(identity) = place.root else {
+                    return Vec::new();
+                };
+                // The read's own checked type: an unannotated local has no declared write type.
+                let holds = place.projection.is_empty()
+                    && self
+                        .checker
+                        .type_info
+                        .expr_type(value.span)
+                        .is_some_and(|ty| holds_lazy_reader(ty) || ty.iterator_item_type().is_some());
+                if holds { vec![identity] } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Identify an exact lazy expression before evaluating an aggregate's elements.
     pub(super) fn retains_lazy_value(&self, expression: &Spanned<Expr>) -> bool {
         match &expression.node {
@@ -745,5 +830,19 @@ impl Builder<'_> {
             );
         }
         Ok(incoming)
+    }
+}
+
+/// Whether a type is, or holds at any depth, a generator or an iterator.
+fn holds_lazy_reader(ty: &ResolvedType) -> bool {
+    match ty {
+        ResolvedType::Generic(name, arguments) => {
+            collections::from_str(name) == Some(CollectionTypeId::Generator)
+                || incan_lang::lang::traits::from_qualified_str(name)
+                    == Some(incan_lang::lang::traits::TraitId::Iterator)
+                || arguments.iter().any(holds_lazy_reader)
+        }
+        ResolvedType::Tuple(elements) => elements.iter().any(holds_lazy_reader),
+        _ => false,
     }
 }

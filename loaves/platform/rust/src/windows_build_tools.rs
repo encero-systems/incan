@@ -19,9 +19,16 @@
 //! that has nothing newer is refused rather than described wrongly.
 
 use std::io;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 mod setup_query;
+
+/// `DETACHED_PROCESS`: a console program gets no console at all, not even a hidden one, which takes longer to make than
+/// the program takes to start. It suits only a program that uses its streams alone and starts no console program, since
+/// one started without a console to share would open a window.
+const NO_CONSOLE: u32 = 0x8;
 
 /// The name Microsoft's folders give the processor this program is built for.
 const PROCESSOR: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
@@ -67,17 +74,26 @@ fn installed() -> Vec<Instance> {
 /// The newest installed Visual Studio with build tools, from `vswhere.exe` where that is installed. No window opens.
 fn ask_vswhere() -> Option<Instance> {
     let programs = std::env::var_os("ProgramFiles(x86)").or_else(|| std::env::var_os("ProgramFiles"))?;
-    let program = Path::new(&programs).join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+    ask_vswhere_in(Path::new(&programs))
+}
+
+/// The same answer from the `vswhere.exe` below the folder `programs`; none where that file is missing.
+fn ask_vswhere_in(programs: &Path) -> Option<Instance> {
+    let program = programs.join(r"Microsoft Visual Studio\Installer\vswhere.exe");
     if !program.is_file() {
         return None;
     }
-    let mut command = std::process::Command::new(program);
+    let mut command = Command::new(program);
     command
         .args(["-latest", "-products", "*", "-requires", vswhere_component()])
-        .args(["-format", "text", "-nologo"])
-        .stdin(std::process::Stdio::null());
-    let answer = crate::without_window(&mut command).output().ok()?;
-    vswhere_instance(&String::from_utf8_lossy(&answer.stdout))
+        .args(["-format", "text", "-nologo"]);
+    vswhere_instance(&answer_without_console(&mut command).ok()?)
+}
+
+/// Run `command` to its end without a console and return everything it wrote to its output.
+fn answer_without_console(command: &mut Command) -> io::Result<String> {
+    let answer = command.creation_flags(NO_CONSOLE).stdin(Stdio::null()).output()?;
+    Ok(String::from_utf8_lossy(&answer.stdout).into_owned())
 }
 
 /// The part of Visual Studio that holds the build tools for this processor.

@@ -743,26 +743,6 @@ pub def declaration_index_key(origin: str, path: str) -> RecordKey:
     return source_key(SourceFamily.DeclarationIndex, origin, path, "module")
 
 
-pub def import_declaration_indexes(
-    origin: str,
-    project_root: str,
-    namespaces: list[CompiledNamespaceValue],
-    staged: list[str],
-) -> Result[list[SourceProjectionRecord], str]:
-    """Project the declaration index of each namespace import whose module is not among the `staged` projections."""
-    mut indexes: list[SourceProjectionRecord] = []
-    mut projected: list[str] = []
-    for namespace in namespaces:
-        for path in namespace.dependencies:
-            if path not in staged and path not in projected:
-                file = Path(project_root).joinpath(path)
-                source = io_result(file.read_text("utf-8", "strict"))?
-                projection = project_source(origin, path, source)?
-                indexes.append(projection.declarations)
-                projected.append(path)
-    return Ok(indexes)
-
-
 pub def owner_census_key(origin: str, path: str) -> RecordKey:
     """Name the signature-independent current-owner membership witness for one source module."""
     return source_key(SourceFamily.Census, origin, path, "module")

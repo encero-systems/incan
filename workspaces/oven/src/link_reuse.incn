@@ -1,0 +1,64 @@
+"""
+Whether a build may hand the previous link's objects to this link.
+
+The previous link's record is read from a request folder in the project's own `target`. That folder is not a home: the
+project holds it, and whoever can replace the project's folders can already change its sources, so the folders above
+it are not judged. The folder itself must be this user's alone, as the driver checks again before it reads the record.
+"""
+
+from rust::std::fs import symlink_metadata
+from std.fs import Path
+from pub::incan_platform.ipc import Owner, only_owner_reaches, owner_of_path, process_owner, restrict_to_owner
+from compiler_worker import show_compiler_warnings
+
+
+pub def prepare_private_folder(directory: str) -> Result[None, str]:
+    """Make a folder in a project's own folders private to the user this process runs as; see the `_for` form."""
+    return prepare_private_folder_for(directory, process_owner()?)
+
+
+pub def prepare_private_folder_for(directory: str, running: Owner) -> Result[None, str]:
+    """
+    Make the folder `directory`, inside a project's own folders, private to the user `running`, without judging the
+    folders above it.
+
+    1. A link in its place is never followed; a missing folder is created and closed before anything is put in it.
+    2. Refuse one that another user owns, before anything about it changes.
+    3. Close one this user owns that others can still reach, and refuse it when they still can.
+    """
+    # 1. The request folder is made by this process; a link could point the record's reader anywhere.
+    match symlink_metadata(directory):
+        Ok(found) =>
+            if found.file_type().is_symlink():
+                return Err(f"{directory} is a link")
+            if not found.is_dir():
+                return Err(f"{directory} is not a folder")
+        Err(_) =>
+            Path(directory).mkdir(false, false).map_err((error) => f"cannot {error.message()}")?
+            restrict_to_owner(directory)?
+    # 2. A folder of another user is never made this user's.
+    owner = owner_of_path(directory)?
+    if owner.0 != running.0:
+        return Err(f"{directory} belongs to the user {owner.0}, not to {running.0}")
+    # 3. Its owner may close it; one that stays open is not trusted with the record.
+    if not only_owner_reaches(directory)?:
+        restrict_to_owner(directory)?
+    if not only_owner_reaches(directory)?:
+        return Err(f"another user can reach {directory}")
+    return Ok(None)
+
+
+pub def admit_previous_link(directory: str, running: Owner, console: Option[str]) -> Result[bool, str]:
+    """
+    Whether the previous link's objects may be reused from the request folder `directory` by the user `running`. When
+    the folder cannot be made private the build goes on without them, and one line on the request's `console` (its
+    sinks, or the terminal when empty) says so and why; with no console nothing is said, as for a retry of the same
+    request.
+    """
+    match prepare_private_folder_for(directory, running):
+        Ok(_) => return Ok(true)
+        Err(reason) =>
+            if let Some(sinks) = console:
+                line = f"warning: this link does not reuse the previous link's objects: {reason}\n"
+                show_compiler_warnings(line.encode(), sinks)?
+            return Ok(false)

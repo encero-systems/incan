@@ -15,6 +15,7 @@ from oven_test_program import (
 )
 from release_script_prerequisites import PrerequisiteCheck
 from shared_residents import shared_places
+from verification_options import loaf_test_environment
 from verification_gate_records import GATE_BUNDLE, GATE_IDENTITY, GATE_OUTPUT, REUSED_GATES
 
 pub const INVENTORY: str = "release-script-tests.tsv"
@@ -98,15 +99,18 @@ pub model ScriptTests:
     pub def plan(self, sources: list[Path], logs: Path, scratch: Path, search: str) -> Result[list[Invocation], str]:
         """One installed compiler command, one test worker, one deadline and one scratch directory per test file."""
         bakery = release_builder_bakery()
-        mut environment = {
+        mut shared = {
             "INCAN": self.oven.0,
             "OVEN_ENGINE_BINARY": self.oven.0,
             "INCAN_STDLIB": "",
             "PATH": search,
         }
         if bakery != "":
-            environment["INCAN_BAKERY"] = bakery
-        shared = shared_places(get_or("INCAN_HOME", ""), bakery)
+            shared["INCAN_BAKERY"] = bakery
+        # The scripts reach the checkout's Platform, and through it a standard Loaf, by path: that admits only under
+        # the checkout's standard library, the one the candidate was built from.
+        environment = loaf_test_environment(shared, self.root, self.root.joinpath("scripts"))
+        residents = shared_places(get_or("INCAN_HOME", ""), bakery)
         mut planned: list[Invocation] = []
         for source in sources:
             private = scratch.joinpath(str(len(planned)))
@@ -136,7 +140,7 @@ pub model ScriptTests:
                     ],
                     timeout_seconds=self.timeout_seconds,
                     name=source.name(),
-                    shared=shared + [private.0],
+                    shared=residents + [private.0],
                     scratch=private.0,
                 ),
             )

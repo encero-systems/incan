@@ -1,0 +1,108 @@
+"""
+Check a home a whole relink has just built before anyone builds on it: `--check-after`.
+
+A rebuild that passes its own round trip can still leave a toolchain that cannot rebuild itself or run its own tests.
+This check runs, on a clone of the new home and from the checkout the home was built from, what the next rebuild and
+the first agents run first: the relink bootstrap's own build, one Oven test file, and the contract runner on one case,
+whose exit status must be 0. Each step is a row in `relink-work/check-after/timings.tsv` with its log beside it. The
+home's engines and workers are stopped at the end on every outcome. It writes nothing in the home but what those builds
+write and its own folder under `relink-work/`; it runs in a clone, never in a home others clone from.
+"""
+
+from host_programs import program_name
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from rust::std::time import Instant
+from std.fs import Path
+from bootstrap_io import io_result, make_directory, read, write
+from options import RelinkLocation
+
+pub const CHECK_AFTER_OPTION: str = "--check-after"
+# The Oven test file the check runs: it starts compiler workers and an engine, so it reaches the registry closure, the
+# Platform and the resident processes a rebuilt toolchain must get right.
+pub const CHECK_AFTER_OVEN_TEST: str = "src/test_worker_readiness.incn"
+# One contract case on the committed PASS baseline; the runner's own exit status is what the step checks.
+pub const CHECK_AFTER_CONTRACT_CASE: str = "behavior/checker_carryovers/contextual_empty_nominals"
+
+
+pub model CheckedStep:
+    """One named step of the check: its command, and the log and table it records into."""
+
+    pub name: str
+    pub folder: Path
+
+    pub def log(self) -> Path:
+        """The step's retained output."""
+        return self.folder.joinpath(f"{self.name}.log")
+
+    pub def run(self, mut command: Command) -> Result[None, str]:
+        """Run `command`, retain its output, append its duration to the step table, and refuse with the log named."""
+        started = Instant.now()
+        output = command.output().map_err((error) => f"{self.name}: cannot start: {error}")?
+        stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
+        stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
+        write(self.log(), stdout + stderr)?
+        append_row(self.folder.joinpath("timings.tsv"), self.name, started.elapsed().as_secs_f64())?
+        if not output.status.success():
+            code = output.status.code().unwrap_or(-1)
+            return Err(f"{self.name} failed with status {code}; log: {self.log().0}")
+        println(f"{self.name}: passed")
+        return Ok(None)
+
+
+pub def append_row(table: Path, name: str, seconds: float) -> Result[None, str]:
+    """Append one `NAME<TAB>SECONDS` row to a step table, creating it when absent."""
+    mut text = ""
+    if table.is_file():
+        text = read(table)?
+    return write(table, text + f"{name}\t{seconds}\n")
+
+
+pub def check_after(location: RelinkLocation, bootstrap: Command) -> Result[None, str]:
+    """
+    1. Build the relink bootstrap, as the next rebuild of this home does first.
+    2. Run one Oven test file and the contract runner on one case through the home's toolchain.
+    3. Stop the home's engines and workers on every outcome, then report the first failure.
+
+    Args:
+        location: The checkout and the home under check.
+        bootstrap: The bootstrap build command the stock relink would run, prepared by its launcher.
+    """
+    folder = location.lane.joinpath("check-after")
+    make_directory(folder)?
+    outcome = run_checks(location, folder, bootstrap)
+    stopped = CheckedStep(name="check-after-owner-stop", folder=folder).run(owner_stop(location))
+    outcome?
+    return stopped
+
+
+def run_checks(location: RelinkLocation, folder: Path, bootstrap: Command) -> Result[None, str]:
+    """Steps 1 and 2 of `check_after`, stopping at the first failure."""
+    # 1. The bootstrap's build is what a home whose relink scripts cannot build blocks first.
+    CheckedStep(name="check-after-bootstrap-build", folder=folder).run(bootstrap)?
+    # 2. Oven's project and the contract runner reach the checkout's Platform, so the checkout's standard library.
+    stdlib = location.repo.joinpath("loaves/stdlib")
+    incan = location.home.joinpath(program_name("bin/incan"))
+    mut oven_test = home_command(location, incan)
+    oven_test.current_dir(location.repo.joinpath("workspaces/oven").0).env("INCAN_STDLIB", stdlib.0)
+    oven_test.args(["test", CHECK_AFTER_OVEN_TEST])
+    CheckedStep(name="check-after-oven-test", folder=folder).run(oven_test)?
+    contracts = location.repo.joinpath("workspaces/contracts")
+    mut runner = home_command(location, incan)
+    runner.current_dir(contracts.0).env("INCAN_STDLIB", stdlib.0)
+    runner.args(["run", "src/main.incn", "--", incan.0, contracts.joinpath("fixtures").0, CHECK_AFTER_CONTRACT_CASE])
+    return CheckedStep(name="check-after-contract-runner", folder=folder).run(runner)
+
+
+def home_command(location: RelinkLocation, program: Path) -> Command:
+    """A command of the home under check, with that home selected whatever the caller's environment names."""
+    mut command = Command.new(program.0)
+    command.env("INCAN_HOME", location.home.0).env("INCAN_NO_BANNER", "1")
+    return command
+
+
+pub def owner_stop(location: RelinkLocation) -> Command:
+    """Stop the engines and compiler workers of the home under check."""
+    mut command = home_command(location, location.home.joinpath(program_name("bin/oven")))
+    command.env_remove("INCAN_STDLIB").current_dir(location.repo.0).args(["owner", "stop"])
+    return command

@@ -1184,3 +1184,53 @@ def through() -> int:
     }
     Ok(())
 }
+
+/// A move a live partial turns into a copy in a body with a written contract restores with the loans that make it
+/// one: the restored graph proves the same copy, and without those rows the move would conflict with the partial's
+/// loan.
+#[test]
+fn copied_transfers_restore_with_their_holders() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def run(proof: Owned[int] = 0) -> None:\n    user = User(names=[\"first\", \"second\"])\n    call = partial user.label(pad=0)\n    mut held = [user]\n    held[0].names.append(\"third\")\n    println(call(width=1))\n\n\nmodel User:\n    names: list[str]\n\n    def label(self, width: int, pad: int) -> int:\n        return len(self.names) + width + pad\n";
+    let (program, checker, owner) = fixture(source, "run")?;
+    let view = checker.checked_body(owner).ok_or("missing partial owner")?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let Some(InputFlow::Checked { graph: fresh, .. }) = view.local.protocols.explicit_input_flow.values().next() else {
+        return Err("missing fresh partial graph".into());
+    };
+    assert!(!fresh.copyable_moves.is_empty() && !fresh.copy_holder_loans.is_empty());
+    let mut fields = Vec::new();
+    super::project(&positions, &view.local, &mut fields)?;
+    let family = |selector: &str| {
+        fields
+            .iter()
+            .find(|row| row[0] == "input-flow" && row[2] == selector)
+            .cloned()
+            .ok_or_else(|| format!("missing {selector} row"))
+    };
+    let (graph, copies, holders) = (
+        family("graph")?,
+        family("transfer-copies")?,
+        family("transfer-holders")?,
+    );
+    let analyzed = |rows: &[&Vec<String>]| -> Result<_, Box<dyn std::error::Error>> {
+        let mut local = BodyLocal {
+            owner,
+            ..BodyLocal::default()
+        };
+        for row in rows {
+            restore(&positions, &mut local, row, &[])?;
+        }
+        let Some(InputFlow::Checked { graph, .. }) = local.protocols.explicit_input_flow.values().next() else {
+            return Err("missing restored graph".into());
+        };
+        let analysis =
+            crate::typechecker::ownership_contracts::flow::analyze(graph).map_err(|fault| format!("{fault:?}"))?;
+        Ok((graph.copyable_moves.clone(), analysis.conflicts.len()))
+    };
+    assert_eq!(
+        analyzed(&[&graph, &copies, &holders])?,
+        (fresh.copyable_moves.clone(), 0)
+    );
+    assert!(analyzed(&[&graph])?.1 > 0, "a move without its holders stays a move");
+    Ok(())
+}

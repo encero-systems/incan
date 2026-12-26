@@ -2,8 +2,10 @@
 //! shared or exclusive, and copied once only when the target keeps it; a preset the partial owns is the partial's.
 
 use incan_mir_plan_native::{ListLeaf, PlanType};
+use incan_semantics_core::body_ir::{CallableParam, CallableParamDefault, LocalId};
+use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType};
 
-use crate::partial_callables::{PresetBinding, preset_binding};
+use crate::partial_callables::{PresetBinding, lent_preset, preset_binding};
 
 /// A borrowed list or text preset is lent to a parameter that borrows it, exclusively through an exclusive loan.
 #[test]
@@ -48,4 +50,50 @@ fn an_owned_preset_is_not_a_loan() {
         preset_binding(&PlanType::Int, &PlanType::Int, &PlanType::Int),
         PresetBinding::Own
     );
+}
+
+/// One parameter whose preset is the capture `LocalId(0)`, with the given checked access.
+fn preset_parameter(input_access: IncanInputAccess) -> CallableParam {
+    CallableParam {
+        local: LocalId(1),
+        name: "items".into(),
+        ty: IncanType::Primitive(IncanPrimitiveType::Int),
+        kind: IncanCallableParamKind::Normal,
+        span: Default::default(),
+        default: CallableParamDefault::PartialPreset { capture: LocalId(0) },
+        mutable: false,
+        native_owned: false,
+        native_vector: false,
+        input_access,
+    }
+}
+
+/// A partial lends an owned collection preset to each call by the collection's own shared reference, the type a
+/// parameter that borrows it has, never by a reference to the carrier, which no source signature admits. A preset of an
+/// `Owned[T]` or changing parameter, or a value with no reference form, is not lent.
+#[test]
+fn a_lent_preset_is_captured_by_its_collection_reference() {
+    let list = PlanType::List(ListLeaf::Str, 1);
+    let set = PlanType::Set(ListLeaf::Int);
+    let dict = PlanType::Dict(ListLeaf::Str, ListLeaf::Int);
+    for access in [IncanInputAccess::Inferred, IncanInputAccess::Shared] {
+        let parameters = [preset_parameter(access)];
+        assert_eq!(
+            lent_preset(&parameters, LocalId(0), &list),
+            Some(PlanType::ListRef(ListLeaf::Str, 1))
+        );
+        assert_eq!(
+            lent_preset(&parameters, LocalId(0), &set),
+            Some(PlanType::SetRef(ListLeaf::Int))
+        );
+        assert_eq!(
+            lent_preset(&parameters, LocalId(0), &dict),
+            Some(PlanType::DictRef(ListLeaf::Str, ListLeaf::Int))
+        );
+        assert_eq!(lent_preset(&parameters, LocalId(0), &PlanType::Int), None);
+        assert_eq!(lent_preset(&parameters, LocalId(1), &list), None);
+    }
+    for access in [IncanInputAccess::Owned, IncanInputAccess::Exclusive] {
+        assert_eq!(lent_preset(&[preset_parameter(access)], LocalId(0), &list), None);
+    }
 }

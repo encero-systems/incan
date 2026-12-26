@@ -15,7 +15,8 @@ use crate::program_context::{ProgramContext, retain_nominal_tables, synthetic_pr
 
 use super::carrier_identities::option_carrier;
 
-fn model(name: &str, offset: usize) -> NominalDeclaration {
+/// A public model `name` declared in the source module `app::tables` at `offset`.
+pub(super) fn model(name: &str, offset: usize) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,

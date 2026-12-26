@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use incan_frontend::checker_records::{ExecutableScopeWitness, NamespacePlanningError};
+use incan_frontend::package_paths::{AdoptedTables, PackagePathResolver};
 use incan_frontend::typechecker::executable_frames::{
     ExecutableItemAddress, ExecutableItemDemand, ExecutableItemSupply, ItemBytes, open_mapped_graph_executable_scope,
 };
@@ -25,6 +26,8 @@ pub(super) struct GraphScopeAccess {
     request: PathBuf,
     bakery: Option<PathBuf>,
     state: Mutex<ScopeState>,
+    /// The request's one resolver of package paths, bound with its Loaves before any value is read.
+    resolver: std::sync::OnceLock<Arc<PackagePathResolver>>,
 }
 
 #[derive(Default)]
@@ -44,13 +47,16 @@ struct ScopeAddress {
 struct RetainedScope {
     revision: Option<Vec<u8>>,
     bindings: SharedIdentities,
+    tables: Option<AdoptedTables>,
 }
 
-/// The immutable bindings and the authenticated frame that supplied them in a pinned snapshot.
+/// The immutable bindings and the authenticated frame that supplied them in a pinned snapshot, with the package path
+/// table they were read through.
 #[derive(Clone)]
 struct ScopeValue {
     revision: Vec<u8>,
     bindings: SharedIdentities,
+    tables: Option<AdoptedTables>,
 }
 
 /// Keep the thread-bound Incan lease with its owner. Compiler workers share only the resulting immutable bindings.
@@ -64,6 +70,7 @@ struct ScopeReader {
 struct ScopeRequest {
     module: String,
     scope: Option<(String, Option<RetainedScope>)>,
+    resolver: Option<Arc<PackagePathResolver>>,
     items: Vec<String>,
     reply: mpsc::Sender<Result<Opened, NamespacePlanningError>>,
 }
@@ -90,6 +97,7 @@ impl ScopeReader {
                 for ScopeRequest {
                     module,
                     scope,
+                    resolver,
                     items,
                     reply,
                 } in queries
@@ -97,7 +105,7 @@ impl ScopeReader {
                     let opened = snapshot
                         .as_ref()
                         .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))
-                        .and_then(|selected| Self::open(selected, module, scope, &items));
+                        .and_then(|selected| Self::open(selected, module, scope, resolver.as_ref(), &items));
                     let _ = reply.send(opened);
                 }
                 internal_models::release_executable_reads();
@@ -116,6 +124,7 @@ impl ScopeReader {
         snapshot: &ExecutableSnapshot,
         module: String,
         scope: Option<(String, Option<RetainedScope>)>,
+        resolver: Option<&Arc<PackagePathResolver>>,
         items: &[String],
     ) -> Result<Opened, NamespacePlanningError> {
         let items = items
@@ -123,7 +132,7 @@ impl ScopeReader {
             .map(|digest| Self::open_item(snapshot, &module, digest))
             .collect::<Result<_, _>>()?;
         let scope = scope
-            .map(|(digest, retained)| Self::open_scope(snapshot, &ScopeAddress { module, digest }, retained))
+            .map(|(digest, retained)| Self::open_scope(snapshot, &ScopeAddress { module, digest }, retained, resolver))
             .transpose()?;
         Ok(Opened { scope, items })
     }
@@ -153,21 +162,40 @@ impl ScopeReader {
         snapshot: &ExecutableSnapshot,
         address: &ScopeAddress,
         retained: Option<RetainedScope>,
+        resolver: Option<&Arc<PackagePathResolver>>,
     ) -> Result<ScopeValue, NamespacePlanningError> {
+        // Bindings held from an earlier read name the declarations their table resolved to then; when it resolves
+        // otherwise now, or is not known, they are read again.
+        let retained = retained.filter(|retained| match (&retained.tables, resolver) {
+            (Some(tables), Some(resolver)) => resolver.current(tables),
+            (Some(tables), None) => tables.paths.is_empty(),
+            (None, _) => false,
+        });
         let prior = retained.as_ref().map_or(&None, |scope| &scope.revision);
         let selected = internal_models::select_executable_scope(snapshot, &address.module, &address.digest, prior)
             .map_err(NamespacePlanningError::from)?;
-        let bindings = match (&selected.value, retained) {
-            (None, Some(retained)) => retained.bindings,
-            (Some(_), Some(retained)) => {
+        let (bindings, tables) = match (&selected.value, retained) {
+            (None, Some(retained)) => (retained.bindings, retained.tables),
+            (Some(_), Some(retained)) => (
                 authenticate_retained_scope(&selected.value_digest, &address.digest, retained.bindings)
-                    .map_err(NamespacePlanningError::Admission)?
-            }
+                    .map_err(NamespacePlanningError::Admission)?,
+                retained.tables,
+            ),
             (Some(_), None) => {
                 let reader = EXECUTABLE_SCOPES
                     .as_ref()
                     .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))?;
-                open_mapped_graph_executable_scope(reader, &selected, &address.module, &address.digest)?
+                let open = || open_mapped_graph_executable_scope(reader, &selected, &address.module, &address.digest);
+                match resolver {
+                    Some(resolver) => match resolver.read(open) {
+                        Ok((bindings, tables)) => (bindings?, Some(tables)),
+                        Err(incan_frontend::typechecker::CheckedNamespaceError::PackagePath(refusal)) => {
+                            return Err(NamespacePlanningError::PackagePath(refusal));
+                        }
+                        Err(error) => return Err(NamespacePlanningError::Projection(error.to_string())),
+                    },
+                    None => (open()?, None),
+                }
             }
             (None, None) => {
                 return Err(NamespacePlanningError::Projection(
@@ -178,6 +206,7 @@ impl ScopeReader {
         Ok(ScopeValue {
             revision: selected.revision,
             bindings,
+            tables,
         })
     }
 
@@ -186,6 +215,7 @@ impl ScopeReader {
         &self,
         module: &str,
         scope: Option<(String, Option<RetainedScope>)>,
+        resolver: Option<Arc<PackagePathResolver>>,
         items: Vec<String>,
     ) -> Result<Opened, NamespacePlanningError> {
         let (reply, result) = mpsc::channel();
@@ -195,6 +225,7 @@ impl ScopeReader {
             .send(ScopeRequest {
                 module: module.to_owned(),
                 scope,
+                resolver,
                 items,
                 reply,
             })
@@ -308,6 +339,17 @@ impl GraphScopeAccess {
         }
     }
 
+    /// Keep the request's one resolver of package paths, the one its graph body records made against its Loaves; the
+    /// first one given stays for this access.
+    pub(super) fn bind_resolver(&self, resolver: &Arc<PackagePathResolver>) {
+        self.resolver.get_or_init(|| Arc::clone(resolver));
+    }
+
+    /// The request's resolver of package paths, once its Loaves are bound.
+    pub(super) fn resolver(&self) -> Option<&Arc<PackagePathResolver>> {
+        self.resolver.get()
+    }
+
     /// Share one checked scope per module and complete digest for the lifetime of this request.
     pub(super) fn resolve(
         &self,
@@ -325,6 +367,7 @@ impl GraphScopeAccess {
             digest: digest.to_owned(),
             revision: Some(scope.revision),
             bindings: scope.bindings,
+            tables: scope.tables,
         })
     }
 
@@ -333,6 +376,7 @@ impl GraphScopeAccess {
         let retained = RetainedScope {
             revision: witness.revision.take(),
             bindings: Arc::clone(&witness.bindings),
+            tables: witness.tables.take(),
         };
         let scope = self.select(
             source,
@@ -341,6 +385,8 @@ impl GraphScopeAccess {
             "resident namespace executable requested",
         )?;
         witness.revision = Some(scope.revision);
+        witness.bindings = scope.bindings;
+        witness.tables = scope.tables;
         Ok(())
     }
 
@@ -362,7 +408,12 @@ impl GraphScopeAccess {
                 module = source, items = items.len(), scope = scope.is_some(), reason,
             )
             .entered();
-            Self::reader(state, &self.request, &self.bakery)?.ask(source, scope.map(|digest| (digest, None)), items)
+            Self::reader(state, &self.request, &self.bakery)?.ask(
+                source,
+                scope.map(|digest| (digest, None)),
+                self.resolver.get().cloned(),
+                items,
+            )
         })
     }
 
@@ -405,6 +456,7 @@ impl GraphScopeAccess {
             .lock()
             .map_err(|_| NamespacePlanningError::Admission("executable scope cache is poisoned".into()))?;
         if let Some(value) = state.decoded.get(source).and_then(|scopes| scopes.get(digest)) {
+            join(&value.tables);
             return Ok(value.clone());
         }
         let _restore = tracing::trace_span!(
@@ -412,16 +464,33 @@ impl GraphScopeAccess {
             module = source, digest, reason, resident = retained.is_some(),
         )
         .entered();
-        let scope = Self::reader(&mut state, &self.request, &self.bakery)?
-            .ask(source, Some((digest.to_owned(), retained)), Vec::new())?
+        let asked = Self::reader(&mut state, &self.request, &self.bakery)?.ask(
+            source,
+            Some((digest.to_owned(), retained)),
+            self.resolver.get().cloned(),
+            Vec::new(),
+        );
+        if let Err(NamespacePlanningError::PackagePath(refusal)) = &asked {
+            // The scope was read on the snapshot's thread: its refusal refuses the read this one serves.
+            incan_frontend::package_paths::join_read(Err(refusal));
+        }
+        let scope = asked?
             .scope
             .ok_or_else(|| NamespacePlanningError::Projection("scope request omitted its scope".into()))?;
+        join(&scope.tables);
         state
             .decoded
             .entry(source.to_owned())
             .or_default()
             .insert(digest.to_owned(), scope.clone());
         Ok(scope)
+    }
+}
+
+/// Count a scope's tables, read on the snapshot's thread, in the read open on this one.
+fn join(tables: &Option<AdoptedTables>) {
+    if let Some(tables) = tables {
+        incan_frontend::package_paths::join_read(Ok(tables));
     }
 }
 
@@ -518,6 +587,7 @@ mod tests {
                             scope: scope.map(|_| ScopeValue {
                                 revision: Vec::new(),
                                 bindings: SharedIdentities::default(),
+                                tables: None,
                             }),
                             items: items.iter().map(|digest| ItemBytes::from(digest.as_bytes())).collect(),
                         })
