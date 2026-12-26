@@ -215,21 +215,24 @@ fn a_bounded_read_ends() -> TestResult {
     Ok(())
 }
 
+/// Start a program that waits for a line, so it runs until its input is closed.
+fn waiting_child() -> std::io::Result<std::process::Child> {
+    let (shell, arguments) = if cfg!(windows) {
+        ("cmd", ["/c", "set /p line="])
+    } else {
+        ("/bin/sh", ["-c", "read line"])
+    };
+    Command::new(shell)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+}
+
 /// A probe gives a running process one unchanging start time, and none once it ended, however it is asked.
 #[test]
 fn a_probe_reports_a_process_until_it_ends() -> TestResult {
-    let (shell, option) = if cfg!(windows) {
-        ("cmd", "/c")
-    } else {
-        ("/bin/sh", "-c")
-    };
-    // The child waits for a line, so it runs until this test closes its input.
-    let line = if cfg!(windows) { "set /p line=" } else { "read line" };
-    let mut child = Command::new(shell)
-        .args([option, line])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
+    let mut child = waiting_child()?;
     let pid = i64::from(child.id());
     let probe = ProcessProbe::open(pid)?;
     let started = probe.stamp()?;
@@ -309,5 +312,21 @@ fn the_short_socket_folder_is_absolute() -> TestResult {
     if cfg!(unix) {
         assert_eq!(folder, "/tmp/i-501");
     }
+    Ok(())
+}
+
+/// A program that is started while a connection is open does not keep it: its peer sees the end once this process drops
+/// its last owner of the end, though the program still runs.
+#[test]
+fn a_started_program_does_not_keep_a_connection() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    let clone = near.try_clone()?;
+    let mut child = waiting_child()?;
+    drop((near, clone));
+    let ended = wait_socket(&far, false, 2_000);
+    child.kill()?;
+    child.wait()?;
+    assert!(ended?, "the started program kept the connection open");
+    assert_eq!(far.read(&mut [0; 1])?, 0);
     Ok(())
 }
