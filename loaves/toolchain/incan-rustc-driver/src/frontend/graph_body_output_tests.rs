@@ -218,15 +218,17 @@ fn decorated_owner_and_namespace_preserve_the_two_body_roles() -> Result<(), Box
         let scope = output.scope_values.get(digest).ok_or("missing executable scope")?;
         Ok(super::open_graph_executable_scope(scope, &value.module, digest)?)
     };
-    let mut owner = super::open_graph_executable_owner(&value.body_ir)?;
+    let mut owner = super::open_graph_executable_owner(&value.body_ir)?.open(value.item.as_deref())?;
     if let Some(digest) = owner.scope_digest {
         owner.frame.body.named_type_identities = resolve(&digest)?;
     }
     let namespace = output.namespaces.first().ok_or("missing checked namespace")?;
     let encoded = internal_models::decode_executable_namespace_frame(&namespace.body_ir)?;
+    let items = items_by_digest(&namespace.executable_items);
     let restored = incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace(
         encoded,
         &value.module,
+        |addresses| supplied_items(&items, addresses).map_err(|error| -> Box<dyn std::error::Error> { error.into() }),
         resolve,
     )?;
     let original = &restored
@@ -398,7 +400,9 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
 
 /// Read compiler-published bodies by position in reverse order and compare them to the complete namespace.
 fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<(), Box<dyn std::error::Error>> {
-    use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, restore_graph_executable_namespace};
+    use incan_frontend::typechecker::executable_frames::{
+        ExecutableItemDemand, ExecutableItemSupply, GraphExecutableBodyRows, restore_graph_executable_namespace,
+    };
 
     let source = "src/main.incn";
     let row = internal_models::GraphNamespaceValue {
@@ -418,9 +422,17 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
         let value = output.scope_values.get(digest).ok_or("missing selected scope")?;
         super::open_graph_executable_scope(value, source, digest).map_err(String::from)
     };
+    let items = items_by_digest(&output.namespaces[0].executable_items);
+    let fetch = |demand: ExecutableItemDemand<'_>| {
+        Ok(ExecutableItemSupply {
+            items: supplied_items(&items, &demand.items.into_iter().cloned().collect::<Vec<_>>())?,
+            scope: demand.scope.map(scope).transpose()?,
+        })
+    };
     let reader = internal_models::prepare_executable_namespace_reader()?;
     let value = internal_models::decode_executable_namespace_view(&reader, &view.body_ir)?;
-    let mut complete = restore_graph_executable_namespace(value, source, scope)?;
+    let mut complete =
+        restore_graph_executable_namespace(value, source, |addresses| supplied_items(&items, addresses), scope)?;
     let scope_count = incan_semantics_core::executable_representation::executable_owner_scopes(&mut complete).count();
     let open = |source| {
         GraphExecutableBodyRows::open(
@@ -436,15 +448,42 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
     let indexed = open(source)?;
     assert!(complete.bodies.len() > 1);
     for (position, expected) in complete.bodies.iter().enumerate().rev() {
-        assert_eq!(&indexed.body(position, expected, scope)?, expected);
+        assert_eq!(&indexed.body(position, expected, fetch)?, expected);
     }
     let first = &complete.bodies[0];
     assert!(matches!(
-        indexed.body(1, first, |_| Err("foreign scope was read".into())),
+        indexed.body(1, first, fetch),
         Err(reason) if reason.contains("omits its selected frame")
     ));
-    assert!(indexed.body(complete.bodies.len(), first, scope).is_err());
+    assert!(indexed.body(complete.bodies.len(), first, fetch).is_err());
     Ok(())
+}
+
+/// A namespace's items by the digest its directory names them by.
+fn items_by_digest(
+    items: &[Vec<u8>],
+) -> std::collections::BTreeMap<String, incan_frontend::typechecker::executable_frames::ItemBytes> {
+    use sha2::{Digest, Sha256};
+    items
+        .iter()
+        .map(|item| (hex::encode(Sha256::digest(item)), item.as_slice().into()))
+        .collect()
+}
+
+/// The named items' bytes, in the order named.
+fn supplied_items(
+    items: &std::collections::BTreeMap<String, incan_frontend::typechecker::executable_frames::ItemBytes>,
+    addresses: &[incan_frontend::typechecker::executable_frames::ExecutableItemAddress],
+) -> Result<Vec<incan_frontend::typechecker::executable_frames::ItemBytes>, String> {
+    addresses
+        .iter()
+        .map(|address| {
+            items
+                .get(&address.digest)
+                .cloned()
+                .ok_or_else(|| "missing namespace item".to_owned())
+        })
+        .collect()
 }
 
 /// A live method with unavailable checked records is a refusal. A restored-only module supplies no census.
@@ -511,6 +550,7 @@ pub(in crate::frontend) fn checked_body_page_inputs() -> Result<Vec<(String, Vec
                 local: value.local,
                 r#final: value.final_value,
                 body_ir: value.body_ir,
+                item: Vec::new(),
             };
             let encoded = internal_models_native::encode_graph_body_values(std::slice::from_ref(&row))
                 .map_err(|why| format!("{why:?}"))?;

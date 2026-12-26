@@ -92,7 +92,7 @@ pub from loaf.store.frame_proofs import read_frame
 from loaf.store.retained_registry import RetainedRegistry
 pub from loaf.store.page_request import begin_page_request, end_page_request
 from loaf.store.segment_reads import SegmentValue
-from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
+from loaf.store.segment_reads import begin_segment_reads, end_segment_reads, segment_maps
 pub from loaf.store.segment_verification import segments, verify_segments
 from loaf.store.view_layers import (
     VisibleRange, first_visible_key, inherited_index, revision, validate_layer_writes, visible_entries, visible_location,
@@ -302,7 +302,7 @@ pub model ReadCounts:
     `records` frames found, `bytes` frame bytes checked in place, `pages` index pages read and `checked` the index pages
     mapped and hashed to check them against their digest; `copied` bytes copied out of mapped index pages by
     lookups; `decoded` bytes of found values copied into owned bytes by `owned`; `listed` keys returned by whole
-    and prefix listings. `index_bytes_checked` counts the bytes
+    and prefix listings; `segments` segment files mapped to read values. `index_bytes_checked` counts the bytes
     checked on first access to immutable index pages. `digest_only_payload_bytes` and `digest_only_reads` count
     complete values hashed in place to answer payload-free binding queries.
     """
@@ -317,6 +317,7 @@ pub model ReadCounts:
     pub index_bytes_checked: int = 0
     pub digest_only_payload_bytes: int = 0
     pub digest_only_reads: int = 0
+    pub segments: int = 0
 
 
 # Reads this process made, for measuring what a compile reads; nothing is cached by them.
@@ -369,6 +370,7 @@ pub def read_counts() -> ReadCounts:
         index_bytes_checked=page_checked_bytes(),
         digest_only_payload_bytes=counted.get("digest_only_payload_bytes", 0),
         digest_only_reads=counted.get("digest_only_reads", 0),
+        segments=segment_maps(),
     )
 
 

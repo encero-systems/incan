@@ -20,12 +20,15 @@ from pub::internal_models.namespace_loaf_interfaces import (
     namespace_loaf_interfaces_page,
 )
 from pub::internal_models.namespace_references import NAMESPACE_IDENTITY_PROFILE
+from pub::incan_platform.store import ReaderLease
 from bakery import claim, fact_file, find, seal, staging
 from bakery_registration import register_root
 from compiler_body_authentication import authenticate_compiled_bodies
 from compiler_body_publication import namespace_record
 from compiler_body_values import CoveredBodyOwners, SelectedBodyPage
+from compiler_captured_sources import source_origin
 from files import read_bytes
+from keyed_test_scopes import ScopeOffer, offer_keyed_scopes, stage_keyed_scopes
 from observation import trace
 from publication import publish_binary
 from unit import UnitDescription
@@ -49,6 +52,8 @@ pub model TestNamespaces:
     pub interfaces: list[str]
     pub offered: list[SelectedBodyPage] = []
     pub stored: bool = false
+    # The lease on the scope view's snapshot the offered namespaces are restored from, held for the compile.
+    pub held: Option[ReaderLease] = None
 
 
 pub def select_test_namespaces(store: Path, unit: UnitDescription, key: Key) -> Result[Option[TestNamespaces], str]:
@@ -58,7 +63,8 @@ pub def select_test_namespaces(store: Path, unit: UnitDescription, key: Key) -> 
 
     1. Name each linked Loaf by its published semantic facts; the project library always publishes them.
     2. Digest the compiler's test inputs, the compiler, the profile and features with those interfaces.
-    3. Offer the stored namespace and its interfaces on a hit; a miss offers nothing.
+    3. Offer the stored namespace and its interfaces on a hit, with a snapshot of the scope view when they name scopes
+       or items; a miss, or a scope view that lacks one of them, offers nothing.
     """
     if unit.kind != "test" or unit.checked_context is None:
         return Ok(None)
@@ -99,7 +105,13 @@ pub def select_test_namespaces(store: Path, unit: UnitDescription, key: Key) -> 
                 match fact_file(store, fact, page):
                     Some(path) => selected.offered.append(SelectedBodyPage(key=page, value=read_bytes(path)?))
                     None => return Err(f"stored test namespaces {identity} lack {page}")
-        selected.stored = true
+        match offer_keyed_scopes(store, source_origin(unit), selected.offered)?:
+            ScopeOffer.NotNeeded => selected.stored = true
+            ScopeOffer.Offered(offered) =>
+                selected.offered.append(offered.page)
+                selected.held = Some(offered.held)
+                selected.stored = true
+            ScopeOffer.Missing => selected.offered = []
     return Ok(Some(selected))
 
 
@@ -118,6 +130,8 @@ pub def publish_test_namespaces(
             remove_dir_all(output.0).map_err((error) => f"cannot discard {output.0}: {error}")?
         return Ok(None)
     authenticated = authenticate_compiled_bodies(unit, output, [], [], [], CoveredBodyOwners(), {})?
+    # The scope view may lack the values of namespaces already sealed, so they are staged before the seal is looked up.
+    _ = stage_keyed_scopes(store, authenticated.origin, selected.modules, authenticated.scopes)?
     held = claim(store, selected.identity)?
     if find(store, selected.identity)? is not None:
         return Ok(None)

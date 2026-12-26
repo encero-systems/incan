@@ -48,8 +48,11 @@ pub struct NamespaceLayoutRecord {
 /// The producer's declaration payload and the preparation facts published beside it.
 #[derive(Debug, Default)]
 pub struct NamespacePlanningProjection {
-    /// The namespace's declaration tables and callable signatures, with exact scope references.
+    /// The directory of the namespace's declaration tables and callable signatures, with exact scope references.
     pub declarations: Vec<u8>,
+    /// The items the declaration directory names, one per declaration and default computation, written to the
+    /// module's item pack rather than into this companion.
+    pub declaration_items: Vec<Vec<u8>>,
     /// Call and construction facts used independently of the declaration tables.
     pub preparation: NamespacePreparationRecord,
     /// Ordered frame facts shared with the resolved binding projection and encoded by the layout publisher.

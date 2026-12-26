@@ -8,13 +8,16 @@ from pub::internal_models import CompiledBodyOutputs
 from pub::internal_models.executable_body_wire import (
     prepare_executable_namespace_reader, prepare_executable_owner_reader,
 )
+from pub::internal_models.executable_items import (
+    executable_item_key, executable_item_pack, executable_item_pack_path,
+)
 from pub::internal_models.executable_scope import (
     EXECUTABLE_SCOPE_DIRECTORY, executable_scope_key, prepare_executable_scope_reader,
     read_executable_scope_source,
 )
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_executable_metadata import (
-    ExecutableOwnerMetadata, compiled_namespace_digests, executable_view, typed_owner_metadata,
+    ExecutableOwnerMetadata, compiled_namespace_references, executable_view, typed_owner_metadata,
 )
 from compiler_prepared_records import PreparedBodyRecordSource
 from files import read_bytes
@@ -45,6 +48,7 @@ pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[
     mut owners: Dict[str, ExecutableOwnerMetadata] = {}
     mut namespaces: Dict[str, list[RecordKey]] = {}
     mut wanted: Dict[str, RecordKey] = {}
+    mut items: Dict[str, list[str]] = {}
     for value in records.values:
         header = typed_owner_metadata(owner_reader, value.body_ir)?
         if header.identity != value.identity or header.source != value.module or header.name != value.name:
@@ -52,16 +56,89 @@ pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[
         owners[value.identity] = header
         if let Some(digest) = header.scope:
             wanted[digest] = executable_scope_key(origin, value.module, digest)?
+        if let Some(digest) = header.item:
+            if value.module not in items:
+                items[value.module] = []
+            items[value.module].append(digest)
+    # A directory's list pages travel in its module's pack with the items, so each pack is read once, first.
+    mut packs: Dict[str, ItemPack] = {}
+    for namespace in records.namespaces:
+        if namespace.module not in packs:
+            packs[namespace.module] = read_item_pack(output, namespace.module, false)?
     for namespace in records.namespaces:
         mut keys: list[RecordKey] = []
-        for digest in compiled_namespace_digests(namespace_reader, namespace)?:
+        references = compiled_namespace_references(namespace_reader, namespace, packs[namespace.module].rows)?
+        for digest in references.scopes:
             key = executable_scope_key(origin, namespace.module, digest)?
             wanted[digest] = key
             keys.append(key)
+        if (len(references.items) > 0 or len(references.pages) > 0) and namespace.module not in items:
+            items[namespace.module] = []
+        for digest in [reference.digest for reference in references.items] + references.pages:
+            keys.append(executable_item_key(origin, namespace.module, digest)?)
+            items[namespace.module].append(digest)
         namespaces[namespace.module] = keys
 
-    values = read_scope_values(output.joinpath(EXECUTABLE_SCOPE_DIRECTORY), wanted)?
+    mut values = read_scope_values(output.joinpath(EXECUTABLE_SCOPE_DIRECTORY), wanted)?
+    for module in sorted([module for module in items.keys()]):
+        if module not in packs:
+            packs[module] = read_item_pack(output, module, true)?
+        for key, payload, named in read_item_values(packs[module], origin, module, items[module])?:
+            # The planning roster's items are named only inside its companion, which reads what its namespace reads.
+            if not named and module in namespaces:
+                namespaces[module].append(key)
+            values[encode_record_key(key)?] = payload
     return Ok(ExecutableScopeInputs(owners=owners, namespaces=namespaces, values=values))
+
+
+model ItemPack:
+    """One module's pack: each row under the SHA-256 of its bytes, and the digests in their first order."""
+
+    rows: Dict[str, bytes] = {}
+    order: list[str] = []
+
+
+def read_item_pack(output: Path, module: str, required: bool) -> Result[ItemPack, str]:
+    """
+    Read a module's pack of items and list pages. The pack is the compiler's transport of them, never stored; each is
+    admitted on its own when a reader opens it, and here only its digest binds it to the records that name it. A
+    module whose directory names nothing may have no pack.
+    """
+    pack = output.joinpath(executable_item_pack_path(module))
+    mut read = ItemPack()
+    if not pack.is_file():
+        if required:
+            return Err(f"compiled executable items of {module} are missing from the sidecar")
+        return Ok(read)
+    for row in executable_item_pack(read_bytes(pack)?)?:
+        digest = hexlify(sha256.digest(row))
+        if digest not in read.rows:
+            read.order.append(digest)
+        read.rows[digest] = row
+    return Ok(read)
+
+
+def read_item_values(
+    pack: Borrowed[ItemPack], origin: str, module: str, digests: Borrowed[list[str]],
+) -> Result[list[tuple[RecordKey, ExecutableScopePayload, bool]], str]:
+    """
+    Add each item and list page of a module's pack as its own value under the SHA-256 of its bytes, marking the ones
+    its directory or owner rows name, and refuse a named one the pack lacks.
+    """
+    if len(pack.order) == 0:
+        return Err(f"compiled executable items of {module} are missing from the sidecar")
+    named = set([digest for digest in digests])
+    for digest in digests:
+        if digest not in pack.rows:
+            return Err(f"compiled executable item {digest} of {module} is missing from its pack")
+    mut values: list[tuple[RecordKey, ExecutableScopePayload, bool]] = []
+    for digest in pack.order:
+        values.append((
+            executable_item_key(origin, module, digest)?,
+            ExecutableScopePayload(digest=digest, value=pack.rows[digest].clone()),
+            digest in named,
+        ))
+    return Ok(values)
 
 
 def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -> Result[Dict[str, ExecutableScopePayload], str]:

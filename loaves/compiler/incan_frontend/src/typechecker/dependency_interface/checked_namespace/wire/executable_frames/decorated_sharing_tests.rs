@@ -1,7 +1,6 @@
 //! Decorated bindings share one stored application per distinct decorator application.
 
 use super::decorated_growth_tests::{Records, checked_module};
-use super::restore_graph_executable_namespace;
 
 /// `count` functions, each under `chain` applications of `keep`, called once from one entry body.
 fn decorated(count: usize, chain: usize) -> String {
@@ -25,7 +24,7 @@ fn growth(count: usize, chain: usize) -> Result<usize, Box<dyn std::error::Error
     let mut fewer = checked_module(&decorated(count, chain))?;
     let mut more = checked_module(&decorated(2 * count, chain))?;
     let (fewer, more) = (Records::of(&mut fewer)?, Records::of(&mut more)?);
-    Ok(more.namespace.len() - fewer.namespace.len())
+    Ok(more.namespace_size() - fewer.namespace_size())
 }
 
 /// A module of 1,000 decorated functions encodes within one record's allowance and reopens equal, each binding with
@@ -34,8 +33,7 @@ fn growth(count: usize, chain: usize) -> Result<usize, Box<dyn std::error::Error
 fn a_thousand_decorated_functions_encode_and_reopen_whole() -> Result<(), Box<dyn std::error::Error>> {
     let mut module = checked_module(&decorated(1_000, 1))?;
     let records = Records::of(&mut module)?;
-    let namespace = internal_models::decode_executable_namespace_frame(&records.namespace)?;
-    let restored = restore_graph_executable_namespace(namespace, "src/decorated.incn", |digest| records.scope(digest))?;
+    let restored = records.restore()?;
     module.published_callables.clear();
     assert_eq!(restored.decorated_bindings.len(), 1_000);
     assert_eq!(restored, module);

@@ -7,10 +7,10 @@ use crate::record_lengths::record_length;
 use internal_models_bindings::{
     Budget, Description, DescriptionMode, MappedView, Metadata, RowAdmission, RowRecord, RowRequest, RowSet, Value,
     binary_message, build_value, charge_bytes, charge_elements, codec_allowance, crumb_message, depth_allowance,
-    empty_registry, encode_metadata, read_record_at, refusal, row_count, row_descriptions, settle, view_len,
-    view_request, write_encoded_rows,
+    empty_registry, encode_metadata, item_view, read_record_at, refusal, row_count, row_descriptions, settle, view_len,
+    view_request, write_encoded_item, write_encoded_rows,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Maximum encoded size of a checked compiler row.
 pub(crate) const MAX_WIRE_BYTES: i64 = 67_108_864;
@@ -84,6 +84,8 @@ pub struct PreparedWireReader {
     pub(crate) name: String,
     /// Alternate authenticated descriptions and their distinct positions in the original dictionary.
     revisions: Vec<(usize, Vec<u8>)>,
+    /// The dictionary admitted once, under which this reader's items are read.
+    items: ItemDictionary,
 }
 crate::incan_debug::incan_debug!(PreparedWireReader {
     root,
@@ -91,6 +93,19 @@ crate::incan_debug::incan_debug!(PreparedWireReader {
     name,
     revisions
 });
+
+/// The admission of a reader's own dictionary, made on its first item read. It follows from the dictionary, so two
+/// readers with equal dictionaries are equal whatever either has cached.
+#[derive(Clone, Default)]
+struct ItemDictionary(Arc<OnceLock<Result<RowAdmission, String>>>);
+
+impl PartialEq for ItemDictionary {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ItemDictionary {}
 
 impl PreparedWireReader {
     /// Encode the registered reference dictionary without a row, for formats that store selected row payloads.
@@ -116,6 +131,86 @@ impl PreparedWireReader {
         }
         let mut slots = Vec::new();
         self.admit_request(view_request(view, false, true), budget, &mut slots)
+    }
+
+    /// Write `value` under the description `root` as a bare item: no envelope and no reference list, to be read by
+    /// `admit_item` under this same dictionary.
+    pub(crate) fn write_item(&self, root: &[u8], value: Value, budget: &mut Budget) -> Result<Vec<u8>, String> {
+        let registry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
+        let record = RowRecord {
+            key: root.to_vec(),
+            value,
+        };
+        let encoded =
+            write_encoded_item(&self.dictionary, &record, &registry, budget).map_err(|error| crumb_message(&error))?;
+        if record_length(encoded.len()) > MAX_WIRE_BYTES {
+            return Err(format!("{} item exceeds its byte limit", self.name));
+        }
+        Ok(encoded)
+    }
+
+    /// Admit one item whose root is `root` under this reader's dictionary, the same dictionary every envelope of this
+    /// reader carries, on the caller's allowance.
+    pub fn admit_item(&self, root: &[u8], encoded: &[u8], budget: &mut Budget) -> Result<RowAdmission, String> {
+        if record_length(encoded.len()) > MAX_WIRE_BYTES {
+            return Err(format!("{} item exceeds its byte limit", self.name));
+        }
+        let (bytes, elements) = codec_allowance(budget);
+        let row = self
+            .item_dictionary()?
+            .item(encoded.to_vec(), bytes, elements, depth_allowance(budget));
+        self.settle_item(row, root, budget)
+    }
+
+    /// Admit one item already anchored in immutable storage, without copying it.
+    pub fn admit_item_view(&self, root: &[u8], view: &MappedView, budget: &mut Budget) -> Result<RowAdmission, String> {
+        if view_len(view) > MAX_WIRE_BYTES {
+            return Err(format!("{} item exceeds its byte limit", self.name));
+        }
+        let (bytes, elements) = codec_allowance(budget);
+        let row = item_view(self.item_dictionary()?, view, bytes, elements, depth_allowance(budget));
+        self.settle_item(row, root, budget)
+    }
+
+    /// The admission of this reader's dictionary, made once from an envelope with no rows.
+    fn item_dictionary(&self) -> Result<&RowAdmission, String> {
+        self.items
+            .0
+            .get_or_init(|| {
+                let mut budget = operation_budget(0)?;
+                let envelope = self.empty_envelope(&mut budget)?;
+                let mut request = RowRequest::new(envelope, false, true);
+                self.supply_dictionary(&mut request);
+                let (bytes, elements) = codec_allowance(&budget);
+                request.allow(bytes, elements, depth_allowance(&budget));
+                let admitted = request.admit();
+                if !admitted.admitted() {
+                    return Err(format!("{} cannot admit its own dictionary", self.name));
+                }
+                Ok(admitted)
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Charge what an item read used, and refuse a refused item or one of another root.
+    fn settle_item(&self, row: RowAdmission, root: &[u8], budget: &mut Budget) -> Result<RowAdmission, String> {
+        charge_bytes(budget, row.bytes_charged).map_err(|error| crumb_message(&error))?;
+        charge_elements(budget, row.elements_charged).map_err(|error| crumb_message(&error))?;
+        if !row.admitted() {
+            let error = refusal(
+                row.category.clone(),
+                row.offset,
+                row.field.clone(),
+                row.variant.clone(),
+                row.cause.clone(),
+            );
+            return Err(binary_message(&error));
+        }
+        if row.records != 1 || row.key(0) != root {
+            return Err(format!("{} item has another root", self.name));
+        }
+        Ok(row)
     }
 
     /// Lend the prepared reference dictionary to a reader that selects indexed fields.
@@ -197,6 +292,7 @@ impl PreparedWireReader {
             dictionary: Arc::new(dictionary),
             name: name.to_owned(),
             revisions: Vec::new(),
+            items: ItemDictionary::default(),
         })
     }
 

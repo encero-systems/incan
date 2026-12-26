@@ -6,7 +6,7 @@ from pub::incan_platform.store.memory import root as memory_root
 from pub::internal_models import CompiledBodyOutputs, CompiledBodyValue, encode_compiled_body_rows
 from pub::internal_models.checked_body_counts import CheckedBodyCounts, encode_checked_body_counts, encode_provider_body_tally
 from checker_record_fixtures import empty_checker_record, executable_owner
-from pub::internal_models.checker_records import CheckedFamily
+from pub::internal_models.checker_records import CheckedFamily, record_root
 from std.environ import get_or
 from std.fs import Path
 from compiler_body_publication import BodyPublicationSelection, CompiledBodyInputs, prepare_compiled_bodies
@@ -187,6 +187,16 @@ def verify_provider_companions(directory: Path) -> Result[None, str]:
     return Ok(None)
 
 
+def selected_record(value: CompiledBodyValue) -> Result[SelectedBodyRecord, str]:
+    """Select one owner's compiled records as the graph would, each under the key its root names."""
+    local_root = record_root(value.local).map_err((error) => f"{error:?}")?
+    final_root = record_root(value.final).map_err((error) => f"{error:?}")?
+    return Ok(SelectedBodyRecord(
+        identity=value.identity, local=value.local, final=value.final, local_root=local_root, final_root=final_root,
+        body_ir=value.body_ir,
+    ))
+
+
 pub def test_a_selected_body_the_compiler_checked_again_counts_as_checked() -> Result[None, str]:
     """Both owners' records were selected, but the compiler restored neither: both bodies were checked afresh."""
     scratch = scratch_directory()?
@@ -194,7 +204,7 @@ pub def test_a_selected_body_the_compiler_checked_again_counts_as_checked() -> R
     values = [body_value("main")?, body_value("other")?]
     output = scratch.path().joinpath("compiled-body-output")
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
-    selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
+    selected = [selected_record(value)? for value in values]
     empty = store_result(store_snapshot(memory_root()))?
     selection = BodyPublicationSelection(selected=Some(empty), retained=selected)
     prepared = prepare_compiled_bodies(begin(empty), unit, output, selection=selection)?
@@ -210,7 +220,7 @@ pub def test_a_body_the_compiler_restored_counts_as_reused() -> Result[None, str
     values = [body_value("main")?, body_value("other")?]
     output = scratch.path().joinpath("compiled-body-output")
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
-    selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
+    selected = [selected_record(value)? for value in values]
     empty = store_result(store_snapshot(memory_root()))?
     restored = [values[1].identity]
     selection = BodyPublicationSelection(selected=Some(empty), retained=selected)

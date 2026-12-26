@@ -154,12 +154,16 @@ pub struct GraphBodyValue {
     pub local: Vec<u8>,
     pub r#final: Vec<u8>,
     pub body_ir: Vec<u8>,
+    /// The body item the owner frame names, staged with it so the reader needs no request for it; empty when the
+    /// frame holds its body inline or the item was not staged.
+    pub item: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(GraphBodyValue {
     identity,
     local,
     r#final,
-    body_ir
+    body_ir,
+    item
 });
 
 /// One validated graph-selected owner projected into native checker fields plus its opaque Body IR frame.
@@ -169,12 +173,15 @@ pub struct GraphBodyFields {
     pub local: CheckerFields,
     pub final_fields: CheckerFields,
     pub body_ir: Vec<u8>,
+    /// The staged body item the owner frame names; empty when none was staged.
+    pub item: Vec<u8>,
 }
 crate::incan_debug::incan_debug!(GraphBodyFields {
     identity,
     local,
     final_fields,
-    body_ir
+    body_ir,
+    item
 });
 
 /// One checked caller and target with the target's settled executable input contract.
@@ -233,8 +240,9 @@ pub struct GraphNamespaceView {
 
 /// One compiler-produced checker triple and kernel-owned Body IR frame with its projected source owner.
 ///
-/// Defaults: `dependency_reads` and `scope_names` empty. `scope_names` is nonempty only when the frontend proves
-/// that a scalar body can consult these project names alone.
+/// Defaults: `dependency_reads` and `scope_names` empty, `admitted` absent. `scope_names` is nonempty only when the
+/// frontend proves that a scalar body can consult these project names alone. `admitted` is present only on a value
+/// that the decode of its compiled row authenticated.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledBodyValue {
     pub module: String,
@@ -246,6 +254,7 @@ pub struct CompiledBodyValue {
     pub body_ir: Vec<u8>,
     pub dependency_reads: Vec<CompiledBodyDependencyRead>,
     pub scope_names: Vec<String>,
+    pub admitted: Option<AdmittedCheckerRecords>,
 }
 crate::incan_debug::incan_debug!(CompiledBodyValue {
     module,
@@ -256,7 +265,37 @@ crate::incan_debug::incan_debug!(CompiledBodyValue {
     r#final,
     body_ir,
     dependency_reads,
-    scope_names
+    scope_names,
+    admitted
+});
+
+/// What a publication reads from one checker record, kept from the one decode that authenticated it.
+///
+/// `fields` holds only the fields of the families a publication binds as graph reads; every other field was needed
+/// only to authenticate the record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdmittedCheckerRecord {
+    pub root: String,
+    pub fields: Vec<CanonicalField>,
+    pub reflections: Vec<CheckedReflection>,
+}
+crate::incan_debug::incan_debug!(AdmittedCheckerRecord {
+    root,
+    fields,
+    reflections
+});
+
+/// One owner's three authenticated checker records, as its publication reads them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AdmittedCheckerRecords {
+    pub declaration: AdmittedCheckerRecord,
+    pub local: AdmittedCheckerRecord,
+    pub r#final: AdmittedCheckerRecord,
+}
+crate::incan_debug::incan_debug!(AdmittedCheckerRecords {
+    declaration,
+    local,
+    r#final
 });
 
 /// One exact package or project declaration record witnessed by a compiled owner.

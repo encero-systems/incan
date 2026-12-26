@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use incan_frontend::typechecker::executable_frames::{GraphExecutableBodyRows, static_initializer_scope_range};
+use incan_frontend::typechecker::executable_frames::{
+    ExecutableItemDemand, GraphExecutableBodyRows, static_initializer_scope_range,
+};
 use incan_lowering::{BodyExecution, BodyReaders, NamespaceBodyDemand};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, StaticInitializer};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
@@ -187,7 +189,7 @@ impl NamespaceExecutableFrames {
         }
     }
 
-    /// Admit the namespace directory once and resolve only the demanded row and its selected declaration scope.
+    /// Admit the namespace directory once and read only the demanded items and their owner's scope, in one request.
     fn read_body(&self, slot: &BodySlot, frame: &Body, demand: NamespaceBodyDemand) -> Result<BodyExecution, String> {
         let reason = demand.reason();
         let source = &self.reference.key.identity;
@@ -203,17 +205,17 @@ impl NamespaceExecutableFrames {
         )
         .entered();
         let position = slot.position;
-        let resolve = |digest: &str| self.scopes.resolve(source, digest, reason).map_err(String::from);
+        let fetch = |demand: ExecutableItemDemand<'_>| self.scopes.fetch(source, demand, reason).map_err(String::from);
         match demand {
             NamespaceBodyDemand::StaticInitializer => rows.static_initializer(
                 position,
                 frame,
                 slot.static_scope.ok_or("missing selected initializer scope")?,
-                resolve,
+                fetch,
             ),
-            NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame),
-            NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame),
-            _ => rows.body(position, frame, resolve),
+            NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame, fetch),
+            NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame, fetch),
+            _ => rows.body(position, frame, fetch),
         }
         .map(BodyExecution::from)
     }

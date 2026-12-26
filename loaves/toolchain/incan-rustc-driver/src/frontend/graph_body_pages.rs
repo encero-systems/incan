@@ -56,19 +56,30 @@ pub(super) fn decode_body_page(
             ));
         }
     };
-    let (frame, scope_digest) = if record.body_ir.is_empty() {
-        (None, None)
+    let invalid = |error: String| incan_frontend::checker_records::RecordAdapterFault::InvalidField(error);
+    let (frame, stored, scope_digest) = if record.body_ir.is_empty() {
+        (None, None, None)
     } else {
-        let opened = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
-            .map_err(|error| incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string()))?;
-        let frame = opened.frame;
-        let scope_digest = opened.scope_digest;
-        if frame.source.is_empty() || frame.identity != record.identity {
-            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
+        let owner = incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
+            .map_err(|error| invalid(error.to_string()))?;
+        if owner.source().is_empty() || owner.identity() != record.identity {
+            return Err(invalid(
                 "graph Body IR owner frame disagrees with its selected identity".into(),
             ));
         }
-        (Some(frame), scope_digest)
+        let scope_digest = owner.scope_digest.clone();
+        if owner.named_item().is_some() && !record.item.is_empty() {
+            // Oven staged the item the frame names in this page, so opening it asks the snapshot for nothing.
+            (
+                Some(owner.open(Some(&record.item)).map_err(invalid)?.frame),
+                None,
+                scope_digest,
+            )
+        } else if owner.named_item().is_some() {
+            (None, Some(owner), scope_digest)
+        } else {
+            (Some(owner.open(None).map_err(invalid)?.frame), None, scope_digest)
+        }
     };
     let record = incan_frontend::checker_records::GraphBodyRecord {
         identity: record.identity,
@@ -76,7 +87,11 @@ pub(super) fn decode_body_page(
         final_value: record.final_fields.into(),
         body_ir: frame,
     };
-    Ok(decoded_pages::DecodedBodyPage { record, scope_digest })
+    Ok(decoded_pages::DecodedBodyPage {
+        record,
+        stored,
+        scope_digest,
+    })
 }
 
 impl GraphBodyRecordPages {
@@ -90,6 +105,45 @@ impl GraphBodyRecordPages {
             }
         }
         self.root.join(key)
+    }
+
+    /// Open a page's named body item and its scope in one request to the snapshot. The page keeps the opened body,
+    /// which its digest names, for later requests; the scope stays this request's.
+    fn open_named_body(
+        &self,
+        mut page: decoded_pages::DecodedBodyPage,
+    ) -> Result<
+        (
+            decoded_pages::DecodedBodyPage,
+            Option<incan_frontend::checker_records::GraphBodyRecord>,
+        ),
+        incan_frontend::checker_records::RecordAdapterFault,
+    > {
+        use incan_frontend::checker_records::RecordAdapterFault;
+        let Some(owner) = page.stored.take() else {
+            return Ok((page, None));
+        };
+        let source = owner.source().to_owned();
+        let identity = owner.identity().to_owned();
+        let opened = owner
+            .restore(|demand| {
+                self.namespaces
+                    .scope_access
+                    .fetch(&source, demand, "selected checked owner")
+                    .map_err(String::from)
+            })
+            .map_err(|error| {
+                RecordAdapterFault::InvalidField(format!(
+                    "checked owner {identity} names its body as a stored item, which needs this request's graph \
+                     snapshot: {error}"
+                ))
+            })?;
+        let mut bound = page.record.clone();
+        let mut kept = opened.frame.clone();
+        kept.body.named_type_identities = Default::default();
+        page.record.body_ir = Some(kept);
+        bound.body_ir = Some(opened.frame);
+        Ok((page, Some(bound)))
     }
 
     /// Attach the scope only after the requested snapshot authenticates the referenced module and digest.
@@ -159,9 +213,12 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         if let Some(record) = decoded_pages::decoded(digest, identity, generation) {
             return self.bind_executable_scope(record).map(Some);
         }
-        let page = decode_body_page(&encoded, identity)?;
+        let (page, bound) = self.open_named_body(decode_body_page(&encoded, identity)?)?;
         decoded_pages::remember(digest, generation, &page, encoded.len());
-        self.bind_executable_scope(page).map(Some)
+        match bound {
+            Some(record) => Ok(Some(record)),
+            None => self.bind_executable_scope(page).map(Some),
+        }
     }
 
     fn reopen_namespace_peers(

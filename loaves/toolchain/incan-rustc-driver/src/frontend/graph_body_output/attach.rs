@@ -175,9 +175,10 @@ fn attach_namespace(
             digest: read.digest,
         })
         .collect();
-    namespace.body_ir =
-        encode_graph_executable_namespace(module_path, lowered, &module.scopes.digests, &module.scopes.slots)
-            .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?;
+    let encoded = encode_graph_executable_namespace(module_path, lowered, &module.scopes.digests, &module.scopes.slots)
+        .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?;
+    namespace.body_ir = encoded.directory;
+    namespace.executable_items = encoded.items;
     let mut inputs = Vec::new();
     for body in &lowered.bodies {
         let Some(&witness) = lowering.get(&body.direct_call_id) else {
@@ -440,4 +441,53 @@ fn place_scopes(
         }
     }
     Ok(())
+}
+
+/// Write a namespace's items as one pack in the compiler output's item directory, which Oven splits into values.
+/// Each module's item pack: its namespace's items in directory order, then the body items its owner rows name that the
+/// directory does not, each once.
+pub(super) fn item_packs(
+    namespaces: &mut [PendingNamespaceValue],
+    values: &mut [PendingBodyValue],
+) -> BTreeMap<String, Vec<Vec<u8>>> {
+    use sha2::{Digest, Sha256};
+    let mut packs = BTreeMap::<String, (std::collections::BTreeSet<[u8; 32]>, Vec<Vec<u8>>)>::new();
+    let mut add = |module: &str, item: Vec<u8>| {
+        let (seen, items) = packs.entry(module.to_owned()).or_default();
+        if seen.insert(Sha256::digest(&item).into()) {
+            items.push(item);
+        }
+    };
+    for namespace in namespaces {
+        for item in std::mem::take(&mut namespace.executable_items) {
+            add(&namespace.module, item);
+        }
+        let roster = namespace
+            .preparation
+            .as_mut()
+            .map(|preparation| &mut preparation.declaration_items);
+        for item in roster.map(std::mem::take).unwrap_or_default() {
+            add(&namespace.module, item);
+        }
+    }
+    for value in values {
+        if let Some(item) = value.item.take() {
+            add(&value.module, item);
+        }
+    }
+    packs.into_iter().map(|(module, (_, items))| (module, items)).collect()
+}
+
+pub(super) fn write_item_pack(output: &std::path::Path, module: &str, items: Vec<Vec<u8>>) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let page = output.join(internal_models::executable_item_pack_path(&module.to_owned()));
+    if let Some(directory) = page.parent() {
+        std::fs::create_dir_all(directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    }
+    let pack = internal_models_native::encode_executable_item_pack(&items)
+        .map_err(|error| format!("checked executable namespace {module}: {error}"))?;
+    std::fs::write(&page, pack).map_err(|error| format!("cannot write {}: {error}", page.display()))
 }

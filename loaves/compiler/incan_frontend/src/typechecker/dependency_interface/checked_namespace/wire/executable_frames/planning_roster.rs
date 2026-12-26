@@ -17,19 +17,20 @@ use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
 use super::{ExecutableScopeRecords, validate_scope_slots};
 
 mod typed;
+pub use typed::{EncodedPlanRoster, RosterItems};
 use typed::{TypedRoster, encode_defaults, encode_roster};
 mod positioned;
 pub use positioned::PositionedDeclarations;
 
-/// Publish the planner's frame order and layout tables under the kernel's versioned
-/// checked-module codec. Keep executable statements and full nominal environments with their own graph records.
-/// Ordinary callable defaults travel beside the roster and are read when a call omits an argument.
+/// Publish the planner's frame order and layout tables as a directory and one item per declaration and default
+/// computation. Keep executable statements and full nominal environments with their own graph records. Ordinary
+/// callable defaults are read when a call omits an argument.
 pub fn encode_namespace_plan_roster(
     source: &str,
     module: &mut BodyIrModule,
     scopes: &ExecutableScopeRecords,
     nominal_frames: &[NominalFrameFacts],
-) -> Result<Vec<u8>, String> {
+) -> Result<EncodedPlanRoster, String> {
     let owner_count = executable_owner_scopes(module).count();
     if source.is_empty() {
         return Err("planning scope directory differs from its checked module".into());
@@ -304,7 +305,8 @@ fn ordinary_defaults_mut(module: &mut BodyIrModule) -> impl Iterator<Item = &mut
 
 type DefaultRow = (usize, OnceLock<Result<DefaultComputation, String>>);
 
-/// Directory of defaults in one authenticated planning companion. Each payload is decoded at its first use.
+/// Directory of defaults in one authenticated planning companion. Each computation is its own item, opened and
+/// decoded at its first use.
 pub struct NamespaceDefaultRows {
     typed: Arc<TypedRoster>,
     rows: BTreeMap<String, BTreeMap<usize, DefaultRow>>,
@@ -313,15 +315,17 @@ pub struct NamespaceDefaultRows {
 impl NamespaceDefaultRows {
     /// Validate a freshly written roster's default directory for its codec round trip.
     #[cfg(test)]
-    pub fn open(bytes: &[u8]) -> Result<Self, String> {
-        Self::open_typed(Arc::new(TypedRoster::open_bytes(bytes)?))
+    pub fn open(bytes: &[u8], source: &str, items: RosterItems) -> Result<Self, String> {
+        Self::open_typed(Arc::new(TypedRoster::open_bytes(bytes, source, items)))
     }
 
     /// Keep a typed default at its indexed position without restoring any computation.
     fn open_typed(typed: Arc<TypedRoster>) -> Result<Self, String> {
         let mut rows = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for (position, (owner, slot)) in typed.default_parameters()?.into_iter().enumerate() {
-            rows.entry(owner).or_default().insert(slot, (position, OnceLock::new()));
+        for (position, (owner, slot)) in typed.default_parameters()?.iter().enumerate() {
+            rows.entry(owner.clone())
+                .or_default()
+                .insert(*slot, (position, OnceLock::new()));
         }
         Ok(Self { typed, rows })
     }
@@ -329,7 +333,6 @@ impl NamespaceDefaultRows {
     /// Decode exactly the default owned by the selected frame and omitted parameter.
     pub fn read(
         &self,
-        _bytes: &[u8],
         frame: &Body,
         slot: usize,
         source: &str,
@@ -357,74 +360,39 @@ impl NamespaceDefaultRows {
     }
 }
 
-/// One roster selected from a namespace layout. All typed readers share one mapped admission.
+/// One roster selected from a namespace layout. All readers share its one directory and item supplier.
 pub struct NamespacePlanRoster {
-    view: MappedView,
-    source: String,
-    typed_rows: OnceLock<Result<Arc<TypedRoster>, NamespacePlanningError>>,
-    directory: OnceLock<Result<RosterDirectory, NamespacePlanningError>>,
+    typed: Arc<TypedRoster>,
 }
 
 type ScopeDirectory = (Vec<Option<String>>, Vec<usize>);
 
-/// Scope keys authenticated by the typed roster.
-struct RosterDirectory {
-    scopes: ScopeDirectory,
-}
-
 impl NamespacePlanRoster {
-    /// Admit the current typed format while leaving declarations and defaults unopened.
-    pub fn open(view: MappedView, source: &str) -> Result<Self, NamespacePlanningError> {
+    /// Keep the directory and the supplier of its items, leaving declarations and defaults unopened.
+    pub fn open(view: MappedView, source: &str, items: RosterItems) -> Result<Self, NamespacePlanningError> {
         if !TypedRoster::is_typed(view.0.as_bytes()) {
             return Err(NamespacePlanningError::Version(
                 "unsupported namespace planning roster format".into(),
             ));
         }
         Ok(Self {
-            view,
-            source: source.to_owned(),
-            typed_rows: OnceLock::new(),
-            directory: OnceLock::new(),
+            typed: Arc::new(TypedRoster::open(view, source, items)),
         })
     }
 
-    /// Admit the default directory only for a consumer using the complete typed roster or selecting a default.
-    fn typed_rows(&self) -> Result<&Arc<TypedRoster>, NamespacePlanningError> {
-        self.typed_rows
-            .get_or_init(|| {
-                TypedRoster::open(&self.view)
-                    .map(Arc::new)
-                    .map_err(NamespacePlanningError::Admission)
-            })
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
-    /// Lend the admitted roster bytes to callers retaining the mapped backing.
+    /// Lend the admitted directory bytes to callers retaining the mapped backing.
     pub fn bytes(&self) -> &[u8] {
-        self.view.0.as_bytes()
-    }
-
-    /// Lend the scope directory, remembering the authenticated source it was validated against.
-    fn directory(&self) -> Result<&RosterDirectory, NamespacePlanningError> {
-        self.directory
-            .get_or_init(|| {
-                Ok(RosterDirectory {
-                    scopes: self.typed_rows()?.scope_directory(&self.source)?,
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        self.typed.bytes()
     }
 
     /// Lend the scope digests without opening declarations or default bodies.
     pub fn scope_digests(&self) -> Result<impl Iterator<Item = &String>, NamespacePlanningError> {
-        Ok(self.directory()?.scopes.0.iter().flatten())
+        Ok(self.typed.scope_directory()?.0.iter().flatten())
     }
 
     /// Open the default directory without reading any individual computation.
     pub fn defaults(&self) -> Result<NamespaceDefaultRows, NamespacePlanningError> {
-        NamespaceDefaultRows::open_typed(Arc::clone(self.typed_rows()?)).map_err(NamespacePlanningError::Projection)
+        NamespaceDefaultRows::open_typed(Arc::clone(&self.typed)).map_err(NamespacePlanningError::Projection)
     }
 
     /// Restore the selected declarations and resolve only the scopes required by this consumer.
@@ -433,17 +401,14 @@ impl NamespacePlanRoster {
         demand: NamespaceDeclarationUse<'_>,
         resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
     ) -> Result<BodyIrModule, NamespacePlanningError> {
-        let directory = self.directory()?;
-        let module = self
-            .typed_rows()?
-            .module()
-            .map_err(NamespacePlanningError::Projection)?;
-        restore_roster(module, &directory.scopes, demand, resolve)
+        let directory = self.typed.scope_directory()?;
+        let module = self.typed.module().map_err(NamespacePlanningError::Projection)?;
+        restore_roster(module, directory, demand, resolve)
     }
 
-    /// Share a typed roster's immutable backing with a request's positioned declaration selection.
+    /// Share the roster's directory and supplier with a request's positioned declaration selection.
     pub fn positioned(&self) -> Result<Option<PositionedDeclarations>, NamespacePlanningError> {
-        PositionedDeclarations::open(&self.view, &self.source).map(Some)
+        PositionedDeclarations::open(Arc::clone(&self.typed)).map(Some)
     }
 
     /// Finish native placement by moving retained rows into their original positions.
@@ -456,18 +421,10 @@ impl NamespacePlanRoster {
         if rows.is_unopened() {
             return self.declarations(demand, resolve);
         }
-        let directory = self
-            .directory
-            .get_or_init(|| {
-                Ok(RosterDirectory {
-                    scopes: rows.scope_directory().map_err(NamespacePlanningError::Projection)?,
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let directory = self.typed.scope_directory()?;
         restore_roster(
             rows.finish().map_err(NamespacePlanningError::Projection)?,
-            &directory.scopes,
+            directory,
             demand,
             resolve,
         )
@@ -480,6 +437,7 @@ impl NamespacePlanRoster {
 pub fn open_namespace_plan_roster(
     bytes: &[u8],
     expected_source: &str,
+    items: RosterItems,
     demand: NamespaceDeclarationUse<'_>,
     resolve: impl FnMut(&str, &str, &str) -> Result<SharedIdentities, NamespacePlanningError>,
 ) -> Result<BodyIrModule, NamespacePlanningError> {
@@ -488,11 +446,11 @@ pub fn open_namespace_plan_roster(
             "unsupported namespace planning roster format".into(),
         ));
     }
-    let typed = TypedRoster::open_bytes(bytes).map_err(NamespacePlanningError::Admission)?;
-    let directory = typed.scope_directory(expected_source)?;
+    let typed = TypedRoster::open_bytes(bytes, expected_source, items);
+    let directory = typed.scope_directory()?;
     restore_roster(
         typed.module().map_err(NamespacePlanningError::Projection)?,
-        &directory,
+        directory,
         demand,
         resolve,
     )

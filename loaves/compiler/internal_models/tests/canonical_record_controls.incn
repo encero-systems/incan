@@ -638,7 +638,7 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     local_bytes = encoded_record(local).map_err((_) => "graph local encode")?
     final_bytes = encoded_record(final).map_err((_) => "graph final encode")?
     transport = encode_graph_body_values(
-        [GraphBodyValue(identity=local.owner, local=local_bytes, final=final_bytes, body_ir=b"owner-frame")],
+        [GraphBodyValue(identity=local.owner, local=local_bytes, final=final_bytes, body_ir=b"owner-frame", item=b"")],
     ).map_err((_) => "graph transport encode")?
     assert transport[:4] == b"CRMB"
     selected = decode_graph_body_values(transport).map_err((_) => "graph transport decode")?
@@ -658,7 +658,7 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     assert encode_graph_checking_pair("another owner", local_bytes, final_bytes).is_err()
     large_body_ir = "".join(["x" for _ in range(100000)]).encode()
     large_transport = encode_graph_body_values(
-        [GraphBodyValue(identity=local.owner, local=local_bytes, final=final_bytes, body_ir=large_body_ir)],
+        [GraphBodyValue(identity=local.owner, local=local_bytes, final=final_bytes, body_ir=large_body_ir, item=b"")],
     ).map_err((_) => "large graph transport encode")?
     large_selected = decode_graph_body_values(large_transport).map_err((_) => "large graph transport decode")?
     assert large_selected[0].body_ir == large_body_ir
@@ -671,12 +671,12 @@ def graph_transport_controls(local: CheckedRecord, final: CheckedRecord) -> Resu
     assert encoded_record(selected_local).map_err((_) => "selected local bytes")? == local_bytes
     assert encoded_record(selected_final).map_err((_) => "selected final bytes")? == final_bytes
     match encode_graph_body_values(
-        [GraphBodyValue(identity="wrong", local=local_bytes, final=final_bytes, body_ir=b"owner-frame")],
+        [GraphBodyValue(identity="wrong", local=local_bytes, final=final_bytes, body_ir=b"owner-frame", item=b"")],
     ):
         Err(CodecFault.OwnerMismatch) => pass
         _ => return Err("graph transport accepted a mismatched owner")
     match encode_graph_body_values(
-        [GraphBodyValue(identity=local.owner, local=final_bytes, final=local_bytes, body_ir=b"owner-frame")],
+        [GraphBodyValue(identity=local.owner, local=final_bytes, final=local_bytes, body_ir=b"owner-frame", item=b"")],
     ):
         Err(CodecFault.Malformed) => pass
         _ => return Err("graph transport accepted crossed families")

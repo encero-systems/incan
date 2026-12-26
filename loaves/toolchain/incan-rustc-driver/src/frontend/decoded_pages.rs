@@ -99,6 +99,8 @@ impl DecodedPages {
 #[derive(Clone)]
 pub(super) struct DecodedBodyPage {
     pub(super) record: GraphBodyRecord,
+    /// An owner row that names its body item, until the item is opened; the record then holds the body.
+    pub(super) stored: Option<incan_frontend::typechecker::executable_frames::StoredExecutableOwner>,
     pub(super) scope_digest: Option<String>,
 }
 
@@ -170,6 +172,7 @@ mod tests {
                 final_value: Default::default(),
                 body_ir: None,
             },
+            stored: None,
             scope_digest: None,
         };
         cache.keep(digest, &page, bytes, None);

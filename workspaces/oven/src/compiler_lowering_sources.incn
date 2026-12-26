@@ -3,6 +3,7 @@
 from pub::incan_mir_plan import LoweringEvent
 from pub::incan_platform.store import Snapshot
 from pub::internal_models import CompiledBodyFallback, CompiledBodyValue
+from pub::internal_models.checker_records import CheckedFamily, admitted_root
 from pub::internal_models.compiler_records import RUNTIME_INSTANCE_IDENTITY
 from pub::internal_models.records import RecordKey, RecordRequest
 from compiler_body_fallbacks import (
@@ -14,7 +15,7 @@ from compiler_body_fallbacks import (
 from compiler_body_keys import body_key
 from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys, root
+from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_plan_reads import PlanReads
@@ -34,7 +35,8 @@ pub model LoweringBody:
     pub identity: str
     pub symbol: str
     pub module: str
-    pub final: bytes
+    # The semantic root of the owner's authenticated final checker record, which keys its Body IR.
+    pub final_root: str
     pub order: LoweringOrder
     pub retained: bool = false
     pub signature_reads: list[RecordKey] = []
@@ -67,7 +69,8 @@ pub def add_fresh_lowering_witnesses(
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     for value in fresh:
         projection = projections[value.module]
-        mut signatures = [body_key("declaration", origin, value.identity, value.name, root(value.declaration)?)]
+        declaration_root = admitted_root(value, CheckedFamily.Declaration)?
+        mut signatures = [body_key("declaration", origin, value.identity, value.name, declaration_root)]
         if len(value.scope_names) == 0:
             signatures.append(projection.census.key)
         else:
@@ -94,7 +97,7 @@ pub def add_fresh_lowering_witnesses(
                 symbol=header.symbol,
                 module=value.module,
                 order=orders.fresh(value.module),
-                final=value.final,
+                final_root=admitted_root(value, CheckedFamily.Final)?,
                 signature_reads=signatures,
             ),
         )
@@ -151,7 +154,7 @@ pub def lowering_event_source(
     # A byte-matched retained body may have a fresh native plan after a linked Rust unit changes.
     body = body_value(bodies, fallbacks, identity)?
     signatures = [prepared_product_request(key) for key in body.signature_reads]
-    checked = body_key("body-ir", origin, body.identity, "checked", root(body.final)?)
+    checked = body_key("body-ir", origin, body.identity, "checked", body.final_root)
     return Ok(
         Some(
             LoweringEventSource(

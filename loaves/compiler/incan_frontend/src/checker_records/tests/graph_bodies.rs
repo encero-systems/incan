@@ -52,7 +52,7 @@ fn selected_executable_owner(
         &mut module.bodies[body_index],
     )?
     .encode(native_meaning.as_ref())?;
-    let mut opened = open_graph_executable_owner(&encoded)?;
+    let mut opened = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;
     assert_eq!(opened.frame.native_meaning.as_deref(), native_meaning.as_ref());
     if let Some(digest) = opened.scope_digest {
         let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
@@ -696,32 +696,35 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
             _ => None,
         })
         .ok_or("missing checked peer")?;
-    let publish =
-        |parsed: &crate::ast::Program, checker: &TypeChecker| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let mut lowered = lower_graph_test_module(parsed, checker);
-            let body = lowered
-                .bodies
-                .iter_mut()
-                .find(|body| body.name == "twice")
-                .ok_or("missing lowered peer")?;
-            let physical = checker
-                .graph_body_physical_inputs(parsed, body.span)
-                .ok_or("missing current physical inputs")?;
-            Ok(encode_graph_executable_owner(
-                ExecutableOwnerInputs {
-                    module: &lowered.module_id,
-                    source: "main.incn",
-                    identity: &owner.identity,
-                    physical_inputs: Some(physical),
-                    meaning: None,
-                    coordinates: &[],
-                    call_witness: None,
-                    scope_digest: None,
-                },
-                body,
-            )?)
-        };
-    let frame = open_graph_executable_owner(&publish(&original, &baseline)?)?.frame;
+    let publish = |parsed: &crate::ast::Program,
+                   checker: &TypeChecker|
+     -> Result<(Vec<u8>, Option<Vec<u8>>), Box<dyn std::error::Error>> {
+        let mut lowered = lower_graph_test_module(parsed, checker);
+        let body = lowered
+            .bodies
+            .iter_mut()
+            .find(|body| body.name == "twice")
+            .ok_or("missing lowered peer")?;
+        let physical = checker
+            .graph_body_physical_inputs(parsed, body.span)
+            .ok_or("missing current physical inputs")?;
+        let encoded = encode_graph_executable_owner(
+            ExecutableOwnerInputs {
+                module: &lowered.module_id,
+                source: "main.incn",
+                identity: &owner.identity,
+                physical_inputs: Some(physical),
+                meaning: None,
+                coordinates: &[],
+                call_witness: None,
+                scope_digest: None,
+            },
+            body,
+        )?;
+        Ok((encoded.row, encoded.item))
+    };
+    let (row, item) = publish(&original, &baseline)?;
+    let frame = open_graph_executable_owner(&row)?.open(item.as_deref())?.frame;
     let valid = frame.physical_inputs.ok_or("missing baseline proof")?;
     let mut corrupt = valid;
     corrupt[0] ^= 1;

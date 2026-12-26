@@ -104,7 +104,8 @@ pub(super) fn project(
     let declarations = encode_namespace_plan_roster(source, module, scopes, &nominal_frames)
         .map_err(|error| format!("checked namespace declarations for {source}: {error}"))?;
     Ok(NamespacePlanningProjection {
-        declarations,
+        declarations: declarations.directory,
+        declaration_items: declarations.items,
         nominal_frames,
         call_targets: retained_dependency_call_targets(module),
         preparation: NamespacePreparationRecord {

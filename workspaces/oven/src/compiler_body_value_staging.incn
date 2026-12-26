@@ -2,11 +2,13 @@
 
 from pub::incan_platform.store import Snapshot, Transaction
 from pub::internal_models import CompiledBodyValue, NamespaceOrder
+from pub::internal_models.checker_records import CheckedFamily, admitted_root
 from pub::internal_models.overload_members import MethodReads
+from pub::internal_models.executable_items import executable_item_key
 from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models.records import ReadScope, RecordKey, encode_record_key
 from compiler_body_keys import body_key
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys, root
+from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys
 from compiler_body_row_headers import CompiledRowHeader
 from compiler_body_values import select_checking_pairs
 from compiler_executable_scopes import ExecutableScopeInputs
@@ -58,7 +60,8 @@ pub def stage_compiled_body_values(
                 if let Some(key) = record.authority.declaration:
                     declarations[record.identity] = key
     for value in values:
-        declarations[value.identity] = body_key("declaration", origin, value.identity, value.name, root(value.declaration)?)
+        declaration_root = admitted_root(value, CheckedFamily.Declaration)?
+        declarations[value.identity] = body_key("declaration", origin, value.identity, value.name, declaration_root)
     for value in values:
         mut position = NamespaceOrder()
         if order.contains_key(value.module):
@@ -67,7 +70,7 @@ pub def stage_compiled_body_values(
         owner = compiled_owner_source(projection, value.module, value.name, value.identity)?
         placement_read = prepared_product_request(projection.placements[owner.key.facet].key)
         declaration_key = declarations[value.identity]
-        local_key = body_key("local", origin, value.identity, "checked", root(value.local)?)
+        local_key = body_key("local", origin, value.identity, "checked", admitted_root(value, CheckedFamily.Local)?)
         mut local_reads = [prepared_product_request(owner.key), prepared_product_request(projection.header.key)]
         if len(value.scope_names) == 0:
             local_reads.append(prepared_product_request(projection.census.key))
@@ -113,7 +116,7 @@ pub def stage_compiled_body_values(
             prepared, scope, local_key, "compiled-local-" + value.identity, value.local,
             local_reads, position, 0, independent,
         )?
-        final_key = body_key("final", origin, value.identity, "checked", root(value.final)?)
+        final_key = body_key("final", origin, value.identity, "checked", admitted_root(value, CheckedFamily.Final)?)
         final_reads = local_reads + [prepared_product_request(local_key)]
         source.stage_checker_value(
             prepared, scope, final_key, "compiled-final-" + value.identity, value.final,
@@ -130,6 +133,8 @@ pub def stage_compiled_body_values(
         if value.identity in scopes.owners:
             if let Some(digest) = scopes.owners[value.identity].scope:
                 frame_reads.append(prepared_product_request(executable_scope_key(origin, value.module, digest)?))
+            if let Some(digest) = scopes.owners[value.identity].item:
+                frame_reads.append(prepared_product_request(executable_item_key(origin, value.module, digest)?))
         source.stage_body_ir_value(
             prepared, scope, body_ir_key, "compiled-body-ir-" + value.identity, body_frame,
             frame_reads, position, value.identity in body_roots.restored,

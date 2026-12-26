@@ -39,7 +39,9 @@ impl GraphBodyOutput {
                         .or_default()
                         .insert(reader.clone(), Arc::clone(meaning));
                 }
-                value.body_ir = prepared.encode(meaning.map(Arc::as_ref))?;
+                let encoded = prepared.encode(meaning.map(Arc::as_ref))?;
+                value.body_ir = encoded.row;
+                value.item = encoded.item;
             }
         }
         for namespace in &mut self.namespaces {

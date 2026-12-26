@@ -4,9 +4,12 @@ from pub::incan_platform.store import Transaction, stage_put
 from pub::internal_models import CompiledBodyDependencyRead, CompiledNamespaceValue
 from pub::internal_models.checker_records import decode_owned_namespace_view
 from pub::internal_models.executable_body_wire import ExecutableLayoutReference, ExecutableLayoutReferences
+from pub::internal_models.executable_items import executable_item_key
 from pub::internal_models.records import RecordKey, encode_record_key
+from std.primitives.views import MappedFile, MappedView
 from compiler_body_projection import ProjectDeclarationSpans, add_namespace_read, project_declaration_span_records
 from compiler_executable_metadata import executable_view
+from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_source_projection import SourceProjection, SourceProjectionRecord
 from compiler_projection_cache import (
@@ -46,9 +49,13 @@ pub class ProjectDeclarationSpanStaging:
     pub def read_layout_references(
         mut self, mut prepared: Transaction, mut source: PreparedBodyRecordSource,
         projections: Borrowed[Dict[str, SourceProjection]], project_sources: Borrowed[Dict[str, str]],
-        namespaces: Borrowed[list[CompiledNamespaceValue]],
+        namespaces: Borrowed[list[CompiledNamespaceValue]], items: Borrowed[ExecutableScopeInputs], origin: str,
     ) -> Result[None, str]:
-        """Bind declared inheritance and trait layouts even when no checked owner reads their members."""
+        """
+        Bind declared inheritance and trait layouts even when no checked owner reads their members.
+
+        `items` holds the namespaces' checked items, from which only the nominal and trait implementation items are read.
+        """
         if not has_project_layout_target(projections):
             return Ok(None)
         reader = ExecutableLayoutReferences.open()?
@@ -61,7 +68,28 @@ pub class ProjectDeclarationSpanStaging:
                 _ => decode_owned_namespace_view(namespace.published_record).map_err(
                     (error) => f"published namespace refused: {error:?}",
                 )?.body_ir
-            for target in reader.read(body)?:
+            # The pages of the directory's lists, level by level; a directory that holds its lists whole has none.
+            mut pages: Dict[str, bytes] = {}
+            mut missing = reader.missing_pages(body, pages)?
+            while len(missing) > 0:
+                for digest in missing:
+                    key = encode_record_key(executable_item_key(origin, namespace.module, digest)?)?
+                    if key not in items.values:
+                        return Err("published executable namespace names a list page it was not published with")
+                    pages[digest] = items.values[key].value.clone()
+                missing = reader.missing_pages(body, pages)?
+            # The namespace's directory is read once; each item is anchored once and admitted from that view.
+            layout = reader.layout_items(body, pages)?
+            mut selected: Dict[str, MappedView] = {}
+            for entry in layout:
+                key = encode_record_key(executable_item_key(origin, namespace.module, entry.digest)?)?
+                if key not in items.values:
+                    return Err("published executable namespace names an item it was not published with")
+                anchored = MappedFile.owned(items.values[key].value.clone())?
+                match anchored.view(0, anchored.len()):
+                    Some(view) => selected[entry.digest] = view
+                    None => return Err("executable item has no mapped view")
+            for target in reader.read(layout, selected)?:
                 if target.module not in project_sources or project_sources[target.module] == namespace.module:
                     continue
                 provider = project_sources[target.module]

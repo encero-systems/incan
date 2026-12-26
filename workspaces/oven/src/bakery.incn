@@ -1007,6 +1007,10 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     )
     if inputs.deferred != "":
         println(f"kept every link input: {inputs.deferred}")
+    scopes = collected.keyed_scopes
+    println(f"kept {scopes.kept} keyed test scope values and removed {scopes.removed}")
+    if scopes.deferred != "":
+        println(f"kept every keyed test scope value: {scopes.deferred}")
     return Ok(0)
 
 

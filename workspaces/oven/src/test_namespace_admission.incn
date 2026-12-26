@@ -347,7 +347,9 @@ def check_scale_namespace(graph: Snapshot, main: Path) -> Result[NamespaceRefere
     namespace = decode_owned_namespace_view(selected.value).map_err((error) => f"callee namespace refused: {error:?}")?
     reader = typed_namespace_reader()?
     _ = decode_executable_namespace_view(reader, namespace.body_ir)?
-    _ = namespace_digests(reader, module, selected.value)?
+    # A small module's directory holds its lists whole, so it names no page.
+    no_pages: Dict[str, bytes] = {}
+    _ = namespace_digests(reader, module, selected.value, no_pages)?
     if (
         extent.offset < 0 or len(extent.digest) != 32
         or extent.length != 8 + len(written.encode("utf-8")) + len(selected.value)

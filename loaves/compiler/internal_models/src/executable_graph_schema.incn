@@ -7,17 +7,39 @@ pub const EXECUTABLE_OWNER: bytes = b"exownr\x00"
 pub const EXECUTABLE_NAMESPACE: bytes = b"exnspc\x00"
 # The executable payload in the owner and namespace roots.
 pub const EXECUTABLE_BODY_FIELD: bytes = b"bodyir"
+# The namespace directory's stored form and its ordered item digests.
+pub const EXECUTABLE_FORM_FIELD: bytes = b"form__"
+pub const EXECUTABLE_ITEMS_FIELD: bytes = b"items_"
+# The owning source module of one executable item.
+pub const EXECUTABLE_ITEM_SOURCE: bytes = b"source"
+pub const EXECUTABLE_OWNER_ITEM_FIELD: bytes = b"bitem_"
+# A list page's entries, or the references to the pages below it: digest, entry count and first key.
+pub const LIST_ENTRIES_FIELD: bytes = b"entrs_"
+pub const LIST_PAGES_FIELD: bytes = b"pages_"
+# The page kinds of the namespace directory's item, scope digest and scope slot lists.
+pub const BINARY_PAGES: bytes = b"pgbinr"
+pub const OPTIONAL_TEXT_PAGES: bytes = b"pgostr"
+pub const SLOT_PAGES: bytes = b"pgu64_"
+pub const KEY_PAGES: bytes = b"pgkeys"
+pub const BINDING_PAGES: bytes = b"pgbind"
+# A directory's decorated binding rows in binding order, and the lookups by frame and by storage position.
+pub const DECORATED_BINDINGS_FIELD: bytes = b"bindng"
+pub const DECORATED_BINDINGS_STORAGE: str = "tuple<record@706762696e64,record@70676b657973,record@70676b657973>"
 
 
 pub def executable_owner_description() -> Description:
     """Keep metadata addressable independently of executable statements or the shared nominal scope."""
-    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/3", executable_owner_fields())
+    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/4", executable_owner_fields())
 
 
 pub def executable_owner_fields() -> list[ModelField]:
-    """The executable owner root's fields in identity order, as its description declares them."""
+    """
+    The executable owner root's fields in identity order, as its description declares them. An owner holds its source
+    body inline or names its module's body item by digest, exactly one of the two.
+    """
     return [
-        ModelField(identity=EXECUTABLE_BODY_FIELD, name="source_body", storage="record@02ff73c4b317"),
+        ModelField(identity=EXECUTABLE_OWNER_ITEM_FIELD, name="source_body_item", storage="option<binary>"),
+        ModelField(identity=EXECUTABLE_BODY_FIELD, name="source_body", storage="option<record@02ff73c4b317>"),
         ModelField(identity=b"calls_", name="settled_call_reads", storage="option<binary>"),
         ModelField(identity=b"canon_", name="symbol", storage="string"),
         ModelField(identity=b"coords", name="coordinates", storage="list<tuple<u32,u32>>"),
@@ -36,15 +58,96 @@ pub def executable_owner_fields() -> list[ModelField]:
 pub def executable_namespace_description() -> Description:
     """Associate visible and embedded executable owners with authenticated first-use scope slots."""
     return model_description(
-        EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/4", executable_namespace_fields(),
+        EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/7", executable_namespace_fields(),
     )
 
 
 pub def executable_namespace_fields() -> list[ModelField]:
-    """The executable namespace root's fields in identity order, as its description declares them."""
+    """
+    The executable namespace root's fields in identity order, as its description declares them. Each list is paged:
+    the field holds its one page, or the top index page over its pages.
+    """
     return [
+        ModelField(identity=DECORATED_BINDINGS_FIELD, name="decorated_bindings", storage=DECORATED_BINDINGS_STORAGE),
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
-        ModelField(identity=b"scopes", name="scope_digests", storage="list<option<string>>"),
-        ModelField(identity=b"slots_", name="scope_slots", storage="list<u64>"),
+        ModelField(identity=EXECUTABLE_FORM_FIELD, name="form", storage="u64"),
+        ModelField(identity=EXECUTABLE_ITEMS_FIELD, name="items", storage="list<tuple<binary,record@706762696e72>>"),
+        ModelField(identity=b"scopes", name="scope_digests", storage="record@70676f737472"),
+        ModelField(identity=b"slots_", name="scope_slots", storage="record@70677536345f"),
         ModelField(identity=b"source", name="source", storage="string"),
     ]
+
+
+pub def executable_item_kinds() -> list[tuple[bytes, ModelField]]:
+    """
+    Each stored item kind: its root, and the module field it is an entry of, with that list's element storage.
+
+    Every declaration list of the checked module is stored as items, and so is each default computation of a planning
+    roster. The decorated binding rows are a paged list of the directory, beside the lookups that find one.
+    """
+    return [
+        (b"idecor\x00", item_field(b"\xec\x8c\xb9\x0e\x59\x96", "decorator_application", "record@9d026c8d7e2f")),
+        (b"iconst\x00", item_field(b"\xad\xdd\x29\x57\xee\x60", "constant_declaration", "record@680475508ce5")),
+        (b"ialias\x00", item_field(b"\xf7\xf8\x7b\x00\x4a\x47", "type_alias_declaration", "record@e48b557a6f93")),
+        (b"ienum_\x00", item_field(b"\x76\x11\xa3\x4d\xd0\x65", "enum_declaration", "record@1b8670c281ff")),
+        (b"iloafc\x00", item_field(b"\x50\xaf\x4d\x6d\x0e\x2d", "loaf_callable", "record@6f7e7deaf61f")),
+        (b"iunion\x00", item_field(b"\x1a\xa2\xc6\x8f\x96\x40", "native_union_declaration", "record@661d658bf35a")),
+        (b"istat_\x00", item_field(b"\x96\x95\xe4\x9e\x53\xd4", "static_declaration", "record@57085f388011")),
+        (b"inomnl\x00", item_field(b"\x3a\x2f\x9f\xd2\xcf\x05", "nominal_declaration", "record@c96abe553de7")),
+        (b"ifenum\x00", item_field(b"\x14\x83\x25\x0a\x9c\xca", "fieldless_enum_declaration", "record@577c88fbb6e3")),
+        (b"ivenum\x00", item_field(b"\x25\x5b\x9d\xe8\x43\xc8", "value_enum_declaration", "record@0794abf185df")),
+        (b"itrait\x00", item_field(b"\x8a\x47\xa8\x75\xcd\x2e", "trait_declaration", "record@28cdd429f7ec")),
+        (b"iimpl_\x00", item_field(b"\xfa\xa7\xa4\xa5\x77\xc9", "trait_implementation", "record@98b89f46439c")),
+        (b"ibody_\x00", item_field(b"\x29\xa7\x11\x63\xaa\x38", "body", "record@02ff73c4b317")),
+        # A planning roster's default computations, one per omitted parameter it can supply.
+        (b"idefl_\x00", item_field(b"values", "default_computation", "record@662b734568fa")),
+    ]
+
+
+pub def executable_page_kinds() -> list[tuple[bytes, ModelField, str]]:
+    """
+    Each kind of list page: the root a stored page is an item under, the page record it holds, and the storage of
+    one entry. A directory's lists are paged so that one stored write bounds one page, never a module.
+    """
+    return [
+        (b"ipbinr\x00", item_field(b"pgbinr", "binary_page", "record@706762696e72"), "binary"),
+        (b"ipobin\x00", item_field(b"pgobin", "optional_binary_page", "record@70676f62696e"), "option<binary>"),
+        (b"ipostr\x00", item_field(b"pgostr", "optional_text_page", "record@70676f737472"), "option<string>"),
+        (b"ipu64_\x00", item_field(b"pgu64_", "slot_page", "record@70677536345f"), "u64"),
+        (b"ipkeys\x00", item_field(b"pgkeys", "lookup_page", "record@70676b657973"), "tuple<binary,u64,boolean>"),
+        (b"ipdflt\x00", item_field(b"pgdflt", "default_owner_page", "record@706764666c74"), "tuple<string,u64>"),
+        (b"ipbind\x00", item_field(b"pgbind", "binding_page", "record@706762696e64"), "record@fd3a233fa0c5"),
+    ]
+
+
+def page_records() -> list[bytes]:
+    """Each page record's selector, in `executable_page_kinds` order."""
+    return [b"pgbinr\x00", b"pgobin\x00", b"pgostr\x00", b"pgu64_\x00", b"pgkeys\x00", b"pgdflt\x00", b"pgbind\x00"]
+
+
+pub def executable_page_descriptions() -> list[Description]:
+    """Each page record, then the item root a fetched page is stored under."""
+    mut descriptions: list[Description] = []
+    records = page_records()
+    mut index = 0
+    for root, field, entry in executable_page_kinds():
+        descriptions.append(model_description(records[index].clone(), "incan.graph.checked-list-page/1/" + field.name, [
+            ModelField(identity=LIST_ENTRIES_FIELD, name="entries", storage="list<" + entry + ">"),
+            ModelField(identity=LIST_PAGES_FIELD, name="pages", storage="list<tuple<binary,u64,binary>>"),
+        ]))
+        descriptions.append(executable_item_description(root, field))
+        index += 1
+    return descriptions
+
+
+def item_field(identity: bytes, name: str, storage: str) -> ModelField:
+    """One item's declaration, under the identity of the module list it is an entry of."""
+    return ModelField(identity=identity, name=name, storage=storage)
+
+
+pub def executable_item_description(root: bytes, field: ModelField) -> Description:
+    """One item root: the declaration under its module field's identity, and its owning source."""
+    path = "incan.graph.checked-executable-item/1/" + field.name
+    return model_description(root, path, [
+        field, ModelField(identity=EXECUTABLE_ITEM_SOURCE, name="source", storage="string"),
+    ])

@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use incan_frontend::typechecker::CheckedNamespaceError;
 use incan_frontend::typechecker::executable_frames::nominal_planning::decode_nominal_frames;
 use incan_frontend::typechecker::executable_frames::{
-    ExecutableScopeRecords, encode_graph_executable_namespace, open_graph_executable_scope,
+    ExecutableScopeRecords, ItemBytes, encode_graph_executable_namespace, open_graph_executable_scope,
     restore_graph_executable_namespace,
 };
 use incan_semantics_core::body_ir::{
@@ -50,6 +50,9 @@ struct ModuleRecord<'a> {
     source: &'a str,
     #[serde(borrow)]
     namespace: &'a [u8],
+    /// The namespace's items and the pages of its directory's lists, as the encoder wrote them.
+    #[serde(borrow)]
+    items: Vec<&'a [u8]>,
     #[serde(borrow)]
     scopes: BTreeMap<&'a str, &'a [u8]>,
     #[serde(borrow)]
@@ -130,7 +133,8 @@ impl CheckedModuleArchive {
             .map_err(|why| why.to_string())?;
         let record = ModuleRecord {
             source,
-            namespace: &namespace,
+            namespace: &namespace.directory,
+            items: namespace.items.iter().map(Vec::as_slice).collect(),
             scopes: scopes
                 .values
                 .iter()
@@ -179,7 +183,24 @@ impl CheckedModuleArchive {
         let record: ModuleRecord<'_> = postcard::from_bytes(&bytes).map_err(|why| why.to_string())?;
         let reader = EXECUTABLE_NAMESPACE.as_ref().map_err(Clone::clone)?;
         let namespace = decode_prepared_checked_projection(reader, record.namespace)?;
-        let mut module = restore_graph_executable_namespace(namespace, record.source, |digest| {
+        // A directory past one page of a list asks for its pages before its items, so items are found by digest.
+        let stored: BTreeMap<String, &[u8]> = record
+            .items
+            .iter()
+            .map(|item| (hex::encode(Sha256::digest(item)), *item))
+            .collect();
+        let items = |addresses: &[incan_frontend::typechecker::executable_frames::ExecutableItemAddress]| {
+            addresses
+                .iter()
+                .map(|address| {
+                    stored
+                        .get(&address.digest)
+                        .map(|item| ItemBytes::from(*item))
+                        .ok_or_else(|| CheckedNamespaceError::Invalid("checked module items are missing".into()))
+                })
+                .collect()
+        };
+        let mut module = restore_graph_executable_namespace(namespace, record.source, items, |digest| {
             let scope = record
                 .scopes
                 .get(digest)
