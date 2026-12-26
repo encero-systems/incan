@@ -20,6 +20,7 @@ from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
 from release_git import command_text
 from release_helpers import read_json, replace_json
+from release_paths import placed_path
 from release_registry_index import RegistryIndex, enroll_index, prepare_index, quoted
 from release_support import digest, write_json
 
@@ -65,7 +66,8 @@ pub def publish_registry_supply(
     index = match staged_index:
         Some(prepared) => prepared
         None => prepare_index(context, physical, supply.pins)?
-    publication = resolve_and_publish(context, physical, target, supply, closure, index)?
+    linked = installed_links(toolchain, manifest, closure)?
+    publication = resolve_and_publish(context, physical, target, supply, closure, index, linked)?
     if len(publication.producers) == 0:
         qualified = qualify_registry_modes(closure, supply.offers, publication.modes, target)?
         complete = checked_offer_document(qualified, supply.offers, target)?
@@ -199,10 +201,11 @@ model RegistryPublication:
 
 def resolve_and_publish(
     context: NativeContext, root: Path, target: str, supply: PreparedRegistrySupply, closure: JsonValue,
-    index: RegistryIndex,
+    index: RegistryIndex, linked: set[str],
 ) -> Result[RegistryPublication, str]:
     """Lock each distinct request in both modes and publish only graphs absent from compiled supply."""
-    screen = screen_registry(supply.offers, closure, index.alternatives, target)?
+    index.refuse_stale_pins()?
+    screen = screen_registry(supply.offers, closure, index.alternatives, target, linked)?
     if len(screen.demands) == 0:
         return Ok(RegistryPublication(producers=[], modes=screen.entries))
     oven = oven_surface(root, Path(context.builder))?
@@ -231,6 +234,35 @@ def resolve_and_publish(
                 else:
                     modes[entry] = set([lock.mode])
     return Ok(RegistryPublication(producers=producers, modes=modes))
+
+
+pub def installed_links(toolchain: Path, manifest: JsonValue, closure: JsonValue) -> Result[set[str], str]:
+    """
+    The registry entries the generation's installed builds link: the manifest's own externs, and the externs of each
+    native build the manifest links, read from the `native.json` beside its library. A consumer that links one of
+    these builds binds the entry it links, so the screen qualifies that entry for the consumer's own requests too.
+    Reads the manifest's externs once and each linked build's record once; an extern is matched to its entry by the
+    artifact path below the registry's `entries` folder.
+    """
+    mut by_artifact: Dict[str, str] = {}
+    for row in required_items(closure, "units")?:
+        by_artifact[required_text(row, "artifact")?] = required_text(row, "entry")?
+    mut paths: list[str] = []
+    for extern in required_items(manifest, "externs")?:
+        path = required_text(extern, "path")?
+        paths.append(path)
+        record = placed_path(toolchain, path).parent().joinpath("native.json")
+        if record.is_file():
+            for pair in required_items(read_json(record)?, "externs")?:
+                paths.append(json_result(json_result(pair.expect_array())?[1].expect_str())?)
+    mut linked: set[str] = set()
+    for path in paths:
+        parts = path.split("/entries/")
+        if len(parts) > 1:
+            artifact = "entries/" + parts[len(parts) - 1]
+            if artifact in by_artifact:
+                linked.add(by_artifact[artifact])
+    return Ok(linked)
 
 
 def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:

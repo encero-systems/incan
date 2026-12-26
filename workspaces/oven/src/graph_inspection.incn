@@ -5,6 +5,7 @@ from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.fs import Path
+from pub::incan_platform.path_components import path_within, place_below
 from std.fs.locking import FileLock
 from std.json import JsonValue, parse
 from bakery import bakery, claim
@@ -736,10 +737,10 @@ def relative_scope(path: str, root: str) -> Option[str]:
     """Name a virtual package or a binding within the requester's repository; external roots remain unshared."""
     if path.startswith("@"):
         return Some(path)
-    if path == root:
+    if let Some(place) = place_below(path, root):
+        return Some(place)
+    if path_within(path, root):
         return Some(".")
-    if path.startswith(root + "/"):
-        return Some(path[len(root) + 1:])
     return None
 
 
@@ -1211,7 +1212,7 @@ def read_records(
             if text(record, "record") == "header":
                 package_name = text(record.get("package").unwrap_or(JsonValue.null()), "name")
                 check_identity(unit, record)?
-                if len(header) == 0 or unit.root.0 == root or root.startswith(f"{unit.root.0}/"):
+                if len(header) == 0 or path_within(root, unit.root.0):
                     header = json_result(record.expect_object())?
                 for name in header_languages(record)?:
                     if name not in languages:

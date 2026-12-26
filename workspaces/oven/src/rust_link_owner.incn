@@ -7,14 +7,13 @@ this host cannot provide, such as a fact recorded with another host's Clang buil
 override (RFC 116): what it compiles is keyed by the substitute's own inventory, never by the recorded owner.
 """
 
+from rust::std::env import split_paths
 from rust::std::fs import read_link
-from rust::std::os::unix::ffi import OsStrExt
-from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from request_environment import get_or
 from std.fs import Path
 from std.hash import sha256
-from pub::incan_platform.path_components import is_portable_relative_path
+from pub::incan_platform.path_components import is_portable_relative_path, place_below, same_place
 from observation import file_digest
 from rust_link_records import LinkArgument, LinkRecord
 from pub::incan_platform.error_text import io_result
@@ -49,7 +48,9 @@ pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
     """Look only at the publisher operator's explicit candidates and prove each under the same recorded fact."""
     resource, sysroot = owner_representation(link)?
     mut refused: list[str] = []
-    for directory in get_or("INCAN_OVEN_LINK_OWNERS", "").split(":"):
+    # The host's own list separator, `;` on Windows, so a drive's colon stays in its path.
+    for listed in split_paths(get_or("INCAN_OVEN_LINK_OWNERS", "")):
+        directory = str(listed.to_string_lossy().into_owned())
         if directory == "":
             continue
         match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link, false):
@@ -148,10 +149,12 @@ def inventoried(root: Path, relative: str, mut entries: Dict[str, str], mut link
     location = root.joinpath(relative)
     if location.is_symlink():
         physical_parent = io_result(location.parent().resolve())?
-        if physical_parent.0 != root.joinpath(without_dot(relative)).parent().0:
+        if not same_place(physical_parent.0, root.joinpath(without_dot(relative)).parent().0):
             return Err(f"{relative}: compiler owner link crosses an unrecorded parent link")
         raw = read_link(location.0).map_err((error) => error.to_string())?
-        target = str(from_utf8(raw.as_os_str().as_bytes()).map_err((error) => error.to_string())?)
+        if raw.to_str().is_none():
+            return Err(f"{relative}: compiler owner link target is not UTF-8 text")
+        target = str(raw.to_string_lossy().into_owned())
         if not inventory_text(target):
             return Err(f"{relative}: compiler owner link target cannot be represented in the inventory")
         entries[relative] = f"symlink\t{relative}\t{target}"
@@ -159,7 +162,7 @@ def inventoried(root: Path, relative: str, mut entries: Dict[str, str], mut link
         return Ok(None)
     physical = io_result(location.resolve())?
     expected = root.joinpath(without_dot(relative))
-    if physical.0 != expected.0 and relative != ".":
+    if not same_place(physical.0, expected.0) and relative != ".":
         return Err(f"{relative}: compiler owner path crosses an unrecorded link")
     if location.is_file():
         entries[relative] = f"file\t{relative}\tsha256:{file_digest(location)?}"
@@ -178,13 +181,15 @@ def inventoried(root: Path, relative: str, mut entries: Dict[str, str], mut link
 def check_link_reach(root: Path, paths: list[str], links: Dict[str, str]) -> Result[None, str]:
     """A selected owner link must resolve within the same already inventoried physical owner."""
     admitted = set([without_dot(path) for path in paths])
-    prefix = root.0 + "/"
     for relative in links.keys():
         target = io_result(root.joinpath(relative).resolve())?
-        if target.0 == root.0 and "." in admitted:
+        if same_place(target.0, root.0) and "." in admitted:
             continue
-        if not target.0.startswith(prefix) or target.0[len(prefix):] not in admitted:
-            return Err(f"{relative}: compiler owner link leads outside the verified inventory")
+        match place_below(target.0, root.0):
+            Some(place) =>
+                if place not in admitted:
+                    return Err(f"{relative}: compiler owner link leads outside the verified inventory")
+            None => return Err(f"{relative}: compiler owner link leads outside the verified inventory")
     return Ok(None)
 
 

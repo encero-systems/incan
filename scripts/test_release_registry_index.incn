@@ -1,0 +1,44 @@
+"""Verify that a release refuses a pinned source archive the staged index does not issue, before it reuses anything."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result, make_directory, write
+from release_registry_index import RegistryIndex
+
+const ISSUED: str = "sha256:739d61914760698da196897b332a2e77024f66424cdd21ba22149c8419db12d8"
+const WITHDRAWN: str = "sha256:220fa57c20f81fa0018e0f4a6f45f5ff4170d53e24e70281e9ec4b91ca0e5b5d"
+
+
+def staged(root: Path, pins: str) -> Result[RegistryIndex, str]:
+    """An index projection whose one package file issues tower 0.5.3 at revision 1, and the release pins `pins`."""
+    folder = root.joinpath("index/crates-io")
+    make_directory(folder)?
+    write(folder.joinpath("tower"), '{"vers":"0.5.3","cksum":"' + ISSUED + '","adopted":{"revision":1}}\n')?
+    return Ok(RegistryIndex(root=root, issuer="issuer", archives=json_result(JsonValue.parse(pins))?, alternatives={}))
+
+
+def pin(checksum: str, revision: str) -> str:
+    """The release's pin of tower 0.5.3."""
+    return '{"crates-io/tower":{"0.5.3":{"registry":"r","revision":"' + revision + '","checksum":"' + checksum + '"}}}'
+
+
+def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refused_by_name() -> Result[None, str]:
+    """
+    1. A pin equal to the issued archive passes.
+    2. A pin of a withdrawn archive is refused, naming the crate, both digests.
+    3. A pin of a revision the index does not issue is refused by name.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    # 1. The issued archive.
+    staged(scratch.path().joinpath("same"), pin(ISSUED, "1"))?.refuse_stale_pins()?
+    # 2. The archive the registry withdrew when it reissued the version in place.
+    match staged(scratch.path().joinpath("withdrawn"), pin(WITHDRAWN, "1"))?.refuse_stale_pins():
+        Ok(_) => return Err("a withdrawn archive pin was accepted")
+        Err(message) =>
+            assert f"crates-io/tower 0.5.3: pinned {WITHDRAWN}, issued {ISSUED}" in message, message
+    # 3. A revision the index never issued.
+    match staged(scratch.path().joinpath("unissued"), pin(ISSUED, "2"))?.refuse_stale_pins():
+        Ok(_) => return Err("an unissued revision was accepted")
+        Err(message) => assert "crates-io/tower 0.5.3 revision 2: not issued" in message, message
+    return Ok(None)

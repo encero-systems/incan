@@ -35,7 +35,7 @@ pub def toolchain_sources(toolchain: Toolchain, mut reads: SourceReads) -> Resul
             None => return Err("INCAN_STDLIB must name a checkout's standard Loaves")
         facets = support_facets(repository, rust_compiler(toolchain), packages)?
         mut registry = read_registry_units(Path(toolchain.registry_units))?
-        bind_standard_registry_facets(registry, source, facets, toolchain.native_closures)?
+        bind_standard_registry_facets(registry, source, facets, toolchain.native_closures, ManifestReader())?
         selected = resolve_registry(registry, facets, "release")?
         records = production_source_records(repository, facets, selected, packages, reads)?
         return installed_source_records(JsonValue.object({LIBRARY_SOURCES: records}), [], [])

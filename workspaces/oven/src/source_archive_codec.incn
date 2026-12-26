@@ -4,7 +4,7 @@ POSIX tar: reading a crates.io package archive and writing a source Loaf archive
 Reading accepts what package archives contain: ustar and GNU headers, GNU long names, and pax extended headers that
 carry a `path` or a `size`. Directories are skipped; any other entry kind (a link, a device, a FIFO) is refused rather
 than guessed at, and so is a pax size that disagrees with its header, a path that is not relative printable ASCII
-with plain components, and two paths that name one file where case folds (`path_problem`, `checked_paths`), as
+with plain components, and two paths that name one file or folder where case folds (`path_problem`, `checked_paths`), as
 crates.io itself refuses them, without relying on it having done so. Integrity is the caller's business: an archive
 is read only after its digest has been checked, so header checksums are not re-checked.
 
@@ -17,6 +17,7 @@ same bytes, which is what makes the archive digest a source Loaf's identity.
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
+from pub::incan_platform.archive_entries import ArchiveNames
 from pub::incan_platform.path_components import portable_path_problem
 
 const BLOCK: int = 512
@@ -282,16 +283,16 @@ pub def path_problem(path: str) -> Option[str]:
 
 
 pub def checked_paths(entries: list[TarEntry]) -> Result[list[TarEntry], str]:
-    """Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file."""
-    mut folded: Dict[str, str] = {}
+    """
+    Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file or
+    one folder (`ArchiveNames`), before the first entry is written.
+    """
+    mut names = ArchiveNames()
     for entry in entries:
         match path_problem(entry.path):
             Some(problem) => return Err(f"{entry.path}: {problem}")
             None => pass
-        key = entry.path.lower()
-        if key in folded:
-            return Err(f"{entry.path}: names the same file as `{folded[key]}` where case folds")
-        folded[key] = entry.path
+        names.admit(entry.path, false)?
     return Ok(entries)
 
 

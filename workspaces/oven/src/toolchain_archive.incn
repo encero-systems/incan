@@ -68,7 +68,8 @@ from installation_check import verify_runtime
 from installation_capability import probe_driver_capability
 from installation_runtime import install_runtime_link, retain_install_runtime
 from toolchain_switch import InstallSwitch, SIGNER_DIRECTORY, install_switch, trust_directory
-from toolchain_members import admit_archive_member, validate_paths, verify_contents
+from toolchain_members import admit_archive_listing, validate_paths, verify_contents
+from pub::incan_platform.archive_entries import verify_written
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_signature import Verified
 from release_trust import admit_release, anchor, prepare_record, ship, stamped
@@ -1146,18 +1147,21 @@ def install_staged(
         return install_unpacked(archive, selection, rust_root, verified)
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
-    listing = command_text("tar", ["-tf", readable.0]).map_err(
+    # The names come from `tar -tf`; their kinds from the first letter of the same tar's verbose listing.
+    names = command_text("tar", ["-tf", readable.0]).map_err(
         (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
     )?
+    kinds = command_text("tar", ["-tvf", readable.0]).map_err(
+        (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
+    )?
+    files = admit_archive_listing(archive.0, names, kinds)?
     record(Operation.ArchiveInventory, archive.0, clock)
-    for entry in listing.split("\n"):
-        if entry != "":
-            admit_archive_member(entry)?
-    # 2. The archive is unpacked into the stage.
+    # 2. The archive is unpacked into the stage; `-k` never replaces a file, and the stage must then hold every file.
     clock = begin()
-    run_command("tar", ["-xf", readable.0, "-C", stage.0]).map_err(
+    run_command("tar", ["-xkf", readable.0, "-C", stage.0]).map_err(
         (error) => f"cannot unpack toolchain archive {archive.0} into {stage.0}: {error}",
     )?
+    verify_written(stage, files).map_err((reason) => f"toolchain archive {archive.0}: {reason}")?
     if readable.0 == plain.0:
         remove(plain)?
     record(Operation.ArchiveUnpack, archive.0, clock)

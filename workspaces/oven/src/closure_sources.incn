@@ -177,7 +177,9 @@ def stage_source(
     scratch.mkdir(false, false).map_err((error) => f"{scratch.0}: {error.message()}")?
     root = scratch.joinpath("loaf")
     root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
-    extract_source_archive(archive, root, set_mode)?
+    extract_source_archive(archive, root, set_mode).map_err(
+        (reason) => f"{source.loaf} {source.version}: source archive {source.checksum}: {reason}",
+    )?
     generated_root = root.joinpath(".oven-issued-out")
     if generated_root.exists() or generated_root.is_symlink():
         return Err(f"{source.loaf} {source.version}: source archive occupies its reserved issued OUT_DIR")

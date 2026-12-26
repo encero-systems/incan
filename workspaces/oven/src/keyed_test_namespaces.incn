@@ -13,6 +13,7 @@ and leaves this key equal.
 from rust::incan_loaf_names import artifact_stem
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.primitives.hash import sha256
 from rust::std::fs import remove_dir_all
 from pub::internal_models.namespace_loaf_interfaces import (
@@ -180,7 +181,6 @@ pub def publish_test_namespaces(
 
 def relative(path: str, root: Path) -> str:
     """A path below the project root as the compiler names a module: relative, without a leading separator."""
-    prefix = root.0 + "/"
-    if path.startswith(prefix):
-        return path[len(prefix):]
-    return path
+    match place_below(path, root.0):
+        Some(place) => return place
+        None => return path

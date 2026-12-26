@@ -6,6 +6,7 @@ one test unit and run in one process, so the fixture is set up once for all of t
 from rust::std::rc import Rc
 from rust::std::ops import Deref
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.json import JsonValue
 from compiler_refusals import completed
 from compiler_worker import Completion, TestWorker, open_test_worker, show_compiler_warnings
@@ -284,12 +285,9 @@ def compile_partition(
 
 def relative_name(source: Path, root: Path) -> str:
     """A module's path below the chosen root, as listings and reports name it."""
-    mut prefix = root.0.clone()
-    if not prefix.endswith("/"):
-        prefix += "/"
-    if source.0.startswith(prefix):
-        return source.0[len(prefix):]
-    return source.0
+    match place_below(source.0, root.0):
+        Some(place) => return place
+        None => return source.0
 
 
 pub def batch_groups(found: list[list[TestCase]]) -> list[list[int]]:

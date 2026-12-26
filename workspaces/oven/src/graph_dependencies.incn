@@ -307,6 +307,7 @@ def prepare_project_graph(
             profile,
             toolchain.native_closures,
             support_producers(facets, toolchain, reader)?,
+            reader,
         )?,
         features=features.features,
         default_features=features.default_features,

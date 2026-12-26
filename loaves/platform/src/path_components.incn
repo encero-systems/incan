@@ -4,6 +4,7 @@ and whether one host path lies inside a folder.
 """
 
 from rust::std::env::consts import OS
+from rust::incan_std_primitives::unicode_names import first_nfc_difference
 
 # Characters Windows refuses in a file name, besides the separators and the control characters.
 const UNNAMEABLE: str = "<>\"|?*"
@@ -14,6 +15,8 @@ const VERBATIM_UNC: str = "\\\\?\\UNC\\"
 const DRIVE_LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
 # The characters a file name pattern reads as wildcards.
 const WILDCARDS: str = "*?"
+# The digits that end a Windows short name after its `~`.
+const DIGITS: str = "0123456789"
 # Names Windows gives a device in every folder, whatever the case and whatever extension follows the stem.
 const DEVICE_NAMES: FrozenList[str] = [
     "con",
@@ -76,8 +79,10 @@ pub def portable_path_problem(path: str) -> Option[str]:
     The path is not empty and has no leading `/`, no `\\` and no `:`, so no host reads a root, a drive, a stream or a
     second separator into it. No component is empty, `.` or `..`, holds a character Windows cannot name a file with
     (`<`, `>`, `"`, `|`, `?`, `*` or a control character), ends in a dot or a space (Windows drops those, so `x.`
-    names `x`), or is a device name Windows reserves in every folder (`NUL`, `com1.txt`). The answer is the same on
-    every host.
+    names `x`), is a device name Windows reserves in every folder (`NUL`, `com1.txt`), has the form of a Windows
+    short name (`LONGFI~1.TXT`, which Windows also gives a file with a longer name), or is not in Unicode composed
+    form (NFC: macOS reads the composed and decomposed spellings of `é` as one name). The answer is the same on every
+    host. Two paths that one host reads as one entry are `ArchiveNames`' business.
     """
     return relative_problem(path, "")
 
@@ -119,7 +124,39 @@ def component_problem(component: str, wildcards: str) -> Option[str]:
         return Some(f"has the component `{component}`, which ends in a dot or a space")
     if names_device(component):
         return Some(f"has the component `{component}`, a device name on Windows")
+    if names_short_form(component):
+        return Some(
+            f"has the component `{component}`, which has the form of a Windows short name (`NAME~1`): Windows also "
+            + "gives that name to a file with a longer name, so the two would be one file",
+        )
+    if first_nfc_difference(component) >= 0:
+        return Some(
+            f"has the component `{component}`, which is not in Unicode composed form (NFC): macOS reads its composed "
+            + "and decomposed spellings as one name; rename it to its composed spelling",
+        )
     return None
+
+
+pub def names_short_form(component: str) -> bool:
+    """
+    Whether a component has the form of a Windows short name: the part before its first dot ends in `~` and digits,
+    as `LONGFI~1.TXT` does. Windows gives such a name to a file whose own name is longer, so an entry spelled that way
+    can name another entry.
+    """
+    stem = component.split(".")[0]
+    mut index = len(stem)
+    while index > 0 and stem[index - 1] in DIGITS:
+        index -= 1
+    return index > 0 and index < len(stem) and stem[index - 1] == "~"
+
+
+pub def folded_name(path: str) -> str:
+    """
+    The spelling under which a case-folding host compares `path`: its letters folded by their full Unicode case
+    mapping, upper case first, so `ſ`, `s` and `S` are one, as are `ς` and `σ`. It folds at least what NTFS and macOS
+    fold, so two names that differ here are two entries on every host.
+    """
+    return path.upper().lower()
 
 
 pub def is_portable_relative_path(path: str) -> bool:

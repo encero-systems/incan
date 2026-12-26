@@ -98,6 +98,16 @@ A provider dependency is a `provider`-kind requirement: a target-specific librar
 vision = { provider = "vision-runtime", version = ">=2.0" }
 ```
 
+### Names of a source's files
+
+Every route that writes a source onto disk admits the names of its files the same way on every host, before it writes the first one: a Git dependency's tree, a path dependency's admitted copy, a registry source Loaf, a toolchain archive and a packed toolchain. A name is a relative path whose components are not empty, `.` or `..`, hold none of `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` or a control character, do not end in a dot or a space, and are not a Windows device name such as `NUL`. In addition:
+
+- No component has the form of a Windows short name: the part before its first dot ending in `~` and digits, such as `LONGFI~1.TXT`.
+- Every component is in Unicode composed form (NFC). A decomposed `é` (`e` and a combining accent) is refused; rename the file to its composed spelling. Git and registry sources admit only printable ASCII names.
+- No two entries are one name after letter case is folded, at the whole path or at any folder above it: `Read.txt` and `read.TXT` are refused together, and so are `Lib/a` and `lib/b`.
+
+These rules hold because Windows and macOS read such names as one file: a second entry would replace the first or merge into its folder, and the tree on disk would differ from the tree whose digest was checked. Every file is then created new, and a name the folder already holds is refused with both entries named, never written over.
+
 ## `[build]`
 
 | Field | Type | Contract |

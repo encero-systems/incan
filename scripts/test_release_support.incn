@@ -1096,7 +1096,7 @@ def test_registry_supply_requires_a_compiled_root_for_each_resolved_mode() -> Re
     )]
     target = "aarch64-apple-darwin"
     requirement = RegistryRequest(loaf="crates-io/getrandom", requirement=">=0.3.0, <0.5", features=[])
-    screened = screen_registry(offers, closure, {"crates-io/tempfile@3.27.0": [requirement]}, target)?
+    screened = screen_registry(offers, closure, {"crates-io/tempfile@3.27.0": [requirement]}, target, set())?
     assert len(screened.demands) == 1
     assert len(screened.entries) == 0
     assert qualify_registry_modes(closure, offers, {"old": {"newest"}}, target).is_err()
