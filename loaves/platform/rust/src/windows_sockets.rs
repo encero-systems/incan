@@ -583,6 +583,10 @@ pub fn dial_nonblocking(path: &str) -> io::Result<LocalStream> {
 
 /// Wait on one borrowed socket for input or output. A closed socket, hangup, error or shutdown of either end wakes its
 /// owner.
+///
+/// The bound ends at a tick of the system's clock, about every 16 milliseconds. So a wait can end about that long after
+/// its bound, and one with a bound shorter than a tick can end before it; a caller that needs at least that time
+/// compares the clock itself.
 pub fn wait_socket(stream: &LocalStream, writing: bool, milliseconds: i64) -> io::Result<bool> {
     let socket = number(&stream.0)?;
     let started = Instant::now();
