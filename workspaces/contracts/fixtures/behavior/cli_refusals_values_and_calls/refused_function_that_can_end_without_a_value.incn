@@ -1,0 +1,11 @@
+# behavior: a function declared to return a value whose loop can finish without returning is refused by the checker at the loop, naming the function and its declared type, instead of failing in the build
+# expect-diagnostic: INCAN-T0155
+
+def first_even(values: list[int]) -> int:
+    for value in values:
+        if value % 2 == 0:
+            return value
+
+
+def main() -> None:
+    println(first_even([1, 2, 3]))

@@ -1180,7 +1180,29 @@ const MAP_ENTRY: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
 /// Stable diagnostic identity for the preview lint that names a dict test before an insert or an index.
 pub const MAP_ENTRY_CODE: &str = MAP_ENTRY.code;
 
+const VALUE_BODY_FALLS_THROUGH: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0155",
+    title: "Function can end without a value",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A function declared to return a value has a path that reaches the end of its body without one.",
+    explanation: "A function's result is a `return`, or the expression its body ends with: an expression, an `if` with an `else` whose branches end in values, or a `match` with value arms. A path that ends past an `if` with no `else`, after a `for` or `while` loop, or at a statement that gives no value returns nothing, which the declared type does not allow, an `Option` or `Result` type included. An `if` chain whose `isinstance` tests cover every member of a union, a branch on the literal `true`, `assert false`, and a call that never returns leave no path past them. The diagnostic points at the statement where that path ends.",
+    examples: &[
+        "def first_even(values: list[int]) -> int:\n    for value in values:\n        if value % 2 == 0:\n            return value",
+    ],
+    common_causes: &[
+        "A loop that returns when it finds something, with nothing returned when it finds nothing.",
+        "An `if` that returns, with no `else` and no `return` after it.",
+    ],
+    fixes: &[
+        "Return a value on the path the diagnostic names, such as a default or `None` for an `Option` result.",
+        "Give the final `if` an `else` that ends in a value.",
+    ],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    VALUE_BODY_FALLS_THROUGH,
     MAP_ENTRY,
     ENTRY_ERROR_NOT_REPORTABLE,
     RETIRED_RUST_IMPORT_PATH,

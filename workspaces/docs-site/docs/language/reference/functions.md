@@ -20,6 +20,8 @@ def log(message: str) -> None:
     println(message)
 ```
 
+A function declared to return a value gives it with `return`, or by ending its body with the value: an expression, an `if` with an `else` whose branches end in values, or a `match` with value arms. A path that can reach the end of the body without a value, past an `if` with no `else`, after a `for` or `while` loop, or at a statement that gives no value, is refused (`INCAN-T0155`), an `Option` or `Result` return type included. An `if` on the literal `true`, or on an `isinstance` test of a value already narrowed to the tested type, runs that branch only, so an `if` chain with no `else` whose `isinstance` tests cover every member of a union leaves no path past it. A path that ends in `loop` or `while true` with no `break`, in `assert false`, or in a call that never returns does not reach the end.
+
 ## Function Types
 
 `Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. Use `Callable[() -> R]` for zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
