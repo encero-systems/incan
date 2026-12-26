@@ -424,6 +424,8 @@ impl TypeChecker {
     ///
     /// Inspected Rust binders are authoritative for arity. Written arguments seed those binders before the ordinary
     /// boundary matcher specializes parameters and the return type, including binders that occur only in the result.
+    /// A binder the result names that nothing fixes takes `None` when the call is written as a statement and is
+    /// refused anywhere else.
     pub(in crate::typechecker::check_expr) fn validate_rust_function_call_with_type_arguments(
         &mut self,
         path: &str,
@@ -479,6 +481,19 @@ impl TypeChecker {
         let mut callable_returns =
             self.infer_rust_signature_bindings(sig, path, &inference_parameters, args, &arg_types, expected_return_ty);
         callable_returns.extend(explicit_bindings);
+        if self.errors.len() == errors_before {
+            let return_type = self.native_rust_signature_type(&sig.return_type, path);
+            self.settle_open_rust_result_type_params(
+                path,
+                &sig.type_params,
+                |checker, bindings| {
+                    checker.instantiate_rust_signature_type(&return_type, &inference_parameters, bindings)
+                },
+                &mut callable_returns,
+                args,
+                span,
+            );
+        }
         self.validate_rust_scalar_predicates(sig, &callable_returns, span);
         self.record_inferred_rust_arguments(path, sig, &callable_returns, span);
         let effective_sig = self.specialize_inferred_rust_signature(sig, path, &callable_returns);
@@ -525,6 +540,7 @@ impl TypeChecker {
                 arg_ty,
                 false,
                 instantiated.as_ref(),
+                param.name.as_deref(),
             );
         }
 

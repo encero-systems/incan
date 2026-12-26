@@ -13,6 +13,8 @@ mod closure_captures;
 mod dominance;
 mod held_values;
 pub(in crate::typechecker) use held_values::HeldStore;
+mod lazy_escapes;
+pub(in crate::typechecker) use lazy_escapes::LazyEscape;
 mod mutation;
 mod operations;
 mod validation;
@@ -308,12 +310,20 @@ pub(in crate::typechecker) struct Graph {
     pub(in crate::typechecker) prospective_store_reads: BTreeSet<usize>,
     /// Current-source builtin stores that can transfer a whole local with a checked view.
     pub(in crate::typechecker) builtin_store_reads: BTreeSet<usize>,
+    /// Moves of a plain whole value the program may copy instead (`copied_transfers`): a live loan of the value at
+    /// the move makes it a copy, as a later use of the value's name would.
+    pub(in crate::typechecker) copyable_moves: BTreeSet<usize>,
+    /// Loans that a partial, a closure or a lazy reader holds without a written ownership contract. Only a live loan
+    /// of these, or one taken from them, turns a copyable move into a copy; any other live loan keeps the move.
+    pub(in crate::typechecker) copy_holder_loans: BTreeSet<LoanId>,
     /// Noncopyable source reads that can transfer only if the binding's settled pattern takes the value.
     pub(in crate::typechecker) pattern_reads: BTreeMap<usize, HirSourceSpan>,
     /// Owned locals whose values keep one or more checked source loans alive through their last value use.
     pub dependent_locals: BTreeMap<CanonicalSymbolId, Vec<LoanId>>,
     /// Value stores retain source loans independently of the holder's concrete syntax.
     pub held: BTreeMap<usize, HeldStore>,
+    /// Lazy readers that leave the body by `return` or `yield` while they may still hold loans of its locals.
+    pub lazy_escapes: Vec<LazyEscape>,
     /// Aggregate expression spans whose physical value stores the retained references.
     pub dependent_values: BTreeSet<HirSourceSpan>,
     /// Canonical owned destinations are distinct from local aliases and invocation-bounded argument owners.
@@ -392,9 +402,12 @@ impl Graph {
             place_binding_read_only_indices: BTreeMap::new(),
             prospective_store_reads: BTreeSet::new(),
             builtin_store_reads: BTreeSet::new(),
+            copyable_moves: BTreeSet::new(),
+            copy_holder_loans: BTreeSet::new(),
             pattern_reads: BTreeMap::new(),
             dependent_locals: BTreeMap::new(),
             held: BTreeMap::new(),
+            lazy_escapes: Vec::new(),
             dependent_values: BTreeSet::new(),
             owned_locals: BTreeMap::new(),
             value_uses: BTreeMap::new(),
@@ -421,6 +434,10 @@ pub(in crate::typechecker) enum ConflictKind {
     UnavailableLoan(LoanId),
     /// A holder that outlives the body still holds this loan of storage that does not outlive it.
     Outlives(LoanId),
+    /// A lazy reader leaves the body by `return` or `yield` while it holds this loan of a local, which ends with the
+    /// body. The node is the first direct use of the local after the reader was built, when there is one: without one
+    /// the reader takes the local's storage instead of borrowing it.
+    Escapes(LoanId, Option<usize>),
 }
 
 /// One conflicting operation with its source anchor and dependency origin.
@@ -495,9 +512,10 @@ impl Graph {
         };
         through_alias(conflict.node)
             || match conflict.kind {
-                ConflictKind::ActiveLoan(loan) | ConflictKind::UnavailableLoan(loan) | ConflictKind::Outlives(loan) => {
-                    derived(loan)
-                }
+                ConflictKind::ActiveLoan(loan)
+                | ConflictKind::UnavailableLoan(loan)
+                | ConflictKind::Outlives(loan)
+                | ConflictKind::Escapes(loan, _) => derived(loan),
                 ConflictKind::Moved(origin) => through_alias(origin),
                 ConflictKind::Permission => false,
             }
@@ -572,8 +590,13 @@ fn analyze_validated(
     let (mut live_before, mut live_after) = liveness(graph, validated);
     let (held_before, escaping) = held_values::retain(graph, validated, &mut live_before, &mut live_after);
     let states = incoming_states(graph, &live_before, &live_after, moves);
+    let copies = copied_transfers(graph, validated, &states, &live_before, moves);
+    if !copies.is_empty() {
+        return analyze_validated(&graph.with_copies(&copies), validated, first_place_binding, moves);
+    }
     let dominance = Dominance::build(graph);
     let mut conflicts = escaping.into_iter().collect::<BTreeSet<_>>();
+    conflicts.extend(lazy_escapes::conflicts(graph, validated, &held_before));
     let mut handed_over = BTreeSet::new();
     for (node, incoming) in states.iter().enumerate() {
         let Some(incoming) = incoming else { continue };
@@ -603,6 +626,76 @@ fn analyze_validated(
         handed_over,
         held_before,
     })
+}
+
+/// The copyable moves that a live loan of the moved value turns into copies.
+///
+/// A plain value placed into another value while a partial, a view or a reader that borrows it is still used is
+/// still needed afterward, so the compiler copies it field by field there instead of moving it, as it does when the
+/// value's own name is used again (derives_and_traits.md); the holder goes on reading the original. Only the loans
+/// of a partial, a closure or a lazy reader count (`Graph::copy_holder_loans`): a loan an explicit borrowed local, a
+/// declared view or a `setdefault` entry holds, or one that may write, keeps the move, and its conflict is reported. A
+/// move where no loan of the value is live stays a move.
+fn copied_transfers(
+    graph: &Graph,
+    validated: &Validated,
+    states: &[Option<State>],
+    live_before: &[BTreeSet<LoanId>],
+    moves: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    graph
+        .copyable_moves
+        .iter()
+        .copied()
+        .filter(|node| !moves.contains(node))
+        .filter(|&node| {
+            let (Some(Some(state)), Some(live)) = (states.get(node), live_before.get(node)) else {
+                return false;
+            };
+            let Some(Node {
+                event:
+                    Event::Access {
+                        place,
+                        access: Access::Move,
+                        through: None,
+                    },
+                ..
+            }) = graph.nodes.get(node)
+            else {
+                return false;
+            };
+            let holders = state
+                .loans
+                .intersection(live)
+                .filter(|loan| graph.loans[loan.0].source.overlaps(place))
+                .collect::<Vec<_>>();
+            !holders.is_empty()
+                && holders.iter().all(|&&loan| {
+                    let chain = std::iter::once(loan)
+                        .chain(validated.parents[loan.0].iter().copied())
+                        .collect::<Vec<_>>();
+                    chain.iter().any(|link| graph.copy_holder_loans.contains(link))
+                        && chain.iter().all(|link| {
+                            let held = &graph.loans[link.0];
+                            held.kind == LoanKind::Shared && !held.writable
+                        })
+                })
+        })
+        .collect()
+}
+
+impl Graph {
+    /// This graph with the moves at `copies` read as copies instead.
+    fn with_copies(&self, copies: &BTreeSet<usize>) -> Self {
+        let mut graph = self.clone();
+        for &node in copies {
+            if let Event::Access { access, .. } = &mut graph.nodes[node].event {
+                *access = Access::Read;
+            }
+            graph.copyable_moves.remove(&node);
+        }
+        graph
+    }
 }
 
 /// Validation separates malformed internal facts from source-program conflicts.

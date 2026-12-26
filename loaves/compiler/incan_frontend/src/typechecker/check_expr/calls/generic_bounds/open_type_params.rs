@@ -138,6 +138,82 @@ impl TypeChecker {
         self.errors.push(error);
     }
 
+    /// Settle the type parameters that a call written as a statement leaves open, before any refusal reads them.
+    ///
+    /// A statement discards the call's value, so a type parameter that no parameter names, and that no written type
+    /// argument or argument fixed, takes `None`: `fail_t("bad")` written as a statement, or as an arm of a match
+    /// written as one, is `fail_t[None]("bad")`. A call anywhere else keeps the parameter open for the refusal.
+    pub(in crate::typechecker::check_expr) fn settle_discarded_result_type_params(
+        &self,
+        type_params: &[String],
+        params: &[CallableParam],
+        bindings: &mut HashMap<String, ResolvedType>,
+        span: Span,
+    ) {
+        if self.discarded_value != Some(span) {
+            return;
+        }
+        for type_param in type_params {
+            let named_by_parameter = params
+                .iter()
+                .any(|param| first_open_type_param(&param.ty, std::slice::from_ref(type_param)).is_some());
+            if !named_by_parameter
+                && bindings
+                    .get(type_param)
+                    .is_none_or(|bound| is_open_binding(bound, type_params))
+            {
+                bindings.insert(type_param.clone(), ResolvedType::Unit);
+            }
+        }
+    }
+
+    /// Settle or refuse the type parameters a Rust function call leaves open in its result once its arguments, its
+    /// written type arguments and its expected type have bound what they can.
+    ///
+    /// Written as a statement, the call discards its value and each such parameter takes `None`, as
+    /// [`Self::settle_discarded_result_type_params`] states for a source call. Anywhere else the call is refused
+    /// (`INCAN-T0001`) naming the call and its first open parameter, and the parameter is left unknown so nothing
+    /// after the refusal reads it; lowering never sees an open parameter.
+    pub(in crate::typechecker::check_expr) fn settle_open_rust_result_type_params(
+        &mut self,
+        callee: &str,
+        type_params: &[String],
+        result: impl Fn(&Self, &HashMap<String, ResolvedType>) -> ResolvedType,
+        bindings: &mut HashMap<String, ResolvedType>,
+        args: &[CallArg],
+        span: Span,
+    ) {
+        let discarded = self.discarded_value == Some(span);
+        let mut refused = false;
+        while let Some(open) = first_open_type_param(&result(self, bindings), type_params) {
+            if bindings.contains_key(&open) {
+                break;
+            }
+            if discarded {
+                bindings.insert(open, ResolvedType::Unit);
+                continue;
+            }
+            if !refused {
+                let name = callee.rsplit("::").next().unwrap_or(callee);
+                let slots = type_params
+                    .iter()
+                    .map(|type_param| if bindings.contains_key(type_param) { "_" } else { "..." })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let written_args = written_arguments(args);
+                let hint = format!(
+                    "Write the type argument, as in `{name}[{slots}]({written_args})`, or bind the result to an \
+                     annotated name, as in `{}: ... = {name}({written_args})`",
+                    self.binding_name_of(span).unwrap_or("result"),
+                );
+                self.errors
+                    .push(errors::type_param_not_determined(name, &open, "argument", span).with_hint(hint));
+                refused = true;
+            }
+            bindings.insert(open, ResolvedType::Unknown);
+        }
+    }
+
     /// Return whether the call leaves `type_param` undetermined.
     ///
     /// The call's instantiation must leave the parameter open: no binding, or only one naming a type parameter still

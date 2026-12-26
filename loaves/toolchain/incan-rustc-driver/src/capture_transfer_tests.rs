@@ -23,3 +23,37 @@ fn an_owned_list_capture_is_lent_to_a_list_reference_input() {
         CaptureTransfer::BorrowSharedOwner
     ));
 }
+
+/// An owned set or dict capture is lent to a lifted input that takes it as its collection reference, as a partial
+/// lends a collection preset to a target that borrows it; a reference of another layout is no loan of it.
+#[test]
+fn an_owned_set_or_dict_capture_is_lent_to_its_collection_reference() {
+    let set = PlanType::Set(ListLeaf::Int);
+    assert!(matches!(
+        capture_transfer(false, false, &set, Some(&PlanType::SetRef(ListLeaf::Int))),
+        CaptureTransfer::BorrowSharedOwner
+    ));
+    assert!(matches!(
+        capture_transfer(false, false, &set, Some(&PlanType::SetRef(ListLeaf::Str))),
+        CaptureTransfer::Clone
+    ));
+    let dict = PlanType::Dict(ListLeaf::Str, ListLeaf::Int);
+    assert!(matches!(
+        capture_transfer(
+            false,
+            false,
+            &dict,
+            Some(&PlanType::DictRef(ListLeaf::Str, ListLeaf::Int))
+        ),
+        CaptureTransfer::BorrowSharedOwner
+    ));
+    assert!(matches!(
+        capture_transfer(
+            false,
+            false,
+            &dict,
+            Some(&PlanType::DictRef(ListLeaf::Str, ListLeaf::Str))
+        ),
+        CaptureTransfer::Clone
+    ));
+}

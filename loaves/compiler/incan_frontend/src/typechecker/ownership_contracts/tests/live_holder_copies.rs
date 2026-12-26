@@ -42,6 +42,42 @@ fn refusals(source: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         .collect())
 }
 
+/// The model the partial programs call through.
+const USER: &str = "\n\nmodel User:\n    names: list[str]\n\n    def label(self, width: int, pad: int) -> int:\n        println(self.names)\n        return len(self.names) + width + pad\n";
+
+/// A model a live partial borrows is copied into the list; the partial goes on reading the original. With the
+/// partial's last call before the list, the model moves.
+#[test]
+fn a_value_a_live_partial_borrows_is_copied_into_a_list() -> Result<(), Box<dyn std::error::Error>> {
+    for body in [
+        "def main() -> None:\n    user = User(names=[\"first\", \"second\"])\n    call = partial user.label(pad=0)\n    mut held = [user]\n    held[0].names.append(\"third\")\n    println(call(width=1))\n    println(held[0].names)\n",
+        "def main() -> None:\n    user = User(names=[\"first\", \"second\"])\n    call = partial user.label(pad=0)\n    println(call(width=1))\n    mut held = [user]\n    held[0].names.append(\"third\")\n    println(held[0].names)\n",
+    ] {
+        let source = format!("{body}{USER}");
+        let found = refusals(&source)?;
+        assert!(found.is_empty(), "{source}\n{found:?}\n{}", flow_report(&source));
+    }
+    Ok(())
+}
+
+/// An `Owned` parameter is a written contract the compiler does not repair with a copy: passing the model a live
+/// partial borrows to it is refused, and the message names the partial.
+#[test]
+fn an_owned_parameter_keeps_the_move_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let source = format!(
+        "def main() -> None:\n    user = User(names=[\"first\", \"second\"])\n    call = partial user.label(pad=0)\n    keep(user)\n    println(call(width=1))\n\n\ndef keep(user: Owned[User]) -> None:\n    println(user.names)\n{USER}"
+    );
+    let found = refusals(&source)?;
+    assert!(
+        found
+            .iter()
+            .any(|error| error.contains("INCAN-T0126") && error.contains("while the partial `call` borrows it")),
+        "{source}\n{found:?}\n{}",
+        flow_report(&source)
+    );
+    Ok(())
+}
+
 /// A `setdefault` entry holds its dict exclusively, so the dict is not copied while the entry is used. The refusal
 /// names the entry and the dict and gives both fixes.
 #[test]

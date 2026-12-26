@@ -37,7 +37,7 @@ fn app_symbol(
 }
 
 /// Describe the test's fieldless owner without granting it extra implementation facts.
-fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
+pub(super) fn point(canonical: CanonicalSymbolId) -> NominalDeclaration {
     NominalDeclaration {
         linked_layout_witness: None,
         record_package_identity: None,

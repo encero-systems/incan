@@ -50,6 +50,7 @@ mod callable_defaults;
 pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
+mod partial_uses;
 mod stored_callable_contracts;
 mod stored_callable_threads;
 mod stored_callables;
@@ -149,6 +150,7 @@ pub use transitive_layouts::TransitiveLayout;
 mod type_info;
 pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::MethodReadDecorator;
+pub(crate) use type_info::PresetHold;
 pub(crate) use type_info::SelectedCallableBody;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
@@ -707,6 +709,9 @@ pub struct TypeChecker {
     branch_value_without_destination: Option<Span>,
     /// The match written as a statement that is being checked: its value is discarded, so its arms do not unify.
     discarded_match: Option<Span>,
+    /// The expression written as a statement, or as an arm of a match written as one, that is being checked: its
+    /// value is discarded, so a generic call there takes `None` for a type parameter nothing else fixes.
+    discarded_value: Option<Span>,
     /// The matches that are a value-returning body's trailing value (#2025): their value is the body's result, so
     /// they are not discarded as a match written as a statement is.
     trailing_value_matches: Vec<Span>,

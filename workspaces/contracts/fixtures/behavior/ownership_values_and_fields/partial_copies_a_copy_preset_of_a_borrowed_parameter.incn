@@ -1,0 +1,14 @@
+# behavior: a local partial copies a Copy preset of a borrowed parameter when it is built, so a later change of the place does not reach it
+# expect-stdout:
+#   2 3
+
+def read(value: Borrowed[int]) -> int:
+    """Read an explicitly borrowed input."""
+    return int(value)
+
+
+def main() -> None:
+    mut value = 2
+    held = partial read(value=value)
+    value = 3
+    println(f"{held()} {value}")

@@ -1,0 +1,12 @@
+# behavior: an iterator over a local list cannot be returned when the list is used after the iterator is made
+# expect-diagnostic: INCAN-T0001
+
+def build() -> Iterator[int]:
+    inner = [1, 2]
+    it = inner.iter()
+    println(len(inner))
+    return it
+
+
+def main() -> None:
+    println(build().collect())

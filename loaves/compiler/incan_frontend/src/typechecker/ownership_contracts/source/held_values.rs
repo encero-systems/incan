@@ -700,6 +700,8 @@ impl Builder<'_> {
             // A declared function, static or constant outlives every local; its value holds no local loan.
             Expr::Ident(_) if self.held_declaration(value) => {}
             Expr::Literal(_) | Expr::FString(_) | Expr::Range { .. } => {}
+            // A partial that borrows nothing holds only values of its own; its loans are its local's dependencies.
+            Expr::Partial(partial) if !self.partial_lends(partial) => {}
             // A kind whose stored sources are not followed would otherwise be stored as holding nothing.
             _ => return Err(unknown_held_value(value.span)),
         }

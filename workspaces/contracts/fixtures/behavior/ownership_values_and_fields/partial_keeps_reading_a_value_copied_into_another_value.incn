@@ -1,0 +1,21 @@
+# behavior: a model a live partial borrows is copied when it is put into a list before the partial's last call, so changing the list's copy leaves what the partial reads unchanged; 0.6.0-dev.16 refused the program with INCAN-T0126
+# expect-stdout:
+#   ["first", "second"]
+#   3
+#   ["first", "second", "third"]
+
+model User:
+    names: list[str]
+
+    def label(self, width: int, pad: int) -> int:
+        println(self.names)
+        return len(self.names) + width + pad
+
+
+def main() -> None:
+    user = User(names=["first", "second"])
+    call = partial user.label(pad=0)
+    mut held = [user]
+    held[0].names.append("third")
+    println(call(width=1))
+    println(held[0].names)

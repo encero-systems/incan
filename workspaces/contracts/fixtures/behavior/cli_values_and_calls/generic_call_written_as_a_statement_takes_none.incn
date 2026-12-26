@@ -1,0 +1,26 @@
+# behavior: a generic call written as a statement, alone or as an arm of a match written as one, discards its value, so the type parameter nothing else fixes takes None and the program runs
+# expect-stdout:
+#   checked
+#   checked
+#   done
+
+from rust::incan_std_testing import fail_t
+
+
+def check(outcome: Result[None, str]) -> None:
+    match outcome:
+        Ok(_) => pass
+        Err(error) => fail_t(error)
+    println("checked")
+
+
+def require(flag: bool) -> None:
+    if not flag:
+        fail_t("flag is off")
+    println("checked")
+
+
+def main() -> None:
+    check(Ok(None))
+    require(True)
+    println("done")

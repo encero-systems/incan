@@ -1,0 +1,16 @@
+# behavior: a task cannot take a generator: the generator may read a list that ends before the task runs, so its collected values are passed instead
+# expect-diagnostic: INCAN-T0123
+
+from std.async import spawn
+
+
+async def consume(g: Generator[int]) -> int:
+    return len(g.collect())
+
+
+pub async def main() -> None:
+    outer = [10, 20]
+    mut inner = [1, 2]
+    handle = spawn(consume((x + y for x in outer for y in inner)))
+    inner.append(3)
+    println(await handle)

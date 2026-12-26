@@ -179,3 +179,66 @@ fn a_union_with_an_unhashable_member_is_refused_as_a_key() -> Result<(), Box<dyn
     }
     Ok(())
 }
+
+/// A union a Loaf publishes keeps its owner's carrier as a set element and a dict key: the alias lists only Clone, and
+/// the set and the map hash through the owner's Eq and Hash, which the owner derived from the same members by the same
+/// rule as a local carrier. A published union whose members do not hash is refused by the checker before any plan,
+/// naming the member and the capability it lacks, so rustc never sees it.
+#[test]
+fn a_published_union_is_a_key_exactly_when_its_members_hash() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def keys(first: int | str, second: int | str) -> int:\n    items: set[int | str] = {first, second}\n    mut table: dict[int | str, int] = {}\n    table[first] = 1\n    return len(items) + len(table)\n";
+    let mut module = super::borrowed_plans::body_ir_module(source)?;
+    let union = module
+        .bodies
+        .iter()
+        .flat_map(|body| body.locals.iter().map(|local| &local.ty))
+        .find(|ty| ty.is_union())
+        .cloned()
+        .ok_or("missing union local")?;
+    module
+        .native_union_declarations
+        .push(super::bir::NativeUnionDeclaration {
+            ty: union,
+            rust_item: "incan_std_primitives::features::_descriptors::FeatureValue".into(),
+            members: vec![
+                super::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Int),
+                super::IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Str),
+            ],
+            closure_members: Vec::new(),
+            closure_items: Vec::new(),
+        });
+    let plan = super::borrowed_plans::lower_modules(source, std::slice::from_ref(&module))?;
+    let carrier = plan
+        .enums
+        .iter()
+        .find(|declaration| declaration.source_type == "Union[int, str]")
+        .ok_or("missing union carrier")?;
+    assert!(!carrier.library_item.is_empty());
+    assert_eq!(carrier.derives, vec![derives::as_str(DeriveId::Clone).to_owned()]);
+    let keys = plan
+        .functions
+        .iter()
+        .find(|function| function.name == "keys")
+        .ok_or("missing planned function keys")?;
+    let locals = format!("{:?}", keys.locals);
+    assert!(
+        locals.contains("Set(Enum(") && locals.contains("Dict(Enum("),
+        "{locals}"
+    );
+    for refused in [
+        "def keep(items: set[int | float]) -> int:\n    return len(items)\n",
+        "def keep(table: dict[int | float, int]) -> int:\n    return len(table)\n",
+    ] {
+        let tokens = crate::lexer::lex(refused).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = super::TypeChecker::new();
+        let errors = checker.check_test_program(&program).err().unwrap_or_default();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("its 'Float' does not implement Eq and Hash")),
+            "{refused}: {errors:?}"
+        );
+    }
+    Ok(())
+}

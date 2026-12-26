@@ -55,7 +55,10 @@ pub(super) fn validate_function(
         }
         let parameter_type = scalar(&parameter.ty);
         let native_capture = function.future_callee.is_some() && external_signature_type(&parameter_type);
-        if !source_parameter_type(&parameter_type) && !native_capture {
+        if !source_parameter_type(&parameter_type)
+            && !native_capture
+            && !super::signature_types::lent_list_input(&function.name, &parameter_type)
+        {
             return Err(invalid(
                 function,
                 format!("parameter `{}` has unsupported type {:?}", parameter.name, parameter.ty),

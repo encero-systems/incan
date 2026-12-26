@@ -107,6 +107,7 @@ pub(crate) fn adapter_argument(index: usize, ty: &PlanType, span: &SourceSpan) -
 
 /// Capture the original callable once and build a forwarding frame only when the checked destination changes
 /// its native argument slots. A function pointer is copied, while an existing environment is lent.
+/// A local partial's presets never ask for a frame: its callers do not supply them.
 pub(crate) fn adapt_held(
     builder: &mut Builder,
     destination: &incan_mir_plan_native::Place,
@@ -120,7 +121,11 @@ pub(crate) fn adapt_held(
     else {
         return Ok(false);
     };
-    if !params.iter().any(|parameter| explicit_access(parameter.input_access)) {
+    // A local partial's presets are bound inside it, so only the inputs its callers supply can need an adapter.
+    if !params
+        .iter()
+        .any(|parameter| !parameter.is_partial_preset && explicit_access(parameter.input_access))
+    {
         return Ok(false);
     }
     let Operand::Place(read) = value else { return Ok(false) };
