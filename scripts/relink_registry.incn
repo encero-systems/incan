@@ -1,0 +1,19 @@
+"""The registry supply a relink's homes declare before they build this tree."""
+
+from std.fs import Path
+from registry_checksums import PreparedRegistrySupply, prepare_seed_registry, read_registry_supply
+from release_helpers import host_target
+
+
+pub def declare_tree_registry(toolchain: Path, repo: Path) -> Result[PreparedRegistrySupply, str]:
+    """
+    Give `toolchain` the registry supply the tree at `repo` declares, with the seed's compiled entries that cover it
+    (`prepare_seed_registry`), and return that supply.
+
+    A relink's private provider home, its `--support` home and its candidate each call this before their first build
+    of the tree. Otherwise a Loaf this tree gives a registry dependency the seed did not declare is refused at that
+    build, the driver's. Only that home's toolchain is written; the installed home it was seeded from is only read.
+    """
+    supply = read_registry_supply(repo, repo)?
+    _ = prepare_seed_registry(toolchain, supply.pins, supply.offers, host_target()?)?
+    return Ok(supply)

@@ -1,0 +1,86 @@
+"""Which facet Loaves a batch of changes reaches: the Loaves `--check-rust --since` runs the Rust suites of."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result
+from check_test_support import write
+from rust_facets import changed_facet_loaves, owns_rust_facet
+
+
+def manifest(name: str, facet: bool, dependencies: list[str]) -> str:
+    """A Loaf manifest, with a Rust facet when `facet`, naming each of `dependencies` by path."""
+    mut text = f"[project]\nname = \"{name}\"\n"
+    if facet:
+        text += f"\n[rust]\nname = \"{name}\"\n"
+    if len(dependencies) > 0:
+        text += "\n[dependencies]\n"
+        for dependency in dependencies:
+            text += f"{Path(dependency).name()} = {{ path = \"{dependency}\" }}\n"
+    return text
+
+
+def tree(root: Path) -> Result[list[str], str]:
+    """
+    A checkout of five Loaves: `kernel/syntax` (facet), `compiler/frontend` (facet, depends on syntax),
+    `compiler/models` (no facet, depends on syntax), `compiler/driver` (facet, depends on models), `stdlib/data`
+    (facet, holds a nested test-support Loaf `tests/support/key` with a facet of its own). Returns the
+    checkout-relative manifests.
+    """
+    manifests = {
+        "loaves/kernel/syntax/loaf.toml": manifest("syntax", true, []),
+        "loaves/compiler/frontend/loaf.toml": manifest("frontend", true, ["../../kernel/syntax"]),
+        "loaves/compiler/models/loaf.toml": manifest("models", false, ["../../kernel/syntax"]),
+        "loaves/compiler/driver/loaf.toml": manifest("driver", true, ["../models"]),
+        "loaves/stdlib/data/loaf.toml": manifest("data", true, []),
+        "loaves/stdlib/data/tests/support/key/loaf.toml": manifest("key", true, []),
+    }
+    for path in manifests.keys():
+        write(root, path, manifests[path])?
+    return Ok(sorted([path for path in manifests.keys()]))
+
+
+def test_a_changed_facet_loaf_and_its_dependents_by_path_are_selected() -> Result[None, str]:
+    """A change in syntax reaches frontend directly and driver through models, which has no suite of its own."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    manifests = tree(root)?
+    selected = changed_facet_loaves(root, manifests, ["loaves/kernel/syntax/src/lexer.rs"])?
+    assert selected == ["loaves/compiler/driver", "loaves/compiler/frontend", "loaves/kernel/syntax"], str(selected)
+    return Ok(None)
+
+
+def test_a_change_in_a_loaf_without_a_facet_selects_only_its_dependents() -> Result[None, str]:
+    """models has no Rust facet, so its change runs driver's suite and nothing of its own."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    manifests = tree(root)?
+    selected = changed_facet_loaves(root, manifests, ["loaves/compiler/models/src/records.incn"])?
+    assert selected == ["loaves/compiler/driver"], str(selected)
+    return Ok(None)
+
+
+def test_a_change_in_a_nested_loaf_selects_the_loaf_that_holds_it() -> Result[None, str]:
+    """A nested test-support Loaf's change runs its own suite and that of the Loaf whose tests use it."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    manifests = tree(root)?
+    selected = changed_facet_loaves(root, manifests, ["loaves/stdlib/data/tests/support/key/src/lib.rs"])?
+    assert selected == ["loaves/stdlib/data", "loaves/stdlib/data/tests/support/key"], str(selected)
+    return Ok(None)
+
+
+def test_changes_outside_every_loaf_select_nothing() -> Result[None, str]:
+    """Scripts and documents hold no Rust suite of a Loaf."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    manifests = tree(root)?
+    selected = changed_facet_loaves(root, manifests, ["scripts/relink.incn", "workspaces/docs-site/docs/index.md"])?
+    assert len(selected) == 0, str(selected)
+    return Ok(None)
+
+
+def test_a_facet_is_a_rust_library_or_binary_table() -> None:
+    """The gate's rule: a `[rust]` table or a `[[rust.bin]]` entry, not a commented or a source-only table."""
+    assert owns_rust_facet("[project]\nname = \"a\"\n\n[rust]\nname = \"a\"\n")
+    assert owns_rust_facet("[[rust.bin]]  # a tool\nname = \"t\"\n")
+    assert not owns_rust_facet("# [rust]\n[rust.source]\nroot = \"rust\"\n")

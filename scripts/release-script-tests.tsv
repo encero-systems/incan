@@ -55,6 +55,7 @@ test_relink_support_check.incn	-	-	-	-
 test_relink_support_helper.incn	installed-incan,tool:/usr/bin/env,tool:/bin/sh,tool:cat,tool:chmod,tool:git,tool:mkdir,tool:tar	-	-	-
 test_rewrite_message_plumbing.incn	directory:scripts/fixtures/rewrite_message_plumbing	-	-	-
 test_run_examples.incn	tool:/usr/bin/true,tool:/usr/bin/false,timeout-contract	-	-	-
+test_rust_facets.incn	-	-	-	-
 test_shared_residents.incn	tool:/bin/sh,tool:/bin/kill,tool:/bin/ps,tool:sleep	-	-	-
 test_verify_installation.incn	file:scripts/oven_test_program.incn	rustup-dispatch-sysroot,xcode-link-tools,installed-darwin-dispatcher,tool:/usr/bin/codesign,tool:/usr/bin/sandbox-exec,file:scripts/native/darwin_allocator_dispatch.c	tool:cc,tool:ld	-
 test_verification_bakery_storage.incn	installed-incan	-	-	-
