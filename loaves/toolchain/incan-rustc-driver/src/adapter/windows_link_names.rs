@@ -73,13 +73,14 @@ impl FixedNames {
         let folders: Vec<PathBuf> = std::env::var_os("LIB")
             .map(|folders| std::env::split_paths(&folders).collect())
             .unwrap_or_default();
-        let folders = folders
-            .into_iter()
-            .filter(|folder| folder.is_absolute())
-            .enumerate()
-            .map(|(place, folder)| names.lead(format!("lib{place}"), &folder).unwrap_or(folder))
-            .collect::<Vec<_>>();
-        names.libraries = std::env::join_paths(folders).map_err(io::Error::other)?;
+        let mut libraries = Vec::with_capacity(folders.len());
+        for folder in folders.iter().filter(|folder| !folder.as_os_str().is_empty()) {
+            // The linker runs in another folder than this process, so a relative folder is completed here.
+            let folder = std::path::absolute(folder)?;
+            let name = format!("lib{}", libraries.len());
+            libraries.push(names.lead(name, &folder).unwrap_or(folder));
+        }
+        names.libraries = std::env::join_paths(libraries).map_err(io::Error::other)?;
         renamed.extend(EQUAL_OUTPUT.map(str::to_owned));
         Ok((names, renamed))
     }
@@ -144,7 +145,7 @@ fn split(argument: &str) -> (&str, Option<PathBuf>) {
 mod tests {
     use super::{EQUAL_OUTPUT, FixedNames, split};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     /// What a fallible test returns.
@@ -252,6 +253,93 @@ mod tests {
         let (names, renamed) = FixedNames::new(&given, Path::new("C:\\no such store"))?;
         assert_eq!(renamed[..2], given);
         assert_eq!(fs::read_dir(names.folder.path())?.count(), 0);
+        Ok(())
+    }
+
+    /// Set for the copy of the test program that links, which runs in a folder of its own.
+    const LINKING: &str = "INCAN_TEST_RELATIVE_LIBRARY_FOLDER";
+    /// Where the only copy of the library lies, seen from the folder the link is started in.
+    const VENDOR: &str = "vendor\\lib";
+
+    /// The smallest x86-64 object a program can be linked from: one `ret`, named `entry`. A linker takes an object
+    /// under a library's name as well.
+    fn object() -> Vec<u8> {
+        let mut object = Vec::new();
+        let mut numbers = |numbers: &[u32]| object.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+        // Header: the machine and one section, no time, one symbol at byte 61.
+        numbers(&[0x0001_8664, 0, 61, 1, 0]);
+        // Section `.text`: one byte at byte 60, executable and readable.
+        numbers(&[0x7865_742E, 0x74, 0, 0, 1, 60, 0, 0, 0, 0x6000_0020]);
+        object.push(0xC3);
+        // Symbol: at the start of section 1, a function, external. Then an empty table of long names.
+        object.extend(b"entry\0\0\0\0\0\0\0\x01\0\x20\0\x02\0\x04\0\0\0");
+        object
+    }
+
+    /// The two names of the Rust toolchain's linker, both of which run under fixed names.
+    fn linkers() -> Result<[(PathBuf, &'static [&'static str]); 2], Box<dyn std::error::Error>> {
+        let found = Command::new("rustc").args(["--print", "sysroot"]).output()?;
+        let folder = Path::new(String::from_utf8(found.stdout)?.trim_end())
+            .join("lib\\rustlib")
+            .join(format!("{}-pc-windows-msvc", std::env::consts::ARCH))
+            .join("bin");
+        Ok([
+            (folder.join("rust-lld.exe"), &["-flavor", "link"]),
+            (folder.join("gcc-ld\\lld-link.exe"), &[]),
+        ])
+    }
+
+    /// A relative folder in `LIB` is searched from the folder the link was started in, although the linker runs in
+    /// another: a library that only such a folder holds is found, whichever way the folder is written relative.
+    #[test]
+    fn a_relative_library_folder_is_searched_from_where_the_link_started() -> TestResult {
+        if std::env::var_os(LINKING).is_some() {
+            for (linker, flavor) in linkers()? {
+                let output = std::path::absolute("p.exe")?;
+                let given = [
+                    "/NOLOGO".to_owned(),
+                    "/MACHINE:X64".into(),
+                    "/ENTRY:entry".into(),
+                    "/SUBSYSTEM:CONSOLE".into(),
+                    "only.lib".into(),
+                    format!("/OUT:{}", output.display()),
+                ];
+                let (names, renamed) = FixedNames::new(&given, Path::new("C:\\no such store"))?;
+                let mut link = Command::new(&linker);
+                names.run_in(&mut link, &linker)?;
+                let linked = link.args(flavor).args(renamed).output()?;
+                let said = String::from_utf8_lossy(&linked.stderr);
+                assert!(linked.status.success(), "{}: {said}", linker.display());
+                fs::remove_file(output)?;
+            }
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let start = root.path().join("start");
+        let (vendor, sdk) = (start.join(VENDOR), root.path().join("sdk"));
+        fs::create_dir_all(&vendor)?;
+        fs::create_dir(&sdk)?;
+        fs::write(vendor.join("only.lib"), object())?;
+        let mut without_drive = vendor.components();
+        without_drive.next();
+        for relative in [
+            Path::new(".").join(VENDOR),
+            Path::new("..\\start").join(VENDOR),
+            without_drive.as_path().to_owned(),
+        ] {
+            let copy = Command::new(std::env::current_exe()?)
+                .args([
+                    "a_relative_library_folder_is_searched_from_where_the_link_started",
+                    "--nocapture",
+                ])
+                .current_dir(&start)
+                .env(LINKING, "1")
+                .env("LIB", std::env::join_paths([&relative, Path::new(""), &sdk])?)
+                .output()?;
+            let said = String::from_utf8_lossy(&copy.stderr);
+            assert!(copy.status.success(), "{}: {said}", relative.display());
+            assert!(String::from_utf8_lossy(&copy.stdout).contains("1 passed"));
+        }
         Ok(())
     }
 }
