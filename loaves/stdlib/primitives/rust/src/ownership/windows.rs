@@ -1,7 +1,7 @@
 //! Owners and access lists on Windows, through the unsafe OS interface forbidden by RFC 005.
 //!
 //! Security identifiers and access lists are handled as the texts Windows defines for them, so no list is built or
-//! walked in memory here.
+//! walked in memory here; only [`changers`] reads a list entry by entry.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -17,6 +17,14 @@ const TOKEN_USER: u32 = 1;
 const TOKEN_OWNER: u32 = 4;
 /// `SE_FILE_OBJECT`: names are files and folders.
 const FILE_OBJECT: u32 = 1;
+
+mod changers;
+mod takeover;
+
+pub use changers::private_command;
+pub(super) use changers::{others_who_may_change, others_who_may_replace};
+pub use takeover::{take_over_from, would_take_over_from};
+
 /// `OWNER_SECURITY_INFORMATION`.
 const OWNER: u32 = 0x1;
 /// `DACL_SECURITY_INFORMATION`.
@@ -318,15 +326,32 @@ pub(super) fn path_owner(path: &str) -> io::Result<String> {
 /// The entry's status and owner, both read from one handle of the entry itself: a reparse point such as a link or a
 /// socket file is opened, never followed.
 pub(super) fn entry_status(path: &str) -> io::Result<super::EntryStatus> {
+    status_and_owner(&open_entry(path)?)
+}
+
+/// Observe the entry at `path`, a full path without links, as [`super::entry_status`] does, and tell where it lies when
+/// that is another place, all through one open handle. A folder that took the place of a level of `path`, as a junction
+/// can, shows there: the entry then lies in the folder the junction leads to.
+pub fn entry_and_place(path: &str) -> io::Result<(super::EntryStatus, Option<std::path::PathBuf>)> {
+    let entry = open_entry(path)?;
+    Ok((status_and_owner(&entry)?, takeover::another_place(&entry, path)?))
+}
+
+/// Open the entry at `path` itself, not what it leads to, to read its status and its owner.
+fn open_entry(path: &str) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let entry = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .access_mode(READ_CONTROL | READ_ATTRIBUTES)
         .share_mode(SHARED)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
-        .open(path)?;
-    let status = crate::file_status::FileStatus::of_file(&entry)?;
-    let owner = identifier(owner_in(&owner_security(&entry)?)?)?;
+        .open(path)
+}
+
+/// The status and the owner of an open entry.
+fn status_and_owner(entry: &File) -> io::Result<super::EntryStatus> {
+    let status = crate::file_status::FileStatus::of_file(entry)?;
+    let owner = identifier(owner_in(&owner_security(entry)?)?)?;
     Ok(super::EntryStatus { status, owner })
 }
 

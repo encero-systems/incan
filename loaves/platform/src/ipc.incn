@@ -23,6 +23,7 @@ from rust::incan_platform_clock import (
     dial_nonblocking,
     entry_status,
     finish_stream,
+    folder_identity as host_folder_identity,
     inherited_stream,
     is_socket as host_is_socket,
     listener_descriptor,
@@ -717,7 +718,18 @@ pub def require_own_folder(folder: str, role: str) -> Result[None, str]:
     """
     Refuse `folder` unless the user this process runs as owns it or it does not exist yet, with the cause and the
     remedy. `role` names it to the developer: `home`, `bakery`, `store`, or any other folder in them. A home, a bakery
-    and every folder in them are used by the user who owns them.
+    and every folder in them are used by the user who owns them. The folders that hold it must belong to that user or
+    to the system and let nobody else replace what they hold; a home, bakery or store that anyone else may change is
+    refused.
+    """
+    _ = own_folder_identity(folder, role)?
+    return Ok(None)
+
+
+pub def own_folder_identity(folder: str, role: str) -> Result[str, str]:
+    """
+    `require_own_folder`, with the identity of the folder it judged, read in the same observation as its owner; empty
+    when it does not exist yet. A caller that keeps it compares it with `folder_identity` at its next resolution.
     """
     return host_require_own_folder(folder, role)
 
@@ -725,22 +737,35 @@ pub def require_own_folder(folder: str, role: str) -> Result[None, str]:
 pub def make_own_folder(folder: str, role: str) -> Result[None, str]:
     """
     Create `folder` and its missing parents as the own folders of the user this process runs as, one checked level at
-    a time: a level that someone else put in its place is refused with `require_own_folder`'s text and nothing is
-    created below it, a new level is private from its creation, and an existing `folder` must pass
-    `require_own_folder`. On Windows each level this call created is taken over by the account, so a machine whose
-    every process is elevated can use what Oven made.
+    a time: the folders that would hold it are judged first, a level that someone else put in its place is refused
+    with `require_own_folder`'s text and nothing is created below it, a new level is private from its creation, and an
+    existing `folder` must pass `require_own_folder`. On Windows each level is created as the account's own, with an
+    access list for it alone, also when the process runs elevated; a volume that keeps no access lists is refused.
     """
+    _ = made_folder_identity(folder, role)?
+    return Ok(None)
+
+
+pub def made_folder_identity(folder: str, role: str) -> Result[str, str]:
+    """`make_own_folder`, with the identity of the folder it made or judged, read as `own_folder_identity` reads it."""
     return host_make_own_folder(folder, role)
+
+
+pub def folder_identity(folder: str) -> Result[str, str]:
+    """The identity of the folder at `folder`, following a link; empty when nothing is there."""
+    return host_folder_identity(folder)
 
 
 pub def make_folder_as(folder: str, role: str, running: Owner) -> Result[None, str]:
     """`make_own_folder` for the user `running`: a test names a user that owns none of its folders."""
-    return host_make_folder_as(folder, role, running.0)
+    _ = host_make_folder_as(folder, role, running.0)?
+    return Ok(None)
 
 
 pub def own_folder(folder: str, role: str, running: Owner) -> Result[None, str]:
     """`require_own_folder` for the user `running`: a test names a user that owns none of its folders."""
-    return host_own_folder(folder, role, running.0)
+    _ = host_own_folder(folder, role, running.0)?
+    return Ok(None)
 
 
 pub def restrict_to_owner(path: str) -> Result[None, str]:

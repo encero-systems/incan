@@ -7,7 +7,7 @@ from driver_command import driver_command
 from rust_macro_compiler import capture_rust_compiler
 from rust_target import decoded
 from files import make_directory, read
-from home import home
+from home import written_home
 from graph_exports import exported
 from invocation_identity import invocation_facts
 from observation import PassReads
@@ -151,6 +151,6 @@ pub def finish_evidence(project: Path, directory: Path) -> Result[None, str]:
 
 def observations_directory(project: Path) -> Result[Path, str]:
     """Keep physical freshness hints outside immutable graph records and their portable dependency evidence."""
-    directory = home()?.joinpath("cache/codegraph-input-observations").joinpath(fingerprint([project.0])?)
+    directory = written_home()?.joinpath("cache/codegraph-input-observations").joinpath(fingerprint([project.0])?)
     make_directory(directory)?
     return Ok(directory)

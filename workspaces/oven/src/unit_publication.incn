@@ -10,7 +10,7 @@ from observation import Observation, file_digest, matches_recorded_digest, obser
 from publication import publish, publish_binary
 from pub::internal_models_bindings.unit_admission import encode_unit_admission, decode_unit_admission
 from pub::internal_models.library_fact_archive import published_archive_semantic_facts
-from home_paths import home, located
+from home_paths import home, located, written_home
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
@@ -421,6 +421,7 @@ def available_record(path: Path) -> Result[Path, str]:
 def write_imported(path: Path, proof: PayloadAdmission) -> Result[None, str]:
     """Publish the transported producer's admission in the current home's cache."""
     destination = imported_record(path)?
+    _ = written_home()?
     destination.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     return publish_binary(destination, encode_unit_admission(path.0, proof)?)
 

@@ -1,0 +1,63 @@
+"""A link reuses the previous link's objects from a request folder that is the user's alone, wherever the project is."""
+
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.ipc import Owner, only_owner_reaches, process_owner
+from rust::incan_std_primitives::filesystem import set_file_mode
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.testing import platform, skipif
+from files import read
+from link_reuse import admit_previous_link
+from resident_endpoints import prepare_directory
+from scratch import scratch_directory
+
+
+def request_folder(parent: Path) -> Result[TemporaryDirectory, str]:
+    """A request folder as a build makes it, in the project's own `target`."""
+    units = parent.joinpath("project").joinpath("target").joinpath("incan").joinpath("units")
+    io_result(units.mkdir(true, true))?
+    return io_result(TemporaryDirectory.try_new_with("plan-admission-", "", Some(units)))
+
+
+@skipif(platform() == "windows", "the folder that holds the project is opened to others with a Unix mode")
+pub def test_a_project_below_a_folder_others_can_change_keeps_its_link_reuse() -> Result[None, str]:
+    """
+    A project in a folder everyone may change still reuses its previous link's objects: the folders above its own
+    are not judged as a home's are, and its request folder is made the user's alone. The routine that judges a home's
+    folders refuses the same folder, which is what cost such a project its reuse on every build.
+    """
+    scratch = scratch_directory()?
+    shared = scratch.path().joinpath("shared")
+    io_result(shared.mkdir(true, true))?
+    set_file_mode(shared.0, 511).map_err((error) => str(error))?
+    request = request_folder(shared)?
+    folder = request.path()
+    match prepare_directory(folder.0):
+        Ok(_) => return Err("a home's rule took a folder below one that everyone may change")
+        Err(_) => pass
+    assert admit_previous_link(folder.0, process_owner()?, None)?, "a project's own request folder was refused"
+    assert only_owner_reaches(folder.0)?, "the request folder was left open"
+    set_file_mode(shared.0, 448).map_err((error) => str(error))?
+    return Ok(None)
+
+
+pub def test_a_request_folder_of_another_user_is_refused_with_one_line() -> Result[None, str]:
+    """
+    A request folder another user owns is never used: the link goes on without the previous link's objects and the
+    request's console gets one line that says so and why. A retry, which passes no console, says nothing.
+    """
+    scratch = scratch_directory()?
+    request = request_folder(scratch.path())?
+    folder = request.path()
+    mine = process_owner()?
+    other = Owner(f"{mine.0}-other")
+    console = scratch.path().joinpath("console").0
+    assert not admit_previous_link(folder.0, other, Some(console))?, "a folder of another user was used"
+    cause = f"{folder.0} belongs to the user {mine.0}, not to {other.0}"
+    expected = f"warning: this link does not reuse the previous link's objects: {cause}\n"
+    said = read(Path(f"{console}.err"))?
+    assert said == expected, said
+    assert not admit_previous_link(folder.0, other, None)?, "a retry used a folder of another user"
+    assert read(Path(f"{console}.err"))? == expected, "a retry spoke again"
+    assert admit_previous_link(folder.0, mine, Some(console))?, "the user's own request folder was refused"
+    return Ok(None)
