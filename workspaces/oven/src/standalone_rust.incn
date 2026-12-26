@@ -34,6 +34,15 @@ pub def standalone_crates(
     toolchain: Toolchain,
     asked: Option[UnitDescription] = None,
 ) -> Result[list[NativeCrate], str]:
+    """The exact registry artifacts a standalone unit's Rust imports bind (see `standalone_selection`)."""
+    return Ok(standalone_selection(described, toolchain, asked)?.0)
+
+
+pub def standalone_selection(
+    described: UnitDescription,
+    toolchain: Toolchain,
+    asked: Option[UnitDescription] = None,
+) -> Result[tuple[list[NativeCrate], RegistryUnits], str]:
     """
     Resolve standalone Rust imports that need compiled registry units. The linked description already binds the
     installation's own support crates. The toolchain's search index covers the registry's transitive dependencies.
@@ -42,7 +51,7 @@ pub def standalone_crates(
        description it will key the unit by, else of `described`.
     2. Merge each crate's version and feature requests, using standard package defaults or the installed binding
        when the source has no version requirement.
-    3. Bind one exact registry artifact per crate.
+    3. Bind one exact registry artifact per crate, and keep the selected graph those artifacts link.
     """
     # 1. Parsing, including local module discovery, belongs to the compiler.
     mut parsed = described.clone()
@@ -52,7 +61,7 @@ pub def standalone_crates(
     # 2. A crate has one version requirement and the union of its requested features.
     selections = merged_requests(requests, toolchain.externs)?
     if len(selections) == 0:
-        return Ok([])
+        return Ok(([], RegistryUnits(units=[], search=[])))
     # 3. The ordinary registry resolver selects exact artifacts and refuses missing or ambiguous units.
     available = bind_published(
         read_registry_units(Path(toolchain.registry_units), described.project_root, described.manifests)?,
@@ -70,7 +79,7 @@ pub def standalone_crates(
     for name in sorted([name for name in selections.keys()]):
         artifact = registry.artifact_for(selections[name], "target")?
         externs.append(NativeCrate(name=name, path=artifact))
-    return Ok(externs)
+    return Ok((externs, registry))
 
 
 pub def bind_published(

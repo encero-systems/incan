@@ -22,6 +22,7 @@ from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
 from store_path_conversion import payload_intact, payload_path
+from rust_library_item_paths import graph_fact_set_file
 from unit_publication import record_path, record_verified_payload, source_origins, verified_payload
 from view_lock import read_view_lock, write_view_lock
 
@@ -346,7 +347,7 @@ def test_dependency_input(file: FactFile) -> bool:
     return not file.program and (
         file.path.endswith(".rlib")
         or file.path.endswith(".incngraph")
-        or file.path.endswith(".incngraph.rustabi")
+        or graph_fact_set_file(file.path)
         or file.path.endswith(".incnchecked")
     )
 

@@ -5,6 +5,7 @@ use super::{
     BTreeMap, BTreeSet, DefId, DefKind, HashMap, HashSet, MacroKinds, RustItemKind, RustItemMetadata, RustMacroForm,
     RustMacroInfo, RustTypeInfo, RustVisibility, Ty, TyCtxt, describe, inherent_methods, note_named, trait_impls, ty,
 };
+use incan_frontend::rust_abi_cache::RustForward;
 use rustc_hir::{attrs::CrateType, find_attr};
 use rustc_middle::metadata::ModChild;
 use rustc_span::hygiene::MacroKind;
@@ -143,24 +144,32 @@ pub(super) fn describe_paths(
         pending.into_iter().map(|(_, def)| def).collect(),
         &mut thread_safety_roots,
         definitions,
+        false,
     );
-    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
+    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts, false);
     facts
 }
 
 /// Retain dependency-only types and traits to a fixed point without making private paths source-visible. Public
 /// foreign ADTs remain the responsibility of their own crate cache; only unnameable type dependencies expand here.
+/// A crate's own set (`leaves_foreign`) describes no other crate's item: the defining crate's set, or the toolchain's
+/// for `core`, `std` and `alloc`, describes it under the same path. The one exception is a foreign trait this crate
+/// implements for a type it does not define: that impl is listed only on the trait, so the trait row stays.
 pub(super) fn close_api_dependencies(
     tcx: TyCtxt<'_>,
     facts: &mut BTreeMap<String, RustItemMetadata>,
     mut pending: HashSet<DefId>,
     thread_safety_roots: &mut HashSet<DefId>,
     definitions: &mut BTreeMap<String, DefId>,
+    leaves_foreign: bool,
 ) {
     let mut visited = HashSet::new();
     while let Some(def) = pending.iter().next().copied() {
         pending.remove(&def);
         if !visited.insert(def) || !has_selected_native_crate(tcx, def) {
+            continue;
+        }
+        if leaves_foreign && !def.is_local() && !implements_for_a_foreign_type(tcx, def) {
             continue;
         }
         let path = visible_path(tcx, def);
@@ -185,6 +194,58 @@ pub(super) fn close_api_dependencies(
         definitions.insert(path.clone(), def);
         facts.insert(path, metadata);
     }
+}
+
+/// Whether this crate implements the foreign trait `def` for a type it does not define, such as
+/// `impl From<Local> for Vec<Local>`. No type of this crate lists such an impl, so the trait row carries it.
+fn implements_for_a_foreign_type(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    tcx.def_kind(def) == DefKind::Trait
+        && tcx
+            .trait_impls_of(def)
+            .blanket_impls()
+            .iter()
+            .chain(tcx.trait_impls_of(def).non_blanket_impls().values().flatten())
+            .any(|implementation| {
+                implementation.is_local()
+                    && !tcx
+                        .type_of(*implementation)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .ty_adt_def()
+                        .is_some_and(|owner| owner.did().is_local())
+            })
+}
+
+/// The defining library's path of a public item another crate defines, when that library's own fact set describes it:
+/// a declaration with a library key. Modules, macros and constructors stay described where they are reached. A type's
+/// associated constant is held under its type's path, so its target is the owner type's path and the member's name.
+fn foreign_forward(tcx: TyCtxt<'_>, def: DefId) -> Option<RustForward> {
+    if def.is_local() || matches!(native_item_kind(tcx, def), DefKind::Macro(_)) {
+        return None;
+    }
+    let definition = super::declarations::definition_key(tcx, def)?;
+    let path = match tcx.def_kind(def) {
+        DefKind::AssocConst { .. } => {
+            let owner = tcx
+                .type_of(tcx.parent(def))
+                .instantiate_identity()
+                .skip_normalization()
+                .ty_adt_def()?
+                .did();
+            format!("{}::{}", visible_path(tcx, owner), tcx.item_name(def))
+        }
+        _ => visible_path(tcx, def),
+    };
+    // A pointer's row is exported by the library its path starts with, so a path names a library.
+    if !path.contains("::") {
+        return None;
+    }
+    let crate_id = format!("{:016x}", tcx.stable_crate_id(def.krate).as_u64());
+    Some(RustForward {
+        path,
+        crate_id,
+        definition,
+    })
 }
 
 /// A visibility fence proves source inaccessibility without admitting a module's children or an item's API.
@@ -291,7 +352,7 @@ pub(super) fn describe_crates(
     let includes_standard = crates
         .iter()
         .any(|name| matches!(name.as_str(), "std" | "core" | "alloc"));
-    describe_crate_items(tcx, entries, includes_standard, definitions, layouts)
+    describe_crate_items(tcx, entries, includes_standard, None, definitions, layouts)
 }
 
 /// Describe each selected path of a crate's public tree and close its native layout inputs.
@@ -299,6 +360,7 @@ pub(super) fn describe_crate_items(
     tcx: TyCtxt<'_>,
     entries: impl IntoIterator<Item = (String, DefId)>,
     includes_standard: bool,
+    mut forwards: Option<&mut BTreeMap<String, RustForward>>,
     definitions: &mut BTreeMap<String, DefId>,
     layouts: &mut HashMap<DefId, Vec<super::thread_safety::StoredField>>,
 ) -> BTreeMap<String, RustItemMetadata> {
@@ -309,6 +371,12 @@ pub(super) fn describe_crate_items(
     for (path, def) in entries {
         if resolve(tcx, &path, false).is_none() {
             facts.insert(path.clone(), visibility_fence(&path));
+            continue;
+        }
+        if let Some(forwards) = forwards.as_deref_mut()
+            && let Some(forward) = foreign_forward(tcx, def)
+        {
+            forwards.insert(path, forward);
             continue;
         }
         let template = described
@@ -364,8 +432,23 @@ pub(super) fn describe_crate_items(
         );
     }
     let mut thread_safety_roots = described.into_keys().collect();
-    close_api_dependencies(tcx, &mut facts, named, &mut thread_safety_roots, definitions);
-    super::thread_safety::retain(tcx, &mut facts, thread_safety_roots, definitions, layouts);
+    let leaves_foreign = forwards.is_some();
+    close_api_dependencies(
+        tcx,
+        &mut facts,
+        named,
+        &mut thread_safety_roots,
+        definitions,
+        leaves_foreign,
+    );
+    super::thread_safety::retain(
+        tcx,
+        &mut facts,
+        thread_safety_roots,
+        definitions,
+        layouts,
+        leaves_foreign,
+    );
     facts
 }
 

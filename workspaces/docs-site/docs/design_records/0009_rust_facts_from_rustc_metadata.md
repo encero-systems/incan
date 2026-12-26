@@ -26,14 +26,14 @@ The checker needs Rust facts for `rust::` imports: types, generics, methods, fie
 
 1. **One extractor owns Rust facts.** The native driver derives them from the exact linked rustc metadata. Missing or conflicting native inputs are refused; a source spelling or hand-maintained table is not an alternative authority.
 2. **Checking reads selected record sets, shipped sets first.** The toolchain's `std`, `core`, and `alloc` records and the records a Loaf ships beside its compiled units are frozen inputs. For a query no shipped set covers, Oven admits a bounded declaration set produced by the same extractor against the selected native closure. Bounded results do not claim complete-crate coverage or grant access to private paths.
-3. **Storage preserves meaning and supports selective reads.** The cache has a versioned, indexed encoding and retains the structural facts checking requires. The compiler frontend owns the codec so its dependencies do not enter compiled applications. Layout changes require cache regeneration.
+3. **Storage preserves meaning and supports selective reads.** Rust facts have one stored form, a library publication of Crumb declaration records, and one reader; a re-export points to its definition in the set of the library that defines it. The form is versioned by layout and retains the structural facts checking requires. The compiler frontend owns the codec so its dependencies do not enter compiled applications. Layout changes require the sets to be written again.
 4. **Editor clients share the same facts.** The compiler reads the supplied Rust records through the same reader for builds, checks, and editor requests. Reuse is tied to the selected native inputs. An unreadable selected record is a diagnostic naming the record.
 
 ## Consequences
 
 - Checking `rust::` imports needs neither rust-analyzer nor Cargo. Every fact matches the crate rustc links.
 - Indexed record sets decode only the items the request reads, and Oven reuses an admitted extraction while its inputs match.
-- Registry Loaves gain an ABI cache asset beside each compiled unit. loaves.pub's existing `[[rust.facts]]` remain build facts (cfg and features).
+- Registry Loaves carry their Rust facts in their own compiler records, beside each compiled unit. loaves.pub's existing `[[rust.facts]]` remain build facts (cfg and features).
 
 ## Non-goals
 
@@ -46,7 +46,7 @@ The checker needs Rust facts for `rust::` imports: types, generics, methods, fie
 
 ## Revisit condition
 
-Revisit when the cache layout changes or checking needs additional facts; readers refuse other layout versions, requiring cache regeneration.
+Revisit when the layout changes or checking needs additional facts; a toolchain reads only sets of its own layout.
 
 ## Provenance
 

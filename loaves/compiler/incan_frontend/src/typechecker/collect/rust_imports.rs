@@ -338,8 +338,7 @@ mod tests {
         displayed: Option<&str>,
     ) -> Result<RustItemInfo, Box<dyn std::error::Error>> {
         use crate::rust_abi_cache::{
-            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, RustAbiCache,
-            encode_selected_rust_abi_entries,
+            LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
         };
         let item = |path: &str, displayed: Option<&str>| RustItemMetadata {
             canonical_path: path.into(),
@@ -369,9 +368,13 @@ mod tests {
         };
         let items = [(definition, item(definition, None)), (alias, item(alias, displayed))];
         let declarations = BTreeMap::from([(definition.to_owned(), declared), (alias.to_owned(), exported)]);
-        let bytes = encode_selected_rust_abi_entries(items.iter().map(|(path, item)| (*path, item)), &declarations)?;
+        let facts = NativeFacts {
+            items: items.into_iter().map(|(path, item)| (path.to_owned(), item)).collect(),
+            declarations,
+            ..NativeFacts::new()
+        };
         let mut loaves = LoafIndex::default();
-        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::decode_owned(bytes)?));
+        loaves.add_rust_abi_cache(Arc::new(RustAbiCache::from_facts("native", &facts)?));
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));
         let metadata = checker.rust_item_metadata_for_path(alias);
@@ -417,7 +420,7 @@ mod tests {
     fn a_renamed_export_this_unit_selects_keeps_its_spelling() -> Result<(), Box<dyn std::error::Error>> {
         use crate::rust_abi_cache::{
             LibraryDeclarationKey, LibraryDeclarationKind, NativeDeclaration, NativeFacts, RustAbiCache,
-            RustPublicRoot, RustTypeIdentity, encode_native_facts,
+            RustPublicRoot, RustTypeIdentity,
         };
         let definition = "native::sync::Gate";
         let alias = "native::sync::RawGate";
@@ -466,10 +469,7 @@ mod tests {
         );
         let mut loaves = LoafIndex::default();
         let requested = BTreeSet::from([definition.to_owned(), alias.to_owned()]);
-        loaves.add_rust_fact_cache(
-            &requested,
-            Arc::new(RustAbiCache::decode_owned(encode_native_facts(&facts)?)?),
-        );
+        loaves.add_rust_fact_cache(&requested, Arc::new(RustAbiCache::from_facts("native", &facts)?));
         loaves.bind_rust_crates([("native", std::path::Path::new("libnative.rlib"))]);
         let mut checker = TypeChecker::new();
         checker.set_loaves(Arc::new(loaves));

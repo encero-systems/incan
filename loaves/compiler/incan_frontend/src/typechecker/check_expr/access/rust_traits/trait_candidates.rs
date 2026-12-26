@@ -2,8 +2,8 @@
 
 use super::{
     Arc, HashMap, IdentKind, ResolvedType, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
-    RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
-    numerics,
+    RustPathMethodCall, RustTraitAssoc, RustTraitInfo, RustTypeInfo, TraitCandidate, TypeChecker,
+    contextual_integer_literal_fits, numerics,
 };
 use crate::symbols::render_rust_signature_argument;
 use incan_lang::lang::traits::TraitId;
@@ -226,12 +226,7 @@ impl TypeChecker {
         let RustItemKind::Trait(trait_info) = &metadata.kind else {
             return None;
         };
-        if !trait_info.is_in_prelude
-            && !self.type_info.rust.trait_imports.values().any(|import| {
-                import.trait_path == implementation.path
-                    || import.definition_path.as_deref() == Some(implementation.path.as_str())
-            })
-        {
+        if !self.rust_trait_in_scope(trait_info, &implementation.path) {
             return None;
         }
         let original = trait_info.items.iter().find_map(|item| match item {
@@ -244,6 +239,93 @@ impl TypeChecker {
         let scoped = Self::disjoint_rust_method_binders(original, implementation, &trait_info.type_params);
         let original = scoped.unwrap_or_else(|| original.clone());
         Some((Arc::clone(&metadata), original))
+    }
+
+    /// Whether the program can name the trait at `path` for a method call: it is in the prelude or imported.
+    fn rust_trait_in_scope(&self, trait_info: &RustTraitInfo, path: &str) -> bool {
+        trait_info.is_in_prelude
+            || self
+                .type_info
+                .rust
+                .trait_imports
+                .values()
+                .any(|import| import.trait_path == path || import.definition_path.as_deref() == Some(path))
+    }
+
+    /// The traits the receiver's own facts implement that declare `method` but are out of scope, by canonical path,
+    /// each with whether its crate exports it at that path. Selection admits no method of such a trait, so a
+    /// refusal names the import that would admit an exported one.
+    pub(in crate::typechecker::check_expr::access) fn unimported_rust_traits_supplying(
+        &self,
+        info: &RustTypeInfo,
+        method: &str,
+    ) -> Vec<(String, bool)> {
+        let mut traits = Vec::new();
+        for implementation in &info.implemented_traits {
+            let Some(metadata) = self.rust_item_metadata_for_path(&implementation.path) else {
+                continue;
+            };
+            let RustItemKind::Trait(trait_info) = &metadata.kind else {
+                continue;
+            };
+            let declares = trait_info
+                .items
+                .iter()
+                .any(|item| matches!(item, RustTraitAssoc::Function { name, .. } if name == method));
+            if declares
+                && !self.rust_trait_in_scope(trait_info, &implementation.path)
+                && !traits.iter().any(|(path, _)| *path == metadata.canonical_path)
+            {
+                let exported = metadata.visibility == incan_lang::interop::RustVisibility::Public;
+                traits.push((metadata.canonical_path.clone(), exported));
+            }
+        }
+        traits
+    }
+
+    /// Refuse a method only an unimported trait supplies, naming each such trait and the import that admits it. A trait
+    /// its crate does not export has no import to suggest: the refusal says so rather than name a path that no import
+    /// can reach.
+    pub(in crate::typechecker::check_expr::access) fn refuse_unimported_rust_trait_method(
+        &mut self,
+        rust_path: &str,
+        method: &str,
+        traits: &[(String, bool)],
+        span: crate::ast::Span,
+    ) -> ResolvedType {
+        let imports = traits
+            .iter()
+            .filter(|(_, exported)| *exported)
+            .map(|(path, _)| match path.rsplit_once("::") {
+                Some((module, name)) => format!("`from rust::{module} import {name}`"),
+                None => format!("`import rust::{path}`"),
+            })
+            .collect::<Vec<_>>();
+        let supplied = match traits {
+            [(only, _)] => format!("the Rust trait `{only}`"),
+            _ => format!(
+                "the Rust traits {}",
+                traits
+                    .iter()
+                    .map(|(path, _)| format!("`{path}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let fix = match imports.as_slice() {
+            [] if traits.len() == 1 => "its crate does not export it, so no import admits the method".to_owned(),
+            [] => "their crates do not export them, so no import admits the method".to_owned(),
+            [only] => format!("add {only}"),
+            _ => format!("add the one you mean: {}", imports.join(" or ")),
+        };
+        self.errors.push(crate::diagnostics::CompileError::type_error(
+            format!(
+                "Rust method `rust::{}::{method}` comes from {supplied}, which is not imported; {fix}",
+                self.diagnostic_rust_syntax(rust_path),
+            ),
+            span,
+        ));
+        ResolvedType::Unknown
     }
 
     /// The Rust spelling of a trait candidate's Self owner; an owned string keeps the call's written owner path.

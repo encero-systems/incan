@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     EXECUTABLE_REPRESENTATION_EXTENSION, LoafIndexError, LoafNativeClosure, NativeAnchors, compiler_record_set,
-    manifest_input, retained,
+    retained,
 };
 use crate::library_manifest::{LibraryManifest, NATIVE_RECORD_REVISION};
-use crate::rust_abi_cache::{RustAbiCache, ShippedRustAbiCache};
+use crate::rust_abi_cache::RustAbiCache;
 
 /// The extension of a Loaf's library manifest, `<name>.incnlib`.
 pub const LIBRARY_MANIFEST_EXTENSION: &str = "incnlib";
@@ -49,10 +49,8 @@ pub struct LoafArtifact {
     pub dir: PathBuf,
     /// The library manifest: public exports, vocabulary, soft keywords, contract metadata and Rust ABI.
     pub manifest: Arc<LibraryManifest>,
-    /// Manifest-authenticated native facts decoded lazily from the Loaf's indexed ABI asset.
+    /// The Loaf's Rust facet: its publication, read at the revision its manifest names.
     pub(super) rust_abi_cache: Option<Arc<RustAbiCache>>,
-    /// Paths from a version-10 cache index that the candidate must re-extract without decoding old records.
-    pub(super) stale_rust_paths: BTreeSet<String>,
 }
 
 impl LoafArtifact {
@@ -93,63 +91,50 @@ impl LoafArtifact {
             digest,
             feature_projection: BTreeSet::new(),
         };
-        let (rust_abi_cache, stale_rust_paths) = Self::read_rust_abi_cache(dir, name, &manifest)?;
+        let rust_abi_cache = Self::read_rust_abi_cache(dir, name, &manifest)?;
         Ok(Self {
             identity,
             name: name.to_owned(),
             dir: dir.to_path_buf(),
             manifest,
             rust_abi_cache,
-            stale_rust_paths,
         })
     }
 
-    /// Verify the declared cache's exact bytes before exposing its indexed facts; absent declarations retain legacy
-    /// embedded metadata, while missing, altered, or incompatible declared assets refuse the Loaf. Content identities
-    /// share manifests' generation-guarded reader; current ABI bytes are still decoded and checked on every load.
+    /// Read the Rust facet the manifest declares. A manifest that declares none keeps its embedded metadata; a facet at
+    /// a revision this compiler does not read gives none, and the paths the manifest names are extracted where a unit
+    /// uses them; a missing or altered facet refuses the Loaf.
     fn read_rust_abi_cache(
         dir: &Path,
         name: &str,
         manifest: &LibraryManifest,
-    ) -> Result<(Option<Arc<RustAbiCache>>, BTreeSet<String>), LoafIndexError> {
+    ) -> Result<Option<Arc<RustAbiCache>>, LoafIndexError> {
         let Some(expected) = manifest.rust_abi.as_ref().and_then(|abi| abi.cache_digest.as_ref()) else {
-            return Ok((None, BTreeSet::new()));
+            return Ok(None);
         };
         Self::read_digested_rust_abi_cache(dir, name, expected)
     }
 
-    /// Read the native ABI cache of the Loaf `name` in `dir`, refusing bytes whose digest is not `expected`, the
-    /// digest its manifest names: the manifest itself or the summary that carries it.
+    /// Read the Rust facet of the Loaf `name` in `dir` at the native index revision `expected`, the revision its
+    /// manifest names: the manifest itself or the summary that carries it. A Loaf published before its Rust facts were
+    /// a facet of its own record set names no revision this compiler reads; its paths are extracted. The seed's Loaves
+    /// take this route while their seed predates the publication form; it goes on the first line whose seed writes
+    /// that form.
     pub(super) fn read_digested_rust_abi_cache(
         dir: &Path,
         name: &str,
         expected: &str,
-    ) -> Result<(Option<Arc<RustAbiCache>>, BTreeSet<String>), LoafIndexError> {
-        if expected.starts_with(NATIVE_RECORD_REVISION) {
-            let path = dir.join(format!("{}.incnlib", artifact_stem(name)));
-            return RustAbiCache::open_mixed(&path, expected)
-                .map(|index| (Some(Arc::new(index)), BTreeSet::new()))
-                .map_err(|error| LoafIndexError::Unreadable {
-                    path,
-                    reason: error.to_string(),
-                });
+    ) -> Result<Option<Arc<RustAbiCache>>, LoafIndexError> {
+        if !expected.starts_with(NATIVE_RECORD_REVISION) {
+            return Ok(None);
         }
-        let path = dir.join(format!("{}.rustabi", artifact_stem(name)));
-        let unreadable = |reason: String| LoafIndexError::Unreadable {
-            path: path.clone(),
-            reason,
-        };
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_frontend::read_loaf_rust_facts", loaf = name)
-                .entered();
-        let (bytes, digest) = manifest_input::read_bytes(&path).map_err(|error| unreadable(error.to_string()))?;
-        if digest != *expected {
-            return Err(unreadable("native ABI cache digest differs from the manifest".into()));
-        }
-        match RustAbiCache::decode_shipped(bytes).map_err(|error| unreadable(error.to_string()))? {
-            ShippedRustAbiCache::Current(cache) => Ok((Some(Arc::new(cache)), BTreeSet::new())),
-            ShippedRustAbiCache::Previous(paths) => Ok((None, paths)),
-        }
+        let path = dir.join(format!("{}.incnlib", artifact_stem(name)));
+        RustAbiCache::open_mixed(&path, expected)
+            .map(|index| Some(Arc::new(index)))
+            .map_err(|error| LoafIndexError::Unreadable {
+                path,
+                reason: error.to_string(),
+            })
     }
 
     /// The library manifest file.

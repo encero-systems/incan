@@ -85,15 +85,14 @@ fn check_path_rust_reexport_without_manifest() -> Result<(), Box<dyn std::error:
         root.path().join("unrelated-installation"),
         Vec::new(),
     ));
-    let (mut manifest, root_checker, abi_cache) = rust_reexport_provider(None, false)?;
+    let (mut manifest, root_checker, native) = rust_reexport_provider(None, false)?;
     let facts_path = root.path().join("probe.incnfacts");
     let publish = |manifest: &mut LibraryManifest| -> Result<(), Box<dyn std::error::Error>> {
         let install = root_checker.loaf_install_record("probe", manifest);
         let publication = manifest.prepare_install_record(&install, true)?;
         let content = manifest.publication_header()?;
         std::fs::write(root.path().join("probe.incnlib"), &content)?;
-        std::fs::write(root.path().join("probe.rustabi"), &abi_cache)?;
-        manifest.write_test_loaf_facts(&facts_path, &content, Some(publication))?;
+        write_facts(manifest, &facts_path, &content, publication, &native)?;
         Ok(())
     };
     publish(&mut manifest)?;
@@ -179,7 +178,7 @@ fn a_root_rust_import_reads_a_projected_nominal_alias_without_the_facade_manifes
     owner.write_checked_interface(&owner_dir.join("prices.incnlib"))?;
     let owner = LoafIndex::dependency("prices", "prices", &owner_dir)?;
     let provider_identity = owner.artifact.identity.clone();
-    let (mut facade, producer, abi) = rust_reexport_provider(Some(owner), false)?;
+    let (mut facade, producer, native) = rust_reexport_provider(Some(owner), false)?;
     let record = producer.loaf_install_record("probe", &facade);
     let alias = record
         .aliases
@@ -200,8 +199,13 @@ fn a_root_rust_import_reads_a_projected_nominal_alias_without_the_facade_manifes
     let facade_dir = root.path().join("probe");
     std::fs::create_dir(&facade_dir)?;
     std::fs::write(facade_dir.join("probe.incnlib"), &content)?;
-    std::fs::write(facade_dir.join("probe.rustabi"), abi)?;
-    facade.write_test_loaf_facts(&facade_dir.join("probe.incnfacts"), &content, Some(publication))?;
+    write_facts(
+        &facade,
+        &facade_dir.join("probe.incnfacts"),
+        &content,
+        publication,
+        &native,
+    )?;
 
     let open = || {
         LoafIndex::deferred([
@@ -256,13 +260,18 @@ fn a_named_rust_text_constant_keeps_the_path_facade_deferred() -> Result<(), Box
         root.path().join("unrelated-installation"),
         Vec::new(),
     ));
-    let (mut manifest, producer, abi) = rust_reexport_provider(None, true)?;
+    let (mut manifest, producer, native) = rust_reexport_provider(None, true)?;
     let record = producer.loaf_install_record("probe", &manifest);
     let publication = manifest.prepare_install_record(&record, true)?;
     let content = manifest.publication_header()?;
     std::fs::write(root.path().join("probe.incnlib"), &content)?;
-    std::fs::write(root.path().join("probe.rustabi"), abi)?;
-    manifest.write_test_loaf_facts(&root.path().join("probe.incnfacts"), &content, Some(publication))?;
+    write_facts(
+        &manifest,
+        &root.path().join("probe.incnfacts"),
+        &content,
+        publication,
+        &native,
+    )?;
     let open = || LoafIndex::deferred([("probe".into(), "probe".into(), root.path().to_owned(), false)]);
     assert_eq!(open()?.demanded_fixture_manifests(), ["probe"]);
     let loaves = Arc::new(open()?);
@@ -311,13 +320,18 @@ fn a_source_bridge_refreshes_a_root_rust_type_without_the_whole_manifest() -> Re
         root.path().join("unrelated-installation"),
         Vec::new(),
     ));
-    let (mut manifest, producer, abi) = rust_reexport_provider(None, true)?;
+    let (mut manifest, producer, native) = rust_reexport_provider(None, true)?;
     let record = producer.loaf_install_record("probe", &manifest);
     let publication = manifest.prepare_install_record(&record, true)?;
     let content = manifest.publication_header()?;
     std::fs::write(root.path().join("probe.incnlib"), &content)?;
-    std::fs::write(root.path().join("probe.rustabi"), abi)?;
-    manifest.write_test_loaf_facts(&root.path().join("probe.incnfacts"), &content, Some(publication))?;
+    write_facts(
+        &manifest,
+        &root.path().join("probe.incnfacts"),
+        &content,
+        publication,
+        &native,
+    )?;
 
     let open = || LoafIndex::deferred([("selected".into(), "probe".into(), root.path().to_owned(), false)]);
     let bridge = parse_reexport_program("pub from pub::selected import NativeCarrier as Output\n")?;
@@ -396,7 +410,7 @@ fn rust_reexport_provider(
     (
         crate::library_manifest::LibraryManifest,
         crate::typechecker::TypeChecker,
-        Vec<u8>,
+        Vec<internal_models_native::library_fact_families::CompilerRecord>,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -409,10 +423,8 @@ fn rust_reexport_provider(
     };
     use crate::library_manifest::{LibraryManifest, LibraryRustAbi};
     use crate::loaf_index::LoafIndex;
-    use crate::rust_abi_cache::encode_rust_abi_cache;
     use crate::typechecker::TypeChecker;
     use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
-    use sha2::{Digest, Sha256};
 
     let item = RustItemMetadata {
         canonical_path: "native::answer".into(),
@@ -500,11 +512,23 @@ fn rust_reexport_provider(
         &[(root_path, root_exports), (namespace_path, namespace_exports)],
     )?;
     manifest.contract_metadata.api = Some(api);
-    let abi_cache = encode_rust_abi_cache(&native_facts)?;
-    let mut abi = LibraryRustAbi::from_items(native_items).ok_or("producer lost its explicit Rust item")?;
-    abi.cache_digest = Some(format!("sha256:{:x}", Sha256::digest(&abi_cache)));
-    manifest.rust_abi = Some(abi);
-    Ok((manifest, root_checker, abi_cache))
+    manifest.rust_abi = Some(LibraryRustAbi::from_items(native_items).ok_or("producer lost its explicit Rust item")?);
+    let native = manifest.prepare_native_records()?;
+    Ok((manifest, root_checker, native))
+}
+
+/// Write a Loaf's receipt at `path` and its records beside it, with the Rust declarations its facet publishes.
+fn write_facts(
+    manifest: &crate::library_manifest::LibraryManifest,
+    path: &std::path::Path,
+    content: &[u8],
+    install: crate::library_manifest::compiler_records::PreparedInstallRecord,
+    native: &[internal_models_native::library_fact_families::CompilerRecord],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let facts = manifest.prepare_loaf_publication_facts(content, Some(install), None, None, native.to_vec())?;
+    std::fs::write(path.with_extension("incnrecords"), facts.records)?;
+    std::fs::write(path, facts.receipt)?;
+    Ok(())
 }
 
 /// One root Rust carrier with field metadata that must remain in its declaring scope.

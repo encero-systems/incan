@@ -6,26 +6,30 @@ from home_paths import installed, installed_native_state
 from graph_interop import publication as receipt_fields, rust_dependencies
 from publication import place
 from macro_policy import RELAXED_MACRO_REFUSAL
+from registry_units import RegistryUnits, sole_library
 from toolchain_types import NativeCrate
 from rust_library_identity import rust_library_graph_key
-from rust_library_item_paths import declaration_set, linked_graph_path
+from pub::internal_models.rust_fact_sets import RustCrateTable, RustSetCrate, published_rust_crates
+from rust_library_item_paths import (
+    declaration_set, declaration_set_files, graph_fact_set_file, linked_graph_path, published_crate,
+)
 from unit_freshness import Key, record, reusable
 from unit_publication import publication, record_path, verified_payload
 
 
 pub def graph_members(graph: Path) -> list[Path]:
-    """The graph's complete publication, including the declarations when the driver supplies them."""
-    items = declaration_set(graph)
-    if items.is_file():
-        return [graph, items]
+    """The graph's complete publication, including the files of its declarations when the driver supplies them."""
+    if declaration_set(graph).is_file():
+        return [graph] + declaration_set_files(graph)
     return [graph]
 
 
 pub def publish_rust_graph(pending: Path, graph: Path) -> Result[None, str]:
-    """Install both products under the library's producer lock before recording its complete receipt."""
-    items = declaration_set(pending)
-    if items.is_file():
-        place(items, declaration_set(graph))?
+    """Install the graph and its declarations under the library's producer lock before recording its receipt."""
+    if declaration_set(pending).is_file():
+        placed = declaration_set_files(graph)
+        for index, staged in enumerate(declaration_set_files(pending)):
+            place(staged, placed[index])?
     return place(pending, graph)
 
 
@@ -58,15 +62,100 @@ pub def linked_rust_records(native: NativeCrate, driver: str) -> Result[Option[s
 
 
 pub def append_linked_record_sets(
-    natives: list[NativeCrate], roots: list[str], mut selected: list[str], driver: str,
+    natives: list[NativeCrate], roots: list[str], mut selected: list[str], driver: str, linked: list[NativeCrate] = [],
 ) -> Result[None, str]:
-    """Append authenticated records for selected Rust imports to the caller's existing list."""
+    """
+    Append authenticated records for selected Rust imports to the caller's existing list, then the sets they point
+    into. A unit links every crate its libraries link, so a pointer may name any of them, and no other crate: `linked`
+    names those beyond its direct aliases, each unit built for its graph and each selected registry entry.
+    """
+    mut appended: list[str] = []
     for native in natives:
         if native.name in roots:
             if let Some(items) = linked_rust_records(native, driver)?:
                 if items not in selected:
                     selected.append(items)
+                    appended.append(items)
+    return append_pointed_sets(appended, natives + linked, selected, driver)
+
+
+pub def registry_crates(registry: RegistryUnits) -> Result[list[NativeCrate], str]:
+    """The library of each registry entry, in the order the registry lists them."""
+    mut crates: list[NativeCrate] = []
+    for entry in registry.units:
+        crates.append(NativeCrate(name=entry.loaf.split("/")[-1].replace("-", "_"), path=sole_library(entry)?))
+    return Ok(crates)
+
+
+def append_pointed_sets(
+    roots: list[str], table: list[NativeCrate], mut selected: list[str], driver: str,
+) -> Result[None, str]:
+    """
+    Append each set the appended sets point into, closed over pointers: roots first, then the crates each set's crate
+    table links, in name order. Each set's crate table is read once; no other record of a set is read for this. A
+    crate whose publication the unit already lists is read there and needs nothing more: the toolchain's publications
+    of Rust's standard crates (`alloc`, `core`, `std`) come first in every unit's list, each named for its crate.
+    """
+    published = [
+        Path(item).stem() for item in selected if Path(item).suffix() == ".incnlib" and not graph_fact_set_file(item)
+    ]
+    mut tables: Dict[str, RustCrateTable] = {}
+    mut pending = roots.clone()
+    mut at = 0
+    while at < len(pending):
+        pointing = pending[at].clone()
+        at += 1
+        if pointing not in tables:
+            tables[pointing] = published_rust_crates(pointing)?
+        crates = tables[pointing].clone()
+        mut owner = Path(pointing).name()
+        if len(crates.held) > 0:
+            owner = crates.held[0].name.clone()
+        for target in crates.linked:
+            if target.name in published:
+                continue
+            if let Some(items) = pointed_set(owner, target, table, driver, tables)?:
+                if items not in selected:
+                    selected.append(items)
+                    pending.append(items)
     return Ok(None)
+
+
+def pointed_set(
+    owner: str, target: RustSetCrate, table: list[NativeCrate], driver: str, mut tables: Dict[str, RustCrateTable],
+) -> Result[Option[str], str]:
+    """
+    The set of the linked library that `owner`'s set points into: the one of that crate whose set describes the build
+    `owner`'s set was compiled against. A target whose set is absent is not admitted; the compiler extracts its paths
+    as it does for any linked library without a set. A target the unit does not link, or whose set describes another
+    build, is refused.
+    """
+    mut linked = false
+    mut absent = false
+    mut found: list[str] = []
+    for native in table:
+        if published_crate(native) != target.name:
+            continue
+        linked = true
+        match linked_rust_records(native, driver)?:
+            None => absent = true
+            Some(items) =>
+                if items not in tables:
+                    tables[items] = published_rust_crates(items)?
+                held = [own for own in tables[items].held if own.name == target.name]
+                # A set whose producer named no crate is not checked.
+                if len(held) == 0:
+                    return Ok(Some(items))
+                if held[0].crate_id == target.crate_id:
+                    return Ok(Some(items))
+                if held[0].crate_id not in found:
+                    found.append(held[0].crate_id.clone())
+    if not linked:
+        return Err(f"Rust facts of `{owner}` point into `{target.name}`, a crate this unit does not link")
+    if absent:
+        return Ok(None)
+    expected = f"Rust facts of `{owner}` point into `{target.name}` with stable crate id {target.crate_id}"
+    return Err(f"{expected}, but the linked `{target.name}` is crate id {", ".join(found)}")
 
 
 pub def graph_publication(

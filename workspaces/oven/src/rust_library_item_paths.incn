@@ -3,11 +3,41 @@
 from std.fs import Path
 from home_paths import installed, installed_native_state
 from toolchain_types import NativeCrate
+from pub::internal_models.rust_fact_sets import RUST_FACT_SET_LAYOUT
+
+# The extensions of a fact set's files, in the order they are published: records, receipt, and last the marker.
+const FACT_SET_EXTENSIONS = [".incnrecords", ".incnfacts", ".incnlib"]
+
+
+pub def graph_fact_set_suffix() -> str:
+    """
+    What a graph's fact set marker adds to the graph's name: the layout of the compiler's Rust facts, the number the
+    compiler writes them by, so a toolchain finds only the sets of the layout it reads.
+    """
+    return f".{RUST_FACT_SET_LAYOUT}.incnlib"
 
 
 pub def declaration_set(graph: Path) -> Path:
-    """The declaration set emitted alongside a graph by the same driver invocation."""
-    return Path(graph.0 + ".rustabi")
+    """The marker of the declaration set emitted alongside a graph by the same driver invocation."""
+    return Path(graph.0 + graph_fact_set_suffix())
+
+
+pub def graph_fact_set_file(path: str) -> bool:
+    """Whether `path` is a file of a graph's declaration set: its marker, receipt or records."""
+    stem = f".incngraph.{RUST_FACT_SET_LAYOUT}"
+    for extension in FACT_SET_EXTENSIONS:
+        if path.endswith(stem + str(extension)):
+            return true
+    return false
+
+
+pub def declaration_set_files(graph: Path) -> list[Path]:
+    """
+    The files of a graph's declaration set, a library publication, in the order they are published: its records,
+    their receipt, and last its marker, which a reader opens first.
+    """
+    stem = f"{graph.0}.{RUST_FACT_SET_LAYOUT}"
+    return [Path(stem + str(extension)) for extension in FACT_SET_EXTENSIONS]
 
 
 pub def mixed_rust_graph(output: Path) -> Path:
@@ -26,11 +56,15 @@ pub def linked_graph_path(native: NativeCrate) -> Path:
     mixed = mixed_rust_graph(artifact)
     if mixed.is_file():
         return mixed
-    name = artifact.name().split(".")[0].split("-")[0]
-    native_name = match name.startswith("lib"):
+    return artifact.parent().joinpath(published_crate(native) + ".incngraph")
+
+
+pub def published_crate(native: NativeCrate) -> str:
+    """The crate name the archive is published under, whatever alias the consumer binds it to."""
+    name = Path(native.path).name().split(".")[0].split("-")[0]
+    return match name.startswith("lib"):
         true => name[3:]
         false => native.name
-    return artifact.parent().joinpath(native_name + ".incngraph")
 
 
 pub def linked_record_paths(native: NativeCrate) -> Result[list[Path], str]:

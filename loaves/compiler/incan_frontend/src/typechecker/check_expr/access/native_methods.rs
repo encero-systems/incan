@@ -311,6 +311,12 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         }
         self.preserve_unresolved_rust_call_argument_returns(call.args);
+        if let Some(RustItemKind::Type(info)) = metadata.map(|metadata| &metadata.kind) {
+            let traits = self.unimported_rust_traits_supplying(info, call.method);
+            if !traits.is_empty() {
+                return self.refuse_unimported_rust_trait_method(call.rust_path, call.method, &traits, call.span);
+            }
+        }
         self.refuse_missing_rust_method_signature(call.rust_path, call.method, call.span)
     }
 

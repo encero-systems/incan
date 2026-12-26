@@ -78,7 +78,7 @@ pub(super) fn encode_transport(
             kinds.push(*family);
             schema = shared_schema(*family, profile)?;
         }
-        let schema = schema.at(index)?;
+        let schema = schema.at(index, &name)?;
         let slot = u32::try_from(kinds.len() - 1).map_err(|error| error.to_string())?;
         let payload = if let Some(entry) = &prepared {
             entry.declaration.payload()
@@ -147,7 +147,7 @@ fn shared_signatures(
             continue;
         }
         let (_, ordinal, name) = split_address(key)?;
-        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal)?;
+        let schema = shared_schema(*family, DirectoryProfile::TypedSurface)?.at(ordinal, &name)?;
         if !schema.declaration {
             continue;
         }

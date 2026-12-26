@@ -334,7 +334,7 @@ impl TypeChecker {
                     return self.native_thread_safety(arg_ty, marker) == Some(true);
                 }
                 let definition = self.rust_definition_for_path(&path);
-                Self::rust_type_metadata_implements_trait(&metadata, &path, definition.as_deref())
+                self.rust_type_proves_trait(arg_ty, &metadata, &path, definition.as_deref())
             })
     }
 

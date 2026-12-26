@@ -45,9 +45,10 @@ pub def unit_compiler_reads(
         # A Bakery view can put the interface bytes behind a link out of its own directory.
         reads.append(loaf.dir)
         interfaces.append(Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib").0)
-    reads.extend(rust_fact_files(interfaces))
     if unit.graph_rust_cache != "":
-        reads.append(unit.graph_rust_cache)
+        # The unit's own extraction is a fact set like the interfaces: its marker and the members beside it.
+        interfaces.append(unit.graph_rust_cache)
+    reads.extend(rust_fact_files(interfaces))
     if let Some(index) = unit.search_index:
         reads.append(index)
     if toolchain.captured_source_directory != "":

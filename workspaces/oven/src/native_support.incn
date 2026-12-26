@@ -28,7 +28,7 @@ from toolchain import (
     toolchain_file,
 )
 from unit import UnitDescription, describe
-from unit_rust import add_extern, add_rust_root, prepare_linked
+from unit_rust import add_extern, add_rust_root, linked_crates, prepare_linked
 from unit_transport import descriptor_path, publish_unit_document
 from compiler_rust_records import bind_request_rust_records
 from vocabulary import stage_vocabulary
@@ -215,7 +215,8 @@ def prepared_source_unit(
                 unit = add_extern(unit, binding)?
                 native_edges.append(binding.name)
     unit.loaves = [loaf for loaf in unit.loaves if loaf.standard or loaf.key.replace("-", "_") not in native_edges]
-    # 3. Only the selected and admitted providers join the closure.
+    # 3. Only the selected and admitted providers join the closure; the libraries its graph links answer forwards.
+    unit.linked_crates = linked_crates(built, registry)?
     return prepare_linked(unit, toolchain, registry=Some(registry))
 
 

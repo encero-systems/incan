@@ -1,0 +1,178 @@
+"""A unit admits the Rust fact sets its selected sets point into, read from their crate tables alone."""
+
+from std.fs import Path
+from pub::internal_models.rust_fact_sets import RustCrateTable, RustSetCrate, write_crate_table_fixture
+from files import make_directory, write
+from rust_library_items import append_linked_record_sets
+from rust_library_item_paths import linked_record_path
+from scratch import scratch_directory
+from toolchain_types import NativeCrate
+from unit_publication import record_payload
+from rust_build import RustBuild
+from rust_registry import read_registry_units
+from rust_units import build_rust
+from toolchain import load_toolchain, rust_compiler
+from unit_rust import compile_incan_library
+from rust::std::process import Command
+
+
+def library(
+    root: Path, name: str, crate_id: str, targets: list[tuple[str, str]], with_set: bool,
+) -> Result[NativeCrate, str]:
+    """A published library in its own directory, with its fact set beside it when `with_set` holds."""
+    directory = root.joinpath(f"{name}-{crate_id}")
+    make_directory(directory)?
+    artifact = directory.joinpath(f"lib{name}-{crate_id}.rlib")
+    write(artifact, f"{name} {crate_id}")?
+    identity = f"{name}-{crate_id}-producer"
+    record_payload(artifact, identity)?
+    if with_set:
+        items = linked_record_path(NativeCrate(name=name, path=artifact.0))
+        table = RustCrateTable(
+            held=[RustSetCrate(name=name, crate_id=crate_id)],
+            linked=[RustSetCrate(name=target, crate_id=target_id) for target, target_id in targets],
+        )
+        write_crate_table_fixture(items.0, table)?
+        record_payload(items, identity)?
+    return Ok(NativeCrate(name=name, path=artifact.0))
+
+
+def set_of(native: NativeCrate) -> str:
+    """Where a library's fact set lies."""
+    return linked_record_path(native).0
+
+
+pub def test_a_unit_admits_the_sets_its_selected_sets_forward_to_in_order() -> Result[None, str]:
+    """A root's set, then each set its crate table links in name order, closed over pointers, each once."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    leaf = library(root, "leaf", "03", [], true)?
+    numbers = library(root, "numbers", "02", [("leaf", "03")], true)?
+    bits = library(root, "bits", "04", [("leaf", "03")], true)?
+    facade = library(root, "facade", "01", [("bits", "04"), ("numbers", "02")], true)?
+    mut selected = ["rust-abi/std/std.incnlib"]
+    append_linked_record_sets([facade], ["facade"], selected, "driver", [leaf, numbers, bits])?
+    expected = ["rust-abi/std/std.incnlib", set_of(facade), set_of(bits), set_of(numbers), set_of(leaf)]
+    if selected != expected:
+        return Err(f"admitted {selected}, expected {expected}")
+    return Ok(None)
+
+
+pub def test_a_forward_target_without_a_set_is_left_to_extraction() -> Result[None, str]:
+    """The linked target has no set: nothing is admitted for it and nothing is refused."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    numbers = library(root, "numbers", "02", [], false)?
+    facade = library(root, "facade", "01", [("numbers", "02")], true)?
+    mut selected: list[str] = []
+    append_linked_record_sets([facade], ["facade"], selected, "driver", [numbers])?
+    if selected != [set_of(facade)]:
+        return Err(f"admitted {selected}")
+    return Ok(None)
+
+
+pub def test_a_forward_to_a_crate_the_unit_does_not_link_names_both_crates() -> Result[None, str]:
+    """No linked library is the forward's crate: the refusal names the forwarding crate and the target."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    facade = library(root, "facade", "01", [("numbers", "02")], true)?
+    mut selected: list[str] = []
+    match append_linked_record_sets([facade], ["facade"], selected, "driver", []):
+        Ok(_) => return Err("a forward to an unlinked crate was admitted")
+        Err(reason) =>
+            if "`facade`" not in reason or "`numbers`" not in reason:
+                return Err(f"the refusal does not name both crates: {reason}")
+    return Ok(None)
+
+
+pub def test_a_forward_to_another_build_of_its_crate_names_both_crates() -> Result[None, str]:
+    """The linked target's set describes another build: the refusal names both crates and both crate ids."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    numbers = library(root, "numbers", "09", [], true)?
+    facade = library(root, "facade", "01", [("numbers", "02")], true)?
+    mut selected: list[str] = []
+    match append_linked_record_sets([facade], ["facade"], selected, "driver", [numbers]):
+        Ok(_) => return Err("a forward to another build was admitted")
+        Err(reason) =>
+            for part in ["`facade`", "`numbers`", "02", "09"]:
+                if part not in reason:
+                    return Err(f"the refusal does not name {part}: {reason}")
+    return Ok(None)
+
+
+def standard_publications(root: Path) -> Result[list[str], str]:
+    """The toolchain's publications of Rust's standard crates where the relink writes them, as a unit lists them."""
+    mut published: list[str] = []
+    for name in ["alloc", "core", "std"]:
+        directory = root.joinpath("rust-abi").joinpath("records-0").joinpath(name)
+        make_directory(directory)?
+        publication = directory.joinpath(f"{name}.incnlib")
+        write(publication, f"{name} records")?
+        published.append(publication.0)
+    return Ok(published)
+
+
+pub def test_a_forward_to_std_or_core_reads_the_toolchains_set() -> Result[None, str]:
+    """The unit already lists the toolchain's sets of std and core: a forward to either admits nothing more."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    toolchain = standard_publications(root)?
+    facade = library(root, "facade", "01", [("core", "0a"), ("std", "0b")], true)?
+    mut selected = toolchain.clone()
+    append_linked_record_sets([facade], ["facade"], selected, "driver", [])?
+    expected = toolchain + [set_of(facade)]
+    if selected != expected:
+        return Err(f"admitted {selected}, expected {expected}")
+    return Ok(None)
+
+
+pub def test_a_librarys_forward_to_a_crate_only_its_dependency_links_is_admitted() -> Result[None, str]:
+    """
+    A Rust program links an Incan library whose Rust dependency re-exports a further crate whole. The library links
+    that crate through its dependency, so the forward into it is admitted, and the program prints the crate's value.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    for project in [root, root.joinpath("lib"), root.joinpath("a"), root.joinpath("b")]:
+        make_directory(project.joinpath("src"))?
+    consumer = "[project]\nname='forward_consumer'\nversion='1.0.0'\n[rust]\nedition='2024'\n"
+    binary = "[[rust.bin]]\nname='forward_consumer'\npath='src/main.rs'\n[dependencies]\nfwd_lib={path='lib'}\n"
+    write(root.joinpath("loaf.toml"), consumer + binary + "[workspace]\nmembers=['lib', 'a', 'b']\n")?
+    write(root.joinpath("src/main.rs"), "fn main() { println!(\"{}\", fwd_lib::value()); }\n")?
+    library = "[project]\nname='fwd_lib'\nversion='1.0.0'\n[dependencies]\nfwd_a={path='../a'}\n"
+    write(root.joinpath("lib/loaf.toml"), library)?
+    write(
+        root.joinpath("lib/src/lib.incn"),
+        "from rust::fwd_a::fwd_b import seven\n\n"
+            + "pub def value() -> int:\n    \"\"\"The further crate's value.\"\"\"\n    return seven()\n",
+    )?
+    rust_library = "[rust]\nedition='2024'\ntype='lib'\n"
+    write(
+        root.joinpath("a/loaf.toml"),
+        "[project]\nname='fwd_a'\nversion='1.0.0'\n[dependencies]\nfwd_b={path='../b'}\n"
+            + rust_library
+            + "name='fwd_a'\n",
+    )?
+    write(root.joinpath("a/src/lib.rs"), "//! Re-exports `fwd_b` whole.\npub use fwd_b;\n")?
+    write(root.joinpath("b/loaf.toml"), "[project]\nname='fwd_b'\nversion='1.0.0'\n" + rust_library + "name='fwd_b'\n")?
+    write(root.joinpath("b/src/lib.rs"), "/// The value the program prints.\npub fn seven() -> i64 {\n    7\n}\n")?
+    toolchain = load_toolchain()?
+    request = RustBuild(
+        project=root.0,
+        rustc=rust_compiler(toolchain),
+        registry=read_registry_units(Path(toolchain.registry_units))?,
+        toolchain=Some(toolchain),
+        toolchain_search=toolchain.search,
+        rust_facet_dependencies=true,
+        incan_compiler=Some(compile_incan_library),
+    )
+    programs = build_rust(request)?
+    if len(programs) != 1:
+        return Err(f"built {programs}")
+    output = Command.new(programs[0]).output().map_err((error) => str(error))?
+    if not output.status.success() or output.stdout != b"7\x0a":
+        printed = output.stdout.decode("utf-8", "replace").map_err((error) => str(error))?
+        failure = output.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        return Err(f"the program printed {printed} and {failure}")
+    return Ok(None)

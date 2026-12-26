@@ -146,7 +146,6 @@ pub(super) fn artifact(dir: &Path, name: &str) -> Result<LoafArtifact, LoafIndex
     let key = canonical.join(format!("{}.incnlib", artifact_stem(name)));
     let paths = [
         key.clone(),
-        key.with_extension("rustabi"),
         key.with_extension("incnfacts"),
         key.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
     ];
@@ -181,7 +180,6 @@ pub(super) fn executable_surface(
 ) -> Result<Arc<ExecutableSurface>, LoafIndexError> {
     let paths = [
         path.to_owned(),
-        path.with_extension("rustabi"),
         path.with_extension("incnfacts"),
         path.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
     ];
@@ -244,13 +242,22 @@ fn loaf_view<T>(
 /// Open the file-backed toolchain or unit ABI index once per unchanged generation; malformed inputs are never retained,
 /// and item payloads stay lazy.
 pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
-    let canonical =
-        fs::canonicalize(path).map_err(|error| format!("cannot resolve Rust ABI index {}: {error}", path.display()))?;
-    let mut paths = vec![canonical.clone()];
-    if canonical.extension().and_then(|value| value.to_str()) == Some("incnlib") {
-        paths.push(canonical.with_extension("incnfacts"));
-        paths.push(canonical.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION));
-    }
+    // The marker's directory is resolved, not the marker: a Bakery names each file of a set by a link to its
+    // payload, and the set's other files are found beside the marker by name.
+    let resolve = |error: std::io::Error| format!("cannot resolve Rust facts {}: {error}", path.display());
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("Rust facts {} name no file", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let canonical = fs::canonicalize(parent).map_err(resolve)?.join(name);
+    let paths = [
+        canonical.clone(),
+        canonical.with_extension("incnfacts"),
+        canonical.with_extension(crate::library_manifest::fact_set::FACT_SET_EXTENSION),
+    ];
     let before = observe(&paths);
     let store = ABI.get_or_init(Mutex::default);
     if let Some(inputs) = &before
@@ -268,7 +275,7 @@ pub(super) fn abi(path: &Path) -> Result<Arc<RustAbiCache>, String> {
         && observe(&paths).as_ref() == Some(&inputs)
         && let Ok(mut store) = store.lock()
     {
-        let reading_bytes = value.published_index_input_bytes().unwrap_or(inputs.bytes);
+        let reading_bytes = value.index_input_bytes();
         store.insert(
             canonical,
             inputs,

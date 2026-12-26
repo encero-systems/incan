@@ -4,7 +4,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture
-from compiler_rust_records import bind_request_rust_records, own_rust_slot
+from compiler_rust_records import bind_request_rust_records, extractor_option_grant, own_rust_slot
 from compiler_rust_witnesses import rust_slot_key
 from pub::incan_platform.store import begin, commit, get, stage_delete, stage_put
 from pub::incan_platform.error_text import store_result
@@ -15,7 +15,7 @@ from files import json_text, make_directory, parse_json, read, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from native_references import NativeAnchors, rust_native_document
 from rust_build import invoke_rustc
-from rust_library_item_paths import linked_record_path
+from rust_library_item_paths import declaration_set, linked_record_path
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from toolchain import load_toolchain, rust_compiler
 from toolchain_types import NativeCrate
@@ -366,7 +366,21 @@ def private_resident_scratch() -> None:
 pub def test_a_renamed_native_binding_uses_its_producers_record_path() -> None:
     """A consumer alias does not rename the declaration set published with the compiled library."""
     directory = Path("published")
-    expected = directory.joinpath("producer.incngraph.rustabi")
+    expected = declaration_set(directory.joinpath("producer.incngraph"))
     for archive in ["libproducer.rlib", "libproducer-123.rlib", "libproducer-123.dylib"]:
         binding = NativeCrate(name="renamed", path=directory.joinpath(archive).0)
         assert linked_record_path(binding).0 == expected.0
+
+
+pub def test_a_reused_extraction_grants_every_member_of_its_fact_set() -> None:
+    """A record extraction that reuses an earlier extraction reads its marker, receipt and records."""
+    files, outputs = extractor_option_grant(
+        ["--reuse-rust-extraction", "/bakery/libraries/identity/facts.incnlib", "--rust-exact-test-demand", "/demand"],
+    )
+    assert files == [
+        "/bakery/libraries/identity/facts.incnlib",
+        "/bakery/libraries/identity/facts.incnfacts",
+        "/bakery/libraries/identity/facts.incnrecords",
+        "/demand",
+    ]
+    assert outputs == []

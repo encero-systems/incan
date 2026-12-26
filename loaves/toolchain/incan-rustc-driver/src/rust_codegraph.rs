@@ -5,7 +5,7 @@ use incan_codegraph::{
     CODEGRAPH_SCHEMA_VERSION, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode, CodegraphPackage,
     CodegraphRecord,
 };
-use incan_frontend::rust_abi_cache::encode_native_facts;
+use incan_frontend::library_manifest::{RustFactSetFiles, prepare_rust_fact_set};
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name};
@@ -428,16 +428,20 @@ impl StagedOutput {
     }
 }
 
-/// The private graph and its checked ABI, with no typed or encoded graph held through code generation.
+/// The private graph and its checked Rust fact set, with no typed or encoded graph held through code generation.
 pub(crate) struct StagedObservation {
     graph: StagedOutput,
-    abi: StagedOutput,
+    /// The set's files in publication order: records, receipt, marker.
+    facts: Vec<StagedOutput>,
 }
 
 impl StagedObservation {
-    /// Publish the ABI and then its graph, in the same order as the completed producer's previous writer.
+    /// Publish the fact set, its marker last, and then its graph, in the same order as the completed producer's
+    /// previous writer.
     pub(crate) fn publish(self) -> Result<(), Box<dyn std::error::Error>> {
-        self.abi.publish()?;
+        for file in self.facts {
+            file.publish()?;
+        }
         self.graph.publish()
     }
 }
@@ -567,10 +571,16 @@ impl Observer {
             items.seal_signatures().map_err(|error| error.to_string())?;
             graph_signatures(&items, bindings)
         })?;
-        let abi = tracing::trace_span!(
-            target: "incan::invocation", "rust_codegraph::stage_abi", items = items.items.len(),
+        let facts = tracing::trace_span!(
+            target: "incan::invocation", "rust_codegraph::stage_facts", items = items.items.len(),
         )
-        .in_scope(|| Self::stage_abi(output, &items))?;
+        .in_scope(|| {
+            Self::stage_facts(
+                output,
+                &tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
+                &items,
+            )
+        })?;
         drop(items);
         let _graph = tracing::trace_span!(
             target: "incan::invocation", "rust_codegraph::stage_graph",
@@ -584,18 +594,25 @@ impl Observer {
         let mut staged = StagedOutput::new(output.to_path_buf())?;
         incan_codegraph::artifact::write_owned_graph(graph, Path::new(&self.root), staged.file.as_file_mut())
             .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", output.display()))?;
-        Ok(StagedObservation { graph: staged, abi })
+        Ok(StagedObservation { graph: staged, facts })
     }
 
-    /// Encode the ABI while its declaration records are alive, then leave only its staged file.
-    fn stage_abi(output: &Path, items: &incan_frontend::rust_abi_cache::NativeFacts) -> Result<StagedOutput, String> {
-        let mut name = output.as_os_str().to_os_string();
-        name.push(".rustabi");
-        let mut staged = StagedOutput::new(PathBuf::from(name))?;
-        staged
-            .file
-            .write_all(&encode_native_facts(items)?)
-            .map_err(|error| format!("cannot stage Rust ABI {}: {error}", staged.destination.display()))?;
+    /// Write the crate's fact set while its declaration records are alive, then leave only its staged files.
+    fn stage_facts(
+        output: &Path,
+        name: &str,
+        items: &incan_frontend::rust_abi_cache::NativeFacts,
+    ) -> Result<Vec<StagedOutput>, String> {
+        let files = prepare_rust_fact_set(name, items).map_err(|error| error.to_string())?;
+        let marker = incan_frontend::rust_abi_cache::graph_fact_set(output);
+        let mut staged = Vec::with_capacity(3);
+        for (path, bytes) in RustFactSetFiles::paths(&marker).into_iter().zip(files.contents()) {
+            let mut file = StagedOutput::new(path)?;
+            file.file
+                .write_all(bytes)
+                .map_err(|error| format!("cannot stage Rust facts {}: {error}", file.destination.display()))?;
+            staged.push(file);
+        }
         Ok(staged)
     }
 }

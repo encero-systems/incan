@@ -208,6 +208,7 @@ pub from rust::internal_models_native import (
     decode_callable_inventory,
     encode_search_paths,
     decode_search_paths,
+    RUST_FACT_SET_LAYOUT,
     CheckedBodyCounts,
     encode_checked_body_counts,
     decode_checked_body_counts,

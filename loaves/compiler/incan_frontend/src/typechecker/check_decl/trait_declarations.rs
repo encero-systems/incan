@@ -280,6 +280,20 @@ impl TypeChecker {
         path.split_once("::").map(|(_, suffix)| suffix).unwrap_or(path)
     }
 
+    /// Return whether a Rust type implements a trait: from its own implementation list first, otherwise through the
+    /// native trait evidence every trait proof reads, which also reads the trait's own implementations. A library's
+    /// impl of its own trait for a type another library defines is listed only on that trait.
+    pub(in crate::typechecker) fn rust_type_proves_trait(
+        &self,
+        owner: &ResolvedType,
+        type_metadata: &RustItemMetadata,
+        trait_path: &str,
+        trait_definition_path: Option<&str>,
+    ) -> bool {
+        Self::rust_type_metadata_implements_trait(type_metadata, trait_path, trait_definition_path)
+            || self.native_trait_evidence(owner, trait_path) == Some(true)
+    }
+
     /// Return whether Rust type metadata proves the backing type implements the requested trait path.
     pub(in crate::typechecker) fn rust_type_metadata_implements_trait(
         type_metadata: &RustItemMetadata,
@@ -352,7 +366,12 @@ impl TypeChecker {
                     }
                 }
             } else {
-                Self::rust_type_metadata_implements_trait(&backing_metadata, trait_path, trait_definition_path)
+                self.rust_type_proves_trait(
+                    &ResolvedType::RustPath(backing_path.to_owned()),
+                    &backing_metadata,
+                    trait_path,
+                    trait_definition_path,
+                )
             };
             if implemented {
                 self.type_info

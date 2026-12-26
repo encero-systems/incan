@@ -9,11 +9,12 @@ from std.fs import Path
 from pub::incan_platform.ipc import session_id
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from bakery import claim, fact_file, find, seal, staging
+from bakery import bind_library_fact, claim, fact_file, find, seal, staging
 from bakery_records import Fact
 from bakery_registration import Registration
 from unit_registration import RUST_RECORDS_LABEL, TRANSIENT_RECORDS, registration_label
 from callable_products import rust_record_context, select_graph_rust_facts
+from compiler_facts import rust_fact_files
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand
 from core_process import CompilerOutput, capture_compiler
 from toolchain import Toolchain
@@ -41,7 +42,8 @@ from unit_transport import captured_source_arguments, descriptor_path, publish_u
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 
 
-const FACTS: str = "facts.rustabi"
+# The marker of an extraction's fact set; its records and receipt are members beside it.
+const FACTS: str = "facts.incnlib"
 const OWN_FACET: str = "own-facet.jsonl"
 
 
@@ -232,7 +234,7 @@ def prepare_rust_records(
     if not produce:
         registration = Registration.start(store, unit.project_root, mark, [identity])?
         registration.commit([identity])?
-    cache = required_member(store, fact, FACTS)?
+    cache = fact_set(store, fact)?
     mut slots = ""
     if own != "":
         slots = required_member(store, fact, OWN_FACET)?
@@ -288,7 +290,7 @@ def select_rust_extraction(
     """Reuse the admitted native inputs or extract them while validating the request's prior reads."""
     if let Some(ready) = find(store, identity)?:
         if len(replay) > 0:
-            cache = required_member(store, ready, FACTS)?
+            cache = fact_set(store, ready)?
             scratch = io_result(TemporaryDirectory.try_new())?
             prepare_records(
                 unit, toolchain, scratch.path(), replay + ["--reuse-rust-extraction", cache], native_options,
@@ -408,19 +410,38 @@ def capture_record_extractor(
             for path in additional_metadata_reads(externs, selection.native_reads, toolchain)?:
                 reads.directories.append(Path(path).parent().0)
                 reads.files.append(path)
-        mut outputs = ["--out-dir", staged.0]
-        for index, option in enumerate(options):
-            if option == "--rust-lookup-replay":
-                reads.files.append(options[index + 1])
-                outputs.extend(["--out-dir", Path(options[index + 2]).parent().0])
-            elif option in ["--reuse-rust-extraction", "--rust-exact-test-demand"]:
-                reads.files.append(options[index + 1])
+        files, outputs = extractor_option_grant(options)
         return capture_selected_macro_compiler(
-            command, toolchain.driver, outputs, settings, project, unit.package,
-            toolchain, selection, reads.files, Some(staged.joinpath(macro_receipt_name())),
+            command, toolchain.driver, ["--out-dir", staged.0] + outputs, settings, project, unit.package,
+            toolchain, selection, reads.files + files, Some(staged.joinpath(macro_receipt_name())),
             extra_directories=reads.directories,
         )
     return capture_compiler(command).map_err((error) => f"cannot prepare Rust records: {error}")
+
+
+pub def extractor_option_grant(options: list[str]) -> tuple[list[str], list[str]]:
+    """The files a record extraction's options name for reading, and the output directories they add."""
+    mut files: list[str] = []
+    mut outputs: list[str] = []
+    for index, option in enumerate(options):
+        if option == "--rust-lookup-replay":
+            files.append(options[index + 1])
+            outputs.extend(["--out-dir", Path(options[index + 2]).parent().0])
+        elif option == "--reuse-rust-extraction":
+            # The reused extraction is a fact set: its marker and the members beside it.
+            files.extend(rust_fact_files([options[index + 1]]))
+        elif option == "--rust-exact-test-demand":
+            files.append(options[index + 1])
+    return (files, outputs)
+
+
+def fact_set(store: Path, fact: Fact) -> Result[str, str]:
+    """
+    The marker of an extraction's fact set in the bound directory of its record, where the set's records and receipt
+    lie beside it by name, as a reader finds them.
+    """
+    required_member(store, fact, FACTS)?
+    return Ok(bind_library_fact(store, fact)?.joinpath(FACTS).0)
 
 
 def required_member(store: Path, fact: Fact, name: str) -> Result[str, str]:

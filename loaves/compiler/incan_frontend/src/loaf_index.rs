@@ -1,10 +1,10 @@
 //! The compiled Loaves a compilation reaches, and the one index every consumer reads them through (DD-0007).
 //!
 //! A compiled Loaf is one artifact directory per profile: its library manifest (`<name>.incnlib`), its governed bodies
-//! (`<name>.incnbody`), its library unit (`lib<crate>.rlib`), the unit's native closure (`<name>.native.json`), and an
-//! optional manifest-authenticated native ABI cache (`<name>.rustabi`). An
-//! ordinary dependency owns `pub::<key>`; a standard package owns the `std.*` roots the compiler-pinned
-//! [`STANDARD_PACKAGE_NAMESPACE_POLICIES`] assign to it. A module path resolves to exactly one entry.
+//! (`<name>.incnbody`), its library unit (`lib<crate>.rlib`), the unit's native closure (`<name>.native.json`), and,
+//! when it has one, a manifest-authenticated Rust facet: Rust records in the same publication, read at the index
+//! revision its manifest names. An ordinary dependency owns `pub::<key>`; a standard package owns the `std.*` roots the
+//! compiler-pinned [`STANDARD_PACKAGE_NAMESPACE_POLICIES`] assign to it. A module path resolves to exactly one entry.
 
 //! Here `<name>` is the shared artifact stem: unchanged for bare packages and reversibly encoded for scoped ones.
 
@@ -234,6 +234,9 @@ pub struct LoafIndex {
     entries: BTreeMap<String, IndexedLoaf>,
     /// Catalog keys by declaring package, shared by clones of the same immutable inventory.
     package_keys: Arc<OnceLock<BTreeMap<String, Vec<String>>>>,
+    /// The dependency Loaves' published Rust paths, built at the first ask and shared by every unit's clone of this
+    /// immutable inventory.
+    published_rust_paths: Arc<OnceLock<Arc<BTreeSet<String>>>>,
     /// Indexed providers whose own native archive the unit selected.
     native_links: BTreeSet<String>,
     /// Keys of the Loaves whose source is a copy Oven admitted from a local directory.
@@ -245,10 +248,10 @@ pub struct LoafIndex {
     /// closure.
     declared_rust_crates: BTreeSet<String>,
     bound_rust_crates: BTreeSet<String>,
-    /// Bounded Rust-fact extractions for paths no complete cache holds, retained in the same lazy encoded form as
-    /// shipped ABI caches instead of expanding every trait implementation into the session heap.
+    /// Bounded Rust-fact extractions for paths no complete cache holds, retained as a publication read on demand, as a
+    /// Loaf's Rust facet is, instead of expanding every trait implementation into the session heap.
     rust_fact_cache: Option<Arc<RustAbiCache>>,
-    /// Direct facts used by focused frontend tests that do not run the ABI encoder.
+    /// Direct facts used by focused frontend tests that write no publication.
     #[cfg(test)]
     rust_facts: BTreeMap<String, RustItemMetadata>,
     /// Paths the compiler asked rustc to describe that it described nothing at: no public item of the crate the unit
@@ -303,6 +306,7 @@ impl LoafIndex {
         Ok(Self {
             entries: indexed,
             package_keys: Arc::default(),
+            published_rust_paths: Arc::default(),
             native_links: BTreeSet::new(),
             admitted_copies: BTreeSet::new(),
             rust_abi_caches: Vec::new(),
@@ -767,7 +771,7 @@ impl LoafIndex {
         self.forget_resolved_rust_items();
     }
 
-    /// Paths whose authenticated older indexed cache was skipped and must be extracted by this compiler.
+    /// The paths of Loaves whose declared Rust facet this compiler does not read; their units extract them.
     pub fn stale_shipped_rust_paths(&self) -> BTreeSet<String> {
         self.entries
             .values()
@@ -1129,3 +1133,6 @@ mod scoped_name_tests;
 
 #[cfg(test)]
 mod resolved_item_tests;
+
+#[cfg(test)]
+mod forward_tests;

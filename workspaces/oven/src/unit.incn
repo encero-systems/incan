@@ -214,6 +214,9 @@ pub model UnitDescription:
     pub rust_public_records: bool = false
     # An Incan facade can also be imported as Rust. Its artifact is selected after module collection.
     pub rust_fact_facades: list[NativeCrate] = []
+    # The further libraries the resolved graph links beyond `externs`: each local unit built for it and each registry
+    # entry selected for it. Oven finds the sets a selected set forwards to here; it is never serialized.
+    pub linked_crates: list[NativeCrate] = []
     # Oven retains the selected graph in memory; it is not part of the compiler's unit description.
     pub facets: list[LocalFacet] = []
     # The active features only `incan test --feature NAME` adds: testing features that `std.testing.feature(NAME)`

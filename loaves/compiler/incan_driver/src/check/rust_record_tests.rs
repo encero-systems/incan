@@ -4,7 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use incan_frontend::checker_records::GraphBodyRecords;
-use incan_frontend::rust_abi_cache::{NativeFacts, encode_native_facts};
+use incan_frontend::library_manifest::write_rust_fact_set;
+use incan_frontend::rust_abi_cache::NativeFacts;
 use incan_lang::interop::{RustFunctionSig, RustItemKind, RustItemMetadata, RustVisibility};
 
 use super::{DiagnosticReport, check_report};
@@ -40,7 +41,7 @@ fn report(directory: &Path, records: Option<&Path>) -> Result<DiagnosticReport, 
 #[test]
 fn a_check_reads_the_supplied_record() -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let record = scratch.path().join("selected.rustabi");
+    let record = scratch.path().join("selected.incnlib");
     let path = "selected_native::value";
     let facts = NativeFacts::from([(
         path.to_owned(),
@@ -59,7 +60,7 @@ fn a_check_reads_the_supplied_record() -> Result<(), String> {
             }),
         },
     )]);
-    fs::write(&record, encode_native_facts(&facts)?).map_err(|error| error.to_string())?;
+    write_rust_fact_set(&record, "rust_facts", &facts).map_err(|error| error.to_string())?;
     let accepted = report(scratch.path(), Some(&record))?;
     assert!(accepted.ok);
     assert!(!report(scratch.path(), None)?.ok);
@@ -70,7 +71,7 @@ fn a_check_reads_the_supplied_record() -> Result<(), String> {
 #[test]
 fn a_check_names_an_unreadable_selected_record() -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let record = scratch.path().join("unreadable.rustabi");
+    let record = scratch.path().join("unreadable.incnlib");
     fs::write(&record, b"damaged record").map_err(|error| error.to_string())?;
     let refused = report(scratch.path(), Some(&record))?;
     assert!(!refused.ok);
