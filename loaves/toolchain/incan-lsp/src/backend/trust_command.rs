@@ -4,8 +4,10 @@ use super::{
     ADD_TRUST_COMMAND, CodeAction, CodeActionKind, CodeActionOrCommand, Command, Diagnostic, HashMap,
     IncanLanguageServer, MessageActionItem, MessageType, NumberOrString, Result, json,
 };
+use incan_platform_clock::without_window;
 
-use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command as Process;
 
 /// The entry kinds that take one operand: a publisher scope, a Loaf identity, a project root or a repository URL.
 const ONE_OPERAND_KINDS: [&str; 4] = ["publisher", "loaf", "project", "repository"];
@@ -165,26 +167,45 @@ fn trust_entry_from_arguments(arguments: &[serde_json::Value]) -> std::result::R
 
 /// Run the sibling compiler under Oven's executable name so the command edits the ordinary user policy.
 fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
-    let incan = std::env::current_exe()
-        .map_err(|error| format!("cannot locate the language server: {error}"))?
-        .with_file_name("incan");
-    let output = std::process::Command::new(&incan)
-        .arg0("oven")
-        .arg("trust")
-        .arg("add")
-        .arg(&entry.kind)
-        .args(&entry.operands)
+    let server = std::env::current_exe().map_err(|error| format!("cannot locate the language server: {error}"))?;
+    let mut command = trust_add(&server, entry);
+    let output = without_window(&mut command)
         .output()
-        .map_err(|error| format!("cannot run {}: {error}", incan.display()))?;
+        .map_err(|error| format!("cannot run {}: {error}", Path::new(command.get_program()).display()))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// The `oven trust add` command for `entry`, started from the programs installed beside the language server.
+fn trust_add(server: &Path, entry: &TrustEntry) -> Process {
+    let mut command = sibling_oven(server);
+    command.arg("trust").arg("add").arg(&entry.kind).args(&entry.operands);
+    command
+}
+
+/// The compiler beside `server`, started under the name `oven`: the name a program is started by selects Oven.
+#[cfg(unix)]
+fn sibling_oven(server: &Path) -> Process {
+    use std::os::unix::process::CommandExt;
+    let mut command = Process::new(server.with_file_name("incan"));
+    command.arg0("oven");
+    command
+}
+
+/// Windows starts a program under its own file name only, so this is the `oven.exe` an installation keeps beside
+/// `incan.exe`: the same program under Oven's name.
+#[cfg(not(unix))]
+fn sibling_oven(server: &Path) -> Process {
+    Process::new(server.with_file_name(format!("oven{}", std::env::consts::EXE_SUFFIX)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TrustEntry, json, trust_entries_from_stop, trust_entry_from_arguments};
+    use std::path::Path;
+
+    use super::{TrustEntry, json, trust_add, trust_entries_from_stop, trust_entry_from_arguments};
 
     /// One expected entry.
     fn entry(kind: &str, operands: &[&str]) -> TrustEntry {
@@ -235,5 +256,39 @@ mod tests {
         assert!(trust_entry_from_arguments(&[json!("loaf"), json!("acme/tools"), json!("extra")]).is_err());
         assert!(trust_entry_from_arguments(&[json!("publisher"), json!("--help")]).is_err());
         assert!(trust_entry_from_arguments(&[json!("mode"), json!("observe")]).is_err());
+    }
+
+    /// The entry is added by the compiler beside the language server under Oven's name, with every operand as one
+    /// argument.
+    #[test]
+    fn the_sibling_program_adds_the_entry_under_ovens_name() {
+        let folder = Path::new("an installation").join("bin");
+        let command = trust_add(&folder.join("incan-lsp"), &entry("project", &["/work/demo app"]));
+        let program = if cfg!(windows) { "oven.exe" } else { "incan" };
+        assert_eq!(command.get_program(), folder.join(program));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["trust", "add", "project", "/work/demo app"]
+        );
+        #[cfg(unix)]
+        assert!(format!("{command:?}").contains("\"oven\" \"trust\""));
+    }
+
+    /// Started on Windows, the program finds itself under Oven's name.
+    #[cfg(windows)]
+    #[test]
+    fn a_started_sibling_is_named_oven() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let system = std::env::var_os("SystemRoot").ok_or("Windows has no SystemRoot")?;
+        std::fs::copy(
+            Path::new(&system).join(r"System32\cmd.exe"),
+            folder.path().join("oven.exe"),
+        )?;
+        let output = super::sibling_oven(&folder.path().join("incan-lsp.exe"))
+            .args(["/d", "/c", "echo %CMDCMDLINE%"])
+            .output()?;
+        let started = String::from_utf8_lossy(&output.stdout).to_lowercase();
+        assert!(started.contains("oven.exe"), "{started}");
+        Ok(())
     }
 }

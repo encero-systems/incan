@@ -142,11 +142,10 @@ fn projected_sources<'a>(
 ) -> Result<[u8; 32], String> {
     let mut digest = Sha256::new();
     for (file, position_map) in positions {
-        let path = Path::new(file)
-            .strip_prefix(root)
-            .map_err(|_| format!("native library source is outside the declaring Loaf: {file}"))?;
+        let path = crate::frontend::source_keys::source_key(root, Path::new(file))
+            .ok_or_else(|| format!("native library source is outside the declaring Loaf: {file}"))?;
         let source = text(file).ok_or_else(|| format!("native library source capture is absent: {file}"))?;
-        add(&mut digest, path.as_os_str().as_encoded_bytes());
+        add(&mut digest, path.as_bytes());
         let mut projected = Sha256::new();
         if let Some(debug_sources) = debug_sources.as_deref_mut() {
             let mut debug_source = String::new();

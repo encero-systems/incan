@@ -13,10 +13,13 @@ fn sidecar_root_resolves_aliases_and_refuses_missing_roots() -> Result<(), Box<d
     let actual = root.join("actual");
     let alias = root.join("alias");
     std::fs::create_dir(&actual)?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&actual, &alias)?;
+    #[cfg(windows)]
+    crate::test_junction::make_junction(&alias, &actual)?;
     let output = Some(root.join(format!("bodies{}", ranked_executable_suffix())));
     let collector = GraphBodyOutput::prepare(output.clone(), alias, false)?;
-    assert_eq!(collector.project_root, actual.canonicalize()?);
+    assert_eq!(collector.project_root, incan_loaf_names::physical(&actual)?);
     assert!(collector.requests_contracts());
     let missing = root.join("missing");
     let refused = match GraphBodyOutput::prepare(output, missing.clone(), false) {

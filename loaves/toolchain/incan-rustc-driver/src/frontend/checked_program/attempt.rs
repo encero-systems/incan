@@ -466,8 +466,7 @@ fn restored_modules(
     modules
         .iter()
         .filter(|module| analysis.namespace_admitted(&module.file_path))
-        .filter_map(|module| module.file_path.strip_prefix(&unit.project_root).ok())
-        .map(|path| path.to_string_lossy().into_owned())
+        .filter_map(|module| crate::frontend::source_keys::source_key(&unit.project_root, &module.file_path))
         .collect()
 }
 
@@ -549,9 +548,7 @@ fn collect_attempt_modules(
         checked_metadata,
         test_layout,
     } = attempt;
-    let path = unit
-        .source
-        .canonicalize()
+    let path = incan_loaf_names::physical(&unit.source)
         .map_err(|error| format!("cannot resolve source {}: {error}", unit.source.display()))?;
     // The resident process already keeps immutable readings. Its full canonical index needs no on-disk lookup
     // footprint, whose directory census would otherwise be repeated before and after every source edit. Checked
@@ -640,11 +637,7 @@ impl AttemptSources<'_> {
             .dependencies(index)
             .iter()
             .filter_map(|&dependency| {
-                self.modules[dependency]
-                    .file_path
-                    .strip_prefix(&self.unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
+                crate::frontend::source_keys::source_key(&self.unit.project_root, &self.modules[dependency].file_path)
             })
             .collect::<Vec<_>>();
         dependencies.sort();
@@ -934,10 +927,9 @@ fn settle_call_reads(
     let previous = modules
         .iter()
         .map(|module| {
-            let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
+            let Some(source) = crate::frontend::source_keys::source_key(&unit.project_root, &module.file_path) else {
                 return Ok(None);
             };
-            let source = relative.to_string_lossy().into_owned();
             let replayed = restored.contains(&source);
             let reads = if replayed {
                 graph_body_records.settled_call_reads(&source)?

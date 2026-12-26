@@ -139,14 +139,15 @@ impl CompilationSession<'_> {
         let kind = self.kind;
         let interface_report = self.plan_record_report;
         // A report may only observe the compile; the products say that the unit is compiled with records, and only
-        // such a compile keeps native state. Whether a report was asked for never changes how a unit is compiled.
-        let recorded = kind != UnitKind::Test && products.is_some();
+        // such a compile keeps native state, under the compiler generation that lowered them. Whether a report was
+        // asked for never changes how a unit is compiled.
+        let producer = products.filter(|_| kind != UnitKind::Test).and_then(producer_profile);
         self.compile_shared(
             Arc::clone(&roster.requirements),
             features,
             Timing::requested(),
             placement,
-            recorded,
+            producer.as_deref(),
             || {
                 PlanReader::for_checked_unit(
                     Arc::clone(&roster.declarations),
@@ -174,21 +175,22 @@ impl CompilationSession<'_> {
         prepare_reader: impl FnOnce(BTreeMap<String, InjectedBody>) -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
         let injected = std::mem::take(&mut requirements.injected_bodies);
-        let recorded = self.kind == UnitKind::Program;
-        self.compile_shared(Arc::new(requirements), features, timing, placement, recorded, || {
+        let producer = (self.kind == UnitKind::Program).then_some("fixture-producer");
+        self.compile_shared(Arc::new(requirements), features, timing, placement, producer, || {
             prepare_reader(injected)
         })
     }
 
-    /// Keep the selected requirements shareable if rustc defers before executing a governed macro. `recorded` admits
-    /// the unit to an incremental session: a published library compiled without records keeps its content identity.
+    /// Keep the selected requirements shareable if rustc defers before executing a governed macro. A `producer`, the
+    /// compiler generation that lowered the unit's records, admits the unit to an incremental session of that
+    /// generation only: a published library compiled without records keeps its content identity.
     fn compile_shared(
         mut self,
         requirements: Arc<NativeRequirements>,
         features: Vec<String>,
         mut timing: Timing,
         placement: NativePlacement<'_>,
-        recorded: bool,
+        producer: Option<&str>,
         prepare_reader: impl FnOnce() -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
         // ---- Optional shared native dependencies ----
@@ -224,7 +226,7 @@ impl CompilationSession<'_> {
         // A program or a library compiled with records, a library only when its whole archive could not be reused,
         // keeps one incremental session. A test unit never does. A unit compiled with records whose record inputs do
         // not cover every function is refused: compiling it without its session would give it other bytes.
-        let keeps_session = NATIVE_INCREMENTAL_QUALIFIED && recorded && self.overflow_checks;
+        let keeps_session = NATIVE_INCREMENTAL_QUALIFIED && producer.is_some() && self.overflow_checks;
         if keeps_session && self.plan_record_report.is_some() && !reader.has_record_inputs() {
             return Err(DriverError::Invocation(format!(
                 "{} is compiled with records, but its record inputs do not name every function",
@@ -237,6 +239,7 @@ impl CompilationSession<'_> {
                 &scope,
                 &self.identity.target,
                 placed.state,
+                producer.unwrap_or_default(),
                 &all,
                 &mut timing,
             )?,
@@ -413,4 +416,14 @@ impl CompilationSession<'_> {
         }
         Ok(false)
     }
+}
+
+/// Read the compiler generation Oven staged a unit's record products under (`producer-profile` in the products
+/// directory). It names the unit's incremental session, so a compiler never opens the session another one left.
+/// Returns `None` when the profile is absent, unreadable or empty: such a unit keeps no session, since nothing would
+/// tell two compilers' sessions apart.
+fn producer_profile(products: &Path) -> Option<String> {
+    std::fs::read_to_string(products.join("producer-profile"))
+        .ok()
+        .filter(|profile| !profile.is_empty())
 }

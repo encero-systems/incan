@@ -5,6 +5,7 @@ use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, Position, Range, TextEdit, Url, WorkspaceEdit,
 };
 
+use super::live_documents::resolved;
 use super::{Declaration, HashMap, Program, span_to_range};
 
 /// The name an unknown-symbol diagnostic reports.
@@ -43,11 +44,11 @@ pub(super) fn import_action(
     hits: &[serde_json::Value],
     edit: impl FnOnce(&str) -> TextEdit,
 ) -> Option<CodeActionOrCommand> {
-    let document = uri.to_file_path().ok()?;
+    let document = resolved(&uri.to_file_path().ok()?);
     let mut candidates = hits.iter().filter(|hit| {
         hit["path"]
             .as_str()
-            .is_some_and(|path| std::path::Path::new(path) != document)
+            .is_some_and(|path| resolved(std::path::Path::new(path)) != document)
     });
     let candidate = candidates.next()?;
     if candidates.next().is_some() {
@@ -101,8 +102,12 @@ mod tests {
         let uri = Url::from_file_path(&document).map_err(|()| "the fixture path is not absolute")?;
         let elsewhere = serde_json::json!({"path": "/program/provider.incn", "module": "provider"});
         let here = serde_json::json!({"path": document, "module": "main"});
+        // The export names the document by its physical path, whatever spelling the client's address has.
+        let physical = std::fs::canonicalize(std::env::temp_dir())?.join("incan-lsp-actions-main.incn");
+        let also_here = serde_json::json!({"path": physical, "module": "main"});
         let diagnostic = Diagnostic::default();
-        let offered = import_action(&uri, &diagnostic, "helper", &[elsewhere.clone(), here], |module| {
+        let hits = [elsewhere.clone(), here, also_here];
+        let offered = import_action(&uri, &diagnostic, "helper", &hits, |module| {
             import_edit(source, Some(&ast), module, "helper")
         });
         assert!(

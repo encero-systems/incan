@@ -498,12 +498,11 @@ pub(super) fn program_entrypoints(
     let mut entries = Vec::new();
     for source in &unit.program_entries {
         let selected = unit.project_root.join(source);
-        let path = selected
-            .canonicalize()
+        let path = incan_loaf_names::physical(&selected)
             .map_err(|error| format!("cannot resolve program entry {}: {error}", selected.display()))?;
         let index = files
             .iter()
-            .position(|file| Path::new(file) == path)
+            .position(|file| crate::frontend::source_keys::same_place(Path::new(file), &path))
             .ok_or_else(|| format!("program entry {} is not a collected module", source.display()))?;
         let body = bodies[index]
             .bodies
@@ -592,9 +591,9 @@ fn retained_namespace_bodies(
             let start = callable_end;
             callable_end += module.loaf_callables.len();
             let callables = start..callable_end;
-            let relative = source.file_path.strip_prefix(project).ok()?.to_str()?;
-            if !records.retains_namespace(relative)
-                || (restored.contains(relative) && rebound.contains_key(&source.file_path))
+            let relative = crate::frontend::source_keys::source_key(project, &source.file_path)?;
+            if !records.retains_namespace(&relative)
+                || (restored.contains(&relative) && rebound.contains_key(&source.file_path))
             {
                 return None;
             }

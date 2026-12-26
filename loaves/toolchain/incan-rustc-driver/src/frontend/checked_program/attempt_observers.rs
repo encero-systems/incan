@@ -99,10 +99,11 @@ impl AttemptObservers {
             let mut reader = incan_frontend::typechecker::TypeChecker::new();
             reader.set_loaves(std::sync::Arc::clone(session.loaves()));
             for module in sources.modules {
-                let Ok(source) = module.file_path.strip_prefix(&sources.unit.project_root) else {
+                let Some(source) =
+                    crate::frontend::source_keys::source_key(&sources.unit.project_root, &module.file_path)
+                else {
                     continue;
                 };
-                let source = source.to_string_lossy();
                 let Some(interface) = analysis.lowering_namespace_interface(&source) else {
                     continue;
                 };

@@ -14,11 +14,10 @@ pub(super) fn observe(reads: &mut SignatureDocumentation, root: &Path, file: &Pa
     if selected.peek().is_none() {
         return;
     }
-    let Ok(module) = file.strip_prefix(root) else { return };
-    reads
-        .entry(module.to_string_lossy().into_owned())
-        .or_default()
-        .extend(selected.cloned());
+    let Some(module) = crate::frontend::source_keys::source_key(root, file) else {
+        return;
+    };
+    reads.entry(module).or_default().extend(selected.cloned());
 }
 
 /// Bind fresh reads and just the namespaces actually admitted from the supplied graph pages.

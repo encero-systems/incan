@@ -97,7 +97,10 @@ impl MixedDebugSources {
             .texts
             .into_iter()
             .map(|(file, text)| {
-                let real = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), Path::new(&file)));
+                let real = FileName::Real(
+                    map.path_mapping()
+                        .to_real_filename(map.working_dir(), rustc_source_name(Path::new(&file)).as_path()),
+                );
                 let name = FileName::Custom(real.prefer_remapped_unconditionally().to_string());
                 (file, map.new_source_file(name, text))
             })
@@ -164,7 +167,10 @@ impl CapturedSources {
                 .is_some_and(|positions| !positions.is_identity())
                 && let Some(text) = self.input.texts.remove(logical)
             {
-                let name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
+                let name = FileName::Real(
+                    map.path_mapping()
+                        .to_real_filename(map.working_dir(), rustc_source_name(path).as_path()),
+                );
                 self.authored.insert(
                     registration,
                     AuthoredCapture {
@@ -182,7 +188,10 @@ impl CapturedSources {
         let Some(text) = self.read_text(logical, path)? else {
             return Ok(None);
         };
-        let real_name = FileName::Real(map.path_mapping().to_real_filename(map.working_dir(), path));
+        let real_name = FileName::Real(
+            map.path_mapping()
+                .to_real_filename(map.working_dir(), rustc_source_name(path).as_path()),
+        );
         let display_name = FileName::Custom(real_name.prefer_remapped_unconditionally().to_string());
         let (name, authored_name) = match self.names {
             CapturedSourceNames::Files => (real_name, display_name),
@@ -454,7 +463,7 @@ impl<'a> Sources<'a> {
             let real = self
                 .map
                 .path_mapping()
-                .to_real_filename(self.map.working_dir(), &checked.name);
+                .to_real_filename(self.map.working_dir(), rustc_source_name(&checked.name).as_path());
             return Ok(self.map.new_source_file(FileName::Real(real), checked.text));
         }
         let path = Path::new(file);
@@ -559,4 +568,11 @@ mod tests {
         );
         retain_checked_sources(&[])
     }
+}
+
+/// The name a source is registered under in rustc's source map, which `file!()`, panic locations and debug information
+/// show: its plain spelling, which on Windows drops the verbatim prefix (`\\?\C:\…`) a resolved path carries, so they
+/// show the path a developer types. Elsewhere the path as it is.
+fn rustc_source_name(path: &Path) -> PathBuf {
+    crate::frontend::source_keys::plain(path).into_owned()
 }

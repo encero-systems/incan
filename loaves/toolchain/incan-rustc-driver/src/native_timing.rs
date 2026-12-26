@@ -9,11 +9,13 @@
 //! The `handoff` setting adds the exact flushed and decoded packet fingerprints to the existing trace.
 
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod error_output;
+
+use error_output::Redirected;
 
 /// The prefix rustc gives its JSON phase records.
 const RUSTC_RECORD: &[u8] = b"time: ";
@@ -132,8 +134,8 @@ impl Timing {
             "interval": now.duration_since(clock.previous).as_secs_f64(),
             "ended_ns": ended_ns,
             "process": std::process::id(),
-            "footprint": crate::worker::footprint(),
-            "live": crate::worker::live_heap(),
+            "footprint": crate::memory_readings::footprint(),
+            "live": crate::memory_readings::live_heap(),
         });
         write_trace(format!("native-time: {record}\n").as_bytes());
         clock.previous = now;
@@ -159,8 +161,8 @@ pub(crate) fn record_resident_stores(stores: impl FnOnce() -> Vec<(&'static str,
         .collect();
     let record = serde_json::json!({
         "process": std::process::id(),
-        "footprint": crate::worker::footprint(),
-        "live": crate::worker::live_heap(),
+        "footprint": crate::memory_readings::footprint(),
+        "live": crate::memory_readings::live_heap(),
         "stores": kept,
     });
     write_trace(format!("resident-stores: {record}\n").as_bytes());
@@ -172,9 +174,9 @@ pub(crate) fn release_idle_owner(owner: &'static str, release: impl FnOnce()) {
         release();
         return;
     }
-    let before = crate::worker::live_heap();
+    let before = crate::memory_readings::live_heap();
     release();
-    let after = crate::worker::live_heap();
+    let after = crate::memory_readings::live_heap();
     let record = serde_json::json!({"owner": owner, "process": std::process::id(), "before": before, "after": after});
     write_trace(format!("resident-idle-release: {record}\n").as_bytes());
 }
@@ -213,8 +215,8 @@ fn sample_heap() {
                 let record = serde_json::json!({
                     "ended_ns": ended_ns,
                     "process": std::process::id(),
-                    "footprint": crate::worker::footprint(),
-                    "live": crate::worker::live_heap(),
+                    "footprint": crate::memory_readings::footprint(),
+                    "live": crate::memory_readings::live_heap(),
                 });
                 write_trace(format!("heap-sample: {record}\n").as_bytes());
             }
@@ -253,12 +255,12 @@ fn write_phase(phase: &str, seconds: f64, reads: &str, writes: &str) {
 }
 
 /// The stderr of one timed rustc run, held in an anonymous file while it runs and routed when it ends. rustc's copy
-/// of the standard library prints with its own console state, so only the descriptor itself can be redirected.
+/// of the standard library prints with its own console state, so only the process's stderr itself can be redirected.
 pub(crate) struct Capture(Option<Held>);
 
-/// The original stderr descriptor and the anonymous file standing in for it.
+/// The redirection of stderr and the anonymous file standing in for it.
 struct Held {
-    original: OwnedFd,
+    redirected: Redirected,
     file: File,
 }
 
@@ -283,8 +285,7 @@ impl Capture {
             return;
         };
         let _ = std::io::stderr().flush();
-        // SAFETY: both descriptors are open: the saved original stderr and the process's stderr slot.
-        unsafe { libc::dup2(held.original.as_raw_fd(), libc::STDERR_FILENO) };
+        held.redirected.restore();
         let mut captured = Vec::new();
         if held.file.seek(SeekFrom::Start(0)).is_err() || held.file.read_to_end(&mut captured).is_err() {
             return;
@@ -368,33 +369,12 @@ fn record_codegen(codegen_link: Option<Duration>, link_seconds: Option<f64>, llv
     );
 }
 
-/// Redirect stderr into a new anonymous file, keeping the original descriptor.
+/// Redirect stderr into a new anonymous file, which only this process can reach.
 fn hold() -> std::io::Result<Held> {
-    let path = incan_driver::invocation_inputs::temporary_root().join(format!(
-        "incan-timing-{}-{:?}",
-        std::process::id(),
-        Instant::now()
-    ));
-    let file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
-    std::fs::remove_file(&path)?;
+    let file = tempfile::tempfile_in(incan_driver::invocation_inputs::temporary_root())?;
     std::io::stderr().flush()?;
-    // SAFETY: dup borrows the live stderr descriptor and returns a new descriptor that OwnedFd closes once.
-    let copied = unsafe { libc::dup(libc::STDERR_FILENO) };
-    if copied < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the successful dup above returned this unique descriptor.
-    let original = unsafe { OwnedFd::from_raw_fd(copied) };
-    // SAFETY: both descriptors are open: the anonymous file and the process's stderr.
-    if unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(Held { original, file })
+    let redirected = Redirected::to(&file)?;
+    Ok(Held { redirected, file })
 }
 
 impl Drop for Capture {

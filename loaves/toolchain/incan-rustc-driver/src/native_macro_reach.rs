@@ -285,7 +285,6 @@ fn parse_dependency(line: &str) -> Result<Dependency, String> {
 #[cfg(test)]
 mod tests {
     use super::{Metadata, SUMMARIES};
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -349,9 +348,13 @@ mod tests {
 
     /// The toolchain's own library is the one that physically lies in it: a link under the toolchain to a library
     /// elsewhere stays governed, a link to the toolchain itself does not change what is shipped, and a unit that
-    /// expands a macro is governed even when every library is the toolchain's.
+    /// expands a macro is governed even when every library is the toolchain's. Windows makes such links only with a
+    /// privilege that ordinary users lack.
+    #[cfg(unix)]
     #[test]
     fn only_a_physical_toolchain_library_is_exempt() -> Result<(), String> {
+        use std::collections::BTreeSet;
+
         let failed = |error: std::io::Error| error.to_string();
         let scratch = tempfile::tempdir().map_err(failed)?;
         let toolchain = scratch.path().join("toolchain");

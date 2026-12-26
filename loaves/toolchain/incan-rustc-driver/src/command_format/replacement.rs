@@ -1,20 +1,29 @@
 //! Own the observed source and publish a complete replacement in its original directory.
 
-use std::{
-    fs::{self, File, FileTimes, Metadata, OpenOptions},
-    io::{self, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::{Path, PathBuf},
-};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use internal_models_bindings::FileStatus;
+
+use crate::adapter::stable_link::open_unfollowed;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as host;
+#[cfg(windows)]
+use windows as host;
 
 /// An authored source held open while the formatter parses and renders it.
 pub(super) struct AuthoredSource {
     path: PathBuf,
     file: File,
-    original: Metadata,
+    original: FileStatus,
+    metadata: Metadata,
     pub(super) text: String,
 }
 
@@ -22,33 +31,30 @@ impl AuthoredSource {
     /// Resolve an explicitly named symlink to its target and read one observation of the source.
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let original = file.metadata()?;
-        if !original.is_file() {
+        let mut file = open_unfollowed(OpenOptions::new().read(true), &path)?;
+        let metadata = file.metadata()?;
+        let original = FileStatus::of_file(&file)?;
+        if !original.regular {
             return Err(io::Error::other("formatting requires a regular source file"));
         }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        require_same(&original, &file.metadata()?)?;
+        require_same(&original, &FileStatus::of_file(&file)?)?;
         Ok(Self {
             path,
             file,
             original,
+            metadata,
             text,
         })
     }
 
     /// Keep the current source intact until its verified, synced replacement is ready to rename.
     pub(super) fn replace(self, content: &str) -> io::Result<()> {
-        let target = OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)?;
-        require_same(&self.original, &target.metadata()?)?;
-        if self.original.nlink() != 1 {
+        let target = open_unfollowed(OpenOptions::new().write(true), &self.path)?;
+        require_same(&self.original, &FileStatus::of_file(&target)?)?;
+        drop(target);
+        if self.original.links != 1 {
             return Err(io::Error::other(
                 "cannot atomically format a source file with multiple hard links",
             ));
@@ -59,26 +65,21 @@ impl AuthoredSource {
             .ok_or_else(|| io::Error::other("source has no parent directory"))?;
         let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
         replacement.write_all(content.as_bytes())?;
-        preserve_metadata(&self.file, replacement.as_file(), &self.original)?;
-        replacement.as_file().sync_all()?;
-        require_same(&self.original, &fs::symlink_metadata(&self.path)?)?;
-        replacement.persist(&self.path).map_err(|error| error.error)?;
-        Ok(())
+        host::publish(&self.file, &self.metadata, replacement, &self.path, || {
+            require_same(&self.original, &FileStatus::of_path(&self.path, false)?)
+        })
     }
 }
 
 /// Refuse publication after an intervening replacement or write to the observed source.
-fn require_same(original: &Metadata, current: &Metadata) -> io::Result<()> {
-    let identity = |metadata: &Metadata| {
+fn require_same(original: &FileStatus, current: &FileStatus) -> io::Result<()> {
+    let identity = |status: &FileStatus| {
         (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-            metadata.nlink(),
+            (status.volume, status.file_id, status.file_id_high),
+            status.size,
+            (status.modified_seconds, status.modified_nanos),
+            (status.changed_seconds, status.changed_nanos),
+            status.links,
         )
     };
     if identity(original) != identity(current) {
@@ -87,85 +88,10 @@ fn require_same(original: &Metadata, current: &Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Preserve ownership, access time, mode, ACLs and extended attributes. The new contents receive a fresh mtime.
-fn preserve_metadata(source: &File, staged: &File, original: &Metadata) -> io::Result<()> {
-    let current = staged.metadata()?;
-    if (original.uid(), original.gid()) != (current.uid(), current.gid()) {
-        // SAFETY: the live staged file owns this descriptor for the whole call.
-        if unsafe { libc::fchown(staged.as_raw_fd(), original.uid(), original.gid()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    staged.set_permissions(original.permissions())?;
-    staged.set_times(FileTimes::new().set_accessed(original.accessed()?))?;
-    copy_access_attributes(source, staged)
-}
-
-/// Copy the original file's ACL and extended attributes using its open descriptors.
-#[cfg(target_os = "macos")]
-fn copy_access_attributes(source: &File, staged: &File) -> io::Result<()> {
-    // SAFETY: both descriptors remain open and a null copy state requests the default owned state.
-    let copied = unsafe {
-        libc::fcopyfile(
-            source.as_raw_fd(),
-            staged.as_raw_fd(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_ACL | libc::COPYFILE_XATTR,
-        )
-    };
-    if copied == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Copy Linux extended attributes, including any POSIX access ACL, from the observed inode.
-#[cfg(target_os = "linux")]
-fn copy_access_attributes(source: &File, staged: &File) -> io::Result<()> {
-    use std::{ffi::CStr, ptr};
-
-    let from = source.as_raw_fd();
-    let to = staged.as_raw_fd();
-    // SAFETY: the descriptors are owned by the caller and each pointer is null for a size query or points to a live
-    // buffer.
-    unsafe {
-        let names_len =
-            usize::try_from(libc::flistxattr(from, ptr::null_mut(), 0)).map_err(|_| io::Error::last_os_error())?;
-        if names_len == 0 {
-            return Ok(());
-        }
-        let mut names = vec![0; names_len];
-        let count = usize::try_from(libc::flistxattr(from, names.as_mut_ptr().cast(), names.len()))
-            .map_err(|_| io::Error::last_os_error())?;
-        let mut names = &names[..count];
-        while !names.is_empty() {
-            let name = CStr::from_bytes_until_nul(names).map_err(io::Error::other)?;
-            names = &names[name.to_bytes_with_nul().len()..];
-            let length = usize::try_from(libc::fgetxattr(from, name.as_ptr(), ptr::null_mut(), 0))
-                .map_err(|_| io::Error::last_os_error())?;
-            let mut value = vec![0; length];
-            let count = usize::try_from(libc::fgetxattr(
-                from,
-                name.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            ))
-            .map_err(|_| io::Error::last_os_error())?;
-            if count > value.len() {
-                return Err(io::Error::other("source attributes changed while formatting"));
-            }
-            if libc::fsetxattr(to, name.as_ptr(), value.as_ptr().cast(), count, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::{AuthoredSource, fs, io};
+    use super::{AuthoredSource, io};
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     /// Keep the requested symlink and mode, and refuse a replacement if the observed target changed.

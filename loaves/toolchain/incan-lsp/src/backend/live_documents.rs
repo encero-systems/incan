@@ -18,14 +18,43 @@ pub(super) struct LiveBuffer {
 }
 
 impl LiveBuffer {
-    /// Resolve the file identity once per open lifetime on the blocking overlay thread.
+    /// Resolve the file identity once per open lifetime on the blocking overlay thread, in its physical spelling: on
+    /// Windows without the verbatim prefix, so Oven is sent the form its own answers use.
     pub(super) fn path(&self) -> Option<&Path> {
         let path = self.path.as_ref()?;
-        Some(
-            path.canonical
-                .get_or_init(|| path.nominal.canonicalize().unwrap_or_else(|_| path.nominal.clone())),
-        )
+        Some(path.canonical.get_or_init(|| resolved(&path.nominal)))
     }
+}
+
+/// The one form in which the editor's files, Oven's answers and the open buffers are compared: the path in its physical
+/// spelling. A path resolved in any other way may not equal it: on Windows `canonicalize` alone adds the verbatim
+/// prefix. A file that is not on disk yet takes the spelling of its deepest folder that is, because Oven refuses an
+/// open buffer whose existing folder is named in another way. A path of which nothing resolves stays as it was named.
+pub(super) fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|known| {
+            let physical = incan_loaf_names::physical(known).ok()?;
+            let missing = path.strip_prefix(known).ok()?;
+            // Joining an empty rest would end the path of an existing file in a separator.
+            Some(if missing.as_os_str().is_empty() {
+                physical
+            } else {
+                physical.join(missing)
+            })
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The open document that `uri` names. Clients write one file's address in more than one way (`file:///c%3A/a.incn`
+/// and `file:///C:/a.incn`), so where no document has the same address, the files the addresses name are compared.
+pub(super) fn open_document<'a, D>(documents: &'a HashMap<Url, D>, uri: &Url) -> Option<&'a D> {
+    documents.get(uri).or_else(|| {
+        let path = uri.to_file_path().ok()?;
+        documents
+            .iter()
+            .find(|(open, _)| open.to_file_path().is_ok_and(|open| open == path))
+            .map(|(_, document)| document)
+    })
 }
 
 /// Path identity shared by every revision of one open buffer.
@@ -145,5 +174,86 @@ impl LiveSnapshot {
             .into_iter()
             .map(|(path, buffer)| (path, Arc::clone(&buffer.source)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, LiveDocuments, Url, open_document, resolved};
+
+    /// An open file is found by any address a client may write for it, and another file is not.
+    #[test]
+    fn an_open_document_is_found_by_any_of_its_addresses() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(windows)]
+        let (open, same, other) = (
+            "file:///c%3A/work/a.incn",
+            "file:///C:/work/a.incn",
+            "file:///d%3A/work/a.incn",
+        );
+        #[cfg(not(windows))]
+        let (open, same, other) = ("file:///work/%61.incn", "file:///work/a.incn", "file:///work/b.incn");
+        let documents = HashMap::from([(Url::parse(open)?, "buffer")]);
+        assert_eq!(open_document(&documents, &Url::parse(open)?), Some(&"buffer"));
+        assert_eq!(open_document(&documents, &Url::parse(same)?), Some(&"buffer"));
+        assert_eq!(open_document(&documents, &Url::parse(other)?), None);
+        assert_eq!(open_document(&documents, &Url::parse("untitled:one")?), None);
+        Ok(())
+    }
+
+    /// The path a buffer is known by is the one its file resolves to however the client wrote it, so a path in
+    /// Oven's answer, resolved the same way, equals it.
+    #[test]
+    fn a_buffer_and_an_answer_name_one_file_alike() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-lsp-live-{}.incn", std::process::id()));
+        std::fs::write(&path, "")?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
+            #[cfg(windows)]
+            let uri = Url::parse(&format!("file://{}", uri.path().replacen(':', "%3A", 1)))?;
+            let buffer = LiveDocuments::default()
+                .update(&uri, String::new(), 1, true)
+                .ok_or("open was ignored")?;
+            assert_eq!(buffer.path(), Some(resolved(&path).as_path()));
+            assert_eq!(resolved(&std::fs::canonicalize(&path)?), resolved(&path));
+            Ok(())
+        })();
+        std::fs::remove_file(path)?;
+        result
+    }
+
+    /// A file that is not saved yet is known by its folder's physical spelling, which is the only one Oven accepts,
+    /// also when the folders it will be saved in do not exist.
+    #[test]
+    fn an_unsaved_file_takes_its_folders_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-lsp-unsaved-{}", std::process::id()));
+        let real = folder.join("real");
+        std::fs::create_dir_all(&real)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            // Windows clients write the drive in lower case, and a folder's name in any case is that folder.
+            #[cfg(windows)]
+            let named = {
+                let (drive, rest) = real.to_str().ok_or("not Unicode")?.split_at(1);
+                std::path::PathBuf::from(format!("{}{}", drive.to_lowercase(), rest.replace("real", "REAL")))
+            };
+            #[cfg(unix)]
+            let named = {
+                let link = folder.join("link");
+                std::os::unix::fs::symlink(&real, &link)?;
+                link
+            };
+            let physical = incan_loaf_names::physical(&real)?;
+            assert_eq!(resolved(&named).as_os_str(), physical.as_os_str());
+            for missing in ["new.incn", "later"] {
+                assert_eq!(
+                    resolved(&named.join(missing)).as_os_str(),
+                    physical.join(missing).as_os_str()
+                );
+            }
+            let nested = resolved(&named.join("later").join("new.incn"));
+            assert_eq!(nested.as_os_str(), physical.join("later").join("new.incn").as_os_str());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(folder)?;
+        result
     }
 }

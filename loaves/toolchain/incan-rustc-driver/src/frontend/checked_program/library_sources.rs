@@ -49,19 +49,15 @@ pub(super) fn authored_declaration_sources(
     };
     let mut admitted = AuthoredDeclarationSources::new();
     for module in modules {
-        let path = module
-            .file_path
-            .strip_prefix(&unit.project_root)
-            .ok()
-            .and_then(Path::to_str)
-            .ok_or_else(|| {
+        let path =
+            crate::frontend::source_keys::source_key(&unit.project_root, &module.file_path).ok_or_else(|| {
                 format!(
                     "checked source is outside the declaring Loaf: {}",
                     module.file_path.display()
                 )
             })?;
         let expected = inputs
-            .get(path)
+            .get(&path)
             .ok_or_else(|| format!("checked source has no authored input receipt: {path}"))?;
         if Sha256::digest(module.source.as_bytes()).as_slice() != expected {
             return Err(format!(
@@ -70,7 +66,7 @@ pub(super) fn authored_declaration_sources(
         }
         let name = canonicalize_source_module_segments(&module.path_segments);
         let source = AuthoredSource {
-            path: path.to_owned(),
+            path: path.clone(),
             digest: *expected,
         };
         if admitted.insert(name, source).is_some() {

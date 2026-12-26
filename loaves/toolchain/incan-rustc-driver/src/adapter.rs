@@ -313,15 +313,17 @@ const OBJECT_PREFIX_ARGUMENT: &str = "-Clink-arg=-Wl,-oso_prefix,";
 /// metadata a unit otherwise carries (`incan-unit-`, or a library's whole-plan `incan-library-plan-` digest that the
 /// archive-reuse receipt keeps) would make rustc start a new incremental crate directory on every edit. A compile
 /// holds its private output and the associated incremental session for its whole run; one that finds them held waits
-/// for them, since compiling another way would give the same unit other bytes. The session is named by the crates the
-/// unit links (`linked`) as well, see [`incremental_session`]. `state` is the directory that keeps the unit's native
-/// state between builds. A compile that was given none takes the stable identity and keeps nothing. `timing` reports
-/// the wait for the private output as its own interval.
+/// for them, since compiling another way would give the same unit other bytes. The session is named by the compiler
+/// generation that lowered the unit (`producer`) and by the crates the unit links (`linked`) as well, see
+/// [`incremental_session`]. `state` is the directory that keeps the unit's native state between builds. A
+/// compile that was given none takes the stable identity and keeps nothing. `timing` reports the wait for the private
+/// output as its own interval.
 fn native_incremental(
     args: &mut Vec<String>,
     scope: &OutputScope<'_>,
     target: &str,
     state: Option<&Path>,
+    producer: &str,
     linked: &[(String, PathBuf)],
     timing: &mut crate::native_timing::Timing,
 ) -> Result<Option<PrivateOutput>, DriverError> {
@@ -341,7 +343,7 @@ fn native_incremental(
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
     if let Some((held, state)) = private.as_mut().zip(state) {
-        let incremental = held.incremental_session(state, &named, linked)?;
+        let incremental = held.incremental_session(state, &named, producer, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);

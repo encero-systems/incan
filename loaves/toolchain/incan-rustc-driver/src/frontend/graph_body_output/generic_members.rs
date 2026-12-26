@@ -1,6 +1,6 @@
 //! Select the existing checked member authority for eligible generic lowering requests.
 
-use super::{BodyIrModule, CanonicalSymbolId, CompilerNodeId, GraphBodyOutput, ParsedModule, Path};
+use super::{BodyIrModule, CanonicalSymbolId, CompilerNodeId, GraphBodyOutput, ParsedModule};
 use crate::frontend::CompilationAnalysis;
 use incan_frontend::loaf_index::LoafIndex;
 use incan_semantics_core::SemanticSourceTargetKind;
@@ -47,14 +47,10 @@ impl GraphBodyOutput {
             if candidates.peek().is_none() {
                 continue;
             }
-            let Some(source) = module
-                .file_path
-                .strip_prefix(&self.project_root)
-                .ok()
-                .and_then(Path::to_str)
-            else {
+            let Some(source) = crate::frontend::source_keys::source_key(&self.project_root, &module.file_path) else {
                 continue;
             };
+            let source = source.as_str();
             let restored;
             let names = if let Some(names) = fresh.get(source) {
                 *names

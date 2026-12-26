@@ -39,7 +39,7 @@ pub(super) fn compile(
     let input = directory.join("lib.rs");
     let output = directory.join(format!("lib{name}.rlib"));
     fs::write(&input, source)?;
-    let mut command = Command::new(sysroot.join("bin/rustc"));
+    let mut command = Command::new(crate::identity::compiler_program(sysroot));
     command
         .arg("--sysroot")
         .arg(sysroot)

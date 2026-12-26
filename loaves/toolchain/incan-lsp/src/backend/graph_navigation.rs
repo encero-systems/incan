@@ -13,7 +13,7 @@ use tower_lsp::lsp_types::{
 
 use crate::diagnostics::LineIndex;
 
-use super::live_documents::{LiveBuffer, LiveSnapshot};
+use super::live_documents::{LiveBuffer, LiveSnapshot, resolved};
 
 /// What one graph ask needs of the editor: the asking document's buffer and version, and every open buffer.
 pub(super) struct GraphRequest {
@@ -209,7 +209,7 @@ impl<'a> ReplySources<'a> {
             let canonical = if self.open.contains_key(path) {
                 path.to_path_buf()
             } else {
-                path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+                resolved(path)
             };
             self.canonical.insert(path.to_path_buf(), canonical);
         }
@@ -240,6 +240,26 @@ impl<'a> ReplySources<'a> {
 #[cfg(test)]
 mod tests {
     use super::{HashMap, ReplySources};
+
+    /// A hit on an open file is mapped against its buffer, not the file on disk, though the answer writes the file's
+    /// path another way.
+    #[test]
+    fn a_hit_on_an_open_file_reads_its_buffer() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = std::env::temp_dir().join(format!("incan-lsp-open-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let path = folder.join("a.incn");
+            std::fs::write(&path, "saved\n")?;
+            let open = HashMap::from([(super::resolved(&path), std::sync::Arc::from("\n\nunsaved\n"))]);
+            let named = std::fs::canonicalize(&folder)?.join("a.incn");
+            let hit = serde_json::json!({"path": named, "start": 2, "end": 9});
+            let location = ReplySources::new(&open).location(&hit).ok_or("no location")?;
+            assert_eq!(location.range.start.line, 2);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(folder)?;
+        result
+    }
 
     /// A closed source remains the same observation for every hit until the next reply.
     #[test]
