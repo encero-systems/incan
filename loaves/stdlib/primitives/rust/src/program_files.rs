@@ -30,9 +30,9 @@ pub fn replace_running_program(staged: &Path, destination: &Path) -> io::Result<
 ///
 /// Windows starts no program by a plain path of 260 or more characters, and Rust hands it such a path unchanged: the
 /// start fails with "cannot find the path" although the file is there. The verbatim spelling starts, so a path of that
-/// length gets it, and the program then sees itself under it. A shorter path, a bare name that is searched for, and a
-/// batch file, which `cmd` opens and which takes no verbatim path of that length, stay as they are; so does every path
-/// on Unix.
+/// length gets it, and the program then sees itself under it. A program given without `.exe` counts with it. A shorter
+/// path, a bare name that is searched for, and a batch file, which `cmd` opens and which takes no verbatim path of that
+/// length, stay as they are; so does every path on Unix.
 pub fn startable_program(program: &Path) -> PathBuf {
     host::startable_program(program)
 }
@@ -148,7 +148,16 @@ pub(crate) mod host {
         let Ok(absolute) = std::path::absolute(program) else {
             return program.to_owned();
         };
-        if absolute.as_os_str().encode_wide().count() < UNSTARTABLE_UNITS {
+        // Rust appends `.exe` to a program that is given without it, and the start gets that longer path.
+        let ending = if absolute
+            .extension()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("exe"))
+        {
+            0
+        } else {
+            ".exe".len()
+        };
+        if absolute.as_os_str().encode_wide().count() + ending < UNSTARTABLE_UNITS {
             return program.to_owned();
         }
         let prefix = match absolute.components().next() {
@@ -449,6 +458,38 @@ mod tests {
         replace_running_program(&at("staged"), &at("tOOL.EXE"))?;
         assert!(!at(&gone).exists() && at(&other).exists());
         assert_eq!(fs::read(at("Tool.exe"))?, b"new");
+        Ok(())
+    }
+
+    /// A program given without `.exe`, which the start appends, gets the spelling by its whole length, and starts.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_without_its_ending_starts_from_a_long_path() -> TestResult {
+        use super::startable_program;
+        use std::os::windows::ffi::OsStrExt;
+
+        let directory = tempdir()?;
+        let source = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("no Windows folder")?)
+            .join(r"System32\where.exe");
+        let units = |path: &std::path::Path| path.as_os_str().encode_wide().count();
+        let mut folder = directory.path().canonicalize()?;
+        folder = folder.to_str().ok_or("not Unicode")?.trim_start_matches(r"\\?\").into();
+        while units(&folder) < 200 {
+            folder.push("d".repeat(20));
+        }
+        fs::create_dir_all(&folder)?;
+        for length in [255, 256, 259, 260] {
+            let program = folder.join("p".repeat(length - units(&folder) - 1));
+            assert_eq!(units(&program), length);
+            fs::copy(&source, program.with_extension("exe"))?;
+            let ended = std::process::Command::new(startable_program(&program))
+                .arg("/?")
+                .output();
+            assert!(
+                ended.is_ok_and(|output| output.status.success()),
+                "{length} characters without the ending"
+            );
+        }
         Ok(())
     }
 }
