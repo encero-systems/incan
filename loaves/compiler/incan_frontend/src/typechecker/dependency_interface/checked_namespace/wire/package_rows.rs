@@ -72,14 +72,75 @@ impl Project for PackageDeclarationPath {
     }
 }
 
-/// The open scope of this thread: the package identities a write has named so far, by row, or the identities a
-/// restore's rows resolved to.
+/// The package identities one stored record has named so far, by row. A record written in several sittings keeps one
+/// table: each sitting writes inside [`PackageRows::write`], which numbers an identity seen before by its earlier row.
+#[derive(Debug, Default)]
+pub struct PackageRows {
+    rows: Vec<CanonicalSymbolId>,
+    index: HashMap<CanonicalSymbolId, usize>,
+}
+
+impl PackageRows {
+    /// Run `write` inside this table's writing scope: each package identity it projects, or passes to
+    /// [`stored_identity`], is written as its row.
+    pub fn write<T>(&mut self, write: impl FnOnce() -> T) -> Result<T, CheckedNamespaceError> {
+        let open = OpenScope::enter(Scope::Writing(std::mem::take(self))).map_err(CheckedNamespaceError::Invalid)?;
+        let written = write();
+        let Some(Scope::Writing(rows)) = open.close() else {
+            return Err(CheckedNamespaceError::Invalid(
+                "the package path scope closed early".into(),
+            ));
+        };
+        *self = rows;
+        Ok(written)
+    }
+
+    /// The identities named so far, by row.
+    pub fn identities(&self) -> &[CanonicalSymbolId] {
+        &self.rows
+    }
+
+    /// Each row's path, in row order. Two rows with one path name declarations the path cannot tell apart.
+    pub fn paths(
+        &self,
+        path: impl Fn(&CanonicalSymbolId) -> Result<PackageDeclarationPath, PackagePathRefusal>,
+    ) -> Result<Vec<PackageDeclarationPath>, PackagePathRefusal> {
+        let paths = self.rows.iter().map(path).collect::<Result<Vec<_>, _>>()?;
+        let mut sorted = paths.iter().collect::<Vec<_>>();
+        sorted.sort();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(PackagePathRefusal::Ambiguous);
+        }
+        Ok(paths)
+    }
+}
+
+/// The identities a stored record's package path table resolved to against the libraries as they are now, by row.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedRows(std::sync::Arc<[CanonicalSymbolId]>);
+
+impl ResolvedRows {
+    /// Resolve every path of a stored table. A path that names no declaration, or more than one, refuses the table.
+    pub fn resolve(
+        paths: &[PackageDeclarationPath],
+        resolve: impl Fn(&PackageDeclarationPath) -> Result<CanonicalSymbolId, PackagePathRefusal>,
+    ) -> Result<Self, PackagePathRefusal> {
+        Ok(Self(paths.iter().map(resolve).collect::<Result<_, _>>()?))
+    }
+
+    /// Run `restore` inside this table's restoring scope: each marked span it reads becomes its row's identity.
+    pub fn restore<T>(&self, restore: impl FnOnce() -> Result<T, String>) -> Result<T, CheckedNamespaceError> {
+        let open = OpenScope::enter(Scope::Restoring(self.0.clone())).map_err(CheckedNamespaceError::Restore)?;
+        let restored = restore().map_err(CheckedNamespaceError::Restore);
+        drop(open);
+        restored
+    }
+}
+
+/// The open scope of this thread: the table a write is filling, or the identities a restore's rows resolved to.
 enum Scope {
-    Writing {
-        rows: Vec<CanonicalSymbolId>,
-        index: HashMap<CanonicalSymbolId, usize>,
-    },
-    Restoring(Vec<CanonicalSymbolId>),
+    Writing(PackageRows),
+    Restoring(std::sync::Arc<[CanonicalSymbolId]>),
 }
 
 thread_local! {
@@ -120,7 +181,7 @@ pub(super) fn stored_span(identity: &CanonicalSymbolId) -> HirSourceSpan {
         return identity.declaration_span;
     }
     SCOPE.with(|open| match open.borrow_mut().as_mut() {
-        Some(Scope::Writing { rows, index }) => {
+        Some(Scope::Writing(PackageRows { rows, index })) => {
             let row = *index.entry(identity.clone()).or_insert_with(|| {
                 rows.push(identity.clone());
                 rows.len() - 1
@@ -133,6 +194,23 @@ pub(super) fn stored_span(identity: &CanonicalSymbolId) -> HirSourceSpan {
         }
         _ => identity.declaration_span,
     })
+}
+
+/// The identity a byte or text field stores: inside a writing scope a package identity's span is its row's marker.
+pub fn stored_identity(identity: &CanonicalSymbolId) -> CanonicalSymbolId {
+    CanonicalSymbolId {
+        declaration_span: stored_span(identity),
+        ..identity.clone()
+    }
+}
+
+/// The identity a byte or text field read back: one whose span names a row becomes the identity that row resolved to
+/// in this thread's restoring scope; any other is as it was stored.
+pub fn current_identity(stored: CanonicalSymbolId) -> Result<CanonicalSymbolId, String> {
+    match stored_row(&stored.declaration_span) {
+        Some(row) => restored_identity(stored, row),
+        None => Ok(stored),
+    }
 }
 
 /// The row a stored span names in place of a source range, if it carries the marker.
@@ -169,26 +247,15 @@ pub(super) fn project_with_package_paths(
     project: impl FnOnce() -> Cell,
     path: impl Fn(&CanonicalSymbolId) -> Result<PackageDeclarationPath, PackagePathRefusal>,
 ) -> Result<(Cell, Vec<PackageDeclarationPath>), CheckedNamespaceError> {
-    let open = OpenScope::enter(Scope::Writing {
-        rows: Vec::new(),
-        index: HashMap::new(),
-    })
-    .map_err(CheckedNamespaceError::Invalid)?;
-    let mut cell = project();
-    let Some(Scope::Writing { rows, .. }) = open.close() else {
-        return Err(CheckedNamespaceError::Invalid(
-            "the package path scope closed early".into(),
-        ));
-    };
+    let mut rows = PackageRows::default();
+    let mut cell = rows.write(project)?;
     let mut paths = rows
-        .iter()
+        .paths(path)?
+        .into_iter()
         .enumerate()
-        .map(|(row, identity)| Ok((path(identity)?, row)))
-        .collect::<Result<Vec<_>, PackagePathRefusal>>()?;
+        .map(|(row, path)| (path, row))
+        .collect::<Vec<_>>();
     paths.sort();
-    if paths.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return Err(PackagePathRefusal::Ambiguous.into());
-    }
     let mut renumbered = vec![0; paths.len()];
     for (row, (_, written)) in paths.iter().enumerate() {
         renumbered[*written] = row;
@@ -204,11 +271,7 @@ pub(super) fn restore_with_package_paths<T>(
     resolve: impl Fn(&PackageDeclarationPath) -> Result<CanonicalSymbolId, PackagePathRefusal>,
     restore: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, CheckedNamespaceError> {
-    let rows = paths.iter().map(resolve).collect::<Result<Vec<_>, _>>()?;
-    let open = OpenScope::enter(Scope::Restoring(rows)).map_err(CheckedNamespaceError::Restore)?;
-    let restored = restore().map_err(CheckedNamespaceError::Restore);
-    drop(open);
-    restored
+    ResolvedRows::resolve(paths, resolve)?.restore(restore)
 }
 
 /// Rewrite each marked span's row by `renumbered`.

@@ -13,6 +13,7 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphBodyRecords, GraphNamespaceHeader, GraphNamespaceInterface,
 };
 use incan_frontend::loaf_index::RustLookupWitness;
+use incan_frontend::package_paths::{PackagePathBook, PackageRows};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
 use incan_frontend::typechecker::executable_frames::{
@@ -26,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 mod attach;
 mod generic_members;
+mod package_roots;
 mod publication;
 
 const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
@@ -104,6 +106,8 @@ struct PendingNamespaceValue {
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     dependencies: Vec<String>,
     lowering_inputs: Vec<Vec<String>>,
+    /// The namespace's package path table, filled by each page its record stores.
+    rows: PackageRows,
 }
 
 /// Checked facts accompanying the immutable published row, without a second copy of the executable bytes.
@@ -200,6 +204,9 @@ pub(super) struct GraphBodyOutput {
     scope_values: BTreeMap<String, Arc<EncodedIdentityScope>>,
     rust_witnesses: BTreeMap<String, Arc<RustLookupWitness>>,
     fallbacks: Vec<PendingBodyFallback>,
+    /// The member rows of the package members this compilation's checkers named, for paths written after they are
+    /// gone.
+    book: Option<PackagePathBook>,
     error: Option<String>,
 }
 
@@ -275,6 +282,7 @@ impl GraphBodyOutput {
             scope_values: BTreeMap::new(),
             rust_witnesses: BTreeMap::new(),
             fallbacks: Vec::new(),
+            book: None,
             error: None,
         })
     }
@@ -429,6 +437,8 @@ impl GraphBodyOutput {
             )
             .into_iter()
             .collect();
+            self.book
+                .get_or_insert_with(|| PackagePathBook::new(Arc::clone(&checker.loaves)));
             self.namespaces.push(PendingNamespaceValue {
                 package_roots,
                 interface_owner: Some(interface_owner),
@@ -450,6 +460,7 @@ impl GraphBodyOutput {
                 preparation: None,
                 dependencies: dependencies.to_vec(),
                 lowering_inputs: Vec::new(),
+                rows: PackageRows::default(),
             });
         }
         self.capture_owner_outputs(module, checker, &module_path)?;
@@ -816,7 +827,7 @@ impl GraphBodyOutput {
                     attach::write_item_pack(directory, &module, items)?;
                 }
                 for namespace in self.namespaces {
-                    let (namespace, resident) = namespace.encode()?;
+                    let (namespace, resident) = namespace.encode(self.book.as_ref())?;
                     let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
                     let position = write(codec.namespace(std::borrow::Cow::Owned(namespace)), &suffix)?;
                     if let Some(resident) = resident {
@@ -888,7 +899,10 @@ impl GraphBodyOutput {
 
 impl PendingNamespaceValue {
     /// Prepare the one durable namespace value and return the metadata that will bind to its published row.
-    fn encode(mut self) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
+    fn encode(
+        mut self,
+        book: Option<&PackagePathBook>,
+    ) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
         let mut package_roots = self
             .package_roots
             .iter()
@@ -904,22 +918,25 @@ impl PendingNamespaceValue {
             } else {
                 serde_json::to_vec(self.stored_callable_evidence.as_ref()).map_err(|error| error.to_string())?
             };
+            let (stored_roots, package_paths) = self.stored_roots(book, &package_roots)?;
             let value = internal_models::GraphNamespaceValue {
                 module: self.module.clone(),
                 interface: std::mem::take(&mut self.interface),
                 identity_proof: std::mem::take(&mut self.identity_proof),
                 body_ir: std::mem::take(&mut self.body_ir),
                 lowering_inputs: std::mem::take(&mut self.lowering_inputs),
-                package_roots: std::mem::take(&mut package_roots),
+                package_roots: stored_roots,
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
                 stored_callable_evidence,
+                package_paths,
             };
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()
             } else {
                 serde_json::to_vec(self.warnings.as_ref()).map_err(|error| error.to_string())?
             };
+            package_roots.clear();
             published_record =
                 internal_models_native::checker_records::encode_graph_namespace_with_warnings(&value, &warnings)
                     .map_err(|error| format!("compiled namespace output refused: {error:?}"))?;
@@ -938,6 +955,8 @@ impl PendingNamespaceValue {
                     .interface_owner
                     .ok_or("checked namespace has no declaration owner")?,
                 package_roots: self.package_roots.into(),
+                package_paths: Arc::default(),
+                resolved_rows: Default::default(),
                 call_reads,
                 warnings: self.warnings,
                 stored_callable_evidence: self.stored_callable_evidence,

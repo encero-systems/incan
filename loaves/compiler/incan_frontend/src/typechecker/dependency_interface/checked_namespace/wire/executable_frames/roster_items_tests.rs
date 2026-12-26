@@ -50,6 +50,7 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     let items = counted(encoded.supplier(), Arc::clone(&demands));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
             body_ir: encoded.directory.clone(),

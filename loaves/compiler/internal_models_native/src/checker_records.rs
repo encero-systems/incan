@@ -50,6 +50,8 @@ const CALLS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam3\x00";
 const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
 const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
+/// A namespace whose package identities name rows of its package path table in place of their spans.
+const PATHS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam7\x00";
 const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
 
@@ -359,6 +361,19 @@ fn graph_namespace_description(version: i64) -> Description {
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ]);
+    if version == 7 {
+        fields.insert(5, ModelField::new(b"paths_", "package_paths", "list<binary>"));
+        fields.extend([
+            ModelField::new(b"stores", "stored_callable_evidence", "binary"),
+            ModelField::new(b"warn__", "warnings", "binary"),
+            ModelField::new(b"zproof", "identity_proof", "binary"),
+        ]);
+        return model_description(
+            PATHS_GRAPH_NAMESPACE_SELECTOR,
+            "incan.checker-graph-namespace/7",
+            &fields,
+        );
+    }
     match version {
         2 => model_description(
             PRIOR_GRAPH_NAMESPACE_SELECTOR,
@@ -807,6 +822,25 @@ pub fn validate_package_roots(roots: &[String]) -> Result<(), CodecFault> {
     Ok(())
 }
 
+/// A namespace's package path table: each row one encoded path, none empty, within the record's field bound.
+pub fn validate_package_paths(paths: &[Vec<u8>]) -> Result<(), CodecFault> {
+    if paths.len() > MAX_FIELDS {
+        return Err(Limit);
+    }
+    if paths.iter().any(Vec::is_empty) {
+        return Err(Malformed);
+    }
+    Ok(())
+}
+
+/// Require one logical Crumb list of byte strings.
+fn binary_values(value: &Value) -> Result<Vec<Vec<u8>>, CodecFault> {
+    match value {
+        Value::List(items) => items.iter().map(binary_value).collect(),
+        _ => Err(Malformed),
+    }
+}
+
 /// Encode one checked namespace as one Crumb row while its compiler-owned payloads stay opaque.
 pub fn encode_graph_namespace_value(value: &GraphNamespaceValue) -> Result<Vec<u8>, CodecFault> {
     encode_graph_namespace_with_warnings(value, &[])
@@ -845,10 +879,25 @@ pub fn encode_graph_namespace_with_warnings(
         ),
     ];
     let (mut version, mut key) = (3, CALLS_GRAPH_NAMESPACE_SELECTOR);
-    if value.identity_proof.len() > MAX_PROOF_BYTES {
+    if value.identity_proof.len() > MAX_PROOF_BYTES || value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES
+    {
         return Err(Limit);
     }
-    if !value.identity_proof.is_empty() {
+    validate_package_paths(&value.package_paths)?;
+    if !value.package_paths.is_empty() {
+        // A record whose identities name rows is read only by a reader of its table, which a proof binds.
+        if value.identity_proof.is_empty() {
+            return Err(Malformed);
+        }
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(5, required_value(b"paths_", Value::List(paths)));
+        fields.extend([
+            required_value(b"stores", Value::Binary(value.stored_callable_evidence.clone())),
+            required_value(b"warn__", Value::Binary(warnings.to_vec())),
+            required_value(b"zproof", Value::Binary(value.identity_proof.clone())),
+        ]);
+        (version, key) = (7, PATHS_GRAPH_NAMESPACE_SELECTOR);
+    } else if !value.identity_proof.is_empty() {
         (version, key) = (4, PROOF_GRAPH_NAMESPACE_SELECTOR);
         if !value.stored_callable_evidence.is_empty() {
             if value.stored_callable_evidence.len() > MAX_STORED_EVIDENCE_BYTES {
@@ -890,6 +939,7 @@ pub fn decode_graph_namespace_value(encoded: &[u8]) -> Result<GraphNamespaceValu
         stored_callable_evidence: value.stored_callable_evidence,
         body_ir: view_bytes(&value.body_ir),
         lowering_inputs: value.lowering_inputs,
+        package_paths: value.package_paths,
         package_roots: value.package_roots,
         call_reads: value.call_reads,
         call_reads_known: value.call_reads_known,
@@ -907,6 +957,7 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
@@ -914,6 +965,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
     ];
     let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
+        PATHS_GRAPH_NAMESPACE_SELECTOR => 10,
         STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
         PROOF_GRAPH_NAMESPACE_SELECTOR => 7,
@@ -930,6 +982,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
         graph_namespace_description(4),
@@ -941,14 +994,20 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_storage = key == STORED_GRAPH_NAMESPACE_SELECTOR;
+    let has_paths = key == PATHS_GRAPH_NAMESPACE_SELECTOR;
+    let has_storage = has_paths || key == STORED_GRAPH_NAMESPACE_SELECTOR;
     let has_warnings = has_storage || key == GRAPH_NAMESPACE_SELECTOR;
     let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
     let current = has_proof || key == CALLS_GRAPH_NAMESPACE_SELECTOR;
     if !current && key != PRIOR_GRAPH_NAMESPACE_SELECTOR {
         return Err(Malformed);
     }
-    let width = 5 + i64::from(current) + i64::from(has_proof) + i64::from(has_warnings) + i64::from(has_storage);
+    let width = 5
+        + i64::from(current)
+        + i64::from(has_proof)
+        + i64::from(has_warnings)
+        + i64::from(has_storage)
+        + i64::from(has_paths);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
@@ -973,7 +1032,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     }
     let stored_callable_evidence = if has_storage {
         let evidence = binary(&mut budget, b"stores").map_err(|_| Malformed)?;
-        if view_len(&evidence) == 0 || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
+        if (!has_paths && view_len(&evidence) == 0) || view_len(&evidence) > record_length(MAX_STORED_EVIDENCE_BYTES) {
             return Err(Malformed);
         }
         view_bytes(&evidence)
@@ -991,6 +1050,16 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let module = text_value(&field(&mut budget, b"module").map_err(|_| Malformed)?)?;
     let roots = text_values(&field(&mut budget, b"roots_").map_err(|_| Malformed)?)?;
     validate_package_roots(&roots)?;
+    let package_paths = if has_paths {
+        let paths = binary_values(&field(&mut budget, b"paths_").map_err(|_| Malformed)?)?;
+        if paths.is_empty() {
+            return Err(Malformed);
+        }
+        validate_package_paths(&paths)?;
+        paths
+    } else {
+        Vec::new()
+    };
     if module.is_empty() || view_len(&interface) == 0 || view_len(&body_ir) == 0 || flattened.len() % 2 != 0 {
         return Err(Malformed);
     }
@@ -1015,6 +1084,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         call_reads,
         call_reads_known: current,
         warnings,
+        package_paths,
     })
 }
 

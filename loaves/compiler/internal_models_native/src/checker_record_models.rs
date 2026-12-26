@@ -209,6 +209,9 @@ pub struct GraphNamespaceValue {
     pub identity_proof: Vec<u8>,
     /// Positioned receiver evidence supplied to the declaring compilation's settled storage contract.
     pub stored_callable_evidence: Vec<u8>,
+    /// The namespace's package path table: each package identity its fields store names a row of it in place of its
+    /// span. Empty in a predecessor's wire schema.
+    pub package_paths: Vec<Vec<u8>>,
 }
 crate::incan_debug::incan_debug!(GraphNamespaceValue {
     module,
@@ -219,7 +222,8 @@ crate::incan_debug::incan_debug!(GraphNamespaceValue {
     call_reads,
     call_reads_known,
     identity_proof,
-    stored_callable_evidence
+    stored_callable_evidence,
+    package_paths
 });
 
 /// A checked namespace whose large interface and executable payloads retain the admitted envelope.
@@ -234,6 +238,8 @@ pub struct GraphNamespaceView {
     pub identity_proof: Vec<u8>,
     /// Positioned receiver evidence supplied to the declaring compilation's settled storage contract.
     pub stored_callable_evidence: Vec<u8>,
+    /// The namespace's package path table, as [`GraphNamespaceValue::package_paths`].
+    pub package_paths: Vec<Vec<u8>>,
     /// Opaque positioned checker diagnostics. Empty only in a predecessor's wire schema.
     pub warnings: Option<MappedView>,
 }

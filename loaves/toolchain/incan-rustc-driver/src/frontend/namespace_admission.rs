@@ -366,6 +366,8 @@ pub(super) fn admit_header(
         call_reads,
         warnings: checked_warnings(&warnings)?,
         package_roots: checked_package_roots(value.package_roots)?,
+        package_paths: checked_package_paths(&value.package_paths)?,
+        resolved_rows: Default::default(),
         lowering_inputs: lowering_inputs.into(),
         planning,
         stored_callable_evidence: checked_stored_callables(&value.stored_callable_evidence)?,
@@ -395,6 +397,19 @@ pub(super) fn checked_package_roots(encoded: Vec<String>) -> Result<Arc<[Canonic
                 .ok_or_else(|| {
                     RecordAdapterFault::InvalidField("graph namespace has an invalid package declaration root".into())
                 })
+        })
+        .collect()
+}
+
+/// Decode a namespace's package path table. Its rows are resolved against the Loaves when the namespace is admitted.
+pub(super) fn checked_package_paths(
+    encoded: &[Vec<u8>],
+) -> Result<Arc<[incan_semantics_core::stable_identity::package_path::PackageDeclarationPath]>, RecordAdapterFault> {
+    encoded
+        .iter()
+        .map(|path| {
+            incan_semantics_core::emitted_symbol::decode_package_path_bytes(path)
+                .map_err(|error| RecordAdapterFault::InvalidField(format!("graph namespace package path: {error}")))
         })
         .collect()
 }

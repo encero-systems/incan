@@ -12,6 +12,7 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 mod namespace_interface;
 mod namespace_planning;
 mod namespace_planning_error;
+mod namespace_rows;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
@@ -20,6 +21,8 @@ pub use namespace_planning::{
     NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
 };
 pub use namespace_planning_error::NamespacePlanningError;
+pub use namespace_rows::ResolvedNamespaceRows;
+pub(crate) use namespace_rows::resolve_namespace_rows;
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -64,8 +67,14 @@ pub struct GraphNamespaceHeader {
     pub warnings: Arc<[crate::diagnostics::CompileError]>,
     /// Authenticated declaration surface. A downstream source check materializes its lookup tables on demand.
     pub interface: Arc<dyn GraphNamespaceInterface>,
-    /// Exact external declarations the ordinary checker selected for executable dependency resolution.
+    /// Exact external declarations the ordinary checker selected for executable dependency resolution, as stored: each
+    /// names a row of [`Self::package_paths`] in place of its span when the table is not empty. Read them through
+    /// [`Self::current_package_roots`].
     pub package_roots: Arc<[incan_semantics_core::CanonicalSymbolId]>,
+    /// The namespace's package path table; empty when its stored identities carry their spans.
+    pub package_paths: Arc<[incan_semantics_core::stable_identity::package_path::PackageDeclarationPath]>,
+    /// The namespace's table resolved against the libraries as they are now, and its roots read through it.
+    pub resolved_rows: std::sync::OnceLock<ResolvedNamespaceRows>,
     /// Checked executable addresses paired with the lowering witnesses authenticated by this namespace.
     pub lowering_inputs: Arc<[(incan_semantics_core::CompilerNodeId, String)]>,
     /// Independently authenticated input for replaying the source namespace's imported calls.

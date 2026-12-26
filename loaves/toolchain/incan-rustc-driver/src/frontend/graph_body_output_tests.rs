@@ -406,6 +406,7 @@ fn verify_indexed_body_rows(bytes: &[u8], output: &GraphBodyOutput) -> Result<()
 
     let source = "src/main.incn";
     let row = internal_models::GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: source.into(),
         interface: vec![0],
         identity_proof: Vec::new(),

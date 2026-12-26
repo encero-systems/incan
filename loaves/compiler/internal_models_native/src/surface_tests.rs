@@ -110,6 +110,7 @@ fn compiled_outputs_carry_every_reference_field() {
         CompiledBodyOutput::LegacyNamespace("m".into())
     );
     let graph = GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: "m".into(),
         interface: vec![],
         body_ir: vec![],

@@ -57,7 +57,7 @@ pub(super) fn publish_stored(
 }
 
 /// Trace a namespace stored or restored without its package paths, by the reason one was refused.
-fn refused_package_path(module: &str, reason: &'static str) {
+pub(super) fn refused_package_path(module: &str, reason: &'static str) {
     #[cfg(test)]
     REFUSED_PACKAGE_PATHS.with(|refused| refused.borrow_mut().push(reason));
     tracing::debug!(target: "incan::invocation", module, reason, "incan_rustc_driver::package_path_refused");
@@ -583,6 +583,7 @@ mod tests {
     /// that admission reads in place.
     pub(super) fn view(bytes: &[u8]) -> Result<super::MappedView, String> {
         let value = internal_models::GraphNamespaceValue {
+            package_paths: Vec::new(),
             module: "domain".into(),
             interface: bytes.to_vec(),
             identity_proof: Vec::new(),

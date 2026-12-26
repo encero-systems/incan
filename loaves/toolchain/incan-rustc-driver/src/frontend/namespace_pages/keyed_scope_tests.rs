@@ -39,6 +39,7 @@ fn keyed_page(source: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     );
     let scopes = ExecutableScopeRecords::pack(FILE, &mut module)?;
     let graph = internal_models::GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: FILE.into(),
         interface: vec![1],
         body_ir: encode_graph_executable_namespace(FILE, &mut module, &scopes.digests, &scopes.slots)?.directory,

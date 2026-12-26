@@ -13,6 +13,7 @@ use crate::namespace_headers::{
 /// reads and an identity proof.
 fn namespace() -> GraphNamespaceValue {
     GraphNamespaceValue {
+        package_paths: Vec::new(),
         module: "src/domain.incn".into(),
         interface: b"interface bytes".to_vec(),
         body_ir: b"body ir bytes".to_vec(),
@@ -50,6 +51,7 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
         assert!(!header.windows(payload.len()).any(|window| window == payload.as_slice()));
     }
     let expected = NamespaceHeaderValue {
+        package_paths: Vec::new(),
         module: value.module.clone(),
         identity_proof: value.identity_proof.clone(),
         stored_callable_evidence: Vec::new(),
@@ -174,4 +176,35 @@ fn released_reference_page(reference: &crate::NamespaceReference) -> Result<Vec<
         &description,
         vec![required_value(b"frames", Value::List(vec![frame]))],
     )
+}
+
+/// A namespace whose package roots name rows of its package path table carries the table in its record and in its
+/// header, and a record of the step before it reads with none.
+#[test]
+fn a_namespace_and_its_header_carry_the_package_path_table() -> Result<(), String> {
+    let mut value = namespace();
+    let before = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
+    value.package_paths = vec![b"first path".to_vec(), b"second path".to_vec()];
+    let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
+    assert_ne!(record, before);
+    assert_eq!(
+        crate::checker_records::decode_graph_namespace_value(&record).map_err(|fault| format!("{fault:?}"))?,
+        value
+    );
+    assert!(
+        crate::checker_records::decode_graph_namespace_value(&before)
+            .map_err(|fault| format!("{fault:?}"))?
+            .package_paths
+            .is_empty()
+    );
+    let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
+    let decoded = decode_namespace_header(&header)?;
+    assert_eq!(decoded.package_paths, value.package_paths);
+    assert_eq!(encode_namespace_header(&decoded)?, header);
+    value.package_paths = vec![Vec::new()];
+    assert!(encode_graph_namespace_value(&value).is_err());
+    value.package_paths = vec![b"path".to_vec()];
+    value.identity_proof = Vec::new();
+    assert!(encode_graph_namespace_value(&value).is_err());
+    Ok(())
 }
