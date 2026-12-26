@@ -14,6 +14,9 @@ use internal_models_native::namespace_nominal_records::{FrameCarrierRead, FrameM
 use crate::body_ir::{CallRebindings, apply_default_call_rebindings};
 use crate::checker_records::{NamespaceDeclarationUse, NamespacePlanningError};
 
+use super::super::executable_module_value;
+use super::super::package_rows::PackageRows;
+use super::super::package_tables::PackagePathNames;
 use super::{ExecutableScopeRecords, validate_scope_slots};
 
 mod typed;
@@ -30,6 +33,7 @@ pub fn encode_namespace_plan_roster(
     module: &mut BodyIrModule,
     scopes: &ExecutableScopeRecords,
     nominal_frames: &[NominalFrameFacts],
+    names: Option<&PackagePathNames<'_>>,
 ) -> Result<EncodedPlanRoster, String> {
     let owner_count = executable_owner_scopes(module).count();
     if source.is_empty() {
@@ -62,7 +66,10 @@ pub fn encode_namespace_plan_roster(
         };
         complete_slots.push(compact_slot);
     }
-    let defaults = encode_defaults(module)?;
+    // With names, the defaults and the module are projected in one table's sittings, and each item and the directory
+    // name the package declarations they hold by path.
+    let mut rows = PackageRows::default();
+    let defaults = PackagePathNames::sitting(names, &mut rows, || encode_defaults(module)).map_err(String::from)??;
     let bodies: Vec<_> = module.bodies.iter_mut().map(take_body_execution).collect();
     let statics: Vec<_> = computed_static_bodies(module).map(take_body_execution).collect();
     let decorators: Vec<_> = decorated_bodies(module).map(take_body_execution).collect();
@@ -75,7 +82,16 @@ pub fn encode_namespace_plan_roster(
         .zip(projected_scopes)
         .map(|(scope, projection)| std::mem::replace(scope, projection))
         .collect();
-    let encoded = encode_roster(source, module, &complete_digests, &complete_slots, defaults);
+    let encoded = PackagePathNames::sitting(names, &mut rows, || executable_module_value(module))
+        .map_err(String::from)
+        .and_then(|shell| shell.map_err(String::from))
+        .and_then(|shell| {
+            PackagePathNames::encode_rows(names, &rows, || {
+                encode_roster(source, module, shell, &complete_digests, &complete_slots, defaults)
+            })
+            .map_err(String::from)
+        })
+        .and_then(|(encoded, _)| encoded);
     for (default, statements) in ordinary_defaults_mut(module).zip(default_statements) {
         default.stmts = statements;
     }

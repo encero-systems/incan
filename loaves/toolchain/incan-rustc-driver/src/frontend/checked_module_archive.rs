@@ -111,7 +111,7 @@ impl CheckedModuleArchive {
         if !module.inherited_receiver_bodies.is_empty() {
             return Err("checked module archive requires separate authority for inherited receiver bodies".into());
         }
-        let scopes = ExecutableScopeRecords::pack(source, &mut module).map_err(|why| why.to_string())?;
+        let scopes = ExecutableScopeRecords::pack(source, &mut module, None).map_err(|why| why.to_string())?;
         let mut compiled_frames = Vec::new();
         for (position, callable) in module.loaf_callables.iter_mut().enumerate() {
             if let Some(mut frame) = callable.declaration_frame.take() {
@@ -129,7 +129,7 @@ impl CheckedModuleArchive {
                 (owner, FrameAuthority::take(frame))
             })
             .collect();
-        let namespace = encode_graph_executable_namespace(source, &mut module, &scopes.digests, &scopes.slots)
+        let namespace = encode_graph_executable_namespace(source, &mut module, &scopes.digests, &scopes.slots, None)
             .map_err(|why| why.to_string())?;
         let record = ModuleRecord {
             source,

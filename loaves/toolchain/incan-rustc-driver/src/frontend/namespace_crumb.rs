@@ -41,8 +41,8 @@ pub(super) fn publish(
 pub(super) fn publish_stored(
     interface: &CheckedNamespaceInterface,
     checker: &TypeChecker,
+    writer: &incan_frontend::package_paths::PackagePathWriter<'_>,
 ) -> Result<(internal_models::NamespacePublication, PackageInterfaces), String> {
-    let writer = checker.package_path_writer();
     let (root, libraries) = match interface.stored_wire_value(|identity| writer.path(identity)) {
         Ok(stored) => stored,
         Err(CheckedNamespaceError::PackagePath(refusal)) => {

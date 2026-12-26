@@ -29,6 +29,7 @@ mod instance_products;
 mod instance_requests;
 mod library_enum_display;
 mod library_enum_keys;
+mod library_positions;
 mod list_spreads;
 mod method_refusals;
 mod model_types;

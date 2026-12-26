@@ -51,8 +51,8 @@ struct Stored {
 impl Stored {
     /// Pack `module`'s scopes and encode its namespace, keeping the scopes, the directory, the items and their count.
     fn of(module: &mut BodyIrModule) -> Result<Self, String> {
-        let scopes = ExecutableScopeRecords::pack(SOURCE, module)?;
-        let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
+        let scopes = ExecutableScopeRecords::pack(SOURCE, module, None)?;
+        let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots, None)?;
         Ok(Self {
             scopes,
             directory: encoded.directory.clone(),
@@ -139,8 +139,8 @@ fn a_function_over_the_allowance_of_one_write_is_named() -> Result<(), Box<dyn s
     let body = &mut module.bodies[1];
     let statement = body.block.stmts.first().ok_or("missing checked statement")?.clone();
     std::sync::Arc::make_mut(&mut body.block).stmts = vec![statement; 200_000];
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
-    let refused = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots);
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
+    let refused = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None);
     let Err(CheckedNamespaceError::Invalid(message)) = refused else {
         return Err("an oversized function was stored".into());
     };
@@ -175,4 +175,25 @@ fn a_directory_of_another_stored_form_is_refused_as_stale() -> Result<(), Box<dy
     assert!(message.starts_with("executable namespace is stale"), "{message}");
     assert_eq!(stored.items.demands(), 0);
     Ok(())
+}
+
+/// A declaration the codec refuses for its shape is not reported as over the allowance: only a limit the codec met is.
+#[test]
+fn a_declaration_refused_for_its_shape_is_not_called_too_large() {
+    let shape =
+        super::namespace_directory::unstored("function `f`", "declaration", "invalid Crumb input for invalid_cell");
+    assert!(!shape.contains("larger"), "{shape}");
+    assert!(
+        shape.contains("does not have the shape its stored declaration declares"),
+        "{shape}"
+    );
+    let limit = super::namespace_directory::unstored(
+        "function `f`",
+        "declaration",
+        "Crumb request limit exceeded: bytes (charged 9 bytes and 1 elements of an allowance of 8 bytes and 1 elements)",
+    );
+    assert!(
+        limit.starts_with("function `f` is larger than one stored declaration admits"),
+        "{limit}"
+    );
 }

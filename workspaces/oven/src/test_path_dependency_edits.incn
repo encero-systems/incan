@@ -184,7 +184,7 @@ pub def test_an_edit_after_a_dependency_declaration_leaves_its_reader_checked() 
     assert edited.output == "from the library\n", edited.output
     require_retained_dependency_reader(
         edited.report, trace, edited.pid, "run", physical, scratch.path().joinpath("lib"),
-        {"greeting": "main", "other": "main"},
+        {"greeting": "lib", "other": "lib"},
     )?
     # The edit checks only the two provider bodies, lowers one demand into two Plan functions and bakes once.
     counters = ["body_evaluations", "lowering_demand_evaluations", "plan_function_evaluations", "native_bakes"]
@@ -693,6 +693,79 @@ pub def test_editing_a_class_body_reaches_its_child_without_rechecking_its_calle
     assert proof_count(ordinary.report, "body_evaluations")? == 0, json_text(ordinary.report)?
     assert proof_count(ordinary.report, "body_ir_evaluations")? == 0, json_text(ordinary.report)?
     return Ok(None)
+
+
+model GrownReference:
+    """
+    One kind of reference a program holds to a declaration of its path dependency: the Loaf's source, the program's,
+    the program's functions, the edit that grows the declaration, and what the program prints before and after it.
+    """
+
+    library: str
+    program: str
+    owners: list[str]
+    before: str
+    after: str
+    printed: str
+    edited: str
+
+
+def check_grown_reference(reference: GrownReference) -> Result[None, str]:
+    """
+    Run the program, grow the dependency's declaration, and run it again: the second run keeps the program's checked
+    bodies, checks none of its functions again, and prints what the edited Loaf makes it print.
+    """
+    scratch = scratch_directory()?
+    app = io_result(write_path_dependency(scratch.path(), reference.library, reference.program)?.resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    trace = attempt_trace(scratch.path(), "grown")?
+    cold = records_run(binary, app, store, Some(trace))?
+    assert cold.output == reference.printed, cold.output
+    edit_library(scratch.path(), reference.before, reference.after)?
+    edited = records_run(binary, app, store, Some(trace))?
+    assert edited.output == reference.edited, edited.output
+    mut allowed: Dict[str, str] = {}
+    for owner in reference.owners:
+        allowed[owner] = "main"
+    rechecked = rechecked_application_owners(trace, edited.pid, "run", app, allowed)?
+    assert len(rechecked) == 0, f"growing the dependency's declaration checked the program again: {rechecked}"
+    return stop_example_engine(binary, store)
+
+
+# Each Loaf below declares what its program names with a method or body that returns `MARK`; the edit lengthens that
+# string, so it grows the declaration and moves those declared after it.
+const MARK: str = "\"mark\""
+const GROWN_MARK: str = "\"a mark that grows the declaration\""
+const MARKED: str = "\n    pub def mark(self) -> str:\n        return \"mark\"\n"
+
+
+pub def test_a_grown_dependency_class_is_still_constructed_by_a_kept_program() -> Result[None, str]:
+    """A program constructs a dependency class, reads its field and calls its method."""
+    return check_grown_reference(GrownReference(
+        library="pub class Writer:\n    pub prefix: str\n" + MARKED
+            + "\n    pub def write(self, text: str) -> str:\n        return f\"{self.prefix}{text}\"\n",
+        program="from pub::pathlib import Writer\n\n\ndef main() -> None:\n    writer = Writer(prefix=\"> \")\n"
+            + "    println(writer.prefix + writer.write(\"hello\"))\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="> > hello\n",
+        edited="> > hello\n",
+    ))
+
+
+pub def test_a_grown_dependency_function_is_still_called_by_a_kept_program() -> Result[None, str]:
+    """A program calls a dependency function and prints the edited body's result."""
+    return check_grown_reference(GrownReference(
+        library="pub def mark() -> str:\n    return \"mark\"\n",
+        program="from pub::pathlib import mark\n\n\ndef main() -> None:\n    println(mark())\n",
+        owners=["main"],
+        before=MARK,
+        after=GROWN_MARK,
+        printed="mark\n",
+        edited="a mark that grows the declaration\n",
+    ))
 
 
 @test_fixture(autouse=true)

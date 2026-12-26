@@ -812,7 +812,9 @@ pub fn lifted_frame<'a>(
         guarded_methods: Default::default(),
         materialized_closures: Vec::new(),
         step_element: None,
-        anchor: None,
+        // A closure lifted from a library default inlined at a call reports that call, as the default's statements do:
+        // its own spans are offsets into the library's source, not into this frame's.
+        anchor: builder.anchor.clone(),
         iteration_locals: Default::default(),
         walked_entries: Vec::new(),
         static_loop_candidates: Default::default(),

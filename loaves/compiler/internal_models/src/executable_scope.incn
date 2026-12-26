@@ -14,6 +14,8 @@ from records import RecordKey
 const ROOT: bytes = b"\x53\x4f\x0d\x67\xa3\xdd\x00"
 const MODULE: bytes = b"\x12\x09\x70\xd8\x12\x83"
 const BINDINGS: bytes = b"\x1f\x73\x78\xb5\xc1\x9e"
+# The scope's package path table: the declarations its bindings name, by path, each once.
+const PATHS: bytes = b"paths_"
 
 pub const EXECUTABLE_SCOPE_FAMILY: str = "executable-scope"
 # The identity profile of an executable scope's record key.
@@ -28,6 +30,13 @@ pub enum ExecutableScopeFault:
     Admission(str)
     Projection(str)
     Owner(str)
+
+
+pub model ScopeValue:
+    """A scope's nominal bindings and the package path table their identities name package declarations by."""
+
+    pub bindings: list[NamespaceEntry]
+    pub paths: NamespaceAtom
 
 
 def scope_fault_text(fault: ExecutableScopeFault) -> str:
@@ -60,25 +69,29 @@ pub def executable_scope_key(origin: Borrowed[str], module: Borrowed[str], diges
 def scope_descriptions() -> list[Description]:
     """Add the scoped map root to the existing canonical symbol and provenance descriptions."""
     mut descriptions = canonical_symbol_descriptions()
-    descriptions.append(model_description(copy_frozen_bytes(ROOT), "incan.graph.nominal-scope/1", [
+    descriptions.append(model_description(copy_frozen_bytes(ROOT), "incan.graph.nominal-scope/2", [
         ModelField(identity=copy_frozen_bytes(MODULE), name="module", storage="string", canonical=true),
         ModelField(identity=copy_frozen_bytes(BINDINGS), name="bindings", storage="map<string,record@28cdd429f7ec>", canonical=true),
+        ModelField(identity=copy_frozen_bytes(PATHS), name="package_paths", storage="list<binary>", canonical=true),
     ]))
     return descriptions
 
 
-pub def encode_executable_scope(module: Borrowed[str], bindings: list[NamespaceEntry]) -> Result[bytes, str]:
-    """Encode one complete nominal map with its owning source module."""
+pub def encode_executable_scope(
+    module: Borrowed[str], bindings: list[NamespaceEntry], paths: NamespaceAtom,
+) -> Result[bytes, str]:
+    """Encode one complete nominal map with its owning source module and its package path table."""
     if module == "":
         return Err("executable scope requires its source module")
     root = NamespaceAtom.Fields([
         NamespaceField(identity=field_number(copy_frozen_bytes(MODULE)), value=NamespaceAtom.Text(module.clone())),
         NamespaceField(identity=field_number(copy_frozen_bytes(BINDINGS)), value=NamespaceAtom.Mapping(bindings)),
+        NamespaceField(identity=field_number(copy_frozen_bytes(PATHS)), value=paths),
     ])
     return encode_checked_projection(copy_frozen_bytes(ROOT), scope_descriptions(), root)
 
 
-pub def decode_executable_scope(encoded: Borrowed[bytes], module: Borrowed[str]) -> Result[list[NamespaceEntry], str]:
+pub def decode_executable_scope(encoded: Borrowed[bytes], module: Borrowed[str]) -> Result[ScopeValue, str]:
     """Restore a scope after its graph key and content digest have been authenticated."""
     root = decode_checked_projection(copy_frozen_bytes(ROOT), scope_descriptions(), encoded)?
     match root:
@@ -88,7 +101,7 @@ pub def decode_executable_scope(encoded: Borrowed[bytes], module: Borrowed[str])
 
 pub def decode_executable_scope_view(
     reader: Borrowed[PreparedWireReader], view: Borrowed[MappedView], module: Borrowed[str],
-) -> Result[list[NamespaceEntry], ExecutableScopeFault]:
+) -> Result[ScopeValue, ExecutableScopeFault]:
     """Restore selected scope entries directly from their immutable store view."""
     root = decode_checked_projection_view(reader, view).map_err((reason) => ExecutableScopeFault.Admission(reason))?
     match root:
@@ -98,12 +111,14 @@ pub def decode_executable_scope_view(
 
 def scope_bindings(
     fields: list[NamespaceField], module: Borrowed[str],
-) -> Result[list[NamespaceEntry], ExecutableScopeFault]:
-    """Read the verified module and bindings using their stable identities."""
+) -> Result[ScopeValue, ExecutableScopeFault]:
+    """Read the verified module, bindings and package path table using their stable identities."""
     mut source = ""
     mut bindings: list[NamespaceEntry] = []
+    mut paths = NamespaceAtom.Items([])
     module_field = field_number(copy_frozen_bytes(MODULE))
     bindings_field = field_number(copy_frozen_bytes(BINDINGS))
+    paths_field = field_number(copy_frozen_bytes(PATHS))
     for member in fields:
         if member.identity == module_field:
             match member.value:
@@ -113,12 +128,14 @@ def scope_bindings(
             match member.value:
                 NamespaceAtom.Mapping(entries) => bindings = entries
                 _ => return Err(ExecutableScopeFault.Projection("executable scope has invalid nominal bindings"))
+        elif member.identity == paths_field:
+            paths = member.value
     if source == "" or source != module:
         return Err(ExecutableScopeFault.Owner("executable scope belongs to another source module"))
-    return Ok(bindings)
+    return Ok(ScopeValue(bindings=bindings, paths=paths))
 
 
-def field_number(key: bytes) -> u64:
+pub def field_number(key: bytes) -> u64:
     """Represent a Crumb member identity in the native logical cell ABI."""
     mut number = 0u64
     for index in range(len(key)):

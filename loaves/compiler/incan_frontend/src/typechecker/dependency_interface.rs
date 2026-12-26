@@ -31,15 +31,15 @@ mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
+pub use checked_namespace::{
+    AdoptedTables, CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, PackagePathNames,
+    PackagePathResolver, PackageRows, ResolvedRows, current_identity, executable_body_value, executable_module_value,
+    executable_scope_value, join_read, read_identity_text, restore_executable_body_value,
+    restore_executable_module_value, restore_executable_scope_value, stored_identity, to_atom, to_cell,
+};
 pub(crate) use checked_namespace::{
     CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
 };
-pub use checked_namespace::{
-    CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,
-    executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
-    restore_executable_scope_value, to_atom, to_cell,
-};
-pub use checked_namespace::{PackageRows, ResolvedRows, current_identity, stored_identity};
 use serde::Serialize;
 use stable_encoding::stable_encode;
 

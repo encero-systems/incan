@@ -15,7 +15,7 @@ from compiler_body_fallbacks import (
 from compiler_body_keys import body_key
 from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
-from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_keys
+from compiler_body_projection import dependency_read_keys, dependency_signature_key
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_plan_reads import PlanReads
@@ -81,7 +81,6 @@ pub def add_fresh_lowering_witnesses(
         for dependency in value.dependency_reads:
             signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             signatures.extend(dependency_provider_keys(provider_shapes, origin, dependency)?)
-            signatures.extend(dependency_span_keys(projections, dependency, editable_packages)?)
             match dependency_signature_key(projections, project_sources, dependency)?:
                 Some(key) =>
                     signatures.append(key)

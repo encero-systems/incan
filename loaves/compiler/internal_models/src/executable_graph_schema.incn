@@ -13,6 +13,10 @@ pub const EXECUTABLE_ITEMS_FIELD: bytes = b"items_"
 # The owning source module of one executable item.
 pub const EXECUTABLE_ITEM_SOURCE: bytes = b"source"
 pub const EXECUTABLE_OWNER_ITEM_FIELD: bytes = b"bitem_"
+# The package path table of a stored Body IR value: the package declarations it names, by path, each once. Its
+# identities name rows of it in place of their spans, so the value's bytes stay the same when a library moves a
+# declaration.
+pub const PACKAGE_PATHS_FIELD: bytes = b"paths_"
 # A list page's entries, or the references to the pages below it: digest, entry count and first key.
 pub const LIST_ENTRIES_FIELD: bytes = b"entrs_"
 pub const LIST_PAGES_FIELD: bytes = b"pages_"
@@ -29,7 +33,7 @@ pub const DECORATED_BINDINGS_STORAGE: str = "tuple<record@706762696e64,record@70
 
 pub def executable_owner_description() -> Description:
     """Keep metadata addressable independently of executable statements or the shared nominal scope."""
-    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/4", executable_owner_fields())
+    return model_description(EXECUTABLE_OWNER, "incan.graph.checked-executable-owner/5", executable_owner_fields())
 
 
 pub def executable_owner_fields() -> list[ModelField]:
@@ -48,6 +52,7 @@ pub def executable_owner_fields() -> list[ModelField]:
         ModelField(identity=b"module", name="module", storage="record@18421a55ad93"),
         ModelField(identity=b"name__", name="name", storage="string"),
         ModelField(identity=b"native", name="native_meaning", storage="option<tuple<tuple<string,string>,option<string>>>"),
+        ModelField(identity=PACKAGE_PATHS_FIELD, name="package_paths", storage="list<binary>"),
         ModelField(identity=b"physic", name="physical_inputs", storage="option<binary>"),
         ModelField(identity=b"reader", name="reader", storage="string"),
         ModelField(identity=b"scope_", name="scope_digest", storage="option<string>"),
@@ -58,7 +63,7 @@ pub def executable_owner_fields() -> list[ModelField]:
 pub def executable_namespace_description() -> Description:
     """Associate visible and embedded executable owners with authenticated first-use scope slots."""
     return model_description(
-        EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/7", executable_namespace_fields(),
+        EXECUTABLE_NAMESPACE, "incan.graph.checked-executable-namespace/8", executable_namespace_fields(),
     )
 
 
@@ -72,6 +77,7 @@ pub def executable_namespace_fields() -> list[ModelField]:
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=EXECUTABLE_FORM_FIELD, name="form", storage="u64"),
         ModelField(identity=EXECUTABLE_ITEMS_FIELD, name="items", storage="list<tuple<binary,record@706762696e72>>"),
+        ModelField(identity=PACKAGE_PATHS_FIELD, name="package_paths", storage="list<binary>"),
         ModelField(identity=b"scopes", name="scope_digests", storage="record@70676f737472"),
         ModelField(identity=b"slots_", name="scope_slots", storage="record@70677536345f"),
         ModelField(identity=b"source", name="source", storage="string"),
@@ -146,8 +152,10 @@ def item_field(identity: bytes, name: str, storage: str) -> ModelField:
 
 
 pub def executable_item_description(root: bytes, field: ModelField) -> Description:
-    """One item root: the declaration under its module field's identity, and its owning source."""
-    path = "incan.graph.checked-executable-item/1/" + field.name
+    """One item root: the declaration under its module field's identity, its owning source and its path table."""
+    path = "incan.graph.checked-executable-item/2/" + field.name
     return model_description(root, path, [
-        field, ModelField(identity=EXECUTABLE_ITEM_SOURCE, name="source", storage="string"),
+        field,
+        ModelField(identity=EXECUTABLE_ITEM_SOURCE, name="source", storage="string"),
+        ModelField(identity=PACKAGE_PATHS_FIELD, name="package_paths", storage="list<binary>"),
     ])

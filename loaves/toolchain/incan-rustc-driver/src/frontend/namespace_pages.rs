@@ -9,7 +9,8 @@ use incan_frontend::checker_records::{
     ExecutableScopeWitness, GraphNamespaceHeader, GraphNamespaceRecord, RecordAdapterFault,
 };
 use incan_frontend::typechecker::executable_frames::restore_graph_executable_namespace;
-use incan_semantics_core::body_ir::BodyIrModule;
+use incan_semantics_core::body_ir::{BodyIrModule, SharedIdentities};
+use incan_semantics_core::executable_representation::visit_executable_namespace_scopes;
 use internal_models::{GraphNamespaceView, NamespaceReference};
 use internal_models_native::namespace_layout_records::NamespacePlanningProjection;
 use internal_models_native::{MappedView, PreparedWireReader};
@@ -20,6 +21,7 @@ use super::namespace_admission::{FrameAccess, PlanningFrames, ResidentInterfaces
 use super::namespace_crumb;
 use super::namespace_layout_pages::{LayoutPages, admit_layouts, needs_layouts, reference_for};
 use crate::byte_lengths::recorded_length;
+use incan_frontend::package_paths::AdoptedTables;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
 const RETAINED_NAMESPACES: usize = 512;
@@ -64,6 +66,9 @@ struct SelectedBody {
     interface_digest: Option<namespace_crumb::InterfaceDigest>,
     wire_bytes: usize,
     executable_scopes: Vec<ExecutableScopeWitness>,
+    /// The package paths the body names, with what they named when it was read or written. A body kept decoded is
+    /// lent again only while they resolve the same; none when the body names no package path.
+    tables: Option<AdoptedTables>,
     /// Exact authored bytes held only until the backend returns a reusable decoded body.
     authored: Option<MappedView>,
     preparation: Option<NamespacePlanningProjection>,
@@ -249,17 +254,26 @@ impl NamespacePages {
         };
         let reference = &self.references[index];
         let admitted = self.read_header(source)?;
-        if let Some(mut retained) = self.take(source, reference) {
+        if let Some(mut retained) = self
+            .take(source, reference)
+            .filter(|retained| self.current(&retained.selected))
+        {
             if retained.selected.digest.frame.is_none() {
                 retained.selected.digest.frame = Some((reference.frame_digest.clone(), reference.inline_value));
             }
+            let mut reread = Vec::new();
             for scope in &mut retained.selected.executable_scopes {
+                let held = Arc::clone(&scope.bindings);
                 self.scope_access
                     .reuse(source, scope)
                     .map_err(RecordAdapterFault::InvalidField)?;
+                if !Arc::ptr_eq(&held, &scope.bindings) {
+                    reread.push((held, Arc::clone(&scope.bindings)));
+                }
             }
             let body_ir = match retained.body {
-                ResidentBodyIr::Decoded(body) => {
+                ResidentBodyIr::Decoded(mut body) => {
+                    install_reread_scopes(&mut body, &reread);
                     tracing::trace!(target: "incan::invocation", module = source, wire_bytes = retained.selected.wire_bytes,
                         "reused resident namespace Body IR");
                     body
@@ -270,8 +284,13 @@ impl NamespacePages {
                         module = source, bytes = bytes.0.len(),
                     )
                     .entered();
-                    let body = self.decode_body_view(&bytes, source, &mut retained.selected.executable_scopes)?;
+                    let Some((body, tables)) =
+                        self.decode_body_view(&bytes, source, &mut retained.selected.executable_scopes)?
+                    else {
+                        return Ok(None);
+                    };
                     retained.selected.authored = Some(bytes);
+                    retained.selected.tables = tables;
                     body
                 }
             };
@@ -330,10 +349,26 @@ impl NamespacePages {
         if let Some(header) = admitted {
             return self.read_with_header(source, reference, record, header);
         }
-        let Some((record, interface_digest, wire_bytes)) = admit_namespace(source, record, |body| {
-            self.decode_body_view(body, source, &mut executable_scopes)
-        })?
-        else {
+        let mut tables = None;
+        let mut refused = false;
+        let admitted = admit_namespace(source, record, |body| {
+            match self.decode_body_view(body, source, &mut executable_scopes)? {
+                Some((body, read)) => {
+                    tables = read;
+                    Ok(body)
+                }
+                None => {
+                    refused = true;
+                    Err(RecordAdapterFault::InvalidField(
+                        "a stored package path is refused".into(),
+                    ))
+                }
+            }
+        });
+        if refused {
+            return Ok(None);
+        }
+        let Some((record, interface_digest, wire_bytes)) = admitted? else {
             return Ok(None);
         };
         self.note(
@@ -344,6 +379,7 @@ impl NamespacePages {
                 interface_digest: Some(interface_digest),
                 wire_bytes,
                 executable_scopes,
+                tables,
                 authored: None,
                 preparation: None,
                 native_meanings: None,
@@ -367,11 +403,14 @@ impl NamespacePages {
         }
         let mut executable_scopes = Vec::new();
         let wire_bytes = record.body_ir.0.as_bytes().len();
-        let body_ir = tracing::trace_span!(
+        let Some((body_ir, tables)) = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::decode_namespace_body_ir",
             module = source, bytes = wire_bytes,
         )
-        .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?;
+        .in_scope(|| self.decode_body_view(&record.body_ir, source, &mut executable_scopes))?
+        else {
+            return Ok(None);
+        };
         if !header.lowering_inputs.is_empty() {
             let owners = graph_witness_owners(&body_ir);
             if header
@@ -392,6 +431,7 @@ impl NamespacePages {
                 interface_digest: None,
                 wire_bytes,
                 executable_scopes,
+                tables,
                 authored: None,
                 preparation: None,
                 native_meanings: None,
@@ -400,19 +440,46 @@ impl NamespacePages {
         Ok(Some(GraphNamespaceRecord { header, body_ir }))
     }
 
-    /// Decode the selected typed module without copying its immutable input range.
+    /// Decode the selected typed module without copying its immutable input range, reading its package path tables,
+    /// and its items' and scopes', through the request's resolver. `None` when a path it names refers to no current
+    /// declaration or to more than one: the module is checked again.
     fn decode_body_view(
         &self,
         body: &MappedView,
         source: &str,
         scopes: &mut Vec<ExecutableScopeWitness>,
-    ) -> Result<BodyIrModule, RecordAdapterFault> {
+    ) -> Result<Option<(BodyIrModule, Option<AdoptedTables>)>, RecordAdapterFault> {
         let reader = EXECUTABLE_NAMESPACE
             .as_ref()
             .map_err(|error| RecordAdapterFault::InvalidField(error.clone()))?;
-        let value = internal_models::decode_executable_namespace_view(reader, body)
-            .map_err(RecordAdapterFault::InvalidField)?;
-        self.restore_typed_body(value, source, scopes)
+        let mut decode = || {
+            let value = internal_models::decode_executable_namespace_view(reader, body)
+                .map_err(RecordAdapterFault::InvalidField)?;
+            self.restore_typed_body(value, source, scopes)
+        };
+        let Some(resolver) = self.scope_access.resolver() else {
+            return decode().map(|body| Some((body, None)));
+        };
+        match resolver.read(decode) {
+            Ok((body, tables)) => Ok(Some((body?, Some(tables)))),
+            Err(incan_frontend::typechecker::CheckedNamespaceError::PackagePath(refusal)) => {
+                tracing::trace!(target: "incan::invocation", phase = "namespace_path_refused", module = source,
+                    reason = %refusal);
+                Ok(None)
+            }
+            Err(error) => Err(RecordAdapterFault::InvalidField(error.to_string())),
+        }
+    }
+
+    /// Whether a kept body's package paths resolve now as they did when it was read or written.
+    fn current(&self, selected: &SelectedBody) -> bool {
+        let Some(tables) = &selected.tables else {
+            return true;
+        };
+        match self.scope_access.resolver() {
+            Some(resolver) => resolver.current(tables),
+            None => tables.paths.is_empty(),
+        }
     }
 
     /// Retain the exact scope suppliers so a resident body authenticates them in its next snapshot.
@@ -514,6 +581,7 @@ impl NamespacePages {
         value: String,
         body_ir: MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        tables: Option<AdoptedTables>,
         preparation: Option<NamespacePlanningProjection>,
     ) {
         let source = header.source.clone();
@@ -525,6 +593,7 @@ impl NamespacePages {
                 interface_digest: None,
                 wire_bytes: body_ir.0.as_bytes().len(),
                 executable_scopes,
+                tables,
                 authored: Some(body_ir),
                 preparation,
                 native_meanings: None,
@@ -830,6 +899,20 @@ fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFau
     RecordAdapterFault::InvalidField(format!("graph namespace page refused: {error:?}"))
 }
 
+/// Give a kept body the scopes this request read again. A scope whose bindings name a package declaration that moved is
+/// read again by `GraphScopeAccess::reuse`; each body scope that held the old bindings then holds the new ones, as a
+/// fresh decode would attach them. The bindings are shared, never copied.
+fn install_reread_scopes(body: &mut BodyIrModule, reread: &[(SharedIdentities, SharedIdentities)]) {
+    if reread.is_empty() {
+        return;
+    }
+    visit_executable_namespace_scopes(body, |scope| {
+        if let Some((_, current)) = reread.iter().find(|(held, _)| Arc::ptr_eq(held, scope)) {
+            *scope = Arc::clone(current);
+        }
+    });
+}
+
 /// Read a complete namespace offered on its keyed page: a namespace selected by a key alone, or one staged by an Oven
 /// that did not offer store references.
 ///
@@ -862,10 +945,23 @@ fn read_legacy_namespace(
         tracing::trace!(target: "incan::invocation", phase = "keyed_namespace_needs_scope_snapshot", module = source);
         return Ok(None);
     }
-    admit_namespace(source, record, |body| {
-        pages.decode_body_view(body, source, &mut Vec::new())
-    })
-    .map(|selected| selected.map(|(record, _, _)| record))
+    let mut refused = false;
+    let admitted = admit_namespace(source, record, |body| {
+        match pages.decode_body_view(body, source, &mut Vec::new())? {
+            Some((body, _)) => Ok(body),
+            None => {
+                refused = true;
+                Err(RecordAdapterFault::InvalidField(
+                    "a stored package path is refused".into(),
+                ))
+            }
+        }
+    });
+    if refused {
+        // A path the namespace names refers to no current declaration, or to more than one: it is checked again.
+        return Ok(None);
+    }
+    admitted.map(|selected| selected.map(|(record, _, _)| record))
 }
 
 /// Whether a stored executable namespace names a scope or an item, which only a snapshot supplies. Its scope and item
@@ -1107,3 +1203,7 @@ pub(crate) fn resident_inventory() -> [(&'static str, usize, u64); 2] {
 #[cfg(test)]
 #[path = "namespace_pages/keyed_scope_tests.rs"]
 mod keyed_scope_tests;
+
+#[cfg(test)]
+#[path = "namespace_pages/reread_scope_tests.rs"]
+mod reread_scope_tests;

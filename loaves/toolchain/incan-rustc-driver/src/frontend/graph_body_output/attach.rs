@@ -48,6 +48,17 @@ impl GraphBodyOutput {
             .collect();
         let owners = owners_by_module(&self.values);
         let retain = !self.library_owner_census && access.is_some();
+        // Each value names the package declarations it holds by the paths the book writes; a compilation without a book
+        // keeps every span.
+        let book = self.book.as_ref();
+        let path = |identity: &incan_semantics_core::CanonicalSymbolId| {
+            book.ok_or(incan_frontend::package_paths::PackagePathRefusal::NoOwner)?
+                .path(identity)
+        };
+        let names =
+            book.map(|_| incan_frontend::package_paths::PackagePathNames::new(&path, self.own_library.as_deref()));
+        let names = names.as_ref();
+        let mut census = TableCensus::default();
         let mut namespaces = std::collections::HashMap::with_capacity(self.namespaces.len());
         for namespace in &mut self.namespaces {
             if namespaces.insert(namespace.module.clone(), namespace).is_some() {
@@ -70,8 +81,9 @@ impl GraphBodyOutput {
             if namespace.is_none() && owners.is_none() {
                 continue;
             }
-            let scopes = ExecutableScopeRecords::pack(&module_path, lowered)
+            let scopes = ExecutableScopeRecords::pack(&module_path, lowered, names)
                 .map_err(|error| format!("checked executable scopes for {module_path}: {error}"))?;
+            census.scopes(&scopes);
             let attachment = ModuleAttachment {
                 module_path: &module_path,
                 call_reads: call_reads.get(&module_path),
@@ -81,12 +93,25 @@ impl GraphBodyOutput {
                 lowering: &lowering,
             };
             if let Some(namespace) = namespace.as_deref_mut() {
-                attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
+                attach_namespace(
+                    namespace,
+                    &attachment,
+                    lowered,
+                    &lowering,
+                    access,
+                    &self.values,
+                    retain,
+                    names,
+                )?;
+                census.namespace(namespace);
             }
             let mut referenced_scopes = std::collections::BTreeSet::new();
             let unreferenced = namespace.is_none().then_some(&mut referenced_scopes);
-            attach_owner_rows(&mut self.values, &attachment, lowered, unreferenced)?;
+            attach_owner_rows(&mut self.values, &attachment, lowered, unreferenced, names)?;
             place_scopes(&mut self.scope_values, scopes, namespace, &referenced_scopes)?;
+        }
+        if let Some(names) = names {
+            census.trace(names, self.own_library.as_deref().unwrap_or(""));
         }
         if !self.defer_native_output {
             self.complete_owner_projections(None)?;
@@ -162,6 +187,7 @@ fn attach_namespace(
     access: Option<&incan_frontend::body_ir::SettledCallInputs>,
     values: &[PendingBodyValue],
     retain: bool,
+    names: Option<&incan_frontend::package_paths::PackagePathNames<'_>>,
 ) -> Result<(), String> {
     let module_path = module.module_path;
     namespace.call_reads = module
@@ -175,10 +201,17 @@ fn attach_namespace(
             digest: read.digest,
         })
         .collect();
-    let encoded = encode_graph_executable_namespace(module_path, lowered, &module.scopes.digests, &module.scopes.slots)
-        .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?;
+    let encoded = encode_graph_executable_namespace(
+        module_path,
+        lowered,
+        &module.scopes.digests,
+        &module.scopes.slots,
+        names,
+    )
+    .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?;
     namespace.body_ir = encoded.directory;
     namespace.executable_items = encoded.items;
+    namespace.tables = Some(encoded.tables);
     let mut inputs = Vec::new();
     for body in &lowered.bodies {
         let Some(&witness) = lowering.get(&body.direct_call_id) else {
@@ -214,6 +247,7 @@ fn attach_namespace(
             module_path,
             lowered,
             module.scopes,
+            names,
         )?);
     }
     namespace.member_witnesses.sort();
@@ -298,6 +332,7 @@ fn attach_owner_rows(
     module: &ModuleAttachment<'_>,
     lowered: &mut BodyIrModule,
     mut referenced_scopes: Option<&mut std::collections::BTreeSet<String>>,
+    names: Option<&incan_frontend::package_paths::PackagePathNames<'_>>,
 ) -> Result<(), String> {
     let module_path = module.module_path;
     let mut by_reader = BTreeMap::<&str, Vec<internal_models::SettledCallRead>>::new();
@@ -389,6 +424,7 @@ fn attach_owner_rows(
                     scope_digest,
                 },
                 body,
+                names,
             )
             .map_err(|error| {
                 format!(
@@ -417,6 +453,7 @@ fn place_scopes(
             .zip(scopes.bindings)
             .filter_map(|(digest, bindings)| {
                 digest.map(|digest| ExecutableScopeWitness {
+                    tables: scopes.tables.get(&digest).cloned(),
                     digest,
                     revision: None,
                     bindings,
@@ -491,4 +528,45 @@ pub(super) fn write_item_pack(output: &std::path::Path, module: &str, items: Vec
     let pack = internal_models_native::encode_executable_item_pack(&items)
         .map_err(|error| format!("checked executable namespace {module}: {error}"))?;
     std::fs::write(&page, pack).map_err(|error| format!("cannot write {}: {error}", page.display()))
+}
+
+/// The Body IR values one compilation writes and what their package path tables add, for the invocation trace.
+#[derive(Default)]
+struct TableCensus {
+    namespaces: usize,
+    namespace_bytes: usize,
+    items: usize,
+    item_bytes: usize,
+    scopes: usize,
+    scope_bytes: usize,
+}
+
+impl TableCensus {
+    /// Count one module's scopes as written.
+    fn scopes(&mut self, scopes: &ExecutableScopeRecords) {
+        self.scopes += scopes.values.len();
+        self.scope_bytes += scopes
+            .values
+            .values()
+            .map(|scope| AsRef::<[u8]>::as_ref(&*scope.bytes).len())
+            .sum::<usize>();
+    }
+
+    /// Count one module's namespace directory and its items as written.
+    fn namespace(&mut self, namespace: &PendingNamespaceValue) {
+        self.namespaces += 1;
+        self.namespace_bytes += namespace.body_ir.len();
+        self.items += namespace.executable_items.len();
+        self.item_bytes += namespace.executable_items.iter().map(Vec::len).sum::<usize>();
+    }
+
+    /// Record the census of `package` with what `names` counted. Identities kept with their spans are the fallback
+    /// while a path is not known: a move in their library has their modules checked again.
+    fn trace(&self, names: &incan_frontend::package_paths::PackagePathNames<'_>, package: &str) {
+        tracing::debug!(target: "incan::invocation", phase = "package_path_tables", package,
+            namespaces = self.namespaces, namespace_bytes = self.namespace_bytes, items = self.items,
+            item_bytes = self.item_bytes, scopes = self.scopes, scope_bytes = self.scope_bytes,
+            named_values = names.named_values(), path_bytes = names.path_bytes(), positioned = names.positioned(),
+            "incan_rustc_driver::package_path_tables");
+    }
 }

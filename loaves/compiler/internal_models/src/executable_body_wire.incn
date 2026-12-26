@@ -20,6 +20,7 @@ from std.primitives.hex import hexlify
 from std.primitives.text import copy_frozen_bytes
 from std.primitives.views import MappedView
 from executable_body_shapes import descriptions as body_descriptions
+from executable_scope import field_number
 from executable_declaration_shapes import (
     BODY_IR_MODULE_SELECTOR, LAYOUT_FIELD_IDENTITIES, LAYOUT_FIELDS, LAYOUT_IMPLEMENTATION,
     LAYOUT_METHOD, LAYOUT_METHODS, LAYOUT_PARENT, LAYOUT_REQUIREMENT, LAYOUT_TRAIT_IDENTITY,
@@ -29,9 +30,9 @@ from executable_declaration_shapes import (
 from executable_declaration_shapes import descriptions as declaration_descriptions
 from executable_graph_schema import (
     BINARY_PAGES, DECORATED_BINDINGS_FIELD, DECORATED_BINDINGS_STORAGE, EXECUTABLE_BODY_FIELD, EXECUTABLE_ITEMS_FIELD,
-    EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER, BINDING_PAGES, KEY_PAGES, OPTIONAL_TEXT_PAGES, SLOT_PAGES,
-    EXECUTABLE_OWNER_ITEM_FIELD, executable_item_description, executable_item_kinds, executable_namespace_description,
-    executable_page_descriptions, executable_page_kinds,
+    EXECUTABLE_NAMESPACE, EXECUTABLE_OWNER, BINDING_PAGES, KEY_PAGES, OPTIONAL_TEXT_PAGES, PACKAGE_PATHS_FIELD,
+    SLOT_PAGES, EXECUTABLE_OWNER_ITEM_FIELD, executable_item_description, executable_item_kinds,
+    executable_namespace_description, executable_page_descriptions, executable_page_kinds,
     executable_owner_description,
 )
 from crumb_rows import ModelField, model_description
@@ -161,7 +162,7 @@ pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str
     descriptions.append(model_description(PLAN_DEFAULTS, "incan.compiler.namespace-plan-defaults/9", [
         ModelField(identity=b"owners", name="parameters", storage="record@706764666c74"),
     ]))
-    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/11", [
+    descriptions.append(model_description(PLAN_ROSTER, "incan.compiler.namespace-plan-roster/12", [
         ModelField(identity=DECORATED_BINDINGS_FIELD, name="decorated_bindings", storage=DECORATED_BINDINGS_STORAGE),
         ModelField(identity=EXECUTABLE_BODY_FIELD, name="module", storage="record@702749a1724a"),
         ModelField(identity=b"bodyix", name="body_lookup", storage="record@70676b657973"),
@@ -169,6 +170,7 @@ pub def prepare_namespace_plan_roster_reader() -> Result[PreparedWireReader, str
         ModelField(identity=b"deflts", name="defaults", storage="record@706c6e646673"),
         ModelField(identity=b"extnix", name="extension_lookup", storage="record@70676b657973"),
         ModelField(identity=EXECUTABLE_ITEMS_FIELD, name="items", storage="list<tuple<binary,record@706762696e72>>"),
+        ModelField(identity=PACKAGE_PATHS_FIELD, name="package_paths", storage="list<binary>"),
         ModelField(identity=b"scopes", name="scope_digests", storage="record@70676f62696e"),
         ModelField(identity=b"slots_", name="scope_slots", storage="record@70677536345f"),
         ModelField(identity=b"source", name="source", storage="string"),
@@ -321,11 +323,18 @@ def paged_entries(
                 data = pages[digest].clone()
                 if hexlify(sha256.digest(data)) != digest:
                     return Err("executable namespace list page differs from its digest")
+                # A page is an item: its page record under the page kind, its source and its package path table, which
+                # a page leaves empty.
                 if let NamespaceAtom.Fields(fields) = decode_prepared_checked_item(reader, root, data)?:
-                    if len(fields) == 2:
+                    mut below_page: Option[NamespaceAtom] = None
+                    if len(fields) == 3:
+                        for page_field in fields:
+                            if page_field.identity == field_number(kind.clone()):
+                                below_page = Some(page_field.value.clone())
+                    if let Some(record) = below_page:
                         if digest not in found.read:
                             found.read.append(digest)
-                        below.append(fields[0].value.clone())
+                        below.append(record)
                         continue
                 return Err("executable namespace has an invalid list page")
         if leaves != 0 and leaves != len(level):
