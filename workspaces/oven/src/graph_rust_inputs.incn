@@ -14,7 +14,7 @@ from observation import PassReads
 from rust_freshness import dependency_arguments, dependency_inputs, library_key, relocate_dependencies
 from toolchain import Toolchain, rust_compiler
 from unit_freshness import Key, fingerprint
-from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_components import path_below, place_below
 
 
 pub def prior_export(
@@ -57,8 +57,8 @@ pub def export_identity(name: str, key: Key) -> Result[str, str]:
 pub def producer_name(inputs: list[str], project: Path, arguments: list[str]) -> Result[str, str]:
     """Name a dependency-evidence hint by portable source inventory, selected entry and effective invocation facts."""
     mut entry = arguments[0].clone()
-    if entry.startswith(project.0 + "/"):
-        entry = entry[len(project.0) + 1:]
+    if let Some(place) = place_below(entry, project.0):
+        entry = place
     return Ok("graph-rust\t" + fingerprint(inputs + [entry] + invocation_facts(arguments, project, project))?)
 
 

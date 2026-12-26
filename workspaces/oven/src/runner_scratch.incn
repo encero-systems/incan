@@ -7,6 +7,7 @@ from rust::std::process import id as process_id
 from std.encoding.hex import hexlify
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import portable_path_problem
 
 # Only the user may enter the scratch: on a shared temporary folder no other user can reach into it.
 const PRIVATE_SCRATCH: u32 = 448
@@ -81,7 +82,8 @@ pub def private_directory(scratch: Path, name: str) -> Result[Path, str]:
     Make the private temporary directory `name` of one contained test launch directly inside the run's physical
     `scratch`, and return its physical path: the scratch's joined with `name`, never resolved.
 
-    1. Refuse a name that is not one plain entry: the directory lies directly inside the scratch.
+    1. Refuse a name that is not one plain entry on every host: the directory lies directly inside the scratch. A
+       separator of either kind, a drive or stream colon, `.`, `..` and a Windows device name are refused.
     2. Make it exclusively: an existing directory, or a link at the name, is one this launch did not make, and is
        refused rather than reused or followed.
     3. Read its status once without following a link, and refuse anything but a directory. Only a process of this
@@ -89,7 +91,7 @@ pub def private_directory(scratch: Path, name: str) -> Result[Path, str]:
        refuses a link there again when it builds its rules.
     """
     # 1. One plain entry.
-    if name == "" or "/" in name or name in [".", ".."]:
+    if "/" in name or portable_path_problem(name) is not None:
         return Err(f"{name}: a private temporary directory is one plain name inside the scratch")
     directory = scratch.joinpath(name)
     # 2. Only a directory this call makes is used.

@@ -1,0 +1,209 @@
+"""Verify that the registry screen qualifies one covering entry per offer and profile, the same one each generation."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from check_support import io_result, json_result, make_directory, required_items, required_text, write
+from registry_resolution_screen import screen_registry
+from registry_supply import qualify_registry_modes
+from release_helpers import read_json
+from release_registry_supply import installed_links
+
+
+def libc_row(entry: str, profile: str, features: str) -> str:
+    """One compiled libc entry; rows differ only by their entry name, profile and features."""
+    return (
+        f'{{"entry":"{entry}","loaf":"crates-io/libc","version":"0.2.190","profile":"{profile}",'
+        + f'"features":[{features}],"dependencies":[]}}'
+    )
+
+
+def closure_of(rows: list[str]) -> Result[JsonValue, str]:
+    """A registry closure holding `rows`."""
+    return json_result(JsonValue.parse('{"units": [' + ",".join(rows) + "]}"))
+
+
+def libc_offer() -> list[RegistryOffer]:
+    """The declared offer of libc with its default features."""
+    request = RegistryRequest(loaf="crates-io/libc", requirement="0.2", features=[])
+    return [RegistryOffer(request=request, version="0.2.190", defines_default=true)]
+
+
+def qualified_modes(closure: JsonValue) -> Result[Dict[str, list[str]], str]:
+    """Each row's resolved modes, by entry, for the rows that hold any."""
+    mut modes: Dict[str, list[str]] = {}
+    for row in required_items(closure, "units")?:
+        held = [json_result(item.expect_str())? for item in required_items(row, "resolved_modes")?]
+        if len(held) > 0:
+            modes[required_text(row, "entry")?] = held
+    return Ok(modes)
+
+
+def test_four_equal_entries_qualify_one_per_mode_and_the_next_generation_keeps_it() -> Result[None, str]:
+    """
+    Four debug entries equal apart from their name go in; one entry per mode comes out, and a second screen of the
+    qualified closure qualifies the same one.
+
+    1. With nothing recorded, the first by name is qualified in both modes and the other three in none.
+    2. The qualified closure screened again, as the next generation does, qualifies the same entry.
+    """
+    target = "aarch64-apple-darwin"
+    offers = libc_offer()
+    closure = closure_of([libc_row(name, "debug", '"default","std"') for name in ["d", "b", "c", "a"]])?
+    # 1. One entry, both modes.
+    first = screen_registry(offers, closure, {}, target, set())?
+    assert len(first.demands) == 0
+    assert list(first.entries.keys()) == ["a"]
+    qualified = qualify_registry_modes(closure, offers, first.entries, target)?
+    assert qualified_modes(qualified)? == {"a": ["lowest", "newest"]}
+    # 2. The next generation keeps it.
+    second = screen_registry(offers, qualified, {}, target, set())?
+    assert list(second.entries.keys()) == ["a"]
+    return Ok(None)
+
+
+def test_a_linked_entry_is_qualified_before_an_equal_or_narrower_one_and_each_profile_has_one() -> Result[None, str]:
+    """
+    An entry the generation's installed builds link wins over unlinked ones, even with more features, and a release
+    entry is qualified beside the debug one.
+    """
+    target = "aarch64-apple-darwin"
+    rows = [
+        libc_row("a", "debug", '"default","std"'),
+        libc_row("b", "debug", '"default","std"'),
+        libc_row("wide", "debug", '"default","extra_traits","std"'),
+        libc_row("r2", "release", '"default","std"'),
+        libc_row("r1", "release", '"default","std"'),
+    ]
+    screened = screen_registry(libc_offer(), closure_of(rows)?, {}, target, set(["wide", "r2"]))?
+    assert sorted(list(screened.entries.keys())) == ["r2", "wide"]
+    return Ok(None)
+
+
+def entry_row(loaf: str, version: str, entry: str, profile: str, features: str, modes: str) -> str:
+    """One compiled entry with its artifact below the registry's `entries` folder and its resolved modes."""
+    return (
+        f'{{"entry":"{entry}","loaf":"{loaf}","version":"{version}","profile":"{profile}",'
+        + f'"artifact":"entries/{entry}/artifacts/lib.rlib","features":[{features}],"dependencies":[],'
+        + f'"resolved_modes":[{modes}]}}'
+    )
+
+
+def installed_toolchain(root: Path, entries: list[str]) -> Result[Path, str]:
+    """
+    A toolchain whose manifest links serde `serde-linked` directly and a support build whose `native.json` links libc
+    `libc-linked`; its registry lock names every one of `entries`, as a lock that enrolled a declared supply does.
+    """
+    toolchain = root.joinpath("toolchain")
+    make_directory(toolchain.joinpath("native/support"))?
+    make_directory(toolchain.joinpath("registry"))?
+    externs = (
+        '[{"name":"serde","path":"registry/entries/serde-linked/artifacts/lib.rlib"},'
+        + '{"name":"support","path":"native/support/libsupport.rlib"}]'
+    )
+    write(toolchain.joinpath("toolchain.json"), f'{{"registry_lock":"registry/selected.json","externs":{externs}}}\n')?
+    support = '[["libc","sibling:../../registry/entries/libc-linked/artifacts/lib.rlib"]]'
+    write(toolchain.joinpath("native/support/native.json"), f'{{"externs":{support}}}\n')?
+    locked = ",".join([f'{{"entry":"{entry}","domain":"target"}}' for entry in entries])
+    selection = f'{{"schema":"incan.oven.closure/1","producer":"fixture","units":[{locked}]}}\n'
+    write(toolchain.joinpath("registry/selected.json"), selection)?
+    return Ok(toolchain)
+
+
+def test_the_entry_installed_builds_link_is_requalified_over_one_an_earlier_screen_preferred() -> Result[None, str]:
+    """
+    The closure as an earlier screen left it: the debug serde the installed builds link qualified for no mode, and a
+    narrower debug serde that only the registry lock names qualified for both. Screening it again with the installed
+    links qualifies the linked serde, withdraws the other, and prefers the libc a support build links over a narrower
+    one.
+    """
+    target = "aarch64-apple-darwin"
+    both = '"lowest","newest"'
+    serde = "crates-io/serde"
+    libc = "crates-io/libc"
+    rows = [
+        entry_row(serde, "1.0.229", "serde-linked", "debug", '"alloc","default","derive","serde_derive","std"', ""),
+        entry_row(serde, "1.0.229", "serde-search", "debug", '"default","derive","serde_derive","std"', both),
+        entry_row(serde, "1.0.229", "serde-release", "release", '"default","derive","serde_derive","std"', both),
+        entry_row(libc, "0.2.190", "libc-linked", "debug", '"default","extra_traits","std"', ""),
+        entry_row(libc, "0.2.190", "libc-narrow", "debug", '"default","std"', both),
+    ]
+    closure = closure_of(rows)?
+    offers = libc_offer() + [RegistryOffer(
+        request=RegistryRequest(loaf=serde, requirement="1", features=["derive"]), version="1.0.229",
+        defines_default=true,
+    )]
+    temporary = io_result(TemporaryDirectory.try_new())?
+    names = ["serde-linked", "serde-search", "serde-release", "libc-linked", "libc-narrow"]
+    toolchain = installed_toolchain(temporary.path(), names)?
+    linked = installed_links(toolchain, read_json(toolchain.joinpath("toolchain.json"))?, closure)?
+    assert sorted(list(linked)) == ["libc-linked", "serde-linked"], f"{sorted(list(linked))}"
+    screened = screen_registry(offers, closure, {}, target, linked)?
+    assert sorted(list(screened.entries.keys())) == ["libc-linked", "serde-linked", "serde-release"]
+    qualified = qualify_registry_modes(closure, offers, screened.entries, target)?
+    both_modes = ["lowest", "newest"]
+    assert qualified_modes(qualified)? == {
+        "libc-linked": both_modes, "serde-linked": both_modes, "serde-release": both_modes,
+    }
+    return Ok(None)
+
+
+def domain_row(entry: str, domain: str, modes: str) -> str:
+    """One debug unicode-ident 1.0.26 entry built for `domain`, with the version modes an earlier screen gave it."""
+    return (
+        f'{{"entry":"{entry}","loaf":"crates-io/unicode-ident","version":"1.0.26","profile":"debug",'
+        + f'"domain":"{domain}","features":[],"dependencies":[],"resolved_modes":[{modes}]}}'
+    )
+
+
+def mode_row(loaf: str, version: str, entry: str, dependency: str) -> str:
+    """One debug target entry, linking `dependency` when it names one."""
+    mut edges = ""
+    if dependency != "":
+        edges = f'{{"entry":"{dependency}"}}'
+    return (
+        f'{{"entry":"{entry}","loaf":"{loaf}","version":"{version}","profile":"debug","domain":"target",'
+        + f'"features":[],"dependencies":[{edges}],"resolved_modes":[]}}'
+    )
+
+
+def test_a_host_build_and_a_target_build_of_one_offer_are_each_qualified() -> Result[None, str]:
+    """
+    The closure as an earlier screen left it: the host build of unicode-ident, which the host builds of proc-macro2 and
+    syn link, qualified for no mode beside the target build the installed builds link. Screened again, each domain
+    keeps its own build, and a second target build that only repeats the linked one stays unqualified. Two builds of
+    cc that link different versions of a dependency with a version choice are left to resolution, which qualifies one
+    for each mode, as before.
+    """
+    target = "aarch64-apple-darwin"
+    rows = [
+        domain_row("host-build", "host", ""),
+        domain_row("target-linked", "target", '"lowest","newest"'),
+        domain_row("target-repeat", "target", ""),
+        mode_row("crates-io/shlex", "1.2.0", "shlex-old", ""),
+        mode_row("crates-io/shlex", "1.3.0", "shlex-new", ""),
+        mode_row("crates-io/cc", "1.2.57", "cc-lowest", "shlex-old"),
+        mode_row("crates-io/cc", "1.2.57", "cc-newest", "shlex-new"),
+    ]
+    closure = closure_of(rows)?
+    ident = RegistryRequest(loaf="crates-io/unicode-ident", requirement="1", features=[])
+    cc = RegistryRequest(loaf="crates-io/cc", requirement="1", features=[])
+    offers = [
+        RegistryOffer(request=ident, version="1.0.26", defines_default=false),
+        RegistryOffer(request=cc, version="1.2.57", defines_default=false),
+    ]
+    choices = {"crates-io/cc@1.2.57": [RegistryRequest(loaf="crates-io/shlex", requirement="1", features=[])]}
+    screened = screen_registry(offers, closure, choices, target, set(["target-linked"]))?
+    assert sorted(list(screened.entries.keys())) == ["host-build", "target-linked"], f"{screened.entries}"
+    assert [demand.request.loaf for demand in screened.demands] == ["crates-io/cc"]
+    mut modes = screened.entries.clone()
+    modes["cc-lowest"] = set(["lowest"])
+    modes["cc-newest"] = set(["newest"])
+    qualified = qualify_registry_modes(closure, offers, modes, target)?
+    both_modes = ["lowest", "newest"]
+    assert qualified_modes(qualified)? == {
+        "host-build": both_modes, "target-linked": both_modes, "cc-lowest": ["lowest"], "cc-newest": ["newest"],
+    }
+    return Ok(None)

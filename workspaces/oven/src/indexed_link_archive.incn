@@ -74,6 +74,12 @@ def archive_target(triple: str) -> Result[ArchiveTarget, str]:
         return Ok(
             ArchiveTarget(kind=ArchiveKind.Gnu, format=BinaryFormat.Elf, architecture=Architecture.X86_64, darwin=false),
         )
+    if triple == "x86_64-pc-windows-msvc":
+        return Ok(
+            ArchiveTarget(
+                kind=ArchiveKind.Coff, format=BinaryFormat.Coff, architecture=Architecture.X86_64, darwin=false,
+            ),
+        )
     return Err(f"no admitted static archive format for target {triple}")
 
 
@@ -96,7 +102,7 @@ def object_bytes(item: ArchiveObject, selected: ArchiveTarget) -> Result[bytes, 
 def verify_index(content: bytes, selected: ArchiveTarget, pins: list[MemberPin]) -> Result[None, str]:
     """Read back ordered archive contents and require a valid symbol table naming only admitted objects."""
     archive = ArchiveFile.parse(content.as_slice()).map_err((error) => error.to_string())?
-    if archive.is_thin() or not readable_format(archive.kind(), selected.darwin):
+    if archive.is_thin() or not readable_format(archive.kind(), selected.darwin, selected.format):
         return Err("the indexed archive does not match its selected target format")
     mut members = archive.members()
     mut names: set[str] = set()
@@ -146,10 +152,12 @@ def member_bytes(raw: bytes, pin: MemberPin, darwin: bool) -> bool:
     return true
 
 
-def readable_format(kind: ReadArchiveKind, darwin: bool) -> bool:
-    """Whether a read archive is in the target's format: BSD on Darwin, GNU elsewhere."""
+def readable_format(kind: ReadArchiveKind, darwin: bool, format: BinaryFormat) -> bool:
+    """Whether a read archive is in the target's format: BSD on Darwin, COFF for a COFF target, GNU elsewhere."""
     if darwin:
         return kind in [ReadArchiveKind.Bsd, ReadArchiveKind.Bsd64]
+    if format == BinaryFormat.Coff:
+        return kind == ReadArchiveKind.Coff
     return kind in [ReadArchiveKind.Gnu, ReadArchiveKind.Gnu64]
 
 

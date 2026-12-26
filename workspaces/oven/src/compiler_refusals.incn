@@ -45,6 +45,7 @@ from unit import UnitDescription
 from unit_freshness import Key, artifact_available, artifact_files, fingerprint, unit_key
 from unit_transport import captured_source_arguments
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_places import is_absolute_path
 from jec import begin, record, invocation_key
 
 pub const RECORD_SCHEMA: str = "incan.oven.outcome/3"
@@ -62,6 +63,8 @@ const OUTCOME: str = "outcome"
 # Stands for the producing project's root in a retained stream; a replay writes the requesting project's root there.
 const PROJECT_ROOT: str = "{incan.oven:project-root}"
 const ENTRY_SOURCE: str = "{incan.oven:entry-source}"
+# The project root as a JSON report escapes it, where that differs from the root (a Windows root's `\`).
+const PROJECT_ROOT_JSON: str = "{incan.oven:project-root-json}"
 const MAX_STATUS: int = 255
 
 
@@ -561,13 +564,20 @@ def relative_outcome(outcome: Completion, root: str, entry: str) -> Option[Compl
 
 
 def relocatable_root(root: str) -> bool:
-    """Whether every report spells `root` as it is: an absolute path a JSON report does not escape."""
-    if not root.startswith("/"):
+    """
+    Whether every report spells `root` in one of two known ways: an absolute path that a JSON report writes as it is,
+    or with only its `\` escaped, as a Windows root.
+    """
+    if not is_absolute_path(root):
         return false
-    match json_text(JsonValue.string(root)):
-        Ok(text) => return text == f"\"{root}\""
-        # One string always encodes; failing closed keeps a root that would not out of relocation.
-        Err(_) => return false
+    return escaped(root) == root.replace("\\", "\\\\")
+
+
+def escaped(text: str) -> str:
+    """`text` as a JSON string spells it between its quotes; one string always encodes, so failing gives no text."""
+    match json_text(JsonValue.string(text)):
+        Ok(quoted) => return quoted[1:len(quoted) - 1]
+        Err(_) => return ""
 
 
 def relative_stream(stream: bytes, root: str, entry: str) -> Option[bytes]:
@@ -579,18 +589,23 @@ def relative_stream(stream: bytes, root: str, entry: str) -> Option[bytes]:
     """
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
+            if PROJECT_ROOT in text or PROJECT_ROOT_JSON in text or ENTRY_SOURCE in text:
                 return None
-            if root not in text:
+            spelled = escaped(root)
+            if root not in text and spelled not in text:
                 return Some(stream)
-            relative = replace_entry_location(text, entry, ENTRY_SOURCE).replace(f"{root}/", f"{PROJECT_ROOT}/")
-            if root in relative:
+            # A location below the root keeps the separator that follows the root, so it replays byte for byte.
+            folder = Path(root).joinpath("").0
+            separator = folder[len(root):]
+            relative = replace_entry_location(text, entry, ENTRY_SOURCE).replace(folder, PROJECT_ROOT + separator)
+            relocated = relative.replace(escaped(folder), PROJECT_ROOT_JSON + escaped(separator))
+            if root in relocated or spelled in relocated:
                 return None
-            return Some(relative.encode("utf-8"))
+            return Some(relocated.encode("utf-8"))
         Err(_) =>
             match stream.decode("utf-8", "replace"):
                 Ok(lossy) =>
-                    if PROJECT_ROOT in lossy or ENTRY_SOURCE in lossy or root in lossy:
+                    if PROJECT_ROOT in lossy or PROJECT_ROOT_JSON in lossy or ENTRY_SOURCE in lossy or root in lossy:
                         return None
                     return Some(stream)
                 Err(_) => return None
@@ -621,8 +636,9 @@ def rendered_stream(stream: bytes, root: str, entry: str) -> bytes:
     """Restore portable locations without decoding diagnostic-free streams again into owned text."""
     match stream.decode("utf-8", "strict"):
         Ok(text) =>
-            if PROJECT_ROOT in text or ENTRY_SOURCE in text:
-                return replace_entry_location(text.replace(PROJECT_ROOT, root), ENTRY_SOURCE, entry).encode("utf-8")
+            if PROJECT_ROOT in text or PROJECT_ROOT_JSON in text or ENTRY_SOURCE in text:
+                located = text.replace(PROJECT_ROOT_JSON, escaped(root)).replace(PROJECT_ROOT, root)
+                return replace_entry_location(located, ENTRY_SOURCE, entry).encode("utf-8")
         Err(_) => pass
     return stream
 

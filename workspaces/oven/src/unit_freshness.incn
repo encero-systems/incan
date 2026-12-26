@@ -25,6 +25,7 @@ from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, ReachRead, load_ledger, observe, trace
 from rust_macro_inputs import declared_macro_inputs
 from rust_freshness import recorded_sources
+from pub::incan_platform.path_components import path_below, place_below
 from pub::incan_platform.trace import Operation
 pub from pub::incan_platform.native_source_evidence import fingerprint
 from jec import begin, record as record_work
@@ -331,14 +332,13 @@ def collected_project_modules(unit: UnitDescription, graph: Option[SourceGraph])
     collected = match graph:
         Some(value) => value
         None => return None
-    root = unit.project_root + "/"
     if unit.source not in collected.read:
         return None
     mut modules: list[str] = []
     for path in collected.read:
-        if not path.startswith(root):
-            return None
-        modules.append(path[len(root):])
+        match place_below(path, unit.project_root):
+            Some(place) => modules.append(place)
+            None => return None
     return Some(unique(modules))
 
 
@@ -379,10 +379,10 @@ def refuse_stale_standard(unit: UnitDescription, toolchain: Toolchain) -> Result
 
     A relink keeps the Loaves but replaces the compiler, and its new compiler may not read their records.
     """
-    standard = Path(toolchain.driver).parent().parent().joinpath("loaves").0 + "/"
+    standard = Path(toolchain.driver).parent().parent().joinpath("loaves").0
     mut current = ""
     for loaf in unit.loaves:
-        if not loaf.dir.startswith(standard):
+        if not path_below(loaf.dir, standard):
             continue
         if current == "":
             current = compiler_fingerprint(toolchain)?

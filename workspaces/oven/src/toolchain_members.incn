@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.archive_entries import ArchiveNames, ListedKind, listed_path, tar_listing
 from pub::incan_platform.path_components import portable_path_problem, starts_with_entry
 from pub::incan_platform.toolchain_location import OVEN_MEMBER
 from compiler_facts import rust_fact_files
@@ -67,15 +68,38 @@ pub def admit_archive_member(member: str) -> Result[None, str]:
     """
     if member == "./":
         return Ok(None)
-    start = match member.startswith("./"):
-        true => 2
-        false => 0
-    end = match member.endswith("/"):
-        true => len(member) - 1
-        false => len(member)
-    if end < start or admit_toolchain_path(member[start:end]).is_err():
-        return Err(f"unsafe toolchain archive member: {member}")
-    return Ok(None)
+    match admit_toolchain_path(listed_path(member)):
+        Ok(_) => return Ok(None)
+        Err(reason) => return Err(f"unsafe toolchain archive member: {member}: {reason}")
+
+
+pub def admit_archive_listing(archive: str, names: str, verbose: str) -> Result[list[str], str]:
+    """
+    Admit a toolchain archive by its whole listing before anything is unpacked, and return the paths of its files.
+
+    `names` and `verbose` are `tar -tf` and `tar -tvf` of the archive. Each member is admitted as
+    `admit_archive_member` admits it, folders and files by kind, and every path together with the ones before it
+    (`ArchiveNames`): two members that are one name where letter case folds are refused, whichever host unpacks them.
+    A pack writes folders, files and hard links to its own files; a symbolic link or any other kind is refused.
+    """
+    mut names_seen = ArchiveNames()
+    mut files: list[str] = []
+    listed = tar_listing(names, verbose).map_err((reason) => f"toolchain archive {archive}: {reason}")?
+    for entry in listed:
+        admit_archive_member(entry.name).map_err((reason) => f"toolchain archive {archive}: {reason}")?
+        path = entry.path
+        folder = entry.kind == ListedKind.Folder
+        if not folder and entry.kind != ListedKind.File and entry.kind != ListedKind.HardLink:
+            kind = entry.kind.value()
+            return Err(f"toolchain archive {archive}: unsafe toolchain archive member: {entry.name} is a {kind}")
+        if path == "":
+            if not folder:
+                return Err(f"toolchain archive {archive}: unsafe toolchain archive member: {entry.name}")
+            continue
+        names_seen.admit(path, folder).map_err((reason) => f"toolchain archive {archive}: {reason}")?
+        if not folder:
+            files.append(path)
+    return Ok(files)
 
 
 pub def admit_toolchain_path(path: str) -> Result[None, str]:

@@ -24,7 +24,7 @@ from frozen_inputs import observation as frozen_observation
 
 from error_text import json_result
 from json_fields import array_value
-from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_components import path_below, path_within, place_below
 
 # The prepared form of a published graph's relationships; a change to its files or keys selects new entries.
 const RELATIONSHIP_DOMAIN: str = "incan.codegraph.relationships/1"
@@ -91,7 +91,7 @@ pub model GraphUnit:
         if self.root.0.startswith("@"):
             return Author(kind=AuthorKind.Dependency, identity=self.root.0[1:])
         # 3. Only what lies in the workspace was written by it.
-        if self.root.0 == workspace or self.root.0.startswith(f"{workspace}/"):
+        if path_within(self.root.0, workspace):
             return Author(kind=AuthorKind.Workspace)
         mut identity = self.package.clone()
         if identity == "":
@@ -337,8 +337,8 @@ pub def content_facts(root: Path, source_pass: PassReads = PassReads()) -> Resul
     for index in range(0, len(observed), 2):
         path = observed[index]
         mut name = Path(path).name()
-        if path.startswith(root.0 + "/"):
-            name = path[len(root.0) + 1:]
+        if let Some(place) = place_below(path, root.0):
+            name = place
         inputs.extend(["file", name, observed[index + 1]])
         canonical = Path(path).resolve().map_err((error) => f"cannot {error.message()}")?
         if not path_below(canonical.0, canonical_root.0):

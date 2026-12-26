@@ -50,7 +50,7 @@ from observation import (
 )
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import names_current_directory, path_below
 from jec import begin as begin_work, record as record_work
 from toolchain import Toolchain, installation, toolchain_file
 from installation_page import admitted_identity
@@ -291,7 +291,7 @@ pub model BuildEpoch:
         if len(sources) == 0:
             return None
         sources.extend([
-            item.path for item in self.inputs if item.role == InputRole.Root and item.path.startswith(root + "/")
+            item.path for item in self.inputs if item.role == InputRole.Root and path_below(item.path, root)
         ])
         return Some(sources)
 
@@ -614,7 +614,7 @@ model Capture:
         """Capture the whole-unit producer's authored inventory, including an entry outside its source root."""
         if let Some(root) = project:
             membership = self.incan_membership(root, project_library)?
-            if source.0.startswith(membership.root + "/"):
+            if path_below(source.0, membership.root):
                 return Ok([membership])
             return Ok([membership, SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])
         return Ok([SourceMembership(root=source.parent().0, extension=INCAN_SOURCE_MEMBERSHIP)])

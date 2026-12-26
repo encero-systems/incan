@@ -81,7 +81,7 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import RecordKey
 from engine_lowering_evidence import LoweringWork
 from trace_adapter import request_label
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import names_no_entry, path_within, place_below, same_place
 from pub::incan_platform.error_text import io_result, store_result
 pub from engine_program_staging import selected_program
 from engine_program_staging import (
@@ -1131,7 +1131,7 @@ def require_captured_file(path: Path, recorded: FileMetadata) -> Result[None, st
 
 def frozen_path(path: str, installed: str, sysroot: str) -> bool:
     """Whether an obsolete captured row belongs to an installation already admitted as immutable."""
-    return path == installed or path.startswith(installed + "/") or path == sysroot or path.startswith(sysroot + "/")
+    return path_within(path, installed) or path_within(path, sysroot)
 
 
 def request_epoch(store: Path, revision: str, captured: Option[BuildEpoch], handle: str) -> Result[BuildEpoch, str]:
@@ -1159,7 +1159,7 @@ def produced_fact(found: Option[Fact]) -> Result[Fact, str]:
         None => return Err("producer completed without a native fact")
 
 
-def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Option[str], str]:
+pub def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Option[str], str]:
     """
     Index an exact standalone input selection without redefining its native unit identity.
 
@@ -1171,7 +1171,7 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
     if producer == "" or len(epoch.roots) != 1 or configured_stdlib() is not None:
         return Ok(None)
     source = Path(epoch.roots[0])
-    prefix = source.parent().0 + "/"
+    directory = source.parent().0
     mut inputs = ["incan.engine.standalone-inputs/4", producer, source.name(), epoch.selection.profile]
     inputs.extend(sorted(epoch.selection.features))
     inputs.extend([f"admitted:{item}" for item in epoch.admitted])
@@ -1179,8 +1179,10 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
     for input in epoch.inputs:
         if input.role == InputRole.ToolchainPin:
             bindings.append(f"toolchain-pin:{input.path}:{input.digest}")
-        elif input.path.startswith(prefix) and input.role in [InputRole.Root, InputRole.Member, InputRole.Resolved]:
-            bindings.append(f"{input.role.value()}:{input.path[len(prefix):]}:{input.digest}")
+        elif input.role in [InputRole.Root, InputRole.Member, InputRole.Resolved]:
+            match place_below(input.path, directory):
+                Some(place) => bindings.append(f"{input.role.value()}:{place}:{input.digest}")
+                None => return Ok(None)
         else:
             return Ok(None)
     for absent in epoch.absent:
@@ -1188,9 +1190,13 @@ def standalone_selector(epoch: Borrowed[BuildEpoch], producer: str) -> Result[Op
             return Ok(None)
     listed = {listing.path: true for listing in epoch.listings}
     for listing in epoch.listings:
-        if not (listing.path == source.parent().0 or listing.path.startswith(prefix)):
+        # The folder itself is named by nothing, a folder below it by `/` and its place.
+        mut name = ""
+        if let Some(place) = place_below(listing.path, directory):
+            name = "/" + place
+        elif not same_place(listing.path, directory):
             return Ok(None)
-        names = [listing.path[len(source.parent().0):]]
+        names = [name]
         contents = names + [f"file:{name}" for name in listing.files if name.endswith(".incn")] + [
             f"directory:{name}" for name in listing.directories if Path(listing.path).joinpath(name).0 in listed
         ]

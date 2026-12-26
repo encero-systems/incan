@@ -17,7 +17,7 @@ from manifest_models import ProjectIntent
 from observation import Ledger, load_ledger
 from rust_macro_files import checked_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
-from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_components import path_below, place_below
 
 
 pub model LoafSelection:
@@ -51,7 +51,7 @@ pub def unit_source_files(
     mut paths = [source]
     paths = paths + ledger.sources(Path(source_root), true)?
     entry_directory = Path(source).parent()
-    if not source.startswith(source_root + "/"):
+    if not path_below(source, source_root):
         paths = paths + ledger.sources(entry_directory, entry_directory.0 != project_root)?
     for extra in declared:
         paths.append(root.joinpath(extra).0)
@@ -165,9 +165,12 @@ pub def loaf_archive_entries(root: Path, files: list[str], manifest: bytes) -> R
     """
     mut entries: list[TarEntry] = []
     for file in files:
-        if not path_below(file, root.0):
-            return Err(f"{file}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files")
-        relative = file[len(root.0) + 1:]
+        relative = match place_below(file, root.0):
+            Some(place) => place
+            None =>
+                return Err(
+                    f"{file}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files",
+                )
         info = symlink_metadata(file).map_err((error) => f"{root.0}: {relative}: {error}")?
         if info.file_type().is_symlink():
             return Err(f"{root.0}: {relative} is a link; a Loaf's source archive holds regular files only")

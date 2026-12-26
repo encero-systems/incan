@@ -4,6 +4,7 @@ from rust::std::env import temp_dir
 from rust::std::io import Write, stderr
 from rust::std::process import id as process_id
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from rust::std::string import String as RustString
 from compiler_worker import captured_resident
 from driver_command import driver_command
@@ -253,9 +254,8 @@ def displayed(file: str) -> str:
     """
     match Path.cwd():
         Ok(here) =>
-            prefix = here.0 + "/"
-            if file.startswith(prefix):
-                return file[len(prefix):]
+            if let Some(place) = place_below(file, here.0):
+                return place
         Err(_) => pass
     return file
 

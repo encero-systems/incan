@@ -1173,6 +1173,7 @@ def linked_registry(
                 facets,
                 toolchain.native_closures,
                 support_producers(facets, toolchain, reader)?,
+                reader,
             )
     return Ok(RegistryUnits(units=[], search=[]))
 

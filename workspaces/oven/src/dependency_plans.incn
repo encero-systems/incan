@@ -253,7 +253,13 @@ def read_back(text: str, manifest: str, key: str, loaf: str, requirement: str) -
 
 
 def inserted(text: str, line: str) -> str:
-    """`text` with `line` after the last entry of its `[dependencies]` table, or with that table appended."""
+    """
+    `text` with `line` after the last entry of its `[dependencies]` table, or with that table appended. Every line
+    written ends as the file's lines end: with `\\r\\n` in a file that uses it, else with `\\n`.
+    """
+    mut ending = "\n"
+    if "\r\n" in text:
+        ending = "\r\n"
     lines = text.split("\n")
     mut header = -1
     for index in range(len(lines)):
@@ -263,10 +269,10 @@ def inserted(text: str, line: str) -> str:
     if header < 0:
         mut appended = text.clone()
         if appended != "" and not appended.endswith("\n"):
-            appended += "\n"
+            appended += ending
         if appended != "":
-            appended += "\n"
-        return appended + DEPENDENCIES + "\n" + line + "\n"
+            appended += ending
+        return appended + DEPENDENCIES + ending + line + ending
     mut last = header.clone()
     mut index = header + 1
     while index < len(lines) and not lines[index].strip().startswith("["):
@@ -274,7 +280,8 @@ def inserted(text: str, line: str) -> str:
             last = index
         index += 1
     mut changed = lines[:last + 1]
-    changed.append(line)
+    # Split at `\n`, each line of a `\r\n` file keeps its `\r`, so the new one gets one too.
+    changed.append(line + ending[:len(ending) - 1])
     return "\n".join(changed + lines[last + 1:])
 
 

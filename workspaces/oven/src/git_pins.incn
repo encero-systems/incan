@@ -20,7 +20,8 @@ from semver_req import parse_requirement, parse_version, requirement_matches
 from standard_manifest import is_standard_manifest
 from workspace_inheritance import WorkspaceMembers, project_placement, root_members
 from error_text import toml_result
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import path_within, place_below
+from pub::incan_platform.path_places import folded_path
 from pub::incan_platform.error_text import io_result
 
 # The characters that make a workspace member a glob pattern.
@@ -120,7 +121,7 @@ pub class GitPins:
                 if pin.key() not in self.pins and pin.key() not in self.moving:
                     self.pins[pin.key()] = pin
             if entry.origin == "path" and entry.checksum != "" and not self.moves(entry.name):
-                mut directory = Path(lexical(placement, entry.path))
+                mut directory = Path(folded_path(placement.0, entry.path))
                 if let Some(overlay) = self.overlay:
                     directory = overlay.mirrored_path(directory)
                 if directory.0 not in self.locals:
@@ -240,7 +241,7 @@ pub class GitPins:
         original = match declared.resolve():
             Ok(found) => found
             # A directory that is gone is answered by its admission alone, spelled as its lock spells it.
-            Err(_) => Path(lexical(Path("/"), declared.0))
+            Err(_) => Path(folded_path("/", declared.0))
         directory = match self.overlay:
             Some(overlay) => overlay.mirrored_path(original)
             None => original
@@ -313,7 +314,7 @@ pub class GitPins:
     pub def tree_of(self, project: str) -> Option[str]:
         """The extracted tree this preparation handed out that holds `project`, if one does."""
         for tree in sorted([name for name in self.trees.keys()]):
-            if project == tree or project.startswith(tree + "/"):
+            if path_within(project, tree):
                 return Some(tree)
         return None
 
@@ -322,9 +323,7 @@ pub class GitPins:
         match self.tree_of(project):
             None => return None
             Some(tree) =>
-                mut location = ""
-                if project != tree:
-                    location = project[len(tree) + 1:]
+                location = place_below(project, tree).unwrap_or("")
                 return Some(GitSource(pin=self.pins[self.trees[tree]], location=location))
 
 
@@ -343,23 +342,6 @@ pub def local_key(name: str) -> str:
 
 # The name `oven update` without a NAME moves, so that every local Loaf the project reaches is admitted again.
 pub const EVERY_LOCAL: str = "*"
-
-
-pub def lexical(root: Path, path: str) -> str:
-    """`path` under `root` with `.` and `..` resolved by name, as a lock's relative path spells a directory."""
-    mut parts: list[str] = []
-    mut joined = path.clone()
-    if not path.startswith("/"):
-        joined = root.0 + "/" + path
-    for part in joined.split("/"):
-        if names_current_directory(part):
-            continue
-        if part == "..":
-            if len(parts) > 0:
-                parts = parts[0:len(parts) - 1]
-            continue
-        parts.append(part)
-    return "/" + "/".join(parts)
 
 
 def locked_pin(entry: LockLoaf) -> Option[GitPin]:
