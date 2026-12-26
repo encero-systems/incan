@@ -429,13 +429,15 @@ pub(crate) fn start_winsock() -> io::Result<()> {
 mod tests {
     use super::{
         CREATE_SUSPENDED, GetCurrentProcess, NOFILE_UNLIMITED, first_captured_thread, first_listed_thread, read_nofile,
-        resume, set_nofile, spawn_in_job,
+        resume, set_nofile, spawn_in_job, wait_readable,
     };
-    use std::io;
+    use crate::{LocalStream, stream_descriptor};
+    use std::io::{self, Read, Write};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::mpsc;
+    use std::time::Duration;
 
     /// Windows has no open-file limit: both limits read as equal and unlimited, and none can be set.
     #[test]
@@ -501,5 +503,40 @@ mod tests {
     #[test]
     fn a_refused_snapshot_is_an_error() {
         assert!(first_captured_thread(std::ptr::null_mut()).is_err());
+    }
+
+    /// A wait passes over a descriptor that is negative, takes nothing from the one it reports, ends for a peer that is
+    /// gone, and is bounded only by a time that is not negative.
+    #[test]
+    fn a_wait_reports_input_and_a_hang_up() -> io::Result<()> {
+        let (mut near, far) = LocalStream::pair()?;
+        let waited = [-1, stream_descriptor(&far), -7];
+        assert!(!wait_readable(&waited, 0)?);
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                near.write_all(b"ab")
+            });
+            assert!(wait_readable(&waited, -1)?);
+            writer.join().map_err(|_| io::Error::other("the writer panicked"))?
+        })?;
+        assert!(wait_readable(&waited, 0)?, "the wait took the input");
+        let mut read = [0; 2];
+        (&far).read_exact(&mut read)?;
+        assert_eq!((&read, wait_readable(&waited, 0)?), (b"ab", false));
+        drop(near);
+        assert!(wait_readable(&waited, 5_000)?);
+        Ok(())
+    }
+
+    /// A wait on nothing lasts its whole time.
+    #[test]
+    fn a_wait_on_nothing_lasts_its_time() -> io::Result<()> {
+        for none in [&[][..], &[-1]] {
+            let started = std::time::Instant::now();
+            assert!(!wait_readable(none, 60)?);
+            assert!(started.elapsed() >= Duration::from_millis(60));
+        }
+        Ok(())
     }
 }

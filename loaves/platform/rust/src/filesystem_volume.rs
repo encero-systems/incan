@@ -279,6 +279,20 @@ mod windows {
             Ok(())
         }
 
+        /// A short 8.3 name finds the entry and gives the stored one. A volume can be told to make none, and then there
+        /// is nothing to ask for.
+        #[test]
+        fn a_short_name_gives_the_stored_name() -> TestResult {
+            let drive = std::env::var("SystemDrive")?;
+            let short = format!(r"{drive}\PROGRA~1");
+            if std::fs::metadata(&short).is_ok() {
+                let stored = named_entry(Path::new(&short))?.ok_or("the short name names nothing")?.0;
+                assert!(!stored.contains('~'), "{stored}");
+                assert!(std::fs::metadata(format!(r"{drive}\{stored}"))?.is_dir());
+            }
+            Ok(())
+        }
+
         /// The long form of both kinds of absolute path; one that is verbatim already stays.
         #[test]
         fn an_absolute_path_has_a_verbatim_spelling() {

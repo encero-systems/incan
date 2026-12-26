@@ -120,4 +120,25 @@ mod tests {
         assert_eq!(unix_time(116_444_736_000_000_001), (0, 100));
         assert_eq!(unix_time(116_444_735_999_999_999), (-1, 999_999_900));
     }
+
+    /// A file is stamped from this clock: its time lies between a reading before the write and one after it. A clock
+    /// that ran ahead of the stamps would call a file settled that can still change within its time.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_stamped_between_two_readings() -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("incan-stamped-{}", std::process::id()));
+        for round in 0..300 {
+            let before = stamp_clock().ok_or("no clock")?;
+            std::fs::write(&path, format!("{round}"))?;
+            let stamp = std::fs::metadata(&path)?
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)?;
+            let after = stamp_clock().ok_or("no clock")?;
+            let stamp = (i64::try_from(stamp.as_secs())?, i64::from(stamp.subsec_nanos()));
+            assert!(before <= stamp && stamp <= after, "{before:?} {stamp:?} {after:?}");
+            assert!(!settled_change(stamp, Some(before)));
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
 }

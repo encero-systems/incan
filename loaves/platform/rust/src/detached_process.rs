@@ -182,8 +182,10 @@ mod tests {
             Ok("speaker") => eprintln!("a last word"),
             #[cfg(windows)]
             Ok("owner") => {
+                let earlier = copy("service")?.stdout(Stdio::null()).spawn()?.id();
                 super::end_children_with_this_process()?;
-                println!("service {}.", copy("service")?.stdout(Stdio::null()).spawn()?.id());
+                let later = copy("service")?.stdout(Stdio::null()).spawn()?.id();
+                println!("earlier {earlier}, service {later}.");
                 std::thread::sleep(LIFE);
             }
             _ => {}
@@ -382,7 +384,8 @@ mod tests {
         Ok(())
     }
 
-    /// What a service started ends with it, also when the service is ended from outside.
+    /// What a service started ends with it, also when the service is ended from outside. What it had started before it
+    /// asked for that lives on.
     #[cfg(windows)]
     #[test]
     fn what_a_service_started_ends_with_it() -> Result<(), Box<dyn std::error::Error>> {
@@ -396,14 +399,20 @@ mod tests {
             text.push(char::from(byte[0]));
         }
         let id = service(&text).ok_or("no service was started")?;
-        assert!(lives(id)?);
+        let earlier = text.split_once("earlier ").and_then(|(_, rest)| rest.split_once(','));
+        let earlier: u32 = earlier.ok_or("no earlier process was started")?.0.parse()?;
+        assert!(lives(id)? && lives(earlier)?);
         owner.kill()?;
         owner.wait()?;
         let ended = Instant::now() + Duration::from_secs(5);
         while lives(id)? && Instant::now() < ended {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!lives(id)?);
+        let (ended, kept) = (!lives(id)?, lives(earlier)?);
+        let stopped = Command::new("taskkill")
+            .args(["/f", "/pid", &earlier.to_string()])
+            .output()?;
+        assert!(ended && kept && stopped.status.success(), "{ended} {kept}");
         Ok(())
     }
 }

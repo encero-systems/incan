@@ -342,4 +342,71 @@ mod tests {
         assert!(sealed, "the last flush left the file writable");
         Ok(())
     }
+
+    /// Names a child that prints its readings.
+    const READER: &str = "INCAN_TEST_READS_THE_CLOCK";
+
+    /// Not a test of its own: a process that prints its clock and its boot identity.
+    #[test]
+    #[ignore = "started as a child process by every_process_reads_one_clock_and_one_boot"]
+    fn prints_its_readings() -> io::Result<()> {
+        if std::env::var_os(READER).is_some() {
+            println!("read {} {} end", raw_uptime_ns()?, windows_boot_session()?);
+        }
+        Ok(())
+    }
+
+    /// Another process reads the same clock, between two readings of this one, and the same boot identity.
+    #[test]
+    fn every_process_reads_one_clock_and_one_boot() -> Result<(), Box<dyn std::error::Error>> {
+        let before = raw_uptime_ns()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "windows_measurements::tests::prints_its_readings",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(READER, "1")
+            .output()?;
+        let after = raw_uptime_ns()?;
+        let text = String::from_utf8(output.stdout)?;
+        let mut read = text.split_once("read ").ok_or("no reading")?.1.split(' ');
+        let clock: u64 = read.next().ok_or("no clock")?.parse()?;
+        assert!(before < clock && clock < after, "{before} {clock} {after}");
+        assert_eq!(read.next(), Some(windows_boot_session()?.as_str()));
+        Ok(())
+    }
+
+    /// The physical memory is the number of pages that Windows counts, times their size: not the page file, and not
+    /// what is free.
+    #[test]
+    fn the_physical_memory_is_every_page_of_it() -> io::Result<()> {
+        /// `PERFORMANCE_INFORMATION`: its own size, three commit counts, the physical pages in all and free, the
+        /// system cache, three kernel counts and the size of a page, then three counts of objects.
+        #[repr(C)]
+        #[derive(Default)]
+        struct Performance {
+            size: u32,
+            commit: [usize; 3],
+            physical: usize,
+            others: [usize; 5],
+            page: usize,
+            objects: [u32; 3],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Fill `counts` with the computer's memory counts; 0 on failure.
+            fn K32GetPerformanceInfo(counts: *mut Performance, size: u32) -> i32;
+        }
+        let mut counts = Performance::default();
+        let size = u32::try_from(size_of::<Performance>()).map_err(io::Error::other)?;
+        // SAFETY: the call writes at most `size` bytes to the exclusive record.
+        if unsafe { K32GetPerformanceInfo(&raw mut counts, size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let bytes = u64::try_from(counts.physical * counts.page).map_err(io::Error::other)?;
+        assert_eq!(windows_physical_memory()?, bytes);
+        Ok(())
+    }
 }
