@@ -2,6 +2,7 @@
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
+from home import loaf_build_dir
 from rust::std::rc import Rc
 from rust::std::mem import drop
 from view_lock import project_view_paths, read_view_locks
@@ -146,11 +147,12 @@ pub def compile_incan_library(
     provider_counts: Option[bool],
     preparation: Option[PreparationEvidence],
     caller_names: list[str],
+    root_project: str,
 ) -> Result[PreparedUnitCompletion, str]:
     """
     Prepare one activated Incan provider after the shared graph prepared all its dependencies.
 
-    1. Describe the provider with its already selected features and profile.
+    1. Describe the provider with its selected features and profile, binding build state to the consumer.
     2. Bind the graph's exact artifacts without selecting or compiling dependencies again, granting import authority
        to the provider's own Rust facet.
     3. Compile or reuse the library at the consumer's selected artifact path.
@@ -162,6 +164,8 @@ pub def compile_incan_library(
     record_work(Operation.EngineGraphStaging, "native-provider-describe", describing)
     unit.unattended = unattended
     unit.kind = "library"
+    if unit.project_root != root_project:
+        unit.build_output = Some(loaf_build_dir(root_project, unit.package).joinpath(".state").0)
     # 2. A provider sees the same selected artifacts as every other consumer in this graph.
     unit.loaves = rebase_loaves(unit.loaves, loaves)
     own = rust_facet(unit.project_root, false, reader)?

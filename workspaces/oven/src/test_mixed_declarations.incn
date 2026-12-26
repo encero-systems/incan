@@ -5,9 +5,9 @@ from std.environ import get_or
 from std.fs import Path
 from engine_endpoint import stop_engines
 from error_text import json_result
-from files import json_text, make_directory, parse_json, write
+from files import json_text, make_directory, parse_json, read_bytes, write
 from graph_queries import text
-from json_fields import array_value
+from json_fields import array_value, required_int
 from pub::incan_platform.error_text import io_result
 from rust_target import decoded
 from scratch import scratch_directory
@@ -201,8 +201,9 @@ pub def test_a_mixed_executable_tracks_body_edits() -> Result[None, str]:
 
 
 pub def test_a_mixed_library_consumer_uses_both_exports() -> Result[None, str]:
-    """Build the mixed library, then run a Loaf that imports its Incan and Rust exports."""
-    return library_result(INCAN)
+    """Use both exports and keep consumer build, test, and check output outside writable or read-only dependencies."""
+    library_result(INCAN)?
+    return workspace_library_outputs()
 
 
 pub def test_a_mixed_executable_uses_its_rust_nominals() -> Result[None, str]:
@@ -427,6 +428,79 @@ def main() -> None:
         (_) => expected(consumer, store, ["run", "."], "19\n19\n"),
     )
     return finish(result, store)
+
+
+def workspace_library_outputs() -> Result[None, str]:
+    """
+    Prove consumer ownership for a mixed workspace dependency without prebuilding the provider.
+
+    1. Capture the sibling provider's complete inventory before any consumer command.
+    2. Build, test, and check with either writable or read-only provider sources.
+    3. Restore permissions and retire the fixture's engine even when a command fails.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    for readonly in [false, true]:
+        # 1. Workspace membership selects editable sources rather than an admitted Bakery copy.
+        tree = root.joinpath(str(readonly))
+        library = tree.joinpath("library")
+        fixture(library, INCAN, "lib.incn", RUST)?
+        consumer = tree.joinpath("consumer")
+        main = "from pub::round_trip import through_rust\n\ndef main() -> None:\n    println(through_rust())\n"
+        consumer_fixture(consumer, main)?
+        write(tree.joinpath("loaf.toml"), '[workspace]\nmembers = ["consumer", "library"]\n')?
+        make_directory(consumer.joinpath("tests"))?
+        write(consumer.joinpath("tests/test_main.incn"), """from pub::round_trip import through_rust
+
+def test_library_value() -> None:
+    assert through_rust() == 19
+""")?
+        paths = [library] + io_result(library.rglob("*"))?
+        before = dependency_inventory(library)?
+        # 2. Read-only permissions are applied before the first dependency preparation, including directories.
+        if readonly:
+            for path in paths:
+                io_result(path.chmod(true))?
+        store = tree.joinpath("bakery")
+        mut result = workspace_consumer_commands(consumer, library, store, before)
+        # 3. Teardown must be able to remove the source directories after either result.
+        if readonly:
+            for path in paths:
+                if let Err(message) = io_result(path.chmod(false)):
+                    if result.is_ok():
+                        result = Err(message)
+        finish(result, store)?
+    return Ok(None)
+
+
+def workspace_consumer_commands(
+    consumer: Path, library: Path, store: Path, before: list[tuple[str, bytes]],
+) -> Result[None, str]:
+    """Each normal consumer entry point leaves every dependency file and directory unchanged."""
+    for action in ["build", "test", "check"]:
+        _ = invoke(consumer, store, [action, "."])?
+        if dependency_inventory(library)? != before:
+            return Err(f"{action} wrote inside the dependency")
+    report = parse_json(invoke(consumer, store, ["build", ".", "--engine-report"])?)?
+    for counter in ["unit_evaluations", "body_evaluations", "native_bakes", "whole_unit_compiles"]:
+        if required_int(report, counter)? != 0:
+            return Err(f"unchanged build repeated work: {json_text(report)?}")
+    output = invoke(consumer, store, ["run", "."])?
+    if output != "19\n":
+        return Err(f"the mixed dependency returned {output}")
+    return Ok(None)
+
+
+def dependency_inventory(root: Path) -> Result[list[tuple[str, bytes]], str]:
+    """Read each fixture file once and include directory names so even an empty output folder is detected."""
+    mut inventory: list[tuple[str, bytes]] = []
+    for name in sorted([path.0 for path in io_result(root.rglob("*"))?]):
+        path = Path(name)
+        if path.is_file():
+            inventory.append((name, read_bytes(path)?))
+        else:
+            inventory.append((name, b""))
+    return Ok(inventory)
 
 
 def consumer_fixture(consumer: Path, source: str) -> Result[None, str]:
