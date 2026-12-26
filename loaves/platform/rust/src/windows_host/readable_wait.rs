@@ -12,6 +12,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use super::{PollSocket, system_poll};
+use crate::windows_sockets::is_own_connection;
 
 /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, which Windows knows since version 1803 of Windows 10.
 const HIGH_RESOLUTION: u32 = 0x2;
@@ -27,13 +28,6 @@ const FOREVER: u32 = u32::MAX;
 const WAIT_FAILED: u32 = u32::MAX;
 /// `WSA_IO_PENDING`: the receive goes on.
 const PENDING: i32 = 997;
-/// `SOL_SOCKET`.
-const SOCKET_LEVEL: i32 = 0xFFFF;
-/// `SO_TYPE`.
-const SOCKET_TYPE: i32 = 0x1008;
-/// `SOCK_STREAM`.
-const STREAM: i32 = 1;
-
 /// `OVERLAPPED`: where the system reports how a receive ended. It must stay in place until then.
 #[repr(C)]
 struct Request {
@@ -91,8 +85,6 @@ unsafe extern "system" {
         wait: i32,
         flags: *mut u32,
     ) -> i32;
-    /// Read an option of the socket.
-    fn getsockopt(socket: usize, level: i32, name: i32, value: *mut i32, size: *mut i32) -> i32;
 }
 
 /// Take the handle that a call returned, or its error.
@@ -113,16 +105,11 @@ struct Receive {
 }
 
 impl Receive {
-    /// Start a receive on `socket`. An error means that this socket cannot be watched so: it listens, is not connected,
-    /// was shut down for reading by this process, or keeps messages, of which a receive would take one.
+    /// Start a receive on `socket`. An error means that this socket cannot be watched so: it is no connection of the
+    /// Platform, or this process shut it down for reading. On a socket of other code the receive could take a message,
+    /// or wait for input inside the call, past every bound.
     fn start(socket: usize) -> io::Result<Self> {
-        let (mut kind, mut size) = (0, 4);
-        // SAFETY: both places live for the call and hold the 4 bytes that `size` states.
-        let read = unsafe { getsockopt(socket, SOCKET_LEVEL, SOCKET_TYPE, &raw mut kind, &raw mut size) };
-        if read != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if kind != STREAM {
+        if !is_own_connection(socket) {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
         // SAFETY: null attributes and a null name select the defaults.

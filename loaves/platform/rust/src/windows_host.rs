@@ -362,11 +362,9 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
 /// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
 /// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
 /// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`. The time
-/// ends within about a millisecond, never early; with a listener or more than 63 sockets in the list it ends at a clock
-/// tick, some milliseconds early or late. Urgent data of a network connection may be seen only when the time ends.
-///
-/// Every connection of the Platform and of the standard library can be waited on. A socket that other code opened with
-/// `WSASocketW` and without `WSA_FLAG_OVERLAPPED` cannot: on such a one Windows ignores the time until input arrives.
+/// ends within about a millisecond, never early, where the list holds at most 63 sockets and all of them are
+/// connections of the Platform. With a listener or a socket of other code in it the time ends at a clock tick, some
+/// milliseconds early or late.
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     start_winsock()?;
     // `WSAPoll` reports an ignored entry as an invalid one, so closed descriptors are left out.
@@ -459,7 +457,8 @@ mod tests {
         CREATE_SUSPENDED, GetCurrentProcess, NOFILE_UNLIMITED, first_captured_thread, first_listed_thread, read_nofile,
         resume, set_nofile, spawn_in_job, wait_readable,
     };
-    use crate::{LocalStream, stream_descriptor};
+    use crate::windows_sockets::connect_without_overlap;
+    use crate::{LocalListener, LocalStream, stream_descriptor};
     use std::io::{self, Read, Write};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -686,5 +685,40 @@ mod tests {
         let _caller = std::net::TcpStream::connect(listener.local_addr()?)?;
         assert!(wait_readable(&waited, 10_000)?);
         Ok(())
+    }
+
+    /// A socket of other code that takes no overlapped request, on which a receive would wait until input comes, still
+    /// ends a wait at its bound, alone and beside a connection of the Platform.
+    #[test]
+    fn a_socket_of_other_code_keeps_the_bound() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = incan_stdlib_tempfile::tempdir()?;
+        let path = folder.path().join("s");
+        let path = path.to_str().ok_or("not Unicode")?;
+        let listener = LocalListener::bind(path)?;
+        let other = connect_without_overlap(path)?;
+        let (far, _) = listener.accept()?;
+        let (near, _far) = LocalStream::pair()?;
+        let read = i64::try_from(std::os::windows::io::AsRawSocket::as_raw_socket(&other))?;
+        std::thread::scope(|threads| {
+            // Ends a wait that would not end by itself, so a failure is no endless test.
+            let writer = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                (&far).write_all(b"a")
+            });
+            let started = Instant::now();
+            let found = [
+                wait_readable(&[read], 20)?,
+                wait_readable(&[stream_descriptor(&near), read], 20)?,
+            ];
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "two waits of 20 ms took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(found, [false, false]);
+            writer.join().map_err(|_| io::Error::other("the writer panicked"))??;
+            assert!(wait_readable(&[read], 1_000)?);
+            Ok(())
+        })
     }
 }
