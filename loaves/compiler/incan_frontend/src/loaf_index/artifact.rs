@@ -36,6 +36,14 @@ impl LoafIdentity {
         let features = self.feature_projection.iter().cloned().collect::<Vec<_>>().join(",");
         format!("{}@{}#{}[{}]", self.name, self.version, self.digest, features)
     }
+
+    /// The key of the selection itself: `name@version[features]`, without the manifest digest. A compilation selects
+    /// one artifact per package and version, so it names that artifact, and it stays the same across an edit of the
+    /// package that changes its manifest.
+    pub fn selection_key(&self) -> String {
+        let features = self.feature_projection.iter().cloned().collect::<Vec<_>>().join(",");
+        format!("{}@{}[{}]", self.name, self.version, features)
+    }
 }
 
 /// One compiled Loaf: its identity, artifact directory and the library manifest read from it.

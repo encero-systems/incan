@@ -17,7 +17,7 @@ use super::super::namespace_directory::{
     APPLICATIONS, BODIES, DECORATED_BINDINGS, ExecutableItemAddress, fill_items, kind_field, kind_field_identity,
     open_item,
 };
-use super::typed::{CALLABLES, Lookup, NOMINALS, RosterEntries, TypedRoster, span_key};
+use super::typed::{CALLABLES, Lookup, NOMINALS, RosterEntries, TypedRoster, callable_key, span_key};
 
 /// One selected namespace and the exact declaration positions already opened by this request.
 ///
@@ -123,9 +123,24 @@ impl PositionedDeclarations {
                 if let Some((position, false)) = typed.find(Lookup::Bodies, &key)? {
                     return Ok(Some((DeclarationPosition::Body(position), Some(target.clone()))));
                 }
-                Ok(typed
-                    .find(Lookup::Callables, &key)?
-                    .map(|(position, _)| (DeclarationPosition::Callable(position), Some(target.clone()))))
+                // A Loaf callable is keyed without its position; overloads share the key, and the one whose item names
+                // `target` is the callable.
+                let position = match typed.find(Lookup::Callables, &callable_key(target))? {
+                    None => None,
+                    Some((position, false)) => Some(position),
+                    Some((_, true)) => {
+                        let mut found = None;
+                        for position in 0..typed.count(CALLABLES)? {
+                            let item = typed.open_item(CALLABLES, &typed.address(CALLABLES, position)?)?;
+                            if &LoafCallable::restore(item)?.canonical == target {
+                                found = Some(position);
+                                break;
+                            }
+                        }
+                        found
+                    }
+                };
+                Ok(position.map(|position| (DeclarationPosition::Callable(position), Some(target.clone()))))
             }
         }
     }

@@ -54,7 +54,7 @@ model EditedProgram:
 
     def place(self, files: list[tuple[str, str]]) -> Result[None, str]:
         """Write each of `files` under the project root."""
-        for (name, text) in files:
+        for name, text in files:
             path = self.root.joinpath(name)
             make_directory(path.parent())?
             write(path, text)?

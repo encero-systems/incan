@@ -107,12 +107,15 @@ struct PendingNamespaceValue {
     lowering_inputs: Vec<Vec<String>>,
     /// The namespace's package path table, filled by each page its record stores.
     rows: PackageRows,
+    /// Every package path the namespace's Body IR values name, with the identity each was written for.
+    tables: Option<incan_frontend::package_paths::AdoptedTables>,
 }
 
 /// Checked facts accompanying the immutable published row, without a second copy of the executable bytes.
 struct PublishedNamespace {
     header: Arc<GraphNamespaceHeader>,
     scopes: Vec<ExecutableScopeWitness>,
+    tables: Option<incan_frontend::package_paths::AdoptedTables>,
     preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
 }
 
@@ -128,7 +131,7 @@ impl PublishedNamespace {
         let digest = hex::encode(Sha256::digest(view.0.as_bytes()));
         let body = internal_models_native::checker_records::published_namespace_body(&view)
             .map_err(|error| format!("cannot open published namespace body {}: {error:?}", self.header.source))?;
-        selected.publish_namespace(self.header, digest, body, self.scopes, self.preparation);
+        selected.publish_namespace(self.header, digest, body, self.scopes, self.tables, self.preparation);
         Ok(())
     }
 }
@@ -206,6 +209,8 @@ pub(super) struct GraphBodyOutput {
     /// The member rows of the package members this compilation's checkers named, for paths written after they are
     /// gone.
     book: Option<PackagePathBook>,
+    /// The package this compilation compiles, whose own declarations its stored values keep by their spans.
+    own_library: Option<String>,
     error: Option<String>,
 }
 
@@ -282,6 +287,7 @@ impl GraphBodyOutput {
             rust_witnesses: BTreeMap::new(),
             fallbacks: Vec::new(),
             book: None,
+            own_library: None,
             error: None,
         })
     }
@@ -417,6 +423,9 @@ impl GraphBodyOutput {
                 interface.bind_provider_carriers(provider)?;
             }
             let member_owners = interface.lowering_member_owners();
+            // One writer names this module's package declarations: its stored interface's, and through the book every
+            // member its Body IR values name after the checker is gone.
+            let writer = checker.package_path_writer();
             let (published_interface, semantic_interface, identity_proof, interface_owner, pending_interface) =
                 if interface.publication().is_some() {
                     let interface = Arc::new(interface);
@@ -428,7 +437,8 @@ impl GraphBodyOutput {
                         Some(interface),
                     )
                 } else {
-                    let (published, package_interfaces) = super::namespace_crumb::publish_stored(&interface, checker)?;
+                    let (published, package_interfaces) =
+                        super::namespace_crumb::publish_stored(&interface, checker, &writer)?;
                     let (proof, owner) = super::namespace_crumb::remember_published(
                         &module_path,
                         &published.interface,
@@ -444,8 +454,11 @@ impl GraphBodyOutput {
             )
             .into_iter()
             .collect();
-            self.book
+            let book = self
+                .book
                 .get_or_insert_with(|| PackagePathBook::new(Arc::clone(&checker.loaves)));
+            writer.record_all(book);
+            self.own_library.get_or_insert_with(|| package_identity.to_owned());
             self.namespaces.push(PendingNamespaceValue {
                 package_roots,
                 interface_owner: Some(interface_owner),
@@ -468,6 +481,7 @@ impl GraphBodyOutput {
                 dependencies: dependencies.to_vec(),
                 lowering_inputs: Vec::new(),
                 rows: PackageRows::default(),
+                tables: None,
             });
         }
         self.capture_owner_outputs(module, checker, &module_path)?;
@@ -834,7 +848,7 @@ impl GraphBodyOutput {
                     attach::write_item_pack(directory, &module, items)?;
                 }
                 for namespace in self.namespaces {
-                    let (namespace, resident) = namespace.encode(self.book.as_ref())?;
+                    let (namespace, resident) = namespace.encode(self.book.as_ref(), self.own_library.as_deref())?;
                     let suffix = internal_models::compiled_namespace_row_suffix(&namespace.module);
                     let position = write(codec.namespace(std::borrow::Cow::Owned(namespace)), &suffix)?;
                     if let Some(resident) = resident {
@@ -909,6 +923,7 @@ impl PendingNamespaceValue {
     fn encode(
         mut self,
         book: Option<&PackagePathBook>,
+        own_library: Option<&str>,
     ) -> Result<(internal_models::CompiledNamespaceValue, Option<PublishedNamespace>), String> {
         let mut package_roots = self
             .package_roots
@@ -925,23 +940,24 @@ impl PendingNamespaceValue {
             } else {
                 serde_json::to_vec(self.stored_callable_evidence.as_ref()).map_err(|error| error.to_string())?
             };
-            let (stored_roots, package_paths) = self.stored_roots(book, &package_roots)?;
+            let stored = self.stored_package_fields(book, own_library, &package_roots)?;
             let value = internal_models::GraphNamespaceValue {
                 module: self.module.clone(),
                 interface: std::mem::take(&mut self.interface),
                 identity_proof: std::mem::take(&mut self.identity_proof),
                 body_ir: std::mem::take(&mut self.body_ir),
                 lowering_inputs: std::mem::take(&mut self.lowering_inputs),
-                package_roots: stored_roots,
+                package_roots: stored.roots,
                 call_reads: self.call_reads.clone(),
                 call_reads_known: true,
                 stored_callable_evidence,
-                package_paths,
+                package_paths: stored.paths,
             };
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()
             } else {
-                serde_json::to_vec(self.warnings.as_ref()).map_err(|error| error.to_string())?
+                serde_json::to_vec(stored.warnings.as_deref().unwrap_or(&self.warnings))
+                    .map_err(|error| error.to_string())?
             };
             package_roots.clear();
             published_record =
@@ -975,6 +991,7 @@ impl PendingNamespaceValue {
                 retained = Some(PublishedNamespace {
                     header,
                     scopes: self.executable_scopes,
+                    tables: self.tables,
                     preparation: self.preparation,
                 });
             }

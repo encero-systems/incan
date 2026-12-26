@@ -277,7 +277,7 @@ fn default_graph_records(
     };
     use internal_models_native::CheckedFamily;
     let records = checked_owner_record_outputs(program, checker, &["main".into()])?;
-    let scopes = ExecutableScopeRecords::pack("src/main.incn", module)?;
+    let scopes = ExecutableScopeRecords::pack("src/main.incn", module, None)?;
     let mut selected = Vec::new();
     for (index, record) in records.iter().enumerate() {
         let CheckedOwnerRecordOutput::Value(owner) = record else {

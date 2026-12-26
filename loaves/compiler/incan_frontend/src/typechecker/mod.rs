@@ -237,6 +237,10 @@ use incan_lang::lang::types::stringlike::StringLikeId;
 use incan_lang::numeric_values::numeric_type_losslessly_widens_to;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+pub use dependency_interface::{
+    AdoptedTables, PackagePathNames, PackagePathResolver, PackageRows, ResolvedRows, current_identity, join_read,
+    read_identity_text, stored_identity,
+};
 pub(crate) use dependency_interface::{
     CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
 };
@@ -246,7 +250,6 @@ pub use dependency_interface::{
     executable_frames, executable_module_value, executable_scope_value, restore_executable_body_value,
     restore_executable_module_value, restore_executable_scope_value, to_atom, to_cell,
 };
-pub use dependency_interface::{PackageRows, ResolvedRows, current_identity, stored_identity};
 
 /// Immutable public-export projections for source dependencies, keyed by the same canonical module names as the
 /// dependency AST closure.

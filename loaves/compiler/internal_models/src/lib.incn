@@ -266,7 +266,7 @@ pub from executable_items import (
     executable_item_pack_path,
 )
 pub from executable_scope import (
-    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault,
+    EXECUTABLE_SCOPE_DIRECTORY, EXECUTABLE_SCOPE_FAMILY, ExecutableScopeFault, ScopeValue,
     decode_executable_scope, decode_executable_scope_view,
     encode_executable_scope, executable_scope_key, prepare_executable_scope_reader,
 )

@@ -20,10 +20,10 @@ const FUNCTION_ITEM_BYTES: usize = 2_048;
 /// each one-line function is one small item.
 #[test]
 fn a_namespace_of_bare_items_stays_within_the_size_of_its_single_row() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let mut module = repeated(1_900, 1_900)?;
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
-    let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots)?;
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
+    let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None)?;
     let stored = encoded.directory.len() + encoded.items.iter().map(Vec::len).sum::<usize>();
     assert!(
         stored * 5 <= SINGLE_ROW_BYTES * 6,
@@ -44,8 +44,8 @@ fn a_namespace_of_bare_items_stays_within_the_size_of_its_single_row() -> Result
 #[test]
 fn an_edited_function_is_one_new_item() -> Result<(), Box<dyn std::error::Error>> {
     let encode = |module: &mut BodyIrModule| -> Result<_, String> {
-        let scopes = ExecutableScopeRecords::pack(SOURCE, module).map_err(|error| format!("{error:?}"))?;
-        let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)
+        let scopes = ExecutableScopeRecords::pack(SOURCE, module, None).map_err(|error| format!("{error:?}"))?;
+        let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots, None)
             .map_err(|error| format!("{error:?}"))?;
         Ok((scopes, encoded))
     };

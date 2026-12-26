@@ -21,6 +21,10 @@ pub enum NamespacePlanningError {
     /// The selected scope has no live binding in the pinned snapshot or exchange.
     #[error("selected executable scope is missing")]
     MissingScope,
+    /// A package path the selected value names refers to no current declaration, or to more than one: the value is not
+    /// read, and its module is checked again.
+    #[error("{0}")]
+    PackagePath(crate::package_paths::PackagePathRefusal),
 }
 
 impl From<ExecutableRepresentationError> for NamespacePlanningError {

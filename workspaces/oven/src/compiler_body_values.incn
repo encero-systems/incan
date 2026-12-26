@@ -440,7 +440,9 @@ def staged_body_item(selected: Snapshot, receipt: Borrowed[ReadReceipt]) -> Resu
     for witness in receipt.witnesses:
         if let ReadWitness.Found(found, _) = witness:
             if found.request.key.family == EXECUTABLE_ITEM_FAMILY:
-                match store_result(get(selected, encode_record_key(found.request.key)?))?:
+                item_key = encode_record_key(found.request.key)?
+                note_graph_demand("owner-body-item", selected, item_key)
+                match store_result(get(selected, item_key))?:
                     Some(item) =>
                         if hexlify(sha256.digest(item)) == found.request.key.facet:
                             return Ok(item)
@@ -498,7 +500,7 @@ pub def reached_body_owners(inputs: Borrowed[list[InputReaders]], profile: str) 
     """Distinguish changes requiring checked facts from project locators that affect only the executable frame."""
     # A position edit can restamp a selected executable frame against today's syntax.
     # A moved project declaration locator withdraws its executable frame while the semantic checker pair can bind the
-    # current declaration. Existing path dependency spans also witness the checked pair.
+    # current declaration. A dependency declaration is named by its path, so its position is never an input here.
     mut owners: set[str] = set()
     mut frames: set[str] = set()
     for input in inputs:

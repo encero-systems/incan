@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::{Cell, CheckedNamespaceError, Project, read_fields};
 use super::field;
-use super::namespace_directory::{ExecutableItemAddress, ItemBytes, encode_item, kind_bytes, open_item};
+use super::namespace_directory::{ExecutableItemAddress, ItemBytes, encode_item, kind_bytes, open_item, unstored};
 
 /// A page never ends before this many entries.
 pub(super) const PAGE_MINIMUM: usize = 2_048;
@@ -139,12 +139,8 @@ impl<'a> PageWriter<'a> {
 
     /// Store one page as its own item and return the reference that names it.
     fn page(&mut self, kind: u64, cell: Cell, count: usize, first: Vec<u8>) -> Result<PageReference, String> {
-        let bytes = encode_item(kind, cell, self.source).map_err(|error| {
-            format!(
-                "a page of module `{}` is larger than one stored page admits: {error}",
-                self.source
-            )
-        })?;
+        let bytes = encode_item(kind, cell, self.source)
+            .map_err(|error| unstored(&format!("a page of module `{}`", self.source), "page", &error))?;
         let digest = hex::encode(Sha256::digest(&bytes));
         self.items.push(bytes);
         Ok(PageReference {

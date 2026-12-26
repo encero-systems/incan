@@ -83,9 +83,9 @@ pub(super) struct Records {
 impl Records {
     /// Pack the module's scopes and encode both records the way the producer publishes them.
     pub(super) fn of(module: &mut BodyIrModule) -> Result<Self, String> {
-        let scopes = ExecutableScopeRecords::pack(SOURCE, module)?;
-        let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
-        let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[])?;
+        let scopes = ExecutableScopeRecords::pack(SOURCE, module, None)?;
+        let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots, None)?;
+        let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[], None)?;
         Ok(Self {
             items: NamespaceItems::new(&namespace),
             namespace,
@@ -304,7 +304,7 @@ fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error
     use super::field;
 
     const COPIES: usize = 8_000;
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 25);
+    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let mut module = checked_module(&functions(1, true))?;
     let binding = module.decorated_bindings[0].clone();
     let identity = binding.original_body.canonical.clone();

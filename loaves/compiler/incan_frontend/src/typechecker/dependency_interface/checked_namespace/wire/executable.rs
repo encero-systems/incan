@@ -44,6 +44,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence, RecordPackageIdentity};
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
+mod declaration_ids;
 pub(super) mod decorated;
 use decorated::{DecoratedBindingRow, DecoratedLayout, DecoratedRows};
 

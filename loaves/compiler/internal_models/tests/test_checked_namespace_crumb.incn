@@ -110,7 +110,7 @@ def namespace(
     return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64,
     dependency: Option[NamespaceAtom] = None,
 ) -> NamespaceAtom:
-    """Build a current-schema function beside an ordinary declaration when testing the dependency extension."""
+    """Build a current-schema function beside an ordinary declaration when testing the dependency extension. A namespace that names no package declaration has an empty package path table."""
     path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
     span = record([
         field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)),
@@ -140,6 +140,7 @@ def namespace(
         field("provider_carriers", NamespaceAtom.Missing),
         field("compiled_libraries", NamespaceAtom.Items([])), field("compiled_providers", NamespaceAtom.Items([])),
         field("compiled_types", NamespaceAtom.Mapping([])),
+        field("package_paths", NamespaceAtom.Items([])),
     ])
 
 
@@ -206,10 +207,10 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
         field("expansion", NamespaceAtom.Present([NamespaceAtom.Binary(physical)])),
     ])
     binding = NamespaceEntry(key=NamespaceAtom.Text("Provider"), value=checked_identity("labels", owner, span))
-    scope = encode_executable_scope("src/provider.incn", [binding])?
+    scope = encode_executable_scope("src/provider.incn", [binding], NamespaceAtom.Items([]))?
     assert scope[:4] == b"CRMB"
     restored_scope = decode_executable_scope(scope, "src/provider.incn")?
-    assert encode_executable_scope("src/provider.incn", restored_scope)? == scope
+    assert encode_executable_scope("src/provider.incn", restored_scope.bindings, restored_scope.paths)? == scope
     scope_reader = prepare_executable_scope_reader()?
     mapped_scope = MappedFile.owned(scope)?
     match mapped_scope.view(0, mapped_scope.len()):

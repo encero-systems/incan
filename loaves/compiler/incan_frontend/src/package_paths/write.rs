@@ -106,6 +106,15 @@ impl PackagePathWriter<'_> {
     }
 }
 
+impl PackagePathWriter<'_> {
+    /// Keep in `book` the member row of every package member this checker reached, so a Body IR value encoded after
+    /// the checker is gone names each member it holds by its path. A member another checker recorded first keeps that
+    /// row; reads once per member this checker holds.
+    pub fn record_all(&self, book: &mut PackagePathBook) {
+        self.record(book, self.rows.keys().copied());
+    }
+}
+
 /// The member rows of the package members a compilation's checkers named, kept after the checkers are gone, with a
 /// checker that holds nothing but the Loaves to read what else a path needs. It writes the same paths the checkers'
 /// own writers would.

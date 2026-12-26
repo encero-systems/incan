@@ -107,7 +107,10 @@ pub(crate) fn typecheck_modules(
         TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
+    // A stored value names package declarations by path, resolved against these Loaves, before any namespace is read.
+    let package_paths = graph_body_records.bind_loaves(loaves);
     let mut context = CheckContext {
+        package_paths,
         modules,
         unit,
         loaves,
@@ -336,6 +339,8 @@ struct CheckContext<'a> {
     vocabulary_package: Option<Arc<VocabularyPackage>>,
     package: Option<&'a str>,
     graph_body_records: &'a incan_frontend::checker_records::GraphBodyRecords,
+    /// The request's one resolver of package paths, which every stored namespace's table is resolved through.
+    package_paths: Arc<incan_frontend::package_paths::PackagePathResolver>,
     body_reuse: &'a dyn crate::session::CallableBodySource,
     cycle_peers: &'a [Vec<usize>],
     check_receivers: bool,
@@ -477,7 +482,7 @@ impl CheckContext<'_> {
                 let admitted =
                     admitted.filter(|admitted| admitted.interface().belongs_to(&module.name, &module.path_segments));
                 // Its package roots name rows of its table: one whose path no longer resolves has the module checked.
-                Ok(admitted.filter(|admitted| match admitted.header().resolve_package_roots(self.loaves) {
+                Ok(admitted.filter(|admitted| match admitted.header().resolve_package_roots(&self.package_paths) {
                     Ok(_) => true,
                     Err(refusal) => {
                         tracing::debug!(target: "incan::invocation", module = source.as_str(), reason = refusal.reason(), "incan_driver::package_path_refused");
@@ -718,8 +723,8 @@ impl CheckProducts {
         self.record_typecheck_warnings(
             module,
             match &admitted {
-                NamespaceAdmission::Header(header) => &header.warnings,
-                NamespaceAdmission::Record(record) => &record.header.warnings,
+                NamespaceAdmission::Header(header) => header.current_warnings(),
+                NamespaceAdmission::Record(record) => record.header.current_warnings(),
             },
         );
         self.type_infos.push(publication_info);

@@ -401,8 +401,8 @@ mod tests {
         let layout = native_enum_declaration("fixture::Choice", Vec::new(), vec![("A".into(), Vec::new())])
             .ok_or("missing fixture Rust enum identity")?;
         checked.enum_declarations.push(layout);
-        let scopes = ExecutableScopeRecords::pack("main.incn", &mut checked)?;
-        let roster = encode_namespace_plan_roster("main.incn", &mut checked, &scopes, &[])?;
+        let scopes = ExecutableScopeRecords::pack("main.incn", &mut checked, None)?;
+        let roster = encode_namespace_plan_roster("main.incn", &mut checked, &scopes, &[], None)?;
         let items = roster
             .items
             .iter()

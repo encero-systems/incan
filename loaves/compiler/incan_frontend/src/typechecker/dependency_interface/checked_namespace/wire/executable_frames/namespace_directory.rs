@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 
 use super::super::executable::decorated::{DecoratedBindingRow, RebuiltBinding};
+use super::super::package_tables::{AdoptedTables, PackagePathNames, adopt_table, paths_field, value_table};
 use super::decorated_lists::{BindingLists, StaticEntry};
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> =
@@ -44,15 +45,18 @@ static ITEM_ROOTS: LazyLock<Result<Vec<Vec<u8>>, String>> = LazyLock::new(|| {
         .collect()
 });
 
-const NAMESPACE_FIELDS: [u64; 7] = [
+const NAMESPACE_FIELDS: [u64; 8] = [
     field(b"bindng"),
     field(b"bodyir"),
     field(b"form__"),
     field(b"items_"),
+    field(b"paths_"),
     field(b"scopes"),
     field(b"slots_"),
     field(b"source"),
 ];
+/// Where the directory's package path table sits in [`NAMESPACE_FIELDS`].
+const DIRECTORY_PATHS: usize = 4;
 const ITEM_SOURCE: u64 = field(b"source");
 /// A planning roster's default computations are items of their own kind, outside the module's lists.
 pub(super) const DEFAULTS: u64 = field(b"values");
@@ -94,6 +98,9 @@ pub struct ExecutableItemAddress {
 pub struct EncodedExecutableNamespace {
     pub directory: Vec<u8>,
     pub items: Vec<Vec<u8>>,
+    /// Every package path the directory and its items name, with the identity each was written for: what a read of the
+    /// whole namespace adopts, so a body kept decoded is lent again only while they resolve the same.
+    pub tables: AdoptedTables,
 }
 
 /// What one selected read needs from the snapshot: its items in order, and its owner's scope when it has one.
@@ -140,10 +147,11 @@ pub(super) fn open_item(kind: u64, bytes: &[u8], source: &str) -> Result<Cell, S
     let Cell::Record(fields) = to_cell(atom)? else {
         return Err("expected checked executable item".into());
     };
-    let [declaration, owner] = read_fields(fields, [kind, ITEM_SOURCE])?;
+    let [mut declaration, owner, paths] = read_fields(fields, [kind, ITEM_SOURCE, paths_field()])?;
     if String::restore(owner)? != source {
         return Err("executable item belongs to another source module".into());
     }
+    adopt_table(paths, &mut declaration)?;
     Ok(declaration)
 }
 
@@ -330,8 +338,23 @@ pub(super) fn item_refusal(
         ),
         None => format!("{word} {position} of module `{source}`"),
     };
-    format!("{declaration} is larger than one stored declaration admits: {error}")
+    unstored(&declaration, "declaration", &error)
 }
+
+/// Why `what` was not written as one stored `allowance`, from the codec's error: over the allowance only when the codec
+/// met a limit. Any other error means a value of `what` does not have the shape the stored record declares for it.
+pub(super) fn unstored(what: &str, allowance: &str, error: &str) -> String {
+    if error.starts_with(LIMIT_EXCEEDED) {
+        format!("{what} is larger than one stored {allowance} admits: {error}")
+    } else {
+        format!(
+            "{what} cannot be stored: a value it holds does not have the shape its stored {allowance} declares: {error}"
+        )
+    }
+}
+
+/// How the codec begins the error of a write over its allowance.
+const LIMIT_EXCEEDED: &str = "Crumb request limit exceeded";
 
 /// Validate first-use order and cardinality without materializing or opening any scope.
 pub(super) fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -> Result<(), String> {
@@ -355,11 +378,13 @@ pub(super) fn validate_scope_slots(scopes: &[Option<String>], slots: &[usize]) -
 }
 
 /// Write the namespace as its directory and one item per declaration, each scope published once for the namespace.
+/// With `names`, the directory and each item carry the package path table of the declarations they name.
 pub fn encode_graph_executable_namespace(
     source: &str,
     module: &mut BodyIrModule,
     scopes: &[Option<String>],
     slots: &[usize],
+    names: Option<&PackagePathNames<'_>>,
 ) -> Result<EncodedExecutableNamespace, CheckedNamespaceError> {
     validate_scope_slots(scopes, slots).map_err(CheckedNamespaceError::Invalid)?;
     let empty = SharedIdentities::default();
@@ -373,16 +398,44 @@ pub fn encode_graph_executable_namespace(
             .iter()
             .zip(slots)
             .all(|(scope, slot)| scopes[*slot].is_some() != scope.is_empty());
-    let body = valid.then(|| super::super::executable_module_value(module));
+    let mut refusal = None;
+    let encoded = valid.then(|| {
+        let module_ref = &*module;
+        PackagePathNames::write_named(
+            names,
+            || match super::super::executable_module_value(module_ref) {
+                Ok(body) => body,
+                Err(error) => {
+                    refusal = Some(error);
+                    Cell::None
+                }
+            },
+            |body| encode_directory(source, module_ref, body, scopes, slots),
+        )
+    });
     let mut original = original.into_iter();
     visit_executable_namespace_scopes(module, |scope| {
         if let Some(saved) = original.next() {
             *scope = saved;
         }
     });
-    let body = body.ok_or_else(|| {
+    if let Some(error) = refusal {
+        return Err(error);
+    }
+    let (encoded, tables) = encoded.ok_or_else(|| {
         CheckedNamespaceError::Invalid("executable namespace scope directory does not cover its exact owners".into())
     })??;
+    Ok(EncodedExecutableNamespace { tables, ..encoded? })
+}
+
+/// Split a projected module into its items and write its directory, inside the projection's naming scope.
+fn encode_directory(
+    source: &str,
+    module: &BodyIrModule,
+    body: Cell,
+    scopes: &[Option<String>],
+    slots: &[usize],
+) -> Result<EncodedExecutableNamespace, CheckedNamespaceError> {
     let Cell::Record(mut shell) = body else {
         return Err(CheckedNamespaceError::Invalid(
             "expected checked executable BodyIrModule".into(),
@@ -395,7 +448,7 @@ pub fn encode_graph_executable_namespace(
     let mut pages = PageWriter::new(source, &mut items);
     let invalid = CheckedNamespaceError::Invalid;
     let bindings = BindingLists::write(&mut shell, &mut pages).map_err(invalid)?;
-    let values = [
+    let mut values = vec![
         bindings,
         Cell::Record(shell),
         u64::from(super::super::super::CheckedNamespaceInterface::SCHEMA).project(),
@@ -408,6 +461,14 @@ pub fn encode_graph_executable_namespace(
             .map_err(invalid)?,
         Cell::Text(source.to_owned()),
     ];
+    // The directory's own table covers what is left of the module and its binding rows.
+    let mut named = Cell::List(values.drain(..2).collect());
+    let paths = value_table(&mut named).map_err(invalid)?;
+    let Cell::List(named) = named else {
+        return Err(invalid("the directory lost its module".into()));
+    };
+    values.splice(0..0, named);
+    values.insert(DIRECTORY_PATHS, paths);
     let wire = NAMESPACE_WIRE
         .as_ref()
         .map_err(|error| CheckedNamespaceError::Codec(error.clone()))?;
@@ -422,12 +483,22 @@ pub fn encode_graph_executable_namespace(
             GRAPH_OPERATION_ELEMENTS,
         ))
     })?;
-    Ok(EncodedExecutableNamespace { directory, items })
+    Ok(EncodedExecutableNamespace {
+        directory,
+        items,
+        tables: AdoptedTables::written(Vec::new()),
+    })
 }
 
-/// Encode one declaration as an item of `kind`, with its source module.
-pub(super) fn encode_item(kind: u64, declaration: Cell, source: &str) -> Result<Vec<u8>, String> {
-    let item = Cell::Record(vec![(kind, declaration), (ITEM_SOURCE, Cell::Text(source.to_owned()))]);
+/// Encode one declaration as an item of `kind`, with its source module and the package path table of the declarations
+/// it names.
+pub(super) fn encode_item(kind: u64, mut declaration: Cell, source: &str) -> Result<Vec<u8>, String> {
+    let paths = value_table(&mut declaration)?;
+    let item = Cell::Record(vec![
+        (kind, declaration),
+        (ITEM_SOURCE, Cell::Text(source.to_owned())),
+        (paths_field(), paths),
+    ]);
     encode_prepared_checked_item(namespace_wire()?, item_root(kind)?, &to_atom(item))
 }
 
@@ -553,13 +624,22 @@ impl NamespaceDirectory {
         Self::from_fields(read_fields(fields, NAMESPACE_FIELDS)?, expected_source)
     }
 
-    /// Check the seven directory fields in [`NAMESPACE_FIELDS`] order. A scope directory held whole is checked here;
-    /// a paged one is checked by a whole restore, and a selected read checks the slot it reads.
+    /// Check the eight directory fields in [`NAMESPACE_FIELDS`] order and adopt its package path table. A scope
+    /// directory held whole is checked here; a paged one is checked by a whole restore, and a selected read checks the
+    /// slot it reads.
     fn from_fields(
-        [bindings, shell, form, items, scopes, slots, source]: [Cell; 7],
+        [bindings, shell, form, items, paths, scopes, slots, source]: [Cell; 8],
         expected: &str,
     ) -> Result<Self, String> {
         check_form(form)?;
+        let mut named = Cell::List(vec![bindings, shell]);
+        adopt_table(paths, &mut named)?;
+        let Cell::List(named) = named else {
+            return Err("the directory lost its module".into());
+        };
+        let Ok([bindings, shell]) = <[Cell; 2]>::try_from(named) else {
+            return Err("the directory lost its module".into());
+        };
         let source = String::restore(source)?;
         if source.is_empty() || source != expected {
             return Err("executable namespace belongs to another source module".into());
@@ -670,7 +750,7 @@ impl GraphExecutableBodyRows {
             .into_iter()
             .map(|atom| to_cell(atom).map_err(String::from))
             .collect::<Result<Vec<_>, _>>()?;
-        let cells: [Cell; 7] = cells
+        let cells: [Cell; 8] = cells
             .try_into()
             .map_err(|_| "executable namespace omits a directory field")?;
         let directory = NamespaceDirectory::from_fields(cells, source)?;

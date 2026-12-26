@@ -539,6 +539,14 @@ impl TypeChecker {
             }
             producer
         };
+        // A result another compilation produces settles there: no return of this compilation can settle it, so the
+        // forwarding edge is not kept, and the namespace stores no declaration of another package.
+        if producer
+            .as_ref()
+            .is_some_and(|producer| !self.compilation_owns_slot(producer))
+        {
+            return;
+        }
         let carrier = self.diagnostic_type(actual).to_string();
         self.type_info.calls.stored_callable_evidence.returns.push(SlotReturn {
             owner,
@@ -609,17 +617,26 @@ impl TypeChecker {
         if matches!(&symbol.kind, crate::symbols::SymbolKind::Variable(info) if info.is_mutable) {
             return;
         }
-        if let Some(producers) = self.type_info.calls.stored_callable_result_bindings.get(&symbol.span) {
-            self.type_info
-                .calls
-                .stored_callable_evidence
-                .return_invocations
-                .extend(producers.iter().map(|producer| ReturnInvocation {
-                    producer: producer.clone(),
-                    span,
-                    read_only_binding: binding.to_owned(),
-                }));
-        }
+        // Only a producer this compilation declares settles here; another package's is not kept.
+        let invocations = self
+            .type_info
+            .calls
+            .stored_callable_result_bindings
+            .get(&symbol.span)
+            .into_iter()
+            .flatten()
+            .filter(|producer| self.compilation_owns_slot(producer))
+            .map(|producer| ReturnInvocation {
+                producer: producer.clone(),
+                span,
+                read_only_binding: binding.to_owned(),
+            })
+            .collect::<Vec<_>>();
+        self.type_info
+            .calls
+            .stored_callable_evidence
+            .return_invocations
+            .extend(invocations);
     }
 
     /// Record a checked field invocation using the binding that owns the receiver, before native borrow selection.
@@ -715,7 +732,8 @@ impl TypeChecker {
         }
     }
 
-    /// A separately compiled library already owns a published slot, including a project's own shared library.
+    /// A separately compiled library already owns a published slot, including a project's own shared library. The
+    /// same holds for a callable result's producer: only one this compilation declares settles here.
     fn compilation_owns_slot(&self, slot: &CanonicalSymbolId) -> bool {
         match &slot.origin {
             SymbolOrigin::Module(_) => true,

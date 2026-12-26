@@ -9,7 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanType, Semantic
 #[test]
 fn nominal_frames_preserve_checked_types_and_members() -> Result<(), String> {
     let frames = [nominal_frame("frame::read@1..21"), nominal_frame("frame::write@22..40")];
-    let encoded = encode_nominal_frames(&frames)?;
+    let encoded = encode_nominal_frames(&frames, None)?;
     assert_eq!(decode_nominal_frames(&encoded)?, frames);
     let error = decode_nominal_frames(b"NSNT\x57")
         .err()
@@ -37,7 +37,7 @@ fn nominal_frames_refuse_slots_outside_their_frame() -> Result<(), String> {
     for (family, change) in changes {
         let mut frame = nominal_frame("frame::read@1..21");
         change(&mut frame.demands);
-        let encoded = encode_nominal_frames(std::slice::from_ref(&frame))?;
+        let encoded = encode_nominal_frames(std::slice::from_ref(&frame), None)?;
         let error = decode_nominal_frames(&encoded)
             .err()
             .ok_or("a slot outside its frame was admitted")?;
@@ -50,9 +50,12 @@ fn nominal_frames_refuse_slots_outside_their_frame() -> Result<(), String> {
 #[test]
 fn nominal_frames_refuse_repeated_entries() -> Result<(), String> {
     let repeated = [nominal_frame("frame::read@1..21"), nominal_frame("frame::read@1..21")];
-    assert!(decode_nominal_frames(&encode_nominal_frames(&repeated)?).is_err());
+    assert!(decode_nominal_frames(&encode_nominal_frames(&repeated, None)?).is_err());
 
-    let Cell::Tuple(mut fields) = project_demands(&repeated[0].demands) else {
+    let Cell::Tuple(mut fields) = project_demands(
+        &repeated[0].demands,
+        &incan_semantics_core::encode_checked_declaration_identity,
+    ) else {
         return Err("expected frame demand fields".into());
     };
     let Some(Cell::List(uses)) = fields.last_mut() else {
@@ -122,4 +125,43 @@ fn nominal_frame(owner: &str) -> NominalFrameFacts {
             .into(),
         },
     }
+}
+
+/// A frame that calls a library function names it by its path: the bytes written before the library moves the
+/// function are the bytes written after, and a read restores the function where the library declares it now.
+#[test]
+fn nominal_frames_name_a_moved_library_function_by_its_path() -> Result<(), String> {
+    use super::super::super::package_tables::{PackagePathNames, PackagePathResolver};
+    use incan_semantics_core::SymbolOrigin;
+    use incan_semantics_core::stable_identity::package_path::PackageDeclarationPath;
+
+    let declared = |start: usize| CanonicalSymbolId {
+        namespace: incan_semantics_core::SymbolNamespace::OrdinaryLexical,
+        origin: SymbolOrigin::Package {
+            library: "remote".into(),
+            module_path: vec!["origin".into()],
+        },
+        declaration_name: "helper".into(),
+        kind: SemanticSourceTargetKind::Function,
+        scope_discriminant: None,
+        declaration_span: HirSourceSpan::new(start, start + 30),
+    };
+    let path = |identity: &CanonicalSymbolId| {
+        PackageDeclarationPath::top_level(identity, None).ok_or(crate::package_paths::PackagePathRefusal::NotPackage)
+    };
+    let names = PackagePathNames::new(&path, Some("local"));
+    let calling = |start: usize| {
+        let mut frame = nominal_frame("frame::read@1..21");
+        frame.generic_calls[0].target = Some(declared(start));
+        frame
+    };
+    let before = encode_nominal_frames(&[calling(10)], Some(&names))?;
+    let after = encode_nominal_frames(&[calling(400)], Some(&names))?;
+    assert_eq!(before, after);
+    let resolver = PackagePathResolver::new(move |_| Ok(declared(400)));
+    let (read, _) = resolver
+        .read(|| decode_nominal_frames(&after))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(read?, [calling(400)]);
+    Ok(())
 }

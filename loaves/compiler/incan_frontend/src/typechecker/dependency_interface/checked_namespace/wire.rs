@@ -507,6 +507,7 @@ mod executable;
 pub mod executable_frames;
 pub(crate) mod install_projection;
 pub(crate) mod package_rows;
+pub(crate) mod package_tables;
 mod publication;
 pub use atoms::{to_atom, to_cell};
 pub(crate) use declarations::source_span_field_ids;

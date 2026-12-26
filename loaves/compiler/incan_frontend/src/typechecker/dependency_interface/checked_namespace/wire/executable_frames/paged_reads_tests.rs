@@ -13,8 +13,8 @@ use super::{ExecutableScopeRecords, encode_graph_executable_namespace};
 fn a_paged_directory_reads_its_items_through_its_pages() -> Result<(), Box<dyn std::error::Error>> {
     let count = 20_000;
     let mut module = repeated(count, 1)?;
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
-    let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots)?;
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
+    let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None)?;
     let record =
         internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
             package_paths: Vec::new(),

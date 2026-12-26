@@ -260,7 +260,8 @@ def verify_callable_entry(entry: NamespaceAtom) -> Result[None, str]:
             assert callable_text(callable_field(typed, 121364726243167u64)?)? == "helper"
             assert callable_text(callable_field(typed, 115879919383647u64)?)? == owner
             assert callable_text(callable_field(typed, 109270115774047u64)?)? != ""
-            body = callable_fields(callable_field(typed, 108230566570354u64)?)?
+            body = callable_fields(inline_body(callable_field(typed, 108230566570354u64)?)?)?
+            assert callable_field(typed, 108205063892319u64)? == NamespaceAtom.Missing
             assert callable_text(callable_field(body, 143637992173787u64)?)? == "helper"
             assert callable_field(body, 15318956776891u64)? == NamespaceAtom.Present([canonical.clone()])
             assert callable_field(typed, 126870908593503u64)? == NamespaceAtom.Missing
@@ -274,6 +275,15 @@ def verify_callable_entry(entry: NamespaceAtom) -> Result[None, str]:
         _ => return Err("graphlib callable owner has no nested executable bytes")
     return Ok(None)
 
+
+def inline_body(cell: NamespaceAtom) -> Result[NamespaceAtom, str]:
+    """A standalone callable holds its checked body inline, never by naming a body item."""
+    match cell:
+        NamespaceAtom.Present(values) =>
+            if len(values) == 1:
+                return Ok(values[0].clone())
+        _ => pass
+    return Err("graphlib callable owner does not hold its body inline")
 
 def verify_inline_nominal(body: Borrowed[list[NamespaceField]], owner_origin: NamespaceAtom) -> Result[None, str]:
     """Require the exact source-owned nominal in the selected scalar body itself."""

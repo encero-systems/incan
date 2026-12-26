@@ -24,7 +24,7 @@ fn selected_executable_owner(
     call_witness: Option<&[u8]>,
 ) -> Result<EncodedOwnerRepresentation, Box<dyn std::error::Error>> {
     let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
-    let scopes = ExecutableScopeRecords::pack(source, module)?;
+    let scopes = ExecutableScopeRecords::pack(source, module, None)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
     let native_meaning = physical_inputs
         .map(|_| -> Result<_, Box<dyn std::error::Error>> {
@@ -50,6 +50,7 @@ fn selected_executable_owner(
             scope_digest,
         },
         &mut module.bodies[body_index],
+        None,
     )?
     .encode(native_meaning.as_ref())?;
     let mut opened = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;

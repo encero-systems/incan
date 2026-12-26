@@ -6,7 +6,10 @@ mod member_signatures;
 mod resolve;
 mod write;
 
-pub use crate::typechecker::{PackageRows, ResolvedRows, current_identity, stored_identity};
+pub use crate::typechecker::{
+    AdoptedTables, PackagePathNames, PackagePathResolver, PackageRows, ResolvedRows, current_identity, join_read,
+    read_identity_text, stored_identity,
+};
 pub use interfaces::{PackageInterface, PackageInterfaces, package_interfaces, package_interfaces_current};
 pub use resolve::PackagePathRefusal;
 pub use write::{PackagePathBook, PackagePathWriter};

@@ -21,8 +21,8 @@ pub use namespace_planning::{
     NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
 };
 pub use namespace_planning_error::NamespacePlanningError;
-pub use namespace_rows::ResolvedNamespaceRows;
 pub(crate) use namespace_rows::resolve_namespace_rows;
+pub use namespace_rows::{ResolvedNamespaceRows, stored_warnings};
 pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
@@ -104,6 +104,10 @@ pub struct ExecutableScopeWitness {
     pub revision: Option<Vec<u8>>,
     /// The checked bindings already represented by that value.
     pub bindings: incan_semantics_core::body_ir::SharedIdentities,
+    /// The package path table the bindings were read or written through, and what it named then; none when the
+    /// bindings were written from bytes kept from an earlier read. Bindings whose table resolves otherwise now, or is
+    /// not known, are read again.
+    pub tables: Option<crate::package_paths::AdoptedTables>,
 }
 
 /// A verified header with one movable, decoded Body IR contribution.
@@ -133,6 +137,11 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         Ok(())
     }
 
+    /// Give the source the request's one resolver of package paths, bound to the Loaves this compilation checks
+    /// against, before any namespace is read: a stored value that names package declarations by rows of its package
+    /// path table is read through the table resolved by it.
+    fn bind_resolver(&self, _resolver: &Arc<crate::package_paths::PackagePathResolver>) {}
+
     /// Read and authenticate one complete editable namespace page by its project-relative source projection.
     fn read_namespace(&self, source: &str) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault>;
 
@@ -161,6 +170,7 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
         _value: String,
         _body_ir: internal_models_native::MappedView,
         _executable_scopes: Vec<ExecutableScopeWitness>,
+        _tables: Option<crate::package_paths::AdoptedTables>,
         _preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
     }
@@ -188,6 +198,8 @@ pub struct GraphBodyRecords {
     call_reads: Arc<Mutex<BTreeMap<String, Arc<[SettledCallRead]>>>>,
     changed_callers: BTreeMap<String, BTreeSet<String>>,
     selected_calls: Arc<Mutex<BTreeMap<String, BTreeMap<String, Vec<SettledCallRead>>>>>,
+    /// The request's one resolver of package paths, made when the Loaves are bound and shared with the source.
+    resolver: Arc<std::sync::OnceLock<Arc<crate::package_paths::PackagePathResolver>>>,
 }
 
 /// One compiler activation shares its exact body-entry count across all of the unit's module checkers.
@@ -554,6 +566,23 @@ impl GraphBodyRecords {
             || self.source.as_ref().is_some_and(|source| source.has_owner(identity))
     }
 
+    /// Make the request's one resolver of package paths against the Loaves this compilation checks against, once, bind
+    /// it as the resolver of reads that keep no tables of their own, and give it to the record source; see
+    /// [`GraphBodyRecordSource::bind_resolver`]. Every stored value of the request resolves its paths through it.
+    pub fn bind_loaves(
+        &self,
+        loaves: &Arc<crate::loaf_index::LoafIndex>,
+    ) -> Arc<crate::package_paths::PackagePathResolver> {
+        let resolver = self
+            .resolver
+            .get_or_init(|| crate::package_paths::PackagePathResolver::from_loaves(Arc::clone(loaves)));
+        resolver.bind();
+        if let Some(records) = &self.source {
+            records.bind_resolver(resolver);
+        }
+        Arc::clone(resolver)
+    }
+
     /// Read one complete namespace and remember only the settled ownership contracts it consumed.
     pub fn namespace(&self, source: &str) -> Result<Option<GraphNamespaceRecord>, RecordAdapterFault> {
         if self.changed_callers.contains_key(source) {
@@ -619,16 +648,18 @@ impl GraphBodyRecords {
     }
 
     /// Register complete output so the next activation can authenticate the selected value and its scope suppliers.
+    /// `tables` are the package paths the value names, with the identities it was written for.
     pub fn publish_namespace(
         &self,
         header: Arc<GraphNamespaceHeader>,
         value: String,
         body_ir: internal_models_native::MappedView,
         executable_scopes: Vec<ExecutableScopeWitness>,
+        tables: Option<crate::package_paths::AdoptedTables>,
         preparation: Option<internal_models_native::namespace_layout_records::NamespacePlanningProjection>,
     ) {
         if let Some(reader) = &self.source {
-            reader.publish_namespace(header, value, body_ir, executable_scopes, preparation);
+            reader.publish_namespace(header, value, body_ir, executable_scopes, tables, preparation);
         }
     }
 

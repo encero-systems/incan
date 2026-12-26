@@ -1,5 +1,6 @@
 //! Graph executable provenance and nominal-scope attachments around the shared checked Body IR.
 
+use super::package_tables::{AdoptedTables, PackagePathNames, adopt_table, named_table, value_table};
 use super::{Cell, CheckedNamespaceError, Project, read_fields, to_atom, to_cell};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, EncodedIdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::{
@@ -231,6 +232,8 @@ pub struct ExecutableScopeRecords {
     pub slots: Vec<usize>,
     /// Exact typed source-module records by complete value digest.
     pub values: BTreeMap<String, Arc<EncodedIdentityScope>>,
+    /// The package path tables of the scopes encoded here, by digest; a scope lent from earlier bytes has none.
+    pub tables: BTreeMap<String, AdoptedTables>,
 }
 
 #[cfg(test)]
@@ -239,12 +242,19 @@ thread_local! {
 }
 
 impl ExecutableScopeRecords {
-    /// Lend unchanged source records and encode only distinct scopes without their own publication proof.
-    pub fn pack(source: &str, module: &mut BodyIrModule) -> Result<Self, CheckedNamespaceError> {
+    /// Lend unchanged source records and encode only distinct scopes without their own publication proof. With
+    /// `names`, each scope carries the package path table of the declarations its bindings name, so its bytes and its
+    /// digest stay the same when a library moves one of them.
+    pub fn pack(
+        source: &str,
+        module: &mut BodyIrModule,
+        names: Option<&PackagePathNames<'_>>,
+    ) -> Result<Self, CheckedNamespaceError> {
         let source = source.to_owned();
         let (maps, slots) = executable_scope_directory(module);
         let mut digests = Vec::with_capacity(maps.len());
         let mut values = BTreeMap::new();
+        let mut tables = BTreeMap::new();
         for map in &maps {
             if map.is_empty() {
                 digests.push(None);
@@ -255,14 +265,22 @@ impl ExecutableScopeRecords {
                 values.insert(record.digest.clone(), Arc::clone(record));
                 continue;
             }
-            let NamespaceAtom::Mapping(entries) = to_atom(map.project()) else {
-                return Err(CheckedNamespaceError::Restore(
-                    "expected checked executable scope mapping".into(),
-                ));
-            };
-            let mut held = Some(entries);
-            let encoded = internal_models::encode_executable_scope(&source, LoweredInput::lowered(&mut held))
-                .map_err(CheckedNamespaceError::Codec)?;
+            let (encoded, table) = PackagePathNames::write(
+                names,
+                || map.project(),
+                |mut bindings| {
+                    let (paths, table) = named_table(&mut bindings).map_err(CheckedNamespaceError::Invalid)?;
+                    let NamespaceAtom::Mapping(entries) = to_atom(bindings) else {
+                        return Err(CheckedNamespaceError::Restore(
+                            "expected checked executable scope mapping".into(),
+                        ));
+                    };
+                    let mut held = Some(entries);
+                    internal_models::encode_executable_scope(&source, LoweredInput::lowered(&mut held), to_atom(paths))
+                        .map(|encoded| (encoded, table))
+                        .map_err(CheckedNamespaceError::Codec)
+                },
+            )??;
             #[cfg(test)]
             PACK_DIGESTS.with(|count| count.set(count.get() + 1));
             let digest = hex::encode(Sha256::digest(&encoded));
@@ -272,6 +290,7 @@ impl ExecutableScopeRecords {
                 bytes: Arc::new(encoded),
             });
             map.retain_encoded_scope(Arc::clone(&record));
+            tables.insert(digest.clone(), table);
             if values.insert(digest.clone(), record).is_some() {
                 return Err(CheckedNamespaceError::Invalid(
                     "distinct executable scopes share an encoded identity".into(),
@@ -284,11 +303,13 @@ impl ExecutableScopeRecords {
             bindings: maps,
             slots,
             values,
+            tables,
         })
     }
 }
 
-/// Bind a selected scope value to its exact digest and owning module before restoring its immutable map.
+/// Bind a selected scope value to its exact digest and owning module before restoring its immutable map. A scope that
+/// names package declarations by path is read inside a package path read.
 pub fn open_graph_executable_scope(
     encoded: &[u8],
     source: &str,
@@ -298,9 +319,9 @@ pub fn open_graph_executable_scope(
         return Err(scope_digest_mismatch());
     }
     let encoded = encoded.to_vec();
-    let entries =
+    let value =
         internal_models::decode_executable_scope(&encoded, &source.to_owned()).map_err(CheckedNamespaceError::Codec)?;
-    let bindings = restore_executable_scope_entries(entries)?;
+    let bindings = restore_executable_scope_entries(value)?;
     retain_scope_record(&bindings, source, digest, Arc::new(encoded));
     Ok(bindings)
 }
@@ -322,8 +343,8 @@ pub fn open_mapped_graph_executable_scope(
         .value
         .as_ref()
         .ok_or_else(|| NamespacePlanningError::Projection("scope selection omitted its authenticated value".into()))?;
-    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
-    let bindings = restore_executable_scope_entries(entries)
+    let value = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
+    let bindings = restore_executable_scope_entries(value)
         .map_err(|error| NamespacePlanningError::Projection(error.to_string()))?;
     retain_scope_record(&bindings, source, digest, scope_bytes::mapped(view));
     Ok(bindings)
@@ -348,12 +369,14 @@ fn scope_digest_mismatch() -> CheckedNamespaceError {
     CheckedNamespaceError::Invalid("checked executable scope disagrees with its selected digest".into())
 }
 
-/// Restore only a nonempty nominal map because an empty map has no independent scope record.
+/// Restore only a nonempty nominal map because an empty map has no independent scope record. Its package path table
+/// is adopted by the open package path read first.
 fn restore_executable_scope_entries(
-    entries: Vec<internal_models::NamespaceEntry>,
+    value: internal_models::ScopeValue,
 ) -> Result<SharedIdentities, CheckedNamespaceError> {
-    let scope =
-        SharedIdentities::restore(to_cell(NamespaceAtom::Mapping(entries))?).map_err(CheckedNamespaceError::Restore)?;
+    let mut bindings = to_cell(NamespaceAtom::Mapping(value.bindings))?;
+    adopt_table(to_cell(value.paths)?, &mut bindings).map_err(CheckedNamespaceError::Restore)?;
+    let scope = SharedIdentities::restore(bindings).map_err(CheckedNamespaceError::Restore)?;
     if scope.is_empty() {
         return Err(CheckedNamespaceError::Invalid(
             "the empty executable scope does not have a separate record".into(),
@@ -367,7 +390,7 @@ const fn field(name: &[u8; 6]) -> u64 {
     u64::from_be_bytes([0, 0, name[0], name[1], name[2], name[3], name[4], name[5]])
 }
 
-const OWNER_FIELDS: [u64; 14] = [
+const OWNER_FIELDS: [u64; 15] = [
     field(b"bitem_"),
     field(b"bodyir"),
     field(b"calls_"),
@@ -378,6 +401,7 @@ const OWNER_FIELDS: [u64; 14] = [
     field(b"module"),
     field(b"name__"),
     field(b"native"),
+    field(b"paths_"),
     field(b"physic"),
     field(b"reader"),
     field(b"scope_"),
@@ -424,7 +448,7 @@ pub fn encode_graph_executable_owner(
     input: ExecutableOwnerInputs<'_>,
     body: &mut Body,
 ) -> Result<EncodedExecutableOwner, CheckedNamespaceError> {
-    prepare_graph_executable_owner(input, body)?
+    prepare_graph_executable_owner(input, body, None)?
         .encode(None)
         .map_err(CheckedNamespaceError::Codec)
 }
@@ -469,10 +493,12 @@ impl PreparedExecutableOwner {
 }
 
 /// Project the current source owner before runtime preparation extends its nominal bindings. Native compilation
-/// keeps these logical cells until its full-frame meaning is known; checking encodes them immediately.
+/// keeps these logical cells until its full-frame meaning is known; checking encodes them immediately. With `names`,
+/// the body item carries the package path table of the declarations it names.
 pub fn prepare_graph_executable_owner(
     input: ExecutableOwnerInputs<'_>,
     body: &mut Body,
+    names: Option<&PackagePathNames<'_>>,
 ) -> Result<PreparedExecutableOwner, CheckedNamespaceError> {
     validate_owner_provenance(&input, body).map_err(CheckedNamespaceError::Invalid)?;
     let scope_present = !body.named_type_identities.is_empty();
@@ -485,19 +511,25 @@ pub fn prepare_graph_executable_owner(
     }
     validate_coordinates(input.physical_inputs, input.coordinates).map_err(CheckedNamespaceError::Invalid)?;
     let scope = std::mem::take(&mut body.named_type_identities);
-    let body_value = body.project();
+    let projected = &*body;
+    let item = PackagePathNames::write(
+        names,
+        || projected.project(),
+        |body_value| namespace_directory::encode_body_item(input.source, body_value),
+    );
     body.named_type_identities = scope;
-    let item = namespace_directory::encode_body_item(input.source, body_value).map_err(|error| {
-        CheckedNamespaceError::Invalid(format!(
-            "function `{}` of module `{}` is larger than one stored declaration admits: {error}",
-            body.name, input.source
+    let item = item?.map_err(|error| {
+        CheckedNamespaceError::Invalid(namespace_directory::unstored(
+            &format!("function `{}` of module `{}`", body.name, input.source),
+            "declaration",
+            &error,
         ))
     })?;
     let digest = Sha256::digest(&item).into();
     Ok(PreparedExecutableOwner {
         reader: body.direct_call_id.clone(),
         physical: input.physical_inputs.is_some(),
-        value: owner_projection(input, body, OwnerBodyCell::Named(digest)),
+        value: owner_projection(input, body, OwnerBodyCell::Named(digest)).map_err(CheckedNamespaceError::Invalid)?,
         item: Some(item),
     })
 }
@@ -538,7 +570,7 @@ fn encode_owner_projection(
     PreparedExecutableOwner {
         reader: body.direct_call_id.clone(),
         physical: false,
-        value: owner_projection(input, body, stored),
+        value: owner_projection(input, body, stored)?,
         item: None,
     }
     .encode(None)
@@ -546,11 +578,17 @@ fn encode_owner_projection(
 }
 
 /// Assemble the source record cells while their source body and provenance are still available.
-fn owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, stored: OwnerBodyCell) -> NamespaceAtom {
-    let (named, inline) = match stored {
+fn owner_projection(
+    input: ExecutableOwnerInputs<'_>,
+    body: &Body,
+    stored: OwnerBodyCell,
+) -> Result<NamespaceAtom, String> {
+    let (named, mut inline) = match stored {
         OwnerBodyCell::Inline(body) => (Cell::None, Cell::Some(Box::new(body))),
         OwnerBodyCell::Named(digest) => (Some(digest).project(), Cell::None),
     };
+    // Outside a naming scope an inline body names no row, and its table is empty.
+    let paths = value_table(&mut inline)?;
     let values = [
         named,
         inline,
@@ -562,12 +600,13 @@ fn owner_projection(input: ExecutableOwnerInputs<'_>, body: &Body, stored: Owner
         input.module.project(),
         body.name.project(),
         Option::<((String, String), Option<String>)>::None.project(),
+        paths,
         input.physical_inputs.project(),
         Cell::Text(body.direct_call_id.path().to_owned()),
         input.scope_digest.map(str::to_owned).project(),
         Cell::Text(input.source.to_owned()),
     ];
-    to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect()))
+    Ok(to_atom(Cell::Record(OWNER_FIELDS.into_iter().zip(values).collect())))
 }
 
 /// The caller chooses where its checked nominal bindings live before interpreting any owner fields.
@@ -610,12 +649,15 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
         module,
         name,
         native,
+        paths,
         physical,
         reader,
         scope,
         source,
     ] = read_fields(fields, OWNER_FIELDS)?;
     let source = String::restore(source)?;
+    let mut inline = inline;
+    adopt_table(paths, &mut inline)?;
     let body = match (Option::<[u8; 32]>::restore(named)?, inline) {
         (None, Cell::Some(body)) => StoredBody::Inline(Body::restore(*body)?),
         (Some(_), Cell::None) if matches!(placement, OwnerScope::Inline) => {
@@ -710,9 +752,9 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
 pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), String> {
     let source = "src/domain.incn";
     let identity = "function:domain::total";
-    let packed = ExecutableScopeRecords::pack(source, &mut module)?;
+    let packed = ExecutableScopeRecords::pack(source, &mut module, None)?;
     let before = PACK_DIGESTS.with(std::cell::Cell::get);
-    let retained = ExecutableScopeRecords::pack(source, &mut module)?;
+    let retained = ExecutableScopeRecords::pack(source, &mut module, None)?;
     assert_eq!(
         PACK_DIGESTS.with(std::cell::Cell::get),
         before,
@@ -724,7 +766,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     let mut edited = mixed.bodies.first().ok_or("missing mixed scope body")?.clone();
     Arc::make_mut(&mut edited.named_type_identities).make_mut();
     mixed.bodies.insert(0, edited);
-    let mixed = ExecutableScopeRecords::pack(source, &mut mixed)?;
+    let mixed = ExecutableScopeRecords::pack(source, &mut mixed, None)?;
     assert_eq!(mixed.values, packed.values);
     assert_eq!(
         PACK_DIGESTS.with(std::cell::Cell::get),
@@ -757,7 +799,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     visit_executable_namespace_scopes(&mut independent, |scope| {
         Arc::make_mut(scope).make_mut();
     });
-    let fresh = ExecutableScopeRecords::pack(source, &mut independent)?;
+    let fresh = ExecutableScopeRecords::pack(source, &mut independent, None)?;
     assert_eq!(fresh.digests, packed.digests);
     assert_eq!(
         fresh.values, packed.values,
@@ -819,7 +861,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     }
     assert_eq!(&opened.frame.body, body);
     assert!(open_graph_executable_owner(&frame[..frame.len() / 2]).is_err());
-    let encoded = encode_graph_executable_namespace(source, &mut module, &packed.digests, &packed.slots)?;
+    let encoded = encode_graph_executable_namespace(source, &mut module, &packed.digests, &packed.slots, None)?;
     let items = namespace_directory::NamespaceItems::new(&encoded);
     assert!(internal_models::decode_executable_namespace_frame(&frame).is_err());
     let value = internal_models::decode_executable_namespace_frame(&encoded.directory)?;
@@ -843,7 +885,7 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     for (frame, _) in projected.executable_roles_mut() {
         planning_roster::take_body_execution(frame);
     }
-    let encoded_planning = encode_namespace_plan_roster(source, &mut module, &packed, &[])?;
+    let encoded_planning = encode_namespace_plan_roster(source, &mut module, &packed, &[], None)?;
     let items = encoded_planning.supplier();
     let planning = encoded_planning.directory;
     assert!(planning.starts_with(b"CRMB"));

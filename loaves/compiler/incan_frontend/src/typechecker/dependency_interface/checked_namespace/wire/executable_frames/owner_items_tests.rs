@@ -29,7 +29,7 @@ fn owners(
     scopes: &ExecutableScopeRecords,
     meaning: Option<&str>,
 ) -> Result<Owners, Box<dyn std::error::Error>> {
-    let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
+    let encoded = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots, None)?;
     let directory_items = encoded
         .items
         .iter()
@@ -52,6 +52,7 @@ fn owners(
                 scope_digest: scopes.digests[scopes.slots[index]].as_deref(),
             },
             body,
+            None,
         )?
         .encode(None)?;
         let item = owner.item.ok_or("a graph owner names its body item")?;
@@ -72,7 +73,7 @@ fn owners(
 fn an_owner_names_its_namespace_body_item_and_a_provenance_change_moves_only_the_owner()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut module = checked_module(PROGRAM)?;
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
     let before = owners(&mut module, &scopes, None)?;
     let changed = format!("sha256:{}", hex::encode(Sha256::digest(b"another meaning")));
     let after = owners(&mut module, &scopes, Some(&changed))?;
@@ -106,7 +107,7 @@ fn reading_k_owners_asks_once_per_owner_for_its_body_and_scope() -> Result<(), B
         .find(|body| body.name == "second")
         .ok_or("missing second")?;
     second.named_type_identities = Default::default();
-    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module)?;
+    let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
     let stored = owners(&mut module, &scopes, None)?;
     let scoped = scopes.slots[..module.bodies.len()]
         .iter()
