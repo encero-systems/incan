@@ -19,6 +19,10 @@
     "lib",
     "vendor"
   ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "engines": {
     "node": ">=18"
   }

@@ -69,6 +69,12 @@ incan run scripts/relink_start/check.incn -- scripts/check_changed_rustdocs.incn
 
 The launcher runs only the checks listed in `CHECK_ENTRIES` in `scripts/relink_start/seed_scripts.incn`, and each check reads the checkout from the working directory.
 
+The line's version has one home, `[project] version` in `loaves/kernel/incan_lang/loaf.toml`. `scripts/line_version.incn` holds the table of files stamped from it (the other line manifests, which the seed must read as literals, and npm's `package.json`) and refuses the version anywhere else. Set a new line version with it, never by search and replace:
+
+```sh
+incan run scripts/relink_start/check.incn -- scripts/line_version.incn --set VERSION
+```
+
 `incan run scripts/check_seed_facets.incn` checks the other direction of that hop: a release builds its first standard Loaves from the seed's Incan modules and this commit's Rust facets, so every facet item a seed module imports keeps the signatures the seed calls. New behavior arrives under new facet items.
 
 Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. Either form builds the bootstrap from the installed generation's sources. A checkout that changes an installed native crate builds its driver against providers published from the checkout in a private home under `relink-work/`, which the build-only form removes when the driver is built; it installs nothing. A home the relink makes for itself and removes (that private home, the `--support` home below and a home relink's candidate) builds in its own Bakery whatever `INCAN_BAKERY` selects, so no record outside it names its files; the variable selects the Bakery only for what the relink builds in the home itself. Every relink, build-only too, ends by printing its phase durations as `relink timing PHASE: SECONDS` lines; `INCAN_RELINK_LOG` selects the retained build log. Each step of a relink appends its duration to `timings.tsv` in the `relink-standard` folder beside that log: the native steps, and the steps that run in the relink itself, which are the driver placement, the standard Rust records and each re-admission.

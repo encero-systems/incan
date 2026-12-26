@@ -62,6 +62,19 @@ jobs:
             fi
           done < <(git diff -z --name-only --diff-filter=d "$BASE...$HEAD" -- '*.sh')
           exit "$status"
+      - name: Spell the line's version only in its home and the files stamped from it
+        # A first look without a compiler; `scripts/line_version.incn` is the full check, with the stamped table.
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' loaves/kernel/incan_lang/loaf.toml)
+          added=$(git diff -U0 --diff-filter=d "$BASE...$HEAD" -- . ':!:workspaces/docs-site/docs/release_notes/**' \
+            ':!:**/loaf.toml' ':!:workspaces/release/npm/package.json' ':!:scripts/release_support.incn' \
+            ':!:build-toolchain.comic' ':!:bundle-sizes.tsv' \
+            | grep '^+[^+]' | grep -F -- "$version" || true)
+          if [ -n "$added" ]; then
+            echo "::error::this PR spells the line's version $version; read it from loaves/kernel/incan_lang/loaf.toml"
+            echo "$added"
+            exit 1
+          fi
       - name: Check whitespace
         run: git diff --check "$BASE...$HEAD" -- ':!:workspaces/contracts/fixtures/**'
       - name: Check tracked path names

@@ -10,7 +10,6 @@ from docs_check_support import (
     captures,
     distinct,
     quoted_list,
-    compile_pattern,
     io_result,
 )
 
@@ -48,7 +47,6 @@ def main() -> Result[None, str]:
     """
     site = site_root()?
     docs = site.joinpath("docs")
-    version = repository_version(site)?
     mut errors: list[str] = []
 
     # 1. Validate routes, bridges and canonical snippet references.
@@ -59,10 +57,9 @@ def main() -> Result[None, str]:
 
     # 2. Validate tutorial and source setup metadata.
     for relative in TUTORIALS:
-        check_tutorial(read(docs.joinpath(relative))?, relative, version, errors)?
+        check_tutorial(read(docs.joinpath(relative))?, relative, errors)?
     setup = read(docs.joinpath("_snippets/learning/development_toolchain.md"))?
-    require(errors, installed_setup(setup, version),
-        f"source toolchain setup does not describe the installed {version} toolchain")
+    require(errors, installed_setup(setup), "source toolchain setup does not describe the installed toolchain")
     navigation = read(site.joinpath("mkdocs.yml"))?
     require(errors, "  - Learn:" in navigation, "global navigation does not expose the Learn intent")
     require(errors, "Learning journey QA: project/learning_journey.md" in navigation,
@@ -156,14 +153,16 @@ def check_readme_installation(site: Path, docs: Path, mut errors: list[str]) -> 
     return Ok(None)
 
 
-def check_tutorial(page: str, relative: str, version: str, mut errors: list[str]) -> Result[None, str]:
-    """Require the tutorial's fields, verified range, completion condition, next step and execution status."""
+def check_tutorial(page: str, relative: str, mut errors: list[str]) -> Result[None, str]:
+    """
+    Require the tutorial's fields, completion condition, next step and execution status. Nothing runs a tutorial's code,
+    so a page names its toolchain line and claims no verified version.
+    """
     require(errors, 'class="inc-tutorial-meta"' in page, f"{relative} has no tutorial metadata")
-    for field in ["Reader", "Prerequisites", "Time", "Verified", "Status", "Outcome", "Artifacts"]:
+    for field in ["Reader", "Prerequisites", "Time", "Toolchain", "Status", "Outcome", "Artifacts"]:
         require(errors, f"<dt>{field}</dt>" in page, f"{relative} metadata is missing {field}")
-    exact = f"Incan <code>{version}</code>"
-    require(errors, exact in page or verified_range(version) in page,
-        f"{relative} does not state the verified compiler range")
+    require(errors, "<dt>Verified</dt>" not in page,
+        f"{relative} claims a verified version, and no check runs its code")
     require(errors, "inc-learning-panel--complete" in page, f"{relative} has no explicit completion condition")
     require(errors, matches("(?m)^## (Continue|Next)", page)?, f"{relative} has no reader-facing next step")
     require(errors, matches("<dt>Status</dt><dd>[^<]+</dd>", page)?,
@@ -171,26 +170,6 @@ def check_tutorial(page: str, relative: str, version: str, mut errors: list[str]
     return Ok(None)
 
 
-def repository_version(site: Path) -> Result[str, str]:
-    """Read the current command's version from Oven's project manifest rather than a retired release envelope."""
-    manifest = read(site.parent().joinpath("oven/loaf.toml"))?
-    pattern = compile_pattern("(?m)^version\\s*=\\s*\"([^\"]+)\"")?
-    if let Some(capture) = pattern.captures(manifest):
-        return Ok(capture.group(1).unwrap_or(""))
-    return Err("Oven's project manifest does not declare a version")
-
-
-def verified_range(version: str) -> str:
-    """Bound the current compiler version by its next minor release."""
-    parts = version.split(".")
-    major = parts[0]
-    minor = int(parts[1])
-    return f"Incan <code>&gt;={version},&lt;{major}.{minor + 1}.0</code>"
-
-
-def installed_setup(source: str, version: str) -> bool:
-    """Require the installed-toolchain check/run loop and its current release identifier."""
-    return (
-        version.split("-")[-1] in source and "incan --version" in source
-        and "incan check " in source and "incan run " in source
-    )
+def installed_setup(source: str) -> bool:
+    """Require the installed-toolchain check/run loop, which starts by printing the toolchain's version."""
+    return "incan --version" in source and "incan check " in source and "incan run " in source

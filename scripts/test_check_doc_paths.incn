@@ -231,9 +231,6 @@ def require_archive_command_match(root: Path, repository: Path) -> Result[None, 
         write(site, f"scripts/{name}", read(source_site.joinpath(f"scripts/{name}"))?)?
     for name in ["docs", "mkdocs.yml"]:
         site.joinpath(name).symlink_to(source_site.joinpath(name)).map_err(filesystem_error)?
-    manifest = "workspaces/oven/loaf.toml"
-    write(root, manifest, read(repository.joinpath(manifest))?)?
-
     readme = read(repository.joinpath("README.md"))?
     archive_commands = [line for line in readme.split("\n") if line.startswith("incan toolchain install ")]
     assert len(archive_commands) == 1

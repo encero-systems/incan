@@ -9,7 +9,7 @@ npm install -g @incan/toolchain
 incan --version
 ```
 
-The command shims run the provisioned toolchain commands directly. The Incan 0.6 release qualifies Linux x64 and macOS arm64.
+The command shims run the provisioned toolchain commands directly. The Incan 0.6 release qualifies Linux x64 and macOS arm64. The package does not install on Windows, where the release's installer runs as `powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1`; inside WSL it installs the Linux toolchain.
 
 On first use, the bundled installer checks the release manifest and bootstrap with `shasum` or `sha256sum`. The verified bootstrap checks the archive's signature and installs the toolchain. It also checks the pinned Rust compiler and its components and prints the command to run if they are missing.
 

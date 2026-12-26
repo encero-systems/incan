@@ -5,6 +5,14 @@ pub mod path_spelling;
 
 pub use path_spelling::{UnaddressableName, is_unaddressable, physical, physical_or_unresolved, portable};
 
+/// The version of the toolchain this checkout builds: this Loaf's manifest version, which Oven passes as
+/// `CARGO_PKG_VERSION`.
+///
+/// Oven and the benchmarks read the line's version from here, a Loaf they compile from the checkout. The manifest is
+/// stamped from the line's home, `loaves/kernel/incan_lang/loaf.toml`, and `scripts/line_version.incn` holds the two
+/// equal.
+pub const TOOLCHAIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Derive the native crate name while leaving the semantic package identity unchanged.
 ///
 /// Standard Loaves retain their established crate names. Other scoped names use reversible unpadded lowercase

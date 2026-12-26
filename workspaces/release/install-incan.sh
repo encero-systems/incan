@@ -82,7 +82,7 @@ detect_target() {
   case "$os:$arch" in
     Darwin:arm64|Darwin:aarch64) printf '%s\n' aarch64-apple-darwin ;;
     Linux:x86_64|Linux:amd64) printf '%s\n' x86_64-unknown-linux-gnu ;;
-    *) fail "no qualified Incan 0.6 bundle for $os $arch" ;;
+    *) fail "no qualified Incan 0.6 bundle for $os $arch; on Windows, run powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1, or install inside WSL" ;;
   esac
 }
 

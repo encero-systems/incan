@@ -7,7 +7,18 @@ import sys
 from pathlib import Path
 
 
+# The bundled installer is a bash program. Windows has no bash of its own, and where WSL is installed `bash` starts it,
+# which would install the Linux toolchain inside WSL. Windows installs with the release's install.ps1.
+_WINDOWS_REFUSAL = (
+    "install-incan: this package installs the toolchain on macOS and Linux; on Windows, run the release's installer "
+    "with powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1, or install this package inside WSL\n"
+)
+
+
 def _run_installer(args: list[str]) -> None:
+    if os.name == "nt":
+        sys.stderr.write(_WINDOWS_REFUSAL)
+        raise SystemExit(1)
     cli = Path(__file__).resolve()
     installer = cli.parent / "vendor" / "install-incan.sh"
     cache = cli.parents[2] / ".incan"

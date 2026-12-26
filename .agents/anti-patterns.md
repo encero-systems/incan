@@ -39,7 +39,7 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | IN12 | Declarations without a docstring | 529 | 0 | 0 |
 | IN13 | Helpers nested inside function bodies | 0 | 0 | 0 |
 | IN14 | Positional magic numbers (`parts[3]`) | 257 | 0 | 82 |
-| IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 6 |
+| IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 0 |
 | IN16 | Failure messages that name no subject | 341 | 0 | 41 |
 | IN17 | Rust `&` borrows spelled in Incan code | 2337 | 0 | 104 |
 | MD1 | Hard-wrapped Markdown prose | 34 | 0 | 31 |
@@ -238,8 +238,8 @@ Every remaining hit was reviewed. IN1 has five protected journal-test sites awai
 ### IN15 One fact, one home: the toolchain version
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
-- Search: `rg -n -F '0.6.0-dev.17' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
-- Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the other three are examples: one in rustdoc and two in a comment and a docstring of `workspaces/contracts/src/compare.incn`. Real: none; the spellings beside the homes now read them.
+- Search: `incan run scripts/relink_start/check.incn -- scripts/line_version.incn`, which refuses the line's version outside its home and the files stamped from it, in every tracked file.
+- Home: `[project] version` of `loaves/kernel/incan_lang/loaf.toml`. Incan reads it through one definition, `TOOLCHAIN_VERSION` of the `incan_loaf_names` Rust crate (its stamped manifest's `CARGO_PKG_VERSION`), as `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn` and in the benchmarks. `TOOLCHAIN_VERSION` in `scripts/release_support.incn` is a stamped literal until a base toolchain ships that item, because a relink's bootstrap compiles the scripts against the installed kernel Loaves. Examples in tests and comments write `0.0.0-dev.0`. Real: none.
 
 ### IN16 Failure messages that name no subject
 

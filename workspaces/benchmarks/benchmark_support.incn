@@ -1,5 +1,6 @@
 """Share installed-toolchain discovery, process capture, and report identities across benchmark programs."""
 
+from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
 from rust::std::env::consts import ARCH, OS
 from rust::std::process import Command, ExitStatus
@@ -13,8 +14,6 @@ from std.fs import IoError, Path
 from std.hash import HashError, file_digest
 from std.json import JsonError, JsonValue
 from pub::incan_platform.toolchain_location import selected_generation
-
-pub const TOOLCHAIN_NAME: str = "0.6.0-dev.17"
 
 
 pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
@@ -78,7 +77,7 @@ pub def select_toolchain() -> Result[BenchmarkToolchain, str]:
     home = Path(get_or("INCAN_HOME", get_or("HOME", "") + "/.incan"))
     # An unset INCAN means the entry point of the same home that owns the driver, never whichever CLI PATH finds first.
     incan = get_or("INCAN", home.joinpath("bin/incan").0)
-    root = home.joinpath(selected_generation(home.0, TOOLCHAIN_NAME)?)
+    root = home.joinpath(selected_generation(home.0, str(TOOLCHAIN_VERSION))?)
     manifest_path = root.joinpath("toolchain.json")
     if not manifest_path.is_file():
         return Err(f"missing installed toolchain manifest: {manifest_path.0}")

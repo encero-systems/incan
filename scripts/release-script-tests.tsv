@@ -6,7 +6,7 @@ test_bundle_sizes.incn	tool:tar	-	-
 test_build_toolchain_pin.incn	file:build-toolchain.comic,file:.github/actions/install-build-toolchain/action.yml,tool:bash	-	-
 test_census_baseline.incn	-	-	-
 test_check_changed_rustdocs.incn	-	-	-
-test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:workspaces/oven/loaf.toml,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-
+test_check_doc_paths.incn	tool:git,tool:make,tool:/bin/sh,tool:xargs,file:Makefile,file:README.md,file:CONTRIBUTING.md,file:scripts/check_doc_paths.incn,file:scripts/check_support.incn,file:workspaces/docs-site/mkdocs.yml,directory:workspaces/docs-site/docs,file:workspaces/docs-site/scripts/check_learning_journey.incn,file:workspaces/docs-site/scripts/check_incapunk_components.incn,file:workspaces/docs-site/scripts/docs_check_support.incn	-	-
 test_check_launcher_copies.incn	file:scripts/relink_start/relink_seed_selection.incn,file:scripts/relink_start/release_git.incn,file:scripts/relink_seed_selection.incn,file:scripts/release_git.incn,file:scripts/relink_seed_search.incn,file:scripts/relink_start/relink_seed_search.incn,file:scripts/rust_release_pin.incn,file:workspaces/oven/src/rust_release_pin.incn,file:workspaces/contracts/src/unit_text.incn,file:scripts/unit_text.incn	-	-
 test_check_oven_test_list.incn	-	-	-
 test_check_reference_contract.incn	tool:git,tool:make,tool:/bin/sh,file:Makefile,file:scripts/check_reference_contract.incn,file:scripts/check_reference_contract.allow,file:scripts/check_support.incn,file:scripts/check_changed_rustdocs.incn,file:scripts/check_doc_paths.incn,file:scripts/check_us_english.incn,file:workspaces/docs-site/docs/tooling/reference/checked_api_metadata.md,directory:workspaces/docs-site/docs	-	-
@@ -17,6 +17,7 @@ test_check_std_reexports.incn	tool:git,tool:/usr/bin/awk,file:.agents/anti-patte
 test_check_support.incn	-	-	-
 test_check_us_english.incn	tool:git	-	-
 test_host_tools.incn	tool:/bin/sh,tool:/bin/sleep	-	-
+test_line_version.incn	tool:git	-	-
 test_memory_budget.incn	tool:/usr/bin/true,file:loaves/compiler/incan_mir_plan_native/src/carriers.rs	-	-
 test_name_glob_imports.incn	installed-clippy	-	-
 test_native_build.incn	tool:/bin/sh,tool:/bin/sleep,tool:awk,tool:chmod,tool:mv	-	-

@@ -53,7 +53,7 @@ For each lens:
 2. State what Incan is for and one case where it does not fit.
 3. Reach the lens-specific bridge or evaluation page in one click through Learn.
 4. Reach the representative project in at most one additional click.
-5. Identify prerequisites, verified release line, expected outcome, artifacts, completion condition, and next step before reading the full tutorial.
+5. Identify prerequisites, toolchain line, expected outcome, artifacts, completion condition, and next step before reading the full tutorial.
 6. Confirm that installation and the first project loop lead back to Getting Started rather than a copied command block.
 7. Confirm that every remaining preview names the missing packaging boundary before presenting commands.
 

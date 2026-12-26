@@ -1,0 +1,72 @@
+"""Verify that the line's version has one home: stamped files agree with it, and no other file spells it."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import filesystem_error, git, read, repository_from_working_directory
+from check_test_support import write
+from line_version import HOME, MANIFEST, PACKAGE, STAMPED, check, stamp
+
+
+def test_the_repository_spells_its_version_once() -> Result[None, str]:
+    """The checkout itself passes."""
+    findings = check(repository_from_working_directory()?)?
+    assert findings == [], "\n".join(findings)
+    return Ok(None)
+
+
+def test_a_second_spelling_a_stale_stamp_and_an_assignment_are_named() -> Result[None, str]:
+    """A copied literal, a stamped file left behind and an assigned carrier are refused; `--set` stamps every file."""
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    line(root, "1.2.3-dev.4")?
+    assert check(root)? == []
+
+    write(root, "docs/install.md", "Install Incan 1.2.3-dev.4.\n")?
+    write(root, STAMPED[0][0], "[project]\nname = \"first\"\nversion = \"1.2.3-dev.3\"\n")?
+    assigned = "pub static TOOLCHAIN: str = \"\"\n\n\ndef f() -> None:\n    TOOLCHAIN = \"x\"\n"
+    write(root, "workspaces/oven/src/home_paths.incn", assigned)?
+    _ = git(root, ["add", "."])?
+    findings = check(root)?
+    assert len(findings) == 3, "\n".join(findings)
+    assert findings[0].startswith(f"{STAMPED[0][0]}:3: version 1.2.3-dev.3, the line's is 1.2.3-dev.4"), findings[0]
+    assert findings[1].startswith("docs/install.md:1: spells the line's version 1.2.3-dev.4"), findings[1]
+    assert findings[2].startswith("workspaces/oven/src/home_paths.incn:5: assigns TOOLCHAIN"), findings[2]
+    return Ok(None)
+
+
+def test_setting_the_version_writes_the_home_and_every_stamped_file() -> Result[None, str]:
+    """Only each version line changes; a dependency's version and the other lines stay as they were."""
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    line(root, "1.2.3-dev.4")?
+    stamp(root, "1.2.3-dev.5")?
+    assert check(root)? == []
+    home = read(root.joinpath(HOME))?
+    assert home == home_manifest("1.2.3-dev.5"), home
+    for entry in STAMPED:
+        assert "1.2.3-dev.5" in read(root.joinpath(entry[0]))?, entry[0]
+    refusal = stamp(root, "next")
+    assert refusal.is_err()
+    return Ok(None)
+
+
+def line(root: Path, version: str) -> Result[None, str]:
+    """A Git checkout with the home, every stamped file and the carrier modules at `version`."""
+    _ = git(root, ["init", "-q"])?
+    write(root, HOME, home_manifest(version))?
+    for entry in STAMPED:
+        if entry[1] == MANIFEST:
+            write(root, entry[0], f"[project]\nname = \"member\"\nversion = \"{version}\"\n")?
+        elif entry[1] == PACKAGE:
+            package = f"{{\n  \"name\": \"package\",\n  \"version\": \"{version}\",\n  \"private\": true\n}}\n"
+            write(root, entry[0], package)?
+        else:
+            write(root, entry[0], f"pub const TOOLCHAIN_VERSION: str = \"{version}\"\n")?
+    write(root, "workspaces/oven/src/home_paths.incn", "pub static TOOLCHAIN: str = \"\"\n")?
+    _ = git(root, ["add", "."])?
+    return Ok(None)
+
+
+def home_manifest(version: str) -> str:
+    """A home whose dependency also names a version, which stamping leaves alone."""
+    return f"[dependencies]\nserde = {{ version = \"1.0\" }}\n\n[project]\nname = \"home\"\nversion = \"{version}\"\n"

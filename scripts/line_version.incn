@@ -1,0 +1,235 @@
+"""
+The line's version: its one home, the files stamped from it, and the refusal of any other spelling.
+
+The home is `[project] version` in `loaves/kernel/incan_lang/loaf.toml`, the version the compiler reports. The files in
+`STAMPED` must spell the same value, because the seed toolchain that builds this tree reads no inherited version; this
+program writes them. Every other tracked file is refused when it spells the value, except the records the release
+writes and the release notes. Code reads the version through `TOOLCHAIN_VERSION` of the `incan_loaf_names` crate, as
+`TOOLCHAIN` in Oven and the benchmarks' toolchain selection; Oven's is a static that nothing may assign. The release
+scripts' `TOOLCHAIN_VERSION` is stamped: a relink's bootstrap compiles them against the installed kernel Loaves.
+
+Check: `incan run scripts/relink_start/check.incn -- scripts/line_version.incn [--root ROOT]`. Set the line's version:
+add `--set VERSION`; it writes the home and every stamped file, then checks. It exits 1 and names each finding, and 2
+when it cannot read the checkout.
+"""
+
+from rust::std::env import args
+from rust::std::process import Command, exit
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.regex import Regex
+from check_support import compile_pattern, read, repository_from_working_directory, write, write_stderr
+
+# The one home of the line's version.
+pub const HOME: str = "loaves/kernel/incan_lang/loaf.toml"
+# How a file spells the version: a manifest's `[project] version`, npm's package `version`, or an Incan constant.
+pub const MANIFEST: str = "manifest"
+pub const PACKAGE: str = "package"
+pub const CONSTANT: str = "constant"
+# Every file stamped from the home, and its form. A new Loaf of the line is added here.
+pub const STAMPED: FrozenList[tuple[str, str]] = [
+    ("loaves/compiler/incan_driver/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_format/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_frontend/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_lowering/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_mir_plan/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_mir_plan_native/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_native_runtime/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_semantics_stdlib/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_worker_host/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_worker_host_bindings/loaf.toml", MANIFEST),
+    ("loaves/compiler/incan_worker_host_native/loaf.toml", MANIFEST),
+    ("loaves/compiler/internal_models/loaf.toml", MANIFEST),
+    ("loaves/compiler/internal_models_bindings/loaf.toml", MANIFEST),
+    ("loaves/compiler/internal_models_native/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_authority/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_codegraph/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_crumb_codec/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_frozen_index/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_loaf_names/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_publication_codec/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_semantics_core/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_syntax/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_test_rows/loaf.toml", MANIFEST),
+    ("loaves/kernel/incan_vocab/loaf.toml", MANIFEST),
+    ("loaves/platform/loaf.toml", MANIFEST),
+    ("loaves/stdlib/derive/incan_derive/loaf.toml", MANIFEST),
+    ("loaves/stdlib/derive/incan_web_macros/loaf.toml", MANIFEST),
+    ("loaves/stdlib/vocab/loaf.toml", MANIFEST),
+    ("loaves/toolchain/incan-lsp/loaf.toml", MANIFEST),
+    ("loaves/toolchain/incan-rustc-driver/loaf.toml", MANIFEST),
+    ("loaves/toolchain/incan_registry_contract/loaf.toml", MANIFEST),
+    ("scripts/archive_unpack/loaf.toml", MANIFEST),
+    ("scripts/loaf.toml", MANIFEST),
+    ("workspaces/benchmarks/loaf.toml", MANIFEST),
+    ("workspaces/oven/loaf.toml", MANIFEST),
+    ("workspaces/release/npm/package.json", PACKAGE),
+    ("scripts/release_support.incn", CONSTANT),
+]
+# Records the release writes with the version of the toolchain they describe: the build-toolchain pin and the bundle
+# size rows. They name a released version, never one typed by hand.
+const RECORDS: FrozenList[str] = ["build-toolchain.comic", "bundle-sizes.tsv"]
+# Release notes are history: they name the version a change shipped in.
+const HISTORY: str = "workspaces/docs-site/docs/release_notes/"
+# The statics that carry the version in Incan code, and the module that declares each.
+const CARRIERS: FrozenList[tuple[str, str]] = [("TOOLCHAIN", "workspaces/oven/src/home_paths.incn")]
+# The neutral version examples in tests, comments and docs write.
+pub const EXAMPLE: str = "0.0.0-dev.0"
+# Where an option's value sits, after the option.
+const VALUE_OFFSET: int = 1
+# A version this program writes: release digits, then an optional prerelease of letters, digits and dots.
+const VERSION_SHAPE: str = "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$"
+
+
+pub model Request:
+    """Where the checkout is, and the version to write first when one is asked for."""
+
+    pub root: Path
+    pub set: Option[str] = None
+
+
+def main() -> None:
+    """Write the requested version, then report each finding: exit 1 when there is one, 2 when nothing could run."""
+    match options().and_then((request) => run(request)):
+        Ok(findings) =>
+            for finding in findings:
+                println(finding)
+            if len(findings) > 0:
+                exit(1)
+            exit(0)
+        Err(message) =>
+            write_stderr(f"line version: {message}\n")
+            exit(2)
+
+
+def options() -> Result[Request, str]:
+    """`--root ROOT` and `--set VERSION` in any order; the root defaults to the checkout the caller starts it from."""
+    arguments = [argument for argument in args()][1:]
+    mut root: Option[Path] = None
+    mut set: Option[str] = None
+    mut index = 0
+    while index < len(arguments):
+        option = arguments[index]
+        if option not in ["--root", "--set"] or index + VALUE_OFFSET >= len(arguments):
+            return Err("usage: line_version.incn [--root ROOT] [--set VERSION]")
+        value = arguments[index + VALUE_OFFSET]
+        if option == "--root":
+            root = Some(Path(value))
+        else:
+            set = Some(value)
+        index += 2
+    match root:
+        Some(path) => return Ok(Request(root=path, set=set))
+        None => return Ok(Request(root=repository_from_working_directory()?, set=set))
+
+
+pub def run(request: Request) -> Result[list[str], str]:
+    """Stamp the requested version into the home and every stamped file, then check the checkout."""
+    if let Some(version) = request.set:
+        stamp(request.root, version)?
+    return check(request.root)
+
+
+pub def stamp(root: Path, version: str) -> Result[None, str]:
+    """Write `version` into the home and into each stamped file, leaving every other byte as it was."""
+    if not compile_pattern(VERSION_SHAPE)?.is_match(version):
+        return Err(f"`{version}` is not a version such as 1.2.3 or 1.2.3-dev.4")
+    for entry in [(str(HOME), str(MANIFEST))] + [(entry[0], entry[1]) for entry in STAMPED]:
+        path = root.joinpath(entry[0])
+        text = read(path)?
+        mut lines = text.split("\n")
+        lines[version_line(lines, entry[1], entry[0])?] = spelled(entry[1], version)
+        write(path, "\n".join(lines))?
+    return Ok(None)
+
+
+pub def check(root: Path) -> Result[list[str], str]:
+    """Each stamped file that differs from the home, each other spelling of the version, and each carrier assignment."""
+    home_lines = read(root.joinpath(HOME))?.split("\n")
+    home_position = version_line(home_lines, MANIFEST, HOME)?
+    home = version_in(home_lines[home_position], MANIFEST, HOME)?
+    mut findings: list[str] = []
+    mut stamped_places: set[str] = {f"{HOME}:{home_position + 1}"}
+    for entry in STAMPED:
+        lines = read(root.joinpath(entry[0]))?.split("\n")
+        position = version_line(lines, entry[1], entry[0])?
+        stamped_places.add(f"{entry[0]}:{position + 1}")
+        value = version_in(lines[position], entry[1], entry[0])?
+        if value != home:
+            place = f"{entry[0]}:{position + 1}"
+            findings.append(f"{place}: version {value}, the line's is {home}; set it with --set {home}")
+    for hit in spellings(root, home)?:
+        # Each hit is `PATH:LINE:TEXT`.
+        parts = hit.split(":")
+        place = f"{parts[0]}:{parts[1]}"
+        if place in stamped_places or parts[0] in RECORDS or parts[0].startswith(HISTORY):
+            continue
+        findings.append(f"{place}: spells the line's version {home}; read it from its home, or write {EXAMPLE}")
+    findings.extend(carrier_assignments(root)?)
+    return Ok(findings)
+
+
+def version_line(lines: list[str], form: str, name: str) -> Result[int, str]:
+    """The index of the line that spells the version: in a manifest's `[project]` table, or a field or constant line."""
+    pattern = field_pattern(form)?
+    mut inside = form != MANIFEST
+    for index in range(len(lines)):
+        line = lines[index]
+        if form == MANIFEST and line.startswith("["):
+            inside = line.strip() == "[project]"
+        elif inside and pattern.is_match(line):
+            return Ok(index)
+    return Err(f"{name}: no version line of the {form} form")
+
+
+def version_in(line: str, form: str, name: str) -> Result[str, str]:
+    """The version a version line spells."""
+    match field_pattern(form)?.captures(line):
+        Some(capture) => return Ok(capture.group(1).unwrap_or(""))
+        None => return Err(f"{name}: unreadable version line `{line}`")
+
+
+def field_pattern(form: str) -> Result[Regex, str]:
+    """The line form of the version field."""
+    if form == PACKAGE:
+        return compile_pattern("^  \"version\": \"([^\"]+)\",$")
+    if form == CONSTANT:
+        return compile_pattern("^pub const TOOLCHAIN_VERSION: str = \"([^\"]+)\"$")
+    return compile_pattern("^version = \"([^\"]+)\"$")
+
+
+def spelled(form: str, version: str) -> str:
+    """The version line `field_pattern` reads, for `version`."""
+    if form == PACKAGE:
+        return f"  \"version\": \"{version}\","
+    if form == CONSTANT:
+        return f"pub const TOOLCHAIN_VERSION: str = \"{version}\""
+    return f"version = \"{version}\""
+
+
+def spellings(root: Path, version: str) -> Result[list[str], str]:
+    """Every tracked text line that spells `version`, as `PATH:LINE:TEXT`; Git's status 1 means there is none."""
+    mut command = Command.new("git")
+    command.current_dir(root.0)
+    for argument in ["grep", "-n", "-I", "-F", "-e", version, "--", "."]:
+        command.arg(argument)
+    output = command.output().map_err((error) => f"cannot run git grep in {root.0}: {error}")?
+    if output.status.code().unwrap_or(-1) == 1:
+        return Ok([])
+    if not output.status.success():
+        detail = RustString.from_utf8(output.stderr).map_err((error) => f"invalid stderr from git grep: {error}")?
+        return Err(f"git grep in {root.0}: {detail}")
+    text = RustString.from_utf8(output.stdout).map_err((error) => f"invalid stdout from git grep: {error}")?
+    return Ok([line for line in text.split("\n") if line != ""])
+
+
+def carrier_assignments(root: Path) -> Result[list[str], str]:
+    """Each assignment to a version static in its declaring module; another module cannot assign an imported static."""
+    mut findings: list[str] = []
+    for carrier in CARRIERS:
+        pattern = compile_pattern(f"^\\s*{carrier[0]}\\s*[-+*/]?=[^=]")?
+        lines = read(root.joinpath(carrier[1]))?.split("\n")
+        for index in range(len(lines)):
+            if pattern.is_match(lines[index]):
+                findings.append(f"{carrier[1]}:{index + 1}: assigns {carrier[0]}; the line's version is read-only")
+    return Ok(findings)

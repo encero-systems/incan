@@ -72,6 +72,7 @@ pub const CHECK_ENTRIES: FrozenList[str] = [
     "scripts/check_oven_test_list.incn",
     "scripts/check_launcher_copies.incn",
     "scripts/check_tracked_links.incn",
+    "scripts/line_version.incn",
     "scripts/check_seed_facets.incn",
 ]
 
