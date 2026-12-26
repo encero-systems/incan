@@ -117,11 +117,14 @@ model ReaderRanges:
     outputs: Dict[str, Option[RecordKey]] = {}
 
     def select(
-        mut self, selected: Snapshot, inputs: list[RecordKey], profiles: list[str],
+        mut self, selected: Snapshot, inputs: list[RecordKey], profiles: list[str], any_profile: bool = false,
     ) -> Result[list[InputReaders], str]:
-        """Resolve each exact input against the cached range for its slot, in the caller's input order."""
+        """
+        Resolve each exact input against the cached range for its slot, in the caller's input order, keeping readers of
+        `profiles`, or of every profile with `any_profile`.
+        """
         mut result: list[InputReaders] = []
-        if len(profiles) == 0:
+        if len(profiles) == 0 and not any_profile:
             return Ok(result)
         for target in inputs:
             exact = encode_record_key(target)?
@@ -133,7 +136,9 @@ model ReaderRanges:
                 self.incoming[slot] = read_incoming_range(selected, slot)?
             if target.context not in self.incoming[slot]:
                 continue
-            readers = select_input_readers(selected, self.incoming[slot][target.context], self.outputs, profiles)?
+            readers = select_input_readers(
+                selected, self.incoming[slot][target.context], self.outputs, profiles, any_profile,
+            )?
             if len(readers) > 0:
                 result.append(InputReaders(input=target, readers=readers))
         return Ok(result)
@@ -153,12 +158,15 @@ def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[
 
 def select_input_readers(
     selected: Snapshot, edges: Borrowed[list[IncomingEdge]], mut outputs: Dict[str, Option[RecordKey]],
-    profiles: list[str],
+    profiles: list[str], any_profile: bool = false,
 ) -> Result[list[DirectReader], str]:
-    """Resolve prior witnesses of an exact input through each selected profile's current output index."""
+    """
+    Resolve prior witnesses of an exact input through each selected profile's current output index, or every
+    profile's with `any_profile`.
+    """
     mut readers: list[DirectReader] = []
     for edge in edges:
-        if edge.profile not in profiles:
+        if not any_profile and edge.profile not in profiles:
             continue
         key = edge.profile + "\t" + edge.reader
         if key not in outputs:
@@ -168,6 +176,16 @@ def select_input_readers(
         if let Some(output) = outputs[key]:
             readers.append(DirectReader(profile=edge.profile, output=output))
     return Ok(readers)
+
+
+pub def stale_readers(selected: Snapshot, changed: list[RecordKey]) -> Result[list[InputReaders], str]:
+    """
+    The current readers of the `changed` records under every producer profile, readers of an absence included: what a
+    request that changes them must retire unless it evaluates them again. No profile is named, so a reader of a new
+    profile is retired by construction. One reverse range is read per changed slot.
+    """
+    mut ranges = ReaderRanges()
+    return ranges.select(selected, changed, [], any_profile=true)
 
 
 pub def index_components(selected: Snapshot, prefix: str) -> Result[list[str], str]:

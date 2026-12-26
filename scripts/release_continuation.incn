@@ -25,7 +25,7 @@ from release_helpers import reclaim_release_scratch
 from release_registry_index import RegistryIndex, reopen_index
 from release_run import Candidate, ReleaseRun
 from release_source import native_context, stage_driver_context
-from release_reference import reference_bakery
+from release_reference import SEED_BRIDGE_SOURCE, reference_bakery
 from release_steps import (
     ADOPTED_BUNDLE,
     BUNDLE,
@@ -146,16 +146,42 @@ pub def restored_reference(run: ReleaseRun) -> Result[Option[BaselineReport], st
 pub def restored_source(
     run: ReleaseRun, supply: PreparedRegistrySupply,
 ) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
-    """The source closure's candidate context and registry index, from its completion record."""
+    """
+    The source closure's candidate context and registry index, from its completion record, for a run that builds its
+    candidate compiler again. That build reads the recorded standard sources, so they must still be there.
+    """
     record = run.continuation.record(SOURCE_PROVIDERS)?
     if not Path(record.stdlib).is_dir():
         return Err(f"the source providers' standard sources are gone: {record.stdlib}")
     mut context = stage_driver_context(run, run.seed_home.joinpath("bin/oven"))
     context.stdlib = record.stdlib
-    mut index: Option[RegistryIndex] = None
-    if record.registry_index != "":
-        index = Some(reopen_index(Path(record.registry_index), supply.pins)?)
+    index = reopened_index(staged_index(run)?, supply)?
     return Ok((Candidate(context=context, oven=Path(context.builder), lsp=Path("")), index))
+
+
+pub def restored_packing(run: ReleaseRun) -> Result[tuple[Candidate, Option[Path]], str]:
+    """
+    The bundle step's inputs for a run whose candidate compiler completed: the recorded compiler and the folder of the
+    staged registry index, if any. The standard sources and the seed projections the compiler was built from are not
+    among them: the bundle builds the shipped tools from the release commit's own standard Loaves with the recorded
+    conductor, and the release reclaims those projections once the compiler's record is written.
+    """
+    return Ok((restored_compiler(run)?, staged_index(run)?))
+
+
+pub def staged_index(run: ReleaseRun) -> Result[Option[Path], str]:
+    """The folder of the registry index the source providers staged, from their record; none when they staged none."""
+    record = run.continuation.record(SOURCE_PROVIDERS)?
+    if record.registry_index == "":
+        return Ok(None)
+    return Ok(Some(Path(record.registry_index)))
+
+
+pub def reopened_index(staged: Option[Path], supply: PreparedRegistrySupply) -> Result[Option[RegistryIndex], str]:
+    """Select a staged registry index again under the release's pins, without staging it anew."""
+    if let Some(root) = staged:
+        return Ok(Some(reopen_index(root, supply.pins)?))
+    return Ok(None)
 
 
 pub def restored_compiler(run: ReleaseRun) -> Result[Candidate, str]:
@@ -211,7 +237,8 @@ pub def step_outputs(run: ReleaseRun, step: str) -> list[Path]:
     """
     output = run.paths.output
     if step == CANDIDATE_COMPILER:
-        return [output.joinpath(DRIVER_FACTS)]
+        # The bridge's checkout is cloned anew by the step; a clone into the earlier attempt's folder is refused.
+        return [output.joinpath(DRIVER_FACTS), output.joinpath(SEED_BRIDGE_SOURCE)]
     if step == BUNDLE:
         return [
             run.paths.bundle.joinpath("incan"),

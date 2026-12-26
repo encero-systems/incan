@@ -56,6 +56,9 @@ pub model NativeContext:
     # substitute for its link facts when no published artifact reproduces their recorded owner.
     pub target: str = ""
     pub link_owner: str = ""
+    # A home the relink makes for itself and removes when it ends (its private provider home, the `--support` home, its
+    # candidate): every step in it builds in that home's own Bakery (see `private_bakery`).
+    pub private_home: bool = false
 
     pub def toolchain_directory(self) -> Path:
         """The toolchain this context produces: the release's, or the selected target's support inside it."""
@@ -81,6 +84,7 @@ pub model NativeContext:
             seed_driver_home=self.seed_driver_home,
             target=self.target,
             link_owner=self.link_owner,
+            private_home=self.private_home,
         )
 
 
@@ -317,6 +321,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         seed_driver_home=context.seed_driver_home,
         target=context.target,
         link_owner=context.link_owner,
+        private_home=context.private_home,
     )
 
 
@@ -855,7 +860,18 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         environment["INCAN_TARGET"] = context.target
     if context.link_owner != "":
         environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    if context.private_home:
+        environment["INCAN_BAKERY"] = private_bakery(context.home).0
     return environment
+
+
+pub def private_bakery(home: Path) -> Path:
+    """
+    The Bakery of a home a relink makes for itself and removes: the home's own. Its records name files inside the
+    home, so they go with it; an ambient `INCAN_BAKERY` that outlives the home never receives them, and no build in it
+    reads one Bakery's anchored references against another's libraries.
+    """
+    return home.joinpath("bakery")
 
 
 pub def driver_selection_environment(home: Path, seed_driver_home: str) -> Dict[str, str]:

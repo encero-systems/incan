@@ -1,0 +1,174 @@
+"""
+The bindings' copy of the bare-item writer writes the bytes the standard writer writes, for every value kind.
+
+The copy exists only while the building seed's standard modules lack `write_encoded_item`; this file keeps the two
+from drifting until it goes. A Loaf's tests are compiled by an installed toolchain, never by the seed's driver build,
+so the standard writer is importable here.
+"""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_writer import write_encoded_item as standard_write
+from std.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
+from std.primitives.crumb.values import IntegerValue, MapEntry, Metadata, MetadataEntry, Value, ValueField
+from loaf.item_writer import write_encoded_item as copied_write
+
+# The nested record every `record@` field reaches: its nominal and its selector spelling.
+const INNER: bytes = b"inner1\x00"
+const INNER_TYPE: str = "record@696e6e657231"
+# The enum every `enum@` field reaches, and the identity of its one variant.
+const CHOICE: bytes = b"choice\x00"
+const CHOICE_TYPE: str = "enum@63686f696365"
+const VARIANT: bytes = b"varnt1"
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """`result` with a Crumb failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def member(storage: str) -> Metadata:
+    """The single required canonical field of `storage` every record and variant here has."""
+    return Metadata.Map(
+        [
+            MetadataEntry(key="id", value=Metadata.Binary(b"field1")),
+            MetadataEntry(key="name", value=Metadata.Text("value")),
+            MetadataEntry(key="type", value=Metadata.Text(storage)),
+            MetadataEntry(key="canonical", value=Metadata.Boolean(true)),
+            MetadataEntry(key="absent", value=Metadata.Text("required")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+        ],
+    )
+
+
+def described(nominal: bytes, path: str, storage: str) -> Description:
+    """One record description with a single required canonical field of `storage`."""
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Record")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(nominal)),
+                MetadataEntry(key="path", value=Metadata.Text(path)),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+                MetadataEntry(key="fields", value=Metadata.List([member(storage)])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def choice() -> Description:
+    """The enum description: one variant with a single i8 field."""
+    variant = Metadata.Map(
+        [
+            MetadataEntry(key="id", value=Metadata.Binary(VARIANT)),
+            MetadataEntry(key="name", value=Metadata.Text("First")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+            MetadataEntry(key="fields", value=Metadata.List([member("i8")])),
+        ],
+    )
+    return Description(
+        metadata=Metadata.Map(
+            [
+                MetadataEntry(key="kind", value=Metadata.Text("Enum")),
+                MetadataEntry(key="nominal", value=Metadata.Binary(CHOICE)),
+                MetadataEntry(key="path", value=Metadata.Text("example.Choice")),
+                MetadataEntry(key="properties", value=Metadata.Map([])),
+                MetadataEntry(key="variants", value=Metadata.List([variant])),
+            ],
+        ),
+        mode=DescriptionMode.Inline,
+    )
+
+
+def field(value: Value) -> ValueField:
+    """The one required field every description here has."""
+    return ValueField(identity=b"field1", canonical=true, absent=AbsentPolicy.Required, value=value)
+
+
+def small(number: int) -> Value:
+    """An i8 value."""
+    return Value.Integer(IntegerValue.Signed(number.saturating_resize[i128]()))
+
+
+def cases() -> list[tuple[str, Value]]:
+    """One field type and one value of it for each value kind and selector form the writer walks."""
+    text = Value.Text("text")
+    reference = Value.Reference(b"target", b"identity")
+    list_selector = TypeNode.Container(ContainerKind.List, [TypeNode.Scalar(ScalarKind.I8)])
+    inner_selector = TypeNode.Nominal(NominalKind.Record, "example.Inner", Some(b"inner1"), [])
+    return [
+        ("boolean", Value.Boolean(true)),
+        ("i64", Value.Integer(IntegerValue.Signed(-123456789i128))),
+        ("u64", Value.Integer(IntegerValue.Unsigned(123456789u128))),
+        ("fp64", Value.Float(64, b"\x3f\xf8\x00\x00\x00\x00\x00\x00")),
+        ("decimal<10,2>", Value.Decimal(12345i128, 2)),
+        ("string", text),
+        ("binary", Value.Binary(b"\x00\x01\xff")),
+        ("secret_string", Value.Withheld),
+        ("option<i8>", Value.Some([small(4)])),
+        ("option<i8>", Value.NoneValue),
+        ("list<i8>", Value.List([small(1), small(2)])),
+        ("tuple<i8,string>", Value.Tuple([small(1), text])),
+        ("set<i8>", Value.Set([small(1), small(3)])),
+        ("map<string,i8>", Value.Map([MapEntry(key=text, value=small(9))])),
+        (INNER_TYPE, Value.Record([field(small(7))])),
+        ("union<string,i8>", Value.Union(TypeNode.Scalar(ScalarKind.String), [text])),
+        ("union<string,i8>", Value.Union(TypeNode.Scalar(ScalarKind.I8), [small(2)])),
+        (CHOICE_TYPE, Value.Enum(VARIANT, [field(small(3))])),
+        ("reference", reference),
+        # A union arm of each other selector form the walk emits: decimal, container, nominal and reference.
+        ("union<i8,decimal<10,2>>", Value.Union(TypeNode.Decimal(10, 2), [Value.Decimal(5i128, 2)])),
+        ("union<i8,list<i8>>", Value.Union(list_selector, [Value.List([small(1)])])),
+        (f"union<i8,{INNER_TYPE}>", Value.Union(inner_selector, [Value.Record([field(small(1))])])),
+        (f"union<i8,ref<{INNER_TYPE}>>", Value.Union(TypeNode.Reference([inner_selector]), [reference])),
+        # The walk's remaining selector forms (Bound, Record, Enum, Recursive, Underlying, Parameter) are not
+        # closed selectors, so no admitted union arm carries one; both writers send them as the same refused node.
+    ]
+
+
+def written(index: int, storage: str, value: Value) -> Result[tuple[Result[bytes, str], Result[bytes, str]], str]:
+    """Both writers' outcomes for one root of `storage` holding `value`, under the same encoded descriptions."""
+    nominal = (f"case{index // 10}{index % 10}" + "\u{0}").encode()
+    mut boundary = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    mut descriptions: list[tuple[bytes, bool]] = []
+    dictionary = [
+        described(INNER, "example.Inner", "i8"),
+        choice(),
+        described(nominal, f"example.Case{index}", storage),
+    ]
+    for description in dictionary:
+        descriptions.append((crumb_result(encode(description.metadata, boundary))?, true))
+    record = RowRecord(key=nominal, value=Value.Record([field(value)]))
+    mut standard_budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    mut copied_budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], boundary))?
+    standard = crumb_result(standard_write(descriptions, record, registry, standard_budget))
+    copied = crumb_result(copied_write(descriptions, record, registry, copied_budget))
+    return Ok((standard, copied))
+
+
+def test_the_copied_item_writer_writes_the_standard_writers_bytes_for_every_value_kind() -> Result[None, str]:
+    """
+    For one root of each field type:
+
+    1. The standard writer accepts the item, so the case reaches every node the walk emits.
+    2. The copy writes the same bytes.
+    """
+    entries = cases()
+    for index in range(len(entries)):
+        storage, value = entries[index]
+        standard, copied = written(index, storage, value)?
+        # 1. The standard writer accepts the case.
+        match standard:
+            Err(message) => return Err(f"case {index} ({storage}) is refused by the standard writer: {message}")
+            Ok(bytes) =>
+                # 2. The copy writes the same bytes.
+                assert copied == Ok(bytes), f"case {index} ({storage}) differs"
+    return Ok(None)

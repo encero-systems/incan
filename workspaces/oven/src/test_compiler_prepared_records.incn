@@ -24,7 +24,10 @@ from pub::internal_models import ProducerRank, ProducerStage
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key, namespace_key
-from compiler_graph_records import prepare_evaluation, retire_output, reusable_evaluation, supersede_outputs
+from compiler_graph_records import (
+    output_index_key, prepare_evaluation, retire_output, reusable_evaluation, stale_readers, supersede_outputs,
+)
+from compiler_owner_retirement import retire_stale_readers
 from compiler_source_projection import SourceFamily
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_body_publication import prepared_product_request
@@ -86,6 +89,65 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
     assert after.records - membership.records == 2
     return Ok(None)
 
+
+
+pub def test_a_compile_that_resolves_a_recorded_absence_retires_every_reader_of_it() -> Result[None, str]:
+    """
+    A later compile can resolve a Rust selector the graph recorded as absent, as the relink bootstrap resolved
+    `typenum::Same` for a method caller in a module no edit touched. The publication names the lookup as changed, and
+    every current reader of the absence leaves the output index, whatever its producer profile, so no later edit
+    selects a caller whose recorded read no longer holds. A reader of an unchanged selector stays.
+    """
+    digest = hexlify(sha256.digest(b"function signature"))
+    origin = "rust-selected-app"
+    present = rust_slot_key(origin, "example::call")
+    resolved = rust_slot_key(origin, "example::later")
+    before = read_rust_witnesses(
+        '{"path":"example::call","identity":"entry","kind":"function","item_digest":"' + digest
+        + '","definition_digest":"' + digest + '"}\n{"path":"example::later","item_digest":null}\n', origin,
+    )?
+    graph = store_result(store_snapshot(memory_root()))?
+    checker = ReadScope(snapshot="first-build", profile=CHECKER_PROFILE)
+    other = ReadScope(snapshot="first-build", profile="another-profile")
+    no_replay: Option[Rc[RustWitnessValues]] = None
+    mut first = begin(graph)
+    mut writer = PreparedBodyRecordSource.open(checker)
+    writer.bind_rust_witnesses(None, origin, no_replay, before)
+    writer.bind_rust_read(first, present, false)?
+    writer.bind_rust_read(first, resolved, true)?
+    rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
+    caller = body_key("local", origin, "function:ranked::settle_readers", "checked", "first")
+    shaped = family_key("another-family", "shaped")
+    steady = body_key("local", origin, "function:steady", "checked", "first")
+    absence = prepared_product_request(resolved)
+    _ = prepare_evaluation(first, "caller", rank, b"caller", writer.receipt(checker, caller, [absence])?)?
+    mut another = PreparedBodyRecordSource.open(other)
+    another.bind_rust_witnesses(None, origin, no_replay, before)
+    another.bind_rust_read(first, resolved, true)?
+    _ = prepare_evaluation(first, "shaped", rank, b"shaped", another.receipt(other, shaped, [absence])?)?
+    _ = prepare_evaluation(
+        first, "steady", rank, b"steady", writer.receipt(checker, steady, [prepared_product_request(present)])?,
+    )?
+    committed = store_result(commit(first))?
+
+    after = read_rust_witnesses(
+        '{"path":"example::later","identity":"later","kind":"function","item_digest":"' + digest
+        + '","definition_digest":"' + digest + '"}\n', origin,
+    )?
+    mut source = PreparedBodyRecordSource.open(checker)
+    source.bind_rust_witnesses(Some(committed), origin, no_replay, after)
+    mut second = begin(committed)
+    source.bind_rust_read(second, present, false)?
+    source.bind_rust_read(second, resolved, false)?
+    assert source.rust_changed == [resolved], "only the selector whose recorded outcome changed is a changed record"
+    retired = retire_stale_readers(committed, second, stale_readers(committed, source.rust_changed)?, set(), set())?
+    current = store_result(commit(second))?
+    assert retired == 2, f"expected both readers of the recorded absence to retire, retired {retired}"
+    for output, profile in [(caller, CHECKER_PROFILE), (shaped, "another-profile")]:
+        slot = output_index_key(profile, encode_record_key(output)?)?
+        assert store_result(get(current, slot))? is None, f"a reader of the old absence under {profile} is current"
+    assert reusable_evaluation(current, steady, CHECKER_PROFILE)? is not None, "a reader of an unchanged selector left"
+    return Ok(None)
 
 pub def test_store_receipt_binds_payload_without_copying_it() -> Result[None, str]:
     """A zero-byte request still checks the entire immutable frame and returns its authenticated digest."""

@@ -32,6 +32,7 @@ from release_source import (
     prepare_candidate_home,
     prepare_source_closure,
     seed_build_environment,
+    source_stdlib,
 )
 from release_support import (
     FAMILIES,
@@ -84,8 +85,9 @@ from release_continuation import (
     record_installation,
     require_adopted_bundle,
     restart_adoption,
+    reopened_index,
     restored_bundle,
-    restored_compiler,
+    restored_packing,
     restored_reference,
     restored_source,
     run_identity,
@@ -396,11 +398,16 @@ def continue_candidate(run: ReleaseRun) -> Result[tuple[Candidate, Option[Baseli
     if run.continuation.reached(BUNDLE):
         return Ok((restored_bundle(run)?, reference))
     supply = read_registry_supply(run.paths.source, run.root)?
-    source, index = restored_source(run, supply)?
     if run.continuation.reached(CANDIDATE_COMPILER):
-        compiler = restored_compiler(run)?
+        # Packing reads neither the standard sources the compiler was built from nor the seed projections.
+        compiler, staged = restored_packing(run)?
+        index = reopened_index(staged, supply)?
+        # What an interrupted reclaim left after the compiler's record was written.
+        left = [path for path in seed_projection_scratch(run.paths, run.options.keep_trees) if path.exists()]
+        reclaim_seed_projections(run, left)?
         packed = finish_build_home(run, compiler.oven, pack_candidate(run, compiler, supply, index))?
         return Ok((packed, reference))
+    source, index = restored_source(run, supply)?
     built = finish_build_home(run, source.oven, compile_and_pack(run, source, supply, index))?
     return Ok((built, reference))
 
@@ -478,12 +485,20 @@ def compile_and_pack(
     clear_incomplete_step(run, CANDIDATE_COMPILER)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, source)?
-    # Publisher and bridge builds have joined. The bundle reads the qualified source and the tools already in the lane.
-    projections = seed_projection_scratch(run.paths, run.options.keep_trees)
+    complete_step(run, candidate_compiler_record(run, candidate)?)?
+    reclaim_seed_projections(run, seed_projection_scratch(run.paths, run.options.keep_trees))?
+    return pack_candidate(run, candidate, supply, index)
+
+
+def reclaim_seed_projections(run: ReleaseRun, projections: list[Path]) -> Result[None, str]:
+    """
+    Give back the seed-projected checkouts once the candidate compiler's record is written. Publisher and bridge
+    builds have joined, and the bundle reads the qualified source and the tools already in the lane. Until that record
+    exists a continued run builds the compiler again from these checkouts, so they never go before it.
+    """
     if len(projections) > 0:
         reclaim(run, "seed-source-projections", projections)?
-    complete_step(run, candidate_compiler_record(run, candidate)?)?
-    return pack_candidate(run, candidate, supply, index)
+    return Ok(None)
 
 
 def pack_candidate(
@@ -672,7 +687,7 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     mut stdlib = candidate.context.stdlib.clone()
     if run.options.seed_bridge != "":
         build_bridge_compiler(run, candidate)?
-        stdlib = run.paths.source.joinpath("loaves/stdlib").0
+        stdlib = source_stdlib(run).0
     driver_started = Instant.now()
     driver_span = run.trace.begin("driver-build")?
     relink = Relink(

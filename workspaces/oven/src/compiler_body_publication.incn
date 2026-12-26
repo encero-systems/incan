@@ -149,6 +149,9 @@ pub model PreparedCompiledBodies:
     pub carried_evaluations: list[RecordKey] = []
     # A retained record the compile was handed that no longer satisfies the build: nothing above is staged for commit.
     pub stale: Option[StaleRetention] = None
+    # The Rust lookups and declarations staged with a value the selected graph did not hold. They are changed records
+    # of the request, like its changed sources, so the request retires their readers it does not evaluate again.
+    pub changed_records: list[RecordKey] = []
 
 
 model StagedCompiledBodySources:
@@ -268,7 +271,7 @@ pub def prepare_selected_bodies(
     # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
     mut body_roots = BodyRootSelection(enabled=inputs.report_roots, restored=set(inputs.restored_body_ir))
-    published = stage_compiled_body_values(
+    staged_values = stage_compiled_body_values(
         staged.transaction,
         staged.source,
         staged.scope,
@@ -285,6 +288,13 @@ pub def prepare_selected_bodies(
         authenticated.scopes, body_roots, inputs.provider_shapes, authenticated.project_sources,
         staged.declaration_spans.owners, authenticated.reuse.owners,
     )?
+    published = match staged_values:
+        Ok(count) => count
+        Err(stale) =>
+            return Ok(PreparedCompiledBodies(
+                transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
+                stale=Some(stale),
+            ))
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
     mut completed_plan_events = take(inputs.completed_plan_events)
@@ -341,6 +351,7 @@ pub def prepare_selected_bodies(
             lowering_demands=lowering_demands, selected_body_roots=selected_roots,
             lowered_functions=lowered_functions,
             carried_evaluations=authenticated.reuse.evaluation_keys(),
+            changed_records=staged.source.rust_changed.clone(),
         ),
     )
 

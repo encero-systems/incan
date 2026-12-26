@@ -1,8 +1,60 @@
 """Which members of a toolchain archive, and which paths of its manifest, an installation admits."""
 
+from std.fs import Path
+from std.json import JsonValue
 from pub::incan_platform.path_components import portable_path_problem, starts_with_entry
 from pub::incan_platform.toolchain_location import OVEN_MEMBER
+from compiler_facts import rust_fact_files
+from json_fields import required_items, required_text, string_value
+from toolchain import Toolchain
 from toolchain_switch import DECOMPRESSED_ARCHIVE, SIGNER_DIRECTORY
+
+
+# The modes a pack gives its members: a directory's, and a file's by whether it runs and whether it is read-only.
+pub const PACKED_DIRECTORY_MODE: int = 493
+
+
+pub def packed_file_mode(executable: bool, readonly: bool) -> int:
+    """Normalize packed permissions while preserving executability and read-only state."""
+    if executable:
+        if readonly:
+            return 365
+        return 493
+    if readonly:
+        return 292
+    return 420
+
+
+pub def admit_packed_mode(member: str, mode: int, directory: bool) -> Result[None, str]:
+    """Admit a packed tree member's mode only when it is one a pack writes for its kind."""
+    if directory and mode == PACKED_DIRECTORY_MODE:
+        return Ok(None)
+    if not directory:
+        for executable in [false, true]:
+            for readonly in [false, true]:
+                if mode == packed_file_mode(executable, readonly):
+                    return Ok(None)
+    return Err(f"unsafe packed toolchain member: {member} has mode {octal_field(mode)}, which no pack writes")
+
+
+pub def octal_field(bits: int) -> str:
+    """A mode as a tar header's seven octal digits."""
+    mut digits = ""
+    mut rest = bits.clone()
+    for _ in range(7):
+        digits = str(rest % 8) + digits
+        rest = rest // 8
+    return digits
+
+
+pub def admit_packed_links(member: str, placed: int, links: int) -> Result[None, str]:
+    """
+    Admit a multiply linked packed file only when every one of its links is a member of the tree, as an archive's hard
+    links can name only its own members: `placed` counts the tree's links to it, `links` the file's.
+    """
+    if placed != links:
+        return Err(f"unsafe packed toolchain member: {member} has {links} links, {placed} of them in the packed tree")
+    return Ok(None)
 
 
 pub def admit_archive_member(member: str) -> Result[None, str]:
@@ -33,3 +85,44 @@ pub def admit_toolchain_path(path: str) -> Result[None, str]:
         if starts_with_entry(path, reserved):
             return Err(f"{path} names the entry `{reserved}`, which the installation binds itself")
     return Ok(None)
+
+
+pub def verify_contents(toolchain: Toolchain) -> Result[None, str]:
+    """Refuse incomplete archives before invoking the driver or replacing an installed closure."""
+    mut files = [toolchain.driver, toolchain.registry_units] + rust_fact_files(toolchain.rust_abi)
+    if toolchain.registry_lock != "":
+        files.append(toolchain.registry_lock)
+    if toolchain.c_compiler != "":
+        files.append(toolchain.c_compiler)
+    for file in files + [native.path for native in toolchain.externs]:
+        if not Path(file).is_file():
+            return Err(f"missing toolchain artifact: {file}")
+    for directory in toolchain.search:
+        if not Path(directory).is_dir():
+            return Err(f"missing toolchain search directory: {directory}")
+    return Ok(None)
+
+
+pub def validate_paths(document: JsonValue) -> Result[None, str]:
+    """An installation accepts portable manifest paths only; bootstrap absolute paths belong to packing."""
+    for path in manifest_paths(document)?:
+        admit_toolchain_path(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
+    if required_text(document, "sysroot")? != "sysroot":
+        return Err("packed toolchain sysroot must name its local `sysroot` link")
+    return Ok(None)
+
+
+def manifest_paths(document: JsonValue) -> Result[list[str], str]:
+    """Every path a toolchain description names: driver, registry, C tools, ABI caches, search directories, externs."""
+    mut paths: list[str] = []
+    for key in ["driver", "registry_units"]:
+        paths.append(required_text(document, key)?)
+    for key in ["registry_lock", "c_compiler"]:
+        if document.get(key) is not None:
+            paths.append(required_text(document, key)?)
+    for key in ["rust_abi", "search"]:
+        for value in required_items(document, key)?:
+            paths.append(string_value(value)?)
+    for value in required_items(document, "externs")?:
+        paths.append(required_text(value, "path")?)
+    return Ok(paths)

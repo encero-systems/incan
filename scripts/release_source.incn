@@ -35,7 +35,8 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink import bind_seed_version, seed_candidate_toolchain, seed_standard_context, withdraw_seed_providers
+from relink import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
+from relink_seed_standard import seed_standard_context
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -113,7 +114,7 @@ pub model SourceTools:
 
 # The projects whose manifests the seed's installed Oven reads at the release commit. Each read covers the
 # project's whole dependency closure; the standard Loaves are added from the release commit's own members.
-const SEED_READ_PROJECTS: FrozenList[str] = [
+pub const SEED_READ_PROJECTS: FrozenList[str] = [
     "loaves/toolchain/incan-rustc-driver",
     "loaves/toolchain/incan-lsp",
     "workspaces/oven",
@@ -161,7 +162,9 @@ pub def require_seed_manifest_forms(run: ReleaseRun, conductor: Path) -> Result[
 
     The seed's Oven conducts every build of the release commit, so it reads each manifest the route reaches: those of
     the driver, the language server, Oven, the contract runner and the archive unpacker with their dependency
-    closures, and each standard Loaf. A refusal names the project and the manifest form, as Oven reports them.
+    closures, and each standard Loaf. The release commit's standard Loaves are the standard library it builds, so the
+    reads name them as such, as every later step does. A refusal names the project and the manifest form, as Oven
+    reports them.
     """
     members = command_text("git", ["-C", run.paths.source.0, "ls-files", "--", "loaves/stdlib/*/loaf.toml"])?
     mut projects = [project for project in SEED_READ_PROJECTS]
@@ -172,7 +175,8 @@ pub def require_seed_manifest_forms(run: ReleaseRun, conductor: Path) -> Result[
     for project in projects:
         name = "seed-manifest-read-" + project.replace("/", "-")
         arguments = ["inspect", "features", run.paths.source.joinpath(project).0]
-        read = release_step(run, name, conductor.0, arguments, run.paths.source, {"INCAN_HOME": run.seed_home.0})
+        environment = {"INCAN_HOME": run.seed_home.0, "INCAN_STDLIB": source_stdlib(run).0}
+        read = release_step(run, name, conductor.0, arguments, run.paths.source, environment)
         require_release_step(run, read).map_err(
             (error) => f"the seed's Oven cannot read the manifests of {project} at the release commit: {error}\n"
                 + "  = note: a manifest form ships one release before Oven uses it",
@@ -288,6 +292,11 @@ pub def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
     return context
 
 
+pub def source_stdlib(run: ReleaseRun) -> Path:
+    """The release commit's standard Loaves: the standard library this release builds and every step of it selects."""
+    return run.paths.source.joinpath("loaves/stdlib")
+
+
 pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeContext:
     """Create the explicit native-production context for one selected Oven and home."""
     return NativeContext(
@@ -295,7 +304,7 @@ pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeCont
         lane=run.paths.lane,
         home=home,
         builder=builder.0,
-        stdlib=run.paths.source.joinpath("loaves/stdlib").0,
+        stdlib=source_stdlib(run).0,
         evidence=run.paths.output,
         timings=run.paths.output.joinpath("timings.tsv"),
         jobs=run.options.jobs,
@@ -307,7 +316,7 @@ pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeCont
 
 pub def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, str]:
     """Give each release child and its Rust workers the launcher selected for its home."""
-    stdlib = run.paths.source.joinpath("loaves/stdlib").0
+    stdlib = source_stdlib(run).0
     return {
         "INCAN_HOME": home.0,
         "INCAN_STDLIB": stdlib,

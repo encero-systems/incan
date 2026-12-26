@@ -31,11 +31,11 @@ from relink import (
     manifest_text,
     read_manifest,
     seed_candidate_toolchain,
-    seed_standard_context,
     standard_context,
     withdraw_seed_providers,
 )
 from release_support import installed_toolchain
+from relink_seed_standard import seed_standard_context
 
 # The option that selects this form, followed by the Loaves whose Rust tests run.
 pub const SUPPORT_OPTION: str = "--support"
@@ -61,6 +61,7 @@ pub def run_support_check(relink: Relink, helper: Path, loaves: list[str]) -> Re
     mut context = standard_context(relink)?
     context.home = private
     context.seed_driver_home = relink.toolchain_home.0
+    context.private_home = true
     # 2. The checks themselves; their outcome waits for the private home's removal.
     outcome = check_support(context, toolchain, version, relink.seed_source, helper, loaves)
     # 3. Engines started for the private home end with it.

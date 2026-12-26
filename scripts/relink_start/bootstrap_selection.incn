@@ -21,12 +21,20 @@ pub model BootstrapSelection:
 
 
 pub def select_bootstrap(location: RelinkLocation) -> Result[BootstrapSelection, str]:
+    """The bootstrap's sources for the commit `SELFBUILD_SEED_SOURCE` names, or for none when it is unset."""
+    return select_bootstrap_for(location, get_or(SEED_SOURCE_OPTION, ""))
+
+
+pub def select_bootstrap_for(location: RelinkLocation, requested: str) -> Result[BootstrapSelection, str]:
     """
     Select the bootstrap's sources the same way on every form. The bootstrap is a tool the installed toolchain builds,
     and an installed native crate links only into builds of the sources it was built from, so a checkout that changes
     one takes the bootstrap's providers from the installation's commit; only the driver it builds comes from the
     checkout. A changed checkout rebuilds the native generation on either form: the whole relink (`standard`) installs
     it, and the driver-only form builds its driver against it in a private home.
+
+    `requested` is the seed commit the caller names, empty for none; the selection reads no environment, so its tests
+    do not depend on the caller's.
     """
     selected = installed(location.home)?
     bootstrap_home = location.helper_home.clone()
@@ -41,6 +49,6 @@ pub def select_bootstrap(location: RelinkLocation) -> Result[BootstrapSelection,
         true => changed
         false => previous != candidate or native_sources_changed(location.repo, toolchain)?
     seed = select_seed_source(
-        location.repo, bootstrap_home, get_or(SEED_SOURCE_OPTION, ""), previous, candidate, bootstrap_changed,
+        location.repo, bootstrap_home, requested, previous, candidate, bootstrap_changed,
     )?
     return Ok(BootstrapSelection(seed=seed, rebuild=changed, platform=platform))

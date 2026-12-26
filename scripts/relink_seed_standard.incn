@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext, project_name
-from check_support import io_result, read, write
+from check_support import io_result, make_directory, read, write
 from release_git import command_text
 
 
@@ -60,4 +60,73 @@ pub def match_seed_standard_names(installed: Path, source: Path, directories: li
         for name in sorted([name for name in replacements.keys()]):
             document = document.replace(f'"{name}"', f'"{replacements[name]}"')
         write(manifest, document)?
+    return Ok(None)
+
+
+pub def seed_standard_context(context: NativeContext, seed: str, installed_stdlib: Path) -> Result[NativeContext, str]:
+    """
+    Use the seed's standard modules with the candidate's Rust support and complete package catalog.
+
+    The private checkout holds the working tree's HEAD with the seed's standard module sources, and the working tree's
+    own changes everywhere else: the support crates were built from the working tree, and the standard Loaves linking
+    them must read the same sources, or an edited crate's producer proof names other sources than the checkout's.
+    """
+    if seed == "" or matches_seed_standard_sources(context, seed, installed_stdlib)?:
+        return Ok(context)
+    revision = command_text("git", ["-C", context.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    root = context.lane.joinpath(SEED_STANDARD_SOURCE).joinpath(revision).joinpath(seed)
+    seed_directories = command_text(
+        "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
+    )?
+    directories = seed_directories.split("\n")
+    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    if len(sources) == 0:
+        return Err(f"the seed has no standard module sources at {seed}")
+    if not root.exists():
+        make_directory(root.parent())?
+        clone_relink_source(context.repo, root, revision)?
+        arguments = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"] + sources
+        _ = command_text("git", arguments)?
+    carry_working_changes(context.repo, root, sources)?
+    _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
+    mut standards = context.with_repo(root)
+    standards.stdlib = root.joinpath("loaves/stdlib").0
+    match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?
+    return Ok(standards)
+
+
+pub def carry_working_changes(repository: Path, checkout: Path, excluded: list[str]) -> Result[None, str]:
+    """
+    Give a private checkout of the repository's HEAD the repository's uncommitted and untracked files outside
+    `excluded`, deleted ones deleted, and put back each file an earlier call carried that the repository no longer
+    changes. Files git ignores, such as build outputs, are neither carried nor touched.
+    """
+    paths = ["."] + [f":(exclude){directory}" for directory in excluded]
+    mut names: set[str] = set()
+    for name in changed_files(repository, paths)? + changed_files(checkout, paths)?:
+        names.add(name)
+    for name in sorted([name for name in names]):
+        source = repository.joinpath(name)
+        target = checkout.joinpath(name)
+        if source.is_file():
+            make_directory(target.parent())?
+            _ = io_result(source.copy(target, true, true))?
+        elif target.is_file() or target.is_symlink():
+            io_result(target.unlink())?
+    return Ok(None)
+
+
+def changed_files(repository: Path, paths: list[str]) -> Result[list[str], str]:
+    """The repository-relative files under `paths` that differ from HEAD, or that are untracked and not ignored."""
+    changed = command_text("git", ["-C", repository.0, "diff", "--name-only", "--no-renames", "HEAD", "--"] + paths)?
+    untracked = command_text(
+        "git", ["-C", repository.0, "ls-files", "--others", "--exclude-standard", "--"] + paths,
+    )?
+    return Ok([line for line in (changed + "\n" + untracked).split("\n") if line != ""])
+
+
+pub def clone_relink_source(repository: Path, destination: Path, revision: str) -> Result[None, str]:
+    """Materialize tool sources from one verified revision in a new private checkout."""
+    _ = command_text("git", ["clone", "--quiet", "--shared", "--no-checkout", repository.0, destination.0])?
+    _ = command_text("git", ["-C", destination.0, "checkout", "--quiet", "--detach", revision])?
     return Ok(None)

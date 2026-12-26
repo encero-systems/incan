@@ -1,0 +1,84 @@
+"""The seed standard checkout carries the working tree's edits outside the seed's standard module sources."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from release_git import command_text
+from relink_seed_standard import carry_working_changes, clone_relink_source
+
+# The seed's standard module sources, which the checkout holds from the seed, never from the working tree.
+const SEED_SOURCES: FrozenList[str] = ["loaves/stdlib/primitives/src"]
+
+
+def test_a_working_edit_reaches_the_seed_standard_checkout() -> Result[None, str]:
+    """An edited, a deleted and an untracked file are carried; the seed's module sources and ignored files are not."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository, checkout = committed_pair(temporary.path())?
+    # The working tree's edits, as a red run makes them, and one in the seed's module sources.
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn red() {}\n")?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/old.rs").unlink())?
+    put(repository, "loaves/kernel/incan_authority/src/new.rs", "pub fn new() {}\n")?
+    put(repository, "loaves/stdlib/primitives/src/lib.incn", "def working() -> None:\n    pass\n")?
+    put(checkout, "loaves/stdlib/primitives/target/out.txt", "built\n")?
+
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/lib.rs"))? == "pub fn red() {}\n"
+    assert not checkout.joinpath("loaves/kernel/incan_authority/src/old.rs").exists()
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/new.rs"))? == "pub fn new() {}\n"
+    assert read(checkout.joinpath("loaves/stdlib/primitives/src/lib.incn"))? == "def seed() -> None:\n    pass\n"
+    assert read(checkout.joinpath("loaves/stdlib/primitives/target/out.txt"))? == "built\n"
+    return Ok(None)
+
+
+def test_an_edit_put_back_is_put_back_in_the_seed_standard_checkout() -> Result[None, str]:
+    """Once the working tree is clean again, the checkout holds HEAD's files again outside the seed's sources."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository, checkout = committed_pair(temporary.path())?
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn red() {}\n")?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/old.rs").unlink())?
+    put(repository, "loaves/kernel/incan_authority/src/new.rs", "pub fn new() {}\n")?
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+    # The red run is over: the working tree is HEAD again.
+    _ = git(repository, ["restore", "--staged", "--worktree", "--", "."])?
+    io_result(repository.joinpath("loaves/kernel/incan_authority/src/new.rs").unlink())?
+
+    carry_working_changes(repository, checkout, [source for source in SEED_SOURCES])?
+
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/lib.rs"))? == "pub fn green() {}\n"
+    assert read(checkout.joinpath("loaves/kernel/incan_authority/src/old.rs"))? == "pub fn old() {}\n"
+    assert not checkout.joinpath("loaves/kernel/incan_authority/src/new.rs").exists()
+    status = git(checkout, ["status", "--porcelain", "--", "loaves/kernel"])?
+    assert status == "", status
+    return Ok(None)
+
+
+def committed_pair(root: Path) -> Result[tuple[Path, Path], str]:
+    """A repository with one commit, and its private checkout with the seed's module sources in place of HEAD's."""
+    repository = root.joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "-q"])?
+    put(repository, ".gitignore", "target/\n")?
+    put(repository, "loaves/kernel/incan_authority/src/lib.rs", "pub fn green() {}\n")?
+    put(repository, "loaves/kernel/incan_authority/src/old.rs", "pub fn old() {}\n")?
+    put(repository, "loaves/stdlib/primitives/src/lib.incn", "def head() -> None:\n    pass\n")?
+    _ = git(repository, ["add", "-A"])?
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false"]
+    _ = git(repository, identity + ["commit", "-q", "-m", "base"])?
+    revision = git(repository, ["rev-parse", "HEAD"])?.strip()
+    checkout = root.joinpath("checkout")
+    clone_relink_source(repository, checkout, revision)?
+    put(checkout, "loaves/stdlib/primitives/src/lib.incn", "def seed() -> None:\n    pass\n")?
+    return Ok((repository, checkout))
+
+
+def put(root: Path, name: str, text: str) -> Result[None, str]:
+    """Write one fixture file, making its directories."""
+    path = root.joinpath(name)
+    make_directory(path.parent())?
+    return write(path, text)
+
+
+def git(repository: Path, arguments: list[str]) -> Result[str, str]:
+    """Run git in the fixture repository."""
+    return command_text("git", ["-C", repository.0] + arguments)

@@ -39,12 +39,21 @@ pub def complete_registry_supply(
     context: NativeContext, helper: Path, target: str, supply: PreparedRegistrySupply,
     staged_index: Option[RegistryIndex] = None,
 ) -> Result[None, str]:
+    """Admit the candidate's declared registry offer before packaging, readmitting the candidate with `helper`."""
+    if publish_registry_supply(context, target, supply, staged_index)?:
+        return readmit_build_home(context, helper, "registry-supply-readmit")
+    return Ok(None)
+
+
+pub def publish_registry_supply(
+    context: NativeContext, target: str, supply: PreparedRegistrySupply, staged_index: Option[RegistryIndex] = None,
+) -> Result[bool, str]:
     """
-    Admit the candidate's declared registry offer before packaging.
+    Publish the candidate's declared registry offer and say whether its toolchain changed, so the caller readmits it.
 
     1. Resolve the declarations against the pinned source index and compare their exact graphs with the seed's.
     2. Publish the exact graphs the seed lacks in the shipped profiles.
-    3. Qualify the declared offer and readmit the candidate.
+    3. Qualify the declared offer; an offer the candidate already holds changes nothing.
     """
     toolchain = context.toolchain_directory()
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
@@ -61,7 +70,7 @@ pub def complete_registry_supply(
         qualified = qualify_registry_modes(closure, supply.offers, publication.modes, target)?
         complete = checked_offer_document(qualified, supply.offers, target)?
         if json_result(closure.to_json())? == json_result(complete.to_json())?:
-            return Ok(None)
+            return Ok(false)
         replace_json(selected, complete)?
     else:
         prepared = prepare_registry_generation(
@@ -75,7 +84,7 @@ pub def complete_registry_supply(
             "selected_sha256": JsonValue.string(prepared.selected_sha256),
             "issued_entries": JsonValue.array(prepared.issued_entries),
         }))?
-    return readmit_build_home(context, helper, "registry-supply-readmit")
+    return Ok(true)
 
 
 pub def refresh_registry_pins(

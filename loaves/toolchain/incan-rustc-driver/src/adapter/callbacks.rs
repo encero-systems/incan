@@ -174,18 +174,21 @@ impl Callbacks {
         declaration_roots
     }
 
-    /// Select the native bindings a registered dependency or an emitted procedural macro can resolve.
+    /// Select the native bindings a registered dependency, an emitted procedural macro or the program's dispatcher can
+    /// resolve.
     fn select_macro_reach(
         &mut self,
         compiler: &interface::Compiler,
         krate: &ast::Crate,
         declared: std::collections::BTreeSet<&str>,
+        programs: &[String],
     ) {
         let Some(selection) = self.macro_selection.take() else {
             return;
         };
         let mut roots: std::collections::BTreeSet<_> = self.requirements.roots().collect();
         roots.extend(declared);
+        roots.extend(crate::program_entries::dispatcher_roots(programs));
         roots.extend(
             self.library_facades
                 .iter()
@@ -370,7 +373,7 @@ impl rustc_driver::Callbacks for Callbacks {
 
         // ---- Computed storage and exact native crate roots ----
         let declared = self.declare_storage_and_externs(compiler, krate, &sources, &plan);
-        self.select_macro_reach(compiler, krate, declared);
+        self.select_macro_reach(compiler, krate, declared, &plan.programs);
         drop(std::mem::take(&mut self.library_facades));
         drop(std::mem::take(&mut self.shared));
         self.timing.mark("incan_declarations");

@@ -9,10 +9,12 @@ from pub::internal_models.overload_members import MethodReads, OVERLOAD_MEMBERS,
 from pub::internal_models.records import ReadWitness, RecordKey, RecordRequest, encode_record_key
 from pub::internal_models.source_value_records import source_value
 from compiler_body_keys import body_key
-from compiler_graph_records import reusable_evaluation
+from compiler_graph_records import evaluation_authority, reusable_evaluation
+from compiler_graph_witnesses import witness_request, witnesses_validate
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from compiler_projection_cache import project_dependency_module
 from compiler_source_projection import SourceProjection, SourceProjectionRecord, owner_source_key, project_source
+from stale_retention import StaleKind, StaleRetention
 from unit import UnitDescription
 from pub::incan_platform.error_text import io_result, store_result
 
@@ -41,11 +43,14 @@ pub def method_inputs(
     mut prepared: Transaction, mut source: PreparedBodyRecordSource, selected: Option[Snapshot],
     methods: Borrowed[MethodReads], local: RecordKey, value: bytes, mut projections: Dict[str, SourceProjection],
     unit: UnitDescription, project_sources: Borrowed[Dict[str, str]],
-) -> Result[list[RecordRequest], str]:
+) -> Result[Result[list[RecordRequest], StaleRetention], str]:
     """
     Stage receiver and overload records and return the requests that select both.
 
-    For restored lookups, reuse the selected membership only if the caller and receiver still match.
+    For restored lookups, reuse the selected membership only if the caller and receiver still match. The membership
+    comes from the caller's selected receipt, so that receipt must hold in the selected graph. An edit's cutoff may have
+    handed the compiler a caller whose receipt an earlier request made stale without retiring it: that is a stale
+    retention, and the request runs again with every record validated, which checks the caller afresh.
     """
     mut reads: list[RecordRequest] = []
     if local.identity in methods.groups:
@@ -67,7 +72,7 @@ pub def method_inputs(
             None => return Err("restored method lookup has no selected snapshot")
         previous = match reusable_evaluation(prior, local, CHECKER_PROFILE)?:
             Some(record) => record
-            None => return Err("restored method lookup has no valid caller receipt")
+            None => return Ok(Err(stale_caller(prior, local)?))
         if previous.value != value:
             return Err("restored method lookup caller differs from its receipt")
         for witness in previous.receipt.witnesses:
@@ -109,4 +114,22 @@ pub def method_inputs(
                         reads.append(item)
         if len(reads) == 0:
             return Err("restored method lookup has no authenticated membership")
-    return Ok(reads)
+    return Ok(Ok(reads))
+
+
+def stale_caller(prior: Snapshot, local: RecordKey) -> Result[StaleRetention, str]:
+    """
+    Name a restored caller whose selected local evaluation is not reusable, and the first recorded read of it that no
+    longer holds, for the retry's trace. Runs only on that miss, and reads the caller's receipt once.
+    """
+    mut detail = ""
+    match evaluation_authority(prior, local, CHECKER_PROFILE)?:
+        None => detail = ", whose local evaluation is gone"
+        Some((evaluation, receipt)) =>
+            mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+            for index in range(len(receipt.witnesses)):
+                if not witnesses_validate(prior, evaluation.receipt_root, receipt, verified, set(), only=Some(index))?:
+                    read = encode_record_key(witness_request(receipt.witnesses[index]).key)?.replace("\t", " | ")
+                    detail = f", whose recorded read of {read} no longer holds"
+                    break
+    return Ok(StaleRetention(kind=StaleKind.UnrescuedOwner, owner=local.identity, detail=detail))

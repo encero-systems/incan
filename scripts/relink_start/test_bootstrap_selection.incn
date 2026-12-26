@@ -6,7 +6,7 @@ from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.native_source_evidence import fingerprint
 from bootstrap_io import io_result, make_directory, write
-from bootstrap_selection import select_bootstrap
+from bootstrap_selection import select_bootstrap_for
 from options import RelinkLocation
 from release_git import command_text, require_commit
 from relink_seed_search import (
@@ -19,6 +19,8 @@ const PLATFORM_MANIFEST: str = "[project]\nname = \"incan_platform\"\n\n[rust]\n
 const INSTALLED_OVEN: str = "sha256:installed-oven"
 const LATER_OVEN: str = "sha256:later-oven"
 const PLATFORM_MODULE: str = "pub def platform() -> None:\n    pass\n"
+# No seed commit named: each fixture selects on its own sources, whatever the caller's SELFBUILD_SEED_SOURCE holds.
+const NO_SEED: str = ""
 
 
 def test_an_installation_without_platform_sources_is_refused_by_its_bundle() -> Result[None, str]:
@@ -29,7 +31,7 @@ def test_an_installation_without_platform_sources_is_refused_by_its_bundle() -> 
     io_result(location.home.joinpath("toolchains/0.1.0/platform").remove_tree())?
     checkout(location.repo)?
     commit(location.repo, "installed sources")?
-    match select_bootstrap(location):
+    match select_bootstrap_for(location, NO_SEED):
         Ok(_) => assert false, "an installation without Platform sources was selected"
         Err(reason) =>
             assert "ships no Platform sources" in reason, reason
@@ -50,15 +52,49 @@ def test_bootstrap_selects_the_installed_sources_of_a_changed_checkout() -> Resu
     commit(location.repo, "installed sources")?
     installed_commit = command_text("git", ["-C", location.repo.0, "rev-parse", "HEAD"])?.strip()
 
-    unchanged = select_bootstrap(location)?
+    unchanged = select_bootstrap_for(location, NO_SEED)?
     assert unchanged.seed == "", f"an unchanged checkout selected {unchanged.seed}"
     assert not unchanged.rebuild
 
     fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), "pub fn changed() {}\n")?
     commit(location.repo, "changed native crate")?
-    changed = select_bootstrap(location)?
+    changed = select_bootstrap_for(location, NO_SEED)?
     assert changed.seed == installed_commit, f"the bootstrap selected '{changed.seed}'"
     assert changed.rebuild, "a checkout that changes an installed native crate kept the installed providers"
+    return Ok(None)
+
+
+def test_a_checkout_that_changes_only_a_platform_incan_module_does_not_take_the_installed_helper() -> Result[None, str]:
+    """
+    The first helper imports the Platform modules the installation ships, and the native producer proofs say nothing
+    about them. A checkout whose Platform Incan module differs from the shipped one, with the installed native sources,
+    is not the installed helper's sources: the search takes the commit whose Platform modules the installation ships,
+    and the native generation is kept. The same holds for a change not yet committed.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    location = fixture_location(temporary.path())
+    installation(location.home, "")?
+    checkout(location.repo)?
+    commit(location.repo, "installed sources")?
+    installed_commit = command_text("git", ["-C", location.repo.0, "rev-parse", "HEAD"])?.strip()
+    module = location.repo.joinpath("loaves/platform/src/platform.incn")
+
+    fixture_file(module, PLATFORM_MODULE + "\n\npub def later() -> None:\n    pass\n")?
+    uncommitted = select_bootstrap_for(location, NO_SEED)?
+    assert uncommitted.seed == installed_commit, f"an uncommitted Platform change selected '{uncommitted.seed}'"
+    assert not uncommitted.rebuild, "a Platform Incan change rebuilt the native generation"
+
+    commit(location.repo, "changed Platform module")?
+    committed = select_bootstrap_for(location, NO_SEED)?
+    assert committed.seed == installed_commit, f"a committed Platform change selected '{committed.seed}'"
+    assert not committed.rebuild, "a Platform Incan change rebuilt the native generation"
+
+    # A new Platform module changes the inventory the installation ships, so it is not the installed helper either.
+    fixture_file(module, PLATFORM_MODULE)?
+    fixture_file(location.repo.joinpath("loaves/platform/src/added.incn"), PLATFORM_MODULE)?
+    commit(location.repo, "added Platform module")?
+    added = select_bootstrap_for(location, NO_SEED)?
+    assert added.seed == installed_commit, "an added Platform module took the installed helper"
     return Ok(None)
 
 
@@ -83,7 +119,7 @@ def test_seed_search_passes_over_a_later_oven_with_the_installed_native_sources(
     fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), "pub fn changed() {}\n")?
     commit(location.repo, "changed native crate")?
 
-    selected = select_bootstrap(location)?
+    selected = select_bootstrap_for(location, NO_SEED)?
     assert selected.seed == installed_commit, f"the search selected '{selected.seed}', not the installed sources"
     assert selected.rebuild
 
@@ -93,7 +129,7 @@ def test_seed_search_passes_over_a_later_oven_with_the_installed_native_sources(
     fixture_file(location.repo.joinpath("loaves/kernel/incan_lang/src/lib.rs"), INSTALLED_SOURCE)?
     fixture_file(location.repo.joinpath("scripts/loaf.toml"), '[project]\nname = "scripts"\nversion = "0.2.0"\n')?
     commit(location.repo, "a history without the installed Oven sources")?
-    match select_bootstrap(location):
+    match select_bootstrap_for(location, NO_SEED):
         Ok(found) => assert false, f"a history without the installed Oven sources selected '{found.seed}'"
         Err(reason) =>
             assert f"Oven sources ({INSTALLED_OVEN})" in reason, reason
@@ -123,14 +159,14 @@ def test_seed_search_takes_the_commit_the_installation_records() -> Result[None,
 
     record_installed_source(toolchain, installed_commit)?
     assert recorded_source(toolchain)? == installed_commit
-    assert select_bootstrap(location)?.seed == installed_commit
+    assert select_bootstrap_for(location, NO_SEED)?.seed == installed_commit
     asked = io_result(questions.read_text("utf-8", "strict"))?
     assert asked == "named\n", f"the recorded commit took more than one Oven question: {asked}"
 
     # A record of a commit this history does not hold is passed over, and the walk still finds the installed sources.
     io_result(questions.unlink())?
     record_installed_source(toolchain, "0123456789abcdef0123456789abcdef01234567")?
-    assert select_bootstrap(location)?.seed == installed_commit
+    assert select_bootstrap_for(location, NO_SEED)?.seed == installed_commit
     assert len(io_result(questions.read_text("utf-8", "strict"))?.split("\n")) > 2, "the walk named no ancestors"
 
     # A checkout with changes records no commit, and removes a record it finds.

@@ -80,6 +80,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     rust_replay: Rc[RustWitnessValues] = Rc.new(RustWitnessValues())
     rust_observed: RustWitnessValues = RustWitnessValues()
     rust_bound: set[str] = set()
+    # The Rust lookup and declaration records this publication stages with a value the selected graph does not hold.
+    pub rust_changed: list[RecordKey] = []
     rust_owner_reads: Dict[str, list[RecordKey]] = {}
     pub signature_documentation: Dict[str, list[RecordKey]] = {}
     positioned_bodies: Dict[str, RecordKey] = {}
@@ -167,6 +169,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             prior = self.rust_value(key, encoded)?
             if prior != Some(value):
                 stage_put(prepared, encoded, value)
+                self.rust_changed.append(key.clone())
         elif not self.has_rust_value(key, encoded)?:
             return Err(f"checked Rust selector {key.identity} has no admitted witness")
         self.rust_bound.add(encoded)
@@ -223,6 +226,7 @@ pub class PreparedBodyRecordSource with RecordSource:
             interfaces=self.interfaces,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
+            rust_changed=self.rust_changed,
             rust_owner_reads=self.rust_owner_reads,
             positioned_bodies=self.positioned_bodies,
             executable_scope_digests=self.executable_scope_digests,

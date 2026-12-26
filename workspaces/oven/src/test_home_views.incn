@@ -88,7 +88,7 @@ pub def test_a_copied_bakery_keeps_the_view_and_is_bound_at_its_new_place() -> R
     io_result(home.mkdir(true, true))?
     view = bound(bind_home_view(home, BakeryLocation(path=original, source="config"))?)?
     cloned = Command.new("/bin/cp").args(["-c", "-R", "-p", original.0, copied.0]).status()
-    assert io_result(cloned)?.success(), "the bakery could not be copied"
+    assert cloned.map_err((error) => str(error))?.success(), "the bakery could not be copied"
     configured = BakeryLocation(path=copied, source="config")
     match binding_note(home, configured)?:
         Some(note) => assert "names this bakery" in note and original.0 in note and copied.0 in note, note

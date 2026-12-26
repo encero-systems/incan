@@ -17,7 +17,7 @@ from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, Re
 from pub::internal_models.source_value_records import SOURCE_PROFILE
 from compiler_graph_records import (
     DirectReader, InputReaders, decode_record_key, evaluation_keys, evaluation_record_key, namespace_order_key,
-    is_retired_profile_key, output_index_key, select_edit_readers, supersede_outputs, witness_request, witnesses_validate,
+    is_retired_profile_key, output_index_key, stale_readers, supersede_outputs, witness_request, witnesses_validate,
 )
 from compiler_graph_rows import read_evaluation, read_pointer
 from compiler_receipt_projections import authenticated_receipt, validate_receipt_authority
@@ -92,7 +92,7 @@ pub def settle_on_moved_view(
     for key in changed:
         if encode_record_key(key)? not in sources.already_current:
             effective.append(key)
-    direct = select_edit_readers(current, effective, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
+    direct = stale_readers(current, effective)?
     unseen = unvalidated_readers(base, direct, kept)?
     unkept: set[str] = set()
     retired = retire_stale_readers(current, transaction, unseen, unkept, sources.already_current)?
@@ -305,7 +305,7 @@ def retire_replaced_readers(
                 replaced.append(decode_record_key(indexed)?)
     if len(replaced) == 0:
         return Ok(None)
-    readers = select_edit_readers(current, replaced, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct
+    readers = stale_readers(current, replaced)?
     unkept: set[str] = set()
     _ = retire_stale_readers(current, staged, readers, unkept, unkept)?
     return Ok(None)
