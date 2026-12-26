@@ -197,4 +197,20 @@ mod tests {
         assert_eq!(fs::read_dir(folder.path())?.count(), 1);
         Ok(())
     }
+
+    /// A file published under a free name has the attributes of any new file: Windows no longer treats it as a
+    /// temporary one.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_is_no_longer_temporary() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::MetadataExt;
+
+        let folder = tempfile::tempdir()?;
+        let (plain, published) = (folder.path().join("plain"), folder.path().join("published"));
+        fs::write(&plain, "plain")?;
+        publish_new(tempfile::NamedTempFile::new_in(folder.path())?, &published)?;
+        let attributes = |path| fs::metadata(path).map(|found| found.file_attributes());
+        assert_eq!(attributes(&published)?, attributes(&plain)?);
+        Ok(())
+    }
 }

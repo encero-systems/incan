@@ -94,3 +94,60 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{file_identity, file_name, newest_change, open_unfollowed};
+    use internal_models_bindings::FileStatus;
+    use std::fs::OpenOptions;
+
+    /// A file keeps its identity while nothing writes to it, under another name too, and loses it with a write of the
+    /// same length whose time was set back. The name it is issued under stays the same throughout, and another file has
+    /// another one.
+    #[test]
+    fn a_write_changes_the_identity_and_not_the_name() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (path, moved) = (folder.path().join("object.o"), folder.path().join("moved.o"));
+        std::fs::write(&path, "object")?;
+        let first = FileStatus::of_path(&path, false)?;
+        let read = FileStatus::of_file(&open_unfollowed(OpenOptions::new().read(true), &path)?)?;
+        assert_eq!(file_identity(&first), file_identity(&read));
+        let modified = std::fs::metadata(&path)?.modified()?;
+        // The file clock moves on before the write.
+        while !incan_platform_clock::settled_change(newest_change(&first), incan_platform_clock::stamp_clock()) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::write(&path, "edited")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        let written = FileStatus::of_path(&path, false)?;
+        assert_eq!(
+            (first.size, first.modified_nanos),
+            (written.size, written.modified_nanos)
+        );
+        assert_ne!(file_identity(&first), file_identity(&written));
+        assert_eq!(file_name(&first), file_name(&written));
+        std::fs::rename(&path, &moved)?;
+        std::fs::write(&path, "object")?;
+        assert_eq!(file_name(&first), file_name(&FileStatus::of_path(&moved, false)?));
+        assert_ne!(file_name(&first), file_name(&FileStatus::of_path(&path, false)?));
+        Ok(())
+    }
+
+    /// A link in the place of a file never opens what it leads to. A junction is the link that every user may make.
+    #[test]
+    fn a_link_is_not_opened_as_its_target() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let (target, link) = (folder.path().join("target"), folder.path().join("link"));
+        std::fs::create_dir(&target)?;
+        incan_std_primitives::links::create_junction(&target, &link)?;
+        let regular = open_unfollowed(OpenOptions::new().read(true), &link)
+            .and_then(|opened| FileStatus::of_file(&opened))
+            .is_ok_and(|status| status.regular);
+        incan_std_primitives::links::remove_junction(&link)?;
+        assert!(!regular);
+        Ok(())
+    }
+}

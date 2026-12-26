@@ -117,7 +117,7 @@ pub(crate) fn rename_staged(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{publish, publish_staged};
+    use super::{draw_name, publish, publish_staged};
     use std::fs;
 
     /// Many publications of one name at once each succeed, a reader only ever finds one writer's whole bytes, and
@@ -238,6 +238,22 @@ mod tests {
             assert!(!fs::metadata(&path)?.permissions().readonly());
             assert_eq!(fs::read_dir(&folder)?.count(), 1);
         }
+        Ok(())
+    }
+
+    /// Drawn names differ, nothing is created under one, and dropping it removes only what is still there.
+    #[test]
+    fn a_drawn_name_is_free_and_cleans_up() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let names = [draw_name(folder.path(), ".a.")?, draw_name(folder.path(), ".a.")?];
+        assert_ne!(names[0].as_os_str(), names[1].as_os_str());
+        assert_eq!(fs::read_dir(folder.path())?.count(), 0);
+        let [used, moved] = names;
+        fs::write(&used, "staged")?;
+        fs::write(&moved, "staged")?;
+        fs::rename(&moved, folder.path().join("published"))?;
+        drop((used, moved));
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
         Ok(())
     }
 }
