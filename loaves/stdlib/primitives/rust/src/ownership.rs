@@ -66,6 +66,7 @@ pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
 /// entry, for the user, whatever the folder would pass on. On a file system that keeps no such rights the file is
 /// removed again and the call fails.
 pub fn create_private(path: &str) -> io::Result<File> {
+    crate::path_spelling::check_new_name(path.as_ref())?;
     let file = host::create_private(path)?;
     match only_owner_opens(&file) {
         Ok(true) => Ok(file),

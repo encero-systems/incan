@@ -42,8 +42,8 @@ pub fn opened_volume(file: &File, device: i64, inode: i64) -> String {
     }
 }
 
-/// Join seconds and nanoseconds into nanoseconds since the Unix epoch. An out-of-range time becomes 0, which no
-/// freshness proof accepts.
+/// Join seconds and nanoseconds into nanoseconds since the Unix epoch. A time outside 1677 to 2262 does not fit and
+/// becomes 0, which means "time unknown, do not trust a stamp".
 pub fn timestamp_ns(seconds: i64, nanos: i64) -> i64 {
     seconds
         .checked_mul(NANOSECONDS)
@@ -551,6 +551,27 @@ mod darwin {
             }
             let name = CStr::from_ptr(name);
             name.to_str().ok().map(str::to_owned)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_ns;
+
+    /// A time is joined exactly up to the last nanosecond that fits, and is 0 beyond it: also for the year 1601, which
+    /// Windows gives a file with no time set.
+    #[test]
+    fn a_time_out_of_range_is_unknown() {
+        assert_eq!(timestamp_ns(-1, 5), -999_999_995);
+        assert_eq!(timestamp_ns(9_223_372_036, 854_775_807), i64::MAX);
+        for (seconds, nanos) in [
+            (-11_644_473_600, 0),
+            (9_223_372_036, 854_775_808),
+            (9_223_372_037, 0),
+            (i64::MIN, 0),
+        ] {
+            assert_eq!(timestamp_ns(seconds, nanos), 0, "{seconds} {nanos}");
         }
     }
 }

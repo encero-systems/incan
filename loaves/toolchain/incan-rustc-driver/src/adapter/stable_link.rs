@@ -21,6 +21,9 @@ pub(crate) mod whole_file;
 #[path = "windows_link_command.rs"]
 mod windows_link_command;
 #[cfg(windows)]
+#[path = "windows_link_names.rs"]
+mod windows_link_names;
+#[cfg(windows)]
 #[path = "windows_replace.rs"]
 mod windows_replace;
 
@@ -101,7 +104,7 @@ pub(crate) fn run(arguments: &[String]) -> io::Result<i32> {
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::run_linker", linker = %Path::new(link.get_program()).display())
             .entered();
     #[cfg(windows)]
-    let _passed = windows_link_command::pass(&mut link, &rewritten)?;
+    let _passed = windows_link_command::pass(&mut link, &rewritten, &store)?;
     #[cfg(unix)]
     link.args(rewritten);
     let status = link.status()?;

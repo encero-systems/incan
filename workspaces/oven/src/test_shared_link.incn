@@ -43,7 +43,8 @@ from pub::incan_platform.error_text import io_result, store_result
 pub def test_development_executables_link_installed_carriers_from_the_home() -> Result[None, str]:
     """
     A development executable keeps its link objects in the bakery and links carriers of the installed crates from the
-    home, whose files their indexes name relative to it.
+    home, whose files their indexes name relative to it. One baked into a store of its own keeps them in that store,
+    where its debug view and its collection read them.
     """
     unit = UnitDescription(
         source="src/main.incn",
@@ -88,6 +89,11 @@ pub def test_development_executables_link_installed_carriers_from_the_home() -> 
     selected = shared_arguments(unit, toolchain, true)?
     assert selected[:len(expected)] == expected, str(selected)
     assert shared_arguments(unit, toolchain, false)? == []
+    scratch = scratch_directory()?
+    own = io_result(scratch.path().joinpath("store").absolute())?
+    named = shared_arguments(unit, toolchain, true, Some(own))?
+    assert named[:2] == ["--shared-native", own.joinpath("native-shared").0], str(named)
+    assert named[2:len(expected)] == expected[2:], str(named)
     return Ok(None)
 
 

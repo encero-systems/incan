@@ -5,6 +5,7 @@
 //! moving the folder breaks it, and a network folder cannot be its target.
 
 use crate::file_status::FileStatus;
+use crate::path_spelling::check_new_name;
 use std::io;
 use std::path::Path;
 
@@ -14,11 +15,13 @@ use std::path::Path;
 /// is refused and left as it is. A junction that cannot be made, or that does not open `target`, is removed again
 /// before the error is returned. Only Windows has junctions; other hosts refuse with [`io::ErrorKind::Unsupported`].
 pub fn create_junction<T: AsRef<Path>, L: AsRef<Path>>(target: T, link: L) -> io::Result<()> {
+    check_new_name(link.as_ref())?;
     host::create_junction(target.as_ref(), link.as_ref())
 }
 
 /// Remove the junction `link` and leave its folder and everything in it. Anything that is not a junction is refused
-/// with [`io::ErrorKind::InvalidInput`], so a real folder is never removed. A junction whose folder is gone is removed.
+/// with [`io::ErrorKind::InvalidInput`], so a real folder is never removed, and neither is the folder at which a volume
+/// is mounted, which Windows marks as it marks a junction. A junction whose folder is gone is removed.
 pub fn remove_junction(link: impl AsRef<Path>) -> io::Result<()> {
     host::remove_junction(link.as_ref())
 }
@@ -30,6 +33,7 @@ pub fn create_hard_link<O: AsRef<Path>, L: AsRef<Path>>(original: O, link: L) ->
     if !FileStatus::of_path(original, false)?.regular {
         return Err(invalid(format!("{} is not a regular file", original.display())));
     }
+    check_new_name(link.as_ref())?;
     std::fs::hard_link(original, link)
 }
 
@@ -50,9 +54,17 @@ pub fn remove_hard_link<L: AsRef<Path>, O: AsRef<Path>>(link: L, original: O) ->
 }
 
 /// Whether two paths of one file are the same directory entry: the same folder, and the same name in it. On Windows
-/// names that differ only in case are taken as the same entry, the answer that removes nothing.
+/// names that differ only in case are taken as the same entry, the answer that removes nothing. A Windows file can also
+/// have a short name, such as `ORIGIN~1.TXT`, in the same entry; the resolved path has the long one.
 fn same_name(left: &Path, right: &Path) -> io::Result<bool> {
-    let (left, right) = (std::path::absolute(left)?, std::path::absolute(right)?);
+    let resolved = |path: &Path| {
+        if cfg!(windows) {
+            std::fs::canonicalize(path)
+        } else {
+            std::path::absolute(path)
+        }
+    };
+    let (left, right) = (resolved(left)?, resolved(right)?);
     let names = (left.file_name(), right.file_name());
     let same = match names {
         (Some(left), Some(right)) if cfg!(windows) => {
@@ -90,7 +102,7 @@ mod host {
 }
 
 #[cfg(windows)]
-mod host {
+pub(crate) mod host {
     //! Write and recognize the mount-point reparse data that makes a folder a junction.
 
     use super::invalid;
@@ -108,6 +120,8 @@ mod host {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    /// How the target of a mounted volume starts.
+    const VOLUME: &[u8] = br"\\?\Volume{";
     /// `FileAttributeTagInfo` of `FILE_INFO_BY_HANDLE_CLASS`.
     const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
 
@@ -159,9 +173,28 @@ mod host {
         Ok(())
     }
 
+    /// Whether the link at `path` is the place where a volume is mounted. It has the mark of a junction and differs
+    /// only in its target, the volume's name. Removing it takes the volume away from there.
+    pub(crate) fn holds_volume(path: &Path) -> io::Result<bool> {
+        let target = fs::read_link(path)?;
+        Ok(target
+            .as_os_str()
+            .as_encoded_bytes()
+            .get(..VOLUME.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(VOLUME)))
+    }
+
+    /// Make `link` look like the place where a volume is mounted that no computer has.
+    #[cfg(test)]
+    pub(crate) fn mount_no_volume(link: &Path) -> io::Result<()> {
+        let volume = Path::new(r"Volume{00000000-0000-0000-0000-000000000000}\");
+        fs::create_dir(link)?;
+        set_reparse_data(link, &reparse_data(volume)?)
+    }
+
     /// Remove a junction itself, never the folder it leads to; anything that is not a junction is refused.
     pub(super) fn remove_junction(link: &Path) -> io::Result<()> {
-        if reparse_tag(&open(link, 0)?)? != IO_REPARSE_TAG_MOUNT_POINT {
+        if reparse_tag(&open(link, 0)?)? != IO_REPARSE_TAG_MOUNT_POINT || holds_volume(link)? {
             return Err(invalid(format!("{} is not a junction", link.display())));
         }
         // Windows removes the junction itself here. Were it replaced by a real folder since the check, only an empty
@@ -313,6 +346,45 @@ mod tests {
         Ok(())
     }
 
+    /// The short name of a file is the file's own entry and is never removed as a second name, while the second name
+    /// is.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_name_is_no_second_name() -> TestResult {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Write the path with short names, where the volume keeps them, and return its length; 0 on failure.
+            fn GetShortPathNameW(path: *const u16, short: *mut u16, size: u32) -> u32;
+        }
+        let directory = tempdir()?;
+        let original = directory.path().join("original long name.txt");
+        let link = directory.path().join("second long name.txt");
+        fs::write(&original, "x")?;
+        create_hard_link(&original, &link)?;
+        let path = original.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let mut name = [0_u16; 1024];
+        // SAFETY: the path is zero-ended, and the buffer is writable for the size given.
+        let length = unsafe { GetShortPathNameW(path.as_ptr(), name.as_mut_ptr(), 1024) };
+        let name = name.get(..usize::try_from(length)?).ok_or("a long short name")?;
+        let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(name));
+        if short.file_name() == original.file_name() {
+            eprintln!("not tested: this volume keeps no short names");
+            return Ok(());
+        }
+        for (removed, kept) in [(&short, &original), (&original, &short)] {
+            let error = remove_hard_link(removed, kept)
+                .err()
+                .ok_or("removed the file's own entry")?;
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert!(original.exists());
+        }
+        remove_hard_link(&link, &short)?;
+        assert!(!link.exists() && original.exists());
+        Ok(())
+    }
+
     /// A host without junctions refuses both calls.
     #[cfg(not(windows))]
     #[test]
@@ -407,6 +479,11 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
             assert!(kept.exists());
         }
+        let mount = directory.path().join("mount");
+        super::host::mount_no_volume(&mount)?;
+        let error = remove_junction(&mount).err().ok_or("removed a mounted volume")?;
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(fs::symlink_metadata(&mount).is_ok());
         Ok(())
     }
 }

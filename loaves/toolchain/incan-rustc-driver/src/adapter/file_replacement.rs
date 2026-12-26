@@ -7,7 +7,8 @@
 use std::io;
 use std::path::Path;
 
-use super::stable_link::whole_file::while_held;
+use incan_std_primitives::held_files::when_free;
+
 pub(crate) use super::stable_link::whole_file::{publish_staged, rename_staged};
 
 /// The file name rustc is given for a program `stem` of `target`: with the target's executable suffix (`.exe` on
@@ -21,15 +22,82 @@ pub(crate) fn program_file_name(stem: &str, target: &str) -> String {
 
 /// Move the finished file `new` to `output`, also while `output` is a program that runs, through
 /// `incan_platform_clock::replace_running_program`. A file that another process holds open for a moment, which Windows
-/// lets nobody move aside either, is waited for ([`while_held`]).
+/// lets nobody move aside either, is waited for ([`when_free`]).
 pub(crate) fn replace(new: &Path, output: &Path) -> io::Result<()> {
-    while_held(|| incan_platform_clock::replace_running_program(new, output))
+    when_free(&[new, output], || {
+        incan_platform_clock::replace_running_program(new, output)
+    })
+}
+
+/// Publish the staged temporary file `staged` at `destination`, where no file may be yet: one that is there stays, and
+/// the staged file is removed. The staged file is closed first, and one that another process holds open for a moment is
+/// waited for ([`when_free`]).
+pub(crate) fn publish_new(staged: tempfile::NamedTempFile, destination: &Path) -> io::Result<()> {
+    let staged = staged.into_temp_path();
+    let from = staged.to_path_buf();
+    let mut staged = Some(staged);
+    when_free(&[&from], || {
+        let Some(path) = staged.take() else {
+            return Ok(());
+        };
+        path.persist_noclobber(destination).map_err(|refused| {
+            staged = Some(refused.path);
+            refused.error
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{program_file_name, publish_staged};
+    use super::{program_file_name, publish_new, publish_staged};
     use std::fs;
+
+    /// A new file takes a free name and never one that is taken, whose file stays; neither leaves a staged file.
+    #[test]
+    fn a_new_file_never_replaces_one() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+
+        let folder = tempfile::tempdir()?;
+        let output = folder.path().join("packet");
+        for (text, published) in [("first", true), ("second", false)] {
+            let mut staged = tempfile::NamedTempFile::new_in(folder.path())?;
+            staged.write_all(text.as_bytes())?;
+            match publish_new(staged, &output) {
+                Ok(()) => assert!(published),
+                Err(error) => assert_eq!((published, error.kind()), (false, std::io::ErrorKind::AlreadyExists)),
+            }
+        }
+        assert_eq!(fs::read_to_string(&output)?, "first");
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        Ok(())
+    }
+
+    /// A staged file that another process opens before it has its name, as a scanner does, is waited for.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_file_held_for_a_moment_is_published() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// Read and write sharing: the holder lets others use the file and nobody rename it.
+        const SHARE_READ_WRITE: u32 = 3;
+
+        let folder = tempfile::tempdir()?;
+        let output = folder.path().join("packet");
+        let staged = tempfile::NamedTempFile::new_in(folder.path())?;
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(staged.path())?;
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(holder);
+        });
+        publish_new(staged, &output)?;
+        holder.join().map_err(|_| "the holder failed")?;
+        assert_eq!(fs::read_dir(folder.path())?.count(), 1);
+        assert!(output.is_file());
+        Ok(())
+    }
 
     /// A finished file takes the place of the program it replaces, and a missing finished file leaves that program as
     /// it was.

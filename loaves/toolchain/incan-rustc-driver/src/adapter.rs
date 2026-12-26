@@ -45,7 +45,7 @@ mod native_caller_locations;
 mod native_frames;
 mod native_object_products;
 mod native_support;
-pub(crate) use file_replacement::{publish_staged, rename_staged};
+pub(crate) use file_replacement::{publish_new, publish_staged, rename_staged};
 mod query_inputs;
 mod query_report;
 mod rustc_queries;

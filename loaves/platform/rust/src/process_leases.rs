@@ -9,6 +9,8 @@ use std::io;
 
 /// Create the lease file at `path`, or open it, already held. The hold lasts until the last copy of the file closes.
 ///
+/// Windows refuses a name that it would silently turn into another one, or into a device that no process can hold.
+///
 /// With `inherit`, each process this one starts, and what those start, holds the lease too.
 pub fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
     host::hold_lease(path, inherit)
@@ -82,6 +84,7 @@ mod host {
 
     /// The open is the hold, so there is no moment in which the file exists and is free.
     pub(super) fn hold_lease(path: &str, inherit: bool) -> io::Result<File> {
+        incan_std_primitives::path_spelling::check_new_name(path.as_ref())?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -168,6 +171,23 @@ mod tests {
             seen.push(byte[0]);
         }
         Ok(child)
+    }
+
+    /// A name that Windows would turn into another one, or into a device, holds nothing and leaves nothing behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_lease_has_the_name_it_was_given() -> io::Result<()> {
+        let folder = std::env::temp_dir().join(format!("incan-lease-names-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let refused = ["end.", "end ", "NUL"].map(|name| {
+            let path = folder.join(name);
+            let path = path.to_string_lossy();
+            hold_lease(&path, false).is_err() && crate::LocalListener::bind(&path).is_err()
+        });
+        let left = std::fs::read_dir(&folder)?.count();
+        std::fs::remove_dir_all(&folder)?;
+        assert_eq!((refused, left), ([true; 3], 0));
+        Ok(())
     }
 
     /// The child of the tests below. As `parent` it starts a waiter that shares its input, and ends at once.
