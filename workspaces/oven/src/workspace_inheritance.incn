@@ -9,7 +9,7 @@ from std import toml
 from std.fs import Path
 from std.fs.glob import matches
 from std.toml import TomlValue
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_places import folded_path, relative_place
 from files import read
 from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import string_list, table, text
@@ -58,7 +58,10 @@ pub def inherited(alias: str, manifest: str, entry: list[str]) -> Result[Inherit
                     if let Ok(shared) = value.as_table():
                         if "path" in shared:
                             path = text(shared["path"], root_manifest, ["workspace", "dependencies", alias, "path"])?
-                            rebased = Some(relative(joined(root_directory.0, path), member.0))
+                            spelled = relative_place(member.0, folded_path(root_directory.0, path)).map_err(
+                                (reason) => refused(manifest, field, IntakeErrorKind.Invalid, reason),
+                            )?
+                            rebased = Some(spelled)
                     return Ok(InheritedDependency(value=value, root_manifest=root_manifest, path=rebased))
 
 
@@ -272,7 +275,11 @@ def members(workspace: Dict[str, TomlValue], root_manifest: str) -> Result[list[
     if "members" not in workspace:
         return Ok([])
     listed = string_list(workspace["members"], root_manifest, ["workspace", "members"])?
-    return Ok([relative(joined("/", member), "/") for member in listed])
+    mut found: list[str] = []
+    for member in listed:
+        # Below the root, every member has a spelling.
+        found.append(relative_place("/", member).unwrap_or(member))
+    return Ok(found)
 
 
 def absolute_directory(manifest: str) -> Result[Path, IntakeError]:
@@ -284,42 +291,12 @@ def absolute_directory(manifest: str) -> Result[Path, IntakeError]:
     return Ok(directory)
 
 
-def joined(directory: str, path: str) -> str:
-    """`path` under `directory`, unless it is absolute."""
-    if path.startswith("/"):
-        return path
-    return f"{directory}/{path}"
-
-
-def parts(path: str) -> list[str]:
-    """An absolute path's components with `.` and `..` resolved lexically."""
-    mut found: list[str] = []
-    for part in path.split("/"):
-        if names_current_directory(part):
-            continue
-        if part == "..":
-            if len(found) > 0:
-                found = found[0:len(found) - 1]
-            continue
-        found.append(part)
-    return found
-
-
 pub def relative(target: str, base: str) -> str:
-    """`target` spelled from `base`, both absolute: `.` for the same directory, `..` for each directory climbed."""
-    to = parts(target)
-    start = parts(base)
-    mut common = 0
-    while common < len(to) and common < len(start) and to[common] == start[common]:
-        common += 1
-    mut spelled: list[str] = []
-    for _ in range(len(start) - common):
-        spelled.append("..")
-    for part in to[common:]:
-        spelled.append(part)
-    if len(spelled) == 0:
-        return "."
-    return "/".join(spelled)
+    """
+    `target` spelled from `base`, both absolute, as `relative_place` spells it; a target on another drive or share
+    keeps its own spelling, which no member's place matches.
+    """
+    return relative_place(base, target).unwrap_or(target)
 
 
 def refused(manifest: str, field: list[str], kind: IntakeErrorKind, detail: str) -> IntakeError:

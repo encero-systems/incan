@@ -121,3 +121,30 @@ pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> R
             assert artifacts.native_reads == sorted([facade.0, current_support, current_reader])
         None => assert false, "the carried registry entry lost its selected macro dependency"
     return Ok(None)
+
+
+pub def test_an_installed_artifact_outside_the_locked_closure_is_refused() -> Result[None, str]:
+    """An extern below the installed registry that its closure does not name has no known reach, so it is refused."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    registry = root.joinpath("registry")
+    make_directory(registry)?
+    facade = root.joinpath("libfacade.rlib")
+    write(facade, "facade bytes")?
+    write(registry.joinpath("libunlisted.rlib"), "unlisted bytes")?
+    write(registry.joinpath("libreader.so"), "reader bytes")?
+    write(registry.joinpath("closure.json"), """{"units":[
+        {"entry":"reader","artifact":"sibling:libreader.so","dependencies":[]}
+    ]}""")?
+    write(
+        root.joinpath("facade.native.json"),
+        '{"schema":"incan.native-closure/2","externs":[["unlisted","sibling:registry/libunlisted.rlib"]],"search":[]}',
+    )?
+    mut derived = load_toolchain()?
+    derived.registry_units = registry.joinpath("closure.json").0
+    match macro_artifacts(root, [facade.0], derived):
+        Ok(_) =>
+            assert false, "an installed artifact the closure does not name must not end the walk unseen"
+        Err(reason) =>
+            assert "libunlisted.rlib" in reason and "no locked native reach" in reason
+    return Ok(None)

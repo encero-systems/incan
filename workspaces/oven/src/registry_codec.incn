@@ -8,7 +8,7 @@ from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract import RegistryRequest
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 
-pub const REGISTRY_PAGE_SCHEMA: str = "incan.registry-page/4"
+pub const REGISTRY_PAGE_SCHEMA: str = "incan.registry-page/5"
 
 
 pub model Catalog:
@@ -93,6 +93,7 @@ model Reader:
             dependencies=dependencies, profile=profile, recorded=recorded == 1,
             name=self.text()?, crate_hash=self.text()?, refusal=self.text()?, artifact=self.text()?, kind=self.text()?,
             source_archive=self.text()?, source_digest=self.text()?, source_revision=self.text()?,
+            target=self.text()?,
         )
         if self.flag()?:
             unit.resolved_modes = Some(self.texts()?)
@@ -173,7 +174,7 @@ def put_unit(buffer: _BytesIO, unit: RegistryUnit) -> Result[None, str]:
     put_number(buffer, recorded)?
     for value in [
         unit.name, unit.crate_hash, unit.refusal, unit.artifact, unit.kind, unit.source_archive, unit.source_digest,
-        unit.source_revision,
+        unit.source_revision, unit.target,
     ]:
         put_text(buffer, value)?
     put_flag(buffer, unit.resolved_modes is not None)?

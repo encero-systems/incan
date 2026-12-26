@@ -7,6 +7,7 @@ from native_references import closure_reference, native_anchors
 from files import read_json
 from json_fields import required_items, required_text
 from registry_units import is_dynamic_library
+from pub::incan_platform.path_places import joined_place
 from toolchain import Toolchain
 from observation import load_ledger
 from retained_readings import installed_digest
@@ -14,7 +15,7 @@ from manifest_fields import RUST_MACRO_INPUTS
 from rust_macro_files import checked_macro_inputs
 from toml_fields import optional_strings, read_manifest
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_components import path_below, place_below
 
 
 pub def declared_macro_inputs(project: Path) -> Result[list[str], str]:
@@ -73,6 +74,7 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain, selected: list
     if registry.is_file():
         selected_root = io_result(registry.parent().resolve())?.0
     mut entries: Dict[str, str] = {}
+    # Keyed by an artifact's place below the selected registry, so every spelling of one artifact finds its edges.
     mut dependencies: Dict[str, list[str]] = {}
     mut loaded = false
     mut visited = set(selected)
@@ -84,15 +86,16 @@ def reachable_artifacts(externs: list[str], toolchain: Toolchain, selected: list
         visited.add(artifact)
         if is_dynamic_library(artifact):
             continue
-        if selected_root != "" and artifact.startswith(selected_root + "/"):
+        if let Some(place) = installed_place(artifact, selected_root):
             if not loaded:
                 artifacts, edges = installed_native_edges(registry, selected_root)?
                 entries = artifacts
                 dependencies = edges
                 loaded = true
-            if artifact not in dependencies and artifact in entries.values():
+            # An installed artifact the locked closure does not name has no known reach: refused, never skipped.
+            if place not in dependencies:
                 return Err(f"{artifact}: the installed Rust dependency has no locked native reach")
-            for dependency in dependencies.get(artifact, []):
+            for dependency in dependencies[place]:
                 if dependency not in entries:
                     return Err(f"{artifact}: absent locked Rust dependency {dependency}")
                 pending.append(entries[dependency])
@@ -120,17 +123,25 @@ def producer_closure(artifact: Path, parent: Path) -> Path:
     return parent.joinpath("native.json")
 
 
+def installed_place(artifact: str, selected_root: str) -> Option[str]:
+    """The place of `artifact` below the selected registry, compared by components; `None` outside it or without one."""
+    if selected_root == "":
+        return None
+    return place_below(artifact, selected_root)
+
+
 def registry_spelling(artifact: str, directory: str, selected_root: str) -> str:
     """Use one physical spelling for the selected registry and its compiler-home link."""
-    if selected_root != "" and directory != selected_root and artifact.startswith(directory + "/"):
-        return selected_root + artifact[len(directory):]
+    if selected_root != "" and directory != selected_root:
+        if let Some(place) = place_below(artifact, directory):
+            return joined_place(selected_root, place)
     return artifact
 
 
 def selected_registry_spelling(artifact: str, directory: str, selected_root: str) -> Result[str, str]:
     """Resolve a carried registry alias only when it names the active closure's exact physical entry."""
     named = registry_spelling(artifact, directory, selected_root)
-    if selected_root == "" or named.startswith(selected_root + "/") or "/entries/" not in named:
+    if selected_root == "" or installed_place(named, selected_root) is not None:
         return Ok(named)
     source = Path(named)
     artifacts = source.parent()
@@ -151,7 +162,10 @@ def selected_registry_spelling(artifact: str, directory: str, selected_root: str
 def installed_native_edges(
     registry: Path, selected_root: str,
 ) -> Result[tuple[Dict[str, str], Dict[str, list[str]]], str]:
-    """Project exact artifact paths and producer edges from the selected installation's admitted registry closure."""
+    """
+    Project exact artifact paths and producer edges from the selected installation's admitted registry closure. The
+    edges are keyed by each artifact's place below the selected registry.
+    """
     directory = registry.parent()
     document = read_json(registry)?
     anchors = native_anchors()?
@@ -163,7 +177,8 @@ def installed_native_edges(
         artifact = registry_spelling(closure_reference(directory, reference, anchors)?, directory.0, selected_root)
         paths[identity] = artifact
         if unit.contains_key("dependencies"):
-            edges[artifact] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
+            if let Some(place) = installed_place(artifact, selected_root):
+                edges[place] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
     return Ok((paths, edges))
 
 

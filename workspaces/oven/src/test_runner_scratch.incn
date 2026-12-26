@@ -1,0 +1,21 @@
+"""A contained test launch's private directory is one plain entry of the run's scratch on every host."""
+
+from runner_scratch import private_directory
+from scratch import scratch_directory
+
+
+pub def test_a_private_directory_name_that_leaves_the_scratch_on_any_host_is_refused() -> Result[None, str]:
+    """
+    A name with a separator of either kind, a drive or stream colon, `.` or `..`, or a Windows device name is refused
+    before anything is made; a plain name is made directly inside the scratch.
+    """
+    directory = scratch_directory()?
+    scratch = directory.path().resolve().map_err((error) => error.message())?
+    for name in ["", ".", "..", "a/b", "a\\b", "..\\x", "C:x", "x:stream", "NUL", "com1.tmp", "aux"]:
+        match private_directory(scratch, name):
+            Ok(made) => return Err(f"`{name}` was admitted as {made.0}")
+            Err(reason) =>
+                assert "one plain name inside the scratch" in reason, reason
+    made = private_directory(scratch, "3.tmp")?
+    assert made.0 == scratch.joinpath("3.tmp").0 and made.is_dir(), made.0
+    return Ok(None)

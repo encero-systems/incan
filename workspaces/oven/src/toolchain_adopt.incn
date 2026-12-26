@@ -18,6 +18,7 @@ from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from release_trust import Carried
 from toolchain_members import admit_archive_member, admit_packed_links, admit_packed_mode
+from pub::incan_platform.archive_entries import ArchiveNames
 
 
 model LinkedFile:
@@ -36,6 +37,8 @@ model StagedTree:
     linked: Dict[str, LinkedFile] = {}
     # Each staged directory and the packed one it copies, in creation order, for their metadata once filled.
     directories: list[tuple[Path, Path]] = []
+    # Every member admitted so far, so two that are one name where letter case folds are refused on every host.
+    names: ArchiveNames = ArchiveNames()
 
 
 pub def admit_packed_tree(tree: Path, signer: Option[Carried]) -> Result[None, str]:
@@ -53,7 +56,8 @@ pub def stage_packed_tree(tree: Path, stage: Path) -> Result[None, str]:
     Admit every member of `tree` and clone it into the empty `stage`.
 
     1. The tree is a directory of directories and regular files only; a symbolic link or any other kind is refused.
-    2. Each member is admitted by the archive's path rule, the pack's modes and the archive's link rule.
+    2. Each member is admitted by the archive's path rule, the pack's modes and the archive's link rule, and together
+       with the members before it (`ArchiveNames`), so the tree a case-sensitive host packed installs on every host.
     3. Files are cloned, and a file the tree links several times is cloned once and linked again, as `tar` unpacks the
        archive's hard links; directories take the tree's mode and time after their members are placed.
     """
@@ -87,12 +91,14 @@ def stage_members(
         if metadata.is_dir():
             admit_archive_member(path + "/")?
             admit_packed_mode(path + "/", mode, true)?
+            staged.names.admit(path[2:], true).map_err((reason) => f"packed toolchain {directory.0}: {reason}")?
             create_dir(target.0).map_err((error) => f"cannot stage {path}: {error}")?
             staged.directories.append((entry, target))
             stage_members(entry, target, path + "/", staged)?
         elif metadata.is_file():
             admit_archive_member(path)?
             admit_packed_mode(path, mode, false)?
+            staged.names.admit(path[2:], false).map_err((reason) => f"packed toolchain {directory.0}: {reason}")?
             stage_file(entry, target, path, metadata, staged)?
         else:
             return Err(f"unsafe packed toolchain member: {path} is neither a directory nor a regular file")
@@ -112,6 +118,9 @@ def stage_file(
             return hard_link(found.first.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")
         links = int(metadata.nlink())
         staged.linked[key] = LinkedFile(first=destination, member=path, placed=1, links=links)
+    # The stage is private and the copy replaces a file it finds, so a name the stage already holds is refused first.
+    if let Ok(_) = symlink_metadata(destination.0):
+        return Err(f"cannot stage {path}: the stage already holds an entry of that name, which a host took for it")
     copied = copy_file(source.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")?
     if copied != metadata.len():
         return Err(f"packed toolchain member {path} changed while it was staged")

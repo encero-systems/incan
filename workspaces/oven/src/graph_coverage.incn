@@ -5,7 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.primitives import decode_utf8
-from pub::incan_platform.path_components import is_portable_relative_path
+from pub::incan_platform.path_components import is_portable_relative_path, place_below
 from graph_queries import nested, text
 from unit_freshness import fingerprint
 from error_text import json_result
@@ -86,14 +86,12 @@ def represented_files(
     root: Path, records: list[JsonValue], measured: Dict[str, CoverageCounts],
 ) -> Dict[str, JsonValue]:
     """Keep selected file records inside the anchor and mark multiply represented paths ambiguous."""
-    mut prefix = root.0.clone()
-    if not prefix.endswith("/"):
-        prefix += "/"
     mut files: Dict[str, JsonValue] = {}
     for record in records:
         path = text(record, "path")
-        if text(record, "record") == "file" and path.startswith(prefix):
-            relative = path[len(prefix):]
+        if text(record, "record") != "file":
+            continue
+        if let Some(relative) = place_below(path, root.0):
             if relative in measured:
                 if relative in files:
                     files[relative] = JsonValue.null()

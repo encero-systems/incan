@@ -7,6 +7,7 @@ same identity with a tagged origin. Both reduce to one key, so a hit is selected
 """
 
 from std.json import JsonValue
+from pub::incan_platform.path_places import is_absolute_path, joined_place
 from engine_overlay import document_path
 from error_text import json_result
 from json_fields import array_value, required_text
@@ -227,8 +228,8 @@ def range_of(record: JsonValue, overlay: str, program: str) -> Result[Option[Jso
     if file == "":
         return Ok(None)
     mut path = document_path(file, overlay, program)?
-    if not file.startswith("/"):
-        path = f"{program}/{file}"
+    if not is_absolute_path(file):
+        path = joined_place(program, file)
     return Ok(
         Some(
             JsonValue.object(

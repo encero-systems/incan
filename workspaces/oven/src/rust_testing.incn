@@ -76,6 +76,7 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
         facets,
         native_closures,
         support_producers(facets, toolchain, prepared.manifests)?,
+        prepared.manifests,
     )?
     prepared.registry = selected_registry(installed, facets, prepared.profile)?
     built = build_dependencies(prepared, facets, needs_library and declared.kind != "proc-macro")?

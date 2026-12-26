@@ -129,6 +129,19 @@ pub def test_unsupported_intent_is_not_dropped() -> None:
                 assert error.kind == IntakeErrorKind.Unsupported
 
 
+pub def test_a_feature_cycle_is_accepted_in_every_package() -> None:
+    """
+    Feature inclusion cycles are finite and accepted (the project configuration reference), in an Incan package and in
+    a Rust package alike, as windows-sys 0.61 declares one.
+    """
+    cycle = "[project.features]\nWin32=['Win32_Foundation']\nWin32_Foundation=['Win32']\n"
+    package = "[rust]\nname='windows_sys'\ntype='lib'\nedition='2021'\n"
+    for source in [cycle, cycle + package]:
+        match parse_intent(project_manifest(source), "loaf.toml"):
+            Ok(intent) => assert len(intent.features) == 2
+            Err(error) => fail(error.message())
+
+
 pub def test_dependency_options_are_not_silently_ignored() -> None:
     """
     Check local dependency options.

@@ -3,6 +3,7 @@
 from std.fs import Path
 from pub::incan_platform.native_source_evidence import relative_source_binding
 from observation import Ledger
+from pub::incan_platform.path_components import place_below
 
 
 pub def source_inputs(
@@ -32,21 +33,18 @@ pub def source_inputs(
 
 def source_binding(path: str, root: Path, project_root: Option[Path]) -> str:
     """Keep source-root and alternate project files distinct without retaining an absolute checkout path."""
-    prefix = root.0 + "/"
-    if path.startswith(prefix):
-        return relative_source_binding(path[len(prefix):])
+    if let Some(place) = place_below(path, root.0):
+        return relative_source_binding(place)
     if let Some(project) = project_root:
-        project_prefix = project.0 + "/"
-        if path.startswith(project_prefix):
-            return "..::" + relative_source_binding(path[len(project_prefix):])
+        if let Some(place) = place_below(path, project.0):
+            return "..::" + relative_source_binding(place)
     return Path(path).name()
 
 
 pub def entry_scope(source: Path, root: Path) -> str:
     """Retain the entry's logical import scope while excluding its physical filename and source-root location."""
-    directory = source.parent().0
-    if directory.startswith(root.0 + "/"):
-        return directory[len(root.0) + 1:].replace("/", "::")
+    if let Some(place) = place_below(source.parent().0, root.0):
+        return place.replace("/", "::")
     return "root"
 
 

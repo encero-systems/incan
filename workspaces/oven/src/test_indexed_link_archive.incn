@@ -1,0 +1,41 @@
+"""A publisher's indexed static library is written in its target's own archive format."""
+
+from rust::object::read::archive import ArchiveFile, ArchiveKind
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+from indexed_link_archive import ArchiveObject, indexed_archive
+from scratch import scratch_directory
+
+# Two COFF objects rustc made for `x86_64-pc-windows-msvc`: its link-time symbol object and an allocator shim.
+const COFF_OBJECTS: str = "tests/fixtures/coff-objects"
+
+
+def coff_object(name: str) -> Result[ArchiveObject, str]:
+    """One fixture object with the digest its compiler receipt would record."""
+    path = io_result(Path(COFF_OBJECTS).joinpath(name).resolve())?
+    content = io_result(path.read_bytes())?
+    return Ok(ArchiveObject(name=name, path=path, digest="sha256:" + hexlify(sha256.digest(content))))
+
+
+pub def test_a_windows_target_gets_a_coff_archive_with_its_symbol_index() -> Result[None, str]:
+    """
+    1. Two COFF objects become a COFF archive: its two linker members index the objects' symbols.
+    2. The same objects are refused for a Linux target, whose objects are ELF.
+    """
+    scratch = scratch_directory()?
+    objects = [coff_object("allocator.o")?, coff_object("symbols.o")?]
+    # 1. Written, read back and verified by the archive writer's own checks.
+    destination = scratch.path().joinpath("libpublisher.lib")
+    payload = indexed_archive("x86_64-pc-windows-msvc", objects, destination)?
+    assert payload.startswith("sha256:"), payload
+    content = io_result(destination.read_bytes())?
+    archive = ArchiveFile.parse(content.as_slice()).map_err((error) => error.to_string())?
+    assert archive.kind() == ArchiveKind.Coff, "the archive is not in the COFF format"
+    # 2. An ELF target refuses an object of another format.
+    match indexed_archive("x86_64-unknown-linux-gnu", objects, scratch.path().joinpath("libpublisher.a")):
+        Ok(_) => return Err("a COFF object entered an ELF archive")
+        Err(reason) =>
+            assert "selected target format" in reason, reason
+    return Ok(None)

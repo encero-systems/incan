@@ -294,18 +294,18 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
     )
     readings = NativeClosureInput()
     mut relocated = RegistryUnits(units=[carried], search=[])
-    relocation = bind_installed_standard_registry(relocated, [facet], readings)
+    relocation = bind_installed_standard_registry(relocated, [facet], readings, ManifestReader())
     mut replacement = original.clone()
     replacement.entry = other
     mut substituted = RegistryUnits(units=[replacement], search=[])
-    substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings)
+    substitution = bind_standard_registry_facets(substituted, stdlib, [facet], readings, ManifestReader())
     assert relocation.is_ok() and substitution.is_err(), "relocation must bind and a same-path substitute must refuse"
     selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
     demand = RegistryDemand(selection=selection, domain="target")
     assert demand.key() in relocated.bindings, "the consumer dropped its standard dependency's installed binding"
     assert relocated.artifact_for(selection, "target")? == carried.artifact
     mut different = RegistryUnits(units=[changed], search=[])
-    match bind_standard_registry_facets(different, stdlib, [facet], readings):
+    match bind_standard_registry_facets(different, stdlib, [facet], readings, ManifestReader()):
         Ok(_) => return Err("accepted a different payload under the recorded entry")
         Err(reason) =>
             recorded_digest = file_digest(Path(original.artifact))?
@@ -357,7 +357,7 @@ def check_support_registry_binding(home: Path, root: Path) -> Result[None, str]:
     alone = RegistryUnits(units=[wide.clone(), exact.clone()], search=[]).select([demand], "release")?
     assert alone.artifact_for(selection, "target")? == exact.artifact, "the facet alone must prefer the exact entry"
     mut bound = RegistryUnits(units=[wide.clone(), exact.clone()], search=[])
-    bind_support_registry_facets(bound, [facet], {facet.key(): producer}, NativeClosureInput())?
+    bind_support_registry_facets(bound, [facet], {facet.key(): producer}, NativeClosureInput(), ManifestReader())?
     selected = bound.select([demand], "release")?
     assert selected.artifact_for(selection, "target")? == wide.artifact, "the facet left its support build's entry"
     return Ok(None)
@@ -408,11 +408,13 @@ def check_consumer_support_binding(home: Path, root: Path) -> Result[None, str]:
     # The standard binding runs too and resolves the selected standard-library directory.
     make_directory(root.joinpath("stdlib"))?
     available = RegistryUnits(units=[installed.clone(), other.clone()], search=[])
-    unbound = installed_source_registry(available, [facet], NativeClosureInput(), {})?
+    unbound = installed_source_registry(available, [facet], NativeClosureInput(), {}, ManifestReader())?
     match unbound.select([demand], "debug"):
         Ok(_) => return Err("a facet with two coherent entries and no installed record must stay ambiguous")
         Err(reason) => assert "ambiguous compiled registry closure" in reason, reason
-    bound = installed_source_registry(available, [facet], NativeClosureInput(), {facet.key(): producer})?
+    bound = installed_source_registry(
+        available, [facet], NativeClosureInput(), {facet.key(): producer}, ManifestReader(),
+    )?
     selected = bound.select([demand], "debug")?
     assert selected.artifact_for(selection, "target")? == installed.artifact, "the consumer selected the crate again"
     # A standalone `rust::serde` import of a unit that also imports the support-built crate.

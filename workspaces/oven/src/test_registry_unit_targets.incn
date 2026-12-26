@@ -1,0 +1,57 @@
+"""A compiled registry unit stands only for a unit of the target it was compiled for; a host-domain unit for any."""
+
+from registry_units import RegistryUnit, RegistryUnits
+
+const DARWIN: str = "aarch64-apple-darwin"
+const WINDOWS: str = "x86_64-pc-windows-msvc"
+
+
+def unit(domain: str, target: str, entry: str = "sha256:crypto") -> RegistryUnit:
+    """A compiled unit of one domain, recorded as compiled for `target` (empty: a closure that did not record it)."""
+    return RegistryUnit(
+        loaf="crypto-common", version="0.1.6", domain=domain, directory="/store", target=target, entry=entry,
+    )
+
+
+pub def test_a_darwin_target_unit_does_not_stand_for_a_windows_unit() -> Result[None, str]:
+    """A target-domain unit compiled for an Apple target is never linked into a Windows binary."""
+    darwin = unit("target", DARWIN)
+    assert not darwin.compiled_for(WINDOWS, DARWIN), "a darwin unit was taken for a Windows binding"
+    assert darwin.compiled_for(DARWIN, DARWIN), "a darwin unit was refused for its own target"
+    return Ok(None)
+
+
+pub def test_a_host_domain_unit_stands_for_any_target() -> Result[None, str]:
+    """A procedural macro or build tool runs on the host whatever the target, so it serves every target's build."""
+    macro = unit("host", DARWIN)
+    assert macro.compiled_for(WINDOWS, DARWIN) and macro.compiled_for(DARWIN, DARWIN)
+    return Ok(None)
+
+
+pub def test_a_unit_without_a_recorded_target_stands_for_the_host_target_only() -> Result[None, str]:
+    """A unit of a closure that named no target was built natively: it serves the host's target and no other."""
+    legacy = unit("target", "")
+    assert legacy.compiled_for(DARWIN, DARWIN), "a native unit was refused for its host's target"
+    assert not legacy.compiled_for(WINDOWS, DARWIN), "a native unit was taken for another target"
+    return Ok(None)
+
+
+pub def test_a_registry_read_for_another_target_holds_no_unit_of_the_host_s_target() -> Result[None, str]:
+    """
+    Every read of a closure keeps only the units a build for the selected target may bind. A closure of a release
+    built on an Apple host, read for a Windows build, keeps its procedural macros and drops its target-domain units,
+    together with the installation choices that name them, so the Windows build compiles those units from source.
+    """
+    darwin = unit("target", DARWIN, "sha256:darwin")
+    native = unit("target", "", "sha256:native")
+    macro = unit("host", DARWIN, "sha256:macro")
+    installed = RegistryUnits(
+        units=[darwin, native, macro], search=["/store"],
+        installation_bindings=[("target", "sha256:darwin"), ("target", "sha256:native"), ("host", "sha256:macro")],
+    )
+    windows = installed.for_target(WINDOWS, DARWIN)
+    assert [kept.entry for kept in windows.units] == ["sha256:macro"], f"kept {windows.units}"
+    assert windows.installation_bindings == [("host", "sha256:macro")], f"bindings {windows.installation_bindings}"
+    own = installed.for_target(DARWIN, DARWIN)
+    assert len(own.units) == 3 and len(own.installation_bindings) == 3, "the host's own build lost a unit"
+    return Ok(None)

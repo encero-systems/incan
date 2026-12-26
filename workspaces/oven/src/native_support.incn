@@ -9,6 +9,7 @@ from features import FeatureRequest
 from files import json_text, read_json
 from home import home, standard_artifact_dir, standard_packages
 from home_paths import native_support_directory
+from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
 from rust_activation import DependencyDomain
@@ -196,8 +197,11 @@ def prepared_source_unit(
     facets = local_facets(demand, configuration)?
     mut available = read_registry_units(Path(toolchain.registry_units))?
     # The support generation built these facets once, against the registry closure of all its facets.
-    bind_support_registry_facets(available, facets, support_producers(facets, toolchain)?, toolchain.native_closures)?
-    bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures)?
+    reader = ManifestReader()
+    bind_support_registry_facets(
+        available, facets, support_producers(facets, toolchain, reader)?, toolchain.native_closures, reader,
+    )?
+    bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures, reader)?
     registry = selected_registry(available, facets, "release")?
     built = installed_support(facets, toolchain, registry)?
     own_key = f"{project.0}@target"

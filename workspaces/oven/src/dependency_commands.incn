@@ -7,6 +7,7 @@ The dependency commands (RFC 118, RFC 125): `oven dependency add|list|remove`, w
 from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
 from std.fs import Path
+from pub::incan_platform.path_places import relative_place
 from project_files import discover_project_file
 from cli_help import refused_option
 from error_text import intake_result
@@ -205,7 +206,7 @@ def admitted_locals(original: str, manifest: str, existing: bool) -> Result[Dict
             Ok(document_read) => document_read
             Err(_) => continue
         if directory.0 != start.0 and document.intent.name not in found:
-            found[document.intent.name] = relative_place(start, directory)
+            found[document.intent.name] = relative_place(start.0, directory.0)?
         for dependency in document.intent.dependency_paths():
             target = match directory.joinpath(dependency).resolve():
                 Ok(found_directory) => found_directory
@@ -217,17 +218,6 @@ def admitted_locals(original: str, manifest: str, existing: bool) -> Result[Dict
                 seen.add(target.0)
                 pending.append(target.0)
     return Ok(found)
-
-
-def relative_place(root: Path, directory: Path) -> str:
-    """How a manifest at `root` would spell the path to `directory`: relative when it is beside or below the root."""
-    common = root.0.split("/")
-    target = directory.0.split("/")
-    mut shared = 0
-    while shared < len(common) and shared < len(target) and common[shared] == target[shared]:
-        shared += 1
-    ups = [".." for step in range(len(common) - shared)]
-    return "/".join(ups + target[shared:])
 
 
 def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:

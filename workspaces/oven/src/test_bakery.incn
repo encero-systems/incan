@@ -48,7 +48,7 @@ from engine_epoch_records import encode_epoch, encode_head
 from engine_program_records import (
     NativeUnit, SELECTION_KEY, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key,
 )
-from engine_programs import index_program, prepare_selection
+from engine_programs import index_program, prepare_selection, standalone_selector
 from pub::incan_platform.process_lease import ProcessLease
 from pub::incan_platform.store import (
     Snapshot, SnapshotAdmission, begin, commit, delete, fork, get, keys, keys_with_prefix, put, segments,
@@ -697,6 +697,58 @@ pub def test_selections_publish_their_owner_and_standalone_indexes_stay_bounded(
     indexed = store_result(keys_with_prefix(store_result(snapshot(store))?, STANDALONE_PROGRAM_PREFIX))?
     assert len(indexed) == STANDALONE_CACHE_LIMIT, f"{len(indexed)} standalone indexes remain"
     assert STANDALONE_PROGRAM_PREFIX + digest_of(f"{STANDALONE_CACHE_LIMIT + 101}") in indexed
+    return Ok(None)
+
+
+def standalone_input(path: Path, spelled: str, role: InputRole) -> Result[CapturedInput, str]:
+    """Write a one-line source at `path` and capture it in `role` under the spelling `spelled`."""
+    write_file(path, "def main() -> None:\n    pass\n")?
+    observed = match file_metadata(path)?:
+        Some(value) => value
+        None => return Err(f"the fixture could not read {path.0}")
+    return Ok(CapturedInput(path=spelled, role=role, metadata=observed, digest="sha256:fixture", settled=true))
+
+
+def standalone_key(entry: Path, inputs: list[CapturedInput]) -> Result[Option[str], str]:
+    """The standalone index key of a run of `entry` that read `inputs`."""
+    epoch = BuildEpoch(
+        roots=[entry.0], inputs=inputs, absent=[], selection=InputSelection(command="run", profile="release"),
+    )
+    return standalone_selector(epoch, "fixture-producer")
+
+
+pub def test_a_standalone_index_names_only_places_below_the_entry_folder() -> Result[None, str]:
+    """
+    1. An entry with a member beside it and a resolved source in a folder below it is indexed.
+    2. A resolved source in a sibling folder leaves the program unindexed, as does a member in a sibling folder whose
+       name starts with the entry folder's name.
+    3. So does a source spelled through `..`, though it names a file inside the folder: a key names places below it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("program")
+    for folder in [project.joinpath("parts"), root.joinpath("shared"), root.joinpath("program-other")]:
+        make_directory(folder)?
+    entry = project.joinpath("main.incn")
+    helper = project.joinpath("helper.incn")
+    mut inside = [
+        standalone_input(entry, entry.0, InputRole.Root)?,
+        standalone_input(helper, helper.0, InputRole.Member)?,
+    ]
+    deep = project.joinpath("parts/deep.incn")
+    inside.append(standalone_input(deep, deep.0, InputRole.Resolved)?)
+    # 1. Every source is below the entry's folder.
+    assert standalone_key(entry, inside)? is not None, "a program wholly inside its folder was not indexed"
+    # 2. Outside the folder.
+    shared = root.joinpath("shared/common.incn")
+    sibling = standalone_input(shared, shared.0, InputRole.Resolved)?
+    assert standalone_key(entry, inside + [sibling])? is None, "a source in a sibling folder was indexed"
+    lookalike = root.joinpath("program-other/common.incn")
+    extended = standalone_input(lookalike, lookalike.0, InputRole.Member)?
+    assert standalone_key(entry, inside + [extended])? is None, "a source in a lookalike folder was indexed"
+    # 3. A place that goes up and back.
+    climbing = standalone_input(helper, project.0 + "/../program/helper.incn", InputRole.Resolved)?
+    assert standalone_key(entry, inside + [climbing])? is None, "a source spelled through .. was indexed"
     return Ok(None)
 
 

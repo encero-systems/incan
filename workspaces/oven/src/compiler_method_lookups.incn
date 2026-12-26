@@ -17,6 +17,7 @@ from compiler_source_projection import SourceProjection, SourceProjectionRecord,
 from stale_retention import StaleKind, StaleRetention
 from unit import UnitDescription
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import place_below
 
 
 def bind_members(mut prepared: Transaction, mut source: PreparedBodyRecordSource, key: RecordKey, page: bytes) -> Result[None, str]:
@@ -85,7 +86,7 @@ pub def method_inputs(
                 if key.identity not in projections:
                     root = io_result(Path(unit.project_root).resolve())?
                     path = io_result(root.joinpath(key.identity).resolve())?
-                    if path.0 != root.0 + "/" + key.identity or not path.is_file():
+                    if place_below(path.0, root.0) != Some(key.identity) or not path.is_file():
                         return Err("restored method receiver is outside the current project")
                     text = io_result(path.read_text("utf-8", "strict"))?
                     projections[key.identity] = project_source(local.origin, key.identity, text, unit.declared_features, Some(unit.active_features))?

@@ -1,6 +1,7 @@
 """Project completed Oven units and their native members into the interoperability graph."""
 
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.json import JsonValue
 from bakery import bakery, fact_file, fact_member, find, library_fact
 from bakery_records import Fact
@@ -50,12 +51,12 @@ pub def record_program_origin(unit: Borrowed[UnitDescription], directory: Path, 
         return Ok(None)
     if unit.mixed_rust is None and len(unit.rust_crates) == 0:
         return Ok(None)
-    prefix = unit.project_root + "/"
-    if not unit.source.startswith(prefix):
-        return Ok(None)
+    source = match place_below(unit.source, unit.project_root):
+        Some(place) => place
+        None => return Ok(None)
     mut origin: Dict[str, JsonValue] = {}
     origin["schema"] = JsonValue.string(PROGRAM_ORIGIN_SCHEMA)
-    origin["source"] = JsonValue.string(unit.source[len(prefix):])
+    origin["source"] = JsonValue.string(source)
     origin["plan"] = JsonValue.string(plan)
     origin["target"] = JsonValue.string(selected_target())
     origin["features"] = JsonValue.array([JsonValue.string(feature) for feature in sorted(unit.active_features)])

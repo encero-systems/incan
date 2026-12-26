@@ -15,13 +15,15 @@ name a copied file by its place in that directory, the file a user opens and edi
 """
 
 from std.fs import Path
-from git_pins import GitPins, LocalPin, lexical
+from git_pins import GitPins, LocalPin
 from git_store import GitStore
 from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
 from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
 from observation import ObservationClock, trace
 from source_archive_codec import TarEntry, archive_digest
 from error_text import intake_result
+from pub::incan_platform.path_components import path_below
+from pub::incan_platform.path_places import folded_path
 
 
 pub def admit_local(
@@ -151,11 +153,8 @@ pub def require_admitted_reads(project: Path, paths: list[str]) -> Result[None, 
     Refuse an observed Rust source outside an admitted copy, even when rustc managed to read it. The dependency
     inventory is already available for freshness, so ordinary in-tree paths need no further filesystem observation.
     """
-    prefix = project.0 + "/"
     for path in paths:
-        if path.startswith(prefix) and "/../" not in path:
-            continue
-        if lexical(project, path).startswith(prefix):
+        if path_below(path, project.0) or path_below(folded_path(project.0, path), project.0):
             continue
         origin = GitStore.authored_path(project.0)?
         if origin == project.0:

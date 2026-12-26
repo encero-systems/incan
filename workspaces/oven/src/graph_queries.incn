@@ -1,6 +1,7 @@
 """Queries over the compiler's exported facts. No source parsing or inferred call edges live here."""
 
 from std.json import JsonValue, parse
+from pub::incan_platform.path_components import place_below
 
 
 pub model QueryHit:
@@ -238,8 +239,8 @@ def location(value: JsonValue, root: str) -> str:
     """A source anchor remains separate from the durable declaration identity."""
     source = nested(value, "span")
     mut file = text(source, "file")
-    if file.startswith(f"{root}/"):
-        file = file[len(root) + 1:]
+    if let Some(place) = place_below(file, root):
+        file = place
     line = nested(source, "start_line").to_json().unwrap_or("0")
     if file == "":
         return "<unknown>:0"

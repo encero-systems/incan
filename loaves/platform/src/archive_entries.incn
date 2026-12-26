@@ -1,0 +1,168 @@
+"""
+The one admission of the entry names an archive or a source tree unpacks to, and the kinds a `tar` listing gives them.
+
+Every route that writes entries below a folder admits each entry's path here before it writes the first one, so the
+tree on disk is the tree that was checked on every host: each path is portable (`portable_path_problem`), and no two
+entries are one name where a host folds letter case, at the whole path or at any folder above it (`folded_name`).
+After writing, `verify_written` checks that the folder holds exactly the admitted files.
+"""
+
+from std.fs import Path
+from loaf.error_text import io_result
+from loaf.path_components import folded_name, portable_path_problem
+
+
+@derive(Clone)
+model AdmittedName:
+    """A path an earlier entry spells at one level, and whether it names a folder there."""
+
+    spelling: str
+    folder: bool
+
+
+pub class ArchiveNames:
+    """
+    The entries of one archive or source tree admitted so far, by their folded path and by each folder above them.
+
+    It costs one map entry per distinct path prefix, and one lookup per component of each admitted path.
+    """
+
+    seen: Dict[str, AdmittedName] = {}
+
+    pub def admit(mut self, path: str, folder: bool) -> Result[None, str]:
+        """
+        Admit the entry `path`, a folder when `folder` holds, or say in plain words why it is refused: its path is not
+        portable, it repeats an entry, or it and an earlier entry are one name where letter case folds, at its own
+        level or at a folder above it.
+        """
+        if let Some(problem) = portable_path_problem(path):
+            return Err(f"`{path}` {problem}")
+        spelled = path.split("/")
+        folded = folded_name(path).split("/")
+        if len(folded) != len(spelled):
+            return Err(f"`{path}` has a letter whose folded case is a separator")
+        mut prefix = ""
+        mut key = ""
+        for position in range(len(spelled)):
+            prefix += spelled[position]
+            key += folded[position]
+            leaf = position == len(spelled) - 1
+            here_folder = folder or not leaf
+            if let Some(previous) = self.seen.get(key):
+                if previous.spelling != prefix:
+                    return Err(
+                        f"`{path}` and `{previous.spelling}` are one name where letter case folds (Windows, macOS): "
+                        + "the second would replace or merge into the first",
+                    )
+                if not previous.folder and here_folder:
+                    return Err(f"`{path}` places a folder at `{prefix}`, which an earlier entry names as a file")
+                if previous.folder and not here_folder:
+                    return Err(f"`{path}` names a file where an earlier entry places the folder `{prefix}`")
+                if leaf and not folder:
+                    return Err(f"`{path}` is named by two entries: the second would replace the first")
+            else:
+                self.seen[key] = AdmittedName(spelling=prefix, folder=here_folder)
+            prefix += "/"
+            key += "/"
+        return Ok(None)
+
+
+pub enum ListedKind(str):
+    """The kind of a `tar` listing's entry, as the first letter of its verbose line's mode gives it."""
+
+    File = "file"
+    Folder = "folder"
+    HardLink = "hard link"
+    SymbolicLink = "symbolic link"
+    Other = "other"
+
+
+@derive(Clone)
+pub model ListedEntry:
+    """
+    One entry of a `tar` listing: its name exactly as `tar -tf` prints it, its path without a leading `./` or a
+    folder's trailing `/` (empty for the root `./`), and its kind.
+    """
+
+    pub name: str
+    pub path: str
+    pub kind: ListedKind
+
+
+pub def tar_listing(names: str, verbose: str) -> Result[list[ListedEntry], str]:
+    """
+    Pair the lines of `tar -tf` with those of `tar -tvf` of the same archive into its entries and their kinds.
+
+    Only the first letter of a verbose line is read for the kind (`-`, `d`, `h`, `l`), which bsdtar and GNU tar both
+    print as `ls` does in every locale; dates and the words of a link are left alone. A verbose line that does not
+    hold its name, or listings of different lengths, are refused: a name with a line break cannot be read either way.
+    """
+    named = listing_lines(names)
+    described = listing_lines(verbose)
+    if len(named) != len(described):
+        return Err(f"the archive lists {len(named)} names but {len(described)} entries")
+    mut entries: list[ListedEntry] = []
+    for index in range(len(named)):
+        name = named[index]
+        line = described[index]
+        if (" " + name) not in line:
+            return Err(f"the archive's listing of `{name}` does not name it: {line}")
+        entries.append(ListedEntry(name=name, path=listed_path(name), kind=listed_kind(line[0])))
+    return Ok(entries)
+
+
+pub def listed_path(name: str) -> str:
+    """A listed name without its leading `./` and a folder's trailing `/`."""
+    mut path = name.clone()
+    if path.startswith("./"):
+        path = path[2:]
+    if path.endswith("/"):
+        path = path[:len(path) - 1]
+    return path
+
+
+def listed_kind(mode: str) -> ListedKind:
+    """The kind the first letter of a verbose listing's mode names."""
+    if mode == "-":
+        return ListedKind.File
+    if mode == "d":
+        return ListedKind.Folder
+    if mode == "h":
+        return ListedKind.HardLink
+    if mode == "l":
+        return ListedKind.SymbolicLink
+    return ListedKind.Other
+
+
+def listing_lines(text: str) -> list[str]:
+    """The nonempty lines of a listing."""
+    return [line for line in text.split("\n") if line != ""]
+
+
+pub def verify_written(root: Path, paths: list[str]) -> Result[None, str]:
+    """
+    Require that the files below `root`, by the spelling the folder stores, are exactly `paths`: one walk of the
+    written folders, reading no file. A host that folded two admitted names into one leaves a path missing.
+    """
+    mut found: list[str] = []
+    written_files(root, "", found)?
+    mut written: Dict[str, bool] = {}
+    for path in found:
+        written[path] = true
+    for path in paths:
+        if path not in written:
+            return Err(f"`{path}` is missing after writing: a host took its name for another entry's")
+    if len(found) != len(paths):
+        return Err(f"{root.0} holds {len(found)} files after writing, but {len(paths)} entries were written")
+    return Ok(None)
+
+
+def written_files(folder: Path, prefix: str, mut found: BorrowedMut[list[str]]) -> Result[None, str]:
+    """Collect the files below `folder` as paths that start with `prefix`, spelled as the folder stores them."""
+    for entry in io_result(folder.iterdir())?:
+        path = prefix + entry.name()
+        if entry.is_dir() and not entry.is_symlink():
+            written_files(entry, path + "/", found)?
+        else:
+            found.append(path)
+    return Ok(None)

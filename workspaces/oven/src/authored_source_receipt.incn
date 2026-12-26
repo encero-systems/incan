@@ -8,6 +8,7 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
 from loaf.publication import publish_binary
+from pub::incan_platform.path_components import place_below
 
 const SELECTOR: bytes = b"libsrc\x00"
 const FILES: bytes = b"files_"
@@ -16,12 +17,11 @@ const MODEL: str = "compiler.library.authored-source-inputs/1"
 
 pub def publish_authored_inputs(path: Path, root: Path, sources: Dict[str, str]) -> Result[JsonValue, str]:
     """Publish the selected path and digest pairs and return their private compiler request reference."""
-    prefix = root.0 + "/"
     mut inputs: list[Value] = []
     for file in sorted(list(sources.keys())):
-        if not file.startswith(prefix):
-            return Err(f"authored source is outside the declaring Loaf: {file}")
-        relative = file[len(prefix):]
+        relative = match place_below(file, root.0):
+            Some(place) => place
+            None => return Err(f"authored source is outside the declaring Loaf: {file}")
         digest = unhexlify(sources[file]).map_err((error) => f"invalid authored source digest for {relative}: {error}")?
         if len(digest) != 32:
             return Err(f"invalid authored source digest width for {relative}")

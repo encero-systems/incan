@@ -16,12 +16,20 @@ pub model RegistryScreen:
 
 pub def screen_registry(
     offers: list[RegistryOffer], closure: JsonValue, alternatives: Dict[str, list[RegistryRequest]], target: str,
+    linked: set[str],
 ) -> Result[RegistryScreen, str]:
     """
     Admit existing graphs with no linked version choice and leave any other graph to ordinary source resolution.
 
     1. Index installed entries and follow their exact reverse edges from every declaration with alternatives.
     2. Compare authored version and feature demands with the unaffected compiled roots.
+    3. Qualify one covering entry per offer, profile and domain: a host build (one a procedural macro or build script
+       links) and a target build are different products, and a consumer asks for each in its own domain. Within each,
+       one the generation's installed builds link (`linked`) first, then the fewest features, then the entry's name.
+       Entries that only repeat it stay unqualified, so a generation qualifies the same one again and a consumer never
+       meets two for one demand. A consumer that links an installed build and asks for one of its crates itself meets
+       the entry that build links. The closure's earlier modes count for nothing here: an entry an earlier screen
+       preferred is withdrawn when another is chosen.
     """
     units = required_items(closure, "units")?
     mut by_entry: Dict[str, JsonValue] = {}
@@ -38,7 +46,7 @@ pub def screen_registry(
     mut demands: list[RegistryOffer] = []
     for offer in offers:
         coordinate = offer.request.loaf + "@" + offer.version
-        mut covered = false
+        mut chosen: Dict[str, Covering] = {}
         for identity in by_package.get(coordinate, []):
             unit = by_entry[identity]
             compiled_for = optional_string(unit, "target")?
@@ -46,11 +54,31 @@ pub def screen_registry(
                 continue
             features = [json_result(item.expect_str())? for item in required_items(unit, "features")?]
             if offer.request.features_covered_by(features, offer.defines_default):
-                entries[identity] = set(["lowest", "newest"])
-                covered = true
-        if not covered:
+                candidate = Covering(identity=identity, linked=identity in linked, features=len(features))
+                product = optional_string(unit, "profile")? + "/" + optional_string(unit, "domain")?
+                if product not in chosen or candidate.precedes(chosen[product]):
+                    chosen[product] = candidate
+        for product in chosen.keys():
+            entries[chosen[product].identity] = set(["lowest", "newest"])
+        if len(chosen) == 0:
             demands.append(offer)
     return Ok(RegistryScreen(entries=entries, demands=demands))
+
+
+model Covering:
+    """One compiled entry that covers an offer, with what orders it among the others."""
+
+    identity: str
+    linked: bool
+    features: int
+
+    def precedes(self, other: Covering) -> bool:
+        """Linked first, then fewer features, then by name."""
+        if self.linked != other.linked:
+            return self.linked
+        if self.features != other.features:
+            return self.features < other.features
+        return self.identity < other.identity
 
 
 def graphs_with_alternatives(

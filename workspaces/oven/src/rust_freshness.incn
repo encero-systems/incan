@@ -6,6 +6,7 @@ pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
 pub from macro_policy import RELAXED_MACRO_REFUSAL
 from std.fs import Path
+from pub::incan_platform.path_places import is_absolute_path, joined_place
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
 from observation import Ledger, PassReads, file_metadata, load_ledger, note_variable, observe, skipped_directory
@@ -20,7 +21,7 @@ from compiler_observations import CompilerObservations, captured_compiler_inputs
 from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
-from pub::incan_platform.path_components import path_below, path_within
+from pub::incan_platform.path_components import path_below, path_within, place_below, same_place
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
@@ -172,24 +173,23 @@ def located_source_paths(
         return Ok(paths)
     origins = source_origins(dependencies)?
     if len(origins) == 0:
-        if len(arguments) > 0 and arguments[0].startswith(project.0 + "/"):
+        if len(arguments) > 0 and path_below(arguments[0], project.0):
             return Err("unit identity refused: relocated dependency evidence has no source provenance")
         return Ok(paths)
-    if origins[0] == project.0:
+    if same_place(origins[0], project.0):
         return Ok(paths)
-    prefix = origins[0] + "/"
     mut selected: list[str] = []
     for path in paths:
-        if not path.startswith(prefix):
-            return Err("unit identity refused: relocated external source has no logical mapping")
-        selected.append(project.joinpath(path[len(prefix):]).0)
+        match place_below(path, origins[0]):
+            Some(place) => selected.append(joined_place(project.0, place))
+            None => return Err("unit identity refused: relocated external source has no logical mapping")
     return Ok(selected)
 
 
 def relative_dependencies(paths: list[str]) -> bool:
     """Whether every dependency is already named from its source project, as transported dep-info requires."""
     for path in paths:
-        if path.startswith("/"):
+        if is_absolute_path(path):
             return false
     return true
 
@@ -554,18 +554,21 @@ pub def relocate_dependencies(dependencies: Path, project: Path) -> Result[None,
 
 pub def dependency_location(project: Path, path: str) -> Path:
     """Where a recorded dependency is read: a relative name lies in the project that is being built."""
-    if path.startswith("/"):
+    if is_absolute_path(path):
         return Path(path)
     return project.joinpath(path)
 
 
 def project_prefixes(project: Path) -> list[str]:
-    """The spellings of a project directory a dependency path can start with, as given and as resolved."""
-    mut prefixes = [project.0 + "/"]
+    """
+    The spellings of a project directory a dependency path can start with, as given and as resolved, each ending in
+    the host's separator as a dependency rule spells a file below it.
+    """
+    mut prefixes = [project.joinpath("").0]
     match project.resolve():
         Ok(canonical) =>
-            if canonical.0 + "/" not in prefixes:
-                prefixes.append(canonical.0 + "/")
+            if canonical.joinpath("").0 not in prefixes:
+                prefixes.append(canonical.joinpath("").0)
         # A project that does not resolve has only the spelling it was given.
         Err(_) => pass
     return prefixes
@@ -593,7 +596,7 @@ def dependency_target(target: str, prefixes: list[str]) -> str:
         escaped = prefix.replace(" ", "\\ ")
         if target.startswith(escaped):
             return target[len(escaped):]
-    if target.startswith("/"):
+    if is_absolute_path(target):
         return Path(target).name()
     return target
 
@@ -603,8 +606,10 @@ def observed_environment_value(name: str, value: str, project: Path) -> Result[l
     Refuse an embedded physical location rather than give location-dependent programs equal identities; a location
     inside the unit's source root is the same location wherever the root is.
     """
-    if value == project.0 or value.startswith(project.0 + "/"):
-        return Ok(["source-root", value[len(project.0):]])
+    if let Some(place) = place_below(value, project.0):
+        return Ok(["source-root", "/" + place])
+    if same_place(value, project.0):
+        return Ok(["source-root", ""])
     if value.startswith("/") or value.startswith("\\\\") or (len(value) > 2 and value[1:3] in [":/", ":\\"]):
         return Err(f"unit identity refused: Rust observes location-bearing environment {name}")
     return Ok(["set", value])

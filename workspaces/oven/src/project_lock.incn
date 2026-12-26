@@ -1,6 +1,7 @@
 """Resolve, compare and atomically publish the one oven.lock owned by a root project."""
 
 from std.fs import Path
+from pub::incan_platform.path_places import relative_place
 from project_files import admitted_lock_file
 from std.json import JsonValue
 from c_interop import parse_c_targets
@@ -441,6 +442,7 @@ def reconcile(
         facets,
         toolchain.native_closures,
         support_producers(facets, toolchain, reader)?,
+        reader,
     )?
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
@@ -642,7 +644,7 @@ def resolved_lock(
                         entry.checksum = pin.digest
                     if let Some(overlay) = placement:
                         selected = overlay.original_path(selected)
-                    entry.path = relative_path(original, selected)
+                    entry.path = relative_path(original, selected)?
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:
@@ -855,17 +857,9 @@ def dependency_key(unit: RegistryUnit) -> str:
     return unit.loaf.split("/")[-1].replace("-", "_")
 
 
-pub def relative_path(root: Path, selected: Path) -> str:
+pub def relative_path(root: Path, selected: Path) -> Result[str, str]:
     """Spell a local Loaf relative to the lock directory without retaining an absolute checkout path."""
-    base = root.0.split("/")
-    target = selected.0.split("/")
-    mut common = 0
-    while common < len(base) and common < len(target) and base[common] == target[common]:
-        common += 1
-    parts = [".." for _ in range(len(base) - common)] + target[common:]
-    if len(parts) == 0:
-        return "."
-    return "/".join(parts)
+    return relative_place(root.0, selected.0).map_err((reason) => f"cannot lock the local Loaf: {reason}")
 
 
 def root_loaf(lock: OvenLock) -> Result[LockLoaf, str]:

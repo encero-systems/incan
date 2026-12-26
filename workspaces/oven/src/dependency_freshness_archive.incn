@@ -40,7 +40,8 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
             Ok(_) =>
                 assert false, f"unsafe archive member was admitted: {member}"
             Err(reason) =>
-                assert reason == f"unsafe toolchain archive member: {member}", reason
+                # The refusal names the member, then why it is refused.
+                assert reason.startswith(f"unsafe toolchain archive member: {member}: "), reason
     # 2. The deliberate name mismatch proves an allowed member was unpacked and reached manifest verification.
     root = scratch.joinpath("archive-members")
     write(root.joinpath("c/sysroot/include/payload"), "nested C sysroot")?

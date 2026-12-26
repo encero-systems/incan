@@ -1,0 +1,105 @@
+"""The one admission of the names an archive or a source tree unpacks to, and the kinds of a `tar` listing."""
+
+from loaf.archive_entries import ArchiveNames, ListedKind, tar_listing
+from loaf.path_components import folded_name, names_short_form, portable_path_problem
+
+
+def refused(names: list[str], folders: list[bool], wanted: str) -> Result[None, str]:
+    """Admit `names` in order and require that the last one is refused with `wanted` in its reason."""
+    mut admitted = ArchiveNames()
+    for index in range(len(names) - 1):
+        admitted.admit(names[index], folders[index])?
+    last = len(names) - 1
+    match admitted.admit(names[last], folders[last]):
+        Ok(_) => return Err(f"{names} were admitted together")
+        Err(reason) =>
+            assert wanted in reason, reason
+            assert names[last] in reason, reason
+    return Ok(None)
+
+
+pub def test_two_entries_that_are_one_name_where_case_folds_are_refused_at_every_level() -> Result[None, str]:
+    """
+    1. Whole paths, and the folders above them, that differ only in letter case: `Lib/a` and `lib/b` would merge.
+    2. Non-ASCII letters fold as hosts fold them: `Ä` and `ä`, `ſ` and `s`, final `ς` and `σ`.
+    3. The refusal names both entries.
+    """
+    refused(["Read.txt", "read.TXT"], [false, false], "`Read.txt`")?
+    refused(["Lib/a", "lib/b"], [false, false], "`Lib`")?
+    refused(["src", "SRC/x"], [true, false], "letter case folds")?
+    refused(["Ärger/x", "ärger/y"], [false, false], "`Ärger`")?
+    refused(["ſtraße", "straße"], [false, false], "letter case folds")?
+    refused(["λόγος", "λόγοσ"], [false, false], "letter case folds")?
+    return Ok(None)
+
+
+pub def test_a_repeated_entry_or_a_file_where_a_folder_is_are_refused() -> Result[None, str]:
+    """A second entry of one path, a file below a file, and a file at a folder's name would each replace another."""
+    refused(["a/b", "a/b"], [false, false], "two entries")?
+    refused(["a", "a/b"], [false, false], "as a file")?
+    refused(["a/b", "a"], [false, false], "places the folder")?
+    return Ok(None)
+
+
+pub def test_distinct_names_and_long_names_are_admitted() -> Result[None, str]:
+    """Different names, a folder listed before its members, non-ASCII names in composed form and long names pass."""
+    mut admitted = ArchiveNames()
+    mut long_name = ""
+    for _ in range(24):
+        long_name += "long-name-"
+    deep = "/".join(["folder" + str(index) for index in range(60)])
+    for path in ["src", "src/a.incn", "src/b.incn", "café/menu", "über", long_name, deep + "/" + long_name]:
+        admitted.admit(path, path == "src")?
+    admitted.admit("src", true)?
+    return Ok(None)
+
+
+pub def test_short_name_forms_and_decomposed_names_are_not_portable() -> Result[None, str]:
+    """
+    1. A component whose part before its first dot ends in `~` and digits has the form of a Windows short name.
+    2. A decomposed `é` (`e` and a combining accent) is not in composed form; macOS takes it for the composed one.
+    """
+    for component in ["LONGFI~1.TXT", "longfo~12", "a~1", "~1", "x~9.tar.gz"]:
+        assert names_short_form(component), component
+        assert portable_path_problem("dir/" + component).is_some(), component
+    for component in ["a~", "a~b1", "a.b~1", "x~1y", "tilde~"]:
+        assert not names_short_form(component), component
+    decomposed = "café"
+    match portable_path_problem(decomposed):
+        Some(problem) => assert "composed form" in problem, problem
+        None => return Err("a decomposed name was portable")
+    assert portable_path_problem("café").is_none()
+    refused(["café", decomposed], [false, false], "composed form")?
+    return Ok(None)
+
+
+pub def test_folding_is_at_least_what_ntfs_and_macos_fold() -> Result[None, str]:
+    """Letters that differ only in case fold to one spelling; different letters do not."""
+    assert folded_name("Read.TXT") == folded_name("read.txt")
+    assert folded_name("ſ") == folded_name("S")
+    assert folded_name("ς") == folded_name("Σ")
+    assert folded_name("ǅ") == folded_name("ǆ")
+    assert folded_name("a") != folded_name("b")
+    return Ok(None)
+
+
+pub def test_a_tar_listing_gives_each_name_its_kind() -> Result[None, str]:
+    """
+    1. The kind is the verbose line's first letter, whatever the locale printed after it.
+    2. Listings of different lengths, or a verbose line without its name, are refused.
+    """
+    names = "./\n./a\n./b\n./c\n./d\n"
+    verbose = (
+        "drwxr-xr-x  0 0 0 0 Jan  1  1970 ./\n"
+        + "-rw-r--r--  0 0 0 6 25 déc. 20:48 ./a\n"
+        + "hrw-r--r--  0 0 0 0 1970-01-01 00:00 ./b link to ./a\n"
+        + "lrwxr-xr-x  0 0 0 0 Jan  1  1970 ./c -> a\n"
+        + "crw-r--r--  0 0 0 0 Jan  1  1970 ./d\n"
+    )
+    listed = tar_listing(names, verbose)?
+    kinds = [entry.kind for entry in listed]
+    assert kinds == [ListedKind.Folder, ListedKind.File, ListedKind.HardLink, ListedKind.SymbolicLink, ListedKind.Other]
+    assert listed[2].name == "./b"
+    assert tar_listing("./a\n", "").is_err()
+    assert tar_listing("./a\n", "-rw-r--r--  0 0 0 6 Jan  1  1970 ./x\n").is_err()
+    return Ok(None)

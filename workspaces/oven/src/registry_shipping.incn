@@ -89,6 +89,7 @@ pub def enclosing_checkout(start: Path) -> Result[Option[Path], str]:
         if directory.joinpath(".git").exists():
             return Ok(Some(directory))
         parent = directory.parent()
-        if directory.0 == "/" or parent.0 == directory.0 or not parent.0.startswith("/"):
+        # A root (`/`, `C:\`, a share) has no parent folder: `parent()` gives `.` for it.
+        if parent.0 == directory.0 or parent.0 == "" or parent.0 == ".":
             return Ok(None)
         directory = parent

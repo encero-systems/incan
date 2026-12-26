@@ -28,6 +28,38 @@ pub model RegistryIndex:
             units.append(unit)
         return Ok(units)
 
+    pub def refuse_stale_pins(self) -> Result[None, str]:
+        """
+        Compare every pinned source archive with the line the staged, authenticated index issues for its crate,
+        version and revision, reading only, before any compiled supply is reused or any archive is fetched. A pin
+        the index does not carry, or whose archive differs from the issued one, is refused by name, every such pin
+        at once; a stale pin is then refused on every host, not only where a missing closure reaches a fetch.
+        """
+        mut stale: list[str] = []
+        packages = json_result(self.archives.expect_object())?
+        for loaf in sorted(packages.keys()):
+            mut issued: Dict[str, str] = {}
+            for line in read(self.root.joinpath(f"index/{loaf}"))?.split("\n"):
+                if line == "":
+                    continue
+                row = json_result(JsonValue.parse(line))?
+                adopted = json_result(row.require("adopted"))?
+                revision = json_result(adopted.require("revision").and_then((value) => value.expect_int()))?
+                issued[f"{manifest_string(row, "vers")?}/{revision}"] = manifest_string(row, "cksum")?
+            versions = json_result(packages[loaf].expect_object())?
+            for version in sorted(versions.keys()):
+                pin = versions[version]
+                key = f"{version}/{manifest_string(pin, "revision")?}"
+                checksum = manifest_string(pin, "checksum")?
+                match issued.get(key):
+                    None => stale.append(f"{loaf} {version} revision {manifest_string(pin, "revision")?}: not issued")
+                    Some(found) =>
+                        if found != checksum:
+                            stale.append(f"{loaf} {version}: pinned {checksum}, issued {found}")
+        if len(stale) > 0:
+            return Err("registry pins differ from the issued index:\n  " + "\n  ".join(stale))
+        return Ok(None)
+
 
 model RegistryIndexRow:
     """One exact pinned version from the verified staged package file."""

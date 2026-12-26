@@ -174,7 +174,7 @@ def carrier_lock(
             # A path dependency of the root keeps its location relative to the root, as an ordinary lock records it.
             entries.append(LockLoaf(
                 name=facet.package, version=facet.version, origin="path",
-                path=relative_path(root, Path(facet.project)), dependencies=edges, features=features,
+                path=relative_path(root, Path(facet.project))?, dependencies=edges, features=features,
             ))
     match root_entry:
         None => return Err(f"{root.0}: the target source lock has no root")

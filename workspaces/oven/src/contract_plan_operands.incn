@@ -3,6 +3,7 @@
 from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
+from pub::incan_platform.path_components import place_below
 from std.json import JsonValue
 from build_report import parse_report
 from command_help import UNIT_VALUE_OPTIONS, command_help
@@ -198,14 +199,13 @@ def test_operands(options: Options, runner: RunnerOptions, output: Path) -> Resu
     """Compare every selected test module and the batch units the test runner derives from their metadata."""
     path = io_result(Path(options.path).absolute())?
     root, sources = test_inputs(path)?
-    prefix = match root.0.endswith("/"):
-        true => root.0
-        false => root.0 + "/"
     mut rows: list[JsonValue] = []
     mut found: list[list[TestCase]] = []
     for index in range(len(sources)):
         source = sources[index]
-        relative = source.0[len(prefix):]
+        relative = match place_below(source.0, root.0):
+            Some(place) => place
+            None => return Err(f"{source.0}: the test module is not below {root.0}")
         if not may_select(runner, source, relative)?:
             found.append([])
             continue

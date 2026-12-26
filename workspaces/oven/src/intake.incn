@@ -495,7 +495,7 @@ def require_disjoint_sources(root: Path, snapshot: ManifestSnapshot) -> Result[N
             rust_path = root.joinpath(native).resolve().map_err(
                 (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
             )?.0
-            if incan_path == rust_path or incan_path.startswith(rust_path + "/") or rust_path.startswith(incan_path + "/"):
+            if path_within(incan_path, rust_path) or path_within(rust_path, incan_path):
                 return Err(refusal(
                     manifest, field, IntakeErrorKind.Invalid, "the Incan and Rust source roots overlap",
                 ).with_source(snapshot.evidence.source))

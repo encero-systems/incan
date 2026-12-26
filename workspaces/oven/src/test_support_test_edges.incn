@@ -1,0 +1,119 @@
+"""
+A support-built Loaf's test activation keeps its producer's registry entries for the edges that producer linked, and
+selects the edges only its test environment declares with the rest of the closure.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text, make_directory, write
+from home_paths import qualify_generation
+from intake import ManifestReader
+from loaf_local_graph import LocalFacet
+from native_closure_input import NativeClosureInput
+from observation import file_digest
+from registry_units import RegistrySelection, RegistryUnit, RegistryUnits
+from rust_activation import ActivationPurpose, DependencyDomain
+from rust_registry import installed_source_registry, resolve_registry
+from scratch import scratch_directory
+
+
+pub def test_a_test_only_edge_of_a_support_built_facet_is_selected_beside_its_producer_entries() -> Result[None, str]:
+    """
+    1. The installed producer of a procedural macro recorded serde; its test environment also declares axum, which the
+       producer never linked.
+    2. The test activation binds serde to the producer's entry and selects axum, as the Loaf's Rust tests link it.
+    3. An edge the producer's own declaration names but its record lacks still refuses in the test activation.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    return qualify_generation(home, home, check_test_only_edge)
+
+
+def check_test_only_edge(home: Path, root: Path) -> Result[None, str]:
+    """Two serde entries satisfy the request; the producer's record decides serde, ordinary selection decides axum."""
+    # 1. The producer recorded the wider serde; the test-only axum has one entry in the registry.
+    mut installed = registry_product(home.joinpath("installed"), "serde", "e", "installed payload")?
+    installed.features = ["alloc", "derive"]
+    mut other = registry_product(home.joinpath("other"), "serde", "f", "other payload")?
+    other.features = ["derive"]
+    mut axum = registry_product(home.joinpath("axum"), "axum", "a", "axum payload")?
+    axum.version = "0.8.4"
+    producer = root.joinpath("support/macros")
+    make_directory(producer)?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + installed.artifact)])
+    write(producer.joinpath("native.json"), json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    make_directory(root.joinpath("stdlib"))?
+    available = RegistryUnits(units=[installed.clone(), other.clone(), axum.clone()], search=[])
+
+    # 2. The test activation of the Loaf that declares axum for its tests alone.
+    tested = macro_facet(root.joinpath("macros"), "[envs.test.dependencies]")?
+    reader = ManifestReader()
+    bound = installed_source_registry(available, [tested], NativeClosureInput(), {tested.key(): producer}, reader)?
+    selected = resolve_registry(bound, [tested], "debug")?
+    serde = RegistrySelection(loaf="crates-io/serde", requirement="1", features=["derive"], default_features=false)
+    assert selected.artifact_for(serde, "target")? == installed.artifact, "the test build left its producer's serde"
+    web = RegistrySelection(loaf="crates-io/axum", requirement="0.8", features=[], default_features=true)
+    assert selected.artifact_for(web, "target")? == axum.artifact, "the test build did not select its test-only axum"
+
+    # 3. Declared for production, axum is an edge the producer must have recorded.
+    declared = macro_facet(root.joinpath("declared"), "[dependencies]")?
+    match installed_source_registry(available, [declared], NativeClosureInput(), {declared.key(): producer}, reader):
+        Ok(_) => return Err("a production edge the producer did not record was bound")
+        Err(reason) => assert "expected one installed registry binding for `axum`" in reason, reason
+    return Ok(None)
+
+
+def macro_facet(project: Path, axum_table: str) -> Result[LocalFacet, str]:
+    """The test activation of a Loaf with production serde and axum declared under `axum_table`."""
+    serde = (
+        "serde = { loaf = \"crates-io/serde\", version = \"1\", features = [\"derive\"], default-features = false }\n"
+    )
+    mut manifest = "[project]\nname = \"macros\"\nversion = \"0.1.0\"\n\n[dependencies]\n" + serde
+    if axum_table != "[dependencies]":
+        manifest = manifest + "\n" + axum_table + "\n"
+    manifest = manifest + "axum = { loaf = \"crates-io/axum\", version = \"0.8\" }\n"
+    make_directory(project)?
+    write(project.joinpath("loaf.toml"), manifest)?
+    return Ok(
+        LocalFacet(
+            project=project.0, package="macros", domain=DependencyDomain.Target, features=[], local=[],
+            registry=[
+                declaration("crates-io/serde", "1", ["derive"], false),
+                declaration("crates-io/axum", "0.8", [], true),
+            ],
+            registry_aliases=["serde", "axum"], purpose=ActivationPurpose.Test,
+        ),
+    )
+
+
+def declaration(loaf: str, requirement: str, features: list[str], defaults: bool) -> JsonValue:
+    """One registry edge as the resolver's root request."""
+    return JsonValue.object(
+        {
+            "loaf": JsonValue.string(loaf),
+            "req": JsonValue.string(requirement),
+            "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
+            "default-features": JsonValue.bool(defaults),
+        },
+    )
+
+
+def registry_product(catalog: Path, name: str, digit: str, payload: str) -> Result[RegistryUnit, str]:
+    """Publish a tiny debug registry artifact and the transport record that owns its entry and digest."""
+    entry = "sha256:" + "".join([digit for _ in range(64)])
+    relative = f"entries/sha256-{entry[7:]}/artifacts/lib{name}.rlib"
+    artifact = catalog.joinpath(relative)
+    make_directory(artifact.parent())?
+    write(artifact, payload)?
+    external = JsonValue.object(
+        {"path": JsonValue.string(relative), "payload_digest": JsonValue.string(file_digest(artifact)?)},
+    )
+    receipt = JsonValue.object({"externs": JsonValue.object({entry: external})})
+    write(catalog.joinpath("closure.json"), json_text(receipt)?)?
+    return Ok(
+        RegistryUnit(
+            loaf=f"crates-io/{name}", version="1.0.0", domain="target", directory=artifact.parent().0, entry=entry,
+            dependencies=[], features=[], profile="debug", artifact=artifact.0,
+        ),
+    )

@@ -8,7 +8,7 @@ from std.environ import get_optional
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
-from pub::incan_platform.path_components import names_no_entry, path_below
+from pub::incan_platform.path_components import names_no_entry, path_below, place_below
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store.view_layers import layer_name
 from bakery import bakery
@@ -238,11 +238,12 @@ def document_siblings(
     mut siblings: Dict[str, str] = {}
     if request.build or request.documents_generation.is_none():
         return Ok(siblings)
-    prefix = program.0 + "/"
     for path in documents.sources.keys():
-        if not path.startswith(prefix) or path == absolute.0:
+        if path == absolute.0:
             continue
-        relative = path[len(prefix):]
+        relative = match place_below(path, program.0):
+            Some(place) => place
+            None => continue
         if editable_sibling(path, relative)?:
             siblings[relative] = documents.sources[path]
     return Ok(siblings)

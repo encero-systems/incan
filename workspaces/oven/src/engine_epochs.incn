@@ -39,7 +39,7 @@ from unit_sources import SourceGraph, recorded_program_reach, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.path_components import names_current_directory
+from pub::incan_platform.path_components import names_current_directory, path_below
 
 
 pub model CapturedRequest:
@@ -397,7 +397,7 @@ pub def initial_program_epoch(
     # This source-only projection keeps the manifest and its other declared inputs. Outside probes keep the legacy
     # capture so the published epoch never claims an absence the admitted project scope cannot recheck.
     for path in graph.absent:
-        if not path.startswith(source_root + "/"):
+        if not path_below(path, source_root):
             return Ok(None)
     read_paths = set(graph.read)
     probed = set(graph.absent)

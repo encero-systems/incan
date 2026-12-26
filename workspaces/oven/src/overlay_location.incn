@@ -2,6 +2,8 @@
 
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.path_components import place_below, same_place
+from pub::incan_platform.path_places import is_absolute_path, joined_place, place_parts
 from home_paths import bakery
 
 pub const EDITOR_VIEW_PREFIX: str = "editor-"
@@ -17,22 +19,21 @@ pub model OverlayLocation:
 
     pub def original_path(self, path: Path) -> Path:
         """Return the original placement of a mirrored path."""
-        if path.0 == self.root.0:
+        if let Some(place) = place_below(path.0, self.root.0):
+            return Path(joined_place(self.original.0, place))
+        if same_place(path.0, self.root.0):
             return self.original
-        if path.0.startswith(self.root.0 + "/"):
-            return self.original.joinpath(path.0[len(self.root.0) + 1:])
         return path
 
     pub def mirrored_path(self, path: Path) -> Path:
         """Read an original dependency in the editor tree when that tree mirrors its directory."""
-        if path.0 == self.original.0:
-            return self.root
-        if path.0.startswith(self.original.0 + "/"):
-            relative = path.0[len(self.original.0) + 1:]
+        if let Some(relative) = place_below(path.0, self.original.0):
             for name in relative.split("/"):
                 if not mirrors_entry(name):
                     return path
-            return self.root.joinpath(relative)
+            return Path(joined_place(self.root.0, relative))
+        if same_place(path.0, self.original.0):
+            return self.root
         return path
 
 
@@ -53,14 +54,16 @@ pub def origin_record(root: Path) -> Path:
 
 pub def overlay_location(project: Path) -> Result[Option[OverlayLocation], str]:
     """Read placement only for a project in this Bakery's editor trees."""
-    if f"/{EDITOR_DIRECTORY}/{EDITOR_VIEW_PREFIX}" not in project.0:
+    if EDITOR_DIRECTORY not in place_parts(project.0):
         return Ok(None)
-    prefix = editor_directory(bakery()?).0 + "/"
-    if not project.0.startswith(prefix + EDITOR_VIEW_PREFIX):
+    editors = editor_directory(bakery()?)
+    layer = match place_below(project.0, editors.0):
+        Some(place) => place.split("/")[0]
+        None => return Ok(None)
+    if not layer.startswith(EDITOR_VIEW_PREFIX):
         return Ok(None)
-    layer = project.0[len(prefix):].split("/")[0]
-    root = Path(prefix + layer)
+    root = editors.joinpath(layer)
     original = io_result(origin_record(root).read_text("utf-8", "strict"))?
-    if not original.startswith("/") or original == root.0:
+    if not is_absolute_path(original) or same_place(original, root.0):
         return Err(f"invalid project origin for {root.0}: {original}")
     return Ok(Some(OverlayLocation(root=root, original=Path(original))))

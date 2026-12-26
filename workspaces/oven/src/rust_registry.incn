@@ -41,9 +41,11 @@ from unit_freshness import compiler_fingerprint
 from unit_freshness import record
 from unit_publication import import_payload
 from registry_units import sole_library as registry_artifact
+from rust_test_edges import production_facet
 from frozen_inputs import REGISTRY_COMPLETION
 from error_text import json_result
 from target_link import foreign_host_units
+from target_selection import build_host, selected_target
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, RegistryOffer, read_offer
 from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
 
@@ -205,12 +207,17 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
 
 
 pub def project_registry(
-    registry: RegistryUnits,
+    available: RegistryUnits,
     project: str,
     reader: ManifestReader,
     use_project_lock: bool = true,
 ) -> Result[RegistryUnits, str]:
-    """Apply the root project's validated oven.lock as the exact producer constraint for registry selection."""
+    """
+    Apply the root project's validated oven.lock as the exact producer constraint for registry selection. Every read
+    of a closure passes here, so this is where a target-domain unit compiled for another target than the selected one
+    leaves the registry (`RegistryUnits.for_target`): no selection, lock or release reuse can bind it.
+    """
+    registry = available.for_target(selected_target(), build_host())
     if not use_project_lock or project == "" or not Path(project).joinpath("loaf.toml").is_file():
         return Ok(registry)
     path = lock_path(Path(project))
@@ -302,6 +309,7 @@ def registry_unit(item: JsonValue, entries: str, closure_directory: Path) -> Res
             source_digest=registry_text(item, "checksum")?,
             source_revision=registry_text(item, "revision")?,
             resolved_modes=registry_modes(item)?,
+            target=registry_text(item, "target")?,
         ),
     )
 
@@ -369,9 +377,10 @@ pub def selected_source_registry(
     profile: str,
     readings: NativeClosureInput,
     producers: Dict[str, Path],
+    reader: ManifestReader,
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the installed generation."""
-    return selected_registry(installed_source_registry(registry, facets, readings, producers)?, facets, profile)
+    return selected_registry(installed_source_registry(registry, facets, readings, producers, reader)?, facets, profile)
 
 
 pub def installed_source_registry(
@@ -379,15 +388,17 @@ pub def installed_source_registry(
     facets: list[LocalFacet],
     readings: NativeClosureInput,
     producers: Dict[str, Path],
+    reader: ManifestReader,
 ) -> Result[RegistryUnits, str]:
     """
     `registry` with the installed generation's registry edges bound. A facet the native support generation built
     (`producers`, by facet key) and a standard Loaf's facet take the entries their installed build recorded, so a
-    consumer never selects their crates again; the project's own selection decides the rest.
+    consumer never selects their crates again; the project's own selection decides the rest, a test activation's
+    test-only edges among it.
     """
     mut source_registry = registry.clone()
-    bind_support_registry_facets(source_registry, facets, producers, readings)?
-    bind_installed_standard_registry(source_registry, facets, readings)?
+    bind_support_registry_facets(source_registry, facets, producers, readings, reader)?
+    bind_installed_standard_registry(source_registry, facets, readings, reader)?
     return Ok(source_registry)
 
 
@@ -395,9 +406,10 @@ pub def bind_installed_standard_registry(
     mut registry: BorrowedMut[RegistryUnits],
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
+    reader: ManifestReader,
 ) -> Result[None, str]:
     """Keep every reached standard producer's installed registry bindings, regardless of the consumer root."""
-    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings)
+    return bind_standard_registry_facets(registry, physical_standard_library()?, facets, readings, reader)
 
 
 pub def bind_standard_registry_facets(
@@ -405,6 +417,7 @@ pub def bind_standard_registry_facets(
     stdlib: Path,
     facets: Borrowed[list[LocalFacet]],
     readings: NativeClosureInput,
+    reader: ManifestReader,
 ) -> Result[None, str]:
     """
     Keep the installed producer's exact registry edges when rebuilding a standard source Loaf. Facets name their
@@ -430,7 +443,7 @@ pub def bind_standard_registry_facets(
         closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
         if not closure.is_file():
             continue
-        bind_recorded_aliases(registry, bindings, facet, closure, readings, anchors)?
+        bind_recorded_aliases(registry, bindings, production_facet(facet, reader)?, closure, readings, anchors)?
     return Ok(None)
 
 
@@ -439,6 +452,7 @@ pub def bind_support_registry_facets(
     facets: Borrowed[list[LocalFacet]],
     producers: Dict[str, Path],
     readings: NativeClosureInput,
+    reader: ManifestReader,
 ) -> Result[None, str]:
     """
     Keep the native support generation's exact registry edges for the facets it built. `producers` maps a facet's
@@ -457,7 +471,7 @@ pub def bind_support_registry_facets(
         closure = producers[facet.key()].joinpath("native.json")
         if not closure.is_file():
             return Err(f"installed native support producer has no native closure: {closure.0}")
-        bind_recorded_aliases(registry, bindings, facet, closure, readings, anchors)?
+        bind_recorded_aliases(registry, bindings, production_facet(facet, reader)?, closure, readings, anchors)?
     return Ok(None)
 
 
@@ -469,7 +483,10 @@ def bind_recorded_aliases(
     readings: NativeClosureInput,
     anchors: NativeAnchors,
 ) -> Result[None, str]:
-    """Bind each declared registry alias of `facet` to the exact catalog entry its producer's `closure` recorded."""
+    """Bind each declared registry alias of `facet` to the exact catalog entry its producer's `closure` recorded. A test
+    activation passes its production facet: the producer never linked the edges only the test environment declares,
+    so those are selected with the rest of the closure.
+    """
     directory = closure.parent()
     externs = native_bindings(closure, readings)?
     for index in range(len(facet.registry)):
