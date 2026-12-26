@@ -47,9 +47,9 @@ pub def loaf_build_dir(root_project: str, package: str) -> Path:
     return Path(root_project).joinpath("target").joinpath("incan").joinpath("loaves").joinpath(package)
 
 
-pub def unit_ledger(project_root: str, name: str) -> Path:
-    """The ledger of one unit's inputs, in the target directory of the project that builds it."""
-    return Path(project_root).joinpath("target").joinpath("incan").joinpath("observations").joinpath(f"{name}.crumb")
+pub def unit_ledger(directory: Path, name: str) -> Path:
+    """The ledger of one unit's inputs under its selected build-state directory, never inferred from its sources."""
+    return directory.joinpath("observations").joinpath(f"{name}.crumb")
 
 
 pub def configured_stdlib() -> Option[str]:

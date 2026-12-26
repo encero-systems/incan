@@ -77,7 +77,7 @@ pub model CheckPages:
 pub def check_page_directory(store: Path, view: str, unit: UnitDescription) -> Path:
     """One directory per store, view and program, so two engines or two views never share a selection."""
     name = hexlify(sha256.digest(f"{store.0}\n{view}".encode("utf-8")))[:24]
-    return Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("check-pages").joinpath(name)
+    return unit.build_directory().joinpath("check-pages").joinpath(name)
 
 
 pub def keep_check_pages(

@@ -202,7 +202,7 @@ def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[
     2. Otherwise ask the compiler for the records of the description it reads.
     3. Retain them only while the unit's inputs are still those the compiler read.
     """
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
+    directory = unit.build_directory().joinpath("units")
     retained = directory.joinpath(f"{unit.package}.imports.crumb")
     # 1. A unit whose identity is refused is never answered from a record.
     identity = imports_identity(unit, toolchain)?

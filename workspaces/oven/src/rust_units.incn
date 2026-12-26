@@ -1214,6 +1214,7 @@ def compile_incan_library(
                 provider_counts,
                 request.preparation,
                 caller_names,
+                root.0,
             )?
         None => return Err(f"no Incan unit compiler was supplied for {declared.package}")
     if completed.code != 0:

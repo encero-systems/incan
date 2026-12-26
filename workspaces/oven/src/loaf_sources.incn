@@ -39,19 +39,21 @@ pub def unit_source_files(
     project_root: str,
     declared: list[str],
     mut ledger: Ledger,
+    entry_neighbors: bool = true,
 ) -> Result[list[str], str]:
     """
     The source files and metadata inputs one unit's compilation reads; manifest facts already reach its invocation.
 
     Modules resolve from the source root and from the entry's own directory, so an entry outside the source root (a
     test beside `src`) brings its directory with it; an entry in the project root brings only its own siblings.
-    `declared` names the unit's contract model bundles and C headers, project-relative.
+    `declared` names the unit's contract model bundles and C headers, project-relative. Generated adapters select only
+    their explicit entry and authored roots with `entry_neighbors=false`, excluding neighboring build outputs.
     """
     root = Path(project_root)
     mut paths = [source]
     paths = paths + ledger.sources(Path(source_root), true)?
     entry_directory = Path(source).parent()
-    if not path_below(source, source_root):
+    if entry_neighbors and not path_below(source, source_root):
         paths = paths + ledger.sources(entry_directory, entry_directory.0 != project_root)?
     for extra in declared:
         paths.append(root.joinpath(extra).0)

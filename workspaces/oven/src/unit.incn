@@ -106,6 +106,9 @@ pub model UnitDescription:
     pub source: str
     pub project_root: str
     pub source_root: str
+    # Request-local build state belongs to the selected consumer output, never to a dependency's source directory.
+    # Without a separate consumer, the project's existing target/incan layout owns it. This is not a compiler input.
+    pub build_output: Option[str] = None
     # Present only when the requesting comparison needs a typed reason for a prerequisite refusal.
     pub preparation: Option[PreparationEvidence] = None
     # Request-only readings are derived from capture and never enter the portable unit description.
@@ -227,6 +230,12 @@ pub model UnitDescription:
     pub manifests: ManifestReader = ManifestReader()
     # Preparation retains the selected compiler generation; it is never serialized as a compiler input field.
     pub selected_toolchain: Option[Toolchain] = None
+
+    pub def build_directory(self) -> Path:
+        """The owner of mutable build state, independent of the source provenance in the compiler description."""
+        if let Some(directory) = self.build_output:
+            return Path(directory)
+        return Path(self.project_root).joinpath("target").joinpath("incan")
 
     pub def publication_profile(self) -> Option[str]:
         """The output contract an ordinary library publishes, or `None` where the stored field is empty."""

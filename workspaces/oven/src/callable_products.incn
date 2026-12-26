@@ -9,7 +9,7 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from pub::internal_models.unit_document import encode_unit_document
-from home import loaf_build_dir, unit_ledger
+from home import unit_ledger
 from json_fields import array_value, required_items, required_text, string_value
 from graph_queries import text
 from loaf_local_graph import unique
@@ -71,7 +71,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
         refused.checked_product_refusal = Some(reason)
         return Ok(refused)
     # 2. Profile flags never enter checked-source equivalence, but every semantic input does.
-    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-source"), raw_only=true)
+    mut ledger = load_ledger(unit_ledger(unit.build_directory(), "checked-source"), raw_only=true)
     identities = ArtifactIdentities()
     locations = resolved_loaves(unit)?
     anchors = native_anchors()?
@@ -128,7 +128,7 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     selected.checked_interfaces = Some(Rc.new(interfaces.selected))
     selected.checked_product_refusal = None
     selected.checked_products = Some(
-        loaf_build_dir(unit.project_root, unit.package).joinpath(".products").joinpath(context).0,
+        unit.build_directory().joinpath("loaves").joinpath(unit.package).joinpath(".products").joinpath(context).0,
     )
     return Ok(selected)
 
@@ -598,7 +598,7 @@ def native_search_inputs(
     artifact a Bakery holds is named by its content, without its location or file generation; any other by its
     anchored spelling and its content.
     """
-    mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-native"), "")
+    mut ledger = load_ledger(unit_ledger(unit.build_directory(), "checked-native"), "")
     providers = [locations.physical(Path(loaf.dir))?.0 for loaf in unit.loaves]
     mut inputs: list[str] = []
     directories = unique([locations.physical(Path(path))?.0 for path in unit.search])

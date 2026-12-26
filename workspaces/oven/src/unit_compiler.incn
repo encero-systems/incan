@@ -274,6 +274,13 @@ def prepared_native_arguments(
         options.development,
         options.shared_store.clone(),
     )? + archive_arguments(unit.c_archives)
+    # Generated adapters retain their project-relative debug filenames when their physical output owner changes.
+    if unit.vocabulary:
+        if let Some(directory) = unit.build_output:
+            native.extend([
+                "--rustc-arg", "--remap-path-prefix",
+                "--rustc-arg", f"{directory}={source_prefix}/target/incan",
+            ])
     native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
@@ -548,7 +555,7 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
 
 pub def graph_body_output_path(unit: UnitDescription, key: Key) -> Path:
     """Name the typed executable sidecar using this unit's descriptor key."""
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
+    directory = unit.build_directory().joinpath("units")
     description = descriptor_path(directory, described_by(key))
     return Path(
         description.0 + PROJECT_SOURCE_MODULES_MARKER + executable_graph_output_marker()
@@ -670,7 +677,7 @@ pub def take_completed_plan_events(
 
 pub def plan_record_report_path(unit: UnitDescription, key: Key) -> Path:
     """Name the request-local lowering output consumed by proof counters and atomic Bakery publication."""
-    directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("units")
+    directory = unit.build_directory().joinpath("units")
     description = descriptor_path(directory, described_by(key))
     return Path(f"{description.0}.graph-plan-report")
 
@@ -708,10 +715,9 @@ def write_selected_unit(
     4. Otherwise publish the complete unit and its new witness atomically.
     """
     # 1. An explicit owner controls only where the description is stored.
-    mut root = Path(unit.project_root)
+    mut directory = unit.build_directory().joinpath("units")
     if let Some(selected) = owner:
-        root = selected
-    directory = root.joinpath("target").joinpath("incan").joinpath("units")
+        directory = selected.joinpath("target").joinpath("incan").joinpath("units")
     directory.mkdir(true, true).map_err((error) => f"{directory.0}: {error.message()}")?
     mut name = compiled.clone()
     if described != "":

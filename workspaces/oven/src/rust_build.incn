@@ -148,7 +148,7 @@ pub model RustBuild:
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
     pub incan_compiler: Option[
         Callable[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[Tuple[str, str]],
-         list[str], Toolchain, str, ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str]) ->
+         list[str], Toolchain, str, ManifestReader, bool, Option[bool], Option[PreparationEvidence], list[str], str) ->
          Result[PreparedUnitCompletion, str]]
     ] = None
     # A requested Records proof collects successful provider work in this preparation only.
