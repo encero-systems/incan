@@ -61,6 +61,9 @@ mod roster_programs;
 #[path = "active_plan_checked_lent_reads_tests.rs"]
 mod lent_reads;
 
+#[path = "active_plan_checked_test_helpers.rs"]
+mod test_helpers;
+
 #[path = "active_plan_checked_library_layouts.rs"]
 mod library_layouts;
 

@@ -226,7 +226,7 @@ pub(super) fn lower_restriction(
         .nominals()
         .get(table_position(owner))
         .ok_or("invalid Restriction model index")?;
-    if !is_runtime_model(&model.canonical, stdlib::RESTRICTION_TYPE_NAME) || model.fields.len() != 1 {
+    if !is_runtime_model(model, stdlib::RESTRICTION_TYPE_NAME) || model.fields.len() != 1 {
         return Err("Restriction has an invalid standard model layout".into());
     }
     let encoded = temporary(builder, PlanType::String, span);
@@ -247,14 +247,30 @@ pub(super) fn lower_restriction(
 }
 
 /// Match a standard runtime carrier through its checked declaring package.
-fn is_runtime_model(canonical: &incan_semantics_core::CanonicalSymbolId, name: &str) -> bool {
-    let std_package = stdlib::STDLIB_NAMESPACES
+///
+/// A unit outside the runtime Loaf sees the model as a declaration of that package. The runtime Loaf's own units,
+/// such as its tests, see it as one of their source modules; the package the unit was admitted as then names the
+/// declaring package. A model of the same name that any other package declares never matches.
+pub(crate) fn is_runtime_model(declaration: &incan_semantics_core::body_ir::NominalDeclaration, name: &str) -> bool {
+    let canonical = &declaration.canonical;
+    let Some(std_package) = stdlib::STDLIB_NAMESPACES
         .iter()
         .find(|module| module.name == stdlib::STDLIB_RUNTIME)
-        .and_then(|module| module.package);
+        .and_then(|module| module.package)
+    else {
+        return false;
+    };
+    let declaring_package = match &canonical.origin {
+        SymbolOrigin::Package { library, .. } => Some(library.as_str()),
+        SymbolOrigin::Module(_) => declaration
+            .record_package_identity
+            .as_ref()
+            .map(|package| package.scoped_name.as_str()),
+        _ => None,
+    };
     canonical.declaration_name == name
         && canonical.kind == SemanticSourceTargetKind::Model
-        && matches!(&canonical.origin, SymbolOrigin::Package { library, .. } if Some(library.as_str()) == std_package)
+        && declaring_package == Some(std_package)
 }
 
 /// Construct the standard denial model and inject it into the exact error carrier the checker admitted.
@@ -294,8 +310,7 @@ fn denial_model(builder: &Builder, error: &PlanType) -> Result<(PlanType, Vec<us
             .nominals()
             .get(table_position(*owner))
             .ok_or("invalid denial model index")?;
-        let canonical = &declaration.canonical;
-        if is_runtime_model(canonical, stdlib::CAPABILITY_DENIED_TYPE_NAME) {
+        if is_runtime_model(declaration, stdlib::CAPABILITY_DENIED_TYPE_NAME) {
             let fields = declaration
                 .fields
                 .iter()

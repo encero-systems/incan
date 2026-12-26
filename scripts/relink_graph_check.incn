@@ -1,0 +1,66 @@
+"""Compare a selected installation's primitives graph origins with its independently decoded records."""
+
+from std.fs import Path
+from std.json import JsonValue
+from rust::incan_loaf_names import artifact_stem
+from check_support import json_result, required_text
+from release_git import command_text
+from relink import absolute, manifest_text, read_manifest
+
+
+pub def check_primitives_graphs(toolchain: Path) -> Result[None, str]:
+    """
+    Check the installed primitives graphs outside the contained codegraph Loaf tests.
+
+    1. Select the installed reader and each existing primitives profile graph.
+    2. Compare its indexed origins with the origins collected from reference, call and import records.
+    """
+    # 1. An installation owns its graph paths; no unit-test grant needs to name a user's home.
+    driver = absolute(manifest_text(read_manifest(toolchain)?, "driver")?, toolchain.0)
+    stem = artifact_stem("std/primitives")
+    for profile in ["release", "debug"]:
+        graph = toolchain.joinpath(f"loaves/{stem}/{profile}/{stem}.incngraph")
+        if not graph.is_file():
+            continue
+        answer = command_text(driver, ["--read-codegraph-origins", "--report-incompatible", graph.0])?
+        indexed = json_result(JsonValue.parse(answer.strip()))?
+        # A graph written in an older layout belongs to that generation's reader.
+        if indexed.get("incompatible_version") is not None:
+            continue
+        origins = json_result(indexed.require("origins").and_then((value) => value.expect_array()))?
+        # 2. This projection reads record columns independently of the indexed origins envelope.
+        records = command_text(driver, ["--read-codegraph", graph.0, ".", "reference,call,import"])?
+        compare_origins(origins, records).map_err((error) => f"{graph.0}: {error}")?
+    return Ok(None)
+
+
+pub def compare_origins(indexed: list[JsonValue], records: str) -> Result[None, str]:
+    """Require a nonempty origins index to equal the package origins of every record and nested binding."""
+    mut expected: set[str] = set()
+    for line in records.split("\n"):
+        if line.strip() == "":
+            continue
+        record = json_result(JsonValue.parse(line))?
+        collect_origins(record, expected)?
+        if let Some(bindings) = record.get("bindings"):
+            if bindings.is_array():
+                for binding in json_result(bindings.expect_array())?:
+                    collect_origins(binding, expected)?
+    actual = set([json_result(origin.to_json())? for origin in indexed])
+    if len(actual) != len(indexed):
+        return Err("the installed primitives graph repeats an indexed package origin")
+    if len(actual) == 0:
+        return Err("the installed primitives graph names no package origin")
+    if actual != expected:
+        return Err("the installed primitives graph's indexed origins differ from its records")
+    return Ok(None)
+
+
+def collect_origins(record: JsonValue, mut origins: set[str]) -> Result[None, str]:
+    """Deduplicate package origins of both identity forms, excluding builtins and absent identities."""
+    for field in ["canonical_identity", "stable_identity"]:
+        if let Some(identity) = record.get(field):
+            if let Some(origin) = identity.get("origin"):
+                if required_text(origin, "kind")? == "package":
+                    origins.add(json_result(origin.to_json())?)
+    return Ok(None)

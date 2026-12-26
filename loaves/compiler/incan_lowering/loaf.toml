@@ -31,8 +31,17 @@ sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
 thiserror = { loaf = "crates-io/thiserror", version = "2.0" }
 
 # Lowering tests write plan and record fixtures under a temporary root.
+# The runner grants reads and writes in each contained test's private temporary directory.
 [tool.incan.authority.environments.test]
-allow = ["host.fs.read", "host.fs.write", "host.env.read"]
+allow = [
+    "host.env.read:key=INCAN_ENGINE_TRACE",
+    "host.env.read:key=INCAN_NATIVE_TIMING",
+    "host.env.read:key=INCAN_NATIVE_TIMING_FILE",
+    "host.env.read:key=INCAN_TRACE_LOWERING",
+    "host.env.read:key=INCAN_TRACE_LOWERING_FOOTPRINT",
+    "host.env.read:key=INCAN_TRACE_PRODUCERS",
+    "host.env.read:key=OVEN_TRACE",
+]
 
 [envs.test.dependencies]
 incan_test_rows = { path = "../../kernel/incan_test_rows" }
