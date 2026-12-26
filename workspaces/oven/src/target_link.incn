@@ -5,16 +5,23 @@ A target other than the host links against the platform files its support compon
 the published glibc sysroot. The link runs the managed Clang the support component carries for this build host, with
 that Clang's own `ld.lld`: one Clang release on every host, so only the platform files differ by target. A target
 whose final link needs platform files or a linker this host does not hold is refused before anything runs; its
-libraries and Loaf units still compile.
+libraries and Loaf units still compile with `build --no-link`. Where the target's support record says the target host
+links (a Windows target), such a build records each omitted link as a plan the target host links from.
 """
 
 from std.fs import Path
+from rust::std::path import Path as RustPath
 from std.json import JsonValue
 from files import read_json
-from home_paths import toolchain_directory
+from home_paths import release_directory, toolchain_directory
 from toolchain_types import NativeCrate
 from unit_publication import import_payload
-from target_selection import build_host, cross_target, toolchain_host
+from target_selection import COMPILE_ONLY_OPTION, build_host, compile_only, cross_target, toolchain_host
+from pub::incan_platform.target_support import FinalLink, TargetSupportRecord
+from pub::incan_platform.target_names import DYNAMIC_LIBRARY_SUFFIXES, is_any_dynamic_library
+
+# The link argument that puts the link companion in plan mode (`incan-link`'s `PLAN_ARGUMENT`).
+pub const PLAN_ARGUMENT: str = "--incan-link-plan"
 
 
 pub model TargetPlatform:
@@ -56,34 +63,68 @@ pub def platform_identity() -> Result[str, str]:
 
 
 pub model CrossLink:
-    """The rustc options of one cross build's final link and the tools it runs, which the link's identity binds."""
+    """
+    The rustc options of one final link and the tools it runs, which the link's identity binds. A recorded link
+    (`recorded`) runs the plan recorder in place of a linker: rustc goes through its whole link step and links nothing.
+    """
 
     pub arguments: list[str]
     pub tools: list[Path]
     pub platform: str
+    pub recorded: bool = false
 
 
 pub def cross_link() -> Result[Option[CrossLink], str]:
     """
-    The final link of a cross build; none for a host build.
+    The final link of a build: none for a host build that links, a link here, a recorded link, or a refusal.
 
-    1. Only a Linux GNU target has platform files Incan publishes; an Apple or Windows target needs a licensed SDK.
-    2. The target's support component must name its sysroot and the managed Clang that links for it here.
-    3. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+    1. `--no-link` (`compile_only()`) records each final link as the plan the target host links from. It is refused
+       for a target that links here: a recording no host links from is no product.
+    2. Without it, a target whose support record says the target host links is refused, naming `--no-link`.
+    3. Only a target whose support record says it links here (a Linux GNU target) links on this host: its support
+       component names its sysroot and the managed Clang that links for it here. A support without a record is
+       refused like any other target whose link needs a licensed SDK.
+    4. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
     """
     target = cross_target()
+    mut record: Option[TargetSupportRecord] = None
+    if target != "":
+        record = TargetSupportRecord.read(toolchain_directory()?)?
+    target_host = match record:
+        Some(found) => found.final_link == FinalLink.TargetHost
+        None => false
+    # 1. A recorded link runs no linker and needs no platform files; its record is the target host's plan.
+    if compile_only():
+        if not target_host:
+            linked_by = match target:
+                "" => "this host"
+                _ => target
+            return Err(
+                f"{COMPILE_ONLY_OPTION} records the link plan of a target whose support says the target host links; "
+                + f"{linked_by} links here, so build it without {COMPILE_ONLY_OPTION}",
+            )
+        return Ok(Some(recorded_link()?))
     if target == "":
         return Ok(None)
-    # 1. Licensed platform files are used where they are licensed and never distributed.
-    if not target.endswith("-unknown-linux-gnu"):
+    # 2. The target host links from the plan a compile-only build records.
+    if target_host:
+        return Err(
+            refused_link(target, "the target host, which links from the plan this host records")
+            + f"\n  libraries and Loaf units can still be built: build --target {target} {COMPILE_ONLY_OPTION}",
+        )
+    # 3. Licensed platform files are used where they are licensed and never distributed.
+    linked_here = match record:
+        Some(found) => found.final_link == FinalLink.Here
+        None => false
+    if not linked_here:
         return Err(refused_link(target, "the SDK and runtime libraries of that platform, which are licensed per host"))
-    # 2. The sysroot and the linker are part of the target's support, never discovered on the host.
+    # The sysroot and the linker are part of the target's support, never discovered on the host.
     platform = match target_platform()?:
         Some(selected) => selected
         None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
     if platform.linker == "" or not Path(platform.linker).is_file():
         return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
-    # 3. Clang finds the `ld.lld` installed beside it.
+    # 4. Clang finds the `ld.lld` installed beside it.
     driver = Path(platform.linker)
     lld = driver.parent().joinpath("ld.lld")
     if not lld.is_file():
@@ -100,9 +141,59 @@ pub def cross_link() -> Result[Option[CrossLink], str]:
     )))
 
 
+pub def planned_link() -> Result[Option[TargetSupportRecord], str]:
+    """The support record of the target whose final links this build records as plans (`--no-link`), if it does."""
+    if not compile_only() or cross_target() == "":
+        return Ok(None)
+    match TargetSupportRecord.read(toolchain_directory()?)?:
+        Some(record) =>
+            if record.final_link == FinalLink.TargetHost:
+                return Ok(Some(record))
+            return Ok(None)
+        None => return Ok(None)
+
+
+pub def target_code_options(host_domain: bool) -> Result[list[str], str]:
+    """
+    The rustc options a unit compiles with for the selected target beyond `--target`: those its support record names
+    (`TargetSupportRecord.code_options`). A host-domain unit and a host build carry none.
+    """
+    if host_domain or cross_target() == "" or cross_target() == build_host():
+        return Ok([])
+    match TargetSupportRecord.read(toolchain_directory()?)?:
+        Some(record) => return Ok(record.code_options())
+        None => return Ok([])
+
+
+def recorded_link() -> Result[CrossLink, str]:
+    """The link that runs the selected toolchain's link companion in plan mode in place of a linker."""
+    release = release_directory()?
+    document = read_json(release.joinpath("toolchain.json"))?
+    text = document.require("driver").and_then((found) => found.expect_str()).map_err(
+        (error) => f"driver: {error.message()}",
+    )?
+    companion = link_companion(located(release, text))
+    if not companion.is_file():
+        return Err(f"cannot record the final link: the link companion {companion.0} is missing")
+    return Ok(CrossLink(
+        arguments=["-C", f"linker={companion.0}", "-C", f"link-arg={PLAN_ARGUMENT}"],
+        tools=[companion],
+        platform="",
+        recorded=true,
+    ))
+
+
+pub def link_companion(driver: Path) -> Path:
+    """The link companion beside a compiler driver: `incan-link-<suffix>` for `incan-rustc-driver-<suffix>`."""
+    return driver.parent().joinpath(driver.name().replace("incan-rustc-driver", "incan-link"))
+
+
 pub def located(directory: Path, text: str) -> Path:
-    """A support component's path: absolute as written, else relative to the component's directory."""
-    if text.startswith("/"):
+    """
+    A support component's path: absolute as written (in this host's spelling: a drive or share on Windows, a leading
+    `/` elsewhere), else relative to the component's directory.
+    """
+    if RustPath.new(text).is_absolute():
         return Path(text)
     return directory.joinpath(text)
 
@@ -209,7 +300,7 @@ pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCr
     mut result: list[NativeCrate] = []
     for native in externs:
         result.append(native)
-        if not native.path.endswith(".dylib") and not native.path.endswith(".so"):
+        if not is_any_dynamic_library(native.path):
             continue
         for unit in shipped:
             if unit.crate_name == native.name and unit.artifact not in bound:
@@ -225,10 +316,9 @@ pub def dual_macro_builds(left: str, right: str) -> bool:
     platforms, as a cross unit names the build that runs here and the build its target records. Builds for two targets
     of one platform are not told apart this way.
     """
-    extensions = [".dylib", ".so", ".dll"]
     mut found: list[str] = []
     for path in [left, right]:
-        for extension in extensions:
+        for extension in DYNAMIC_LIBRARY_SUFFIXES:
             if path.endswith(extension):
                 found.append(extension)
     return len(found) == 2 and found[0] != found[1]

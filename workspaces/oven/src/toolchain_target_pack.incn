@@ -19,6 +19,7 @@ from std.json import JsonValue
 from files import read_json
 from json_fields import required_items, required_text
 from target_link import ShippedHostUnit, located, shipped_host_units
+from pub::incan_platform.target_names import is_any_dynamic_library
 from target_selection import cross_target
 from toolchain import NativeCrate, Toolchain, toolchain_directory
 from unit_publication import import_payload
@@ -63,7 +64,7 @@ def target_externs(externs: list[NativeCrate], shipped: list[ShippedHostUnit]) -
     mut result: list[NativeCrate] = []
     for native in externs:
         mut selected = native.clone()
-        if native.path.endswith(".dylib") or native.path.endswith(".dll"):
+        if is_any_dynamic_library(native.path):
             for unit in shipped:
                 if unit.crate_name == native.name:
                     selected = NativeCrate(name=native.name, path=unit.artifact)

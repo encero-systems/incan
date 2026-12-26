@@ -3,6 +3,7 @@
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from rust::std::env::consts import OS
+from rust::std::path import Path as RustPath
 from codegen import (
     DARWIN_UUID_SALT,
     remap_arguments,
@@ -403,11 +404,14 @@ def bind_binary_sysroot(view: Path, root: str) -> Result[None, str]:
 def runpath_arguments(libraries: ToolchainLibraries) -> list[str]:
     """
     Link a bound view by its sibling sysroot and preserve the existing unadmitted bootstrap invocation. A binary built
-    for another target compiles against the target sysroot and carries only runpaths relative to itself.
+    for another target compiles against the target sysroot and carries only runpaths relative to itself; a target
+    without runpaths, which has no origin token, carries none and loads its libraries from beside the program.
     """
     if libraries.target != "":
         native = f"{libraries.sysroot}/lib/rustlib/{libraries.target}/lib"
         mut targeted = ["--sysroot", libraries.sysroot, "-L", f"native={native}"]
+        if libraries.origin == "":
+            return targeted
         for relative in libraries.directories:
             targeted = targeted + ["-C", f"link-arg=-Wl,-rpath,{libraries.origin}/../sysroot/{relative}"]
         return targeted
@@ -465,8 +469,10 @@ pub def refuse_absolute_runtime_path(key: Key, arguments: list[str]) -> Key:
     identity. Clearing only the reusable digest prevents publication without replacing stable symbol metadata with a
     process-local fallback.
     """
+    prefix = "link-arg=-Wl,-rpath,"
     for argument in arguments:
-        if argument.startswith("link-arg=-Wl,-rpath,/"):
+        # Absolute in this host's own spelling: a drive or share on Windows, a leading `/` elsewhere.
+        if argument.startswith(prefix) and RustPath.new(argument[len(prefix):]).is_absolute():
             return refuse_binary_reuse(key, "unit identity refused: absolute runtime search path")
     return key
 

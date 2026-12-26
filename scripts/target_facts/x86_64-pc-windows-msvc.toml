@@ -1,0 +1,36 @@
+# The support facts of the x86_64-pc-windows-msvc target, read by `scripts/target_support.incn` (RFC 163).
+#
+# One file per target holds what no program on the build host can observe: who links, with which linker, against which
+# platform. The writer adds what it reads itself: the release, the pinned Rust commit and each component's digest.
+
+[target]
+triple = "x86_64-pc-windows-msvc"
+# A Windows program is linked on a Windows host, with the SDK and build tools licensed there, from the plan this host
+# records.
+final_link = "target-host"
+# Every program and dynamic library links the C runtime statically, so it starts without the runtime's dynamic library.
+c_runtime = "static"
+# The pinned Rust components the support's libraries come from; `rustc-dev` carries the compiler's own libraries.
+components = ["rust-std", "rustc-dev"]
+
+[link]
+# The linker below the Windows toolchain root, `lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe`, of Rust 1.98.0
+# (LLD 22.1.8). Rust 1.98.1 ships a file of the same size and version text: only the digest tells them apart.
+linker = "rust-lld.exe"
+linker_sha256 = "f436ddda2f519c5ad18b7c7b09a3eadc2d4fc1be88cd9280cc472740fc3b7389"
+# The lowest versions tested: the Windows host's linker proof used these. A newer version is accepted; an older one is
+# refused as untested, not because a link with it is known to fail.
+minimum_sdk = "10.0.26100.0"
+minimum_build_tools = "14.44.35207"
+# Every system library a link may read: the SDK's um libraries that Rust's standard library names, the SDK's static
+# ucrt and the build tools' static C runtime. A plan that names another one is refused until it is listed here.
+system_libraries = [
+    "dbghelp.lib",
+    "kernel32.lib",
+    "libcmt.lib",
+    "libucrt.lib",
+    "libvcruntime.lib",
+    "ntdll.lib",
+    "userenv.lib",
+    "ws2_32.lib",
+]

@@ -1,0 +1,107 @@
+"""A recorded Windows link becomes one typed plan that names each input by digest and carries no host path."""
+
+from std.fs import Path
+from codegen import SOURCE_PREFIX
+from files import make_directory, write
+from observation import hash_file_bytes
+from scratch import scratch_directory
+from target_link_plan import PlanInput, TargetLinkPlan, write_link_plan
+from target_selection import build_host
+from pub::incan_platform.target_support import CRuntime, FinalLink, SupportComponent, TargetSupportRecord
+
+const DIGEST: str = "81d123f834111ebeaf8b1eed0e93b0b66ea4bcf4cc1d3836d9a0314d4ea94a73"
+
+
+def listing() -> str:
+    """The companion's listing of a static-std program, as rustc 1.98.0 links one for x86_64-pc-windows-msvc."""
+    return "\n".join([
+        "argument\t/NOLOGO", "input\tsymbols.o", "input\tmain.rcgu.o", "input\tlibstd-f01d16aa207effe6.rlib",
+        "argument\tkernel32.lib", "argument\tkernel32.lib", "argument\tntdll.lib", "argument\t/defaultlib:libcmt",
+        "argument\t/NXCOMPAT", "output\tmain.exe.link-plan", "argument\t/OPT:REF,ICF", "argument\t/DEBUG",
+        "argument\t/PDBALTPATH:%_PDB%", "input\tlong-paths.res",
+    ]) + "\n"
+
+
+def support() -> TargetSupportRecord:
+    """A Windows support that links on the target host with the static C runtime."""
+    return TargetSupportRecord(
+        target="x86_64-pc-windows-msvc", release="0.6.0-fixture.1", rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        final_link=FinalLink.TargetHost, linker="rust-lld.exe", linker_sha256=DIGEST, minimum_sdk="10.0.22621.0",
+        minimum_build_tools="14.40", c_runtime=CRuntime.Static,
+        system_libraries=[
+            "kernel32.lib", "ntdll.lib", "userenv.lib", "ws2_32.lib", "dbghelp.lib", "libcmt.lib", "libvcruntime.lib",
+            "libucrt.lib", "msvcrt.lib",
+        ],
+        components=[SupportComponent(name="rust-std", archive_sha256=DIGEST)],
+    )
+
+
+def recorded(root: Path, listing: str) -> Result[Path, str]:
+    """The inputs as the link companion leaves them beside the plan of `main.exe`, with one byte string per input."""
+    inputs = root.joinpath("main.exe.link-plan.inputs")
+    make_directory(inputs)?
+    for name in ["symbols.o", "main.rcgu.o", "libstd-f01d16aa207effe6.rlib", "long-paths.res"]:
+        write(inputs.joinpath(name), f"bytes of {name}")?
+    write(inputs.joinpath(".arguments"), listing)?
+    return Ok(root.joinpath("main.exe.link-plan"))
+
+
+def planned(name: str, role: str) -> PlanInput:
+    """The plan's entry of one fixture input."""
+    content = f"bytes of {name}".encode("utf-8")
+    return PlanInput(name=name, role=role, length=len(content), sha256=hash_file_bytes(Path(name), content))
+
+
+pub def test_a_recorded_link_becomes_one_typed_plan() -> Result[None, str]:
+    """
+    1. The listing becomes the plan row: inputs in link order with their roles, libraries once each, typed options.
+    2. The C runtime rustc names is replaced by the support's choice, and the listing is gone.
+    """
+    scratch = scratch_directory()?
+    output = recorded(scratch.path(), listing())?
+    path = write_link_plan(output, support(), [])?
+    # 1. Field for field, the plan this listing must give.
+    expected = TargetLinkPlan(
+        target="x86_64-pc-windows-msvc", host=build_host(), release="0.6.0-fixture.1",
+        rust_commit="88d9e12ae178fab0fb5cc050a94da85685d449ea", output_kind="program", output_name="main.exe",
+        subsystem="console",
+        inputs=[
+            planned("symbols.o", "symbols"), planned("main.rcgu.o", "object"),
+            planned("libstd-f01d16aa207effe6.rlib", "rlib"), planned("long-paths.res", "resource"),
+        ],
+        runtime=[],
+        system_libraries=["kernel32.lib", "ntdll.lib", "libcmt.lib", "libvcruntime.lib", "libucrt.lib"],
+        linker="rust-lld.exe", linker_sha256=DIGEST, minimum_sdk="10.0.22621.0", minimum_build_tools="14.40",
+        c_runtime="static",
+        options=[
+            "no-default-libraries", "reproducible", "no-execute", "optimize-references", "fold-identical-code", "debug",
+            "debug-file-name-only",
+        ],
+        debug_source_prefix=SOURCE_PREFIX, debug_file="main.pdb",
+    )
+    assert path == output
+    assert path.read_bytes().map_err((error) => error.message())? == expected.encode()?
+    # 2. Only the plan and its inputs stay.
+    assert not path.parent().joinpath("main.exe.link-plan.inputs").joinpath(".arguments").exists()
+    return Ok(None)
+
+
+pub def test_a_link_outside_the_plan_contract_is_refused() -> Result[None, str]:
+    """
+    1. A linker option the plan does not carry is refused, so no host path passes as an option.
+    2. A system library the support does not allow is refused.
+    3. A library named by a path of this host is refused.
+    4. A library of the other C runtime is refused, though the support allows it: one link takes one C runtime.
+    """
+    for argument, expected in [
+        ("/LIBPATH:/opt/sdk/lib", "/LIBPATH:/opt/sdk/lib"),
+        ("advapi32.lib", "advapi32.lib"),
+        ("/opt/sdk/lib/kernel32.lib", "/opt/sdk/lib/kernel32.lib"),
+        ("msvcrt.lib", "a dynamic C runtime library"),
+    ]:
+        scratch = scratch_directory()?
+        output = recorded(scratch.path(), listing() + f"argument\t{argument}\n")?
+        match write_link_plan(output, support(), []):
+            Ok(_) => return Err(f"the plan accepted `{argument}`")
+            Err(reason) => assert expected in reason, reason
+    return Ok(None)

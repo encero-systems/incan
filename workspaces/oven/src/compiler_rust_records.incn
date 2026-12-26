@@ -31,6 +31,7 @@ from rust_macro_compiler import capture_selected_macro_compiler
 from rust_macro_files import macro_receipt_name
 from rust_macro_inputs import MacroArtifacts, additional_metadata_reads, declared_macro_inputs, macro_artifacts
 from rust_target import decoded
+from target_link import target_code_options
 from target_selection import build_host, cross_target
 from pub::internal_models.unit_document import unit_schema
 from unit import UnitDescription
@@ -196,7 +197,7 @@ def prepare_rust_records(
         context = hexlify(session_id()?)
     elif context == "":
         context = rust_record_context(unit, toolchain)?
-    native_options = rust_target_arguments()
+    native_options = rust_target_arguments()?
     identity = fingerprint(
         ["incan.oven.selected-rust-records/5", compiler_fingerprint(toolchain)?, context, own]
         + scope + demand + native_options + macro_fingerprint,
@@ -253,12 +254,16 @@ def prepare_rust_records(
     return Ok(Some(SelectedRustRecords(cache=cache, authority=authority, own=slots, replay=replayed)))
 
 
-def rust_target_arguments() -> list[str]:
-    """Use the exact native target of both extraction and selector validation."""
+def rust_target_arguments() -> Result[list[str], str]:
+    """Use the exact native target and code options of both extraction and selector validation."""
     target = cross_target()
     if target == "":
-        return []
-    return ["--rustc-arg", f"--target={target}"]
+        return Ok([])
+    mut arguments = ["--rustc-arg", f"--target={target}"]
+    options = target_code_options(false)?
+    for index in range(0, len(options), 2):
+        arguments.extend(["--rustc-arg", options[index] + options[index + 1]])
+    return Ok(arguments)
 
 
 def metadata_macro_inputs(project: Path) -> Result[list[str], str]:

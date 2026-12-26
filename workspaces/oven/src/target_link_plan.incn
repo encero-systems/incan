@@ -1,0 +1,341 @@
+"""
+The link plan of a final link the target host makes (RFC 163, compile-only output; `codex` design: the Mac half of a
+Windows link).
+
+`build --no-link` for a target whose support record says the target host links runs the link companion in plan mode
+as rustc's linker. rustc's output is the plan's place (`<program>.link-plan`, see `executable_view`); the companion
+leaves `<plan>.inputs/` beside it, with a copy of every file the link reads under its plain name and `.arguments`,
+rustc's link arguments in order. This module reads that listing once, removes it, and writes the plan at rustc's
+output: one typed Crumb row that names each input by plain name, role, length and digest. The unit's publication stores
+the plan and each input by digest, so one input that many plans read is stored once.
+
+Every linker option rustc passed is mapped to a closed set of typed options, or refused; no host path can pass. The C
+runtime libraries come from the target's support record (`c_runtime`), and the link runs without default libraries,
+so nothing outside the plan reaches it.
+"""
+
+from std.fs import Path
+from std.primitives.crumb.values import IntegerValue, Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from codegen import SOURCE_PREFIX
+from files import read, remove
+from observation import hash_file_bytes
+from target_selection import PLAN_SUFFIX, build_host, plan_inputs
+from pub::incan_platform.target_support import CRuntime, TargetSupportRecord, bare_name
+
+# The listing the companion writes among the inputs; no input rustc names starts with a dot.
+const LISTING: str = ".arguments"
+# The key the plan's rows are encoded under.
+const PLAN_KEY: str = "target-link-plan"
+const PLAN_SHAPE: str = "incan.target-link-plan/1"
+const PLAN_SELECTOR: bytes = b"tlplan\x00"
+const INPUT_SHAPE: str = "incan.target-link-input/1"
+const INPUT_SELECTOR: bytes = b"tlpinp\x00"
+const RUNTIME_SHAPE: str = "incan.target-link-runtime/1"
+const RUNTIME_SELECTOR: bytes = b"tlprun\x00"
+
+
+pub model PlanInput:
+    """One file the link reads, in link order: plain name, role, length and sha256."""
+
+    pub name: str
+    pub role: str
+    pub length: int
+    pub sha256: str
+
+
+pub model PlanRuntime:
+    """A dynamic library that must sit beside the output, with the support component it comes from."""
+
+    pub name: str
+    pub sha256: str
+    pub length: int
+    pub component: str
+
+
+pub model TargetLinkPlan:
+    """
+    One final link for the target host to make: what it links, with which linker and against which platform.
+
+    The target host verifies, before it links: the plan's digest; `target`, `release` and `rust_commit` against its
+    toolchain; every name a plain file name; every input present with its digest and length; the roles the output kind
+    requires (an object always, and `symbols` and `metadata` for a procedural macro); every system library on the
+    support's allowed list; the linker's digest; the SDK and build tools against the requirement; every runtime
+    library by digest. It links with `/NODEFAULTLIB` and `/Brepro` and nothing outside the plan.
+    """
+
+    pub target: str
+    pub host: str
+    pub release: str
+    pub rust_commit: str
+    # `program`, `dll` or `proc-macro`.
+    pub output_kind: str
+    pub output_name: str
+    # `console` or `windows`.
+    pub subsystem: str
+    pub inputs: list[PlanInput]
+    pub runtime: list[PlanRuntime]
+    pub system_libraries: list[str]
+    pub linker: str
+    pub linker_sha256: str
+    pub minimum_sdk: str
+    pub minimum_build_tools: str
+    pub c_runtime: str
+    pub options: list[str]
+    pub debug_source_prefix: str
+    pub debug_file: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """The plan's one Crumb row."""
+        input = input_row()
+        runtime = runtime_row()
+        cells = [
+            Value.Text(self.target), Value.Text(self.host), Value.Text(self.release), Value.Text(self.rust_commit),
+            Value.Text(self.output_kind), Value.Text(self.output_name), Value.Text(self.subsystem),
+            Value.List([
+                store_result(input.record(PLAN_KEY, [
+                    Value.Text(item.name), Value.Text(item.role), integer(item.length), Value.Text(item.sha256),
+                ]))?
+                for item in self.inputs
+            ]),
+            Value.List([
+                store_result(runtime.record(PLAN_KEY, [
+                    Value.Text(item.name), Value.Text(item.sha256), integer(item.length), Value.Text(item.component),
+                ]))?
+                for item in self.runtime
+            ]),
+            text_list(self.system_libraries),
+            Value.Text(self.linker), Value.Text(self.linker_sha256), Value.Text(self.minimum_sdk),
+            Value.Text(self.minimum_build_tools), Value.Text(self.c_runtime), text_list(self.options),
+            Value.Text(self.debug_source_prefix), Value.Text(self.debug_file),
+        ]
+        return store_result(plan_row(input, runtime).encode(PLAN_KEY, cells, [input, runtime]))
+
+
+pub def write_link_plan(
+    output: Path, support: TargetSupportRecord, runtime_directories: list[Path],
+) -> Result[Path, str]:
+    """
+    Replace the companion's listing beside `output` with the typed plan, written at `output`, and return its path.
+
+    1. Read the listing once and classify each entry: an input by its role, an output, a system library, an option.
+    2. Add the C runtime libraries the support selects and check every system library against its allowed list.
+    3. Find each runtime library an import library names in `runtime_directories`, by digest.
+    4. Write the plan and remove the listing.
+    """
+    directory = plan_inputs(output)
+    listing = directory.joinpath(LISTING)
+    mut plan = TargetLinkPlan(
+        target=support.target, host=build_host(), release=support.release, rust_commit=support.rust_commit,
+        output_kind="program", output_name=linked_name(output.name()), subsystem="console", inputs=[], runtime=[],
+        system_libraries=[], linker=support.linker, linker_sha256=support.linker_sha256,
+        minimum_sdk=support.minimum_sdk, minimum_build_tools=support.minimum_build_tools,
+        c_runtime=support.c_runtime.value(), options=["no-default-libraries", "reproducible"],
+        debug_source_prefix=SOURCE_PREFIX, debug_file="",
+    )
+    # 1. One pass over rustc's arguments in link order.
+    for line in read(listing)?.split("\n"):
+        if line == "":
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2:
+            return Err(f"{listing.0}: malformed link listing entry `{line}`")
+        match parts[0]:
+            "input" => plan.inputs.append(planned_input(directory, parts[1])?)
+            "output" => plan.output_name = linked_name(parts[1])
+            "argument" => apply_argument(plan, parts[1], support)?
+            _ => return Err(f"{listing.0}: unknown link listing entry `{parts[0]}`")
+    plan.debug_file = stem(plan.output_name) + ".pdb"
+    if plan.output_kind == "dll" and len([item for item in plan.inputs if item.role == "metadata"]) > 0:
+        plan.output_kind = "proc-macro"
+    # 2. The C runtime is the support's one choice, never a default library rustc names.
+    for library in c_runtime_libraries(support.c_runtime):
+        add_library(plan, library)
+    other = match support.c_runtime:
+        CRuntime.Static => CRuntime.Dynamic
+        CRuntime.Dynamic => CRuntime.Static
+    # The linker accepts both C runtimes in one link without a word, so the plan refuses the mix.
+    for library in plan.system_libraries:
+        if library.lower() in c_runtime_libraries(other):
+            return Err(
+                f"the {support.target} link names {library}, a {other.value()} C runtime library, where its support "
+                + f"links the {support.c_runtime.value()} one",
+            )
+    for library in plan.system_libraries:
+        if library not in support.system_libraries:
+            return Err(f"the {support.target} link names system library {library}, which its support does not allow")
+    # 3. Each import library of a Rust dynamic library names the library that must sit beside the output.
+    for item in plan.inputs:
+        if item.role == "import":
+            plan.runtime.append(runtime_library(item.name[:-4], runtime_directories, support)?)
+    if len([item for item in plan.inputs if item.role == "object"]) == 0:
+        return Err(f"the link of {plan.output_name} names no object")
+    # 4. The plan replaces the listing.
+    output.write_bytes(plan.encode()?).map_err((error) => f"{output.0}: {error.message()}")?
+    remove(listing)?
+    return Ok(output)
+
+
+def linked_name(name: str) -> str:
+    """The name the target host links a plan's program to: the plan's own name without `.link-plan`."""
+    if name.endswith(PLAN_SUFFIX):
+        return name[:len(name) - len(PLAN_SUFFIX)]
+    return name
+
+
+def planned_input(inputs: Path, name: str) -> Result[PlanInput, str]:
+    """One kept input, by its plain name, role, length and digest."""
+    if not bare_name(name):
+        return Err(f"link input `{name}` is not a plain file name")
+    path = inputs.joinpath(name)
+    content = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+    return Ok(PlanInput(name=name, role=input_role(name), length=len(content), sha256=hash_file_bytes(path, content)))
+
+
+pub def input_role(name: str) -> str:
+    """The role of a link input, from the plain name rustc and the companion give it."""
+    if name == "symbols.o":
+        return "symbols"
+    if name == "rmeta.o":
+        return "metadata"
+    if name == "lib.def":
+        return "definitions"
+    if name.endswith("_imports_indirect.lib"):
+        return "raw-import"
+    if name.endswith(".dll.lib"):
+        return "import"
+    if name.endswith(".rlib"):
+        return "rlib"
+    if name.endswith(".res"):
+        return "resource"
+    return "object"
+
+
+def apply_argument(mut plan: TargetLinkPlan, argument: str, support: TargetSupportRecord) -> Result[None, str]:
+    """
+    Map one linker argument that names no file onto the plan: a system library, the output's kind or subsystem, or a
+    typed option. Debug visualizers and the import library's host path are dropped; any other option is refused.
+    """
+    upper = argument.upper()
+    if upper == "/NOLOGO" or upper.startswith("/NATVIS:") or upper.startswith("/IMPLIB:"):
+        return Ok(None)
+    if upper.startswith("/DEFAULTLIB:"):
+        # The C runtime rustc names here is replaced by the support's choice (`c_runtime_libraries`).
+        return Ok(None)
+    if upper == "/DLL":
+        plan.output_kind = "dll"
+        return Ok(None)
+    if upper.startswith("/SUBSYSTEM:"):
+        plan.subsystem = argument[11:].split(",")[0].lower()
+        return Ok(None)
+    if upper.endswith(".LIB") and not argument.startswith("/"):
+        if not bare_name(argument):
+            return Err(f"the {support.target} link names a library by a path of this host: {argument}")
+        add_library(plan, argument)
+        return Ok(None)
+    for option in typed_options(upper):
+        if option == "":
+            return Err(f"the {support.target} link passes an option the link plan does not carry: {argument}")
+        if option not in plan.options:
+            plan.options.append(option)
+    return Ok(None)
+
+
+def typed_options(upper: str) -> list[str]:
+    """The typed options of one linker option, or `[""]` when the plan does not carry it."""
+    if upper == "/NXCOMPAT":
+        return ["no-execute"]
+    if upper == "/DEBUG":
+        return ["debug"]
+    if upper == "/PDBALTPATH:%_PDB%":
+        return ["debug-file-name-only"]
+    if upper.startswith("/OPT:"):
+        mut options: list[str] = []
+        for part in upper[5:].split(","):
+            if part == "REF":
+                options.append("optimize-references")
+            elif part == "ICF":
+                options.append("fold-identical-code")
+            elif part != "NOICF":
+                return [""]
+        return options
+    return [""]
+
+
+def add_library(mut plan: TargetLinkPlan, library: str) -> None:
+    """Add a system library once, keeping the order rustc first named it in."""
+    if library.lower() not in [item.lower() for item in plan.system_libraries]:
+        plan.system_libraries.append(library)
+
+
+pub def c_runtime_libraries(choice: CRuntime) -> list[str]:
+    """The C runtime libraries a link reads for the support's choice: the import libraries or the static ones."""
+    match choice:
+        CRuntime.Dynamic => return ["msvcrt.lib", "vcruntime.lib", "ucrt.lib"]
+        CRuntime.Static => return ["libcmt.lib", "libvcruntime.lib", "libucrt.lib"]
+
+
+def runtime_library(name: str, directories: list[Path], support: TargetSupportRecord) -> Result[PlanRuntime, str]:
+    """The dynamic library `name` from the first runtime directory that holds it, by digest."""
+    for directory in directories:
+        path = directory.joinpath(name)
+        if path.is_file():
+            content = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+            return Ok(PlanRuntime(
+                name=name, sha256=hash_file_bytes(path, content), length=len(content),
+                component=component_of(name, support),
+            ))
+    return Err(f"the runtime library {name} of the {support.target} link is not in its target support")
+
+
+def component_of(name: str, support: TargetSupportRecord) -> str:
+    """
+    The support component a runtime library comes from: the compiler library from rustc-dev, any other from rust-std.
+    """
+    if name.startswith("rustc_driver-"):
+        return "rustc-dev"
+    return "rust-std"
+
+
+def stem(name: str) -> str:
+    """A file name without its last extension."""
+    if "." not in name:
+        return name
+    return ".".join(name.split(".")[:-1])
+
+
+def integer(value: int) -> Value:
+    """One signed integer cell."""
+    return Value.Integer(IntegerValue.Signed(value.saturating_resize[i128]()))
+
+
+def text_list(items: list[str]) -> Value:
+    """One list of text cells."""
+    return Value.List([Value.Text(item) for item in items])
+
+
+def plan_row(input: Borrowed[StoreRow], runtime: Borrowed[StoreRow]) -> StoreRow:
+    """The plan's shape, with its inputs and runtime libraries as nested rows."""
+    return StoreRow.define(PLAN_SELECTOR, PLAN_SHAPE, [
+        ("target", "string"), ("host", "string"), ("release", "string"), ("rust_commit", "string"),
+        ("output_kind", "string"), ("output_name", "string"), ("subsystem", "string"),
+        ("inputs", f"list<{input.selector()}>"), ("runtime", f"list<{runtime.selector()}>"),
+        ("system_libraries", "list<string>"), ("linker", "string"), ("linker_sha256", "string"),
+        ("minimum_sdk", "string"), ("minimum_build_tools", "string"), ("c_runtime", "string"),
+        ("options", "list<string>"), ("debug_source_prefix", "string"), ("debug_file", "string"),
+    ])
+
+
+def input_row() -> StoreRow:
+    """The shape of one link input."""
+    return StoreRow.define(INPUT_SELECTOR, INPUT_SHAPE, [
+        ("name", "string"), ("role", "string"), ("length", "i64"), ("sha256", "string"),
+    ])
+
+
+def runtime_row() -> StoreRow:
+    """The shape of one runtime library."""
+    return StoreRow.define(RUNTIME_SELECTOR, RUNTIME_SHAPE, [
+        ("name", "string"), ("sha256", "string"), ("length", "i64"), ("component", "string"),
+    ])

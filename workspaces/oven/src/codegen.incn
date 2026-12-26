@@ -1,7 +1,7 @@
 """Select optimization flags for native units and frame the flags the Incan compiler receives."""
 
 from rust::std::process import id
-from target_link import cross_link
+from target_link import cross_link, target_code_options
 from target_selection import build_host, cross_target, targets_apple
 from std.fs import Path
 from request_directory import working_directory
@@ -226,6 +226,9 @@ pub def compiled_arguments(
     target = cross_target()
     if target != "":
         arguments.extend(["--rustc-arg", f"--target={target}"])
+        options = target_code_options(false)?
+        for index in range(0, len(options), 2):
+            arguments.extend(["--rustc-arg", options[index] + options[index + 1]])
     if executable:
         if let Some(link) = cross_link()?:
             for index in range(0, len(link.arguments), 2):

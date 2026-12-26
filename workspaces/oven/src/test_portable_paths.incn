@@ -20,7 +20,10 @@ pub def test_a_manifest_path_is_admitted_only_as_a_portable_relative_path() -> R
     """
     for path in ["C:\\x", "C:x", "D:x", "\\x", "..\\x", "a\\..\\..\\x", "./bin/x", "bin/", "x.", "lib/NUL"]:
         assert admit_toolchain_path(path).is_err(), path
-    for path in ["Sysroot/x", "sysroot\\x", "BIN/incan", "bin\\incan", ".installing.TAR"]:
+    # Both program spellings of the bound Oven are reserved on every host.
+    for path in [
+        "Sysroot/x", "sysroot\\x", "BIN/incan", "bin\\incan", ".installing.TAR", "bin/incan.exe", "BIN/Incan.EXE",
+    ]:
         assert admit_toolchain_path(path).is_err(), path
     for path in ["bin/incan-rustc-driver-67ac88981508", "compiler-records/a.crumb", "lib/x.rlib"]:
         admit_toolchain_path(path)?

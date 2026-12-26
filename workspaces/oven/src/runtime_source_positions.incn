@@ -6,6 +6,7 @@ from std.tempfile import TemporaryDirectory
 from std.io import BytesIO, Endian
 from pub::internal_models.library_fact_archive import published_runtime_positions
 from pub::incan_platform.error_text import io_result
+from target_selection import compile_only
 from loaf.codegen import SOURCE_PREFIX
 from loaf.bakery import payload_current
 from loaf.bakery_records import FactFile
@@ -29,8 +30,11 @@ from loaf.verification_execution_layout import execution_file
 
 
 pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Borrowed[Toolchain]) -> list[str]:
-    """Carry the selected manifest paths with the launch descriptor without reading any position records."""
-    if not toolchain.supports_native_library_reuse:
+    """
+    Carry the selected manifest paths with the launch descriptor without reading any position records. A link plan
+    (`--no-link`) carries none: its program is linked, and its positions placed, on the target host.
+    """
+    if not toolchain.supports_native_library_reuse or compile_only():
         return []
     mut entries: set[str] = set()
     for loaf in unit.loaves:
