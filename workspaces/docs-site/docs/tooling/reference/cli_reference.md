@@ -73,8 +73,8 @@ Without `PATH`, `run`, `check`, `lint` and `build` select the Loaf at or above t
 | `--features A,B` | Comma-separated names, empty | Adds public root-package features. |
 | `--no-default-features` | Boolean, false | Disables selection of the root package's `default` feature. |
 | `--all-features` | Boolean, false | Selects every declared root-package feature. |
-| `--mode observe\|permissive\|governed` | Default `observe` for `run`, `governed` for `test` | Overrides [launch policy](project_configuration.md#toolincanauthority) on `run` and `test`. An unknown mode is refused. |
-| `--allow GRANT` | Grant string, repeatable | Adds a requested launch grant on `run` and `test`. Relative paths resolve from the working directory. |
+| `--mode observe\|permissive\|governed` | Default `observe` for `run`, `governed` for `test` | Overrides [launch policy](project_configuration.md#toolincanauthority) on `run` and `test`. An unknown mode is refused. Each mode is specified in [Run-time authority](run_time_authority.md#modes). |
+| `--allow GRANT` | Grant string, repeatable | Adds a requested launch grant on `run` and `test`. Relative paths resolve from the working directory. The grant form is specified in [Run-time authority](run_time_authority.md#grant-strings). |
 | `--locked` | Boolean, false | On `oven run`, `oven build` and `oven test`, refuses a missing lock or any resolution that would change it. |
 | `--direct` | Boolean, false | On `incan run`, runs `PATH` as one source file without Oven planning, even when a Loaf is discovered. |
 | `--release` | Not accepted | Refused with exit `2`, naming its spelling `--profile release`. |

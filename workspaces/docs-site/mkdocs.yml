@@ -325,6 +325,7 @@ nav:
           - Checked API metadata: tooling/reference/checked_api_metadata.md
           - Library artifact sets: tooling/reference/package_executable_representation.md
           - Project configuration: tooling/reference/project_configuration.md
+          - Run-time authority: tooling/reference/run_time_authority.md
           - Vocabulary entries: tooling/reference/vocabulary.md
           - Standard packages and features: tooling/reference/sdk_components_and_package_features.md
           - LSP protocol support: tooling/reference/lsp_protocol_support.md

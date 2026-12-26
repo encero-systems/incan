@@ -202,7 +202,7 @@ A manifest with a `[workspace]` table is a workspace root. `members`, `default-m
 
 `mode` is an optional string, one of `observe`, `permissive`, and `governed`. `allow` is an optional array of grant strings. `[tool.incan.authority.environments.NAME]` and `[tool.incan.authority.targets.TRIPLE]` each accept those two keys. An unknown key, an unknown mode, or a value of the wrong type is refused.
 
-Run and test apply the project layer, then the layer named `run` or `test`, then the selected target's layer, then CLI options. The last specified mode wins. Grant requests accumulate. Relative paths in a manifest grant resolve from the project directory. See the [launch options](cli_reference.md#unit-options).
+Modes, grant strings and the order in which `run` and `test` apply these layers and the [launch options](cli_reference.md#unit-options) are specified in [Run-time authority](run_time_authority.md#layers). Relative paths in a manifest grant resolve from the project directory.
 
 ## `[interop.c]`
 
