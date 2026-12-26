@@ -130,6 +130,7 @@ pub(crate) use ownership_contracts::projection::{
     CheckedInputBody, CheckedInputInvocation, CheckedInputSource, CheckedStaticStorage,
 };
 pub(crate) use ownership_contracts::{byte_slice_view, carried_view_binding};
+mod fall_through;
 mod reachability;
 use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIBRARY_TYPE_PREFIX};
 pub use public_library_types::{
