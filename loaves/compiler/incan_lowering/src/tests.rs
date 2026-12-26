@@ -5,6 +5,7 @@
 pub(super) mod bodies;
 mod body_positions;
 mod callable_input_transfers;
+mod captured_references;
 mod carrier_identities;
 mod cleanup_chains;
 mod compiler_record_adapters;

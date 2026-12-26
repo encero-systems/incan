@@ -6,32 +6,47 @@ use std::collections::BTreeSet;
 
 use crate::loaf_index::LoafIndex;
 
-/// Each library a namespace's package paths name, in order, with the digest of the Loaf it was resolved against.
-pub type PackageInterfaces = Vec<(String, String)>;
+/// What the index admitted for one library a namespace's package paths name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageInterface {
+    /// One Loaf of that name, with its digest.
+    Admitted(String),
+    /// No Loaf of that name.
+    Absent,
+    /// More than one Loaf of that name.
+    Ambiguous,
+    /// One Loaf of that name whose identity record could not be read; never current.
+    Unreadable,
+}
 
-/// The interfaces `libraries` have in `loaves`: the admitted Loaf's digest, or nothing when the index has no single
-/// Loaf of that name.
+/// Each library a namespace's package paths name, in order, with what the index admitted for it.
+pub type PackageInterfaces = Vec<(String, PackageInterface)>;
+
+/// The interfaces `libraries` have in `loaves`.
 pub fn package_interfaces<'a>(loaves: &LoafIndex, libraries: impl IntoIterator<Item = &'a str>) -> PackageInterfaces {
     libraries
         .into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|library| {
-            let mut keys = loaves.package_names().filter(|(_, name)| *name == library);
-            let digest = match (keys.next(), keys.next()) {
-                (Some((key, _)), None) => loaves
-                    .package_identity(key)
-                    .ok()
-                    .flatten()
-                    .map(|identity| identity.digest.clone()),
-                _ => None,
+            let interface = match loaves.package_keys(library) {
+                [] => PackageInterface::Absent,
+                [key] => match loaves.package_identity(key) {
+                    Ok(Some(identity)) => PackageInterface::Admitted(identity.digest.clone()),
+                    Ok(None) | Err(_) => PackageInterface::Unreadable,
+                },
+                _ => PackageInterface::Ambiguous,
             };
-            (library.to_owned(), digest.unwrap_or_default())
+            (library.to_owned(), interface)
         })
         .collect()
 }
 
-/// Whether every interface a namespace was resolved against is still the one `loaves` admits.
+/// Whether every interface a namespace was resolved against is still the one `loaves` admits. An unreadable one never
+/// is.
 pub fn package_interfaces_current(loaves: &LoafIndex, resolved: &PackageInterfaces) -> bool {
-    package_interfaces(loaves, resolved.iter().map(|(library, _)| library.as_str())) == *resolved
+    !resolved
+        .iter()
+        .any(|(_, interface)| *interface == PackageInterface::Unreadable)
+        && package_interfaces(loaves, resolved.iter().map(|(library, _)| library.as_str())) == *resolved
 }

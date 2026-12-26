@@ -293,11 +293,20 @@ pub struct ModuleDependencyInterface {
     public_library_type_identities: Arc<HashMap<String, PublicLibraryTypeIdentity>>,
     /// Historical provider symbols retained in declaration order for checker-wide semantic scans.
     symbol_rows: Arc<[(Symbol, Option<CanonicalSymbolId>)]>,
+    /// The checked rows this interface was built from when its own module's check sealed it: what the store keeps of
+    /// the module, so its publication reuses them instead of collecting them again.
+    checked_rows: Option<Arc<CheckedNamespaceInterface>>,
     /// Deferred receipt and external registrations for this installed interface.
     state: InterfaceState,
 }
 
 impl ModuleDependencyInterface {
+    /// The checked rows this interface was built from by its own module's seal; `None` for a restored or a
+    /// derived interface.
+    pub fn checked_rows(&self) -> Option<&Arc<CheckedNamespaceInterface>> {
+        self.checked_rows.as_ref()
+    }
+
     /// Render the shadow-comparison receipt only when a caller requests it.
     /// Both fresh and restored providers already have the immutable lookup tables used by ordinary checking.
     pub fn snapshot(&self) -> &ModuleDependencyInterfaceSnapshot {
@@ -453,9 +462,10 @@ impl TypeChecker {
     /// Seal the successfully checked current module as one immutable provider interface.
     ///
     /// The current module's declarations are already complete and its exact dependency closure is still installed.
-    /// Reusing the legacy cache extractors here captures provider-owned signatures, aliases, registries, traits,
-    /// derives, re-exports and nominal declaration scopes without checking a body again or merging dependency
-    /// closures. The resulting value does not answer lookup until the later routing stage.
+    /// A public namespace the store can hold is built from its checked rows, by the routine a restore uses, so a
+    /// consumer reads the same tables whether the module was checked in this build or reused from the store. Any
+    /// other module is never restored: the legacy cache extractors capture its provider-owned signatures, aliases,
+    /// registries, traits, derives, re-exports and nominal declaration scopes without checking a body again.
     pub fn seal_current_module_dependency_interface(
         &mut self,
         module_name: &str,
@@ -463,6 +473,11 @@ impl TypeChecker {
         exports: Arc<[ExportedSymbol]>,
         public_only: bool,
     ) -> Arc<ModuleDependencyInterface> {
+        if public_only && let Some(interface) = self.seal_from_rows(module_name, module_ast, &exports) {
+            return interface;
+        }
+        // Checker-derived only for what the rows cannot hold, never restored: a module with an unsupported declaration,
+        // an empty module, the standard package's complete projection, a cycle component (whose rows are per module).
         self.dependency_exports
             .insert(module_name.to_string(), Arc::clone(&exports));
         let module_path = self.prepare_current_provider_seal(module_name, module_ast, public_only);
@@ -662,8 +677,25 @@ impl TypeChecker {
             compiled_libraries: Arc::from(compiled_libraries),
             public_library_type_identities: Arc::new(public_library_type_identities),
             symbol_rows: Arc::from(facts.symbol_rows),
+            checked_rows: None,
             state: Default::default(),
         })
+    }
+
+    /// The namespace consumers read of a module whose checked rows the store can hold, built from them by the routine a
+    /// restore uses, so a reused module answers its consumers as its own check did; `None` when the rows cannot.
+    fn seal_from_rows(
+        &mut self,
+        module_name: &str,
+        module_ast: &Program,
+        exports: &Arc<[ExportedSymbol]>,
+    ) -> Option<Arc<ModuleDependencyInterface>> {
+        let path = self.provider_seal_path(module_name);
+        let rows = CheckedNamespaceInterface::from_checked(module_name, &path, module_ast, self).ok()??;
+        let interface = rows.interface_from_rows().ok()?;
+        self.dependency_exports
+            .insert(module_name.to_string(), Arc::clone(exports));
+        Some(interface)
     }
 
     /// Use the registered dependency path when present and otherwise the current module's path or name.

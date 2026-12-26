@@ -5,7 +5,8 @@ A compiler reads a namespace's body items and executable scopes only through a p
 has no source graph to pin, so its values are kept in the view `TEST_SCOPES_VIEW`: staged when the namespaces are
 sealed, offered through a snapshot of that view held under a reader lease for one compile, and removed by collection
 once no retained keyed namespace names them. Their keys name their module and their content digest, so equal values
-are stored once in this view; a value the program graph also holds is stored there as well (see `stage_keyed_scopes`).
+are stored once in this view, and written only when the view lacks them; a value the program graph also holds is
+stored there as well (see `stage_keyed_scopes`).
 """
 
 from std.fs import Path
@@ -65,14 +66,16 @@ pub def stage_keyed_scopes(
     store: Path, origin: str, modules: Borrowed[list[str]], scopes: Borrowed[ExecutableScopeInputs],
 ) -> Result[int, str]:
     """
-    Put the scopes and items the keyed modules' namespaces name into the scope view, and return how many there are.
+    Put the scopes and items the keyed modules' namespaces name into the scope view, and return how many it lacked.
 
-    The values come from the compile that checked the namespaces; a value already in the view is written again with
-    the same bytes. A value the program graph also holds is a second copy: the graph's values retire with its edges,
-    these with the keyed namespaces, and the two lifetimes are not shared.
+    The values come from the compile that checked the namespaces; a value the view already holds under its key, which
+    names its content digest, is not written again. The caller holds the namespaces' claim, and the staging reservation
+    of a seal it is about to write, so a collection keeps every value until the seal names them. A value the program graph also holds is a second
+    copy: the graph's values retire with its edges, these with the keyed namespaces, and the two lifetimes are not
+    shared.
     """
     view = store_result(snapshot(store, TEST_SCOPES_VIEW))?
-    mut transaction = begin(view)
+    mut transaction = begin(view.clone())
     mut staged = 0
     for module in modules:
         if module not in scopes.namespaces:
@@ -81,6 +84,8 @@ pub def stage_keyed_scopes(
             address = encode_record_key(key)?
             if address not in scopes.values:
                 return Err(f"compiled namespace {module} names a scope or item its compile did not write: {address}")
+            if store_result(locate_value(view.clone(), address))? is not None:
+                continue
             stage_put(transaction, address, scopes.values[address].value)
             staged += 1
     if staged > 0:

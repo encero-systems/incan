@@ -26,11 +26,15 @@ use incan_frontend::typechecker::{
 use incan_frontend::{diagnostics, typechecker};
 use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_semantics_core::SymbolOrigin;
-use loaf_interfaces::{loaded_loaf_interface, loaf_interfaces_current};
+use loaf_interfaces::{LoadedInterfaces, loaded_loaf_interface};
+use namespace_restore::{restore_namespaces, trace_refused};
 
 #[cfg(test)]
 mod collection_tests;
 mod loaf_interfaces;
+mod namespace_restore;
+#[cfg(test)]
+mod namespace_restore_tests;
 pub(crate) mod receiver_inheritance;
 use receiver_inheritance::SourceReceivers;
 
@@ -127,31 +131,56 @@ pub(crate) fn typecheck_modules(
     if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
         *record = None;
     }
-    let restored = restored_components(&namespace_records, context.cycle_peers);
-    let mut skipped = restored.clone();
-    if let Some(cache) = retained.as_deref() {
+    // A namespace that cannot be restored leaves the reused set and its module is checked again, which can make
+    // another reused namespace read; each round only shrinks the set, so this ends.
+    let (restored, checked_dependencies, last_readers) = loop {
+        let restored = restored_components(&namespace_records, context.cycle_peers);
+        let mut skipped = restored.clone();
         for (index, interface) in products.dependency_interfaces.iter_mut().enumerate() {
+            *interface = None;
             if Some(index) != observed
-                && let Some(entry) = cache.get(index)
+                && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(index))
             {
                 *interface = Some(Arc::clone(&entry.interface));
                 skipped[index] = true;
             }
         }
-    }
-    let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
-    let selected = namespace_records
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| restored[*index] && last_readers[*index].is_some())
-        .filter_map(|(index, row)| {
-            row.as_ref()
-                .map(|admitted| (index, modules[index].file_path.as_path(), admitted.interface()))
-        })
-        .collect::<Vec<_>>();
-    for (index, interface) in restore_dependency_interfaces(&selected, loaves).map_err(typecheck_failure)? {
-        products.dependency_interfaces[index] = Some(interface);
-    }
+        let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
+        let selected = namespace_records
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| restored[*index])
+            .filter_map(|(index, row)| {
+                let admitted = row.as_ref()?;
+                let read = last_readers[index].is_some();
+                (read || package.is_some() || !admitted.header().lowering_inputs.is_empty())
+                    .then(|| (index, modules[index].file_path.as_path(), admitted.interface(), read))
+            })
+            .collect::<Vec<_>>();
+        let mut refused = Vec::new();
+        for (index, outcome) in restore_namespaces(&selected, loaves).map_err(typecheck_failure)? {
+            match outcome {
+                // Stored rows name their package only through their declarations; this build's package is the one
+                // their module's check would give them.
+                Ok(Some(installed)) if !installed.declares_only_package(package) => {
+                    refused.push((
+                        index,
+                        "the stored namespace declares another package than this build".into(),
+                    ));
+                }
+                Ok(Some(installed)) => products.dependency_interfaces[index] = Some(installed),
+                Ok(None) => {}
+                Err(reason) => refused.push((index, reason)),
+            }
+        }
+        if refused.is_empty() {
+            break (restored, checked_dependencies, last_readers);
+        }
+        for (index, reason) in refused {
+            trace_refused(&modules[index].file_path, &reason);
+            namespace_records[index] = None;
+        }
+    };
     let interfaces_to_release = interface_release_points(&last_readers, context.cycle_peers);
     for (((idx, module), namespace), dep_indexes) in modules
         .iter()
@@ -168,7 +197,7 @@ pub(crate) fn typecheck_modules(
             let publication_info = if package.is_some() {
                 admitted
                     .interface()
-                    .publication_type_info()
+                    .publication_type_info(loaves)
                     .map_err(typecheck_failure)?
             } else {
                 None
@@ -423,6 +452,7 @@ impl CheckContext<'_> {
         let roots = std::iter::once(project_root)
             .chain(physical_root.as_deref())
             .collect::<Vec<_>>();
+        let mut interfaces = LoadedInterfaces::default();
         self.modules
             .iter()
             .map(|module| {
@@ -432,7 +462,10 @@ impl CheckContext<'_> {
                     .map(incan_loaf_names::portable);
                 let Some(source) = source else { return Ok(None) };
                 let refused = |error| format!("graph namespace `{source}` refused: {error:?}");
-                if !self.offered_loaf_interfaces_current(&source).map_err(refused)? {
+                if !self
+                    .offered_loaf_interfaces_current(&source, &mut interfaces)
+                    .map_err(refused)?
+                {
                     return Ok(None);
                 }
                 // An unchanged namespace is admitted by its header when the request offers one; its frame is opened
@@ -452,13 +485,18 @@ impl CheckContext<'_> {
 
     /// Whether every Loaf interface the request names for a namespace it selected by a key alone is the interface this
     /// unit loaded. A namespace a source graph selected names none, and its receipts witness what it read; a row of
-    /// another model admits nothing. A namespace that fails this is checked, not refused.
-    fn offered_loaf_interfaces_current(&self, source: &str) -> Result<bool, RecordAdapterFault> {
+    /// another model admits nothing. A namespace that fails this is checked, not refused. `interfaces` holds what the
+    /// check already read of each Loaf.
+    fn offered_loaf_interfaces_current(
+        &self,
+        source: &str,
+        interfaces: &mut LoadedInterfaces,
+    ) -> Result<bool, RecordAdapterFault> {
         Ok(match self.graph_body_records.namespace_loaf_interfaces(source)? {
             NamespaceLoafInterfaces::NotOffered => true,
             NamespaceLoafInterfaces::Unreadable => false,
             NamespaceLoafInterfaces::Named(named) => {
-                loaf_interfaces_current(&named, |key| loaded_loaf_interface(self.loaves, key))
+                interfaces.current(&named, |key| loaded_loaf_interface(self.loaves, key))
             }
         })
     }
@@ -997,79 +1035,18 @@ enum NamespaceAdmission {
 }
 
 impl NamespaceAdmission {
+    /// The admitted header.
+    fn header(&self) -> &incan_frontend::checker_records::GraphNamespaceHeader {
+        match self {
+            Self::Header(header) => header,
+            Self::Record(record) => &record.header,
+        }
+    }
+
     /// The admitted declaration surface.
     fn interface(&self) -> &Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface> {
-        match self {
-            Self::Header(header) => &header.interface,
-            Self::Record(record) => &record.header.interface,
-        }
+        &self.header().interface
     }
-}
-
-type SelectedNamespace<'a> = (
-    usize,
-    &'a Path,
-    &'a Arc<dyn incan_frontend::checker_records::GraphNamespaceInterface>,
-);
-type InstalledNamespace = (usize, Arc<ModuleDependencyInterface>);
-
-/// Materialize only the sealed namespaces a checked module reads, admitting the compiled types they name under the
-/// provider instances `loaves` selects. Disjoint immutable interfaces can be decoded independently. The requesting
-/// checker still installs their tables in source dependency order.
-fn restore_dependency_interfaces(
-    selected: &[SelectedNamespace<'_>],
-    loaves: &Arc<LoafIndex>,
-) -> Result<Vec<InstalledNamespace>, String> {
-    /// Decode one contiguous batch in dependency order and retain its original module indexes.
-    fn restore(
-        batch: &[SelectedNamespace<'_>],
-        parent: &tracing::Span,
-        loaves: &Arc<LoafIndex>,
-    ) -> Result<Vec<InstalledNamespace>, String> {
-        batch.iter().map(|&(index, path, interface)| {
-            let _install = tracing::trace_span!(target: "incan::invocation", parent: parent, "incan_driver::restore_dependency_interface", module = %path.display()).entered();
-            Ok((index, interface.installable_in(loaves)?.rebound_to(loaves)))
-        }).collect()
-    }
-
-    const MAX_WORKERS: usize = 4;
-    let parent = tracing::Span::current();
-    if selected.len() < MAX_WORKERS * 2 {
-        return restore(selected, &parent, loaves);
-    }
-    let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let jobs = crate::invocation_inputs::setting("INCAN_JOBS")
-        .and_then(|value| value.into_string().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(MAX_WORKERS);
-    let workers = available.min(jobs).clamp(1, MAX_WORKERS);
-    if workers == 1 {
-        return restore(selected, &parent, loaves);
-    }
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for batch in selected.chunks(selected.len().div_ceil(workers)) {
-            let dispatch = &dispatch;
-            let parent = &parent;
-            let task = std::thread::Builder::new()
-                .name(format!("incan-namespace-{}", batch[0].0))
-                .stack_size(incan_frontend::compiler_stack::compiler_stack_bytes())
-                .spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || restore(batch, parent, loaves))
-                })
-                .map_err(|error| format!("could not start dependency interface worker: {error}"))?;
-            tasks.push(task);
-        }
-        let mut interfaces = Vec::with_capacity(selected.len());
-        for task in tasks {
-            match task.join() {
-                Ok(result) => interfaces.extend(result?),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        Ok(interfaces)
-    })
 }
 
 /// Whether a module only consumes the stored callable guarantees of the modules it is checked with: a module that

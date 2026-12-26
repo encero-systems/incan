@@ -22,7 +22,7 @@ fn restored_namespace_access_guides_fresh_calls() -> Result<(), Box<dyn std::err
             &std::collections::HashSet::new(),
             &[true, false],
             &[],
-        );
+        )?;
         assert_eq!(modules[0].bodies, provider.bodies);
         let caller = modules[1].bodies.first().ok_or("missing fresh caller")?;
         let operand = caller
@@ -39,6 +39,26 @@ fn restored_namespace_access_guides_fresh_calls() -> Result<(), Box<dyn std::err
             .ok_or("missing caller operand")?;
         assert_eq!(operand.fact == bir::OwnershipFact::Borrow, access == InferredShared);
     }
+    Ok(())
+}
+
+/// Each module of a settlement has one restored-namespace flag; another count is refused before anything settles.
+#[test]
+fn a_settlement_with_another_count_of_restored_flags_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, _, module) = checked_seed("def caller() -> int:\n    return 1\n")?;
+    let mut modules = [module.clone()];
+    let refused = crate::body_ir::settle_shared_reads_with_namespaces(
+        &mut modules,
+        &[],
+        &std::collections::HashSet::new(),
+        &[false, true],
+        &[],
+    );
+    assert_eq!(
+        refused,
+        Err(crate::body_ir::RestoredFlagsMismatch { modules: 1, flags: 2 })
+    );
+    assert_eq!(modules[0].bodies, module.bodies);
     Ok(())
 }
 
@@ -106,7 +126,7 @@ def caller(owner: Holder) -> None:
             &std::collections::HashSet::new(),
             &[false],
             &[&facts],
-        );
+        )?;
         Ok::<_, Box<dyn std::error::Error>>(module)
     };
     let mut origin = settled("println(owner.revision)")?;

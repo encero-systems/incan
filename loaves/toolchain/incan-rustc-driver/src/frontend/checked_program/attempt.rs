@@ -140,6 +140,7 @@ fn finish_checked_attempt(
         (reads_by_module, settled_inputs),
         graph_body_records,
         &restored,
+        session.loaves(),
         observes_graph,
         collects_codegraph,
     )?;

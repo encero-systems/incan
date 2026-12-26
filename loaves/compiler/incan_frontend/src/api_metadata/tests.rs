@@ -679,6 +679,7 @@ pub class Writer:
     let api_methods = methods(
         &class.methods,
         &class.method_aliases,
+        &class.method_partials,
         &checked_methods,
         &checker,
         &["demo".to_string()],
@@ -807,6 +808,7 @@ pub class Parser:
     let api_methods = methods(
         &class.methods,
         &class.method_aliases,
+        &class.method_partials,
         &checked_methods,
         &checker,
         &["demo".to_string()],

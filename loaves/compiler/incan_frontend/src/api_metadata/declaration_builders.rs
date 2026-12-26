@@ -101,6 +101,7 @@ pub(super) fn api_model(
         methods: methods(
             &model.methods,
             &model.method_aliases,
+            &model.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -146,6 +147,7 @@ pub(super) fn api_class(
         methods: methods(
             &class.methods,
             &class.method_aliases,
+            &class.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -200,6 +202,7 @@ pub(super) fn api_trait(
         methods: methods(
             &trait_decl.methods,
             &trait_decl.method_aliases,
+            &trait_decl.method_partials,
             &export.methods,
             checker,
             module_path,
@@ -256,6 +259,7 @@ pub(super) fn api_enum(
         methods: methods(
             &enum_decl.methods,
             &[],
+            &[],
             &export.methods,
             checker,
             module_path,
@@ -305,6 +309,7 @@ pub(super) fn api_newtype(
         methods: methods(
             &newtype.methods,
             &newtype.method_aliases,
+            &newtype.method_partials,
             &export.methods,
             checker,
             module_path,

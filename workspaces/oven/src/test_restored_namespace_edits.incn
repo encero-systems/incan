@@ -1,0 +1,112 @@
+"""A program built again after an edit reads its reused modules' namespaces as their own check left them."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+const PROJECT: str = """[project]
+name = "restored_edits"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+const MAIN: str = """from helper import greeting
+
+
+def main() -> None:
+    println(greeting())
+"""
+# `Grid` inherits `get` from a class of another module. The edit changes only `helper`, so `uses` is reused.
+const PARTS: str = """pub class Cells:
+    pub size: int
+
+    pub def get(self, index: int) -> int:
+        return index + 3
+"""
+const USES: str = """from parts import Cells
+
+
+pub class Grid extends Cells:
+    pub rows: int
+"""
+const GRID_HELPER: str = """from uses import Grid
+
+
+pub def greeting() -> str:
+    grid = Grid(size=1, rows=2)
+    return f"GREETING {grid.get(1)}"
+"""
+model EditedProgram:
+    """One program built in its own Bakery, edited, and built again."""
+
+    root: Path
+    binary: str
+
+    def bakery(self) -> Path:
+        """The project's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def place(self, files: list[tuple[str, str]]) -> Result[None, str]:
+        """Write each of `files` under the project root."""
+        for (name, text) in files:
+            path = self.root.joinpath(name)
+            make_directory(path.parent())?
+            write(path, text)?
+        return Ok(None)
+
+    def run(self, expected: str) -> Result[None, str]:
+        """Build and run the program against the project's Bakery and require that it prints `expected`."""
+        mut command = Command.new(self.binary)
+        command.args(["run", self.root.joinpath("src/main.incn").0, "--profile", "debug"]).current_dir(
+            self.root.0,
+        ).env("INCAN_BAKERY", self.bakery().0)
+        result = command.output().map_err((error) => str(error))?
+        printed = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        if not result.status.success():
+            return Err(printed + str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        assert printed == expected + "\n", f"expected {expected}, printed {printed}"
+        return Ok(None)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine this test started."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+
+def build_edit_build(
+    files: list[tuple[str, str]],
+    first: str,
+    edit: list[tuple[str, str]],
+    second: str,
+) -> Result[None, str]:
+    """Build `files` and require `first`, then write `edit` and require `second` from the next build."""
+    scratch = scratch_directory()?
+    program = EditedProgram(
+        root=io_result(scratch.path().resolve())?,
+        binary=get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"),
+    )
+    outcome = program.place(files).and_then((_) => program.run(first)).and_then((_) => program.place(edit)).and_then(
+        (_) => program.run(second),
+    )
+    program.stop()?
+    return outcome
+
+
+pub def test_a_reused_subclass_keeps_the_methods_it_inherits_after_a_body_edit_elsewhere() -> Result[None, str]:
+    """The stored namespace of `uses` holds `Grid`'s whole method table, its inherited `get` included."""
+    files = [
+        ("loaf.toml", PROJECT),
+        ("src/main.incn", MAIN),
+        ("src/parts.incn", PARTS),
+        ("src/uses.incn", USES),
+        ("src/helper.incn", GRID_HELPER.replace("GREETING", "hello")),
+    ]
+    edit = [("src/helper.incn", GRID_HELPER.replace("GREETING", "hi"))]
+    return build_edit_build(files, "hello 4", edit, "hi 4")

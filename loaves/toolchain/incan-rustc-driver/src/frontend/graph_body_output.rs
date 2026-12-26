@@ -383,14 +383,20 @@ impl GraphBodyOutput {
         }
         if !self.library_owner_census
             && (provider.is_some() || publication.is_some())
-            && let Some(mut interface) =
-                incan_frontend::typechecker::CheckedNamespaceInterface::from_checked_with_publication(
+            && let Some(mut interface) = match provider
+                .and_then(|provider| provider.checked_rows())
+                .filter(|rows| rows.module_path() == module.path_segments.as_slice())
+            {
+                // The seal already collected these rows and built the provider from them.
+                Some(rows) => rows.as_ref().clone().with_publication(&module.ast, publication)?,
+                None => incan_frontend::typechecker::CheckedNamespaceInterface::from_checked_with_publication(
                     &module.name,
                     &module.path_segments,
                     &module.ast,
                     checker,
                     publication,
-                )?
+                )?,
+            }
         {
             if let Some(provider) = provider {
                 interface.bind_provider_carriers(provider)?;

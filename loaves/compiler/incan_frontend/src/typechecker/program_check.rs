@@ -542,6 +542,7 @@ impl TypeChecker {
         }
         self.refuse_untyped_values();
         self.finish_async_call_uses(0);
+        self.note_shadowed_adoption_refusals();
         // Split fatal errors from non-fatal diagnostics.
         let all = std::mem::take(&mut self.errors);
         let (fatal, non_fatal): (Vec<_>, Vec<_>) = all

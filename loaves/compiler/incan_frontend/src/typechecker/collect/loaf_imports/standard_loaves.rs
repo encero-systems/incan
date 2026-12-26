@@ -86,7 +86,15 @@ impl TypeChecker {
         module_path: &[String],
         name: &str,
     ) -> Option<Vec<String>> {
-        let declaration = self.loaf_trait_declaration(module_path, name)?;
+        Some(Self::api_trait_rust_derive_paths(
+            self.loaf_trait_declaration(module_path, name)?,
+        ))
+    }
+
+    /// The Rust derive paths a checked trait declaration declares (`@rust.derive(...)`), in declaration order.
+    pub(in crate::typechecker) fn api_trait_rust_derive_paths(
+        declaration: &crate::api_metadata::ApiTrait,
+    ) -> Vec<String> {
         let mut paths = Vec::new();
         for decorator in &declaration.decorators {
             if core_decorators::from_str(&decorator.path.join(".")) != Some(DecoratorId::RustDerive) {
@@ -105,7 +113,7 @@ impl TypeChecker {
                 }
             }
         }
-        Some(paths)
+        paths
     }
 
     /// The RFC 024 `__derives__` trait list a Loaf module publishes in its checked API metadata.
@@ -134,7 +142,7 @@ impl TypeChecker {
     ) -> (Vec<String>, String) {
         let written = (module_path.to_vec(), name.to_owned());
         let Some((library, mut module)) = self.loaf_module(module_path) else {
-            return written;
+            return self.derive_entry_declaration(module_path, name).unwrap_or(written);
         };
         let Some(api) = self
             .loaves

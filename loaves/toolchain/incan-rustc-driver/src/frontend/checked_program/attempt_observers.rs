@@ -106,7 +106,7 @@ impl AttemptObservers {
                 let Some(interface) = analysis.lowering_namespace_interface(&source) else {
                     continue;
                 };
-                let contribution = interface.publication()?.ok_or_else(|| format!(
+                let contribution = interface.publication(session.loaves())?.ok_or_else(|| format!(
                     "library namespace `{source}` has no publication contribution; rebuild it with the current compiler"
                 ))?;
                 if contribution.package != package_identity || contribution.module_path != module.path_segments {
@@ -164,6 +164,7 @@ impl AttemptObservers {
         inputs: SettledCallInputs,
         graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
         restored: &BTreeSet<String>,
+        loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
         observes_graph: bool,
         collects_codegraph: bool,
     ) -> Result<(Option<Vec<u8>>, CheckedPublication), String> {
@@ -178,6 +179,7 @@ impl AttemptObservers {
             analysis,
             inputs,
             graph_body_records,
+            loaves,
             observes_graph,
             collects_codegraph,
             documentation.as_deref(),
@@ -193,6 +195,7 @@ impl AttemptObservers {
         mut analysis: CompilationAnalysis,
         (reads_by_module, settled_inputs): SettledCallInputs,
         graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
+        loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
         observes_graph: bool,
         collects_codegraph: bool,
         signature_documentation: Option<&[u8]>,
@@ -224,7 +227,7 @@ impl AttemptObservers {
             graph_body_records.publishes_namespace_planning(),
         )?;
         let member_owners =
-            graph_body_output.selected_generic_members(modules, own_bodies, &analysis, &cacheable_bodies)?;
+            graph_body_output.selected_generic_members(modules, own_bodies, &analysis, &cacheable_bodies, loaves)?;
         drop(reads_by_module);
         drop(settled_inputs);
         // Ordinary graph rows own their inputs. Only the optional codegraph still reads the analysis.

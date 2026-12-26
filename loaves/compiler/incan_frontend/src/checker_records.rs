@@ -2,7 +2,6 @@
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
 use crate::body_ir::{SettledCallError, SettledCallRead};
-use crate::loaf_index::LoafIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,11 +9,13 @@ use std::sync::{Arc, Mutex};
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId, StableDeclarationLocation};
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
+mod namespace_interface;
 mod namespace_planning;
 mod namespace_planning_error;
 mod owner_records;
 
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use namespace_interface::GraphNamespaceInterface;
 pub use namespace_planning::{
     NamespaceDeclarationUse, NamespacePlanningSource, NamespaceReceiverDemand, NamespaceReceiverRow,
 };
@@ -46,59 +47,6 @@ pub struct CompletedGraphBody {
     pub record: GraphBodyRecord,
     /// The method lookups this activation actually evaluated, in sidecar order within each row.
     pub method_reads: Vec<Vec<String>>,
-}
-
-/// The module identity is needed to select a namespace. Its checked declaration tables are only needed
-/// when a source module imports it. The compiler adapter owns the authenticated encoding in between.
-pub trait GraphNamespaceInterface: std::fmt::Debug + Send + Sync {
-    /// True when the checked root belongs to this collected module, including synthetic module paths.
-    fn belongs_to(&self, name: &str, path: &[String]) -> bool;
-
-    /// Materialize and validate all declarations before another checker observes their lookup tables.
-    fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String>;
-
-    /// Materialize the declarations for a checker whose Loaves resolve the package paths a stored namespace names.
-    fn installable_in(&self, _: &Arc<LoafIndex>) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
-        self.installable()
-    }
-
-    /// The Loaf interfaces the installed declarations were resolved against; empty when none was needed or none yet.
-    fn package_interfaces(&self) -> crate::package_paths::PackageInterfaces {
-        Vec::new()
-    }
-
-    /// Materialize a library contribution only when library publication consumes the admitted namespace.
-    fn publication(&self) -> Result<Option<Arc<crate::library_publication::ModulePublication>>, String>;
-
-    /// Supply only the declaring nominal-name scope needed by library API documentation.
-    fn publication_type_info(&self) -> Result<Option<Arc<crate::typechecker::TypeCheckInfo>>, String>;
-
-    /// Project the checked member authorities only when retained generic requests need them.
-    fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String>;
-}
-
-impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
-    fn belongs_to(&self, name: &str, path: &[String]) -> bool {
-        self.module_name() == name && self.module_path() == path
-    }
-
-    fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
-        self.installable().map_err(String::from)
-    }
-
-    /// Lend the same source-owned contribution as the namespace's typed record.
-    fn publication(&self) -> Result<Option<Arc<crate::library_publication::ModulePublication>>, String> {
-        Ok(self.publication())
-    }
-
-    /// Supply the retained nominal names without reconstructing expression-checking facts.
-    fn publication_type_info(&self) -> Result<Option<Arc<crate::typechecker::TypeCheckInfo>>, String> {
-        Ok(self.publication_type_info())
-    }
-
-    fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String> {
-        Ok(self.lowering_member_owners())
-    }
 }
 
 pub use internal_models_native::namespace_layout_records::{NamespacePreparationRecord, NamespaceReceiverCall};

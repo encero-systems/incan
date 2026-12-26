@@ -1,5 +1,6 @@
 //! A resident namespace that names package declarations by path is served only against the Loaves it was resolved
-//! against, and a stored namespace of an earlier schema is not admitted.
+//! against, every consumer of it reads one restore against the session's Loaves, and a stored namespace of an earlier
+//! schema is not admitted.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -50,10 +51,10 @@ fn checked(source: &str) -> TestResult<CheckedNamespaceInterface> {
 }
 
 /// The same stored bytes against the same Loaves are served resident. Against a Loaf whose digest changed, as an edit
-/// that moves a declaration changes it, they are restored again, and what that restore resolved replaces the entry
-/// resolved against the superseded Loaf, which leaves the resident set.
+/// that moves a declaration changes it, they are restored again, and the entry is kept beside the one resolved against
+/// the other Loaf: a process that alternates between the two Loaf sets decodes neither again.
 #[test]
-fn a_resident_namespace_is_restored_again_when_a_loaf_it_names_changed() -> TestResult {
+fn a_resident_namespace_is_restored_once_for_each_loaf_set_it_is_resolved_against() -> TestResult {
     let root = tempfile::tempdir()?;
     let placed = kit(&root.path().join("placed"), "0.1.0")?;
     let moved = kit(&root.path().join("moved"), "0.1.1")?;
@@ -84,10 +85,10 @@ fn a_resident_namespace_is_restored_again_when_a_loaf_it_names_changed() -> Test
         after_move.checked.to_bytes(&CheckedNamespaceCrumb)?,
         at_moved.to_bytes(&CheckedNamespaceCrumb)?
     );
-    assert!(super::published(&digest, Some(&placed)).is_none());
     assert!(super::published(&digest, None).is_none());
+    assert!(Arc::ptr_eq(&restore(&placed, &at_placed)?, &first));
     assert!(Arc::ptr_eq(&restore(&moved, &at_moved)?, &after_move));
-    assert_eq!((decoded.get(), super::resident_hits() - hits), (2, 2));
+    assert_eq!((decoded.get(), super::resident_hits() - hits), (2, 3));
     Ok(())
 }
 
@@ -116,6 +117,34 @@ fn a_namespace_stored_under_the_previous_schema_is_not_admitted() -> TestResult 
         &digest.to_vec(),
     )?;
     let (admitted, _) = super::admit("domain.incn", &proof, super::tests::view(&earlier)?)?;
-    assert!(admitted.installable().is_err());
+    assert!(admitted.installable(&super::tests::no_loaves()?).is_err());
+    Ok(())
+}
+
+/// A namespace that names package declarations by path is restored against the session's Loaves by whichever consumer
+/// opens it first, lowering included, and every later consumer reads that one restore: an entry module no checker
+/// installs is still whole for lowering and publication.
+#[test]
+fn every_consumer_of_a_namespace_naming_package_paths_reads_one_restore_against_the_session_loaves() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let loaves = kit(root.path(), "0.1.0")?;
+    let interface = checked("pub class Box:\n    pub def wrap[T](self, value: T) -> T:\n        return value\n")?;
+    let owners = interface.lowering_member_owners();
+    let bytes = interface.to_bytes(&CheckedNamespaceCrumb)?;
+    let named = package_interfaces(&loaves, ["kit"]);
+    let (proof, _) = super::remember_published("domain.incn", &bytes, interface, named.clone(), true)?;
+    let (admitted, _) = super::admit("domain.incn", &proof, super::tests::view(&bytes)?)?;
+    assert!(admitted.package_interfaces().is_empty());
+    let digests = super::interface_digests();
+    let hits = super::resident_hits();
+    assert_eq!(admitted.lowering_member_owners(&loaves)?, owners);
+    assert_eq!(admitted.package_interfaces(), named);
+    admitted.publication(&loaves)?;
+    admitted.installable(&loaves)?;
+    assert_eq!(
+        (super::interface_digests() - digests, super::resident_hits() - hits),
+        (1, 1),
+        "the consumers did not share one restore"
+    );
     Ok(())
 }

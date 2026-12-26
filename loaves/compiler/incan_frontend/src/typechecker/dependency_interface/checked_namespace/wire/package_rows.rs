@@ -154,11 +154,9 @@ pub(super) fn restored_identity(stored: CanonicalSymbolId, row: usize) -> Result
             if !same {
                 return Err("a package path row names another declaration".into());
             }
-            assert_eq!(
-                stored_row(&current.declaration_span),
-                None,
-                "a resolved package identity carries a row marker"
-            );
+            if stored_row(&current.declaration_span).is_some() {
+                return Err("a resolved package identity carries a row marker".into());
+            }
             Ok(current.clone())
         }
         _ => Err("a package path row outside a package path scope".into()),

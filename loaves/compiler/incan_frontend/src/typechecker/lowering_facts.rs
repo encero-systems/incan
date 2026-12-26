@@ -2,8 +2,8 @@
 
 use super::{
     CanonicalSymbolId, ClassInfo, CompileError, Declaration, HashMap, HashSet, ImportPath, NewtypeInfo, Program,
-    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, Visibility,
-    trait_capabilities, type_info,
+    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, SymbolOrigin, TypeBoundInfo, TypeChecker, TypeInfo,
+    Visibility, trait_capabilities, type_info,
 };
 
 impl TypeChecker {
@@ -186,8 +186,9 @@ impl TypeChecker {
             let Some(info) = self.lookup_trait_adoption_info(&adoption).cloned() else {
                 continue;
             };
+            let trait_key = self.adoption_lowering_trait_key(&adoption);
             for (method_name, method) in &info.methods {
-                self.type_info.traits.record_method(&adoption.name, method_name, method);
+                self.type_info.traits.record_method(&trait_key, method_name, method);
             }
         }
         self.record_standard_trait_methods();
@@ -205,6 +206,21 @@ impl TypeChecker {
         newtype_construction.extend(self.module_path_newtypes());
         newtype_construction.extend(reached_newtypes);
         self.record_newtype_construction_metadata(newtype_construction);
+    }
+
+    /// The trait key under which lowering retains the methods of the trait `adoption` adopts: the adoption's spelling,
+    /// or, where that spelling binds another trait declaration here (see
+    /// [`Self::adoption_spelling_binds_another_trait`]), the adopted trait's module-qualified name, as dependency
+    /// traits are retained, so the adopted trait's methods never replace those of the same-named trait of this module.
+    fn adoption_lowering_trait_key(&self, adoption: &TypeBoundInfo) -> String {
+        match (&adoption.module_path, &adoption.source_name) {
+            (Some(module_path), source_name) if self.adoption_spelling_binds_another_trait(adoption) => format!(
+                "{}.{}",
+                module_path.join("."),
+                source_name.as_deref().unwrap_or(adoption.name.as_str())
+            ),
+            _ => adoption.name.clone(),
+        }
     }
 
     /// Retain the dependency methods and the explicitly published supertrait and binder tables under their

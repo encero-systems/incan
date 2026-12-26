@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{
     CallArg, ClassDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry, EnumDecl, Expr, FieldDecl,
-    FunctionDecl, ImportDecl, ImportItem, ImportKind, ListEntry, MethodAliasDecl, MethodDecl, ModelDecl, NewtypeDecl,
-    Program, Span, Spanned, Statement, TraitDecl, TypeAliasDecl, Visibility,
+    FunctionDecl, ImportDecl, ImportItem, ImportKind, ListEntry, MethodAliasDecl, MethodDecl, MethodPartialDecl,
+    ModelDecl, NewtypeDecl, Program, Span, Spanned, Statement, TraitDecl, TypeAliasDecl, Visibility,
 };
 use crate::decorator_resolution;
 use crate::diagnostics::CompileError;

@@ -926,8 +926,9 @@ impl LoafIndex {
         self.entry(&entry.key)
     }
 
-    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
-    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+    /// The keys of the indexed Loaves whose package is `library`, in catalog order, from a name map built once per
+    /// index at the first ask.
+    pub fn package_keys(&self, library: &str) -> &[String] {
         let keys = self.package_keys.get_or_init(|| {
             let mut keys = BTreeMap::<String, Vec<String>>::new();
             for (key, entry) in &self.entries {
@@ -935,9 +936,13 @@ impl LoafIndex {
             }
             keys
         });
-        keys.get(library)
-            .into_iter()
-            .flatten()
+        keys.get(library).map_or(&[], Vec::as_slice)
+    }
+
+    /// Look up the catalog candidates that name a package, in the same order as the admitted catalog.
+    fn entries_for_package(&self, library: &str) -> impl Iterator<Item = &IndexedLoaf> {
+        self.package_keys(library)
+            .iter()
             .filter_map(|key| self.entries.get(key))
     }
 

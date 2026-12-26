@@ -2,9 +2,10 @@
 //! Loaf index resolves a path to the identity its library declares now.
 
 mod interfaces;
+mod member_signatures;
 mod resolve;
 mod write;
 
-pub use interfaces::{PackageInterfaces, package_interfaces, package_interfaces_current};
+pub use interfaces::{PackageInterface, PackageInterfaces, package_interfaces, package_interfaces_current};
 pub use resolve::PackagePathRefusal;
 pub use write::PackagePathWriter;

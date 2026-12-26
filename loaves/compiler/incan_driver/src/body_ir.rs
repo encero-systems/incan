@@ -77,6 +77,9 @@ pub enum BodyIrError {
     /// A source use requires a callable's input to lend a value that the selected frame cannot lend.
     #[error("source callable input check refused")]
     CallableInputs(Box<crate::diagnostics::CliDiagnosticFailure>),
+    /// Settlement was given restored-namespace flags that do not match its modules.
+    #[error(transparent)]
+    RestoredFlags(#[from] incan_frontend::body_ir::RestoredFlagsMismatch),
     /// The selected graph could not supply a namespace's authenticated executable frame.
     #[error("retained namespace Body IR refused")]
     NamespaceBody(Box<crate::diagnostics::CliDiagnosticFailure>),
@@ -267,7 +270,7 @@ fn lower_with_namespaces(
         &selected,
         &restored,
         &type_infos,
-    );
+    )?;
     analysis
         .callable_inputs
         .validate(modules, bodies)

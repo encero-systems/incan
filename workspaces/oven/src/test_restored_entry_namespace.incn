@@ -1,0 +1,118 @@
+"""An entry module reused after a body edit elsewhere is restored whole against the session's Loaves for lowering."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+
+const PROJECT: str = """[project]
+name = "restored_entry"
+version = "1.0.0"
+
+[project.scripts]
+main = "src/main.incn"
+"""
+# Nothing imports the entry module, so no checker installs its restored namespace; lowering reads it first. With the
+# `std` import its stored namespace names `Path` by package path, which only the session's Loaves resolve.
+const WITH_STD: str = """from std.fs import Path
+from helper import greeting
+
+
+model Place:
+    root: Path
+
+
+class Box:
+    pub def wrap[T](self, value: T) -> T:
+        return value
+
+
+def main() -> None:
+    place = Place(root=Path("here"))
+    box = Box()
+    println(f"{greeting()} {box.wrap(3)} {place.root.0}")
+"""
+const WITHOUT_STD: str = """from helper import greeting
+
+
+class Box:
+    pub def wrap[T](self, value: T) -> T:
+        return value
+
+
+def main() -> None:
+    box = Box()
+    println(f"{greeting()} {box.wrap(3)} here")
+"""
+const HELPER: str = """pub def greeting() -> str:
+    return "GREETING"
+"""
+
+model RestoredEntry:
+    """One program built in its own Bakery, then built again after a body edit in the module its entry imports."""
+
+    root: Path
+    helper: str
+    binary: str
+
+    def bakery(self) -> Path:
+        """The project's own store, whose engine this test starts and stops."""
+        return self.root.joinpath("bakery")
+
+    def greet(self, greeting: str) -> Result[None, str]:
+        """Write `helper` with `greeting` as what its function returns: an edit of a body alone."""
+        return write(self.root.joinpath("src/helper.incn"), self.helper.replace("GREETING", greeting))
+
+    def run(self, greeting: str) -> Result[None, str]:
+        """Build and run the program against the project's Bakery and require what it prints."""
+        mut command = Command.new(self.binary)
+        command.args(["run", self.root.joinpath("src/main.incn").0, "--profile", "debug"]).current_dir(
+            self.root.0,
+        ).env("INCAN_BAKERY", self.bakery().0)
+        result = command.output().map_err((error) => str(error))?
+        printed = str(from_utf8(result.stdout).map_err((error) => str(error))?)
+        if not result.status.success():
+            return Err(printed + str(from_utf8(result.stderr).map_err((error) => str(error))?))
+        expected = f"{greeting} 3 here\n"
+        assert printed == expected, f"expected {expected}, printed {printed}"
+        return Ok(None)
+
+    def stop(self) -> Result[None, str]:
+        """End the engine this test started."""
+        if self.bakery().joinpath("CURRENT").is_file():
+            return stop_example_engine(self.binary, self.bakery())
+        return Ok(None)
+
+
+def edit_after_build(files: list[tuple[str, str]], helper: str) -> Result[None, str]:
+    """Build and run the program `files` make with `helper`, edit only the body of `helper`, and build and run again."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    for (name, text) in files:
+        path = root.joinpath(name)
+        make_directory(path.parent())?
+        write(path, text)?
+    program = RestoredEntry(
+        root=root,
+        helper=helper,
+        binary=get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"),
+    )
+    outcome = program.greet("hello").and_then((_) => program.run("hello")).and_then(
+        (_) => program.greet("hi"),
+    ).and_then((_) => program.run("hi"))
+    program.stop()?
+    return outcome
+
+
+pub def test_an_entry_module_naming_std_declarations_builds_again_after_a_body_edit_elsewhere() -> Result[None, str]:
+    """The entry module's stored namespace names `Path` by package path and is restored with the session's Loaves."""
+    return edit_after_build([("loaf.toml", PROJECT), ("src/main.incn", WITH_STD)], HELPER)
+
+
+pub def test_an_entry_module_without_package_paths_builds_again_after_a_body_edit_elsewhere() -> Result[None, str]:
+    """The same edit where the entry module's stored namespace names no package declaration."""
+    return edit_after_build([("loaf.toml", PROJECT), ("src/main.incn", WITHOUT_STD)], HELPER)

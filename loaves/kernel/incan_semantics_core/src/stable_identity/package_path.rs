@@ -20,7 +20,8 @@ pub struct PackagePathStep {
     pub name: String,
     /// The member's declaration category.
     pub kind: SemanticSourceTargetKind,
-    /// The member's checked signature, where it is known and separates overloads.
+    /// The signature that separates the member from the other overloads of its name; none for a member that is the
+    /// only one of its name.
     pub signature: Option<DeclarationSignature>,
     /// Whether the compiler generated the member from its owner rather than reading it from a source declaration.
     pub generated: bool,
@@ -79,14 +80,17 @@ impl PackageDeclarationPath {
         }
     }
 
-    /// Whether `identity` has this path's last name, namespace and kind; its span and its owner are not compared.
-    pub fn names(&self, identity: &CanonicalSymbolId) -> bool {
+    /// Whether `identity`, whose declaration has `signature`, has this path's last name, namespace, kind and
+    /// signature; its span and its owner are not compared. Two overloads of one name have two signatures, so a path
+    /// names at most one of them; a path with no signature names only a declaration that has none.
+    pub fn names(&self, identity: &CanonicalSymbolId, signature: Option<&DeclarationSignature>) -> bool {
         match self.steps.last() {
             Some(step) => {
                 identity.namespace == step.namespace
                     && identity.declaration_name == step.name
                     && identity.kind == step.kind
                     && identity.origin == self.declaration.origin
+                    && step.signature.as_ref() == signature
             }
             None => {
                 identity.namespace == self.declaration.namespace
@@ -94,6 +98,7 @@ impl PackageDeclarationPath {
                     && identity.declaration_name == self.declaration.declaration_name
                     && identity.kind == self.declaration.kind
                     && identity.scope_discriminant.is_none()
+                    && self.declaration.signature.as_ref() == signature
             }
         }
     }
@@ -101,7 +106,7 @@ impl PackageDeclarationPath {
 
 #[cfg(test)]
 mod tests {
-    use super::{PackageDeclarationPath, PackagePathStep};
+    use super::{DeclarationSignature, PackageDeclarationPath, PackagePathStep};
     use crate::facts::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
     use crate::hir::HirSourceSpan;
 
@@ -134,7 +139,7 @@ mod tests {
             PackageDeclarationPath::top_level(&function("find", 20, 70), None)
         );
         let moved = function("lookup", 40, 95);
-        assert!(placed.as_ref().is_some_and(|path| path.names(&moved)));
+        assert!(placed.as_ref().is_some_and(|path| path.names(&moved, None)));
     }
 
     /// Only a module-level declaration of a package starts a path: a project module's declaration and a scoped binding
@@ -169,5 +174,43 @@ mod tests {
         assert!(first.is_some());
         assert_ne!(first, second);
         assert_eq!(first.as_ref().map(|path| path.steps().len()), Some(1));
+    }
+
+    /// A member step with a signature names the overload that has it and not another of its name; a step with none
+    /// names neither of two overloads.
+    #[test]
+    fn a_member_path_names_one_overload_by_its_signature() {
+        let signature = |spelling: &str| DeclarationSignature::from_wire(spelling.into());
+        let step = |signature| PackagePathStep {
+            namespace: SymbolNamespace::Member,
+            name: "get".into(),
+            kind: SemanticSourceTargetKind::Method,
+            signature,
+            generated: false,
+        };
+        let mut owner = function("Cells", 10, 90);
+        owner.kind = SemanticSourceTargetKind::Class;
+        let mut method = function("get", 20, 40);
+        method.namespace = SymbolNamespace::Member;
+        method.kind = SemanticSourceTargetKind::Method;
+        let by_int =
+            PackageDeclarationPath::top_level(&owner, None).map(|path| path.member(step(Some(signature("int")))));
+        assert!(
+            by_int
+                .as_ref()
+                .is_some_and(|path| path.names(&method, Some(&signature("int"))))
+        );
+        assert!(
+            !by_int
+                .as_ref()
+                .is_some_and(|path| path.names(&method, Some(&signature("str"))))
+        );
+        let unsigned = PackageDeclarationPath::top_level(&owner, None).map(|path| path.member(step(None)));
+        assert!(
+            !unsigned
+                .as_ref()
+                .is_some_and(|path| path.names(&method, Some(&signature("int"))))
+        );
+        assert!(unsigned.as_ref().is_some_and(|path| path.names(&method, None)));
     }
 }
