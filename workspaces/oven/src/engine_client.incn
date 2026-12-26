@@ -40,7 +40,7 @@ from installation_page import admitted_identity_at
 from unit_freshness import compiler_fingerprint, fingerprint
 from rust_target import inherited_deployment_configuration
 from home import home
-from home_paths import installation_catalog
+from home_paths import installation_catalog, written_installation_catalog
 from home_journal import RESUBMISSION_JOURNAL, HomeJournal, home_journal
 from engine_view_names import PROJECT_PREFIX, linked_project_view, project_view_source
 from home_views import selected_home_view
@@ -498,7 +498,7 @@ def installed_compiler() -> Result[CompilerSelection, str]:
     of its bakery, or, for an `INCAN_BAKERY` invocation, which binds no view, in the home's installation catalog.
     """
     admitting = begin_work()
-    mut store = installation_catalog()?
+    mut store = written_installation_catalog()?
     mut view = str(HOME_VIEW)
     if let Some(bound) = selected_home_view()?:
         store = bakery()?

@@ -18,7 +18,7 @@ from intake import load_project, ManifestReader
 from manifest_intent import ProjectIntent
 from toolchain import installation
 # The version this Oven belongs to, which also names the directory in an earlier home.
-pub from home_paths import TOOLCHAIN, home
+pub from home_paths import TOOLCHAIN, home, written_home
 from error_text import intake_result
 from home_paths import toolchain_directory
 from target_selection import output_profile

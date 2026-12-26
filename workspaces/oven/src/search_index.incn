@@ -14,7 +14,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from files import json_text
-from home import home
+from home import home, written_home
 from loaf_local_graph import unique
 from publication import publish_binary
 from retained_reading_records import ReadingKind
@@ -93,6 +93,7 @@ def published_index(toolchain: Toolchain, available: Option[RegistryUnits], curr
     digest = hexlify(sha256.digest(encoded))
     path = home()?.joinpath("cache").joinpath("search-indexes").joinpath(digest + suffix)
     if not path.is_file():
+        _ = written_home()?
         path.parent().mkdir(true, true).map_err((error) => f"{path.parent().0}: {error.message()}")?
         publish_binary(path, encoded)?
     return Ok(path.0)

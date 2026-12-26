@@ -206,19 +206,22 @@ pub def prepare_directory_for(directory: str, running: Owner) -> Result[None, st
     Make a resident's private directory for the user `running`, and refuse one that another user owns or that anyone
     else can enter.
 
-    1. Create it, with its parents, one checked level at a time, as the user's own: a level another user put in its
-       place is refused before anything is created below it, and on Windows what an elevated process creates is taken
-       over by its account, so a machine whose every process is elevated can use it.
+    1. Create it, with its parents, one checked level at a time, as the user's own and private from its creation: a
+       level another user put in its place is refused before anything is created below it, and on Windows each level
+       is created as the account's own, also when the process runs elevated, so a machine whose every process is
+       elevated can use it.
     2. Refuse it when another user owns it, before anything about it changes; creation checks that too.
-    3. Restrict it to the user.
+    3. Close one the user made earlier that others can still enter.
     4. Refuse it when group or others can still enter it.
     """
     # 1 and 2. The directory exists, with the parents it needs, and belongs to the user; one that existed is left as it
     #    is until it passed. A process never makes another user's directory its own: root would change it, anyone else
     #    would fail midway.
     make_folder_as(directory, "folder", running)?
-    # 3. Only the user can enter it, whatever mode or access list it was created with.
-    restrict_to_owner(directory)?
+    # 3. A directory created here is private already; one an earlier toolchain made, checked above as the user's, is
+    #    closed to others.
+    if not only_owner_reaches(directory)?:
+        restrict_to_owner(directory)?
     # 4. A directory that group or others can still enter is never trusted with a socket.
     if not only_owner_reaches(directory)?:
         return Err(f"{directory} is accessible to others")
