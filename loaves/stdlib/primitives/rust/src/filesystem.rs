@@ -511,4 +511,23 @@ mod tests {
         assert_eq!(fs::read(&sealed)?, b"x");
         Ok(())
     }
+
+    /// A read-only file is refused where Windows flushes only through a handle that may write, and is flushed on Unix.
+    #[test]
+    fn a_read_only_file_is_flushed_before_its_mark() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("file");
+        std::fs::write(&path, "x")?;
+        super::set_file_mode(&path, 0o444)?;
+        let name = path.to_str().ok_or("not Unicode")?;
+        let flushed = super::sync_entry(name).map_err(|error| error.kind());
+        if cfg!(windows) {
+            assert_eq!(flushed, Err(std::io::ErrorKind::PermissionDenied));
+        } else {
+            assert_eq!(flushed, Ok(()));
+        }
+        super::remove_entry(name)?;
+        assert!(!path.exists());
+        Ok(())
+    }
 }

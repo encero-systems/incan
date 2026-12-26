@@ -462,4 +462,75 @@ mod tests {
         assert!(only_owner_reaches(inner)?);
         Ok(())
     }
+
+    /// The refusal covers the folder alone: its files can still be written and removed and its folders still take files,
+    /// while its own times and entries stay; asked for twice it is taken back once.
+    #[cfg(windows)]
+    #[test]
+    fn a_refusal_covers_the_folder_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        std::fs::create_dir_all(folder.join("below"))?;
+        std::fs::write(folder.join("file"), "a")?;
+        std::fs::write(root.path().join("outside"), "")?;
+        super::refuse_writes(&folder, true)?;
+        super::refuse_writes(&folder, true)?;
+        let name = folder.to_str().ok_or("not Unicode")?;
+        assert!(std::fs::rename(root.path().join("outside"), folder.join("outside")).is_err());
+        assert!(crate::filesystem::open_to_set_times(name).is_err());
+        std::fs::write(folder.join("file"), "b")?;
+        std::fs::remove_file(folder.join("file"))?;
+        std::fs::write(folder.join("below").join("new"), "")?;
+        super::refuse_writes(&folder, false)?;
+        std::fs::write(folder.join("new"), "")?;
+        Ok(())
+    }
+
+    /// An entry is observed with its place: where its path says, or in the folder that a junction on the path leads to.
+    /// A link is told as a link. A file that another handle shares with nobody can be observed all the same.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_is_observed_where_it_lies() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let base = crate::path_spelling::canonical_path(root.path().to_str().ok_or("not Unicode")?)?;
+        let (file, through) = (format!(r"{base}\real\file"), format!(r"{base}\link\file"));
+        std::fs::create_dir(format!(r"{base}\real"))?;
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&file)?;
+        crate::links::create_junction(format!(r"{base}\real"), format!(r"{base}\link"))?;
+        let (direct, place) = super::entry_and_place(&file)?;
+        assert!(direct.status.regular && place.is_none(), "{place:?}");
+        assert_eq!(direct.owner, super::path_owner(&file)?);
+        let (reached, place) = super::entry_and_place(&through)?;
+        assert!(reached.status.same_file(&direct.status));
+        let place = place.ok_or("the junction does not show")?;
+        assert_eq!(place.as_os_str().to_string_lossy().to_lowercase(), file.to_lowercase());
+        assert!(super::entry_status(&format!(r"{base}\link"))?.status.link);
+        Ok(())
+    }
+
+    /// A process that this one starts runs as the same account, which owns what this one creates.
+    #[cfg(windows)]
+    #[test]
+    fn a_started_process_has_this_user() -> Result<(), Box<dyn std::error::Error>> {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let owner = super::process_owner(&child);
+        child.kill()?;
+        child.wait()?;
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("private");
+        let name = folder.to_str().ok_or("not Unicode")?;
+        super::create_private_folder(name)?;
+        assert_eq!(owner?, super::path_owner(name)?);
+        Ok(())
+    }
 }

@@ -349,4 +349,17 @@ mod tests {
         );
         Ok(())
     }
+
+    /// An empty file, which Windows itself refuses to map, is a mapping without bytes on every host.
+    #[test]
+    fn an_empty_file_is_mapped() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("empty");
+        std::fs::write(&path, "")?;
+        let mapped = MappedFile::open(path.to_str().ok_or("not Unicode")?)?;
+        assert!(mapped.is_empty() && mapped.len() == 0);
+        assert!(mapped.view(0, 0).is_some_and(|view| view.is_empty() && view.read_u8(0).is_none()));
+        assert!(mapped.view(0, 1).is_none());
+        Ok(())
+    }
 }

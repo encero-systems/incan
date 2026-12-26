@@ -219,4 +219,17 @@ mod tests {
         assert!((start..start + size).contains(&function));
         Ok(())
     }
+
+    /// The headers end where the header says, and the program's file, asked for by its name now, is this test.
+    #[test]
+    fn the_running_program_names_its_file_and_headers() -> Result<(), Box<dyn std::error::Error>> {
+        let headers = super::main_executable_headers().ok_or("no headers")?;
+        assert!(headers.starts_with(b"MZ") && headers.len() >= 512, "{} bytes", headers.len());
+        assert_eq!(Some(headers.as_ptr().addr()), super::main_executable_base());
+        let file = std::fs::read(super::main_executable_path()?)?;
+        // The loader writes the real address into the mapped header; the DOS header stays as it is on disk.
+        assert_eq!(headers[..64], file[..64]);
+        assert_eq!(super::main_executable_path()?.canonicalize()?, std::env::current_exe()?.canonicalize()?);
+        Ok(())
+    }
 }
