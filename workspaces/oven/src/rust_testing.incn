@@ -6,11 +6,11 @@ from observation import PassReads
 from rust_activation import ActivationPurpose, DependencyDomain
 from rust_units import build_dependencies
 from rust_binaries import BuiltBinary, compile_binary
-from rust_build import RustBuild, prepared_build, rust_output, selected_toolchain
+from rust_build import RustBuild, prepared_build, rust_output, selected_toolchain, support_producers
 from rust_caller_graph import CallerIntake
 from source_security import NativeSourceScanner
 from rust_caller_plan import plan_callers
-from rust_registry import bind_installed_standard_registry, selected_registry
+from rust_registry import installed_source_registry, selected_registry
 from rust_manifest import RustBinary, rust_facet
 from toolchain_access import ToolchainAccess
 from rust_target import target_configuration
@@ -70,9 +70,14 @@ pub def build_rust_test_units(request: RustBuild, execute: bool = true) -> Resul
         caller_intake=Some(intake),
     )?
     # 2. A binary harness may link the root's production library, while a library harness compiles its own source.
-    # Test-only dependencies also keep the installed standard producers' exact registry bindings.
-    bind_installed_standard_registry(prepared.registry, facets, native_closures)?
-    prepared.registry = selected_registry(prepared.registry, facets, prepared.profile)?
+    # Test-only dependencies also keep the installed support and standard producers' exact registry bindings.
+    installed = installed_source_registry(
+        prepared.registry,
+        facets,
+        native_closures,
+        support_producers(facets, toolchain, prepared.manifests)?,
+    )?
+    prepared.registry = selected_registry(installed, facets, prepared.profile)?
     built = build_dependencies(prepared, facets, needs_library and declared.kind != "proc-macro")?
     library_key = production_library_key(root, facets, len(producers) > 0)?
     callers = plan_callers(facets)?

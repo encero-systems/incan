@@ -13,8 +13,15 @@ from observation import file_digest
 from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, TargetConfiguration
 from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
-from rust_registry import bind_installed_standard_registry, bind_standard_registry_facets
+from rust_registry import (
+    bind_installed_standard_registry,
+    bind_standard_registry_facets,
+    bind_support_registry_facets,
+    installed_source_registry,
+)
 from scratch import scratch_directory
+from standalone_rust import bind_linked_support
+from toolchain import NativeCrate, Toolchain
 from toolchain_native import retain_support_facet
 from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
@@ -304,6 +311,122 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
             recorded_digest = file_digest(Path(original.artifact))?
             selected_digest = file_digest(Path(changed.artifact))?
             assert entry in reason and recorded_digest in reason and selected_digest in reason, reason
+    return Ok(None)
+
+
+pub def test_a_support_built_facet_keeps_the_registry_entries_of_its_support_build() -> Result[None, str]:
+    """
+    A standard Loaf whose Rust facet the native support generation built selects that build's registry entries, not
+    the entries its own requests would select alone: one build of the crate serves every closure.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    return qualify_generation(home, home, check_support_registry_binding)
+
+
+def check_support_registry_binding(home: Path, root: Path) -> Result[None, str]:
+    """Support selected the wider serde for all its facets; the facet's own request alone prefers the exact one."""
+    wide_entry = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    mut wide = registry_product(home.joinpath("wide"), wide_entry, "wide payload")?
+    wide.features = ["alloc", "derive"]
+    wide.profile = "debug"
+    exact_entry = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    mut exact = registry_product(home.joinpath("exact"), exact_entry, "exact payload")?
+    exact.features = ["derive"]
+    producer = root.joinpath("support/clock")
+    make_directory(producer)?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + wide.artifact)])
+    write(producer.joinpath("native.json"), json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    declaration = JsonValue.object(
+        {
+            "loaf": JsonValue.string("crates-io/serde"),
+            "req": JsonValue.string("1"),
+            "features": JsonValue.array([JsonValue.string("derive")]),
+            "default-features": JsonValue.bool(false),
+        },
+    )
+    facet = LocalFacet(
+        project=root.joinpath("clock").0, package="test_clock", domain=DependencyDomain.Target, features=[],
+        local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    selection = RegistrySelection(
+        loaf="crates-io/serde", requirement="1", features=["derive"], default_features=false,
+    )
+    demand = RegistryDemand(selection=selection, domain="target")
+    alone = RegistryUnits(units=[wide.clone(), exact.clone()], search=[]).select([demand], "release")?
+    assert alone.artifact_for(selection, "target")? == exact.artifact, "the facet alone must prefer the exact entry"
+    mut bound = RegistryUnits(units=[wide.clone(), exact.clone()], search=[])
+    bind_support_registry_facets(bound, [facet], {facet.key(): producer}, NativeClosureInput())?
+    selected = bound.select([demand], "release")?
+    assert selected.artifact_for(selection, "target")? == wide.artifact, "the facet left its support build's entry"
+    return Ok(None)
+
+
+pub def test_a_consumer_of_a_support_built_crate_takes_its_installed_entries() -> Result[None, str]:
+    """
+    A project that reaches a support-built facet as source, or imports a registry crate beside a support-built crate it
+    links, takes the entries that installed build recorded: another coherent entry in the registry does not make its
+    closure ambiguous.
+    """
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    return qualify_generation(home, home, check_consumer_support_binding)
+
+
+def check_consumer_support_binding(home: Path, root: Path) -> Result[None, str]:
+    """Two debug serde entries both satisfy the facet's request; only the installed build's record decides."""
+    installed_entry = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    mut installed = registry_product(home.joinpath("installed"), installed_entry, "installed payload")?
+    installed.features = ["alloc", "derive"]
+    installed.profile = "debug"
+    other_entry = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    mut other = registry_product(home.joinpath("other"), other_entry, "other payload")?
+    other.features = ["derive"]
+    other.profile = "debug"
+    producer = root.joinpath("support/clock")
+    make_directory(producer)?
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + installed.artifact)])
+    write(producer.joinpath("native.json"), json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    declaration = JsonValue.object(
+        {
+            "loaf": JsonValue.string("crates-io/serde"),
+            "req": JsonValue.string("1"),
+            "features": JsonValue.array([JsonValue.string("derive")]),
+            "default-features": JsonValue.bool(false),
+        },
+    )
+    facet = LocalFacet(
+        project=root.joinpath("clock").0, package="test_clock", domain=DependencyDomain.Target, features=[],
+        local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    selection = RegistrySelection(
+        loaf="crates-io/serde", requirement="1", features=["derive"], default_features=false,
+    )
+    demand = RegistryDemand(selection=selection, domain="target")
+    # The standard binding runs too and resolves the selected standard-library directory.
+    make_directory(root.joinpath("stdlib"))?
+    available = RegistryUnits(units=[installed.clone(), other.clone()], search=[])
+    unbound = installed_source_registry(available, [facet], NativeClosureInput(), {})?
+    match unbound.select([demand], "debug"):
+        Ok(_) => return Err("a facet with two coherent entries and no installed record must stay ambiguous")
+        Err(reason) => assert "ambiguous compiled registry closure" in reason, reason
+    bound = installed_source_registry(available, [facet], NativeClosureInput(), {facet.key(): producer})?
+    selected = bound.select([demand], "debug")?
+    assert selected.artifact_for(selection, "target")? == installed.artifact, "the consumer selected the crate again"
+    # A standalone `rust::serde` import of a unit that also imports the support-built crate.
+    clock = producer.joinpath("libincan_platform_clock.rlib")
+    write(clock, "clock")?
+    toolchain = Toolchain(
+        driver="", sysroot="", rust_abi=[], externs=[NativeCrate(name="incan_platform_clock", path=clock.0)],
+        search=[], registry_units="",
+    )
+    unlinked = bind_linked_support(available, toolchain, ["serde"], ["serde"])?
+    assert unlinked.select([demand], "debug").is_err(), "a unit that links no support build has no recorded entry"
+    linked = bind_linked_support(available, toolchain, ["serde", "incan_platform_clock"], ["serde"])?
+    standalone = linked.select([demand], "debug")?
+    assert standalone.artifact_for(selection, "target")? == installed.artifact, "the import selected the crate again"
     return Ok(None)
 
 

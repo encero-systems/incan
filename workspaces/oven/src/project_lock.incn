@@ -51,8 +51,9 @@ from semver_req import (
     requirement_matches,
     version_text,
 )
+from rust_build import support_producers
 from rust_registry import (
-    bind_installed_standard_registry, read_registry_units_with_admission, registry_selection, resolve_registry,
+    installed_source_registry, read_registry_units_with_admission, registry_selection, resolve_registry,
     standard_source_root,
 )
 from store_path_conversion import ClientStoreAdmission
@@ -435,7 +436,12 @@ def reconcile(
     if let Some(known) = existing:
         if keeps_existing(known, requested_mode, mode):
             registry.recorded_bindings = retained_bindings(known, facets, registry.units)?
-    bind_installed_standard_registry(registry, facets, toolchain.native_closures)?
+    registry = installed_source_registry(
+        registry,
+        facets,
+        toolchain.native_closures,
+        support_producers(facets, toolchain, reader)?,
+    )?
     selected = resolve_registry(registry, facets, profile, root.0)?
     mut generated = resolved_lock(root, mode, identity, configuration.triple, facets, selected, reader)?
     projects = [("", root.0)] + [(facet_package(facet), facet.project) for facet in facets]
