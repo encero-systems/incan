@@ -46,7 +46,6 @@ from release_support import (
     baseline_summary,
     check_baseline,
     begin_step_trace,
-    counts_json,
     described_executable,
     digest,
     reclaim_paths,
@@ -54,13 +53,17 @@ from release_support import (
     run_reserved_steps,
     run_step,
     tree_bytes,
-    write_json,
 )
+from release_gate_totals import CENSUS_COUNTS
+from release_receipt_record import write_census_counts
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from shared_residents import shared_places
+from verification_gate_records import (
+    VERIFICATION_SETUP, phase_timing_file, record_gate_pass, reused_gates_from_environment,
+)
 from verification_bakery_storage import (
-    builder_bakery_retires, collect_retained_verification_bakery, owned_verification_builder,
-    retire_used_builder_bakery,
+    builder_bakery_retires, collect_retained_verification_bakery, collect_verification_bakery,
+    owned_verification_builder, retire_read_builder_bakery, retire_used_builder_bakery,
 )
 from verification_options import (
     RETAIN_VERIFICATION_BAKERY,
@@ -162,7 +165,11 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     """
     trace = verification_release_trace()?
     setup = begin_step_trace(trace, "verification-setup")?
-    prepared = prepare_verification(output, jobs, timeout_seconds)
+    # A continued release reuses the evidence directory whose setup and gates passed; the gates it names stay done.
+    reused = reused_gates_from_environment()
+    prepared = match VERIFICATION_SETUP in reused:
+        true => reopen(output, jobs, timeout_seconds)
+        false => prepare_verification(output, jobs, timeout_seconds)
     mut installation = finish_traced_result(trace, setup, prepared)?
     installation.trace = trace
 
@@ -171,7 +178,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
     installation.test_state = scratch.path().0
     write(installation.run.joinpath(TEST_STATE_RECORD), installation.test_state + "\n")?
     phase_started = Instant.now()
-    report, suites = run_concurrent_gates(installation)?
+    report, suites = run_concurrent_gates(installation, reused)?
     retain_phase_timing(installation, "concurrent-gates", phase_started)?
     if disposable_verification_views() and get_or(str(RETAIN_VERIFICATION_BAKERY), "") == "1":
         collect_retained_verification_bakery(installation.home, installation.run, timeout_seconds, trace)?
@@ -188,6 +195,25 @@ def prepare_verification(output: Path, jobs: int, timeout_seconds: int) -> Resul
     installation = prepare(output, jobs, timeout_seconds)?
     require_pristine_relocation_inputs(installation.home)?
     require_rust_std_dispatch(installed_toolchain(installation.home)?)?
+    record_gate_pass(installation.run, VERIFICATION_SETUP)?
+    return Ok(installation)
+
+
+def reopen(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
+    """
+    Take the one evidence directory an earlier attempt prepared and checked, for a continued release. Its gates that
+    did not pass run again from their start, so their completion evidence goes first.
+    """
+    runs = io_result(output.glob("run.*"))?
+    if len(runs) != 1:
+        return Err(f"a continued verification needs exactly one evidence directory in {output.0}")
+    mut installation = prepare(output, jobs, timeout_seconds, Some(runs[0]))?
+    reused = reused_gates_from_environment()
+    for name in verification_phase_names(jobs):
+        if name not in reused and phase_timing_file(installation.run, name).is_file():
+            io_result(phase_timing_file(installation.run, name).unlink())?
+    if installation.run.joinpath("phase-verifier").is_file():
+        io_result(installation.run.joinpath("phase-verifier").unlink())?
     return Ok(installation)
 
 
@@ -219,13 +245,17 @@ def verification_release_trace() -> Result[Option[ReleaseTrace], str]:
     return Ok(Some(ReleaseTrace.linked(Path(directory), parent, "scripts/verify_installation.incn")?))
 
 
-def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineReport, int], str]:
-    """Run the shared-home gates together, then give memory measurement the home to itself."""
+def run_concurrent_gates(installation: Installation, reused: list[str]) -> Result[tuple[BaselineReport, int], str]:
+    """
+    Run the shared-home gates together, then give memory measurement the home to itself. A gate a continued release
+    reuses keeps its place in the schedule but does not start; its recorded evidence stands in for it.
+    """
     physical = host_memory()
     jobs, width = match guarded_release_memory(physical) > 0:
         true => (1, 1)
         false => (installation.jobs, verification_gate_width(installation.jobs))
-    plans = verification_phase_plans(jobs)
+    every_plan = verification_phase_plans(jobs)
+    plans = [plan for plan in every_plan if verification_phase_name(plan.phase) not in reused]
     executable = current_exe().map_err((error) => error.to_string())?
     verifier = pin_phase_verifier(Path(executable.to_string_lossy().into_owned()), Path(installation.test_state))?
     disposable = get_or(str(RETIRE_BUILDER_BAKERY), "") == "1"
@@ -244,7 +274,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     between = ReleaseResidents(
         oven=installation.oven, home=installation.home, bakery=get_or("INCAN_BAKERY", ""), compilers_only=true,
     )
-    failed = run_all_failures(verifier.0, invocations, width, memory, len(ordinary), Some(between), installation.trace)?
+    failed = run_reader_phases(installation, verifier, invocations, width, memory, between)?
     mut names = [verification_phase_name(ordinary[index].phase) for index in failed]
     if builder_bakery_retires(len(failed), split_census):
         if let Some(bakery) = owned_bakery:
@@ -252,7 +282,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     if split_census:
         census = [plan for plan in plans if plan.phase == VerificationPhase.Census]
         invocation = verification_invocations(installation, census, jobs)?
-        if len(run_all_failures(verifier.0, invocation, 1, memory, 1, trace=installation.trace)?) != 0:
+        if len(run_reader_phases(installation, verifier, invocation, 1, memory)?) != 0:
             names.append(verification_phase_name(VerificationPhase.Census))
     retirement = begin_step_trace(installation.trace, "resident-retirement-before-memory")?
     finish_traced_result(installation.trace, retirement, between.retire())?
@@ -260,7 +290,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         names.append(verification_phase_name(VerificationPhase.Memory))
     if len(names) > 0:
         return Err(installed_verification_failure(installation.run, names))
-    for plan in plans:
+    for plan in every_plan:
         name = verification_phase_name(plan.phase)
         timing = phase_timing(installation.run, plan.phase)
         seconds = float(read(timing)?.strip())
@@ -271,6 +301,42 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         read(installation.run.joinpath("rust-facet-count.txt"))?.strip(),
     )
     return Ok((report, suites))
+
+
+def run_reader_phases(
+    installation: Installation,
+    verifier: Path,
+    invocations: list[Invocation],
+    width: int,
+    memory: int,
+    between: Option[ReleaseResidents] = None,
+) -> Result[list[int], str]:
+    """
+    Run the gates before memory as the host's phases: all together where the host runs them side by side, else one
+    gate per phase. A finished phase's projects are gone, so collection gives back the units only they reached in the
+    verification Bakery, and a later phase does not start on an earlier one's store growth.
+    """
+    groups = match width > 1:
+        true => [invocations]
+        false => [[invocation] for invocation in invocations]
+    mut failed: list[int] = []
+    mut start = 0
+    for group in groups:
+        ended = run_all_failures(verifier.0, group, width, memory, len(group), between, installation.trace)?
+        failed += [start + index for index in ended]
+        start += len(group)
+        if disposable_verification_views() and len(group) > 0:
+            label = match len(group) == 1:
+                true => group[0].name
+                false => "gates"
+            collected = collect_verification_bakery(
+                installation.home, installation.run, label, installation.timeout_seconds, installation.trace,
+            )
+            if let Err(message) = collected:
+                # A gate's own failure stays named beside the collection's.
+                failures = [f"\nfailed gate: {invocations[index].name}" for index in failed]
+                return Err(message + "".join(failures))
+    return Ok(failed)
 
 
 pub def verification_reader_plans(
@@ -501,10 +567,11 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
 
 
 def settle_gate_storage(installation: Installation, phase: VerificationPhase, elapsed: float) -> Result[None, str]:
-    """Keep cleanup evidence distinct from the gate's own execution time."""
+    """Keep cleanup evidence distinct from the gate's own execution time. The gate's completion record comes last."""
     span = begin_step_trace(installation.trace, "gate-owned-scratch")?
     outcome = record_verification_phase(installation, phase, elapsed, disposable_verification_views())
-    return finish_traced_result(installation.trace, span, outcome)
+    finish_traced_result(installation.trace, span, outcome)?
+    return record_gate_pass(installation.run, verification_phase_name(phase))
 
 
 pub def record_verification_phase(
@@ -514,7 +581,8 @@ pub def record_verification_phase(
     Record a successful gate and retire its reproducible work after its last consumer.
 
     The Oven tests and direct-driver helper share the Oven project. Those gates, the Rust facets, and the
-    release-script tests can use Loaf targets. The two test inventories share their short execution views.
+    release-script tests can use Loaf targets, and they are the only readers of the build Bakery the release hands
+    them. The two test inventories share their short execution views.
     """
     timing = f"{elapsed}\n"
     oven_readers = [VerificationPhase.Oven, VerificationPhase.DriverIntegration]
@@ -533,6 +601,11 @@ pub def record_verification_phase(
         if other_readers_finished(installation.run, loaf_readers, phase):
             size = reclaim_paths(finished_loaf_targets(installation)?)?
             append_bytes(bytes_log, "reclaimed/loaf-test-targets", size)?
+            owned = get_or(str(RETIRE_BUILDER_BAKERY), "") == "1"
+            selected = release_builder_bakery()
+            retire_read_builder_bakery(
+                installation.home, installation.oven, selected, owned, bytes_log, installation.trace,
+            )?
     if let Some(scratch) = execution_scratch:
         group = execution_group(phase)
         test_readers = [VerificationPhase.Oven, VerificationPhase.RustFacets]
@@ -559,7 +632,7 @@ def owned_execution_scratch(installation: Installation, phase: VerificationPhase
 
 def phase_timing(run: Path, phase: VerificationPhase) -> Path:
     """Locate the evidence written only once a gate has finished its verification work."""
-    return run.joinpath(f"phase-timing-{verification_phase_name(phase)}.txt")
+    return phase_timing_file(run, verification_phase_name(phase))
 
 
 def other_readers_finished(run: Path, phases: list[VerificationPhase], completed: VerificationPhase) -> bool:
@@ -677,8 +750,10 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
 
 
 
-def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
-    """Resolve installed commands and create one retained `run.*` evidence directory."""
+def prepare(
+    output: Path, jobs: int, timeout_seconds: int, kept: Option[Path] = None,
+) -> Result[Installation, str]:
+    """Resolve installed commands and create one retained `run.*` evidence directory, or keep a checked one."""
     root = repository_from_working_directory()?
     home_text = get_or("INCAN_HOME", "")
     if home_text == "":
@@ -688,6 +763,10 @@ def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installatio
     lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
     if not oven.is_file() or not lsp.is_file():
         return Err("the installed Oven and language server are required")
+    if let Some(run) = kept:
+        return Ok(
+            Installation(root=root, home=home, oven=oven, lsp=lsp, run=run, jobs=jobs, timeout_seconds=timeout_seconds),
+        )
     make_directory(output)?
     temporary = io_result(TemporaryDirectory.try_new_with("run.", "", Some(output)))?
     run = io_result(temporary.persist())?
@@ -1038,7 +1117,7 @@ def run_contracts(installation: Installation, runner: Path) -> Result[BaselineRe
         read(baseline)?,
         read(log)?,
     )?
-    write_json(installation.run.joinpath("counts.json"), counts_json(report.counts))?
+    write_census_counts(installation.run.joinpath(CENSUS_COUNTS), report.counts)?
     return Ok(report)
 
 

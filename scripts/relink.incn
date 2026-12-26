@@ -39,7 +39,7 @@ from release_helpers import host_target
 from release_registry_supply import clear_relink_registry_scratch, complete_registry_supply
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
-from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
+from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
 from relink_home import (
     RelinkTools,
     build_relink_tools,
@@ -606,7 +606,7 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
             timings=evidence.joinpath("timings.tsv"),
             jobs=default_jobs(get_or("INCAN_JOBS", ""), 4),
             memory=shared_memory(host_memory()),
-            timeout_seconds=3600,
+            timeout_seconds=DEFAULT_STEP_TIMEOUT_SECONDS,
         ),
     )
 

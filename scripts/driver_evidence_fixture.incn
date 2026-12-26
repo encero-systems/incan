@@ -6,8 +6,8 @@ from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from driver_evidence import DriverEvidence, driver_qualification, retain_driver_evidence
+from driver_units_record import DRIVER_UNITS_RECORD, DriverUnits, RetainedBinary
 from portable_driver_pair import PortableBinaryFact, bind_driver_pair, read_driver_pair
-from release_helpers import manifest_string
 from release_support import digest, write_json
 from relink import paired_driver_suffix
 from check_support import io_result, json_result, make_directory, read, write
@@ -64,23 +64,22 @@ pub def assert_driver_evidence() -> Result[None, str]:
     assert retained.identity == original.identity
     assert retained.units == 1
     assert retained.bytes > 0
-    reference = retained.receipt_reference()
-    member = manifest_string(reference, "manifest")?
-    assert member == f"driver-units/{original.identity}/manifest.json"
-    assert manifest_string(reference, "sha256")? == digest(output.joinpath(member))?
+    member = retained.manifest_member
+    assert member == f"driver-units/{original.identity}/{DRIVER_UNITS_RECORD}"
+    assert retained.manifest_sha256 == digest(output.joinpath(member))?
     assert retained.directory.joinpath("incan_driver/library.d").is_file()
     assert retained.directory.joinpath("incan_driver/library.portable-inputs").is_file()
     assert retained.directory.joinpath("binary/incan-rustc-driver.d").is_file()
     linker = driver_binary_evidence(retained, "companion")?
-    assert manifest_string(linker, "unit")? == "incan-link"
-    assert manifest_string(linker, "unit_identity")? == linker_unit
-    assert manifest_string(linker, "executable_sha256")? == digest(companion)?
+    assert linker.unit == "incan-link"
+    assert linker.unit_identity == linker_unit
+    assert linker.executable_sha256 == digest(companion)?
     retained_linker_scan = retained.directory.joinpath("binary/incan-link.d")
-    assert manifest_string(linker, "dependency_sha256")? == digest(retained_linker_scan)?
+    assert linker.dependency_sha256 == digest(retained_linker_scan)?
     assert digest(retained_linker_scan)? == digest(companion_scan)?
     legacy = driver_binary_evidence(retained)?
-    assert json_result(legacy.require("unit_identity"))?.is_null()
-    assert manifest_string(legacy, "identity_refusal")? == "builder did not record a binary unit identity"
+    assert legacy.unit_identity == ""
+    assert legacy.identity_refusal == "builder did not record a binary unit identity"
 
     record_driver_fixture(executable, native)?
     match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
@@ -96,10 +95,10 @@ pub def assert_driver_evidence() -> Result[None, str]:
     portable = retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk)?
     selected = driver_binary_evidence(portable)?
     assert_installed_driver_pair(temporary.path().joinpath("installed"), portable, executable, companion)?
-    assert manifest_string(selected, "unit_identity")? == native
-    assert json_result(selected.require("identity_refusal"))?.is_null()
-    assert manifest_string(selected, "executable_sha256")? == digest(executable)?
-    assert manifest_string(selected, "dependency_sha256")? == digest(scan)?
+    assert selected.unit_identity == native
+    assert selected.identity_refusal == ""
+    assert selected.executable_sha256 == digest(executable)?
+    assert selected.dependency_sha256 == digest(scan)?
 
     other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     record_driver_fixture(scan, other)?
@@ -112,12 +111,19 @@ pub def assert_driver_evidence() -> Result[None, str]:
         Ok(_) => return Err("a dependency scan changed after publication qualified")
         Err(reason) => assert "payload digest disagrees" in reason, reason
     retained_scan = output.joinpath("driver-units").joinpath(original.identity).joinpath("binary/incan-rustc-driver.d")
-    assert digest(retained_scan)? == manifest_string(selected, "dependency_sha256")?
+    assert digest(retained_scan)? == selected.dependency_sha256
     io_result(scan.write_bytes(b"driver: src/main.rs\n"))?
     io_result(executable.write_bytes(b"driver-b"))?
     match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
         Ok(_) => return Err("an executable changed after publication qualified")
         Err(reason) => assert "payload digest disagrees" in reason, reason
+    # The record is read only in its canonical text.
+    record = portable.directory.joinpath(DRIVER_UNITS_RECORD)
+    assert len(DriverUnits.read(record)?.units) == 1
+    write(record, read(record)?.replace("    ", "  "))?
+    match DriverUnits.read(record):
+        Ok(_) => return Err("a driver units record outside its canonical text was read")
+        Err(reason) => assert record.0 in reason, reason
     return Ok(None)
 
 
@@ -152,11 +158,9 @@ def assert_installed_driver_pair(
         _ = io_result(source.copy(member, true, true))?
         set_permissions(member.0, Permissions.from_mode(493)).map_err((error) => f"{member.0}: {error}")?
 
-    bound = bind_driver_pair(pair, evidence, installed)?
-    assert manifest_string(bound, "schema")? == "incan.release-portable-driver-pair/1"
-    for field, relative in [("driver", driver_path), ("companion", linker_path)]:
-        member = json_result(bound.require(field))?
-        assert manifest_string(member, "archive_member")? == relative
+    bound_driver, bound_linker = bind_driver_pair(pair, evidence, installed)?
+    assert bound_driver.archive_member == driver_path and bound_linker.archive_member == linker_path
+    assert bound_driver.executable_sha256 == digest(driver)? and bound_linker.executable_sha256 == digest(linker)?
     selected_linker = installed.joinpath(linker_path)
     set_permissions(selected_linker.0, Permissions.from_mode(484)).map_err((error) => f"{selected_linker.0}: {error}")?
     match bind_driver_pair(pair, evidence, installed):
@@ -170,12 +174,12 @@ def assert_installed_driver_pair(
     return Ok(None)
 
 
-def reported_binary_fact(path: Path, evidence: JsonValue) -> Result[PortableBinaryFact, str]:
+def reported_binary_fact(path: Path, evidence: RetainedBinary) -> Result[PortableBinaryFact, str]:
     """Supply the complete fact in the ordinary Bakery layout format for one binary fixture."""
     scan = Path(f"{path.0}.d")
     fact = JsonValue.object({
         "schema": JsonValue.string("incan.bakery.unit/1"),
-        "identity": JsonValue.string(manifest_string(evidence, "unit_identity")?),
+        "identity": JsonValue.string(evidence.unit_identity),
         "kind": JsonValue.string("rust binary"),
         "name": JsonValue.string(f"rust binary\t{path.name()}\t"),
         "reaches": JsonValue.array([]),
@@ -196,12 +200,12 @@ def reported_fact_member(path: Path, program: bool) -> Result[JsonValue, str]:
     }))
 
 
-def driver_binary_evidence(retained: DriverEvidence, member: str = "binary") -> Result[JsonValue, str]:
-    """Read the binary section of a retained driver evidence manifest."""
-    path = retained.directory.joinpath("manifest.json")
-    manifest = json_result(JsonValue.parse(read(path)?))?
-    assert manifest_string(manifest, "schema")? == "incan.release-driver-units/1"
-    return json_result(manifest.require(member))
+def driver_binary_evidence(retained: DriverEvidence, member: str = "binary") -> Result[RetainedBinary, str]:
+    """Read one binary of a retained driver evidence record."""
+    record = DriverUnits.read(retained.directory.joinpath(DRIVER_UNITS_RECORD))?
+    if member == "companion":
+        return Ok(record.companion)
+    return Ok(record.binary)
 
 
 def record_driver_fixture(path: Path, identity: str) -> Result[None, str]:

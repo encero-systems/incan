@@ -8,12 +8,13 @@ from rust::std::ops import Deref
 from rust::std::rc import Rc
 from rust::std::time import Instant
 from std.fs import Path
-from std.json import JsonValue
 from driver_evidence import DriverEvidence
 from native_build import NativeContext
 from portable_driver_pair import PortableDriverPair
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, traced_result
+from release_receipt_record import PinnedBundle
 from release_signer import SIGNED_ASSETS
+from release_steps import Continuation
 from release_verifier_teardown import finish_installed_verifier
 from release_support import (
     TOOLCHAIN_DIRECTORY,
@@ -58,8 +59,33 @@ pub model ReleaseRun:
     pub started: Instant
     pub trace: ReleaseTrace
     pub seed: ReleaseSeed = ReleaseSeed()
+    # The completed steps of an earlier invocation on the same output that this one continues after.
+    pub continuation: Continuation = Continuation()
 
-    artifact_digests: Rc[RefCell[Option[Dict[str, JsonValue]]]] = Rc.new(RefCell.new(None))
+    artifact_digests: Rc[RefCell[Option[Dict[str, str]]]] = Rc.new(RefCell.new(None))
+    # The pinned bundle a `--verify-pinned` run adopted, once the pin guard has accepted it.
+    pinned_bundle: Rc[RefCell[PinnedBundle]] = Rc.new(RefCell.new(PinnedBundle()))
+    # The installed-verification gates this invocation reuses, each with its record's digest, once it has decided.
+    gates: Rc[RefCell[Option[tuple[list[str], list[str]]]]] = Rc.new(RefCell.new(None))
+
+    pub def adopt_pinned(self, pinned: PinnedBundle) -> None:
+        """Remember the pinned bundle the pin guard accepted, for every later receipt."""
+        _ = self.pinned_bundle.replace(pinned)
+
+    pub def pinned(self) -> PinnedBundle:
+        """The pinned bundle this run adopted, empty when it adopted none."""
+        return self.pinned_bundle.borrow().deref().clone()
+
+    pub def reuse_gates(self, gates: list[str], digests: list[str]) -> None:
+        """Remember the gates this invocation reuses, for every later receipt."""
+        _ = self.gates.replace(Some((gates, digests)))
+
+    pub def reused_gates(self) -> tuple[list[str], list[str]]:
+        """The gates this invocation reuses and their record digests."""
+        held = self.gates.borrow()
+        if let Some((gates, digests)) = held.deref():
+            return (gates.clone(), digests.clone())
+        return ([], [])
 
     pub def admit_bundle(self) -> Result[None, str]:
         """Bind the complete invocation-owned bundle after pack or adoption has finished."""
@@ -69,16 +95,16 @@ pub model ReleaseRun:
         _ = self.artifact_digests.replace(Some(selected))
         return Ok(None)
 
-    pub def bundle_digests(self) -> Result[Dict[str, JsonValue], str]:
+    pub def bundle_digests(self) -> Result[Dict[str, str], str]:
         """Reuse admitted digests or observe the partial bundle while its producer still owns it."""
         admitted = self.artifact_digests.borrow()
         if let Some(selected) = admitted.deref():
             return Ok(selected.clone())
-        mut artifacts: Dict[str, JsonValue] = {}
+        mut artifacts: Dict[str, str] = {}
         for name in SIGNED_ASSETS:
             path = self.paths.bundle.joinpath(name)
             if path.is_file():
-                artifacts[name] = JsonValue.string(digest(path)?)
+                artifacts[name] = digest(path)?
         return Ok(artifacts)
 
 

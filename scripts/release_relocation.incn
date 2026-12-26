@@ -1,61 +1,199 @@
-"""Audit the installed toolchain's portable metadata and builder-path custody."""
+"""
+Audit the installed toolchain's relocation: its portable metadata, its loader entries and its build-host paths.
+
+An installation must run from any folder on any machine. The audit reads every file of the installed toolchain and
+the home's own programs once, and refuses the installation for:
+
+1. JSON metadata that names an absolute path outside the installation;
+2. an ELF or Mach-O loader entry (a library search path, a library it needs or its own install name, the
+   interpreter) that names a folder outside the system's libraries, or a relative form that leaves the installation;
+3. a text file (valid UTF-8) that names a path of the build host.
+
+A build-host path in the bytes of any other file is data, not where anything loads from: panic locations, debug
+information and the Rust toolchain's own source paths. Those occurrences do not refuse; the audit prints them per file
+and kind of path, so a release shows what its binaries still carry.
+"""
 
 from rust::std::str import from_utf8
+from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from check_support import io_result, json_result
 from release_support import installed_toolchain
+from relocation_host_paths import HostOccurrence, HostPath, host_scan, learned_host_paths
+from relocation_load_entries import load_entries
+from relocation_load_rules import entry_refusals
+
+# The most text refusals a relocation refusal quotes; the rest are printed beside it.
+const QUOTED_REFUSALS: int = 8
+
+
+pub model RelocationFinding:
+    """How often one file names one build-host path as data."""
+
+    pub file: str
+    pub host: HostPath
+    pub count: int
+
+
+pub model RelocationAudit:
+    """What one audit refuses and what it only reports."""
+
+    pub entry_refusals: list[str]
+    pub text_refusals: list[str]
+    pub refused_hosts: list[str]
+    pub findings: list[RelocationFinding]
 
 
 pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
-    """Inventory the selected installation once and admit each applicable file from one mapping."""
+    """Audit the selected installation, print what its binaries carry, and refuse what ties it to the build host."""
+    return relocation_verdict(relocation_audit(home, builder_paths)?)
+
+
+pub def relocation_audit(home: Path, builder_paths: list[str]) -> Result[RelocationAudit, str]:
+    """Inventory the selected installation once and read every file of it once."""
     installation = io_result(home.resolve())?
     toolchain = installed_toolchain(installation)?
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
-    documents = io_result(toolchain.rglob("*"))?
-    for path in documents:
+    entries = installation_entries(installation, toolchain)?
+    for path in entries:
         if ".previous." in path.name():
             return Err("stale toolchain generation")
     manifest = toolchain.joinpath("toolchain.json")
     if not manifest.is_file():
         return Err(f"missing installed toolchain description: {manifest.0}")
-    builders = [(builder, builder + "/") for builder in builder_paths if builder != ""]
-    for document in documents:
-        if is_relocation_observation_cache(document):
+    mut spellings = [installation.0]
+    if home.0 != installation.0:
+        spellings.append(home.0)
+    return audit_files(installation, toolchain, entries, learned_host_paths(builder_paths), spellings)
+
+
+pub def audit_bundle(root: Path, builder_paths: list[str]) -> Result[None, str]:
+    """Audit an unpacked bundle as if it were installed at `root`, for a check by hand."""
+    resolved = io_result(root.resolve())?
+    entries = tree_entries(resolved)?
+    audit = audit_files(resolved, resolved, entries, learned_host_paths(builder_paths), [resolved.0])?
+    return relocation_verdict(audit)
+
+
+def installation_entries(installation: Path, toolchain: Path) -> Result[list[Path], str]:
+    """The installed toolchain's entries and the home's own programs, without following links out of them."""
+    mut entries = tree_entries(toolchain)?
+    programs = installation.joinpath("bin")
+    if programs.is_dir():
+        for program in io_result(programs.iterdir())?:
+            if program.is_file() and not program.is_symlink():
+                entries.append(program)
+    return Ok(entries)
+
+
+def tree_entries(root: Path) -> Result[list[Path], str]:
+    """Every file and folder below `root`; a link is listed but not followed, since it can lead out of the tree."""
+    mut entries: list[Path] = []
+    mut pending = [root]
+    while len(pending) > 0:
+        directory = pending.pop()
+        for entry in io_result(directory.iterdir())?:
+            entries.append(entry)
+            if entry.is_dir() and not entry.is_symlink():
+                pending.append(entry)
+    return Ok(entries)
+
+
+def audit_files(
+    installation: Path, toolchain: Path, entries: list[Path], hosts: list[HostPath], spellings: list[str],
+) -> Result[RelocationAudit, str]:
+    """Read each regular file once: its metadata, its loader entries, then its build-host paths."""
+    mut audit = RelocationAudit(entry_refusals=[], text_refusals=[], refused_hosts=[], findings=[])
+    scan = host_scan(hosts)?
+    for document in entries:
+        if document.is_symlink() or not document.is_file() or is_relocation_observation_cache(document):
             continue
-        relative = document.0[len(toolchain.0) + 1:]
-        metadata = release_json_document(relative)
-        if metadata or (len(builders) > 0 and document.is_file()):
-            audit_file(installation, document, metadata, builders)?
-    return Ok(None)
+        relative = relative_path(installation, document)
+        mapped = document.map_read().map_err((error) => f"cannot audit installed file: {error.message()}")?
+        view = match mapped.view(0, mapped.len()):
+            Some(selected) => selected
+            None => return Err(f"cannot audit installed file {document.0}: missing mapped bytes")
+        valid = from_utf8(view.0.as_bytes()).is_ok()
+        text: str = RustString.from_utf8_lossy(view.0.as_bytes()).into_owned()
+        if is_release_json(toolchain, document):
+            if not valid:
+                return Err(f"{document.0}: invalid UTF-8 in toolchain JSON")
+            audit_json(installation, document, text)?
+        match load_entries(view).map_err((error) => f"{relative}: {error}")?:
+            Some(found) => audit.entry_refusals += entry_refusals(relative, found)
+            None => pass
+        occurrences = scan.occurrences(text, spellings)
+        if valid:
+            audit = with_text_refusals(audit, relative, occurrences)
+        else:
+            audit.findings += counted_findings(relative, occurrences)
+    return Ok(audit)
 
 
-def release_json_document(relative: str) -> bool:
-    """Identify release-owned JSON, leaving vendored registry and Rust sysroot content to the loose path check."""
+def relative_path(installation: Path, document: Path) -> str:
+    """The document's path inside the installation."""
+    if document.0.startswith(installation.0 + "/"):
+        return document.0[len(installation.0) + 1:]
+    return document.0
+
+
+def is_release_json(toolchain: Path, document: Path) -> bool:
+    """Identify release-owned JSON, leaving vendored registry and Rust sysroot content to the path scan."""
+    if not document.0.startswith(toolchain.0 + "/"):
+        return false
+    relative = document.0[len(toolchain.0) + 1:]
     return relative in ["toolchain.json", "registry/closure.json", "registry/selected.json"] or (
         relative.endswith(".json") and (relative.startswith("native/") or relative.startswith("loaves/"))
     )
 
 
-def audit_file(
-    installation: Path, document: Path, metadata: bool, builders: list[tuple[str, str]],
-) -> Result[None, str]:
-    """Check typed metadata and builder strings with shared bytes from this immutable installation."""
-    mapped = document.map_read().map_err((error) => f"cannot audit installed file: {error.message()}")?
-    match mapped.view(0, mapped.len()):
-        None => return Err(f"cannot audit installed file {document.0}: missing mapped bytes")
-        Some(view) =>
-            match from_utf8(view.0.as_bytes()):
-                Err(_) =>
-                    if metadata:
-                        return Err(f"{document.0}: invalid UTF-8 in toolchain JSON")
-                Ok(text) =>
-                    if metadata:
-                        audit_json(installation, document, str(text))?
-                    for builder, prefix in builders:
-                        if text.contains(prefix):
-                            return Err(f"installed records name the builder: {builder}")
+def with_text_refusals(
+    mut extended: RelocationAudit, relative: str, occurrences: list[HostOccurrence],
+) -> RelocationAudit:
+    """`extended` with each build-host path a text file names, and the known paths it names them by."""
+    for occurrence in occurrences:
+        extended.text_refusals.append(f"{relative}: {occurrence.quoted}")
+        if occurrence.host.path not in extended.refused_hosts:
+            extended.refused_hosts.append(occurrence.host.path)
+    return extended
+
+
+def counted_findings(relative: str, occurrences: list[HostOccurrence]) -> list[RelocationFinding]:
+    """One finding per build-host path a binary file carries, with its count."""
+    mut counts: Dict[str, int] = {}
+    mut hosts: list[HostPath] = []
+    for occurrence in occurrences:
+        key = occurrence.host.path
+        if key not in counts:
+            counts[key] = 0
+            hosts.append(occurrence.host)
+        counts[key] = counts[key] + 1
+    return [RelocationFinding(file=relative, host=host, count=counts[host.path]) for host in hosts]
+
+
+def relocation_verdict(audit: RelocationAudit) -> Result[None, str]:
+    """
+    Print the findings and the refused paths, then refuse with the loader entries, the build-host paths, the first
+    files that name them with the path each quotes, and what has to change.
+    """
+    for finding in audit.findings:
+        kind = finding.host.kind.value()
+        println(f"relocation finding: {finding.file}: {finding.count} x {finding.host.path} ({kind})")
+    for refusal in audit.text_refusals:
+        println(f"relocation refusal: {refusal}")
+    mut named: list[str] = []
+    if len(audit.refused_hosts) > 0:
+        named.append("installed records name the builder: " + ", ".join(audit.refused_hosts))
+        named += [f"  {refusal}" for refusal in audit.text_refusals[:QUOTED_REFUSALS]]
+        if len(audit.text_refusals) > QUOTED_REFUSALS:
+            more = len(audit.text_refusals) - QUOTED_REFUSALS
+            named.append(f"  and {more} more, each printed as a relocation refusal")
+        named.append("the installer or the program that writes each file must stop writing the build host's path")
+    reasons = audit.entry_refusals + named
+    if len(reasons) > 0:
+        return Err("\n".join(reasons))
     return Ok(None)
 
 

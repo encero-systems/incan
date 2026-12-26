@@ -70,22 +70,6 @@ pub def graph_refusals(placement: Placement) -> list[str]:
     return rules
 
 
-pub def program_graph_record(placement: Placement) -> JsonValue:
-    """Record each collected program by name and the changed project paths placed outside its graph."""
-    mut programs: Dict[str, JsonValue] = {}
-    for collection in placement.collections:
-        if let Ok(graph) = collection.graph:
-            program = collection.program
-            programs[program.name] = JsonValue.object(
-                {"entry": JsonValue.string(program.source_path()), "profile": JsonValue.string(program.profile), "read": JsonValue.int(
-                    len(graph.read),
-                ), "probed": JsonValue.int(len(graph.absent)), "outside_graph": JsonValue.array(
-                    [JsonValue.string(path) for path in placement.outside_graph if program.contains(path)],
-                )},
-            )
-    return JsonValue.object(programs)
-
-
 pub def collect_changed_graphs(
     candidates: list[str],
     programs: list[ReleaseProgram],

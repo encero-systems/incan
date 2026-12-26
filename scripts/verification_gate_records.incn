@@ -1,0 +1,209 @@
+"""
+The typed completion records of a release's installed verification: its installation and each gate.
+
+A gate is complete only when its record exists: the gate's own process writes it after the gate passed and settled its
+storage, by atomic rename. Each record binds the run's identity (by the digest of its identity record), the digest of
+the bundle the verification installed, and the digest of every output of the gate that the release reads. A continued
+release reuses a gate only when all three still hold; any other gate runs again, a failed one included, because a
+failed gate writes no record.
+
+The records live with the step records in `steps/gates/`, in the same COMIC family.
+"""
+
+from std.environ import get_or
+from std.fs import Path
+from check_support import io_result, make_directory, read, write
+from release_steps import (
+    STEPS_DIRECTORY,
+    FieldValue,
+    names_field,
+    names_of,
+    read_fields,
+    record_text,
+    text_digest,
+    text_field,
+    text_of,
+)
+from release_gate_totals import CENSUS_COUNTS, OVEN_TEST_TOTALS
+from release_support import digest
+
+pub const GATES_DIRECTORY: str = "gates"
+# The release names the binding to its verifier, and the verifier's gate processes inherit it.
+pub const GATE_OUTPUT: str = "INCAN_RELEASE_GATE_OUTPUT"
+pub const GATE_IDENTITY: str = "INCAN_RELEASE_GATE_IDENTITY"
+pub const GATE_BUNDLE: str = "INCAN_RELEASE_GATE_BUNDLE"
+# The gates the release found complete, comma-separated; the verifier starts none of them again.
+pub const REUSED_GATES: str = "INCAN_RELEASE_REUSED_GATES"
+# The installed home the gates share, recorded by the release once the archive is installed.
+pub const INSTALLATION: str = "installation"
+# The verifier's checks of the pristine installation and its evidence directory, before any gate.
+pub const VERIFICATION_SETUP: str = "verification-setup"
+const GATE_TYPE: str = "incan.ReleaseGate"
+
+
+pub model GateBinding:
+    """What a gate record must name to be trusted: the release output, the run's identity and the installed bundle."""
+
+    pub output: Path
+    pub identity: str
+    pub bundle: str
+
+    pub def environment(self) -> Dict[str, str]:
+        """The variables that hand this binding to the verifier and its gate processes."""
+        return {str(GATE_OUTPUT): self.output.0, str(GATE_IDENTITY): self.identity, str(GATE_BUNDLE): self.bundle}
+
+
+pub model GateRecord:
+    """One passed gate, the binding it passed under, and each output it left with that output's digest."""
+
+    pub gate: str
+    pub identity: str
+    pub bundle: str
+    # Paths below the release output.
+    pub outputs: list[str]
+    pub digests: list[str]
+
+
+def gate_fields(record: GateRecord) -> list[tuple[str, FieldValue]]:
+    """A gate record's fields in record order."""
+    return [
+        ("gate", text_field(record.gate)),
+        ("identity", text_field(record.identity)),
+        ("bundle", text_field(record.bundle)),
+        ("outputs", names_field(record.outputs)),
+        ("digests", names_field(record.digests)),
+    ]
+
+
+pub def binding_from_environment() -> Option[GateBinding]:
+    """The binding a release handed down, or none when the verifier runs outside a recorded release."""
+    output = get_or(str(GATE_OUTPUT), "")
+    if output == "":
+        return None
+    identity = get_or(str(GATE_IDENTITY), "")
+    return Some(GateBinding(output=Path(output), identity=identity, bundle=get_or(str(GATE_BUNDLE), "")))
+
+
+pub def reused_gates_from_environment() -> list[str]:
+    """The gates the release reuses, which the verifier does not start again."""
+    text = get_or(str(REUSED_GATES), "")
+    if text == "":
+        return []
+    return text.split(",")
+
+
+pub def gate_record_path(output: Path, gate: str) -> Path:
+    """Where the record of `gate` lives below the output."""
+    return output.joinpath(STEPS_DIRECTORY).joinpath(GATES_DIRECTORY).joinpath(f"{gate}.comic")
+
+
+pub def phase_timing_file(run: Path, gate: str) -> Path:
+    """The duration a gate writes as the last thing it does after passing."""
+    return run.joinpath(f"phase-timing-{gate}.txt")
+
+
+pub def gate_outputs(run: Path, gate: str) -> list[Path]:
+    """The outputs of `gate` in the verifier's evidence directory that the verifier or the release reads later."""
+    if gate == VERIFICATION_SETUP:
+        return [run.joinpath("oven.sha256"), run.joinpath("lsp.sha256")]
+    mut outputs = [phase_timing_file(run, gate)]
+    if gate == "oven":
+        outputs.append(run.joinpath(OVEN_TEST_TOTALS))
+    elif gate == "rust-facets":
+        outputs += [run.joinpath("rust-facet-count.txt"), run.joinpath("rust-facet-projects.txt")]
+    elif gate == "census":
+        outputs += [run.joinpath("contracts.log"), run.joinpath(CENSUS_COUNTS)]
+    return outputs
+
+
+pub def record_gate(binding: GateBinding, gate: str, outputs: list[Path]) -> Result[None, str]:
+    """Publish one passed gate by atomic rename, with the digest of each output it leaves."""
+    prefix = binding.output.0 + "/"
+    mut members: list[str] = []
+    mut digests: list[str] = []
+    for output in outputs:
+        if not output.0.startswith(prefix):
+            return Err(f"gate {gate} output is outside the release output: {output.0}")
+        members.append(output.0[len(prefix):])
+        digests.append(digest(output)?)
+    record = GateRecord(gate=gate, identity=binding.identity, bundle=binding.bundle, outputs=members, digests=digests)
+    path = gate_record_path(binding.output, gate)
+    make_directory(path.parent())?
+    staged = path.parent().joinpath(f".{gate}.comic.partial")
+    write(staged, record_text(GATE_TYPE, gate_fields(record))?)?
+    _ = io_result(staged.rename(path))?
+    return Ok(None)
+
+
+pub def record_gate_pass(run: Path, gate: str) -> Result[None, str]:
+    """Record a passed gate of the verifier when a release handed down its binding."""
+    match binding_from_environment():
+        Some(binding) => return record_gate(binding, gate, gate_outputs(run, gate))
+        None => return Ok(None)
+
+
+pub def read_gate_record(path: Path, text: str) -> Result[GateRecord, str]:
+    """Decode one gate record from its text, accepting only its canonical text."""
+    fields = read_fields(path, text, GATE_TYPE)?
+    record = GateRecord(
+        gate=text_of(path, fields, "gate")?,
+        identity=text_of(path, fields, "identity")?,
+        bundle=text_of(path, fields, "bundle")?,
+        outputs=names_of(path, fields, "outputs")?,
+        digests=names_of(path, fields, "digests")?,
+    )
+    if record_text(GATE_TYPE, gate_fields(record))? != text:
+        return Err(f"{path.0} is not the canonical text of its record")
+    return Ok(record)
+
+
+pub def trusted_gate(binding: GateBinding, gate: str) -> Option[str]:
+    """
+    The digest of the record of `gate` when the gate can be reused, else none: the record must read, name this binding,
+    and every output it names must still be there with the recorded digest.
+    """
+    path = gate_record_path(binding.output, gate)
+    if not path.is_file():
+        return None
+    text = match read(path):
+        Ok(found) => found
+        Err(_) => return None
+    record = match read_gate_record(path, text):
+        Ok(found) => found
+        Err(_) => return None
+    if record.gate != gate or record.identity != binding.identity or record.bundle != binding.bundle:
+        return None
+    if len(record.outputs) != len(record.digests):
+        return None
+    for index in range(len(record.outputs)):
+        output = binding.output.joinpath(record.outputs[index])
+        if not output.is_file():
+            return None
+        match digest(output):
+            Ok(found) =>
+                if found != record.digests[index]:
+                    return None
+            Err(_) => return None
+    return Some(text_digest(text))
+
+
+pub def trusted_gates(binding: GateBinding) -> Result[tuple[list[str], list[str]], str]:
+    """
+    Every recorded gate that can be reused, with its record's digest, in name order. A record that cannot be trusted
+    goes, so its gate runs again from a clean slate.
+    """
+    directory = binding.output.joinpath(STEPS_DIRECTORY).joinpath(GATES_DIRECTORY)
+    if not directory.is_dir():
+        return Ok(([], []))
+    mut names: list[str] = []
+    for path in io_result(directory.glob("*.comic"))?:
+        names.append(path.name()[: len(path.name()) - len(".comic")])
+    mut gates: list[str] = []
+    mut digests: list[str] = []
+    for gate in sorted(names):
+        match trusted_gate(binding, gate):
+            Some(found) =>
+                gates.append(gate)
+                digests.append(found)
+            None => _ = io_result(gate_record_path(binding.output, gate).unlink())?
+    return Ok((gates, digests))

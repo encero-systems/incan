@@ -8,7 +8,9 @@ from publish_build_toolchain import valid_digest
 from release_git import SEED_GENERATION_SOURCES, command_text
 from release_helpers import read_json
 from release_pin import pinned_reference, pinned_seed_source
-from release_receipts import RELEASE_RECEIPT
+from release_receipt_record import (
+    RELEASE_RECEIPT, STAGE_INSTALLATION, VERIFIED_INSTALLATION, ReceiptInstallation, read_release_receipt,
+)
 from release_run import ReleaseSeed
 from release_support import digest, full_sha, seed_toolchain_directory
 
@@ -16,6 +18,8 @@ pub const STAGE_INSTALLED: str = "stage-installed"
 pub const STAGE_INSTALLATION_SCHEMA: str = "incan.stage-installation/1"
 
 const BUNDLE_ARCHIVE: str = "toolchain.tar.zst"
+# The JSON receipt a stage built before the typed receipt wrote; read only by the legacy branch below.
+const LEGACY_RELEASE_RECEIPT: str = "receipt.json"
 
 
 pub def pinned_source(pin: BuildToolchainPin, target: str) -> Result[str, str]:
@@ -78,8 +82,16 @@ pub def select_release_seed(
 def verify_stage_release(
     release: Path, source: str, target: str, published: str, expected: str, home: Path, lsp: Path,
 ) -> Result[None, str]:
-    """Bind the stage archive and its installation evidence to the selected installed generation."""
-    receipt = read_json(release.joinpath(RELEASE_RECEIPT))?
+    """
+    Bind the stage archive and its installation evidence to the selected installed generation. A stage writes its
+    receipt with its own commit's release scripts: a stage from this change on writes `receipt.comic`; a stage from
+    before it, such as every dev.16 stage, wrote `receipt.json`, which the existing reader below still admits.
+    """
+    if release.joinpath(RELEASE_RECEIPT).is_file():
+        return verify_typed_stage_release(release, source, target, published, expected, home, lsp)
+    # Cutover: this JSON branch, `LEGACY_RELEASE_RECEIPT` and `require_stage_field` go with the first commit whose
+    # `build-toolchain.comic` names no stage, or a stage source that contains `release_receipt_record.incn`.
+    receipt = read_json(release.joinpath(LEGACY_RELEASE_RECEIPT))?
     require_stage_field(receipt, "schema", "incan.release-rehearsal/1", "stage receipt schema")?
     require_stage_field(receipt, "source_sha", source, "stage receipt source commit")?
     require_stage_field(receipt, "host", target, "stage receipt host")?
@@ -106,6 +118,51 @@ def verify_stage_release(
     return Ok(None)
 
 
+def verify_typed_stage_release(
+    release: Path, source: str, target: str, published: str, expected: str, home: Path, lsp: Path,
+) -> Result[None, str]:
+    """Bind a typed stage receipt, its archive and its installed identity to the selected installed generation."""
+    receipt = read_release_receipt(release.joinpath(RELEASE_RECEIPT))?
+    require_equal(receipt.source_sha, source, "stage receipt source commit")?
+    require_equal(receipt.host, target, "stage receipt host")?
+    require_equal(receipt.outcome, "passed", "stage receipt outcome")?
+    kind = match receipt.phase:
+        "complete" => VERIFIED_INSTALLATION
+        _ => STAGE_INSTALLATION
+    if receipt.phase != "complete" and receipt.phase != STAGE_INSTALLED:
+        return Err(f"stage receipt terminal phase {receipt.phase} does not prove installation")
+    require_equal(receipt.published_seed, published, "stage receipt published seed")?
+    if receipt.stage_seed_source != "":
+        return Err("stage receipt must name the published seed directly")
+    require_equal(receipt.artifact(BUNDLE_ARCHIVE), expected[7:], "stage receipt bundle SHA-256")?
+    actual = "sha256:" + digest(release.joinpath("bundle").joinpath(BUNDLE_ARCHIVE))?
+    if actual != expected:
+        return Err(f"stage bundle digest {actual} differs from pinned {expected}")
+    installation = receipt.installation
+    if installation.kind != kind:
+        return Err("stage receipt has no installed identity. Release with --build-stage or --retain-verified-home")
+    require_equal(installation.source_sha, source, "stage installation source commit")?
+    generation = home.joinpath(seed_toolchain_directory(home)?)
+    require_digest(installation.manifest_sha256, generation.joinpath("toolchain.json"))?
+    require_digest(installation.launcher_sha256, home.joinpath("bin/incan"))?
+    return require_digest(installation.lsp_sha256, lsp)
+
+
+def require_equal(found: str, expected: str, detail: str) -> Result[None, str]:
+    """Name both sides of a typed receipt fact that differs."""
+    if found != expected:
+        return Err(f"{detail} {found} differs from expected {expected}")
+    return Ok(None)
+
+
+def require_digest(expected: str, path: Path) -> Result[None, str]:
+    """Report a different installed generation by its member and both observed identities."""
+    actual = digest(path)?
+    if actual != expected:
+        return Err(f"seed home differs from the stage source installation: {path.0} is {actual}, expected {expected}")
+    return Ok(None)
+
+
 def stage_receipt_identity(terminal: str) -> Result[tuple[str, str], str]:
     """Select the installation evidence carried by either qualifying terminal phase."""
     if terminal == STAGE_INSTALLED:
@@ -117,29 +174,23 @@ def stage_receipt_identity(terminal: str) -> Result[tuple[str, str], str]:
 
 def require_installed_member(verification: JsonValue, key: str, path: Path) -> Result[None, str]:
     """Report a different installed generation by its member and both observed identities."""
-    expected = required_text(verification, key)?
-    actual = digest(path)?
-    if actual != expected:
-        return Err(f"seed home differs from the stage source installation: {path.0} is {actual}, expected {expected}")
-    return Ok(None)
+    return require_digest(required_text(verification, key)?, path)
 
 
 def require_stage_field(value: JsonValue, key: str, expected: str, detail: str) -> Result[None, str]:
     """Require the existing release wire field, naming both sides of any mismatch."""
     found = required_text(value, key).map_err((error) => f"{detail}: {error}")?
-    if found != expected:
-        return Err(f"{detail} {found} differs from expected {expected}")
-    return Ok(None)
+    return require_equal(found, expected, detail)
 
 
-pub def stage_installation(home: Path, source: str) -> Result[JsonValue, str]:
+pub def stage_installation(home: Path, source: str) -> Result[ReceiptInstallation, str]:
     """Record the exact installed members a second-step release authenticates before using this seed."""
     generation = home.joinpath(seed_toolchain_directory(home)?)
-    return Ok(JsonValue.object({
-        "schema": JsonValue.string(STAGE_INSTALLATION_SCHEMA),
-        "home": JsonValue.string(home.name()),
-        "source_sha": JsonValue.string(source),
-        "manifest_sha256": JsonValue.string(digest(generation.joinpath("toolchain.json"))?),
-        "launcher_sha256": JsonValue.string(digest(home.joinpath("bin/incan"))?),
-        "lsp_sha256": JsonValue.string(digest(home.joinpath("bin/incan-lsp"))?),
-    }))
+    return Ok(ReceiptInstallation(
+        kind=STAGE_INSTALLATION,
+        home=home.name(),
+        source_sha=source,
+        manifest_sha256=digest(generation.joinpath("toolchain.json"))?,
+        launcher_sha256=digest(home.joinpath("bin/incan"))?,
+        lsp_sha256=digest(home.joinpath("bin/incan-lsp"))?,
+    ))

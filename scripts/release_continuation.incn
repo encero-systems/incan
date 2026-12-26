@@ -1,0 +1,333 @@
+"""
+Continue a release on its own output after its last completed step.
+
+The records of `release_steps` say which steps completed and hold what the later steps read from them. A continued
+run takes each completed step's result from its record and the files it names, checked by digest where the record
+binds one, and runs every later step again from its start. Before a step runs again, the outputs its earlier attempt
+left that the step would refuse or trust are removed: a step's work is trusted only through its completion record.
+The build Bakery stays, because it admits each unit by its full key, so a step that runs again reuses what its earlier
+attempt already compiled.
+
+Installed verification continues by gate. Its installation and each gate it passed have a record of
+`verification_gate_records`. A continued run keeps the installed home, the checkout and the evidence directory when the
+installation's record still holds, and the verifier starts only the gates without a trusted record. When the
+installation cannot be kept, it is installed again and every gate runs.
+"""
+
+from std.environ import get_or
+from std.fs import Path
+from driver_evidence import DriverEvidence
+from portable_driver_pair import read_driver_pair
+from reference_cache import CensusSnapshot
+from registry_checksums import PreparedRegistrySupply
+from release_git import command_text
+from release_helpers import reclaim_release_scratch
+from release_registry_index import RegistryIndex, reopen_index
+from release_run import Candidate, ReleaseRun
+from release_source import native_context, stage_driver_context
+from release_reference import reference_bakery
+from release_steps import (
+    ADOPTED_BUNDLE,
+    BUNDLE,
+    CANDIDATE_COMPILER,
+    COMPLETE,
+    FIXED_POINT,
+    SOURCE_PROVIDERS,
+    STEPS_DIRECTORY,
+    DriverEvidenceFacts,
+    RunIdentity,
+    StepRecord,
+    identity_digest,
+    write_step_record,
+)
+from release_gate_totals import CENSUS_COUNTS
+from release_support import BaselineReport, digest, seed_toolchain_directory
+from verification_gate_records import (
+    GATES_DIRECTORY, INSTALLATION, VERIFICATION_SETUP, GateBinding, record_gate, trusted_gate, trusted_gates,
+)
+
+# Where the candidate's driver build leaves its portable Fact report: below the output, not in the lane the proof
+# reclaims, so a continued run reads the pair the receipt binds.
+pub const DRIVER_FACTS: str = "driver-binary-facts.json"
+pub const INSTALLED_VERIFICATION: str = "installed-verification"
+
+
+pub def run_identity(run: ReleaseRun) -> Result[RunIdentity, str]:
+    """The facts that decide what this run produces: commit, host, seed digests and outcome options."""
+    manifest = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?).joinpath("toolchain.json")
+    options = run.options
+    return Ok(RunIdentity(
+        source_sha=options.source_sha,
+        target=run.target,
+        seed_home=run.seed_home.0,
+        seed_oven_sha256=digest(run.seed_oven)?,
+        seed_manifest_sha256=digest(manifest)?,
+        seed_source=options.seed_source,
+        seed_published=run.seed.published,
+        seed_stage_bundle=run.seed.stage_bundle,
+        seed_bridge=options.seed_bridge,
+        stage_seed_release=options.stage_seed_release,
+        builder_bakery=get_or("INCAN_BAKERY", ""),
+        reference_cache=options.reference_cache,
+        verified_bundle=options.verified_bundle,
+        keep_trees=options.keep_trees,
+        prove_fixed_point=options.prove_fixed_point,
+        retain_verified_home=options.retain_verified_home,
+        stamp_signer=options.stamp_signer,
+        pinned=options.pinned,
+        build_stage=options.build_stage,
+    ))
+
+
+pub def complete_step(run: ReleaseRun, mut record: StepRecord) -> Result[None, str]:
+    """Write a step's completion record, bound to this run's identity, as the step's last effect."""
+    record.identity = run_identity(run)?
+    return write_step_record(run.paths.output, record)
+
+
+def empty_identity() -> RunIdentity:
+    """A placeholder that `complete_step` replaces with the run's identity."""
+    return RunIdentity(
+        source_sha="", target="", seed_home="", seed_oven_sha256="", seed_manifest_sha256="", seed_source="",
+        seed_published="", seed_stage_bundle="", seed_bridge="", stage_seed_release="", builder_bakery="",
+        reference_cache="", verified_bundle="", keep_trees=false, prove_fixed_point=false,
+        retain_verified_home=false, stamp_signer=false, pinned=false, build_stage=false,
+    )
+
+
+pub def source_providers_record(source: Candidate, index: Option[RegistryIndex]) -> StepRecord:
+    """The standard sources and staged registry index the candidate compiler builds against."""
+    mut staged = ""
+    if let Some(selected) = index:
+        staged = selected.root.parent().0
+    return StepRecord(
+        identity=empty_identity(), step=str(SOURCE_PROVIDERS), stdlib=source.context.stdlib, registry_index=staged,
+    )
+
+
+pub def candidate_compiler_record(run: ReleaseRun, candidate: Candidate) -> Result[StepRecord, str]:
+    """The conductor, the selected driver, its Fact report's digest and its retained evidence."""
+    mut record = StepRecord(identity=empty_identity(), step=str(CANDIDATE_COMPILER), conductor=candidate.oven.0)
+    if let Some(driver) = candidate.driver:
+        record.driver = driver.0
+    if let Some(evidence) = candidate.driver_evidence:
+        record.evidence = DriverEvidenceFacts(
+            identity=evidence.identity, directory=evidence.directory.0, units=evidence.units, bytes=evidence.bytes,
+            manifest_member=evidence.manifest_member, manifest_sha256=evidence.manifest_sha256,
+        )
+    facts = run.paths.output.joinpath(DRIVER_FACTS)
+    if candidate.driver_pair is not None:
+        record.driver_facts_sha256 = digest(facts)?
+    return Ok(record)
+
+
+pub def bundle_record(generations: list[str]) -> StepRecord:
+    """The packed bundle and the native generations its archive carries."""
+    return StepRecord(identity=empty_identity(), step=str(BUNDLE), native_generations=generations)
+
+
+pub def fixed_point_record() -> StepRecord:
+    """The proof passed and its work trees are gone."""
+    return StepRecord(identity=empty_identity(), step=str(FIXED_POINT))
+
+
+pub def completed_record() -> StepRecord:
+    """The release passed and published its receipt."""
+    return StepRecord(identity=empty_identity(), step=str(COMPLETE))
+
+
+pub def restored_reference(run: ReleaseRun) -> Result[Option[BaselineReport], str]:
+    """The seed census the first invocation joined; a stage runs none."""
+    if run.options.build_stage:
+        return Ok(None)
+    return Ok(Some(CensusSnapshot.read(run.paths.output.joinpath("reference-contracts.log"))?.report))
+
+
+pub def restored_source(
+    run: ReleaseRun, supply: PreparedRegistrySupply,
+) -> Result[tuple[Candidate, Option[RegistryIndex]], str]:
+    """The source closure's candidate context and registry index, from its completion record."""
+    record = run.continuation.record(SOURCE_PROVIDERS)?
+    if not Path(record.stdlib).is_dir():
+        return Err(f"the source providers' standard sources are gone: {record.stdlib}")
+    mut context = stage_driver_context(run, run.seed_home.joinpath("bin/oven"))
+    context.stdlib = record.stdlib
+    mut index: Option[RegistryIndex] = None
+    if record.registry_index != "":
+        index = Some(reopen_index(Path(record.registry_index), supply.pins)?)
+    return Ok((Candidate(context=context, oven=Path(context.builder), lsp=Path("")), index))
+
+
+pub def restored_compiler(run: ReleaseRun) -> Result[Candidate, str]:
+    """The selected candidate compiler, its retained evidence and its portable Fact pair, from its record."""
+    record = run.continuation.record(CANDIDATE_COMPILER)?
+    conductor = Path(record.conductor)
+    if not conductor.is_file():
+        return Err(f"the candidate's conductor is gone: {conductor.0}")
+    return recorded_driver(run, conductor)
+
+
+pub def restored_bundle(run: ReleaseRun) -> Result[Candidate, str]:
+    """
+    The packed bundle with the driver that produced it, admitted again by its digests. Every step after packing runs
+    the bundle's own Oven, so the candidate's conductor, which packing's reclaim may already have given back with the
+    lane, is not needed here.
+    """
+    _ = run.continuation.record(BUNDLE)?
+    oven = run.paths.bundle.joinpath("incan")
+    run.admit_bundle()?
+    mut candidate = recorded_driver(run, oven)?
+    candidate.lsp = run.paths.bundle.joinpath("incan-lsp")
+    return Ok(candidate)
+
+
+def recorded_driver(run: ReleaseRun, oven: Path) -> Result[Candidate, str]:
+    """A candidate run by `oven` with the compiler record's driver, evidence and Fact pair, checked by digest."""
+    record = run.continuation.record(CANDIDATE_COMPILER)?
+    mut candidate = Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=Path(""))
+    if record.driver != "":
+        candidate.driver = Some(Path(record.driver))
+    if record.evidence.identity != "":
+        facts = record.evidence
+        directory = Path(facts.directory)
+        if digest(run.paths.output.joinpath(facts.manifest_member))? != facts.manifest_sha256:
+            return Err(f"the candidate driver's retained evidence changed: {facts.manifest_member}")
+        candidate.driver_evidence = Some(DriverEvidence(
+            identity=facts.identity, directory=directory, units=facts.units, bytes=facts.bytes,
+            manifest_member=facts.manifest_member, manifest_sha256=facts.manifest_sha256,
+        ))
+    if record.driver_facts_sha256 != "":
+        report = run.paths.output.joinpath(DRIVER_FACTS)
+        if digest(report)? != record.driver_facts_sha256:
+            return Err(f"the candidate driver's Fact report changed: {report.0}")
+        candidate.driver_pair = Some(read_driver_pair(report)?)
+    return Ok(candidate)
+
+
+pub def step_outputs(run: ReleaseRun, step: str) -> list[Path]:
+    """
+    The files and trees an earlier attempt of `step` may have left that the step would refuse or trust. The home and
+    its Bakery are not among them: the step's own ordinary home operations bring them to the state it needs.
+    """
+    output = run.paths.output
+    if step == CANDIDATE_COMPILER:
+        return [output.joinpath(DRIVER_FACTS)]
+    if step == BUNDLE:
+        return [
+            run.paths.bundle.joinpath("incan"),
+            run.paths.bundle.joinpath("incan-lsp"),
+            run.paths.bundle.joinpath("toolchain.tar.zst"),
+            output.joinpath("fixed-point-candidate.comic"),
+            output.joinpath("bundle-size-scratch"),
+        ]
+    if step == FIXED_POINT:
+        return [output.joinpath("generations")]
+    if step == INSTALLED_VERIFICATION:
+        return [
+            output.joinpath("verification-source"),
+            output.joinpath("verification-home"),
+            output.joinpath("ci"),
+            output.joinpath(CENSUS_COUNTS),
+            output.joinpath("integration-parity.diff"),
+        ]
+    return []
+
+
+pub def clear_incomplete_step(run: ReleaseRun, step: str) -> Result[None, str]:
+    """Before a continued run starts `step` again, remove what its incomplete attempt left."""
+    if not run.continuation.continued():
+        return Ok(None)
+    span = run.trace.begin(f"reclaim/incomplete-{step}")?
+    cleared = reclaim_release_scratch(run.paths.output, f"incomplete-{step}", step_outputs(run, step))
+    return run.trace.finish_result(span, cleared)
+
+
+pub def gate_binding(run: ReleaseRun) -> Result[GateBinding, str]:
+    """What the installed verification's records bind: the run's identity and the bundle it installs."""
+    return Ok(GateBinding(
+        output=run.paths.output,
+        identity=identity_digest(run_identity(run)?)?,
+        bundle=digest(run.paths.bundle.joinpath("toolchain.tar.zst"))?,
+    ))
+
+
+pub def record_installation(binding: GateBinding, home: Path, manifest: Path) -> Result[None, str]:
+    """Record the installed home the gates share, once the archive is installed and its inventory admitted."""
+    return record_gate(binding, INSTALLATION, [home.joinpath("bin/incan"), home.joinpath("bin/incan-lsp"), manifest])
+
+
+pub def continued_gates(run: ReleaseRun, selected: GateBinding) -> Result[list[str], str]:
+    """
+    Before installed verification starts, decide what of an earlier attempt this one keeps.
+
+    1. When the installation's record no longer holds, or the checkout moved, what the earlier attempt left goes with
+       every gate record: the archive is installed again and every gate runs.
+    2. Otherwise the home and the checkout stay. The evidence directory stays when the verifier's setup passed in it;
+       the gates with a trusted record are reused and named in every later receipt. The outputs the release writes
+       from the verifier's evidence go, because this attempt writes them again.
+    """
+    if not run.continuation.continued():
+        return Ok([])
+    output = run.paths.output
+    gates_directory = output.joinpath(STEPS_DIRECTORY).joinpath(GATES_DIRECTORY)
+    # 1. The installation the gates shared.
+    checkout = output.joinpath("verification-source")
+    if trusted_gate(selected, INSTALLATION) is None or not checkout_at(checkout, run.options.source_sha):
+        clear_incomplete_step(run, INSTALLED_VERIFICATION)?
+        reclaim_release_scratch(output, "incomplete-gates", [gates_directory])?
+        return Ok([])
+    # 2. Its gates; without the setup's record no gate ran in the evidence directory.
+    mut left = [output.joinpath(CENSUS_COUNTS), output.joinpath("integration-parity.diff")]
+    if trusted_gate(selected, VERIFICATION_SETUP) is None:
+        left.append(output.joinpath("ci"))
+    reclaim_release_scratch(output, "incomplete-installed-verification", left)?
+    gates, digests = trusted_gates(selected)?
+    run.reuse_gates(gates.clone(), digests)
+    println(f"continuing installed verification after its recorded gates: {", ".join(gates)}")
+    return Ok(gates)
+
+
+def checkout_at(checkout: Path, source_sha: str) -> bool:
+    """Whether the verification checkout still holds exactly the release's commit, with no tracked change."""
+    if not checkout.is_dir():
+        return false
+    head = match command_text("git", ["-C", checkout.0, "rev-parse", "HEAD"]):
+        Ok(text) => text.strip()
+        Err(_) => return false
+    changes = match command_text("git", ["-C", checkout.0, "status", "--porcelain", "--untracked-files=no"]):
+        Ok(text) => text.strip()
+        Err(_) => return false
+    return head == source_sha and changes == ""
+
+
+pub def adopted_bundle_record(run: ReleaseRun) -> Result[StepRecord, str]:
+    """The adopted bundle by its archive's digest, recorded once the seed census has joined."""
+    archive = run.paths.bundle.joinpath("toolchain.tar.zst")
+    return Ok(StepRecord(identity=empty_identity(), step=str(ADOPTED_BUNDLE), bundle_sha256=digest(archive)?))
+
+
+pub def require_adopted_bundle(run: ReleaseRun) -> Result[None, str]:
+    """
+    Refuse to continue a run on an adopted bundle that is not the one its record names. The bundle's path is part of
+    the run's identity, and its pin is the commit's; this checks the archive's bytes.
+    """
+    record = run.continuation.record(ADOPTED_BUNDLE)?
+    archive = Path(run.options.verified_bundle).joinpath("toolchain.tar.zst")
+    found = digest(archive)?
+    if found != record.bundle_sha256:
+        return Err(
+            f"cannot continue the release in {run.paths.output.0}: the adopted bundle {archive.0} changed: "
+            + f"recorded {record.bundle_sha256}, now {found}",
+        )
+    return Ok(None)
+
+
+pub def restart_adoption(run: ReleaseRun) -> Result[None, str]:
+    """
+    Before a continued run on an adopted bundle runs its cheap phases again: the checkout and adoption from a clean
+    state, and the seed census, which the reference cache answers. What an earlier attempt of them left goes.
+    """
+    output = run.paths.output
+    left = [run.paths.source, output.joinpath("reference-contracts-scratch"), reference_bakery(output)]
+    span = run.trace.begin("reclaim/restart-adoption")?
+    return run.trace.finish_result(span, reclaim_release_scratch(output, "restart-adoption", left))

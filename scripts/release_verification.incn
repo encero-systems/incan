@@ -1,7 +1,7 @@
 """Bind the verified release installation to its results and dispose of reproducible work trees."""
 
 from std.fs import Path
-from std.json import JsonValue
+from release_receipt_record import VERIFIED_INSTALLATION, ReceiptInstallation
 from reference_cache import CensusInputs
 from release_git import command_text
 from release_helpers import manifest_string, read_json
@@ -29,7 +29,10 @@ pub def fixed_point_before_verification(options: ReleaseOptions) -> bool:
 
 
 pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]) -> Result[list[Path], str]:
-    """Release the finished proof's source and products, preserving only a verifier-selected Bakery under its home."""
+    """
+    The build's source, lane and home, whose last reader is the fixed point when it runs, else the packing: preserve
+    only a verifier-selected Bakery under the home.
+    """
     mut retired = [paths.lane, paths.source]
     if let Some(selected) = verifier_bakery:
         if selected == paths.home.joinpath("bakery").0:
@@ -43,22 +46,18 @@ pub def fixed_point_retirement(paths: ReleasePaths, verifier_bakery: Option[str]
 
 pub def packed_build_scratch(
     paths: ReleasePaths, options: ReleaseOptions, verifier_bakery: Option[str],
-) -> list[Path]:
+) -> Result[list[Path], str]:
     """
-    Select packed build products whose last reader has finished. Fixed point still uses the qualified source,
-    compiler views, build home, and published helper. Installed verification may use the build Bakery, so the build
-    home stays whenever the verifier selects it or an override.
+    Select packed build products whose last reader has finished. Before an early fixed point only the shipped-only
+    projects go: the proof still reads the qualified source, compiler views, build home, and published helper.
+    Otherwise packing was the last reader of the build's trees. The verifier reads its own checkout and only the Bakery
+    it is handed, so the source, lane and home go before it is installed, with the proof's retirement rule.
     """
-    if options.keep_trees or options.verified_bundle != "":
-        return []
-    lsp_target = paths.source.joinpath("loaves/toolchain/incan-lsp/target")
-    if options.prove_fixed_point:
-        return [lsp_target, paths.lane.joinpath("support-build")]
-    mut scratch = [lsp_target, paths.lane]
-    scratch += [paths.source.joinpath(target) for target in FIXED_POINT_SOURCE_TARGETS]
-    if verifier_bakery is None or verifier_bakery == Some(verification_bakery(paths).0):
-        scratch.append(paths.home)
-    return scratch
+    if options.keep_trees:
+        return Ok([])
+    if fixed_point_before_verification(options):
+        return Ok([paths.source.joinpath("loaves/toolchain/incan-lsp/target"), paths.lane.joinpath("support-build")])
+    return fixed_point_retirement(paths, verifier_bakery)
 
 
 pub def verified_installation(
@@ -67,7 +66,7 @@ pub def verified_installation(
     expected_source: str,
     log: Path,
     inputs: CensusInputs,
-) -> Result[JsonValue, str]:
+) -> Result[ReceiptInstallation, str]:
     """
     Identify the completed verification installation for the junction owner.
 
@@ -93,23 +92,19 @@ pub def verified_installation(
         return Err("installed census is outside the release output")
     sysroot_path = manifest_string(read_json(manifest)?, "sysroot")?
     sysroot = io_result(toolchain.joinpath(sysroot_path).resolve())?
-    return Ok(
-        JsonValue.object(
-            {
-                "schema": JsonValue.string("incan.verified-installation/1"),
-                "home": JsonValue.string(home.name()),
-                "source_sha": JsonValue.string(expected_source),
-                "source_tree": JsonValue.string(revisions[1]),
-                "manifest": JsonValue.string(manifest.0[len(prefix):]),
-                "manifest_sha256": JsonValue.string(inputs.manifest),
-                "launcher_sha256": JsonValue.string(inputs.oven),
-                "lsp_sha256": JsonValue.string(inputs.lsp),
-                "contracts_log": JsonValue.string(log.0[len(prefix):]),
-                "contracts_log_sha256": JsonValue.string(digest(log)?),
-                "sysroot": JsonValue.string(sysroot.0),
-            },
-        ),
-    )
+    return Ok(ReceiptInstallation(
+        kind=VERIFIED_INSTALLATION,
+        home=home.name(),
+        source_sha=expected_source,
+        source_tree=revisions[1],
+        manifest=manifest.0[len(prefix):],
+        manifest_sha256=inputs.manifest,
+        launcher_sha256=inputs.oven,
+        lsp_sha256=inputs.lsp,
+        contracts_log=log.0[len(prefix):],
+        contracts_log_sha256=digest(log)?,
+        sysroot=sysroot.0,
+    ))
 
 
 pub def remove_passing_work_trees(paths: ReleasePaths, retain_verified_home: bool) -> Result[None, str]:

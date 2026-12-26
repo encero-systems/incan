@@ -67,7 +67,6 @@ from verify_installation import (
 )
 from relink import absolute_manifest
 from release_source import validate_seed_bridge
-from release_receipts import phase_timings, release_receipt
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, prepare_seed_registry
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
@@ -616,48 +615,6 @@ def test_one_installed_candidate_census_keeps_seed_inventory_and_passes() -> Res
     return Ok(None)
 
 
-def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, str]:
-    """
-    The stable receipt carries exact phase, compiler mode, artifacts, counts, and parity state. A running receipt has
-    no exit code, so it never reads as a refusal.
-    """
-    receipt = release_receipt(
-        SHA,
-        "aarch64-apple-darwin",
-        "passed",
-        "complete",
-        Some(0),
-        42,
-        JsonValue.object({"total": JsonValue.int(99)}),
-        {"incan": JsonValue.string("abc")},
-        "native-fixed-point",
-        JsonValue.object({"pass": JsonValue.int(8)}),
-        JsonValue.object({"passed": JsonValue.int(141)}),
-        JsonValue.bool(true),
-    )
-    schema = required_text(receipt, "schema")?
-    assert schema == "incan.release-rehearsal/1"
-    assert required_text(receipt, "phase")? == "complete"
-    compiler_build = required_text(receipt, "compiler_build")?
-    assert compiler_build == "native-fixed-point"
-    measured = json_result(receipt.require("tree_bytes"))?
-    total = json_result(measured.require("total"))?
-    total_bytes = json_result(total.expect_int())?
-    assert total_bytes == 99
-    peak = json_result(receipt.require("tree_peak"))?
-    assert required_text(peak, "value_file")? == TREE_PEAK
-    assert required_text(peak, "samples")? == TREE_SAMPLES
-    assert required_text(peak, "measure")? == "maximum sampled logical bytes in regular files under the release output"
-    assert required_flag(receipt, "baseline_parity")?
-    running = release_receipt(
-        SHA, "aarch64-apple-darwin", "running", "source-closure", None, 1, JsonValue.null(), {}, "native",
-        JsonValue.null(), JsonValue.null(), JsonValue.null(),
-    )
-    assert required_text(running, "outcome")? == "running"
-    assert json_result(running.require("exit_code"))?.is_null()
-    return Ok(None)
-
-
 def test_byte_comparison_reads_complete_content() -> Result[None, str]:
     """Fixed-point equality accepts identical bytes and refuses a same-sized differing file."""
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -671,8 +628,8 @@ def test_byte_comparison_reads_complete_content() -> Result[None, str]:
     return Ok(None)
 
 
-def test_the_relocated_rust_cache_lives_in_the_seed_home() -> Result[None, str]:
-    """The verified relocated sysroot copy is kept inside the caller-owned seed home."""
+def test_the_relocated_rust_cache_lives_in_the_verification_home() -> Result[None, str]:
+    """The verified relocated sysroot copy is kept inside the installation that reads it, not the seed home."""
     temporary = io_result(TemporaryDirectory.try_new())?
     assert release_rust_cache_root(temporary.path()).0 == temporary.path().joinpath("cache/release-rust").0
     return Ok(None)
@@ -862,8 +819,6 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
     linked_processes = [record for record in process_records if json_optional_text(record, "executable") == "scripts/verify_installation.incn"]
     assert len(linked_processes) == 1
     assert json_text(linked_processes[0], "parent")? == installed_id
-    linked = phase_timings("trace", trace.invocation())
-    assert required_text(linked, "root_stream")? == trace.invocation()
     matching = [record for record in records if json_optional_text(record, "id") == relocation.id]
     endings = [record for record in matching if json_optional_text(record, "kind") == "end"]
     assert len(endings) == 1
@@ -1064,7 +1019,7 @@ def test_relocation_audit_reads_anchored_native_references() -> Result[None, str
     write(closure, "{\"note\":\"built from /build-root/payload\"}\n")?
     match audit_relocation(home, ["/build-root"]):
         Ok(_) => return Err("the relocation audit accepted a builder path in native JSON")
-        Err(message) => assert message == "installed records name the builder: /build-root", message
+        Err(message) => assert message.split("\n")[0] == "installed records name the builder: /build-root", message
 
     return Ok(None)
 

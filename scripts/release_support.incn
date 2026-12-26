@@ -11,6 +11,7 @@ from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
+from std.environ import get_or
 from std.fs import IoError, Path
 from std.hash import file_digest
 from std.json import JsonValue
@@ -23,9 +24,13 @@ from release_census_fields import parse_baseline_keys, positive_or_zero, referen
 from release_processes import (
     decimal, observe_release_processes, stop_child_process_tree,
 )
+from release_residents import ReleaseResidents
 
 pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.17"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
+# How long one release step may run unless `--timeout` says otherwise. The longest step a release runs, the seed's
+# support-tool build, takes about 1,200 s on the Mac and longer on Linux; the release workflow passes the same value.
+pub const DEFAULT_STEP_TIMEOUT_SECONDS: int = 3600
 pub const TREE_SAMPLES: str = "tree-samples.tsv"
 pub const TREE_PEAK: str = "tree-peak.txt"
 pub const FAMILIES: FrozenList[str] = [
@@ -208,6 +213,8 @@ pub model BackgroundStep:
     pub child: Rc[RefCell[Child]]
     pub trace: Option[ReleaseTrace]
     pub span: Option[ReleaseSpan]
+    # The home and Bakery whose engines run the step's builds; their work outlives the step's process group.
+    pub residents: Option[ReleaseResidents] = None
 
 
 pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, str]:
@@ -230,7 +237,8 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
 def decode_release_options(arguments: list[str]) -> Result[tuple[ReleaseOptions, list[str]], str]:
     """Decode flags and operands into their common options model, retaining token-local errors."""
     mut options = ReleaseOptions(
-        source_sha="", output=Path(""), keep_trees=false, prove_fixed_point=false, jobs=4, timeout_seconds=600,
+        source_sha="", output=Path(""), keep_trees=false, prove_fixed_point=false, jobs=4,
+        timeout_seconds=DEFAULT_STEP_TIMEOUT_SECONDS,
     )
     mut positional: list[str] = []
     mut index = 0
@@ -413,15 +421,6 @@ pub def require_candidate_census(reference: Borrowed[BaselineReport], candidate:
     return Ok(None)
 
 
-pub def counts_json(counts: Counts) -> JsonValue:
-    """Encode contract counts for release and verification receipts."""
-    return JsonValue.object(
-        {"pass": JsonValue.int(counts.passed), "fail": JsonValue.int(counts.failed), "pending": JsonValue.int(
-            counts.pending,
-        )},
-    )
-
-
 pub def digest(path: Path) -> Result[str, str]:
     """Return a file's lowercase SHA-256 digest; a file that cannot be read is named in the refusal."""
     return Ok(hexlify(file_digest(path, "sha256").map_err((error) => f"cannot digest {path.0}: {error.message()}")?))
@@ -465,9 +464,12 @@ pub def native_generations(toolchain: Path) -> Result[list[str], str]:
     return Ok(sorted(names))
 
 
-pub def release_rust_cache_root(seed_home: Path) -> Path:
-    """Keep the relocated pinned Rust cache inside the caller-owned seed home boundary."""
-    return seed_home.joinpath("cache/release-rust")
+pub def release_rust_cache_root(installation: Path) -> Path:
+    """
+    The relocated pinned Rust of one installed verification home, inside that home: the release owns it, and it goes
+    with the home after the last gate reads it, never into the caller's seed home.
+    """
+    return installation.joinpath("cache/release-rust")
 
 
 pub def same_bytes(left: Path, right: Path) -> Result[bool, str]:
@@ -603,7 +605,33 @@ pub def start_background_step(step: Step, wait_ns: Option[int] = None) -> Result
             return traced_result(Err(reason), closed)
     return Ok(BackgroundStep(
         name=name, log=log, started=started, child=Rc.new(RefCell.new(child)), trace=step.trace, span=span,
+        residents=step_residents(step),
     ))
+
+
+pub def step_residents(step: Step) -> Option[ReleaseResidents]:
+    """
+    The home and Bakery the step's builds use, as its environment selects them: its own value, else the inherited one,
+    and nothing for a variable the step removes. A step that selects no home with an Oven has none.
+    """
+    home = step_variable(step, "INCAN_HOME")
+    if home == "":
+        return None
+    mut oven = step_variable(step, "OVEN_ENGINE_BINARY")
+    if oven == "":
+        oven = Path(home).joinpath("bin/incan").0
+    if not Path(oven).is_file() or not Path(home).is_dir():
+        return None
+    return Some(ReleaseResidents(oven=Path(oven), home=Path(home), bakery=step_variable(step, "INCAN_BAKERY")))
+
+
+def step_variable(step: Borrowed[Step], key: str) -> str:
+    """One environment variable as the step's child sees it."""
+    if key in step.remove_environment:
+        return ""
+    if key in step.environment:
+        return step.environment[key]
+    return get_or(key, "")
 
 
 pub def finish_background_step(step: BackgroundStep, timeout_seconds: int) -> Result[tuple[int, float], str]:
@@ -615,8 +643,11 @@ pub def finish_background_step(step: BackgroundStep, timeout_seconds: int) -> Re
         sleep(Duration.from_millis(20))
 
 
-def poll_background_step(step: BackgroundStep, timeout_seconds: int) -> Result[Option[int], str]:
-    """Observe one child once, fully settling a terminal status or an expired deadline."""
+def poll_background_step(step: BackgroundStep, timeout_seconds: int, end_work: bool = true) -> Result[Option[int], str]:
+    """
+    Observe one child once, fully settling a terminal status or an expired deadline. An expired step's engine work ends
+    with it, unless the caller ends it once no sibling step shares the Bakery.
+    """
     polled = step.child.borrow_mut().try_wait()
     match polled:
         Ok(Some(status)) =>
@@ -624,12 +655,27 @@ def poll_background_step(step: BackgroundStep, timeout_seconds: int) -> Result[O
             finish_step_trace(step.trace, step.span, child_outcome(status), Some(code))?
             return Ok(Some(code))
         Ok(None) =>
-            if timeout_seconds > 0 and step.started.elapsed().as_secs() >= timeout_seconds:
+            if expired(step, timeout_seconds):
                 reason = f"{step.name} timed out after {timeout_seconds}s"
-                return traced_result(Err(reason), stop_background(step, "timeout"))
+                stopped = stop_background(step, "timeout")
+                if end_work:
+                    return traced_result(Err(reason), stopped.and_then((_) => end_step_work(step)))
+                return traced_result(Err(reason), stopped)
             return Ok(None)
         Err(error) =>
             return traced_result(Err(f"cannot wait for {step.name}: {error}"), stop_background(step, "poll-error"))
+
+
+def expired(step: Borrowed[BackgroundStep], timeout_seconds: int) -> bool:
+    """Whether the step has run for its whole deadline."""
+    return timeout_seconds > 0 and step.started.elapsed().as_secs() >= timeout_seconds
+
+
+def end_step_work(step: Borrowed[BackgroundStep]) -> Result[None, str]:
+    """End the engine work a stopped step left in its Bakery."""
+    if let Some(residents) = step.residents:
+        return residents.end_work()
+    return Ok(None)
 
 
 pub def cancel_background_step(step: BackgroundStep) -> Result[None, str]:
@@ -673,6 +719,8 @@ pub def run_reserved_steps(
     mut waiting = [index for index in range(len(planned))]
     mut active: list[RunningStep] = []
     mut failed: Dict[int, str] = {}
+    # Siblings can share a timed-out step's Bakery, so its engine work ends once every child has finished.
+    mut expired_steps: list[tuple[int, BackgroundStep]] = []
     queued = Instant.now()
     while len(waiting) > 0 or len(active) > 0:
         chosen = reserved_admitted(reservations, waiting, [item.reservation for item in active], jobs, memory)
@@ -689,19 +737,25 @@ pub def run_reserved_steps(
         mut running: list[RunningStep] = []
         for item in active:
             worker = item.worker
-            match poll_background_step(worker, item.timeout_seconds):
+            match poll_background_step(worker, item.timeout_seconds, false):
                 Ok(None) =>
                     running.append(item)
                     continue
                 Ok(Some(code)) =>
                     if code != 0:
                         failed[item.position] = reserved_failure(f"{worker.name} failed with status {code}", worker.log)
-                Err(reason) => failed[item.position] = reserved_failure(reason, worker.log)
+                Err(reason) =>
+                    failed[item.position] = reserved_failure(reason, worker.log)
+                    if expired(worker, item.timeout_seconds):
+                        expired_steps.append((item.position, worker))
             if let Err(reason) = append_timing(timings, worker.name, worker.started.elapsed().as_secs_f64()):
                 failed[item.position] = reserved_failure(reason, worker.log)
         if len(running) > 0 and len(running) == len(active):
             sleep(Duration.from_millis(20))
         active = running
+    for position, worker in expired_steps:
+        if let Err(reason) = end_step_work(worker):
+            failed[position] = failed[position] + "\n" + reason
     return Ok([failed[position] for position in sorted([position for position in failed.keys()])])
 
 

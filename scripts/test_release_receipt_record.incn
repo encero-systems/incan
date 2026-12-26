@@ -1,0 +1,98 @@
+"""The release receipt is a typed COMIC record, read back whole and only in its canonical text."""
+
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, read, write
+from release_gate_totals import OvenTestTotals
+from release_receipt_record import (
+    RELEASE_RECEIPT, PinnedBundle, ReleaseReceipt, read_release_receipt, write_release_receipt,
+)
+from release_support import TREE_PEAK, TREE_SAMPLES, Counts
+
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+
+
+def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, str]:
+    """
+    The receipt is a canonical COMIC record carrying exact phase, compiler mode, artifacts, counts, parity state and the
+    records a continued run reused. A running receipt has not exited, so it never reads as a refusal.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    path = temporary.path().joinpath(RELEASE_RECEIPT)
+    mut receipt = ReleaseReceipt(source_sha=SHA, host="aarch64-apple-darwin", outcome="passed", phase="complete")
+    receipt.exited = true
+    receipt.elapsed_seconds = 42
+    receipt.measured = true
+    receipt.tree_bytes.total = 99
+    receipt.tree_peak_file = TREE_PEAK
+    receipt.tree_samples_file = TREE_SAMPLES
+    receipt.artifacts = ["incan"]
+    receipt.artifact_sha256 = ["abc"]
+    receipt.compiler_build = "native-fixed-point"
+    receipt.counted = true
+    receipt.counts = Counts(passed=8, failed=0, pending=0)
+    receipt.oven_tested = true
+    receipt.oven_tests = OvenTestTotals(passed=141, failed=0, expected=141)
+    receipt.baseline_parity = true
+    receipt.reused_steps = ["bundle"]
+    receipt.reused_step_records = [SHA]
+    receipt.pinned = PinnedBundle(
+        reference="example.org/incan:pinned", revision=SHA, outside_graph=["scripts/test_a.incn"],
+    )
+    write_release_receipt(path, receipt)?
+    read_back = read_release_receipt(path)?
+    assert read_back.phase == "complete" and read_back.exited and read_back.exit_code == 0
+    assert read_back.compiler_build == "native-fixed-point"
+    assert read_back.tree_bytes.total == 99 and read_back.tree_peak_file == TREE_PEAK
+    assert read_back.artifact("incan") == "abc" and read_back.artifact("incan-lsp") == ""
+    assert read_back.counts.passed == 8 and read_back.oven_tests.expected == 141 and read_back.baseline_parity
+    assert read_back.continued() and read_back.reused_steps == ["bundle"]
+    assert read_back.pinned.revision == SHA and read_back.pinned.outside_graph == ["scripts/test_a.incn"]
+    running = ReleaseReceipt(source_sha=SHA, host="aarch64-apple-darwin", outcome="running", phase="source-closure")
+    write_release_receipt(path, running)?
+    assert not read_release_receipt(path)?.exited and not read_release_receipt(path)?.continued()
+    write(path, read(path)?.replace("    ", "  "))?
+    match read_release_receipt(path):
+        Ok(_) => return Err("a receipt outside its canonical text was read")
+        Err(reason) => assert path.0 in reason, reason
+    return Ok(None)
+
+
+def test_a_receipt_of_another_version_is_refused_by_name_with_the_release_that_writes_it_again() -> Result[None, str]:
+    """
+    A stage's receipt comes from the stage commit's release scripts. One of another receipt version, or from before the
+    receipt had one, is refused with both versions and what to do, never with a missing or undeclared field.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    path = temporary.path().joinpath(RELEASE_RECEIPT)
+    receipt = ReleaseReceipt(source_sha=SHA, host="aarch64-apple-darwin", outcome="passed", phase="complete")
+    write_release_receipt(path, receipt)?
+    current = read(path)?
+    assert "incan.ReleaseReceipt.v1" in current, current
+    for stored, named in [("incan.ReleaseReceipt", "of no version"), ("incan.ReleaseReceipt.v2", "of version 2")]:
+        write(path, current.replace("incan.ReleaseReceipt.v1", stored))?
+        match read_release_receipt(path):
+            Ok(_) => return Err(f"a receipt typed {stored} was read")
+            Err(reason) =>
+                assert named in reason and "read version 1 only" in reason, reason
+                assert "rebuild the stage" in reason, reason
+    return Ok(None)
+
+
+def test_a_receipt_whose_parallel_lists_differ_is_refused_before_a_lookup() -> Result[None, str]:
+    """Artifacts and their digests, and reused steps or gates and their records, pair by index or refuse."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    path = temporary.path().joinpath(RELEASE_RECEIPT)
+    mut receipt = ReleaseReceipt(source_sha=SHA, host="aarch64-apple-darwin", outcome="passed", phase="complete")
+    receipt.artifacts = ["incan", "toolchain.tar.zst"]
+    receipt.artifact_sha256 = ["abc"]
+    write_release_receipt(path, receipt)?
+    match read_release_receipt(path):
+        Ok(_) => return Err("a receipt with two artifacts and one digest was read")
+        Err(reason) => assert "names 2 artifacts but 1 artifact_sha256" in reason, reason
+    receipt.artifact_sha256 = ["abc", "def"]
+    receipt.reused_gates = ["installed"]
+    write_release_receipt(path, receipt)?
+    match read_release_receipt(path):
+        Ok(_) => return Err("a receipt with a reused gate and no gate record was read")
+        Err(reason) => assert "names 1 reused_gates but 0 reused_gate_records" in reason, reason
+    return Ok(None)

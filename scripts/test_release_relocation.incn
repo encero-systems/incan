@@ -1,0 +1,192 @@
+"""The relocation audit reads ELF and Mach-O loader entries and every build-host path the run teaches it."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, write
+from release_relocation import audit_relocation, relocation_audit
+from release_support import TOOLCHAIN_DIRECTORY
+from relocation_binary_fixture import ElfImage, MachOImage, elf_image, mach_o_image
+from relocation_host_paths import HostPath, HostPathKind, host_scan
+
+
+def installation(temporary: Path) -> Result[Path, str]:
+    """A home whose installed toolchain holds only its description."""
+    home = temporary.joinpath("home")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(toolchain.joinpath("bin"))?
+    write(toolchain.joinpath("toolchain.json"), "{}\n")?
+    return Ok(home)
+
+
+def build_folder(temporary: Path) -> Result[Path, str]:
+    """A folder of the build host, beside the installation and outside it."""
+    folder = temporary.joinpath("build")
+    make_directory(folder)?
+    return io_result(folder.resolve())
+
+
+def place(home: Path, relative: str, contents: bytes) -> Result[None, str]:
+    """Install one file into the toolchain."""
+    target = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath(relative)
+    make_directory(target.parent())?
+    return io_result(target.write_bytes(contents))
+
+
+def refusal(home: Path, builder_paths: list[str]) -> Result[str, str]:
+    """The audit's refusal, or a failure when it passes."""
+    match audit_relocation(home, builder_paths):
+        Ok(_) => return Err("the relocation audit accepted the installation")
+        Err(message) => return Ok(message)
+
+
+def test_a_mach_o_search_path_into_a_build_folder_refuses_the_installation() -> Result[None, str]:
+    """An `LC_RPATH` into the build folder ties the program to the build host; the audit names the file and entry."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = installation(temporary.path())?
+    build = build_folder(temporary.path())?
+    image = MachOImage(
+        executable=true, library="@rpath/librustc_driver.dylib", rpath=build.0 + "/sysroot/lib", data="",
+    )
+    place(home, "bin/driver", mach_o_image(image)?)?
+    message = refusal(home, [build.0])?
+    outside = "names an absolute path outside the system's libraries"
+    expected = f"{TOOLCHAIN_DIRECTORY}/bin/driver: LC_RPATH {build.0}/sysroot/lib {outside}"
+    assert message == expected, message
+    return Ok(None)
+
+
+def test_an_elf_search_path_or_interpreter_in_a_build_folder_refuses_the_installation() -> Result[None, str]:
+    """`DT_RUNPATH` and `PT_INTERP` are read in both widths and byte orders, and each host folder is refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = installation(temporary.path())?
+    build = build_folder(temporary.path())?
+    wide = ElfImage(
+        wide=true,
+        little=true,
+        interpreter="/lib64/ld-linux-x86-64.so.2",
+        needed="libc.so.6",
+        runpath="$ORIGIN/../lib:" + build.0 + "/target/release/deps",
+        data="",
+    )
+    place(home, "bin/linker", elf_image(wide)?)?
+    runpath = refusal(home, [build.0])?
+    outside = "names an absolute path outside the system's libraries"
+    assert runpath == f"{TOOLCHAIN_DIRECTORY}/bin/linker: DT_RUNPATH {build.0}/target/release/deps {outside}", runpath
+    narrow = ElfImage(
+        wide=false, little=false, interpreter=build.0 + "/ld.so.1", needed="libc.so.6", runpath="$ORIGIN", data="",
+    )
+    place(home, "bin/linker", elf_image(narrow)?)?
+    interpreter = refusal(home, [build.0])?
+    assert interpreter == f"{TOOLCHAIN_DIRECTORY}/bin/linker: PT_INTERP {build.0}/ld.so.1 {outside}", interpreter
+    return Ok(None)
+
+
+def test_relative_loader_entries_must_stay_inside_the_installation() -> Result[None, str]:
+    """`$ORIGIN` and `@loader_path` resolve from the file; a library cannot rely on its program's folder."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = installation(temporary.path())?
+    escaping = ElfImage(
+        wide=true,
+        little=true,
+        interpreter="/lib/ld-linux-aarch64.so.1",
+        needed="libc.so.6",
+        runpath="$ORIGIN/../../../..",
+        data="",
+    )
+    place(home, "bin/linker", elf_image(escaping)?)?
+    left = refusal(home, [])?
+    assert left == f"{TOOLCHAIN_DIRECTORY}/bin/linker: DT_RUNPATH $ORIGIN/../../../.. leaves the installation", left
+    library = MachOImage(
+        executable=false, library="/usr/lib/libSystem.B.dylib", rpath="@executable_path/../lib", data="",
+    )
+    place(home, "bin/linker", mach_o_image(library)?)?
+    loading = refusal(home, [])?
+    from_program = "resolves from whichever program loads this library"
+    assert loading == f"{TOOLCHAIN_DIRECTORY}/bin/linker: LC_RPATH @executable_path/../lib {from_program}", loading
+    working = MachOImage(executable=true, library="libfoo.dylib", rpath="@loader_path/../sysroot/lib", data="")
+    place(home, "bin/linker", mach_o_image(working)?)?
+    folder = refusal(home, [])?
+    working_folder = "resolves from the working folder"
+    assert folder == f"{TOOLCHAIN_DIRECTORY}/bin/linker: LC_LOAD_DYLIB libfoo.dylib {working_folder}", folder
+    return Ok(None)
+
+
+def test_clean_binaries_pass_and_report_the_build_paths_they_carry_as_data() -> Result[None, str]:
+    """Relocatable entries pass; a build-host path in a binary's data is counted for the output, not refused."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = installation(temporary.path())?
+    build = build_folder(temporary.path())?
+    location = f"panicked at {build.0}/source/src/lib.rs:12:5"
+    program = MachOImage(
+        executable=true, library="@rpath/librustc_driver.dylib", rpath="@loader_path/../sysroot/lib", data=location,
+    )
+    place(home, "bin/driver", mach_o_image(program)?)?
+    library = ElfImage(
+        wide=true,
+        little=true,
+        interpreter="/lib64/ld-linux-x86-64.so.2",
+        needed="libc.so.6",
+        runpath="$ORIGIN/../lib",
+        data=location,
+    )
+    place(home, "lib/libsupport.so", elf_image(library)?)?
+    audit_relocation(home, [build.0])?
+    audit = relocation_audit(home, [build.0])?
+    assert len(audit.entry_refusals) == 0
+    assert len(audit.text_refusals) == 0
+    found = sorted([f"{finding.file} {finding.count} {finding.host.path}" for finding in audit.findings])
+    expected = [
+        f"{TOOLCHAIN_DIRECTORY}/bin/driver 1 {build.0}",
+        f"{TOOLCHAIN_DIRECTORY}/lib/libsupport.so 1 {build.0}",
+    ]
+    assert found == expected, str(found)
+    return Ok(None)
+
+
+def test_text_naming_any_build_host_path_refuses_the_installation() -> Result[None, str]:
+    """Text is refused for the builder's home folder and the folder that holds the run, not two known prefixes only."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    home = installation(temporary.path())?
+    build = build_folder(temporary.path())?
+    user_home = io_result(Path(get_or("HOME", "/")).resolve())?
+    if user_home.0 != "/":
+        write(home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("notes.txt"), f"rustc at {user_home.0}/.rustup/toolchains\n")?
+        named = refusal(home, [build.0])?
+        assert named.split("\n")[0] == f"installed records name the builder: {user_home.0}", named
+        assert f"\n  {TOOLCHAIN_DIRECTORY}/notes.txt: {user_home.0}/.rustup/toolchains\n" in named, named
+        assert named.endswith("must stop writing the build host's path"), named
+        io_result(home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("notes.txt").unlink())?
+    parts = build.0.split("/")
+    holder = "/" + parts[1] + "/" + parts[2]
+    earlier = holder + "/an-earlier-build/out/lib.rs"
+    write(home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("closure.toml"), f"source = \"{earlier}\"\n")?
+    held = refusal(home, [build.0])?
+    assert held.split("\n")[0] == f"installed records name the builder: {holder}", held
+    assert f"{TOOLCHAIN_DIRECTORY}/closure.toml: {earlier}\n" in held, held
+    write(home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("closure.toml"), f"search = \"{holder}:/usr/lib\"\n")?
+    listed = refusal(home, [build.0])?
+    assert listed.split("\n")[0] == f"installed records name the builder: {holder}", listed
+    assert f"{TOOLCHAIN_DIRECTORY}/closure.toml: {holder}\n" in listed, listed
+    write(home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("closure.toml"), "source = \"/usr/src/lib.rs\"\n")?
+    audit_relocation(home, [build.0])?
+    return Ok(None)
+
+
+def test_the_host_scan_quotes_each_path_once_per_occurrence_and_skips_longer_names() -> Result[None, str]:
+    """
+    One compiled search per host path finds each occurrence with the path after it, up to the character that ends a
+    path. A name that only starts with a host path is not that path, and an occurrence is told by its longest host.
+    """
+    hosts = [
+        HostPath(path="/build/home", kind=HostPathKind.Named),
+        HostPath(path="/build", kind=HostPathKind.Volume),
+    ]
+    scan = host_scan(hosts)?
+    text = "\u{fffd}/build/home/a.rs:10\u{fffd}/build/x(y)\u{fffd}/builder/z \"/build\" /build/home/a.rs"
+    found = [f"{occurrence.host.path} {occurrence.quoted}" for occurrence in scan.occurrences(text, [])]
+    expected = ["/build/home /build/home/a.rs", "/build/home /build/home/a.rs", "/build /build/x", "/build /build"]
+    assert found == expected, str(found)
+    assert len(scan.occurrences(text, ["/build/home"])) == 2
+    assert len(scan.occurrences("no host path here: /usr/lib", [])) == 0
+    return Ok(None)

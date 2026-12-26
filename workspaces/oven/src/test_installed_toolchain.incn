@@ -278,6 +278,8 @@ def verify_refreshed_registry_graphs(scratch: Path) -> Result[None, str]:
         directory = scratch.joinpath(f"registry-source/sha256-{entry}/artifacts")
         write(directory.joinpath("dep.incngraph"), payload)?
         write(directory.joinpath("library.portable-inputs"), f"producer {entry}")?
+        # rustc's dependency scan names the folders the unit was compiled in, so it stays with the builder.
+        write(directory.joinpath("library.d"), f"library.d: {scratch.0}/registry-source/src/lib.rs\n")?
         directories.append(directory.0)
     _ = contents.search(directories, "")?
     mut refreshed: Dict[str, RefreshedGraph] = {}
@@ -298,6 +300,7 @@ def verify_refreshed_registry_graphs(scratch: Path) -> Result[None, str]:
         graph = directory.joinpath("dep.incngraph")
         assert read(graph)? == payload
         assert read(directory.joinpath("library.portable-inputs"))? == f"producer {entry}"
+        assert not directory.joinpath("library.d").exists(), "a registry entry shipped its dependency scan"
         inodes.append(observed_metadata(graph)?.inode)
     assert inodes[0] == inodes[2] and inodes[0] != inodes[1], "the links must follow the staged replacement bytes"
     return Ok(None)

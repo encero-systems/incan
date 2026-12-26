@@ -46,19 +46,6 @@ pub def record_release_tree_bytes(path: Path, prefix: str, measured: ReleaseTree
     return append_bytes(path, prefix + "total", measured.total)
 
 
-pub def release_tree_bytes_json(measured: ReleaseTreeBytes) -> JsonValue:
-    """Encode every measured release tree and their total for the receipt."""
-    return JsonValue.object(
-        {"build_home": JsonValue.int(measured.build_home), "source": JsonValue.int(measured.source), "verification_source": JsonValue.int(
-            measured.verification_source,
-        ), "verification_home": JsonValue.int(measured.verification_home), "relocated_rust": JsonValue.int(
-            measured.relocated_rust,
-        ), "lane": JsonValue.int(measured.lane), "bundle": JsonValue.int(measured.bundle), "ci": JsonValue.int(
-            measured.ci,
-        ), "total": JsonValue.int(measured.total)},
-    )
-
-
 pub def write_difference(path: Path, left: Borrowed[BaselineReport], right: Borrowed[BaselineReport]) -> Result[None, str]:
     """Retain deterministic differing case outcomes without calling an external diff tool."""
     mut lines: list[str] = []

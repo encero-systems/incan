@@ -5,11 +5,11 @@ from std.fs import Path
 from pub::incan_platform.toolchain_location import GENERATION_PREFIX, OVEN_MEMBER, TOOLCHAINS, selector_target
 from check_support import git, io_result, make_directory
 from reference_cache import CensusInputs
-from release_program import PreparedInstallation, installed_verification
-from release_helpers import manifest_string
+from release_program import PreparedInstallation, installed_verification, reclaim_packed_build_scratch
 from release_run import ReleaseRun, release_paths
 from release_support import digest, parse_release_options
 from release_trace import ReleaseTrace
+from release_receipt_record import VERIFIED_INSTALLATION
 from release_verification import verified_installation
 
 
@@ -18,7 +18,8 @@ pub def assert_installed_verification_retention(output: Path, starting_sha: str,
     Check the paths and evidence available after each installed verifier policy.
 
     1. Prepare the installed verifier and its completed census without a native build.
-    2. Run the real cleanup policy, then verify any requested adoption receipt.
+    2. Give back the packed build's trees, keeping only the build Bakery the verifier is handed.
+    3. Run the real cleanup policy, then verify any requested adoption receipt.
     """
     # 1. The successful launcher exits immediately. The fixture supplies its normal output layout.
     verification = output.joinpath("verification-source")
@@ -51,12 +52,27 @@ pub def assert_installed_verification_retention(output: Path, starting_sha: str,
         trace=ReleaseTrace.open(output.joinpath("trace"))?,
     )
 
-    # 2. The verification checkout must survive long enough to bind the retained installation to its commit.
+    # 2. No phase after packing reads the build's source, lane or compiler views; its Bakery goes after its readers.
+    keep_trees = "--keep-trees" in flags
+    built_bakery = output.joinpath("build-home/bakery")
+    built = [
+        output.joinpath("source/workspaces/oven/loaf.toml"),
+        output.joinpath("lane/out/helper"),
+        output.joinpath("build-home/toolchains/candidate"),
+    ]
+    for path in built + [built_bakery.joinpath("payload")]:
+        make_directory(path.parent())?
+        write(path, "build output\n")?
+    reclaim_packed_build_scratch(run, built_bakery.0)?
+    assert built_bakery.joinpath("payload").is_file(), "the verifier's build Bakery went before its readers"
+    for path in built:
+        assert path.exists() == keep_trees, f"a packed build tree survived into installed verification: {path.0}"
+
+    # 3. The verification checkout must survive long enough to bind the retained installation to its commit.
     installation = PreparedInstallation(verification=verification, home=home, environment={}, inputs=inputs)
     observed = installed_verification(run, installation)?
     assert observed.0 == log.0 and log.is_file()
     assert not scratch.exists(), "installed verification retained consumed census scratch"
-    keep_trees = "--keep-trees" in flags
     retain_home = "--retain-verified-home" in flags
     keep_home = keep_trees or retain_home
     assert runner.is_file() == keep_trees
@@ -96,15 +112,15 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
         runner_manifest="", stdlib="", timeout_seconds=1, families=[],
     )
     receipt = verified_installation(home, source, sha, log, inputs)?
-    assert manifest_string(receipt, "schema")? == "incan.verified-installation/1"
-    assert manifest_string(receipt, "source_sha")? == sha and manifest_string(receipt, "source_tree")? == tree
-    assert manifest_string(receipt, "home")? == "verification-home"
-    assert manifest_string(receipt, "manifest")? == f"verification-home/{generation}/toolchain.json"
-    assert manifest_string(receipt, "manifest_sha256")? == inputs.manifest
-    assert manifest_string(receipt, "launcher_sha256")? == inputs.oven and manifest_string(receipt, "lsp_sha256")? == inputs.lsp
-    assert manifest_string(receipt, "contracts_log")? == "ci/run.fixture/contracts.log"
-    assert manifest_string(receipt, "contracts_log_sha256")? == digest(log)?
-    assert manifest_string(receipt, "sysroot")? == io_result(sysroot.resolve())?.0
+    assert receipt.kind == VERIFIED_INSTALLATION
+    assert receipt.source_sha == sha and receipt.source_tree == tree
+    assert receipt.home == "verification-home"
+    assert receipt.manifest == f"verification-home/{generation}/toolchain.json"
+    assert receipt.manifest_sha256 == inputs.manifest
+    assert receipt.launcher_sha256 == inputs.oven and receipt.lsp_sha256 == inputs.lsp
+    assert receipt.contracts_log == "ci/run.fixture/contracts.log"
+    assert receipt.contracts_log_sha256 == digest(log)?
+    assert receipt.sysroot == io_result(sysroot.resolve())?.0
 
     assert verified_installation(home, source, wrong_sha, log, inputs).is_err()
     outside_log = source.parent().parent().joinpath("outside-census.log")

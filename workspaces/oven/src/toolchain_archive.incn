@@ -52,7 +52,7 @@ from toolchain_target_pack import target_installation
 from rust_target import decoded
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
 from registry_units import RegistryUnit
-from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
+from registry_shipping import packed_checkout, ships, ships_member, ships_search, shipped_entries
 from archive_graph_refresh import ArchiveGraphRefresh, RefreshedGraph
 from graph_cache import GraphUnit, read_origins_of
 from observation import FileMetadata, file_digest, observe, observed_metadata
@@ -564,7 +564,7 @@ pub class ToolchainStage:
         make_directory(destination)?
         for name in sorted([entry.name() for entry in io_result(source.iterdir())?]):
             entry = source.joinpath(name)
-            if not portable_artifact(entry):
+            if not portable_artifact(entry) or not ships_member(relative, name):
                 continue
             if name == "native.json" or name.endswith(".native.json"):
                 self.native_document(entry, destination.joinpath(name), prefix)?

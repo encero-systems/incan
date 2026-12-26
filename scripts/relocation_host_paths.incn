@@ -1,0 +1,197 @@
+"""
+The build host's own paths, as the relocation audit learns them from the run, and their occurrences in one file.
+
+A bundle must run from any folder on any machine, so no file of it may need a path of the host that built it. The
+audit learns those paths from the run instead of from a fixed list:
+
+- each path the release names (its source checkout and its build home; the release's output folder holds the build
+  home), as given;
+- the folder at the top of each of those paths (its first two components, such as `/Volumes/Builds` or
+  `/home/runner`), which also holds the earlier build folders whose units a release reuses;
+- the builder's home folder (`HOME`), which holds its Rust toolchain;
+- the temporary folder, unless it is a folder every process of the host shares (`/tmp`, `/var/tmp`), whose paths
+  cannot be told apart from the examples upstream crates write into their documentation.
+
+Each is known by its spelling and by its resolved spelling, since `/var` and `/tmp` are links on macOS.
+"""
+
+from rust::std::env import temp_dir
+from std.environ import get_or
+from std.fs import Path
+from std.regex import Regex
+from check_support import regex_result
+
+# Temporary folders every process of a host shares: a path below them names no particular build.
+const SHARED_TEMPORARY_FOLDERS: FrozenList[str] = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"]
+# The most characters of one path the audit quotes; a longer path is quoted by its start.
+const QUOTED_PATH_LIMIT: int = 240
+# Characters that end a quoted path: quotes, brackets, list separators and the colon before a line number.
+const PATH_TERMINATORS: FrozenList[str] = ["\"", "'", "`", "(", ")", ",", ":", ";", "<", ">", "|"]
+# The characters a pattern gives a meaning; a host path is searched with each of them escaped.
+const REGEX_SPECIALS: str = "\\.+*?()|[]{}^$#&-~"
+
+
+pub enum HostPathKind(str):
+    """Why the audit knows a path of the build host."""
+
+    Named = "path the run names"
+    Volume = "folder holding the run"
+    UserHome = "builder's home folder"
+    Temporary = "temporary folder"
+
+
+pub model HostPath:
+    """One path of the build host and why the audit knows it."""
+
+    pub path: str
+    pub kind: HostPathKind
+
+
+pub model HostOccurrence:
+    """One occurrence of a build-host path in a file: the known path it starts with and the whole path, quoted."""
+
+    pub host: HostPath
+    pub quoted: str
+
+
+pub def learned_host_paths(named: list[str]) -> list[HostPath]:
+    """The build host's paths for one audit, longest first, so an occurrence is told by its most specific path."""
+    mut learned: list[HostPath] = []
+    for path in named:
+        if path != "":
+            learned = with_spellings(learned, path, HostPathKind.Named)
+            learned = with_spellings(learned, top_folder(path), HostPathKind.Volume)
+    learned = with_spellings(learned, get_or("HOME", ""), HostPathKind.UserHome)
+    temporary = str(temp_dir().display())
+    if not shared_temporary(without_trailing_slash(temporary)):
+        learned = with_spellings(learned, temporary, HostPathKind.Temporary)
+    kept = [host for host in learned if host.kind != HostPathKind.Temporary or not shared_temporary(host.path)]
+    return sorted_longest_first(kept)
+
+
+def sorted_longest_first(hosts: list[HostPath]) -> list[HostPath]:
+    """`hosts` ordered by descending path length, keeping the learned order among equal lengths."""
+    lengths: list[int] = sorted([len(host.path) for host in hosts])
+    mut ordered: list[HostPath] = []
+    mut previous = -1
+    for index in range(len(lengths) - 1, -1, -1):
+        length = lengths[index]
+        if length == previous:
+            continue
+        previous = length
+        ordered += [host for host in hosts if len(host.path) == length]
+    return ordered
+
+
+def with_spellings(mut extended: list[HostPath], path: str, kind: HostPathKind) -> list[HostPath]:
+    """`extended` with `path` and its resolved spelling, each once; the root folder alone is never a host path."""
+    trimmed = without_trailing_slash(path)
+    if not trimmed.startswith("/"):
+        return extended
+    mut spellings = [trimmed]
+    match Path(trimmed).resolve():
+        Ok(resolved) => spellings.append(without_trailing_slash(resolved.0))
+        Err(_) => pass
+    for spelling in spellings:
+        if spelling != "" and len([host for host in extended if host.path == spelling]) == 0:
+            extended.append(HostPath(path=spelling, kind=kind))
+    return extended
+
+
+def without_trailing_slash(path: str) -> str:
+    """`path` without the slashes it ends with."""
+    mut end = len(path)
+    while end > 0 and path[end - 1] == "/":
+        end -= 1
+    return path[:end]
+
+
+def top_folder(path: str) -> str:
+    """The first two components of an absolute path, or the path itself when it has fewer."""
+    parts = path.split("/")
+    if len(parts) < 3:
+        return path
+    return "/" + parts[1] + "/" + parts[2]
+
+
+def shared_temporary(path: str) -> bool:
+    """Whether `path` is a temporary folder every process of the host shares."""
+    return path in SHARED_TEMPORARY_FOLDERS
+
+
+pub model HostScan:
+    """
+    The build-host paths of one audit with one compiled search each, in the same order. A search matches its host path
+    and the path characters after it, so one pass over a file finds every occurrence of that path without copying the
+    file.
+    """
+
+    pub hosts: list[HostPath]
+    pub searches: list[Regex]
+
+    pub def occurrences(self, text: str, installation: list[str]) -> list[HostOccurrence]:
+        """
+        Every absolute path in `text` that is or lies below a build-host path and outside the installation, under the
+        longest host path it lies below. A binary file is read as its lossy UTF-8 text: a path is ASCII, so each one
+        survives the replacement of the bytes around it.
+        """
+        mut found: list[HostOccurrence] = []
+        # A host path below another one is only searched for when the one above it occurs.
+        if len([host for host in self.hosts if not below_shorter_host(host, self.hosts) and host.path in text]) == 0:
+            return []
+        for index in range(len(self.hosts)):
+            host = self.hosts[index].clone()
+            for occurrence in self.searches[index].find_iter(text):
+                quoted = occurrence.as_str()
+                # The host path is only a start of another name here, such as `/home/runner` in `/home/runner2`.
+                if len(quoted) > len(host.path) and quoted[len(host.path)] != "/":
+                    continue
+                if not inside_installation(quoted, installation) and not below_longer_host(quoted, host, self.hosts):
+                    found.append(HostOccurrence(host=host, quoted=quoted))
+        return found
+
+
+pub def host_scan(hosts: list[HostPath]) -> Result[HostScan, str]:
+    """Compile the search of each host path once, for every file of one audit."""
+    mut tail = "[^\\x00-\\x20\\x7F-\\x{10FFFF}"
+    for terminator in PATH_TERMINATORS:
+        tail += regex_literal(terminator)
+    tail += f"]{{0,{QUOTED_PATH_LIMIT}}}"
+    mut searches: list[Regex] = []
+    for host in hosts:
+        searches.append(regex_result(Regex(regex_literal(host.path) + tail))?)
+    return Ok(HostScan(hosts=hosts, searches=searches))
+
+
+def regex_literal(text: str) -> str:
+    """`text` as a pattern that matches only itself: each pattern character is escaped."""
+    mut pattern = ""
+    for character in text:
+        if character in REGEX_SPECIALS:
+            pattern += "\\"
+        pattern += character
+    return pattern
+
+
+def below_longer_host(path: str, host: HostPath, hosts: list[HostPath]) -> bool:
+    """Whether a longer host path than `host` also holds `path`, so the occurrence is counted under that one."""
+    for longer in hosts:
+        if len(longer.path) > len(host.path) and (path == longer.path or path.startswith(longer.path + "/")):
+            return true
+    return false
+
+
+def below_shorter_host(host: HostPath, hosts: list[HostPath]) -> bool:
+    """Whether another, shorter host path holds `host`, so `host` can only occur where that one does."""
+    for shorter in hosts:
+        if len(shorter.path) < len(host.path) and host.path.startswith(shorter.path + "/"):
+            return true
+    return false
+
+
+def inside_installation(path: str, installation: list[str]) -> bool:
+    """Whether the path names the installation itself or a file inside it, by any of its spellings."""
+    for root in installation:
+        if path == root or path.startswith(root + "/"):
+            return true
+    return false

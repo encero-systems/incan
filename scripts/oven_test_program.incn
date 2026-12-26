@@ -57,6 +57,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
+from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
 from oven_test_host import host_cores, host_memory as physical_host_memory
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -171,6 +172,10 @@ pub model Summary:
     pub failed: int
     pub passed_ids: list[str]
     pub expected_ids: list[str]
+
+    pub def totals(self) -> OvenTestTotals:
+        """The totals the receipt takes in."""
+        return OvenTestTotals(passed=self.passed, failed=self.failed, expected=len(self.expected_ids))
 
 
 pub model PlannedOutcome:
@@ -1246,24 +1251,17 @@ pub def summarize(log: str, expected: list[str]) -> Result[Summary, str]:
 
 
 def report(evidence: Path, summary: Summary, succeeded: bool) -> Result[str, str]:
-    """Write the id lists, counts and their difference, then state the step's outcome."""
+    """Write the id lists, totals and their difference, then state the step's outcome."""
     passed = evidence.joinpath("oven-passed-ids.txt")
     expected = evidence.joinpath("oven-expected-ids.txt")
     write_lines(passed, summary.passed_ids)?
     write_lines(expected, summary.expected_ids)?
-    counts = evidence.joinpath("oven-tests.json")
-    write(counts, summary_document(summary))?
+    summary.totals().write(evidence.joinpath(OVEN_TEST_TOTALS))?
     identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"))?
     outcome = f"Oven tests: {summary.passed} PASS, {summary.failed} FAIL"
     if not succeeded or not identical or summary.failed != 0:
         return Err(f"{outcome}; test ids differ or an invocation failed")
     return Ok(outcome)
-
-
-pub def summary_document(summary: Summary) -> str:
-    """The counts document, spelled as `jq` prints it."""
-    expected = len(summary.expected_ids)
-    return f"{{\n  \"passed\": {summary.passed},\n  \"failed\": {summary.failed},\n  \"expected\": {expected}\n}}\n"
 
 
 def write_lines(path: Path, lines: list[str]) -> Result[None, str]:

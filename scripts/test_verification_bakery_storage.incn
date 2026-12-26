@@ -10,8 +10,8 @@ from check_support import io_result, make_directory, read, write
 from release_residents import ReleaseResidents
 from release_support import Step, require_step, tree_bytes
 from verification_bakery_storage import (
-    builder_bakery_retires, collect_retained_verification_bakery, owned_verification_builder,
-    retire_used_builder_bakery,
+    builder_bakery_retires, collect_retained_verification_bakery, collect_verification_bakery,
+    owned_verification_builder, retire_read_builder_bakery, retire_used_builder_bakery,
 )
 
 
@@ -39,6 +39,26 @@ def test_a_census_that_follows_has_the_build_bakerys_room_after_a_failed_reader(
     assert not builder_bakery_retires(2, false)
 
 
+def test_the_last_reader_gate_retires_only_an_owned_build_bakery() -> Result[None, str]:
+    """A last reader keeps a build Bakery the release does not own; an owned one goes with its bytes recorded."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
+    home = root.joinpath("verification-home")
+    oven = Path("/usr/bin/true")
+    builder = root.joinpath("build-home/bakery")
+    make_directory(builder)?
+    write(builder.joinpath("payload"), "units")?
+    bytes_log = root.joinpath("verification-reclaimed.tsv")
+    retire_read_builder_bakery(home, oven, root.joinpath("caller/bakery").0, true, bytes_log, None)?
+    retire_read_builder_bakery(home, oven, builder.0, false, bytes_log, None)?
+    assert builder.joinpath("payload").is_file() and not bytes_log.exists()
+    retire_read_builder_bakery(home, oven, builder.0, true, bytes_log, None)?
+    assert not builder.exists()
+    assert read(bytes_log)? == "bytes/reclaimed/builder-bakery\t5\n"
+    retire_read_builder_bakery(home, oven, builder.0, true, bytes_log, None)?
+    return Ok(None)
+
+
 def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, str]:
     """Retirement removes only the assigned build Bakery after its readers finish."""
     builder = root.joinpath("build-home/bakery")
@@ -58,7 +78,10 @@ def check_owned_retirement(home: Path, oven: Path, root: Path) -> Result[None, s
 
 
 def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[None, str]:
-    """Observe reclamation, source-level reuse, and both an old and a current store reader."""
+    """
+    Observe reclamation between two phases with the home's residents still running, source-level reuse in the later
+    phase, both an old and a current store reader, and the retained collection at the end.
+    """
     finished = root.joinpath("finished")
     shared = root.joinpath("shared")
     for project in [finished, shared]:
@@ -80,11 +103,10 @@ def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[
     payloads = Path(residents.bakery).joinpath("payloads")
     before = tree_bytes(payloads)?
     io_result(finished.remove_tree())?
-    collect_retained_verification_bakery(residents.home, root, 120)?
-    assert root.joinpath("bakery-collection-retained.log").is_file()
-    assert not root.joinpath("bakery-collection-oven-roots.log").exists()
+    collect_verification_bakery(residents.home, root, "oven", 120)?
+    assert root.joinpath("bakery-collection-oven.log").is_file()
     after = tree_bytes(payloads)?
-    assert after < before, f"finished Oven test payloads were retained: {before} -> {after}"
+    assert after < before, f"a finished phase's Oven test payloads survived into the next phase: {before} -> {after}"
     current = store_result(snapshot(store))?
     assert store_result(get(held, "verification-test"))? == Some(b"before")
     assert store_result(get(current, "verification-test"))? == Some(b"current")
@@ -95,6 +117,9 @@ def check_collected_payloads(residents: ReleaseResidents, root: Path) -> Result[
     assert "unit shared test: reused" in log, log
     assert "baked test" not in log, log
     assert tree_bytes(payloads)? == after
+    collect_retained_verification_bakery(residents.home, root, 120)?
+    assert root.joinpath("bakery-collection-retained.log").is_file()
+    assert tree_bytes(payloads)? == after, "a collection gave back a unit a surviving project still reaches"
     return Ok(None)
 
 

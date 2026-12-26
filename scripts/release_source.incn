@@ -281,7 +281,7 @@ pub def validate_seed_bridge(source: str, bridge: str, parents: list[str], paths
     return Err(f"--seed-bridge changes unsupported paths: {", ".join(sorted(paths))}")
 
 
-def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
+pub def stage_driver_context(run: ReleaseRun, builder: Path) -> NativeContext:
     """Use the candidate home with the stage's proof while its selected driver still belongs to the stage."""
     mut context = native_context(run, builder, run.paths.home)
     context.seed_driver_home = run.seed_home.0

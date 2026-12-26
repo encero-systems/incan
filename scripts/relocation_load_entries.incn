@@ -1,0 +1,346 @@
+"""
+The entries of ELF and Mach-O files that decide where the dynamic loader looks, read from the files' bytes.
+
+A release host is not required to have `otool`, `readelf` or `objdump`, so the relocation audit reads the formats
+itself, and only the parts it needs:
+
+- Mach-O, thin or universal: the load commands that name libraries (`LC_LOAD_DYLIB` and its weak, re-exported,
+  lazy and upward forms, and the install name `LC_ID_DYLIB`), the library search paths (`LC_RPATH`), the dynamic
+  linker (`LC_LOAD_DYLINKER`) and the loader environment (`LC_DYLD_ENVIRONMENT`).
+- ELF, 32- or 64-bit, either byte order: the interpreter (`PT_INTERP`) and, from the dynamic segment, the needed
+  libraries (`DT_NEEDED`), the library's own name (`DT_SONAME`) and the search paths (`DT_RPATH`, `DT_RUNPATH`). The
+  dynamic string table is found the way the loader finds it: by its address, through the loadable segments.
+
+Object files and static archives name no loader entries; their bytes are left to the path scan.
+"""
+
+from std.primitives.views import MappedView
+
+const ELF_MAGIC: int = 1179403647
+const MACH_O_64_MAGIC: int = 4277009103
+const MACH_O_32_MAGIC: int = 4277009102
+const UNIVERSAL_MAGIC: int = 3405691582
+const UNIVERSAL_64_MAGIC: int = 3405691583
+# A Java class file shares the universal magic; its version field, read as an architecture count, is at least 45.
+const UNIVERSAL_ARCHITECTURE_LIMIT: int = 45
+const MACH_O_EXECUTE: int = 2
+const LOAD_COMMAND_LIMIT: int = 16777216
+const STRING_LIMIT: int = 65536
+const PT_LOAD: int = 1
+const PT_DYNAMIC: int = 2
+const PT_INTERP: int = 3
+const DT_NULL: int = 0
+const DT_NEEDED: int = 1
+const DT_STRTAB: int = 5
+const DT_SONAME: int = 14
+const DT_RPATH: int = 15
+const DT_RUNPATH: int = 29
+
+
+pub enum BinaryFormat(str):
+    """The executable formats whose loader entries the audit reads."""
+
+    MachO = "Mach-O"
+    Elf = "ELF"
+
+
+pub enum LoadEntryKind(str):
+    """One kind of loader entry, spelled as its format names it."""
+
+    LoadDylib = "LC_LOAD_DYLIB"
+    LoadWeakDylib = "LC_LOAD_WEAK_DYLIB"
+    ReexportDylib = "LC_REEXPORT_DYLIB"
+    LazyLoadDylib = "LC_LAZY_LOAD_DYLIB"
+    LoadUpwardDylib = "LC_LOAD_UPWARD_DYLIB"
+    IdDylib = "LC_ID_DYLIB"
+    Rpath = "LC_RPATH"
+    LoadDylinker = "LC_LOAD_DYLINKER"
+    DyldEnvironment = "LC_DYLD_ENVIRONMENT"
+    Interpreter = "PT_INTERP"
+    Needed = "DT_NEEDED"
+    Soname = "DT_SONAME"
+    ElfRpath = "DT_RPATH"
+    Runpath = "DT_RUNPATH"
+
+
+pub model LoadEntry:
+    """One loader entry of one file, as written."""
+
+    pub kind: LoadEntryKind
+    pub value: str
+
+
+pub model LoadEntries:
+    """The format of one executable file, whether it is a main executable, and its loader entries."""
+
+    pub format: BinaryFormat
+    pub executable: bool
+    pub entries: list[LoadEntry]
+
+
+pub def load_entries(view: MappedView) -> Result[Option[LoadEntries], str]:
+    """The loader entries of an ELF or Mach-O file, `None` for any other file, or why its headers cannot be read."""
+    if view.len() < 8:
+        return Ok(None)
+    little = u32_at(view, 0, true)?
+    big = u32_at(view, 0, false)?
+    if little == ELF_MAGIC:
+        return elf_entries(view).map((entries) => Some(entries))
+    if little == MACH_O_64_MAGIC or little == MACH_O_32_MAGIC:
+        return mach_o_entries(view).map((entries) => Some(entries))
+    if (big == UNIVERSAL_MAGIC or big == UNIVERSAL_64_MAGIC) and u32_at(view, 4, false)? < UNIVERSAL_ARCHITECTURE_LIMIT:
+        return universal_entries(view, big == UNIVERSAL_64_MAGIC).map((entries) => Some(entries))
+    return Ok(None)
+
+
+def universal_entries(view: MappedView, wide: bool) -> Result[LoadEntries, str]:
+    """The entries of every architecture of a universal Mach-O file, in architecture order."""
+    count = u32_at(view, 4, false)?
+    mut executable = false
+    mut entries: list[LoadEntry] = []
+    for index in range(count):
+        offset = match wide:
+            true => u64_at(view, 8 + index * 32 + 8, false)?
+            false => u32_at(view, 8 + index * 20 + 8, false)?
+        size = match wide:
+            true => u64_at(view, 8 + index * 32 + 16, false)?
+            false => u32_at(view, 8 + index * 20 + 12, false)?
+        slice = bounded(view, offset, size, "universal Mach-O architecture")?
+        if u32_at(slice, 0, true)? != MACH_O_64_MAGIC and u32_at(slice, 0, true)? != MACH_O_32_MAGIC:
+            return Err(f"universal Mach-O architecture {index} is not a little-endian Mach-O image")
+        thin = mach_o_entries(slice)?
+        executable = executable or thin.executable
+        entries += thin.entries
+    return Ok(LoadEntries(format=BinaryFormat.MachO, executable=executable, entries=entries))
+
+
+def mach_o_entries(view: MappedView) -> Result[LoadEntries, str]:
+    """Walk one Mach-O image's load commands and keep the ones that name a path."""
+    wide = u32_at(view, 0, true)? == MACH_O_64_MAGIC
+    header = match wide:
+        true => 32
+        false => 28
+    file_type = u32_at(view, 12, true)?
+    count = u32_at(view, 16, true)?
+    size = u32_at(view, 20, true)?
+    if size > LOAD_COMMAND_LIMIT:
+        return Err("Mach-O load commands exceed their bounded header")
+    commands = bounded(view, header, size, "Mach-O load commands")?
+    mut at = 0
+    mut entries: list[LoadEntry] = []
+    for _index in range(count):
+        command = u32_at(commands, at, true)?
+        length = u32_at(commands, at + 4, true)?
+        if length < 8 or at + length > size:
+            return Err(f"Mach-O load command at {header + at} has an invalid size")
+        match mach_o_kind(command):
+            Some(kind) =>
+                name_offset = u32_at(commands, at + 8, true)?
+                if name_offset >= length:
+                    return Err(f"Mach-O {kind.value()} names a string outside its command")
+                entries.append(LoadEntry(kind=kind, value=c_string(commands, at + name_offset, at + length)?))
+            None => pass
+        at += length
+    return Ok(LoadEntries(format=BinaryFormat.MachO, executable=file_type == MACH_O_EXECUTE, entries=entries))
+
+
+def mach_o_kind(command: int) -> Option[LoadEntryKind]:
+    """The kind of a load command that names a path, by its command number."""
+    match command:
+        12 => return Some(LoadEntryKind.LoadDylib)
+        13 => return Some(LoadEntryKind.IdDylib)
+        14 => return Some(LoadEntryKind.LoadDylinker)
+        32 => return Some(LoadEntryKind.LazyLoadDylib)
+        39 => return Some(LoadEntryKind.DyldEnvironment)
+        2147483672 => return Some(LoadEntryKind.LoadWeakDylib)
+        2147483676 => return Some(LoadEntryKind.Rpath)
+        2147483679 => return Some(LoadEntryKind.ReexportDylib)
+        2147483683 => return Some(LoadEntryKind.LoadUpwardDylib)
+        _ => return None
+
+
+model ElfLayout:
+    """How one ELF file is laid out: its width, byte order and program headers."""
+
+    wide: bool
+    little: bool
+    headers: int
+    header_size: int
+    header_count: int
+
+
+def elf_entries(view: MappedView) -> Result[LoadEntries, str]:
+    """The interpreter and the dynamic entries of one ELF file, through its program headers."""
+    layout = elf_layout(view)?
+    mut entries: list[LoadEntry] = []
+    mut loads: list[tuple[int, int, int]] = []
+    mut dynamic = (-1, 0)
+    for index in range(layout.header_count):
+        at = layout.headers + index * layout.header_size
+        kind = u32_at(view, at, layout.little)?
+        if kind == PT_LOAD:
+            loads.append(
+                (
+                    elf_word(view, layout, at, 16, 8)?,
+                    elf_word(view, layout, at, 8, 4)?,
+                    elf_word(view, layout, at, 32, 16)?,
+                ),
+            )
+        elif kind == PT_INTERP:
+            offset = elf_word(view, layout, at, 8, 4)?
+            size = elf_word(view, layout, at, 32, 16)?
+            entries.append(LoadEntry(kind=LoadEntryKind.Interpreter, value=c_string(view, offset, offset + size)?))
+        elif kind == PT_DYNAMIC:
+            dynamic = (elf_word(view, layout, at, 8, 4)?, elf_word(view, layout, at, 32, 16)?)
+    if dynamic[0] >= 0:
+        entries += dynamic_entries(view, layout, dynamic[0], dynamic[1], loads)?
+    executable = len([entry for entry in entries if entry.kind == LoadEntryKind.Interpreter]) > 0
+    return Ok(LoadEntries(format=BinaryFormat.Elf, executable=executable, entries=entries))
+
+
+def elf_layout(view: MappedView) -> Result[ElfLayout, str]:
+    """Read the ELF identification and the program-header table's place."""
+    width = u8_at(view, 4)?
+    order = u8_at(view, 5)?
+    if width != 1 and width != 2:
+        return Err(f"ELF file has an unknown class {width}")
+    if order != 1 and order != 2:
+        return Err(f"ELF file has an unknown byte order {order}")
+    wide = width == 2
+    little = order == 1
+    if wide:
+        return Ok(
+            ElfLayout(
+                wide=wide,
+                little=little,
+                headers=u64_at(view, 32, little)?,
+                header_size=u16_at(view, 54, little)?,
+                header_count=u16_at(view, 56, little)?,
+            ),
+        )
+    return Ok(
+        ElfLayout(
+            wide=wide,
+            little=little,
+            headers=u32_at(view, 28, little)?,
+            header_size=u16_at(view, 42, little)?,
+            header_count=u16_at(view, 44, little)?,
+        ),
+    )
+
+
+def elf_word(view: MappedView, layout: ElfLayout, at: int, wide_offset: int, narrow_offset: int) -> Result[int, str]:
+    """One address-sized program-header field: 64-bit at `wide_offset` or 32-bit at `narrow_offset`."""
+    if layout.wide:
+        return u64_at(view, at + wide_offset, layout.little)
+    return u32_at(view, at + narrow_offset, layout.little)
+
+
+def dynamic_entries(
+    view: MappedView, layout: ElfLayout, offset: int, size: int, loads: list[tuple[int, int, int]],
+) -> Result[list[LoadEntry], str]:
+    """The named dynamic entries, read once the string table's address is known."""
+    width = match layout.wide:
+        true => 16
+        false => 8
+    half = width // 2
+    mut named: list[tuple[LoadEntryKind, int]] = []
+    mut strings = -1
+    for index in range(size // width):
+        at = offset + index * width
+        tag = match layout.wide:
+            true => u64_at(view, at, layout.little)?
+            false => u32_at(view, at, layout.little)?
+        value = match layout.wide:
+            true => u64_at(view, at + half, layout.little)?
+            false => u32_at(view, at + half, layout.little)?
+        if tag == DT_NULL:
+            break
+        if tag == DT_STRTAB:
+            strings = file_offset(loads, value)?
+        match dynamic_kind(tag):
+            Some(kind) => named.append((kind, value))
+            None => pass
+    if len(named) == 0:
+        return Ok([])
+    if strings < 0:
+        return Err("ELF dynamic segment names libraries but has no string table")
+    mut entries: list[LoadEntry] = []
+    for kind, position in named:
+        entries.append(LoadEntry(kind=kind, value=c_string(view, strings + position, view.len())?))
+    return Ok(entries)
+
+
+def dynamic_kind(tag: int) -> Option[LoadEntryKind]:
+    """The kind of a dynamic entry that names a library or a search path, by its tag."""
+    match tag:
+        1 => return Some(LoadEntryKind.Needed)
+        14 => return Some(LoadEntryKind.Soname)
+        15 => return Some(LoadEntryKind.ElfRpath)
+        29 => return Some(LoadEntryKind.Runpath)
+        _ => return None
+
+
+def file_offset(loads: list[tuple[int, int, int]], address: int) -> Result[int, str]:
+    """The file offset of a virtual address, through the loadable segment that holds it."""
+    for start, offset, size in loads:
+        if address >= start and address < start + size:
+            return Ok(offset + address - start)
+    return Err(f"ELF address {address} lies in no loadable segment")
+
+
+def bounded(view: MappedView, offset: int, size: int, what: str) -> Result[MappedView, str]:
+    """A subview, or why it lies outside the file."""
+    match view.slice(offset, size):
+        Some(part) => return Ok(part)
+        None => return Err(f"{what} extend beyond the file")
+
+
+def c_string(view: MappedView, start: int, end: int) -> Result[str, str]:
+    """The NUL-terminated UTF-8 string at `start`, which must end before `end`."""
+    limit = min([end, view.len(), start + STRING_LIMIT])
+    for at in range(start, limit):
+        if u8_at(view, at)? == 0:
+            text = bounded(view, start, at - start, "loader string")?.to_bytes().decode()
+            return text.map_err((error) => f"loader string at {start} is not UTF-8: {error}")
+    return Err(f"loader string at {start} has no terminator")
+
+
+def u8_at(view: MappedView, at: int) -> Result[int, str]:
+    """One byte, or why it lies outside the file."""
+    match view.read_u8(at):
+        Some(value) => return Ok(int(value))
+        None => return Err(f"byte {at} lies beyond the file")
+
+
+def u16_at(view: MappedView, at: int, little: bool) -> Result[int, str]:
+    """An unsigned 16-bit field in the given byte order."""
+    first = u8_at(view, at)?
+    second = u8_at(view, at + 1)?
+    if little:
+        return Ok(first + second * 256)
+    return Ok(first * 256 + second)
+
+
+def u32_at(view: MappedView, at: int, little: bool) -> Result[int, str]:
+    """An unsigned 32-bit field in the given byte order."""
+    low = u16_at(view, at, little)?
+    high = u16_at(view, at + 2, little)?
+    if little:
+        return Ok(low + high * 65536)
+    return Ok(low * 65536 + high)
+
+
+def u64_at(view: MappedView, at: int, little: bool) -> Result[int, str]:
+    """An unsigned 64-bit field in the given byte order, refused past the host's signed size range."""
+    first = u32_at(view, at, little)?
+    second = u32_at(view, at + 4, little)?
+    low = match little:
+        true => first
+        false => second
+    high = match little:
+        true => second
+        false => first
+    if high >= 2147483648:
+        return Err(f"64-bit field at {at} exceeds the supported size")
+    return Ok(low + high * 4294967296)

@@ -5,12 +5,11 @@ from rust::std::process import exit
 from rust::std::time import Instant
 from std.environ import args, get_or
 from std.fs import Path
-from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
 from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.toolchain_location import TOOLCHAINS
 from check_support import (
-    io_result, json_result, make_directory, read, repository_from_working_directory, write, write_stderr,
+    io_result, make_directory, read, repository_from_working_directory, write, write_stderr,
 )
 from driver_evidence import retain_driver_build_evidence
 from native_build import (
@@ -23,7 +22,7 @@ from native_build import (
     readmit_build_home,
     require_unique_runtime_root,
 )
-from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
+from portable_driver_pair import PortableDriverPair, driver_receipts, read_driver_pair
 from release_source import (
     SourceTools,
     build_environment,
@@ -54,25 +53,50 @@ from release_support import (
     append_timing_file,
     builder_bakery,
     native_generations,
-    counts_json,
     parse_release_options,
+    reclaim_paths,
     record_tree_sample,
     require_candidate_census,
     release_rust_cache_root,
     tree_bytes,
     verification_toolchain,
     verification_program,
-    write_json,
 )
 from reference_cache import (
     CensusInputs, CensusOrigin, CensusSnapshot, census_entry, census_inputs, reuse_census, store_census,
 )
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
-from registry_checksums import PreparedRegistrySupply
+from registry_checksums import PreparedRegistrySupply, read_registry_supply
 from registry_pin_transition import RegistryPinTransition
 from release_registry_index import RegistryIndex
+from release_continuation import (
+    DRIVER_FACTS,
+    INSTALLED_VERIFICATION,
+    bundle_record,
+    candidate_compiler_record,
+    completed_record,
+    clear_incomplete_step,
+    adopted_bundle_record,
+    complete_step,
+    continued_gates,
+    fixed_point_record,
+    gate_binding,
+    record_installation,
+    require_adopted_bundle,
+    restart_adoption,
+    restored_bundle,
+    restored_compiler,
+    restored_reference,
+    restored_source,
+    run_identity,
+    source_providers_record,
+)
+from release_steps import (
+    ADOPTED_BUNDLE, BUNDLE, CANDIDATE_COMPILER, FIXED_POINT, completed_steps, has_step_records,
+)
+from verification_gate_records import INSTALLATION, REUSED_GATES, GateBinding
 from release_reference import (
-    finish_seed, reference_cache,
+    finish_seed, reference_bakery, reference_cache,
     ReferenceWorker, seed_projection_scratch, start_reference_census,
 )
 from release_residents import ReleaseResidents
@@ -84,10 +108,8 @@ from release_git import command_text
 from release_helpers import (
     host_target,
     install_program,
-    read_json,
     reclaim_release_scratch,
     record_release_tree_bytes,
-    release_tree_bytes_json,
     write_difference,
     ReleaseTreeBytes,
 )
@@ -113,12 +135,13 @@ from release_receipts import (
     FIXED_POINT_RESUME,
     INSTALLED_VERIFICATION_PHASE,
     REFERENCE_ORIGIN,
-    RELEASE_RECEIPT,
     phase,
     refused,
     write_fixed_point_receipt,
     write_receipt,
 )
+from release_gate_totals import CENSUS_COUNTS, OVEN_TEST_TOTALS, OvenTestTotals
+from release_receipt_record import RELEASE_RECEIPT, ReceiptDriver, ReceiptInstallation, write_census_counts
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import (
     fixed_point_before_verification, fixed_point_retirement, packed_build_scratch, remove_passing_work_trees,
@@ -177,7 +200,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
     `--fixed-point-only` runs phase 7 on existing OUT at SHA after a `--prove-fixed-point` release packed its bundle
     and refused before the proof. Pass `--jobs` and `--timeout` to set the proof's process budgets. The proof writes
-    `fixed-point-resume/receipt.json` beside the original release receipt.
+    `fixed-point-resume/receipt.comic` beside the original release receipt.
 
     While a phase runs, the receipt says so; a refusal makes it that phase's refusal.
     """
@@ -202,32 +225,38 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
 
     # 1-5. A seed census overlaps the source tool builds; the last seed-home client retires before production continues.
     candidate, reference = prepare_and_build(run)?
+    if adopted and not run.continuation.reached(ADOPTED_BUNDLE):
+        complete_step(run, adopted_bundle_record(run)?)?
     if run.options.build_stage:
+        if not run.continuation.reached(BUNDLE):
+            complete_step(run, bundle_record([]))?
+        clear_incomplete_step(run, INSTALLED_VERIFICATION)?
         return install_stage(run, candidate)
-    # The bundle's size per component against the previous line: a component that grew is named, never refused.
-    component_measurement = run.trace.begin("bundle-component-sizes")?
-    measured = report_bundle_sizes(
-        run.paths.bundle.joinpath("toolchain.tar.zst"), run.target, run.root.joinpath(RECORDS), run.paths.output,
-    )
-    carried = run.trace.finish_result(component_measurement, measured)?
+    carried = bundle_generations(run)?
 
     # Every consumer asks for its own admitted unit identity in the existing build Bakery.
     reuse = match adopted or run.options.stamp_signer:
         true => verification_bakery(run.paths).0
         false => builder_bakery(get_or("INCAN_BAKERY", ""), run.paths.home)
     early_proof = fixed_point_before_verification(run.options)
-    if early_proof:
-        reclaim_packed_build_scratch(run, Some(reuse))?
+    if early_proof and not run.continuation.reached(FIXED_POINT):
+        clear_incomplete_step(run, FIXED_POINT)?
+        reclaim_packed_build_scratch(run, reuse)?
         fixed_point_phase(
             run, candidate.context, fixed_point_driver(candidate)?, verifier_bakery=Some(reuse),
         )?
+        complete_step(run, fixed_point_record())?
+    binding = gate_binding(run)?
+    reused = continued_gates(run, binding)?
+    # The verifier reads its own checkout and the Bakery it is handed, so the build's trees go before it is installed.
+    if not early_proof:
+        reclaim_packed_build_scratch(run, reuse)?
 
     # Installed verification takes its source and launcher from the committed checkout and packed archive.
     mut installation: Option[PreparedInstallation] = None
     mut installed_directory: Option[Path] = None
-    mut verifier_bakery: Option[str] = None
     if not run.options.stamp_signer:
-        prepared = match prepare_installation(run, candidate, reuse, carried):
+        prepared = match prepare_installation(run, candidate, reuse, carried, binding, reused):
             Ok(installation) => installation
             Err(message) =>
                 oven = run.paths.output.joinpath("verification-home/bin/incan")
@@ -235,13 +264,11 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
                     return finish_installed_verifier[Path](oven.0, Err(message))
                 return Err(message)
         installed_directory = Some(verification_toolchain(prepared.home)?)
-        verifier_bakery = Some(prepared.environment["INCAN_BUILDER_BAKERY"])
         installation = Some(prepared)
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory)?
-    if not early_proof:
-        reclaim_packed_build_scratch(run, verifier_bakery)?
+    facts = run.paths.output.joinpath(DRIVER_FACTS)
+    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory, facts)?
     mut counts: Option[Counts] = None
-    mut verification_receipt = JsonValue.null()
+    mut verification_receipt = ReceiptInstallation()
     if let Some(prepared) = installation:
         baseline = read(prepared.verification.joinpath("workspaces/contracts/pass-baseline.txt"))?
         installed = installed_verification(run, prepared)?
@@ -262,9 +289,7 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
                 reclaim(run, "verified-checkout", [prepared.verification])?
 
     # Candidate units shared with the verifier remain available until its final reader finishes.
-    if adopted:
-        reclaim(run, "verified-source", [run.paths.source])?
-    elif run.options.prove_fixed_point and not early_proof:
+    if run.options.prove_fixed_point and not early_proof and not adopted:
         fixed_point_phase(run, candidate.context, fixed_point_driver(candidate)?)?
     else:
         reclaim(run, "qualified-build-inputs", [run.paths.home, run.paths.source])?
@@ -272,9 +297,32 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
 
 
-def reclaim_packed_build_scratch(run: ReleaseRun, verifier_bakery: Option[str]) -> Result[None, str]:
-    """Release the packed build views whose last reader has finished."""
-    roots = packed_build_scratch(run.paths, run.options, verifier_bakery)
+def bundle_generations(run: ReleaseRun) -> Result[list[str], str]:
+    """
+    The native generations the packed archive carries. The bundle step ends here: its record is written once the
+    bundle's size per component is measured against the previous line, where a component that grew is named, never
+    refused.
+    """
+    if run.continuation.reached(BUNDLE):
+        return Ok(run.continuation.record(BUNDLE)?.native_generations)
+    adopted = run.options.verified_bundle != ""
+    component_measurement = run.trace.begin("bundle-component-sizes")?
+    measured = report_bundle_sizes(
+        run.paths.bundle.joinpath("toolchain.tar.zst"), run.target, run.root.joinpath(RECORDS), run.paths.output,
+    )
+    carried = run.trace.finish_result(component_measurement, measured)?
+    # An adopted bundle was built elsewhere; only a source build records its build steps.
+    if not adopted:
+        complete_step(run, bundle_record(carried))?
+    return Ok(carried)
+
+
+pub def reclaim_packed_build_scratch(run: ReleaseRun, reuse: str) -> Result[None, str]:
+    """Release the packed build views whose last reader has finished; a stamping run hands no verifier a Bakery."""
+    handed: Option[str] = match run.options.stamp_signer:
+        true => None
+        false => Some(reuse)
+    roots = packed_build_scratch(run.paths, run.options, handed)?
     if len(roots) > 0:
         return reclaim(run, "packed-build-scratch", roots)
     return Ok(None)
@@ -320,6 +368,11 @@ def resume_fixed_point(options: ReleaseOptions) -> Result[Path, str]:
 
 def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Option[BaselineReport]], str]:
     """Prepare release inputs, then retire the stage at the handoff from its last client to candidate production."""
+    if run.continuation.continued():
+        if run.options.verified_bundle == "":
+            return continue_candidate(run)
+        # An adopted bundle's cheap phases run again from a clean state; only its gates are reused.
+        restart_adoption(run)?
     seed = ReleaseResidents.build(run.seed_oven, run.seed_home)
     prepared = prepare_build_inputs(run)
     match prepared:
@@ -334,15 +387,33 @@ def prepare_and_build(run: ReleaseRun) -> Result[tuple[Candidate, Option[Baselin
             return produce_candidate(run, supply, Some(reference))
 
 
+def continue_candidate(run: ReleaseRun) -> Result[tuple[Candidate, Option[BaselineReport]], str]:
+    """
+    Take the completed build steps' results from their records and run the first incomplete one again from its start.
+    The seed census joined and the seed's residents retired before the first record was written.
+    """
+    reference = restored_reference(run)?
+    if run.continuation.reached(BUNDLE):
+        return Ok((restored_bundle(run)?, reference))
+    supply = read_registry_supply(run.paths.source, run.root)?
+    source, index = restored_source(run, supply)?
+    if run.continuation.reached(CANDIDATE_COMPILER):
+        compiler = restored_compiler(run)?
+        packed = finish_build_home(run, compiler.oven, pack_candidate(run, compiler, supply, index))?
+        return Ok((packed, reference))
+    built = finish_build_home(run, source.oven, compile_and_pack(run, source, supply, index))?
+    return Ok((built, reference))
+
+
 def prepare_build_inputs(run: ReleaseRun) -> Result[Option[tuple[PreparedRegistrySupply, RegistryPinTransition]], str]:
     """Materialize the release source and prepare the candidate's seed-bound build inputs when building a bundle."""
     phase(run, "checkout")?
     materialize_source(run)?
     if run.options.pinned:
         bundle = Path(run.options.verified_bundle)
-        _ = require_pinned_source(
+        run.adopt_pinned(require_pinned_source(
             run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
-        )?
+        )?)
     if run.options.verified_bundle != "":
         return Ok(None)
     phase(run, "seed-home")?
@@ -396,12 +467,30 @@ def build_candidate(
 ) -> Result[Candidate, str]:
     """Finish the source closure, then build, select, and pack the candidate generation."""
     source, index = finish_source_closure(run, tools, supply, transition)?
+    complete_step(run, source_providers_record(source, index))?
+    return compile_and_pack(run, source, supply, index)
+
+
+def compile_and_pack(
+    run: ReleaseRun, source: Candidate, supply: PreparedRegistrySupply, index: Option[RegistryIndex],
+) -> Result[Candidate, str]:
+    """Build and select the candidate compiler from the finished source closure, record it, then pack."""
+    clear_incomplete_step(run, CANDIDATE_COMPILER)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, source)?
     # Publisher and bridge builds have joined. The bundle reads the qualified source and the tools already in the lane.
     projections = seed_projection_scratch(run.paths, run.options.keep_trees)
     if len(projections) > 0:
         reclaim(run, "seed-source-projections", projections)?
+    complete_step(run, candidate_compiler_record(run, candidate)?)?
+    return pack_candidate(run, candidate, supply, index)
+
+
+def pack_candidate(
+    run: ReleaseRun, candidate: Candidate, supply: PreparedRegistrySupply, index: Option[RegistryIndex],
+) -> Result[Candidate, str]:
+    """Build the shipped tools and pack the bundle; its record is written once its sizes are measured."""
+    clear_incomplete_step(run, BUNDLE)?
     phase(run, "bundle")?
     return build_bundle(run, candidate, supply, index)
 
@@ -472,7 +561,8 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     """Open a release invocation, creating fresh output only for a full run."""
     started = Instant.now()
     root = repository_from_working_directory()?
-    if retained is None and options.output.exists():
+    continued = retained is None and options.output.exists()
+    if continued and not has_step_records(options.output):
         return Err(f"output already exists: {options.output.0}")
     seed_text = get_or("INCAN_HOME", "")
     if seed_text == "":
@@ -499,7 +589,9 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
             return Err("--build-stage requires the published seed")
         if projected != "" and projected != seed.source:
             return Err(f"the projected seed source {projected} differs from the admitted seed {seed.source}")
-    paths = prepare_release_paths(options.output, retained)?
+    paths = match continued:
+        true => release_paths(io_result(options.output.resolve())?)
+        false => prepare_release_paths(options.output, retained)?
     trace = ReleaseTrace.release(paths.output.joinpath("trace"), started)?
     mut run = ReleaseRun(
         root=root,
@@ -515,6 +607,14 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     )
     if seed.source != "":
         run.options.seed_source = seed.source
+    if continued:
+        # Every completed step must belong to this commit, seed and option set; a difference is refused by name.
+        identity = run_identity(run)?
+        run.continuation = completed_steps(paths.output, identity)?
+        if options.verified_bundle != "":
+            require_adopted_bundle(run)?
+        reused = ", ".join([record.step for record in run.continuation.records])
+        println(f"continuing the release in {paths.output.0} after its completed steps: {reused}")
     if retained is None:
         phase(run, "initializing")?
     return Ok(run)
@@ -643,8 +743,13 @@ def candidate_support_closure(context: NativeContext, helper: Path) -> Result[No
     make_directory(support.evidence)?
     withdraw_support_providers(context.home)?
     loaves = context.home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves")
-    if loaves.is_dir():
-        _ = io_result(loaves.rename(support.evidence.joinpath("source-closure-loaves")))?
+    retained = support.evidence.joinpath("source-closure-loaves")
+    if retained.is_dir():
+        # A continued run's earlier attempt already moved the source closure's Loaves; any here are its own.
+        if loaves.is_dir():
+            reclaim_paths([loaves])?
+    elif loaves.is_dir():
+        _ = io_result(loaves.rename(retained))?
     readmit_build_home(support, helper, "candidate-support-home-readmit")?
     publish_support(support, helper)?
     return require_unique_runtime_root(context)
@@ -693,7 +798,7 @@ def build_candidate_providers(
     context: NativeContext, helper: Path, built: DriverBuild,
 ) -> Result[Option[PortableDriverPair], str]:
     """Readmit and retain the compiler pair; a successful helper without a report found a missing unit."""
-    result = context.lane.joinpath("driver-binary-facts.json")
+    result = context.evidence.joinpath(DRIVER_FACTS)
     if result.exists() or result.is_symlink():
         return Err(f"candidate driver Fact report already exists: {result.0}")
     request = DriverFactRequest(compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result)
@@ -766,7 +871,9 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
         retain_reference_origin(run, origin)?
         append_timing(timings, origin.hit_row(), cache_started.elapsed().as_secs_f64())?
         return Ok(log)
-    # 2. Measure, then store the finished census.
+    # 2. Measure, then store the finished census. The seed bakes into the census's own Bakery, never its home's.
+    mut environment = seed_build_environment(run)?
+    environment["INCAN_BAKERY"] = reference_bakery(run.paths.output).0
     require_release_step_at(
         run,
         timings,
@@ -776,11 +883,10 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
             run.seed_oven.0,
             ["build", project.0, "--profile", "release"],
             run.paths.source,
-            seed_build_environment(run)?,
+            environment,
         ),
     )?
     runner = project.joinpath("target/incan/release/bin/contracts")
-    mut environment = seed_build_environment(run)?
     environment["INCAN_LSP"] = run.seed_lsp.0
     code = timed_release_step_at(
         run,
@@ -794,7 +900,7 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
 
 def retain_reference_origin(run: ReleaseRun, origin: CensusOrigin) -> Result[None, str]:
     """Keep the origin of a reused reference census beside the release's evidence, where the receipt reads it."""
-    return write(run.paths.output.joinpath(REFERENCE_ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")
+    return origin.write(run.paths.output.joinpath(REFERENCE_ORIGIN))
 
 
 def store_installed_census(run: ReleaseRun, inputs: CensusInputs, census: CensusSnapshot) -> Result[None, str]:
@@ -811,7 +917,7 @@ def store_installed_census(run: ReleaseRun, inputs: CensusInputs, census: Census
 def candidate_census(run: ReleaseRun, log: Path, baseline: str) -> Result[CensusSnapshot, str]:
     """Admit the candidate census and its committed baseline, retaining the counts for the receipt."""
     census = CensusSnapshot.read(log, Some(baseline))?
-    write_json(run.paths.output.joinpath("counts.json"), counts_json(census.report.counts))?
+    write_census_counts(run.paths.output.joinpath(CENSUS_COUNTS), census.report.counts)?
     return Ok(census)
 
 
@@ -832,14 +938,47 @@ model InstalledArchive:
 
 
 def prepare_installation(
-    run: ReleaseRun, candidate: Candidate, reuse: str, carried: list[str],
+    run: ReleaseRun,
+    candidate: Candidate,
+    reuse: str,
+    carried: list[str],
+    binding: GateBinding,
+    reused: list[str],
 ) -> Result[PreparedInstallation, str]:
     """
     Install the packed candidate into a second home beside a fresh checkout, and read the inputs that decide its
-    census before verification reclaims the installation.
+    census before verification reclaims the installation. A continued run keeps the home and checkout its recorded
+    installation names, and hands the verifier the gates it reuses.
     """
     phase(run, INSTALLED_VERIFICATION_PHASE)?
     verification = run.paths.output.joinpath("verification-source")
+    kept = INSTALLATION in reused
+    if not kept:
+        clone_verification_source(run, verification)?
+    mut installed = install_release_archive(run, candidate, verification, kept)?
+    home = installed.home
+    mut environment = installed.environment
+    toolchain = verification_toolchain(home)?
+    if native_generations(toolchain)? != carried:
+        return Err("installed native generations differ from the packed inventory")
+    if not kept:
+        record_installation(binding, home, toolchain.joinpath("toolchain.json"))?
+    handed = binding.environment()
+    for name in handed.keys():
+        environment[name] = handed[name]
+    environment[str(REUSED_GATES)] = ",".join(reused)
+    inputs = census_inputs(
+        home.joinpath("bin/incan"),
+        home.joinpath("bin/incan-lsp"),
+        toolchain.joinpath("toolchain.json"),
+        verification,
+        run.options.timeout_seconds,
+    )?
+    return finish_preparation(run, reuse, verification, home, environment, inputs)
+
+
+def clone_verification_source(run: ReleaseRun, verification: Path) -> Result[None, str]:
+    """A fresh checkout of the release commit that shares the repository's objects."""
     require_release_step(
         run,
         release_step(
@@ -862,19 +1001,14 @@ def prepare_installation(
             {},
         ),
     )?
-    mut installed = install_release_archive(run, candidate, verification)?
-    home = installed.home
-    mut environment = installed.environment
-    toolchain = verification_toolchain(home)?
-    if native_generations(toolchain)? != carried:
-        return Err("installed native generations differ from the packed inventory")
-    inputs = census_inputs(
-        home.joinpath("bin/incan"),
-        home.joinpath("bin/incan-lsp"),
-        toolchain.joinpath("toolchain.json"),
-        verification,
-        run.options.timeout_seconds,
-    )?
+    return Ok(None)
+
+
+def finish_preparation(
+    run: ReleaseRun, reuse: str, verification: Path, home: Path, installed: Dict[str, str], inputs: CensusInputs,
+) -> Result[PreparedInstallation, str]:
+    """The verifier's environment: the archive, what it reclaims and retains, and the build home it may reuse."""
+    mut environment = installed.clone()
     environment["INCAN_RELEASE_ARCHIVE"] = run.paths.bundle.joinpath("toolchain.tar.zst").0
     environment[str(RECLAIM_VERIFICATION_WORK)] = match run.options.keep_trees:
         true => "0"
@@ -899,23 +1033,28 @@ def install_stage(run: ReleaseRun, candidate: Candidate) -> Result[Path, str]:
     installed = install_release_archive(run, candidate, run.paths.source)?
     identity = stage_installation(installed.home, run.options.source_sha)?
     toolchain = verification_toolchain(installed.home)?
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, Some(toolchain))?
+    facts = run.paths.output.joinpath(DRIVER_FACTS)
+    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, Some(toolchain), facts)?
     complete_receipt(run, None, identity, evidence)?
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
 
 
 def install_release_archive(
-    run: ReleaseRun, candidate: Candidate, source: Path,
+    run: ReleaseRun, candidate: Candidate, source: Path, kept: bool = false,
 ) -> Result[InstalledArchive, str]:
-    """Install the actual archive beside the supplied source, with the relocated runtime and both shipped tools."""
+    """
+    Install the actual archive beside the supplied source, with the relocated runtime and both shipped tools. A kept
+    installation is not installed again: only its relocated runtime is checked and its environment selected.
+    """
+    home = run.paths.output.joinpath("verification-home")
     rust_started = Instant.now()
     relocation = run.trace.begin("relocated-rust")?
-    runtime = run.trace.finish_result(relocation, relocate_rust(run))?
+    runtime = run.trace.finish_result(relocation, relocate_rust(home))?
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
-    home = run.paths.output.joinpath("verification-home")
-    make_directory(home.joinpath("bin"))?
-    install_program(candidate.oven, home.joinpath("bin/incan"))?
-    install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
+    if not kept:
+        make_directory(home.joinpath("bin"))?
+        install_program(candidate.oven, home.joinpath("bin/incan"))?
+        install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
     stdlib = source.joinpath("loaves/stdlib").0
     environment["INCAN_STDLIB"] = stdlib
@@ -923,6 +1062,8 @@ def install_release_archive(
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
     environment["INCAN_BAKERY"] = home.joinpath("bakery").0
+    if kept:
+        return Ok(InstalledArchive(home=home, environment=environment))
     physical_home = io_result(home.resolve())?
     write_retained_runtime_receipt(
         physical_home.0,
@@ -1047,11 +1188,14 @@ def census_step(
     )
 
 
-def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
-    """Select a verified shared copy of the pinned sysroot at a second path with different file identities."""
+def relocate_rust(home: Path) -> Result[RelocatedRust, str]:
+    """
+    Copy the pinned sysroot to a second path with different file identities, inside the installation that reads it.
+    The copy goes when that installation goes: with the verification home after its last gate, or kept with a stage
+    or retained home.
+    """
     sysroot = Path(command_text("rustup", ["run", RUST_RELEASE, "rustc", "--print", "sysroot"])?.strip())
-    cache = release_rust_cache_root(run.seed_home)
-    return shared_relocated_sysroot(sysroot, cache)
+    return shared_relocated_sysroot(sysroot, release_rust_cache_root(home))
 
 
 def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]:
@@ -1061,18 +1205,17 @@ def reclaim(run: ReleaseRun, label: str, paths: list[Path]) -> Result[None, str]
 
 
 pub def complete_receipt(
-    run: ReleaseRun, counts: Option[Counts], verification: JsonValue,
-    driver_evidence: DriverReceipts,
+    run: ReleaseRun, counts: Option[Counts], installation: ReceiptInstallation, driver: ReceiptDriver,
 ) -> Result[None, str]:
     """Measure the full run, remove passing-only work trees unless retained, and publish final evidence."""
-    mut oven_tests = JsonValue.null()
+    mut oven_tests: Option[OvenTestTotals] = None
     # A stage installs its archive without installed CI, so its output has no `ci` folder to read.
     if not run.options.build_stage:
         runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
-        if len(runs) == 1 and runs[0].joinpath("oven-tests.json").is_file():
-            oven_tests = read_json(runs[0].joinpath("oven-tests.json"))?
+        if len(runs) == 1 and runs[0].joinpath(OVEN_TEST_TOTALS).is_file():
+            oven_tests = Some(OvenTestTotals.read(runs[0].joinpath(OVEN_TEST_TOTALS))?)
             _ = io_result(
-                runs[0].joinpath("oven-tests.json").copy(run.paths.output.joinpath("oven-tests.json"), true, true),
+                runs[0].joinpath(OVEN_TEST_TOTALS).copy(run.paths.output.joinpath(OVEN_TEST_TOTALS), true, true),
             )?
     before_cleanup = measure_release_tree_bytes(run)?
     record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "before-cleanup/", before_cleanup)?
@@ -1086,10 +1229,11 @@ pub def complete_receipt(
         reached = STAGE_INSTALLED
     elif counts.is_none():
         reached = "packed"
-    return write_receipt(
-        run, reached, "passed", Some(0), counts, oven_tests, release_tree_bytes_json(retained), verification,
-        Some(driver_evidence),
-    )
+    write_receipt(run, reached, "passed", Some(0), counts, oven_tests, Some(retained), installation, driver)?
+    # A passed release that recorded its steps has nothing left to continue; a new invocation on it is refused.
+    if has_step_records(run.paths.output):
+        return complete_step(run, completed_record())
+    return Ok(None)
 
 
 def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]:
@@ -1097,8 +1241,9 @@ def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]
     build_home = tree_bytes(run.paths.home)?
     source = tree_bytes(run.paths.source)?
     verification_source = tree_bytes(run.paths.output.joinpath("verification-source"))?
-    verification_home = tree_bytes(run.paths.output.joinpath("verification-home"))?
-    relocated_rust = tree_bytes(run.paths.output.joinpath("rustup"))?
+    # The relocated Rust lives inside the verification home; each byte is counted once.
+    relocated_rust = tree_bytes(release_rust_cache_root(run.paths.output.joinpath("verification-home")))?
+    verification_home = tree_bytes(run.paths.output.joinpath("verification-home"))? - relocated_rust
     lane = tree_bytes(run.paths.lane)?
     bundle = tree_bytes(run.paths.bundle)?
     ci = tree_bytes(run.paths.output.joinpath("ci"))?

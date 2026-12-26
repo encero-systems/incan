@@ -5,7 +5,9 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from build_toolchain_pin import BuildToolchainPin, StagePin
 from check_support import io_result, json_result, make_directory, write
-from release_receipts import RELEASE_RECEIPT
+from release_receipt_record import (
+    RELEASE_RECEIPT, VERIFIED_INSTALLATION, ReceiptInstallation, ReleaseReceipt, write_release_receipt,
+)
 from release_git import command_text
 from release_seed import STAGE_INSTALLED, projected_seed_source, select_release_seed, stage_installation
 from release_support import digest, parse_release_options, write_json
@@ -44,7 +46,7 @@ def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None
     pin = BuildToolchainPin(version="0.6.0-dev.15", references=references, stage=Some(stage))
     mut receipt = stage_receipt(reference, manifest, oven, lsp, archive_digest)?
     receipt_path = root.joinpath(RELEASE_RECEIPT)
-    write_json(receipt_path, receipt)?
+    write_release_receipt(receipt_path, receipt)?
     options = parse_release_options([TOP, "out", "--seed-source", STAGE, "--stage-seed-release", root.0])?
     assert options.prove_fixed_point
     assert parse_release_options([TOP, "out", "--stage-seed-release", root.0, "--stamp-signer"]).is_err()
@@ -56,15 +58,15 @@ def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None
         assert parse_release_options([STAGE, "out", "--build-stage", incompatible]).is_err()
     assert parse_release_options([STAGE, "out", "--build-stage", "--stage-seed-release", root.0]).is_err()
 
-    json_result(receipt.set("phase", JsonValue.string(STAGE_INSTALLED)))?
-    json_result(receipt.set("stage_installation", stage_installation(home, STAGE)?))?
-    write_json(receipt_path, receipt)?
+    receipt.phase = STAGE_INSTALLED
+    receipt.installation = stage_installation(home, STAGE)?
+    write_release_receipt(receipt_path, receipt)?
     assert select_release_seed(pin, TARGET, STAGE, home, lsp, root.0)?.stage_bundle == pinned
-    json_result(receipt.set("phase", JsonValue.string("packed")))?
-    write_json(receipt_path, receipt)?
+    receipt.phase = "packed"
+    write_release_receipt(receipt_path, receipt)?
     assert "does not prove installation" in refusal(pin, TARGET, home, lsp, root)
-    json_result(receipt.set("phase", JsonValue.string(STAGE_INSTALLED)))?
-    write_json(receipt_path, receipt)?
+    receipt.phase = STAGE_INSTALLED
+    write_release_receipt(receipt_path, receipt)?
     assert "has no bundle digest for x86_64-unknown-linux-gnu" in refusal(
         pin, "x86_64-unknown-linux-gnu", home, lsp, root,
     )
@@ -75,13 +77,47 @@ def test_release_admits_the_stage_installation_named_by_its_pin() -> Result[None
     write(archive, "different archive")?
     assert "stage bundle digest " in refusal(pin, TARGET, home, lsp, root)
     write(archive, archive.name())?
-    json_result(receipt.set("source_sha", JsonValue.string(TOP)))?
-    write_json(receipt_path, receipt)?
+    receipt.source_sha = TOP
+    write_release_receipt(receipt_path, receipt)?
     assert "stage receipt source commit " in refusal(pin, TARGET, home, lsp, root)
-    json_result(receipt.set("source_sha", JsonValue.string(STAGE)))?
-    json_result(receipt.set("published_seed", JsonValue.string("other published seed")))?
-    write_json(receipt_path, receipt)?
+    receipt.source_sha = STAGE
+    receipt.published_seed = "other published seed"
+    write_release_receipt(receipt_path, receipt)?
     assert "stage receipt published seed other published seed differs" in refusal(pin, TARGET, home, lsp, root)
+    return Ok(None)
+
+
+def test_a_stage_built_before_the_typed_receipt_is_admitted_by_its_json_receipt() -> Result[None, str]:
+    """
+    A stage whose release scripts predate the typed receipt left only `receipt.json`; the existing reader admits it
+    until the pin names a stage that writes `receipt.comic`. A typed receipt beside it is the one read.
+    """
+    tmp = io_result(TemporaryDirectory.try_new())?
+    root = tmp.path()
+    home = root.joinpath("seed")
+    manifest = home.joinpath("toolchains/stage/toolchain.json")
+    oven = home.joinpath("bin/incan")
+    lsp = home.joinpath("bin/incan-lsp")
+    archive = root.joinpath("bundle/toolchain.tar.zst")
+    for path in [manifest, oven, lsp, archive]:
+        make_directory(path.parent())?
+        write(path, path.name())?
+    pinned = "sha256:" + digest(archive)?
+    reference = f"example.org/incan:{PUBLISHED}-{TARGET}@{UNKNOWN_DIGEST}"
+    pin = BuildToolchainPin(
+        version="0.6.0-dev.15",
+        references={str(TARGET): reference},
+        stage=Some(StagePin(source=str(STAGE), bundles={str(TARGET): pinned})),
+    )
+    mut legacy = legacy_stage_receipt(reference, manifest, oven, lsp, digest(archive)?)?
+    write_json(root.joinpath("receipt.json"), legacy)?
+    assert select_release_seed(pin, TARGET, STAGE, home, lsp, root.0)?.stage_bundle == pinned
+    json_result(legacy.set("source_sha", JsonValue.string(TOP)))?
+    write_json(root.joinpath("receipt.json"), legacy)?
+    assert "stage receipt source commit " in refusal(pin, TARGET, home, lsp, root)
+    typed = stage_receipt(reference, manifest, oven, lsp, digest(archive)?)?
+    write_release_receipt(root.joinpath(RELEASE_RECEIPT), typed)?
+    assert select_release_seed(pin, TARGET, STAGE, home, lsp, root.0)?.stage_bundle == pinned
     return Ok(None)
 
 
@@ -126,8 +162,31 @@ def commit(repository: Path, path: str, text: str) -> Result[str, str]:
     return Ok(command_text("git", ["-C", repository.0, "rev-parse", "HEAD"])?.strip())
 
 
-def stage_receipt(reference: str, manifest: Path, oven: Path, lsp: Path, archive: str) -> Result[JsonValue, str]:
-    """Build the release and installation evidence consumed by the stage admission check."""
+def stage_receipt(reference: str, manifest: Path, oven: Path, lsp: Path, archive: str) -> Result[ReleaseReceipt, str]:
+    """Build the typed release and installation evidence consumed by the stage admission check."""
+    return Ok(ReleaseReceipt(
+        source_sha=STAGE,
+        host=TARGET,
+        outcome="passed",
+        phase="complete",
+        exited=true,
+        published_seed=reference,
+        artifacts=["toolchain.tar.zst"],
+        artifact_sha256=[archive],
+        installation=ReceiptInstallation(
+            kind=VERIFIED_INSTALLATION,
+            source_sha=STAGE,
+            manifest_sha256=digest(manifest)?,
+            launcher_sha256=digest(oven)?,
+            lsp_sha256=digest(lsp)?,
+        ),
+    ))
+
+
+def legacy_stage_receipt(
+    reference: str, manifest: Path, oven: Path, lsp: Path, archive: str,
+) -> Result[JsonValue, str]:
+    """The JSON receipt a stage built before the typed receipt wrote, as every dev.16 stage did."""
     return Ok(
         JsonValue.object(
             {

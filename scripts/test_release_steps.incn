@@ -1,0 +1,287 @@
+"""Verify the release's step completion records and how a run continues after its last completed step."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read, write
+from release_continuation import (
+    DRIVER_FACTS,
+    INSTALLED_VERIFICATION,
+    adopted_bundle_record,
+    require_adopted_bundle,
+    restart_adoption,
+    clear_incomplete_step,
+    restored_bundle,
+    restored_compiler,
+    step_outputs,
+)
+from release_helpers import host_target
+from release_receipt_record import RELEASE_RECEIPT, read_release_receipt
+from release_receipts import write_receipt
+from release_run import ReleasePaths, ReleaseRun, release_paths
+from release_steps import (
+    ADOPTED_BUNDLE,
+    BUNDLE,
+    CANDIDATE_COMPILER,
+    COMPLETE,
+    FIXED_POINT,
+    SOURCE_PROVIDERS,
+    Continuation,
+    DriverEvidenceFacts,
+    RunIdentity,
+    StepRecord,
+    completed_steps,
+    read_step_record,
+    step_record_path,
+    write_step_record,
+)
+from release_support import digest, parse_release_options
+from release_trace import ReleaseTrace
+from release_verification import fixed_point_retirement
+
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const OTHER_SHA: str = "89abcdef0123456789abcdef0123456789abcdef"
+const GATE_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const GATE_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def identity(source_sha: str = SHA, prove_fixed_point: bool = true) -> RunIdentity:
+    """One run's identity with a fixture seed."""
+    return RunIdentity(
+        source_sha=source_sha, target="aarch64-apple-darwin", seed_home="/seed", seed_oven_sha256="aa",
+        seed_manifest_sha256="bb", seed_source=OTHER_SHA, seed_published="", seed_stage_bundle="sha256:cc",
+        seed_bridge="", stage_seed_release="/stage", builder_bakery="", reference_cache="/cache", verified_bundle="",
+        keep_trees=false, prove_fixed_point=prove_fixed_point, retain_verified_home=false, stamp_signer=false,
+        pinned=false, build_stage=false,
+    )
+
+
+def test_a_step_record_round_trips_every_typed_field_in_canonical_text() -> Result[None, str]:
+    """A completion record keeps strings, flags, counts and lists, and only its canonical text is read."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    output = temporary.path()
+    record = StepRecord(
+        identity=identity(), step=str(CANDIDATE_COMPILER), conductor="/out/lane/oven", driver="/out/driver",
+        driver_facts_sha256="dd",
+        evidence=DriverEvidenceFacts(
+            identity="ee", directory="/out/driver-units/ee", units=31, bytes=4096,
+            manifest_member="driver-units/ee/manifest.comic", manifest_sha256="ff",
+        ),
+        native_generations=["a1", "b2"],
+    )
+    write_step_record(output, record)?
+    path = step_record_path(output, CANDIDATE_COMPILER)
+    assert not path.parent().joinpath(f".{CANDIDATE_COMPILER}.comic.partial").exists()
+    text = read(path)?
+    assert "{" not in text.split("<<")[1], "a completion record must not carry JSON"
+    read_back = read_step_record(path, text)?
+    assert read_back.step == CANDIDATE_COMPILER
+    assert read_back.identity.differences(identity()) == []
+    assert read_back.conductor == "/out/lane/oven" and read_back.driver == "/out/driver"
+    assert read_back.evidence.units == 31 and read_back.evidence.bytes == 4096
+    assert read_back.evidence.manifest_member == "driver-units/ee/manifest.comic"
+    assert read_back.native_generations == ["a1", "b2"]
+    # A record that is not its own canonical text is refused.
+    match read_step_record(path, text.replace("    ", "  ")):
+        Ok(_) => return Err("a record in non-canonical text was read")
+        Err(message) => assert path.0 in message, message
+    return Ok(None)
+
+
+def test_a_run_continues_only_after_an_unbroken_prefix_of_its_own_steps() -> Result[None, str]:
+    """
+    1. The completed steps are read in order, each with the digest of its record.
+    2. A differing commit or option is refused by name with both values.
+    3. A step whose predecessor never completed is refused.
+    4. An output with no completed step, or a completed release, is refused.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    output = temporary.path()
+    write_step_record(output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS), stdlib="/std"))?
+    write_step_record(output, StepRecord(identity=identity(), step=str(CANDIDATE_COMPILER), conductor="/oven"))?
+    # 1. In order, with digests.
+    found = completed_steps(output, identity())?
+    assert [record.step for record in found.records] == [SOURCE_PROVIDERS, CANDIDATE_COMPILER]
+    assert found.digests[1] == digest(step_record_path(output, CANDIDATE_COMPILER))?
+    assert found.reached(CANDIDATE_COMPILER) and not found.reached(BUNDLE)
+    # 2. Another commit or option set.
+    match completed_steps(output, identity(OTHER_SHA)):
+        Ok(_) => return Err("a run of another commit continued")
+        Err(message) => assert f"source_sha: recorded {SHA}, now {OTHER_SHA}" in message, message
+    match completed_steps(output, identity(SHA, false)):
+        Ok(_) => return Err("a run with other options continued")
+        Err(message) => assert "prove_fixed_point: recorded true, now false" in message, message
+    # 3. A gap.
+    write_step_record(output, StepRecord(identity=identity(), step=str(FIXED_POINT)))?
+    match completed_steps(output, identity()):
+        Ok(_) => return Err("a step whose predecessor never completed was trusted")
+        Err(message) => assert f"but {BUNDLE} has no completion record" in message, message
+    io_result(step_record_path(output, FIXED_POINT).unlink())?
+    # 4. Nothing completed, or everything.
+    empty = output.joinpath("empty")
+    make_directory(empty.joinpath("steps"))?
+    match completed_steps(empty, identity()):
+        Ok(_) => return Err("an output with no completed step continued")
+        Err(message) => assert "holds no completed release step" in message, message
+    write_step_record(output, StepRecord(identity=identity(), step=str(COMPLETE)))?
+    match completed_steps(output, identity()):
+        Ok(_) => return Err("a completed release continued")
+        Err(message) => assert "has completed" in message, message
+    return Ok(None)
+
+
+def test_the_receipt_names_each_reused_record_by_digest() -> Result[None, str]:
+    """
+    A continued run's receipt says by itself which step and gate records it reused, each by the digest of its text; a
+    fresh run's receipt names none.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    make_directory(paths.output)?
+    mut run = fixture_run(paths)?
+    receipt = paths.output.joinpath(RELEASE_RECEIPT)
+    write_receipt(run, "source-closure", "running", None)?
+    assert not read_release_receipt(receipt)?.continued()
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS), stdlib="/std"))?
+    run.continuation = completed_steps(paths.output, identity())?
+    run.reuse_gates(["verification-setup", "oven"], [GATE_A, GATE_B])
+    write_receipt(run, "candidate-compiler", "running", None)?
+    continued = read_release_receipt(receipt)?
+    assert continued.continued()
+    assert continued.reused_steps == [SOURCE_PROVIDERS]
+    assert continued.reused_step_records == [digest(step_record_path(paths.output, SOURCE_PROVIDERS))?]
+    assert continued.reused_gates == ["verification-setup", "oven"]
+    assert continued.reused_gate_records == [GATE_A, GATE_B]
+    return Ok(None)
+
+
+def test_a_continued_step_starts_without_what_its_incomplete_attempt_left() -> Result[None, str]:
+    """
+    Before a step runs again its earlier attempt's outputs go, and nothing of a completed step does. The candidate
+    driver's Fact report stays below the output when the proof reclaims the lane.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    make_directory(paths.bundle)?
+    make_directory(paths.output.joinpath("generations"))?
+    write(paths.bundle.joinpath("toolchain.tar.zst"), "partial")?
+    write(paths.output.joinpath("fixed-point-candidate.comic"), "{}")?
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS)))?
+    mut run = fixture_run(paths)?
+    # A fresh run removes nothing.
+    clear_incomplete_step(run, BUNDLE)?
+    assert paths.bundle.joinpath("toolchain.tar.zst").is_file()
+    run.continuation = completed_steps(paths.output, identity())?
+    clear_incomplete_step(run, BUNDLE)?
+    assert not paths.bundle.joinpath("toolchain.tar.zst").exists()
+    assert not paths.output.joinpath("fixed-point-candidate.comic").exists()
+    assert paths.output.joinpath("generations").is_dir()
+    assert step_record_path(paths.output, SOURCE_PROVIDERS).is_file()
+    assert paths.output.joinpath("verification-home") in step_outputs(run, INSTALLED_VERIFICATION)
+    retired = fixed_point_retirement(paths, None)?
+    assert paths.output.joinpath(DRIVER_FACTS) not in retired
+    assert len([path for path in retired if paths.output.joinpath(DRIVER_FACTS).0.startswith(path.0 + "/")]) == 0
+    return Ok(None)
+
+
+def test_a_continued_compiler_is_refused_when_its_recorded_report_changed() -> Result[None, str]:
+    """The Fact report and evidence a continued run reads must have the digests the completion record bound."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    conductor = paths.output.joinpath("conductor")
+    write(conductor, "oven")?
+    facts = paths.output.joinpath(DRIVER_FACTS)
+    write(facts, "recorded")?
+    recorded = digest(facts)?
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS)))?
+    write_step_record(paths.output, StepRecord(
+        identity=identity(), step=str(CANDIDATE_COMPILER), conductor=conductor.0, driver=paths.output.joinpath(
+            "driver",
+        ).0, driver_facts_sha256=recorded,
+    ))?
+    mut run = fixture_run(paths)?
+    run.continuation = completed_steps(paths.output, identity())?
+    write(facts, "changed")?
+    match restored_compiler(run):
+        Ok(_) => return Err("a changed driver Fact report was trusted")
+        Err(message) => assert "Fact report changed" in message, message
+    return Ok(None)
+
+
+def test_a_continuation_after_packing_needs_the_bundle_and_records_not_the_conductor() -> Result[None, str]:
+    """
+    Packing's reclaim gives back the lane that holds a conductor the relink built. A run continued after packing takes
+    the bundle's own Oven and the recorded driver; only a run continued before packing needs the conductor.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path())
+    make_directory(paths.bundle)?
+    for asset in ["toolchain.tar.zst", "incan", "incan-lsp"]:
+        write(paths.bundle.joinpath(asset), asset)?
+    driver = paths.output.joinpath("driver")
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(SOURCE_PROVIDERS)))?
+    write_step_record(paths.output, StepRecord(
+        identity=identity(), step=str(CANDIDATE_COMPILER), conductor=paths.lane.joinpath("oven-bin/incan").0,
+        driver=driver.0,
+    ))?
+    mut run = fixture_run(paths)?
+    run.continuation = completed_steps(paths.output, identity())?
+    match restored_compiler(run):
+        Ok(_) => return Err("a continuation before packing trusted a conductor that is gone")
+        Err(message) => assert "conductor is gone" in message, message
+    write_step_record(paths.output, StepRecord(identity=identity(), step=str(BUNDLE)))?
+    run.continuation = completed_steps(paths.output, identity())?
+    restored = restored_bundle(run)?
+    assert restored.oven.0 == paths.bundle.joinpath("incan").0
+    assert restored.lsp.0 == paths.bundle.joinpath("incan-lsp").0
+    assert restored.driver == Some(driver)
+    return Ok(None)
+
+
+def test_a_run_on_an_adopted_bundle_continues_only_with_the_same_bundle() -> Result[None, str]:
+    """
+    A run on a pinned or signed bundle records the adopted bundle by digest. It continues only with that bundle: its
+    checkout and the seed census's leftovers go, and its build steps are never expected.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    paths = release_paths(temporary.path().joinpath("out"))
+    adopted = temporary.path().joinpath("pinned")
+    make_directory(adopted)?
+    make_directory(paths.bundle)?
+    write(adopted.joinpath("toolchain.tar.zst"), "archive")?
+    write(paths.bundle.joinpath("toolchain.tar.zst"), "archive")?
+    mut run = fixture_run(paths, ["--verify-pinned", adopted.0])?
+    mut pinned = identity()
+    pinned.verified_bundle = run.options.verified_bundle
+    pinned.pinned = run.options.pinned
+    mut record = adopted_bundle_record(run)?
+    record.identity = pinned
+    write_step_record(paths.output, record)?
+    run.continuation = completed_steps(paths.output, pinned)?
+    assert run.continuation.reached(ADOPTED_BUNDLE) and not run.continuation.reached(SOURCE_PROVIDERS)
+    require_adopted_bundle(run)?
+    scratch = paths.output.joinpath("reference-contracts-scratch")
+    for left in [paths.source, scratch, paths.output.joinpath("reference-bakery")]:
+        make_directory(left)?
+    restart_adoption(run)?
+    assert not paths.source.exists() and not paths.output.joinpath("reference-bakery").exists()
+    write(adopted.joinpath("toolchain.tar.zst"), "another archive")?
+    match require_adopted_bundle(run):
+        Ok(_) => return Err("a continuation adopted another bundle")
+        Err(message) => assert "the adopted bundle" in message and "changed" in message, message
+    return Ok(None)
+
+
+def fixture_run(paths: ReleasePaths, options: list[str] = []) -> Result[ReleaseRun, str]:
+    """A release run over synthetic inputs that launches no builds."""
+    return Ok(ReleaseRun(
+        root=paths.output,
+        options=parse_release_options([SHA, paths.output.0] + options)?,
+        paths=paths,
+        seed_home=paths.output.joinpath("seed"),
+        seed_oven=paths.output.joinpath("seed/bin/incan"),
+        seed_lsp=paths.output.joinpath("seed/bin/incan-lsp"),
+        target=host_target()?,
+        started=Instant.now(),
+        trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    ))
