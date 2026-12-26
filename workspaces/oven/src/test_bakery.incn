@@ -49,6 +49,7 @@ from engine_program_records import (
     NativeUnit, SELECTION_KEY, STANDALONE_CACHE_LIMIT, STANDALONE_PROGRAM_PREFIX, encode_selection, program_key,
 )
 from engine_programs import index_program, prepare_selection, standalone_selector
+from engine_protocol_fixtures import installed_library_environment
 from pub::incan_platform.process_lease import ProcessLease
 from pub::incan_platform.store import (
     Snapshot, SnapshotAdmission, begin, commit, delete, fork, get, keys, keys_with_prefix, put, segments,
@@ -710,11 +711,14 @@ def standalone_input(path: Path, spelled: str, role: InputRole) -> Result[Captur
 
 
 def standalone_key(entry: Path, inputs: list[CapturedInput]) -> Result[Option[str], str]:
-    """The standalone index key of a run of `entry` that read `inputs`."""
+    """The standalone index key of a run of `entry` that read `inputs`, on the installed standard library."""
     epoch = BuildEpoch(
         roots=[entry.0], inputs=inputs, absent=[], selection=InputSelection(command="run", profile="release"),
     )
-    return standalone_selector(epoch, "fixture-producer")
+    begin_environment(Some(installed_library_environment()))
+    key = standalone_selector(epoch, "fixture-producer")
+    end_environment()
+    return key
 
 
 pub def test_a_standalone_index_names_only_places_below_the_entry_folder() -> Result[None, str]:

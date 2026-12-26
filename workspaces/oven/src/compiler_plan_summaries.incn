@@ -1,0 +1,233 @@
+"""
+The summary of one plan-module slot's current evaluation: what a selection keeps of the slot without reading its
+value or receipt again.
+"""
+
+from pub::incan_platform.store import Snapshot, Transaction, keys_with_prefix, stage_delete, stage_put
+from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, encode_record_key
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value as crumb_field
+from pub::internal_models.graph_crumb_fields import (
+    decode_graph_row, encode_graph_row, integer as integer_field, items, number, text, tuple_items,
+)
+from pub::incan_mir_plan import PlanModuleValue
+from pub::incan_platform.error_text import store_result
+from compiler_source_projection import positioned_source_key
+from compiler_prepared_records import prepared_product_request
+from compiler_plan_reads import LOWERING_PROFILE, PlanReads
+from compiler_graph_records import PreparedEvaluation, output_index_key
+
+const SUMMARY_PREFIX = "incan.engine.plan-summary/1\t"
+const PLAN_SUMMARY_ROW: bytes = b"plnsm1\x00"
+# One summary: the slot, its revisions, its value's identities, and its functions, witnessed reads and proofs.
+const PLAN_SUMMARY_STORAGE = (
+    "tuple<string,string,string,string,string,string,i64,string,boolean,"
+    + "list<tuple<string,string,string,string>>,list<string>,list<tuple<string,string>>>"
+)
+# A store an earlier Oven wrote recorded a request's whole selection in pages under these prefixes; no reader is left.
+const RETIRED_SELECTION_PREFIX = "incan.engine.plan-selection/2\t"
+const RETIRED_SELECTION_PAGE_PREFIX = "incan.engine.plan-selection-page/2\t"
+
+# Where each part of a summary sits in its tuple.
+const KEPT_INDEXED_PART: int = 0
+const KEPT_SLOT_PART: int = 1
+const KEPT_OUTPUT_PART: int = 2
+const KEPT_EVALUATION_PART: int = 3
+const KEPT_MODULE_PART: int = 4
+const KEPT_VALUE_DIGEST_PART: int = 5
+const KEPT_NAMESPACE_PART: int = 6
+const KEPT_CERTIFICATE_PART: int = 7
+const KEPT_BOUND_PART: int = 8
+const KEPT_FUNCTIONS_PART: int = 9
+const KEPT_WITNESSED_PART: int = 10
+const KEPT_PROOFS_PART: int = 11
+# Where each part of a kept function sits in its tuple.
+const KEPT_FUNCTION_IDENTITY_PART: int = 0
+const KEPT_FUNCTION_SYMBOL_PART: int = 1
+const KEPT_FUNCTION_NAME_PART: int = 2
+const KEPT_FUNCTION_KEY_PART: int = 3
+
+
+pub model SelectedPlanFunction:
+    """One function of a kept plan module, without its event: the identities a selection compares and keys by."""
+
+    pub identity: str
+    pub symbol: str
+    pub function: str
+    pub key: str
+
+
+pub model SelectedPlanModule:
+    """
+    What a selection keeps of one plan-module slot: the revisions it summarizes (the slot's output-index entry and its
+    evaluation), the output, and what its value and receipt prove.
+    """
+
+    pub indexed: str
+    pub slot: str
+    pub output: str
+    pub evaluation: str
+    pub module: str
+    pub value_digest: str
+    pub namespace: int
+    pub certificate: str
+    pub bound: bool
+    pub functions: list[SelectedPlanFunction] = []
+    pub witnessed: list[str] = []
+    pub proofs: Dict[str, str] = {}
+
+
+pub def plan_summary_key(indexed: str) -> str:
+    """Where the summary of the slot whose output-index entry is `indexed` is recorded."""
+    return SUMMARY_PREFIX + indexed
+
+
+def summary_description() -> Description:
+    """One summary: the slot's tuple."""
+    return model_description(PLAN_SUMMARY_ROW, "incan.engine.plan-summary/1", [
+        ModelField(identity=b"module", name="module", storage=PLAN_SUMMARY_STORAGE),
+    ])
+
+
+def kept_value(entry: Borrowed[SelectedPlanModule]) -> Value:
+    """One summary as its recorded tuple."""
+    functions = Value.List([
+        Value.Tuple([
+            Value.Text(item.identity), Value.Text(item.symbol), Value.Text(item.function), Value.Text(item.key),
+        ])
+        for item in entry.functions
+    ])
+    witnessed = Value.List([Value.Text(output) for output in entry.witnessed])
+    proofs = Value.List([
+        Value.Tuple([Value.Text(output), Value.Text(entry.proofs[output])])
+        for output in sorted([key for key in entry.proofs.keys()])
+    ])
+    return Value.Tuple([
+        Value.Text(entry.indexed), Value.Text(entry.slot), Value.Text(entry.output), Value.Text(entry.evaluation),
+        Value.Text(entry.module), Value.Text(entry.value_digest), integer_field(entry.namespace),
+        Value.Text(entry.certificate),
+        Value.Boolean(entry.bound), functions, witnessed, proofs,
+    ])
+
+
+pub def encode_plan_summary(entry: Borrowed[SelectedPlanModule]) -> Result[bytes, str]:
+    """Encode one slot's summary."""
+    return encode_graph_row(PLAN_SUMMARY_ROW, summary_description(), [crumb_field(b"module", kept_value(entry))])
+
+
+pub def decode_plan_summary(encoded: bytes) -> Result[SelectedPlanModule, str]:
+    """Read one slot's summary back."""
+    fields = decode_graph_row(encoded, PLAN_SUMMARY_ROW, summary_description(), 1)?
+    parts = tuple_items(fields[0].value, 12)?
+    bound = match parts[KEPT_BOUND_PART]:
+        Value.Boolean(flag) => flag
+        _ => return Err("invalid plan-module summary")
+    mut functions: list[SelectedPlanFunction] = []
+    for item in items(parts[KEPT_FUNCTIONS_PART])?:
+        named = tuple_items(item, 4)?
+        functions.append(SelectedPlanFunction(
+            identity=text(named[KEPT_FUNCTION_IDENTITY_PART])?, symbol=text(named[KEPT_FUNCTION_SYMBOL_PART])?,
+            function=text(named[KEPT_FUNCTION_NAME_PART])?, key=text(named[KEPT_FUNCTION_KEY_PART])?,
+        ))
+    mut proofs: Dict[str, str] = {}
+    for item in items(parts[KEPT_PROOFS_PART])?:
+        pair = tuple_items(item, 2)?
+        proofs[text(pair[0])?] = text(pair[1])?
+    return Ok(SelectedPlanModule(
+        indexed=text(parts[KEPT_INDEXED_PART])?, slot=text(parts[KEPT_SLOT_PART])?,
+        output=text(parts[KEPT_OUTPUT_PART])?, evaluation=text(parts[KEPT_EVALUATION_PART])?,
+        module=text(parts[KEPT_MODULE_PART])?, value_digest=text(parts[KEPT_VALUE_DIGEST_PART])?,
+        namespace=number(parts[KEPT_NAMESPACE_PART])?, certificate=text(parts[KEPT_CERTIFICATE_PART])?,
+        bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[KEPT_WITNESSED_PART])?],
+        proofs=proofs,
+    ))
+
+
+pub def recorded_plan_summary(
+    selected: Snapshot, indexed: str, plan_reads: PlanReads,
+) -> Result[Option[SelectedPlanModule], str]:
+    """The slot's recorded summary; None when it has none or the summary names another slot."""
+    encoded = match plan_reads.value(selected, plan_summary_key(indexed), "plan-summary")?:
+        Some(value) => value
+        None => return Ok(None)
+    summary = decode_plan_summary(encoded)?
+    if summary.indexed != indexed:
+        return Ok(None)
+    return Ok(Some(summary))
+
+
+pub def summarized_module(
+    origin: str, indexed: str, slot: str, evaluation: str, output: RecordKey, value: Borrowed[PlanModuleValue],
+    value_digest: str, namespace: int, receipt: Borrowed[ReadReceipt],
+) -> Result[SelectedPlanModule, str]:
+    """What a selection keeps of a slot: its value's functions, and the plan functions its receipt proves."""
+    positioned = prepared_product_request(positioned_source_key(origin, output.identity))
+    mut bound = false
+    mut witnessed: list[str] = []
+    mut proofs: Dict[str, str] = {}
+    for witness in receipt.witnesses:
+        if let ReadWitness.Found(prior, chosen) = witness:
+            if prior.request == positioned:
+                bound = true
+            if prior.request.key.family == "plan-function":
+                written = encode_record_key(prior.request.key)?
+                witnessed.append(written)
+                if (
+                    prior.request == prepared_product_request(prior.request.key)
+                    and prior.semantic_digest == prior.revision and chosen == prior.semantic_digest
+                ):
+                    proofs[written] = prior.semantic_digest
+    return Ok(SelectedPlanModule(
+        indexed=indexed, slot=slot, output=encode_record_key(output)?, evaluation=evaluation,
+        module=value.module, value_digest=value_digest, namespace=namespace,
+        certificate=receipt.preparation.rank_certificate, bound=bound,
+        functions=[
+            SelectedPlanFunction(
+                identity=function.identity, symbol=function.symbol, function=function.function, key=function.key,
+            )
+            for function in value.functions
+        ],
+        witnessed=witnessed, proofs=proofs,
+    ))
+
+
+pub def stage_produced_summary(
+    mut transaction: Transaction, origin: str, prepared: Borrowed[PreparedEvaluation], output: RecordKey,
+    value: Borrowed[PlanModuleValue], namespace: int, receipt: Borrowed[ReadReceipt],
+) -> Result[None, str]:
+    """
+    Stage the summary of a plan-module evaluation with the evaluation, so the commit that publishes one publishes the
+    other. Its revisions are those the staged pointer and evaluation take in the index.
+    """
+    indexed = output_index_key(LOWERING_PROFILE, prepared.value_key)?
+    summary = summarized_module(
+        origin, indexed, prepared.pointer_revision, prepared.evaluation_revision, output, value, prepared.value_digest,
+        namespace, receipt,
+    )?
+    stage_put(transaction, plan_summary_key(indexed), encode_plan_summary(summary)?)
+    return Ok(None)
+
+
+pub def stage_selected_summaries(
+    mut transaction: Transaction, selected: Borrowed[Snapshot], origin: str,
+    refreshed: Borrowed[list[SelectedPlanModule]],
+) -> Result[None, str]:
+    """
+    Stage the summary of each slot a selection read afresh because its summary was missing or stale, unless this
+    request's own evaluation of the slot already staged one, and delete the origin's retired whole-selection pages.
+    """
+    mut staged: set[str] = set()
+    for write in transaction.writes:
+        key = write.as_ref().key
+        if key.startswith(SUMMARY_PREFIX):
+            staged.add(key)
+    for entry in refreshed:
+        key = plan_summary_key(entry.indexed)
+        if key not in staged:
+            stage_put(transaction, key, encode_plan_summary(entry)?)
+    for prefix in [RETIRED_SELECTION_PREFIX + origin, RETIRED_SELECTION_PAGE_PREFIX + origin + "\t"]:
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            if key == prefix or prefix.endswith("\t"):
+                stage_delete(transaction, key)
+    return Ok(None)

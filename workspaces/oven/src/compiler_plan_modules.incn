@@ -16,6 +16,7 @@ from pub::incan_mir_plan import (
     PlanModuleFunction,
     PlanModuleValue,
     WholeModuleAdmission,
+    decode_plan_module,
     encode_plan_module,
     encode_plan_module_with_reuse,
 )
@@ -29,6 +30,7 @@ from compiler_graph_records import (
 )
 from compiler_plan_frames import canonical_digest, positioned_admission_at
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan
+from compiler_plan_summaries import stage_produced_summary
 from compiler_plan_reads import PlanReads
 from compiler_positioned_demands import refresh_positioned_demand
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
@@ -418,8 +420,9 @@ def rebind_complete_module(
     output = staged_module_key(module.key.origin, module.key.identity, staged_value)
     bind_source_position(source, module.key.origin, module.key.identity, requests)?
     receipt = source.receipt(scope, output, requests, order.evidence, proofs)?
-    _ = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
-        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt)?
+    evaluation = prepare_staged_evaluation(prepared, "plan-module-" + module.key.identity,
+        ProducerRank(namespace=order.rank, stage=ProducerStage.PlanFunction, dependency=1), staged_value, receipt.clone())?
+    stage_produced_summary(prepared, module.key.origin, evaluation, output, page, order.rank, receipt)?
     source.add(encode_record_key(output)?, value)
     return Ok(Some(output))
 
@@ -537,13 +540,15 @@ pub def stage_plan_modules(
         mut requests = [prepared_product_request(plan.plan) for plan in plans]
         bind_source_position(source, origin, file, requests)?
         receipt = source.receipt(scope, key, requests, certificate)?
-        _ = prepare_staged_evaluation(
+        evaluation = prepare_staged_evaluation(
             prepared,
             "plan-module-" + file,
             ProducerRank(namespace=namespace, stage=ProducerStage.PlanFunction, dependency=1),
             staged_value,
-            receipt,
+            receipt.clone(),
         )?
+        folded_value = decode_plan_module(value).map_err((error) => f"folded plan module refused: {error:?}")?
+        stage_produced_summary(prepared, origin, evaluation, key, folded_value, namespace, receipt)?
         folded.append(file)
         if file in rebuilt:
             source.add(encode_record_key(key)?, value)

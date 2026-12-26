@@ -7,7 +7,6 @@ canonical source archive and pinned by the root's lock.
 from rust::incan_std_testing import TestEnv
 from std.fs import Path
 from std.json import JsonValue
-from compiler_graph_records import ReceiptProjectionCache
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from engine_epochs import prepare_admitted_submit
 from engine_messages import Submit
@@ -154,7 +153,6 @@ def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
     _ = lock_project(LockCommand(path=peer.0))?
     assert local_entry(first, "leaf")?.checksum == local_entry(peer, "leaf")?.checksum, "the two source archives differ"
 
-    mut receipts = ReceiptProjectionCache.empty()
     console = sandbox.joinpath("console")
     produced = obtain(
         store,
@@ -162,10 +160,10 @@ def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
         captured.revision,
         handle,
         console.0,
-        receipts,
         captured.epoch,
         producer,
         Some(captured.selected),
+        record_writer="fixture-records-generation",
         source_readings=captured.readings,
     )?
     if produced.code != 0:

@@ -50,6 +50,7 @@ pub model SelectedInterface:
         index_key = key + "\tindex"
         note_graph_demand("native-interface-index", graph, index_key)
         index = store_result(get(graph, index_key))?.unwrap_or(b"")
+        note_graph_demand("native-interface", graph, writer_key(key))
         written = store_result(get(graph, writer_key(key)))?
         return Ok(SelectedInterface(
             key=key, writer=writer, index=index, parts=index_parts(index)?,

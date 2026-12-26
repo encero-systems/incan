@@ -11,7 +11,6 @@ from files import write, json_text, parse_json
 from bakery import find
 from bakery_roots import Collected, collect, leased_units
 from bakery_selection_roots import native_selection_roots
-from compiler_graph_records import ReceiptProjectionCache
 from engine_programs import (
     read_program,
     select_program,
@@ -25,7 +24,6 @@ from engine_program_records import SELECTION_KEY, decode_program, decode_selecti
 from engine_epochs import prepare_admitted_submit, prepare_submit
 from engine_client import service_generation, service_identity
 from engine_environment import encode_entries
-from request_environment import oven_environment
 from compiler_worker import relay_console
 from pub::incan_platform.store import SnapshotAdmission, Transaction, durable_commits, begin, get, put, commit, commit_group
 from store_path_conversion import compact, snapshot, store_path
@@ -58,7 +56,8 @@ from scratch import close_resident_scratch, open_resident_scratch, scratch_direc
 from std.testing import fixture as test_fixture
 from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
-    await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result,
+    await_connection, await_exit, await_service, detail, installed_library_environment, json_text_is, launch_service,
+    release_service_result,
 )
 from lowering_record_fixtures import stop_example_engine
 from trace_adapter import count_work, finish_counting
@@ -766,7 +765,6 @@ def check_collection_before_selection() -> Result[None, str]:
     source = project.joinpath("hello.incn")
     write(source, "def main() -> None:\n    println(\"hello\")\n")?
     store = root.joinpath("store")
-    mut receipts = ReceiptProjectionCache.empty()
     for turn in range(2):
         view = f"selection-{turn}"
         mut admission = SnapshotAdmission.for_store(store_path(store))
@@ -788,10 +786,10 @@ def check_collection_before_selection() -> Result[None, str]:
             captured.revision,
             handle,
             root.joinpath("console").0,
-            receipts,
             captured.epoch,
             "collection-proof",
             Some(captured.selected),
+            record_writer="fixture-records-generation",
         )?
         if produced.code != 0:
             console = io_result(root.joinpath("console.err").read_text("utf-8", "strict"))?
@@ -1046,7 +1044,7 @@ def lifecycle_submit(command: str, view: str, source: Path, observations: str = 
         requested_roots=source.0,
         options="",
         observation_policy=observations,
-        runtime_environment=encode_entries(oven_environment()),
+        runtime_environment=encode_entries(installed_library_environment()),
     )
 
 

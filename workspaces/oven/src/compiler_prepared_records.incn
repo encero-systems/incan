@@ -96,6 +96,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     compiler: Option[RecordKey] = None
     # Shared package slots, so a different consumer changing an interface retires this namespace too.
     interfaces: list[RecordKey] = []
+    # The graph this publication's transaction stages over; a source value it holds byte for byte is not staged.
+    pub staged_over: Option[Snapshot] = None
 
     @staticmethod
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
@@ -151,6 +153,24 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def holds(self, key: str) -> bool:
         """Whether the current transaction supplied this value, rather than importing a selected predecessor."""
         return key in self.values and key not in self.imported
+
+    pub def staged_over_holds(self, key: str, value: bytes) -> Result[bool, str]:
+        """Whether the graph this transaction stages over holds exactly `value` at `key`, read from its index alone."""
+        return self.staged_over_has(key, hexlify(sha256.digest(value)))
+
+    pub def staged_over_value(self, key: str) -> Result[Option[bytes], str]:
+        """The value the graph this transaction stages over holds at `key`."""
+        if let Some(graph) = self.staged_over:
+            return store_result(get(graph, key))
+        return Ok(None)
+
+    pub def staged_over_has(self, key: str, digest: str) -> Result[bool, str]:
+        """Whether the graph this transaction stages over holds the value whose sha256 is `digest` at `key`."""
+        if let Some(graph) = self.staged_over:
+            match store_result(locate_value(graph, key))?:
+                Some(found) => return Ok(found.inline_value and not found.tombstone and hexlify(found.digest) == digest)
+                None => return Ok(false)
+        return Ok(false)
 
     pub def bind_rust_witnesses(
         mut self, selected: Option[Snapshot], origin: str,
@@ -237,6 +257,10 @@ pub class PreparedBodyRecordSource with RecordSource:
         """Transfer this transaction's staged values to its next producer phase after the previous phase finishes."""
         self.scope = ReadScope(snapshot=self.scope.snapshot, profile=profile)
 
+    pub def read_scope(self) -> ReadScope:
+        """The scope every activation of this source's current producer phase reads under."""
+        return self.scope.clone()
+
     pub def matches(self, key: str, value: bytes) -> bool:
         """Check whether two checked readers staged the same membership for their shared receiver."""
         return key in self.values and self.values[key].matches(value)
@@ -247,7 +271,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         return PreparedBodyRecordSource(scope=scope, values=self.values, imported=self.imported,
             absent=self.absent, compiler=self.compiler,
             selected=self.selected, cutoff=self.cutoff,
-            interfaces=self.interfaces,
+            interfaces=self.interfaces, staged_over=self.staged_over,
             rust_records=self.rust_records, rust_snapshot=self.rust_snapshot, rust_origin=self.rust_origin,
             rust_replay=self.rust_replay, rust_observed=self.rust_observed, rust_bound=self.rust_bound,
             rust_changed=self.rust_changed,
@@ -269,7 +293,9 @@ pub class PreparedBodyRecordSource with RecordSource:
         )?
         basis = checking_basis_key(key)?
         if independent:
-            stage_put(transaction, basis, encode_checking_basis(key, evaluation.receipt_root)?)
+            recorded = encode_checking_basis(key, evaluation.receipt_root)?
+            if not self.staged_over_holds(basis, recorded)?:
+                stage_put(transaction, basis, recorded)
         else:
             stage_delete(transaction, basis)
         self.add(encode_record_key(key)?, value)
@@ -502,7 +528,8 @@ pub class PreparedBodyRecordSource with RecordSource:
                 key = contract_key(origin, contract.target)
                 slot = encode_record_key(key)?
                 encoded = projection_value(key, contract.digest.encode("utf-8"))?
-                stage_put(transaction, slot, encoded)
+                if self.holds(slot) or not self.staged_over_holds(slot, encoded)?:
+                    stage_put(transaction, slot, encoded)
                 self.add(slot, encoded)
                 supplied[contract.target] = contract.digest
             mut targets: set[str] = set()

@@ -1,0 +1,74 @@
+"""
+What one view's publication writes, by record kind: what it staged, and per key whether it was identical, rewritten or
+new. Each count is a trace span beside the publication's own, so a traced request shows where its writes go.
+"""
+
+from rust::std::rc import Rc
+from loaf.store.files import begin_work, record_work
+from loaf.store.segment_data import Write
+from loaf.trace.schema import Operation
+
+
+model KindVolume:
+    """The writes of one record kind under each disposition, as records and payload bytes."""
+
+    records: Dict[str, int] = {}
+    bytes: Dict[str, int] = {}
+
+    def add(mut self, disposition: str, size: int) -> None:
+        """Count one write of `size` payload bytes under `disposition`."""
+        self.records[disposition] = self.records.get(disposition, 0) + 1
+        self.bytes[disposition] = self.bytes.get(disposition, 0) + size
+
+
+pub def record_kind(key: str) -> str:
+    """A key's record kind: its first tab field, else its text up to the first slash, in printable characters."""
+    mut head = key.split("\t")[0]
+    if head == key:
+        head = key.split("/")[0]
+    mut kind = ""
+    for character in head[:48]:
+        if character in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/:":
+            kind += character
+        else:
+            kind += "?"
+    return kind
+
+
+pub def trace_publication_kinds(
+    staged: Borrowed[list[Rc[Write]]], last: Borrowed[list[Rc[Write]]], existed: Borrowed[list[bool]],
+    changed: Borrowed[list[Rc[Write]]],
+) -> None:
+    """
+    Record, for each record kind, the writes `staged` holds, and of each key's last write whether the view already
+    held it with identical bytes, held another value (rewritten) or did not hold it (new). `changed` is what the
+    publication still writes. Its caller counts only in a process that observes store work.
+    """
+    mut kinds: Dict[str, KindVolume] = {}
+    for write in staged:
+        kind = record_kind(write.as_ref().key)
+        mut volume = kinds.get(kind, KindVolume())
+        volume.add("staged", write.as_ref().payload_length())
+        kinds[kind] = volume
+    mut changed_keys: set[str] = set()
+    for write in changed:
+        changed_keys.add(write.as_ref().key)
+    for position in range(len(last)):
+        let write: Borrowed[Write] = last[position].as_ref()
+        mut disposition = "new"
+        if write.key not in changed_keys:
+            disposition = "identical"
+        elif existed[position]:
+            disposition = "rewritten"
+        kind = record_kind(write.key)
+        mut volume = kinds.get(kind, KindVolume())
+        volume.add(disposition, write.payload_length())
+        kinds[kind] = volume
+    for kind in sorted([name for name in kinds.keys()]):
+        volume = kinds[kind]
+        for disposition in ["staged", "identical", "rewritten", "new"]:
+            if disposition in volume.records:
+                record_work(
+                    Operation.StorePublicationKind, kind + "\t" + disposition, begin_work(),
+                    volume.bytes[disposition], volume.records[disposition],
+                )

@@ -1,0 +1,37 @@
+"""A project copied to another folder replays what it built at its first place (RFC 124: a location is no identity)."""
+
+from std.environ import get_or
+from std.fs import Path
+from files import json_text
+from lowering_record_fixtures import proof_count, report_fixture_build, stop_example_engine
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_copied_project_replays_its_checked_and_native_work() -> Result[None, str]:
+    """
+    A project built once and then copied, with its build folder, to another folder checks, lowers and bakes nothing
+    again through the same Bakery: its checked-source context and its Rust records do not name where it is.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = root.joinpath("first").joinpath("importer")
+    io_result(project.mkdir(true, true))?
+    fixture = Path("../../examples/pro/codegraph_importer")
+    io_result(fixture.joinpath("src").copy(project.joinpath("src"), false, false))?
+    io_result(fixture.joinpath("tests").copy(project.joinpath("tests"), false, false))?
+    io_result(fixture.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), false, false))?
+    store = root.joinpath("store")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    cold = report_fixture_build(binary, project, store)?
+    copied = root.joinpath("second").joinpath("elsewhere").joinpath("importer")
+    io_result(copied.parent().mkdir(true, true))?
+    _ = io_result(project.copy(copied, false, true))?
+    replayed = report_fixture_build(binary, copied, store)?
+    stop_example_engine(binary, store)?
+    diagnostic = json_text(replayed)?
+    assert proof_count(cold, "body_evaluations")? == 10, json_text(cold)?
+    assert proof_count(replayed, "body_evaluations")? == 0, diagnostic
+    assert proof_count(replayed, "plan_function_evaluations")? == 0, diagnostic
+    assert proof_count(replayed, "native_bakes")? == 0, diagnostic
+    return Ok(None)

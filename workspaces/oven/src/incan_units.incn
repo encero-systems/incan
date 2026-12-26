@@ -103,6 +103,7 @@ from keyed_test_namespaces import TestNamespaces, publish_test_namespaces, selec
 from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
+from library_preparation import PreparedLibrary
 from unit_transport import captured_check_arguments
 from retained_receipt_selection import RetainedCheck
 from shared_link import carrier_paths, carriers_present, development_link, library_witness, linkage_key
@@ -274,6 +275,7 @@ pub def make_unit(
     provider_body_work: Option[ProviderBodyWork] = None,
     for_execution: bool = false,
     test_worker: Option[Rc[TestWorker]] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """
     Compile the described program, library or test unit to `output`, and name the file that starts it.
@@ -285,11 +287,18 @@ pub def make_unit(
     3. Compile a library, or reuse an executable whose inputs have not changed.
     """
     # 1. The shared library is compiled once per project and profile.
-    described, library_code = prepare_project_library(unit, toolchain, provider_body_work)?
+    described, library_code = prepare_project_library(unit, toolchain, provider_body_work, prepared_library)?
     if library_code != 0:
         return Ok(Made(code=library_code, launch=output))
-    # 2. Every provider is current before the unit receives the exact artifacts and ABI caches it reads.
-    ready = prepare_native(described, toolchain, provider_body_work=provider_body_work)?
+    # 2. Every provider is current before the unit receives the exact artifacts and ABI caches it reads. A library this
+    #    command already prepared, to ask whether it is sealed, is not prepared again.
+    mut reused: Option[UnitDescription] = None
+    if let Some(preparation) = prepared_library:
+        if provider_body_work is None:
+            reused = preparation.reused_for(described, toolchain)?
+    ready = match reused:
+        Some(prepared) => prepared
+        None => prepare_native(described, toolchain, provider_body_work=provider_body_work)?
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
         built = obtain_library_unit(ready, toolchain, output)?
@@ -306,6 +315,7 @@ pub def make_unit(
 pub def prepare_project_library(
     unit: UnitDescription, toolchain: Toolchain,
     provider_body_work: Option[ProviderBodyWork] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[tuple[UnitDescription, i32], str]:
     """
     Bind the exact shared library when the planner selected one. A program whose provider refuses returns its own
@@ -319,7 +329,9 @@ pub def prepare_project_library(
         mut library = shared_library(unit, key)?
         if program:
             library.preparation = None
-        built = compile_project_library(library, toolchain, library_path, program, provider_body_work)?
+        built = compile_project_library(
+            library, toolchain, library_path, program, provider_body_work, prepared_library,
+        )?
         if built.code == 0:
             mut loaf = library_loaf(unit, key, library_path)
             if let Some(fact) = built.fact:
@@ -350,10 +362,13 @@ def compile_project_library(
     output: Path,
     program: bool,
     provider_body_work: Option[ProviderBodyWork],
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """Compile the shared provider. A program reports diagnostics from its own build if the provider is refused."""
     if not program:
-        return make_unit(library, toolchain, output, provider_body_work=provider_body_work)
+        return make_unit(
+            library, toolchain, output, provider_body_work=provider_body_work, prepared_library=prepared_library,
+        )
     scratch = scratch_directory()?
     mut capturing = toolchain.clone()
     library_console = scratch.path().joinpath("library").0
