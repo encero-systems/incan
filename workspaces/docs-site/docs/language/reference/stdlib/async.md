@@ -352,6 +352,16 @@ from std.async.sync import SemaphoreAcquireError
 | `Barrier.new(count: int) -> Barrier` | Creates a cloneable reusable barrier. Counts less than or equal to zero are normalized to one participant. | Synchronous. |
 | `async Barrier.wait(self) -> int` | Waits for the generation to fill and returns a slot in `0..count`, unique within the generation. An arrival takes a slot freed by a cancelled wait of the generation, the most recently freed first; otherwise it takes the next slot in arrival order, starting at `0`. | Cancellation before release withdraws the participant and frees its slot; the remaining participants still need a full active generation. |
 
+## Host differences
+
+### Length of a wait
+
+A `sleep` never ends early, and a deadline never expires early. How much later either one ends depends on the host's clock. A wait of zero or less lets other tasks run and does not last. To measure how long something took, compare two readings of a clock instead of adding up the waits that were asked for.
+
+| Host | Contract |
+| --- | --- |
+| Windows | A wait of at most 100 milliseconds usually ends within about 1 millisecond of its time. A longer one ends at a tick of the system's clock, usually 5 to 15 and at most about 30 milliseconds late. |
+
 ## `std.async` re-exports
 
 ```incan
