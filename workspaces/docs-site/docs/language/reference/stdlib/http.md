@@ -20,3 +20,29 @@ get(url: str) -> Result[HttpResponse, Union[HttpError, CapabilityDenied]]
 ## `HttpError`
 
 `detail: str` and `message() -> str` give the failure detail.
+
+## Host differences
+
+### Refused connection
+
+`get` returns `HttpError` when no server listens on the port.
+
+| Host | Contract |
+| --- | --- |
+| Windows | A refusal by the same computer arrives after about 2 seconds. |
+
+### Response that stops arriving
+
+`get` returns `HttpError` when the deadline expires while it waits for the response. `detail` holds the host's own text, so do not compare it.
+
+| Host | `detail` |
+| --- | --- |
+| Windows | Error 10060, whose text describes a failed connection attempt although the connection was made. The text is in the language of the system. |
+
+### Address `0.0.0.0`
+
+`0.0.0.0` is an address to listen on. Use `127.0.0.1` to reach a server on the same computer.
+
+| Host | Contract |
+| --- | --- |
+| Windows | A request to `0.0.0.0` returns `HttpError` with error 10049. |
