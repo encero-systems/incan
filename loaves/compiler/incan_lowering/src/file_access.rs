@@ -104,10 +104,11 @@ pub fn create_dir(path: impl AsRef<Path>) -> Result<(), FileAccessError> {
     std::fs::create_dir_all(path).map_err(|error| FileAccessError::new(FileOperation::CreateDirectory, path, error))
 }
 
-/// Remove one file.
+/// Remove one file. On Windows a program that holds it for a moment is waited for.
 pub fn remove_file(path: impl AsRef<Path>) -> Result<(), FileAccessError> {
     let path = path.as_ref();
-    std::fs::remove_file(path).map_err(|error| FileAccessError::new(FileOperation::Remove, path, error))
+    incan_std_primitives::held_files::remove_file_when_free(path)
+        .map_err(|error| FileAccessError::new(FileOperation::Remove, path, error))
 }
 
 /// Remove a directory and everything in it.
@@ -124,10 +125,11 @@ pub fn copy_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), Fil
         .map_err(|error| FileAccessError::new(FileOperation::Copy(to.to_path_buf()), from, error))
 }
 
-/// Move one file to a new path.
+/// Move one file to a new path. On Windows a program that holds either file for a moment is waited for.
 pub fn rename_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<(), FileAccessError> {
     let (from, to) = (from.as_ref(), to.as_ref());
-    std::fs::rename(from, to).map_err(|error| FileAccessError::new(FileOperation::Move(to.to_path_buf()), from, error))
+    incan_std_primitives::held_files::replace_file_when_free(from, to)
+        .map_err(|error| FileAccessError::new(FileOperation::Move(to.to_path_buf()), from, error))
 }
 
 /// The paths of every entry directly in a directory, in the order the filesystem lists them.

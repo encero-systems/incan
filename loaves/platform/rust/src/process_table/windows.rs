@@ -63,13 +63,18 @@ pub(super) fn process_records() -> io::Result<Vec<ProcessRecord>> {
     let this = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
     let owner = process_owner(this)?;
     let mut found: Vec<ProcessRecord> = entries()?.iter().filter_map(|entry| read(entry, &owner)).collect();
+    forget_successors(&mut found);
+    Ok(found)
+}
+
+/// Set the parent of each record to 0 where a younger process took over the number of the parent that ended.
+fn forget_successors(found: &mut [ProcessRecord]) {
     let created: HashMap<i64, i64> = found.iter().map(|record| (record.0, record.3)).collect();
-    for record in &mut found {
+    for record in found {
         if is_successor(created.get(&record.1).copied(), record.3) {
             record.1 = 0;
         }
     }
-    Ok(found)
 }
 
 /// Whether the process that has a parent's number started after the child, and so only took over the number.
@@ -171,7 +176,7 @@ fn read((id, parent, name): &(u32, u32, String), owner: &str) -> Option<ProcessR
 
 #[cfg(test)]
 mod tests {
-    use super::is_successor;
+    use super::{forget_successors, is_successor};
     use crate::process_records;
     use std::io::{Read, Write};
     use std::process::{Child, Command, Stdio};
@@ -294,5 +299,26 @@ mod tests {
         assert!(!is_successor(Some(10), 10));
         assert!(!is_successor(Some(9), 10));
         assert!(!is_successor(None, 10));
+    }
+
+    /// A walk names no younger process as a parent, and keeps a parent that is older, as old, or no longer listed.
+    #[test]
+    fn a_record_loses_a_parent_that_only_took_over_the_number() {
+        let record = |id, parent, created| {
+            let name = String::from("tool.exe");
+            (id, parent, None, created, true, None, None, None, None, name)
+        };
+        let mut found = [
+            record(4, 99, 10),
+            record(8, 4, 20),
+            record(12, 16, 30),
+            record(16, 4, 40),
+            record(20, 16, 40),
+        ];
+        forget_successors(&mut found);
+        assert_eq!(
+            found.map(|record| (record.0, record.1)),
+            [(4, 99), (8, 4), (12, 0), (16, 4), (20, 16)]
+        );
     }
 }

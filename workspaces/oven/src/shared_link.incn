@@ -60,12 +60,15 @@ pub def linked_in(key: Key, linking: Path) -> Result[Key, str]:
     )
 
 
-pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested: bool) -> Result[list[str], str]:
+pub def shared_arguments(
+    unit: UnitDescription, toolchain: Toolchain, requested: bool, store: Option[Path] = None,
+) -> Result[list[str], str]:
     """
     Select the bakery's immutable shared native store only for a requested development executable, and the home's
     installed carriers beside it.
 
-    1. The bakery's store keeps the executable's content-addressed link objects.
+    1. The store the executable is baked into keeps its content-addressed link objects, where its debug view and its
+       collection read them: `store`, or this process's bakery.
     2. Carriers derive only from the crates the toolchain manifest installs. They live in the home's cache, and their
        indexes name the home's files relative to it, so every bakery of the home, and the home after a move, reads the
        carriers its installation check prepared.
@@ -74,7 +77,10 @@ pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested:
     if not development_link(unit, requested):
         return Ok([])
     # 1. Link objects.
-    directory = bakery()?.joinpath("native-shared").absolute().map_err(
+    baked = match store:
+        Some(chosen) => chosen
+        None => bakery()?
+    directory = baked.joinpath("native-shared").absolute().map_err(
         (error) => f"cannot {error.message()}",
     )?
     # 2. Installed carriers.

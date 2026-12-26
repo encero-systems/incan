@@ -32,6 +32,9 @@ impl File {
     }
 
     /// Open an owned handle from explicit host flags without applying higher-level mode policy.
+    ///
+    /// With `creating` or `creating_new`, a name that Windows would silently change is refused
+    /// ([`check_new_name`](crate::path_spelling::check_new_name)).
     pub fn open_options_native(
         path: &str,
         readable: bool,
@@ -41,6 +44,9 @@ impl File {
         creating: bool,
         creating_new: bool,
     ) -> io::Result<Self> {
+        if creating || creating_new {
+            crate::path_spelling::check_new_name(path.as_ref())?;
+        }
         let mut options = OpenOptions::new();
         options
             .read(readable)

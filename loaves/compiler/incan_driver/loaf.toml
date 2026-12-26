@@ -7,6 +7,7 @@ incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 internal_models = { loaf = "internal_models", path = "../internal_models" }
 internal_models_native = { path = "../internal_models_native" }
 incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
+incan_std_primitives = { loaf = "std/primitives", path = "../../stdlib/primitives" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab" }
 proc-macro2 = { loaf = "crates-io/proc-macro2", version = "1.0" }

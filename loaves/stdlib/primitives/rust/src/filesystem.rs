@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 pub use crate::file_mode::set_file_mode;
+use crate::path_spelling::check_new_name;
 
 /// The size of a volume in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub fn volume_space(path: &str) -> io::Result<VolumeSpace> {
 /// `/`. An ordinary Windows account may not create symbolic links; the call then fails with
 /// [`io::ErrorKind::PermissionDenied`] and makes no copy or junction instead.
 pub fn create_symlink<T: AsRef<Path>, L: AsRef<Path>>(target: T, link: L) -> io::Result<()> {
+    check_new_name(link.as_ref())?;
     host::create_symlink(target.as_ref(), link.as_ref())
 }
 
@@ -50,7 +52,8 @@ pub fn open_to_set_times(path: &str) -> io::Result<File> {
 /// Remove the file or link at `path`; never what a link points to.
 ///
 /// A Windows link to a folder, a junction among them, is removed as a folder: removing it as a file fails there with
-/// error 5.
+/// error 5. The folder at which a volume is mounted looks like such a link; it is refused as busy, as Unix refuses a
+/// mount, because removing it would take the volume away from there.
 pub fn remove_entry(path: &str) -> io::Result<()> {
     host::remove_entry(path)
 }
@@ -234,6 +237,12 @@ mod host {
     pub(super) fn remove_entry(path: &str) -> io::Result<()> {
         use std::os::windows::fs::FileTypeExt;
         if std::fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
+            if crate::links::host::holds_volume(Path::new(path))? {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("resource busy: a volume is mounted at {path}"),
+                ));
+            }
             std::fs::remove_dir(path)
         } else {
             std::fs::remove_file(path)
@@ -437,6 +446,29 @@ mod tests {
             }
         }
         assert!(folder.0.join("sub").join("file").is_file());
+        Ok(())
+    }
+
+    /// A junction is removed without its folder, also when that is gone, and the place of a mounted volume stays.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_removed_and_a_mounted_volume_is_not() -> TestResult {
+        let folder = Folder::new("junction")?;
+        let (sub, link) = (folder.0.join("sub"), folder.0.join("link"));
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("file"), "x")?;
+        crate::links::create_junction(&sub, &link)?;
+        remove_entry(&folder.text("link")?)?;
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(sub.join("file"))?, b"x");
+        crate::links::create_junction(&sub, &link)?;
+        fs::remove_dir_all(&sub)?;
+        remove_entry(&folder.text("link")?)?;
+        assert!(fs::symlink_metadata(&link).is_err());
+
+        crate::links::host::mount_no_volume(&link)?;
+        assert_eq!(kind(remove_entry(&folder.text("link")?)).as_deref(), Some("busy"));
+        assert!(fs::symlink_metadata(&link).is_ok());
         Ok(())
     }
 

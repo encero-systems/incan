@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use super::whole_file::while_held;
+use incan_std_primitives::held_files::when_free;
 
 /// `DELETE`, the right to rename or remove the opened file.
 const DELETE: u32 = 0x0001_0000;
@@ -39,7 +39,7 @@ unsafe extern "system" {
 ///
 /// `std::fs::rename` asks for the same rename without the read-only flag, and Windows refuses it with "access denied".
 /// Removing the old file first would leave a moment in which a linker finds no file. A file that another process, such
-/// as a scanner, holds open for a moment is waited for ([`while_held`]).
+/// as a scanner, holds open for a moment is waited for ([`when_free`]).
 pub(super) fn replace_read_only(finished: &Path, damaged: &Path) -> io::Result<()> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "a file to replace has no usable name");
     let folder = damaged.parent().ok_or_else(invalid)?;
@@ -64,7 +64,7 @@ pub(super) fn replace_read_only(finished: &Path, damaged: &Path) -> io::Result<(
         .access_mode(DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(finished)?;
-    while_held(|| {
+    when_free(&[damaged], || {
         // SAFETY: the handle is open for the whole call, and the record is initialized for the length given.
         let renamed =
             unsafe { SetFileInformationByHandle(file.as_raw_handle(), FILE_RENAME_INFO_EX, information.cast(), bytes) };

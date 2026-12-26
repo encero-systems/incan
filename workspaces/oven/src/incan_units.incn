@@ -613,6 +613,7 @@ def bake_executable(
         staged_warnings,
         report_directory,
         test_worker,
+        baked_store=Some(store),
     )?
     if completed.code != 0:
         _ = staged.remove_tree()
@@ -790,9 +791,11 @@ def compile_staged(
     checked_warnings: Option[Path] = None,
     report_directory: Option[Path] = None,
     test_worker: Option[Rc[TestWorker]] = None,
+    baked_store: Option[Path] = None,
 ) -> Result[PreparedUnitCompletion, str]:
     """
-    Compile a unit to its staged name and retain its successful dispatch authority.
+    Compile a unit to its staged name and retain its successful dispatch authority. A development link keeps its
+    objects in `baked_store`, the store the unit is baked into, or in this process's bakery when none is named.
 
     A keyed test unit is offered its stored namespaces, or publishes the ones its compile checked (see
     `keyed_test_namespaces`). A unit whose inputs cannot be named portably is never keyed.
@@ -810,7 +813,7 @@ def compile_staged(
         unit, toolchain, staged, Some(key), UnitCompileOptions(
             reason=reason, development=shared, graph_body_records=offered,
             records_directory=records_directory, checked_warnings=checked_warnings,
-            report_directory=report_directory, test_worker=test_worker,
+            report_directory=report_directory, test_worker=test_worker, shared_store=baked_store,
         ),
     )?
     if completed.code == 0:

@@ -98,3 +98,27 @@ fn replace_transport(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error
     crate::adapter::publish_staged(pending, path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::replace_transport;
+    use std::fs;
+
+    /// A staged transport takes its new bytes and keeps its permissions, also when nobody may write it, as in a pack
+    /// made from sealed files. A transport that is not there is refused, and no pending file stays.
+    #[test]
+    fn a_read_only_transport_is_replaced_and_stays_read_only() -> Result<(), Box<dyn std::error::Error>> {
+        let stage = tempfile::tempdir()?;
+        let transport = stage.path().join("std.incnfacts");
+        fs::write(&transport, "authored")?;
+        let mut permissions = fs::metadata(&transport)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&transport, permissions.clone())?;
+        replace_transport(&transport, b"shared")?;
+        assert_eq!(fs::read(&transport)?, b"shared");
+        assert_eq!(fs::metadata(&transport)?.permissions(), permissions);
+        assert!(replace_transport(&stage.path().join("absent"), b"shared").is_err());
+        assert_eq!(fs::read_dir(stage.path())?.count(), 1);
+        Ok(())
+    }
+}
