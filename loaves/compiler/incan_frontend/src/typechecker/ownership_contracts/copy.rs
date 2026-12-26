@@ -29,7 +29,7 @@ impl TypeChecker {
 
     /// Shared references copy their address and exclusive references transfer access. Other values use the one
     /// checked derive relation, including nominal, generic and native evidence; an unknown result is not Copy.
-    pub(super) fn input_copy_value(&self, ty: &ResolvedType) -> bool {
+    pub(in crate::typechecker) fn input_copy_value(&self, ty: &ResolvedType) -> bool {
         self.answer_type(TypeQuestion::Copies, ty, || self.derived_copy_value(ty))
     }
 

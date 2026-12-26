@@ -332,25 +332,29 @@ pub fn lower_closure(
 }
 
 /// Select how each call receives the environment's captures. A callable the closure only invokes is lent from the
-/// environment, and so is one that holds loans, because it has no clone. A partial's preset that its target only
-/// borrows is lent too, so a call copies nothing (`partial_callables::bind_defaulted_parameter`). The other captures
-/// keep their carrier, and a reusable call receives its own copy of each.
+/// environment, and so is one that holds loans, because it has no clone: the call takes a reference to the callable. A
+/// partial's preset that its target only borrows is lent too, so a call copies nothing
+/// (`partial_callables::bind_defaulted_parameter`): the call takes the collection's own shared reference, as a
+/// parameter that borrows it does. The other captures keep their carrier, and a reusable call receives its own copy of
+/// each.
 fn evaluator_captures(closure: &ClosureExpression<'_>, carriers: &[PlanType]) -> Vec<PlanType> {
     carriers
         .iter()
         .zip(closure.capture_locals)
         .map(|(carrier, &binding)| {
-            let lent = !closure.consumes_environment
-                && match carrier {
-                    PlanType::BorrowingClosure(_) => true,
-                    PlanType::Closure(_) => only_invokes_capture(closure, binding),
-                    _ => crate::partial_callables::lends_preset(closure.parameters, binding, carrier),
-                };
-            if lent {
-                PlanType::ScalarRef(vec![carrier.clone()])
-            } else {
-                carrier.clone()
+            if closure.consumes_environment {
+                return carrier.clone();
             }
+            let lent_callable = match carrier {
+                PlanType::BorrowingClosure(_) => true,
+                PlanType::Closure(_) => only_invokes_capture(closure, binding),
+                _ => false,
+            };
+            if lent_callable {
+                return PlanType::ScalarRef(vec![carrier.clone()]);
+            }
+            crate::partial_callables::lent_preset(closure.parameters, binding, carrier)
+                .unwrap_or_else(|| carrier.clone())
         })
         .collect()
 }
@@ -888,10 +892,21 @@ pub fn lower_generator_expression(
         evaluated = read_place(snapshot, true, span);
     }
     let first = source_generator(builder, evaluated, span)?;
-    // The step's environment holds each capture by value, read once now, as legacy's `move` closure takes it.
+    let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
+        return Err("unsupported Body IR generator expression body shape".into());
+    };
+    // The step's environment holds each capture by value, read once now, as legacy's `move` closure takes it; a list a
+    // later clause iterates is lent instead (`clause_sources::outer_list_loan`).
     let mut operands = Vec::with_capacity(captures.len());
     let mut capture_types = Vec::with_capacity(captures.len());
     for (capture, &binding) in captures.iter().zip(&body.capture_locals) {
+        if let Some((operand, ty)) =
+            crate::clause_sources::outer_list_loan(builder, block, capture, i64::from(binding.0), span)?
+        {
+            operands.push(operand);
+            capture_types.push(ty);
+            continue;
+        }
         let ty = captured_value_carrier(builder, capture, binding)?;
         let operand = value_operand(builder, capture, span)?;
         if !step_capture_type(&ty) {
@@ -908,9 +923,6 @@ pub fn lower_generator_expression(
     crate::static_generator_loans::bind_item(builder, item_local, &first)?;
     crate::static_generator_loans::yielded_item(builder, &target, body, item_local, &first)?;
     let item = checked_step_item(builder, item_local, &first)?;
-    let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
-        return Err("unsupported Body IR generator expression body shape".into());
-    };
     let result = place_type(&builder.locals, &target);
     let loans = crate::clause_sources::step_loans(block, &capture_types, &bindings);
     let step = GeneratorStep {
@@ -1156,7 +1168,8 @@ pub fn lower_later_clause(
 /// Identify a generated step by its checked position within the enclosing native frame.
 fn generator_step_name(builder: &Builder) -> String {
     format!(
-        "__incan_generator_step_{}{}",
+        "{}{}{}",
+        incan_mir_plan_native::plan::GENERATOR_STEP_PREFIX,
         builder.name,
         builder.helper_site_suffix()
     )
@@ -1195,7 +1208,10 @@ fn bind_step_arguments(
         let storage = &mut lifted.locals[table_position(destination)].ty;
         if *storage != *argument {
             let lent = matches!((&*storage, argument), (PlanType::List(leaf, depth), PlanType::ListRef(lent, lent_depth))
-                if leaf == lent && depth == lent_depth);
+                if leaf == lent && depth == lent_depth)
+                || crate::lent_lists::lent_list_element(argument).is_some_and(|element| {
+                    crate::lists::list_type_for_element(element).ok().as_ref() == Some(&*storage)
+                });
             if index >= capture_count
                 || !lent
                     && !matches!((&*storage, argument), (PlanType::FunctionPointer(checked), PlanType::Closure(captured)) if checked == captured)

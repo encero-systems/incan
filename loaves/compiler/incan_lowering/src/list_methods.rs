@@ -229,7 +229,8 @@ fn transfers_list_to_generator(source: &PlanType, may_move: bool) -> bool {
     may_move && matches!(source, PlanType::List(..))
 }
 
-/// Convert one checked vector loan to its native slice and construct a lazy cursor without copying the list.
+/// Construct a lazy cursor that reads one checked list loan in place, through the lent list carrier
+/// (`lent_lists`), without copying the list.
 pub fn borrowed_list_generator_call(
     builder: &mut Builder,
     reference: Operand,
@@ -238,23 +239,8 @@ pub fn borrowed_list_generator_call(
     output: &Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let element = list_element(leaf, depth);
-    let slice_reference = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
-    builder
-        .claim_declared(borrowed_list_generator_declaration(leaf, depth, span), span)?
-        .emit_result(builder, vec![slice_reference], output.clone(), span)
-}
-
-/// Use the slice borrower ABI shared by list iteration and lazy expression sources.
-fn borrowed_list_generator_declaration(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
-    let element = list_element(leaf, depth);
-    ExternalFunction {
-        path: "incan_std_primitives::iter::borrowed_list".into(),
-        type_arguments: vec![element.clone()],
-        parameters: vec![PlanType::SliceRef(vec![element])],
-        return_type: PlanType::Generator(leaf.clone(), depth - 1),
-        span: span.clone(),
-    }
+    let pointer = crate::lent_lists::lend_list(builder, reference, leaf, depth, span)?;
+    crate::lent_lists::lent_list_generator(builder, pointer, &list_element(leaf, depth), output, span)
 }
 
 /// Lower a checker-selected iterator or generator adapter, consumer, or collection terminal.

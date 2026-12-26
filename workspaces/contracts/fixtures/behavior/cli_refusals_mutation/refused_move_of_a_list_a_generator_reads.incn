@@ -1,0 +1,13 @@
+# behavior: a local list a generator reads in place, by its first source or by a later for clause, cannot be given to an owned parameter while the generator is still used
+# expect-diagnostic: INCAN-T0001
+
+def keep(items: Owned[list[int]]) -> int:
+    return len(items)
+
+
+def main() -> None:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    println(keep(inner))
+    println(g.collect())

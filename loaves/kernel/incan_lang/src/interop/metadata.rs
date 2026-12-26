@@ -40,6 +40,18 @@ pub fn rust_display_is_owned_string(display: &str) -> bool {
     matches!(base, "String" | "std::string::String" | "alloc::string::String")
 }
 
+/// The canonical paths of the Rust types a shared reference to which text satisfies as a view: Rust implements
+/// `AsRef` of each for `str`, so the text is borrowed in place and never copied.
+pub const TEXT_VIEW_REFERENTS: [&str; 3] = ["std::path::Path", "std::ffi::OsStr", "std::ffi::os_str::OsStr"];
+
+/// Return whether a Rust display names one of the [`TEXT_VIEW_REFERENTS`], by its canonical path or the bare name
+/// metadata may print for it.
+#[must_use]
+pub fn rust_display_is_text_view_referent(display: &str) -> bool {
+    let normalized = display.trim().replace(' ', "");
+    matches!(normalized.as_str(), "Path" | "OsStr") || TEXT_VIEW_REFERENTS.contains(&normalized.as_str())
+}
+
 /// Whether an item is visible across crate boundaries for ordinary `pub` Rust APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RustVisibility {

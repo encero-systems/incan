@@ -521,7 +521,8 @@ impl BodyBuilder<'_, '_> {
         })
     }
 
-    /// Snapshot written presets once before later expressions can change their source places, then install the checked
+    /// Capture written presets once, as their checked holds select, before later expressions can change their source
+    /// places, then install the checked
     /// parameter surface in its private closure scope. Source evaluation precedes synthetic capture bindings so an
     /// internal name cannot shadow a subsequent preset expression.
     fn local_partial_frame(
@@ -534,7 +535,7 @@ impl BodyBuilder<'_, '_> {
     ) -> PartialClosureFrame {
         let mut values = Vec::with_capacity(partial.args.len());
         for argument in &partial.args {
-            let (ty, value) = self.snapshot_partial_value(&argument.value, scope, out);
+            let (ty, value) = self.partial_preset_capture(&argument.value, scope, out);
             values.push((&argument.name, ty, value));
         }
         let mut frame = PartialClosureFrame {
@@ -602,6 +603,10 @@ impl BodyBuilder<'_, '_> {
                 self.owned_parameters.insert(local);
             } else if parameter.is_mut {
                 self.borrowed_parameters.insert(local);
+            } else {
+                // The partial's frame owns what it binds: its preset, or a copy of a borrowed one that the target
+                // keeps, so the forwarded call moves it at its last use instead of copying it again.
+                self.owned_parameters.insert(local);
             }
             frame.argument_locals.push(local);
             frame.previous_bindings.push((name.clone(), previous));
@@ -710,6 +715,7 @@ impl BodyBuilder<'_, '_> {
             }
         }
         let ty = self.resolve_ty(expr_span);
+        let consumes_environment = self.partial_consumes_environment(partial);
         self.push_assign_temp(
             bir::Rvalue::Closure {
                 params: frame.parameters,
@@ -717,7 +723,7 @@ impl BodyBuilder<'_, '_> {
                 body: Box::new(bir::ClosureBody {
                     native_storage: None,
                     function_item: false,
-                    consumes_environment: false,
+                    consumes_environment,
                     original_callable: None,
                     capture_locals: frame.capture_locals,
                     stmts: statements,

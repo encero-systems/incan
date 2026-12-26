@@ -1,5 +1,6 @@
-//! Ownership graph facts recorded beside the graph: how each classified value uses its storage, and which reads a
-//! guarded `match` arm repeats. Both name graph nodes, so the graph's own row restores first.
+//! Ownership graph facts recorded beside the graph: how each classified value uses its storage, which reads a
+//! guarded `match` arm repeats, and which moves a live loan of a partial, closure or reader turns into copies. Each
+//! names graph nodes or loans, so the graph's own row restores first.
 
 use super::input_flow::{self, Reader};
 use super::types::{read_type, type_fields};
@@ -27,6 +28,18 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Rows) -
             reads.extend([node.to_string(), input_flow::anchor(positions, *span)?]);
         }
         fields.push(reads);
+    }
+    if !graph.copyable_moves.is_empty() {
+        let mut moves = row("transfer-copies")?;
+        moves.push(graph.copyable_moves.len().to_string());
+        moves.extend(graph.copyable_moves.iter().map(usize::to_string));
+        fields.push(moves);
+    }
+    if !graph.copy_holder_loans.is_empty() {
+        let mut holders = row("transfer-holders")?;
+        holders.push(graph.copy_holder_loans.len().to_string());
+        holders.extend(graph.copy_holder_loans.iter().map(|loan| loan.0.to_string()));
+        fields.push(holders);
     }
     if !graph.value_uses.is_empty() {
         let mut uses = row("value-uses")?;
@@ -99,6 +112,44 @@ pub(super) fn restore_pattern_reads(reader: &mut Reader<'_>, graph: &mut Graph) 
         let read = graph.nodes.get(node);
         if !read.is_some_and(|read| matches!(read.event, Event::Access { .. }))
             || graph.pattern_reads.insert(node, span).is_some()
+        {
+            return Err(NodeBindingError::MissingNode);
+        }
+    }
+    Ok(())
+}
+
+/// Give the graph back the moves of plain values that a live loan of the value turns into copies, each a move
+/// access node.
+pub(super) fn restore_copyable_moves(reader: &mut Reader<'_>, graph: &mut Graph) -> Result<(), NodeBindingError> {
+    for _ in 0..reader.count()? {
+        let node = reader.number()?;
+        let moved = graph.nodes.get(node);
+        if !moved.is_some_and(|moved| {
+            matches!(
+                moved.event,
+                Event::Access {
+                    access: crate::typechecker::ownership_contracts::flow::Access::Move,
+                    through: None,
+                    ..
+                }
+            )
+        }) || !graph.copyable_moves.insert(node)
+        {
+            return Err(NodeBindingError::MissingNode);
+        }
+    }
+    Ok(())
+}
+
+/// Give the graph back the loans a partial, a closure or a lazy reader holds without a written contract.
+pub(super) fn restore_copy_holder_loans(reader: &mut Reader<'_>, graph: &mut Graph) -> Result<(), NodeBindingError> {
+    for _ in 0..reader.count()? {
+        let loan = reader.number()?;
+        if loan >= graph.loans.len()
+            || !graph
+                .copy_holder_loans
+                .insert(crate::typechecker::ownership_contracts::flow::LoanId(loan))
         {
             return Err(NodeBindingError::MissingNode);
         }

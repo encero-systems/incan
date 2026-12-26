@@ -518,15 +518,10 @@ def narrow_preset() -> i16:
     return call()
 "#;
     super::borrowed_plans::lowered(source)?;
-    // A partial has no preset layout for a borrowed input; the checker names the closure form above instead.
-    let refused = super::borrowed_plans::lowered(
+    // A Copy preset of a borrowed input is copied when the partial is built, as the direct call reads a copy (RFC 154).
+    super::borrowed_plans::lowered(
         "def read_borrowed(value: Borrowed[int]) -> int:\n    return int(value)\n\ndef loan_preset(value: Borrowed[int]) -> int:\n    call = partial read_borrowed(value=value)\n    return call()\n",
-    );
-    let message = format!("{:?}", refused.err().ok_or("a borrowed preset was admitted")?);
-    assert!(
-        message.contains("cannot preset the borrowed parameter `value`") && message.contains("INCAN-T0123"),
-        "{message}"
-    );
+    )?;
     Ok(())
 }
 
@@ -588,6 +583,27 @@ fn a_keyword_default_bound_takes_a_supplied_keyword() -> Result<(), Box<dyn std:
     super::borrowed_plans::lowered(
         "def supplied[F with Callable[(text: str, /, *, limit: int = ...) -> str]](mut renderer: F) -> str:\n    return renderer(\"hello\", limit=3)\n\ndef lent[F with Callable[(text: str, /, *, limit: int = ...) -> str]](renderer: F) -> str:\n    return renderer(\"hello\", limit=2)\n\ndef cut(text: str, /, *, limit: int = 4) -> str:\n    return text[:limit]\n\ndef main() -> None:\n    assert supplied(cut) == \"hel\"\n    assert lent(cut) == \"he\"\n",
     )?;
+    Ok(())
+}
+
+/// A generic body that omits a defaulted argument of its callable runs the omitted default of the item it was given:
+/// each named item, given directly or forwarded through another generic, closes its own instance, which calls the item.
+#[test]
+fn an_omitting_generic_call_takes_the_given_items_default() -> Result<(), Box<dyn std::error::Error>> {
+    let plan = super::borrowed_plans::lowered(concat!(
+        "def first(value: int = 3) -> int:\n    return value\n\n",
+        "def second(value: int = 4) -> int:\n    return value\n\n",
+        "def omitted[F with Callable[(value: int = ...) -> int]](mut callback: F) -> int:\n    return callback()\n\n",
+        "def forwarded[F with Callable[(value: int = ...) -> int]](mut callback: F) -> int:\n",
+        "    return omitted(callback)\n\n",
+        "def main() -> None:\n    assert omitted(first) == 3\n    assert forwarded(second) == 4\n",
+    ))?;
+    let instances = plan
+        .functions
+        .iter()
+        .filter(|function| function.name.starts_with("omitted") && function.name.contains("__callable_defaults_"))
+        .count();
+    assert_eq!(instances, 2, "one specialized instance per given item");
     Ok(())
 }
 

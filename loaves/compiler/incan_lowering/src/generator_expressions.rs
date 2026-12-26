@@ -199,6 +199,9 @@ fn item_family(item: &PlanType) -> Result<&'static str, String> {
 /// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused. A shared
 /// loan crosses as a Copy reference: the checker admits one only from a static whose reader it proved local.
 pub fn step_capture_type(ty: &PlanType) -> bool {
+    if crate::lent_lists::lent_list_element(ty).is_some() {
+        return true;
+    }
     (!borrowed_capture(ty) || reference_capture(ty))
         && !matches!(ty, PlanType::NativeClosure(..) | PlanType::BorrowingClosure(_))
         && (closure_capture_type(ty, false) || matches!(ty, PlanType::Decimal | PlanType::ZipIterator(..)))

@@ -1,0 +1,19 @@
+# behavior: an Owned parameter is a written contract the compiler does not repair with a copy, so passing a model to it while a partial that borrows the model may still be called is refused
+# expect-diagnostic: INCAN-T0126
+
+model User:
+    names: list[str]
+
+    def label(self, width: int, pad: int) -> int:
+        return len(self.names) + width + pad
+
+
+def keep(user: Owned[User]) -> None:
+    println(user.names)
+
+
+def main() -> None:
+    user = User(names=["first", "second"])
+    call = partial user.label(pad=0)
+    keep(user)
+    println(call(width=1))

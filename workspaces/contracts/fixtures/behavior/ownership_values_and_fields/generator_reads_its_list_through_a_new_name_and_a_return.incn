@@ -1,0 +1,39 @@
+# behavior: a local list a generator reads in place stays readable when the list is bound to another name while the generator is used, and a function may return the list after the generator's last use or on a path where the generator is not used again
+# expect-stdout:
+#   [11, 12, 21, 22]
+#   2
+#   [11, 12, 21, 22]
+#   [1, 2]
+#   [11, 12, 21, 22]
+#   [0]
+
+def returned_after_last_use() -> list[int]:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    println(g.collect())
+    return inner
+
+
+def returned_on_another_path(early: bool) -> list[int]:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    if early:
+        return inner
+    println(g.collect())
+    return [0]
+
+
+def main() -> None:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    taken = inner
+    mut junk: list[str] = []
+    for i in range(50):
+        junk.append(f"junk-{i}-overwriting-any-freed-buffer")
+    println(g.collect())
+    println(len(taken))
+    println(returned_after_last_use())
+    println(returned_on_another_path(False))

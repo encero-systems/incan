@@ -566,12 +566,10 @@ fn validate_declarations(
             });
         }
         site.push(arguments);
-        if external
-            .parameters
-            .iter()
-            .any(|ty| !external_signature_type(&scalar(ty)))
-            || (!matches!(external.return_type, PlanType::Never)
-                && !external_signature_type(&scalar(&external.return_type)))
+        if external.parameters.iter().any(|ty| {
+            !external_signature_type(&scalar(ty)) && !signature_types::lent_list_input(&external.path, &scalar(ty))
+        }) || (!matches!(external.return_type, PlanType::Never)
+            && !external_signature_type(&scalar(&external.return_type)))
         {
             return Err(PlanError::Invalid {
                 function: external.path.clone(),
@@ -716,3 +714,7 @@ mod slice_inputs_tests;
 #[cfg(test)]
 #[path = "validation/owned_inputs_tests.rs"]
 mod owned_inputs_tests;
+
+#[cfg(test)]
+#[path = "validation/hashed_keys_tests.rs"]
+mod hashed_keys_tests;

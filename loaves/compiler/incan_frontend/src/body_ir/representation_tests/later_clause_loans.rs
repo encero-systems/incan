@@ -56,6 +56,49 @@ fn a_later_clause_borrows_its_list_as_a_list_reference() -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// A later clause over a list of the enclosing frame that the frame uses again after building the generator.
+const FRAME_LIST: &str = r#"
+def later() -> list[int]:
+    outer = [10, 20]
+    inner = [1, 2]
+    sums = (x + y for x in outer for y in inner)
+    total = sums.collect()
+    println(len(inner))
+    return total
+"#;
+
+/// The step's environment holds the frame's list as the lent list carrier, the address of its elements: a copyable
+/// value with no lifetime of its own, where a reference to the frame's list could not live in the erased generator.
+/// No step takes a reference to a list, and no step copies the list.
+#[test]
+fn a_later_clause_over_a_frame_list_holds_the_lent_list_carrier() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_mir_plan_native::PlanType;
+    let plan = super::borrowed_plans::lowered(FRAME_LIST)?;
+    let steps: Vec<_> = plan
+        .functions
+        .iter()
+        .filter(|frame| frame.name.contains("generator_step") && frame.name.contains("later"))
+        .collect();
+    let parameters: Vec<_> = steps
+        .iter()
+        .flat_map(|frame| frame.parameters.iter())
+        .map(|p| &p.ty)
+        .collect();
+    let carriers = parameters
+        .iter()
+        .filter(|ty| {
+            matches!(ty, PlanType::RawPointer(false, pointee)
+                if matches!(pointee.as_slice(), [PlanType::NativeSlice(elements)] if elements == &[PlanType::Int]))
+        })
+        .count();
+    let lists = parameters
+        .iter()
+        .filter(|ty| matches!(ty, PlanType::List(..) | PlanType::ListRef(..) | PlanType::ScalarRef(_)))
+        .count();
+    assert!(carriers >= 2 && lists == 0, "{parameters:?}");
+    Ok(())
+}
+
 /// A later clause over a local that lends an entry of a dictionary, and so has no storage of its own.
 const LENT_ENTRY: &str = r#"
 def total(groups: dict[str, set[int]]) -> int:

@@ -103,7 +103,7 @@ impl TypeChecker {
             })
             .map(|(argument, _)| argument.span);
         let Some(span) = borrowed else {
-            return false;
+            return self.refuse_task_taking_a_lazy_reader(callee, name, &params, args);
         };
         self.errors.push(
             CompileError::type_error(
@@ -116,6 +116,44 @@ impl TypeChecker {
                 "`{callee}` runs its task after the call returns, so the task needs owned inputs"
             ))
             .with_hint("Pass an owned value (`Owned[T]` or a clone) to the async function, or await it instead"),
+        );
+        true
+    }
+
+    /// Refuse a task whose async call takes a generator or iterator, and report whether it was refused. Such a value
+    /// may read a list of the caller in place, and the task runs after the call returns, when that list may be
+    /// gone; the values it would produce are handed over instead, collected.
+    fn refuse_task_taking_a_lazy_reader(
+        &mut self,
+        callee: &str,
+        function: &str,
+        params: &[CallableParam],
+        args: &[CallArg],
+    ) -> bool {
+        let lazy = Self::arguments_with_parameters(params, args)
+            .into_iter()
+            .map(|(argument, _)| argument)
+            .find(|argument| self.type_info.expr_type(argument.span).is_some_and(lazy_reader_type));
+        let Some(argument) = lazy else {
+            return false;
+        };
+        let written = match &argument.node {
+            Expr::Ident(name) => format!("`{name}`"),
+            _ => "this generator".to_owned(),
+        };
+        let collected = match &argument.node {
+            Expr::Ident(name) => format!("`{name}.collect()`"),
+            _ => "its collected values".to_owned(),
+        };
+        self.errors.push(
+            CompileError::type_error(
+                format!("The task passed to `{callee}` cannot take {written}: it may read storage that ends before the task runs"),
+                argument.span,
+            )
+            .with_stable_code("INCAN-T0123")
+            .with_primary_label(format!("`{function}` takes a generator, which reads its source as the task runs"))
+            .with_note(format!("`{callee}` runs its task after the call returns, so the task needs owned inputs"))
+            .with_hint(format!("Pass {collected} as a list, or await `{function}` instead of starting a task")),
         );
         true
     }
@@ -157,4 +195,12 @@ impl TypeChecker {
             _ => None,
         }
     }
+}
+
+/// Whether a type is a generator or an iterator, a value that reads its source when it is polled.
+fn lazy_reader_type(ty: &ResolvedType) -> bool {
+    matches!(ty, ResolvedType::Generic(name, _)
+        if incan_lang::lang::types::collections::from_str(name)
+            == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator)
+            || incan_lang::lang::traits::from_qualified_str(name) == Some(incan_lang::lang::traits::TraitId::Iterator))
 }

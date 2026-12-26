@@ -1,0 +1,27 @@
+# behavior: a generator built at a local list's last use takes the list, by its first source or by a later for clause, so it can be returned and read after the function ends
+# expect-stdout:
+#   2
+#   ["first", "second"]
+#   [11, 12, 21, 22]
+
+def first_source() -> Generator[str]:
+    inner = ["first", "second"]
+    println(len(inner))
+    g = (y for y in inner)
+    return g
+
+
+def later_clause() -> Generator[int]:
+    outer = [10, 20]
+    inner = [1, 2]
+    g = (x + y for x in outer for y in inner)
+    return g
+
+
+def main() -> None:
+    g = first_source()
+    mut junk: list[str] = []
+    for i in range(50):
+        junk.append(f"junk-{i}-overwriting-any-freed-buffer")
+    println(g.collect())
+    println(later_clause().collect())

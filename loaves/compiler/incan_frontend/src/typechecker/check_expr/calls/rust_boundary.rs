@@ -142,6 +142,7 @@ impl TypeChecker {
                 arg_ty,
                 false,
                 instantiated.as_ref(),
+                param.name.as_deref(),
             );
         }
 

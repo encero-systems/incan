@@ -806,6 +806,9 @@ pub fn callable_view_value(
     if exclusive && matches!(&source, PlanType::Closure(held) if held == signature) {
         return unsize_callable(builder, value, source, target, span);
     }
+    if !exclusive && let Some(lent) = lent_closure(&value, &source, signature) {
+        return cloned_closure(builder, lent, signature, span);
+    }
     let (value, source) = if matches!(&source, PlanType::FunctionItem(_, inputs) if inputs != signature) {
         let value = crate::slice_inputs::vector_input_item(
             builder,
@@ -863,6 +866,24 @@ pub fn callable_view_value(
     let (signature, exclusive) = pointer_conversion.unwrap_or((signature, exclusive));
     let boxed = pointer_callable_owner(builder, pointer, signature, exclusive, span)?;
     Ok(read_place(boxed, true, span))
+}
+
+/// The Closure a whole local lends, such as a map value a Rust `Entry` lends, read through the loan. An owned use of
+/// it takes a clone of its environment, as the checker admits for a Callable that keeps its state when called.
+fn lent_closure(value: &Operand, source: &PlanType, signature: &[PlanType]) -> Option<Place> {
+    let PlanType::ScalarRef(referent) = source else {
+        return None;
+    };
+    let [closure @ PlanType::Closure(held)] = referent.as_slice() else {
+        return None;
+    };
+    let (OperandKind::Copy(loan) | OperandKind::Move(loan)) = &value.kind else {
+        return None;
+    };
+    (held == signature && loan.projection == Projection::Whole).then(|| Place {
+        projection: Projection::Deref(closure.clone()),
+        ..loan.clone()
+    })
 }
 
 /// Keep the same environment layout family when the checked destination changes its invocation access.

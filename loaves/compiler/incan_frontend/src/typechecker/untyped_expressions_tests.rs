@@ -184,3 +184,34 @@ fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn
     assert_eq!(Some(error.span.start), source.find("match True"));
     Ok(())
 }
+
+/// An `Ok(None)` arm beside an arm that gives a `Result[None, str]` makes a `Result[None, str]` match in either
+/// source order, and its `None` is the unit value.
+#[test]
+fn an_open_none_arm_takes_the_unit_side_of_its_peer() -> Result<(), Box<dyn std::error::Error>> {
+    for (first, second) in [("admit(flag)", "Ok(None)"), ("Ok(None)", "admit(flag)")] {
+        let source = format!(
+            "def admit(flag: bool) -> Result[None, str]:\n    return Ok(None)\n\n\ndef finish(flag: bool) -> Result[None, str]:\n    admission = match flag and flag:\n        true => {first}\n        false => {second}\n    return admission\n"
+        );
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source.find("match flag").ok_or("missing match")?;
+        let matched = checker
+            .type_info
+            .expressions
+            .expr_types
+            .iter()
+            .find_map(|(span, ty)| (span.start == start).then_some(ty))
+            .ok_or("the match has no type")?;
+        assert_eq!(matched.result_ok_type(), Some(&ResolvedType::Unit), "{matched:?}");
+        let absent = constructors::as_str(ConstructorId::None);
+        let none = source.rfind(&format!("Ok({absent})")).ok_or("missing Ok(None)")? + "Ok(".len();
+        assert_eq!(
+            checker.body_ir_checked_value_type(Span::new(none, none + absent.len())),
+            Some(&ResolvedType::Unit)
+        );
+    }
+    Ok(())
+}

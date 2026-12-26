@@ -386,7 +386,10 @@ pub(super) fn conflict(graph: &Graph, conflict: &Conflict) -> Option<CompileErro
                 )
             })
         }
-        ConflictKind::Permission | ConflictKind::UnavailableLoan(_) | ConflictKind::Outlives(_) => None,
+        ConflictKind::Permission
+        | ConflictKind::UnavailableLoan(_)
+        | ConflictKind::Outlives(_)
+        | ConflictKind::Escapes(..) => None,
     }
 }
 

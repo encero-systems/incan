@@ -124,10 +124,11 @@ _ => return None\n",
     )
 }
 
-/// In a trailing match with value arms, an arm block whose every path leaves takes no part, and a value arm of
-/// another type is still refused.
+/// In a trailing match with value arms, an arm block whose every path leaves takes no part, an inline `=> return x`
+/// arm included, and a value arm of another type is still refused.
 #[test]
 fn a_leaving_arm_block_beside_value_arms_takes_no_part() -> Result<(), Box<dyn std::error::Error>> {
+    assert_accepted("def pick(n: int) -> int:\n    match n:\n        1 => 10\n        _ => return 0\n")?;
     assert_accepted(
         "def pick(n: int, low: bool) -> int:\n    match n:\n        1 => 10\n        _ =>\n            match low:\n                \
 true => return 0\n                false => return 1\n",
