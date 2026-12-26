@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 const ROLE: &str = "INCAN_TEST_SURVIVAL_ROLE";
 /// The console event a starter sends to its own console, as `GenerateConsoleCtrlEvent` numbers it.
 const EVENT: &str = "INCAN_TEST_SURVIVAL_EVENT";
+/// What a child prints once it runs.
+const RUNNING: &str = "the child runs";
 /// How long a child of these tests lives when nothing ends it.
 const LIFE: Duration = Duration::from_secs(12);
 /// `CREATE_NO_WINDOW`: a console of its own that is not shown.
@@ -41,6 +43,22 @@ fn copy(role: &str) -> std::io::Result<Command> {
     Ok(command)
 }
 
+/// Start a child with `spawn` and return what that returns once the child runs. Windows sends an interrupt only to the
+/// processes that have joined the console, which a new one does while it loads, so an interrupt sent before that misses
+/// it.
+fn running_child<Group>(
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<(Child, Group)>,
+) -> Result<(Child, Group), Box<dyn std::error::Error>> {
+    let (mut child, group) = spawn(copy("child")?.stdout(Stdio::piped()))?;
+    let output = child.stdout.take().ok_or("the child has no output")?;
+    for line in BufReader::new(output).lines() {
+        if line?.ends_with(RUNNING) {
+            return Ok((child, group));
+        }
+    }
+    Err("the child ended before it ran".into())
+}
+
 /// The child. A run without a role does nothing.
 ///
 /// A starter starts a service, a group, and a group that ends with its owner, prints their three process ids, and
@@ -48,7 +66,10 @@ fn copy(role: &str) -> std::io::Result<Command> {
 #[test]
 fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::var(ROLE).as_deref() {
-        Ok("child") => std::thread::sleep(LIFE),
+        Ok("child") => {
+            println!("\n{RUNNING}");
+            std::thread::sleep(LIFE);
+        }
         Ok("starter") => {
             // Whoever ran the tests may ignore Ctrl+C, and a process inherits that.
             // SAFETY: the call changes one attribute of this process.
@@ -56,8 +77,8 @@ fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(std::io::Error::last_os_error().into());
             }
             let service = spawn_detached(&mut copy("child")?, None)?;
-            let (grouped, _group) = ProcessGroup::spawn(&mut copy("child")?)?;
-            let (owned, owner) = ProcessGroup::spawn(&mut copy("child")?)?;
+            let (grouped, _group) = running_child(ProcessGroup::spawn)?;
+            let (owned, owner) = running_child(ProcessGroup::spawn)?;
             owner.end_with_owner()?;
             println!("\nstarted {} {} {}", service.id(), grouped.id(), owned.id());
             if let Ok(event) = std::env::var(EVENT) {
