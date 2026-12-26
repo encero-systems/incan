@@ -73,7 +73,8 @@ Each refusal must identify the manifest, explain what is wrong, and give the rem
 3. Any additional key beside `workspace = true` in an inherited version must be refused at the member manifest; remove the extra key or use a literal version. Inheritance takes the whole version.
 4. Any key other than `version` in `[workspace.project]` must be refused at the root manifest, naming the key; keep that field in the member's `[project]` instead.
 5. An invalid root version must be refused at the root manifest once, rather than once per inheriting member; write a quoted SemVer version.
-6. `[workspace.project]` without a workspace declaration must be refused at that manifest; declare a workspace or put a project-local version in `[project]`.
+
+`[workspace.project]` declares its manifest a workspace root whether or not a `[workspace]` table is also written, because a dotted table declares its parent table. It is never refused for lacking one. It enrolls no project: membership follows RFC 077, and refusal 1 applies to a project outside it.
 
 ### Version commands
 
