@@ -424,4 +424,82 @@ mod tests {
         }
         Ok(())
     }
+
+    /// An overlay session whose child is `line`, run by the Windows command processor.
+    #[cfg(windows)]
+    fn session(line: &str) -> Result<super::OverlayTransport, Box<dyn std::error::Error>> {
+        use std::process::{Command, Stdio};
+
+        let session = super::OverlayTransport::default();
+        {
+            let mut process = session.process.lock().map_err(|_| "the process is poisoned")?;
+            let mut command = Command::new("cmd");
+            command.args(["/d", "/c", line]).stdin(Stdio::piped());
+            command.stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut child = process.spawn(&mut command)?;
+            let worker = super::PipeWorker::start(&mut child)?;
+            process.child = Some(child);
+            session.slot.lock().map_err(|_| "the slot is poisoned")?.worker = Some(worker);
+        }
+        Ok(session)
+    }
+
+    /// Closing the session interrupts a request that the child never answers, also when a process the child started
+    /// holds the answer pipe, and no new child is started for the request.
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_session_interrupts_a_pending_request() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, Instant};
+
+        let session = session("ping -n 60 127.0.0.1 >nul & rem")?;
+        std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+            let request = scope.spawn(|| session.transaction()?.answer("debug", "{}".to_owned()));
+            let until = Instant::now() + Duration::from_secs(10);
+            while !session.slot.lock().map_err(|_| "the slot is poisoned")?.busy && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            session.shutdown()?;
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the request kept the session open"
+            );
+            assert_eq!(
+                request.join().map_err(|_| "the request panicked")?,
+                Err("the editor overlay session is closed".to_owned())
+            );
+            Ok(())
+        })?;
+        assert!(
+            session
+                .process
+                .lock()
+                .map_err(|_| "the process is poisoned")?
+                .child
+                .is_none()
+        );
+        assert!(session.transaction().is_err());
+        Ok(())
+    }
+
+    /// An idle child is given the end of its requests and ends by itself: what it does last still happens.
+    #[cfg(windows)]
+    #[test]
+    fn an_idle_child_ends_by_itself_when_the_session_closes() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempfile::tempdir()?;
+        let last = folder.path().join("last");
+        let session = session(&format!("sort >nul & echo done>{}", last.display()))?;
+        session.shutdown()?;
+        assert_eq!(std::fs::read_to_string(&last)?.trim(), "done");
+        assert!(
+            session
+                .process
+                .lock()
+                .map_err(|_| "the process is poisoned")?
+                .child
+                .is_none()
+        );
+        Ok(())
+    }
 }
