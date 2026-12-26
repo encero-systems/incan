@@ -15,6 +15,7 @@ use incan_frontend::diagnostics::{self, DiagnosticPhase, StableDiagnostic};
 use incan_frontend::editor_document::EditorDocument;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
+use incan_loaf_names::{is_unaddressable, physical, portable};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure};
@@ -66,7 +67,7 @@ impl CheckedBodies {
             return;
         };
         let mut bodies = ModuleBodies {
-            module: relative.to_string_lossy().into_owned(),
+            module: portable(relative),
             ..ModuleBodies::default()
         };
         for declaration in &module.ast.declarations {
@@ -253,7 +254,11 @@ fn check_report_observed(
         return Ok(import_failure(error));
     }
     // Module paths are physical; the root is compared as given and resolved, as checked-body publication does.
-    let resolved_root = unit.project_root.canonicalize().ok();
+    let resolved_root = match physical(&unit.project_root) {
+        Ok(root) => Some(root),
+        Err(error) if is_unaddressable(&error) => return Ok(import_failure(CliError::failure(error.to_string()))),
+        Err(_) => None,
+    };
     let mut roots = vec![unit.project_root.as_path()];
     roots.extend(resolved_root.as_deref());
     let mut bodies = CheckedBodies::default();

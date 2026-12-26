@@ -43,6 +43,7 @@ from record_pages import PAGE_ROWS, PageLane, encode_pages, read_page_envelope, 
 from semantic_text import positioned_source
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.capacity import anonymous_clock, followed_status, item_replacement_scratch
+from pub::incan_platform.store.backing import file_id_text
 from jec import begin, record
 from trace_adapter import reason, relay as relay_observations
 from error_text import encoding_result
@@ -101,6 +102,8 @@ pub model FileMetadata:
 
     pub device: int
     pub inode: int
+    # The high half of a 128-bit Windows file id; 0 on every other host and file system.
+    pub inode_high: int = 0
     pub size: int
     # The file type and permission bits.
     pub mode: int
@@ -114,10 +117,14 @@ pub model FileMetadata:
         """The metadata as one comparable text, as ledgers and stamps record it."""
         modified = f"{self.modified_ns // NANOSECONDS}.{self.modified_ns % NANOSECONDS}"
         changed = f"{self.changed_ns // NANOSECONDS}.{self.changed_ns % NANOSECONDS}"
-        local = f"{self.device}:{self.inode}:{self.size}:{self.mode}:{modified}:{changed}"
+        local = f"{self.device}:{self.file_id()}:{self.size}:{self.mode}:{modified}:{changed}"
         if self.volume != "":
             return f"{self.volume}:{local}"
         return local
+
+    pub def file_id(self) -> str:
+        """The whole file id as every stamp and key spells it: the id, or `{id}+{high}` where it has a high half."""
+        return file_id_text(self.inode, self.inode_high)
 
     pub def filesystem(self) -> str:
         """The identity used to compare clock witnesses, following links to their actual volume."""
@@ -135,6 +142,7 @@ pub model FileMetadata:
             self.volume != "darwin/unverified"
             and self.filesystem() == other.filesystem()
             and self.inode == other.inode
+            and self.inode_high == other.inode_high
         )
 
     pub def newest_second(self) -> int:
@@ -371,7 +379,7 @@ pub model Observation:
     pub def physical_key(self) -> str:
         """Name the object a native grant binds, reusing an admitted identity for a frozen path."""
         if let Some(info) = self.metadata:
-            return f"{info.device}:{info.inode}"
+            return f"{info.device}:{info.file_id()}"
         return self.stamp
 
     pub def retained(self, mut clock: BorrowedMut[ObservationClock]) -> str:
@@ -1034,9 +1042,10 @@ pub def query_status(path: Path, required: bool = false) -> Result[Option[FileMe
     record(Operation.FileStat, path.0, clock)
     if let Some(found) = result?:
         stamp, volume = found
-        device, inode, size, mode, modified, changed = stamp
+        device, inode, inode_high, size, mode, modified, changed = stamp
         return Ok(Some(FileMetadata(
-            device=device, inode=inode, size=size, mode=mode, modified_ns=modified, changed_ns=changed, volume=volume,
+            device=device, inode=inode, inode_high=inode_high, size=size, mode=mode, modified_ns=modified,
+            changed_ns=changed, volume=volume,
         )))
     return Ok(None)
 

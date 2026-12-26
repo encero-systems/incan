@@ -4,13 +4,12 @@
 //! identity proofs. They do not protect against forged records or filesystem metadata. Parsing and semantic validation
 //! still consume the current bytes; missing, corrupt or unwritable records take the full hashing path.
 
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use internal_models_native::FileStatus;
 use internal_models_native::manifest_cache::{
     encode_source_witness, lock_manifest_cache, manifest_cache_directory, source_witness,
 };
@@ -27,7 +26,7 @@ pub(super) fn compiler_generation() -> Option<&'static (PathBuf, Generation)> {
     COMPILER
         .get_or_init(|| {
             let path = std::env::current_exe().ok()?.canonicalize().ok()?;
-            let state = generation(&fs::metadata(&path).ok()?)?;
+            let state = path_generation(&path).ok()??;
             Some((path, state))
         })
         .as_ref()
@@ -38,6 +37,8 @@ pub(super) fn compiler_generation() -> Option<&'static (PathBuf, Generation)> {
 pub(super) struct Generation {
     device: u64,
     inode: u64,
+    /// The high half of a 128-bit Windows file id; 0 on every other host.
+    inode_high: u64,
     size: u64,
     mode: u32,
     modified: i64,
@@ -53,6 +54,10 @@ impl Generation {
         hash.update(b"incan.loaf-manifest-generation/2");
         hash.update(self.device.to_le_bytes());
         hash.update(self.inode.to_le_bytes());
+        // Only a Windows id with a high half adds bytes, so every other guard keeps its value.
+        if self.inode_high != 0 {
+            hash.update(self.inode_high.to_le_bytes());
+        }
         hash.update(self.size.to_le_bytes());
         hash.update(self.mode.to_le_bytes());
         hash.update(self.modified.to_le_bytes());
@@ -78,7 +83,7 @@ pub(super) fn read_bytes(path: &Path) -> io::Result<(Vec<u8>, String)> {
     // ---- Current bytes and their file generation ----
     let canonical = fs::canonicalize(path)?;
     let mut file = File::open(&canonical)?;
-    let before = generation(&file.metadata()?);
+    let before = file_generation(&file)?;
     let key = format!("{:x}", Sha256::digest(canonical.as_os_str().as_encoded_bytes()));
     let cache = cache_path(&key);
     let retained = before.and_then(|state| cache.as_deref().and_then(|path| retained_digest(path, &key, state)));
@@ -88,7 +93,7 @@ pub(super) fn read_bytes(path: &Path) -> io::Result<(Vec<u8>, String)> {
 
     // ---- Stable descriptor and path ----
     if let Some(state) = before
-        && (generation(&file.metadata()?) != Some(state) || generation(&fs::metadata(path)?) != Some(state))
+        && (file_generation(&file)? != Some(state) || path_generation(path)? != Some(state))
     {
         return Err(io::Error::other("the manifest changed while its bytes were read"));
     }
@@ -104,28 +109,33 @@ pub(super) fn read_bytes(path: &Path) -> io::Result<(Vec<u8>, String)> {
     Ok((content, digest))
 }
 
-/// Observe the same Unix file-generation fields used by the toolchain's identity proofs.
-#[cfg(unix)]
-pub(super) fn generation(metadata: &Metadata) -> Option<Generation> {
-    if !metadata.is_file() {
+/// The generation of a regular file from one status observation: the file-generation fields the toolchain's identity
+/// proofs use, on every host. Anything but a regular file has none, so its bytes are always hashed.
+pub(super) fn generation(status: FileStatus) -> Option<Generation> {
+    if !status.regular {
         return None;
     }
     Some(Generation {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        size: metadata.len(),
-        mode: metadata.mode(),
-        modified: metadata.mtime(),
-        modified_ns: metadata.mtime_nsec(),
-        changed: metadata.ctime(),
-        changed_ns: metadata.ctime_nsec(),
+        device: status.volume.cast_unsigned(),
+        inode: status.file_id.cast_unsigned(),
+        inode_high: status.file_id_high.cast_unsigned(),
+        size: status.size.cast_unsigned(),
+        mode: u32::try_from(status.mode).ok()?,
+        modified: status.modified_seconds,
+        modified_ns: status.modified_nanos,
+        changed: status.changed_seconds,
+        changed_ns: status.changed_nanos,
     })
 }
 
-/// Platforms without these generation guards keep the original content-hashing behavior.
-#[cfg(not(unix))]
-pub(super) fn generation(_metadata: &Metadata) -> Option<Generation> {
-    None
+/// The generation of the object a path names, following links.
+pub(super) fn path_generation(path: &Path) -> io::Result<Option<Generation>> {
+    Ok(generation(FileStatus::of_path(path, true)?))
+}
+
+/// The generation of the file an open handle refers to.
+fn file_generation(file: &File) -> io::Result<Option<Generation>> {
+    Ok(generation(FileStatus::of_file(file)?))
 }
 
 #[cfg(test)]

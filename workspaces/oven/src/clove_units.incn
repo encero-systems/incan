@@ -31,6 +31,7 @@ from source_security import validate_native_project
 from preparation_evidence import PreparationCause, PreparationEvidence, record_preparation_refusal
 from rust_activation import TargetConfiguration, target_matches
 from target_selection import build_host
+from pub::incan_platform.path_components import path_below, portable_path_problem
 
 pub const C_COMPILER_OVERRIDE: str = "INCAN_C_COMPILER"
 const CLOVE_DOMAIN: str = "incan.clove-unit/1"
@@ -274,6 +275,10 @@ pub def expanded(name: str, root: str, pattern: str) -> Result[list[str], str]:
                 matched.append(f"{directory}/{path.name()}")
     if len(matched) == 0:
         return Err(f"Clove `{name}`: `{pattern}` matches no source file")
+    # A pattern admits wildcards; each file it names is a path and passes the path rules before it is compiled.
+    for file in matched:
+        if let Some(problem) = portable_path_problem(file):
+            return Err(f"Clove `{name}`: `{pattern}` matches `{file}`, which {problem}")
     return Ok(sorted(matched))
 
 
@@ -468,7 +473,7 @@ def compiled_archive(
             resolved_path = located.resolve().map_err((error) => f"{located.0}: {error.message()}")?.0
             if within_any(resolved_path, compiler.platform_roots):
                 continue
-            if not resolved_path.startswith(canonical_root + "/"):
+            if not path_below(resolved_path, canonical_root):
                 return Err(
                     f"Clove `{name}`: compiling `{source.path}` read `{resolved_path}`, which is outside the Loaf root and its declared include roots",
                 )

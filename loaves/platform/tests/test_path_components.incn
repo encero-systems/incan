@@ -1,0 +1,88 @@
+"""One relative path every host reads one way, and component-wise containment of host paths."""
+
+from rust::std::env::consts import OS
+from loaf.path_components import (
+    has_unnamed_component,
+    path_below,
+    path_within,
+    portable_path_problem,
+    portable_pattern_problem,
+    starts_with_entry,
+)
+
+
+pub def test_a_portable_relative_path_refuses_every_spelling_a_host_reads_another_way() -> Result[None, str]:
+    """
+    1. Roots, drives, streams and separators other than `/`: `C:\\x` and `C:x` replace the base on Windows, `\\x`
+       keeps only its drive, and `..\\x` and `a\\..\\..\\x` step out of it.
+    2. Components that name no entry, and those Windows changes or reserves: `x.` creates `x`, `NUL` is a device.
+    3. The answer is the same on every host, so the strings above are refused here too.
+    """
+    for path in ["C:\\x", "C:x", "D:x", "\\x", "..\\x", "a\\..\\..\\x", "sysroot\\x", "bin\\incan", "file:stream"]:
+        assert portable_path_problem(path).is_some(), path
+    for path in ["", "/x", "a//b", "a/./b", "./a", "a/", "..", "a/../b", "x.", "a/x./b", "x ", "a/b "]:
+        assert portable_path_problem(path).is_some(), path
+    for path in ["NUL", "nul", "con.txt", "a/Com1", "LPT9.log", "aux .c", "com¹", "CONIN$"]:
+        assert portable_path_problem(path).is_some(), path
+    for path in ["a<b", "a>b", "a/\"b", "a|b", "a?b", "a*b", "a\tb", "a\nb", "a\x01b", "a\x1fb"]:
+        assert portable_path_problem(path).is_some(), path
+    for path in ["a", "bin/incan-link-67ac", "lib/x.rlib", ".admitted2", "console", "nul_x", "a.b/c.d", "com10"]:
+        assert portable_path_problem(path).is_none(), path
+    return Ok(None)
+
+
+pub def test_a_reserved_entry_is_found_in_any_case_and_only_by_whole_components() -> Result[None, str]:
+    """`Sysroot/x` and `BIN/incan` name the reserved entries on a case-folding volume; `binx/incan` does not."""
+    assert starts_with_entry("Sysroot/x", "sysroot")
+    assert starts_with_entry("sysroot", "sysroot")
+    assert starts_with_entry("BIN/incan", "bin/incan")
+    assert starts_with_entry(".ADMITTED/key", ".admitted")
+    assert not starts_with_entry("sysroot2/x", "sysroot")
+    assert not starts_with_entry("binx/incan", "bin/incan")
+    assert not starts_with_entry("bin/incan-link", "bin/incan")
+    assert not starts_with_entry("bin", "bin/incan")
+    return Ok(None)
+
+
+pub def test_a_path_is_within_a_folder_by_whole_components() -> Result[None, str]:
+    """
+    1. A sibling that shares the folder's spelling as a prefix is not inside it.
+    2. The folder itself is within it but not below it; a trailing or doubled separator names no component.
+    3. On Windows a backslash separates components and case folds.
+    """
+    assert path_within("/a/project/x", "/a/project")
+    assert path_within("/a/project", "/a/project")
+    assert path_within("/a/project/x", "/a/project/")
+    assert path_within("/a//project/x", "/a/project")
+    assert path_within("/a/x", "/")
+    assert not path_within("/a/project2/x", "/a/project")
+    assert not path_within("/a", "/a/project")
+    assert not path_within("a/project/x", "/a/project")
+    assert path_below("/a/project/x", "/a/project")
+    assert not path_below("/a/project", "/a/project")
+    assert not path_below("/a/project/", "/a/project")
+    windows_inside = path_within("C:\\Work\\Project\\.incan\\config.toml", "c:/work/project")
+    assert windows_inside == (OS == "windows")
+    return Ok(None)
+
+
+pub def test_an_unnamed_component_is_found_after_either_separator() -> Result[None, str]:
+    """`a\\..\\b` steps out on Windows although splitting at `/` sees one name."""
+    assert has_unnamed_component("a\\..\\b")
+    assert has_unnamed_component("a//b")
+    assert not has_unnamed_component("a/b.c")
+    return Ok(None)
+
+
+pub def test_a_file_name_pattern_admits_only_its_wildcards_beyond_the_path_rules() -> Result[None, str]:
+    """
+    1. `*` and `?` are a pattern's wildcards, so `csrc/*.c` and `src/?.h` are patterns.
+    2. Every other path rule holds: the characters Windows cannot name a file with and control characters are refused.
+    """
+    for pattern in ["csrc/*.c", "src/?.h", "csrc/counter.c", "a/[ab].c"]:
+        assert portable_pattern_problem(pattern).is_none(), pattern
+    for pattern in ["csrc/<.c", "csrc/a>.c", "csrc/\".c", "csrc/a|*.c", "csrc/a\tb.c", "../*.c", "C:*.c", "\\*.c"]:
+        assert portable_pattern_problem(pattern).is_some(), pattern
+    for pattern in ["csrc/*.", "NUL/*.c", "", "/x/*.c"]:
+        assert portable_pattern_problem(pattern).is_some(), pattern
+    return Ok(None)

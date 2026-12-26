@@ -8,6 +8,7 @@ query.
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.path_components import is_portable_relative_path
 from pub::incan_platform.store import Snapshot, commit_pinned
 from bakery import bakery, claim, fact_member, find, payload_current, prepare_seal, seal, staging
 from bakery_records import Fact
@@ -205,7 +206,7 @@ def bound(store: Path, fact: Fact) -> Result[Path, str]:
     if marker.is_file():
         return Ok(directory)
     for file in fact.files:
-        if file.path == "" or file.path.startswith("/") or ".." in file.path.split("/"):
+        if not is_portable_relative_path(file.path):
             return Err("graph export member is not a relative filename")
         target = directory.joinpath(file.path)
         make_directory(target.parent())?

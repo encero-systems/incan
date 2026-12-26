@@ -20,6 +20,7 @@ from compiler_observations import CompilerObservations, captured_compiler_inputs
 from compiler_facts import rust_fact_files
 from request_environment import environment_value
 from target_selection import build_host
+from pub::incan_platform.path_components import path_below, path_within
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
@@ -135,11 +136,11 @@ def require_source_root(project: Path, source_root: Path, paths: list[str]) -> R
     """Revalidate a previous dep-info hint against the same physical root as rustc's source loader."""
     project_root = project.resolve().map_err((error) => f"cannot {error.message()}")?.0
     root = source_root.resolve().map_err((error) => f"cannot {error.message()}")?.0
-    if root != project_root and not root.startswith(project_root + "/"):
+    if not path_within(root, project_root):
         return Err(f"Rust source reach is incomplete: declared root `{root}` is outside Loaf `{project_root}`")
     for path in paths:
         physical = Path(path).resolve().map_err((_error) => f"{STALE_SCAN}: {path}")?.0
-        if not physical.startswith(root + "/"):
+        if not path_below(physical, root):
             return Err(f"{STALE_SCAN}: `{path}` is outside the declared Rust source root `{root}`")
     return Ok(None)
 

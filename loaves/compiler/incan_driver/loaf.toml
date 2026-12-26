@@ -10,7 +10,6 @@ incan_platform_clock = { loaf = "incan_platform", path = "../../platform" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab", version = "0.6.0-dev.17" }
 proc-macro2 = { loaf = "crates-io/proc-macro2", version = "1.0" }
-rustix = { features = ["fs"], loaf = "crates-io/rustix", version = "1.1.4" }
 semver = { loaf = "crates-io/semver", version = "1.0.27" }
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }

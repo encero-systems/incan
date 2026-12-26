@@ -1,0 +1,85 @@
+"""Oven admits the same relative paths on every host, and an authority file inside the project is refused by component."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from authority_config import organization_config, refuse_project_config
+from c_facet import loaf_path_refusal, loaf_pattern_refusal
+from clove_units import expanded
+from files import make_directory, write
+from source_archive_codec import path_problem
+from toolchain_members import admit_toolchain_path
+
+
+pub def test_a_manifest_path_is_admitted_only_as_a_portable_relative_path() -> Result[None, str]:
+    """
+    1. A `driver` of `C:\\x` drops the toolchain root on Windows, and `..\\x` steps out of it; both are refused here.
+    2. A manifest path is read strictly: the archive listing's `./` and trailing `/` are not manifest spellings.
+    3. The reserved entries are found in any case.
+    """
+    for path in ["C:\\x", "C:x", "D:x", "\\x", "..\\x", "a\\..\\..\\x", "./bin/x", "bin/", "x.", "lib/NUL"]:
+        assert admit_toolchain_path(path).is_err(), path
+    for path in ["Sysroot/x", "sysroot\\x", "BIN/incan", "bin\\incan", ".installing.TAR"]:
+        assert admit_toolchain_path(path).is_err(), path
+    for path in ["bin/incan-rustc-driver-67ac88981508", "compiler-records/a.crumb", "lib/x.rlib"]:
+        admit_toolchain_path(path)?
+    return Ok(None)
+
+
+pub def test_a_source_archive_and_a_c_facet_refuse_drive_stream_and_windows_dropped_names() -> Result[None, str]:
+    """`C:name` and `file:stream` name a drive and a stream, `x.` creates `x`, and `NUL` is a device on Windows."""
+    for path in ["C:name", "file:stream", "x.", "a/x /b", "NUL", "src/aux.h", "a\\b"]:
+        assert path_problem(path).is_some(), path
+    assert path_problem("src/main.incn").is_none()
+    for path in ["..\\x", "\\x", "C:\\x", "include/.", "./include", "csrc/con.c"]:
+        assert loaf_path_refusal(path).is_some(), path
+    for path in ["include", "csrc/*.c", "interop/lib/libhelper.a"]:
+        assert loaf_path_refusal(path).is_none(), path
+    return Ok(None)
+
+
+pub def test_an_authority_file_inside_the_project_is_refused_by_component() -> Result[None, str]:
+    """
+    1. A file in a subfolder of the project, also spelled in another case where the volume folds case, is refused.
+    2. A sibling folder whose name starts with the project's is not inside it.
+    3. A host with no known organization file is refused by name; macOS and Linux have one.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    project = root.joinpath("Project")
+    make_directory(project.joinpath("sub"))?
+    make_directory(root.joinpath("Project2"))?
+    inside = project.joinpath("sub/config.toml")
+    write(inside, "")?
+    assert refuse_project_config(inside, Some(project)).is_err()
+    assert refuse_project_config(project.joinpath("sub/absent/config.toml"), Some(project)).is_err()
+    folded = root.joinpath("project/sub/config.toml")
+    if folded.exists():
+        assert refuse_project_config(folded, Some(project)).is_err()
+    refuse_project_config(root.joinpath("Project2/config.toml"), Some(project))?
+    match organization_config():
+        Ok(file) => assert OS == "macos" or OS == "linux", file.0
+        Err(reason) => assert OS in reason and OS != "macos" and OS != "linux", reason
+    return Ok(None)
+
+
+pub def test_a_c_facet_source_pattern_admits_its_wildcards_and_each_match_passes_the_path_rules() -> Result[None, str]:
+    """
+    1. `csrc/*.c` is a pattern; `<` or a control byte is refused in a pattern as in a path.
+    2. A file the pattern matches is a path: a name Windows cannot hold is refused, and the refusal names the file.
+    """
+    assert loaf_pattern_refusal("csrc/*.c").is_none()
+    assert loaf_path_refusal("csrc/*.c").is_some()
+    for pattern in ["csrc/<.c", "csrc/a\x01.c", "..\\*.c"]:
+        assert loaf_pattern_refusal(pattern).is_some(), pattern
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = scratch.path()
+    make_directory(root.joinpath("csrc"))?
+    write(root.joinpath("csrc/plain.c"), "")?
+    assert expanded("probe", root.0, "csrc/*.c")? == ["csrc/plain.c"]
+    write(root.joinpath("csrc/a|b.c"), "")?
+    match expanded("probe", root.0, "csrc/*.c"):
+        Ok(found) => assert false, f"a match Windows cannot name was admitted: {found}"
+        Err(reason) => assert "`csrc/a|b.c`" in reason, reason
+    return Ok(None)

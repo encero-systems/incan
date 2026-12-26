@@ -5,11 +5,11 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, Instant},
 };
 
+use incan_worker_host_bindings::FileStatus;
 use internal_models_bindings::{Description, IntegerValue, Value, ValueField};
 use internal_models_native::{
     crumb_rows::{ModelField, model_description, required_value},
@@ -38,13 +38,13 @@ pub(super) struct PoolRevision(Option<File>);
 impl PoolRevision {
     /// Wait for a ledger replacement, with a bounded check for process death or lock release without a writer.
     pub(super) fn wait_for_change(&self, root: &Path) {
-        let Some(old) = self.0.as_ref().and_then(|file| file.metadata().ok()) else {
+        let Some(old) = self.0.as_ref().and_then(|file| FileStatus::of_file(file).ok()) else {
             return;
         };
         let start = Instant::now();
         while start.elapsed() < RECHECK_OWNER_LOCKS {
             std::thread::sleep(Duration::from_millis(2));
-            if !fs::metadata(root.join(LEDGER)).is_ok_and(|new| (old.dev(), old.ino()) == (new.dev(), new.ino())) {
+            if !FileStatus::of_path(&root.join(LEDGER), true).is_ok_and(|new| old.same_file(&new)) {
                 break;
             }
         }

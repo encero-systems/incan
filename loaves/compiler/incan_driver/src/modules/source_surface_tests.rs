@@ -120,7 +120,7 @@ fn an_open_document_without_a_file_keeps_its_path_and_missing_read_error() -> Te
     fs::create_dir_all(&sources)?;
     let entry = sources.join("./virtual.incn");
     assert!(entry.canonicalize().is_err());
-    assert_eq!(source_identity_key(&entry.to_string_lossy()), entry.to_string_lossy());
+    assert_eq!(source_identity_key(&entry.to_string_lossy())?, entry.to_string_lossy());
     fs::write(sources.join("helper.incn"), "def value() -> int:\n    return 1\n")?;
     let session = CompilationSession::for_formatting(&unit(root.path())?).map_err(|error| error.message)?;
     let collect =

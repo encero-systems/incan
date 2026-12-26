@@ -15,6 +15,7 @@ from json_fields import required_text
 from observation import FileMetadata, FilesystemTime, ObservationClock, observed_metadata, observe
 from retained_readings import installed_digest
 from source_archive_codec import path_problem
+from pub::incan_platform.path_components import path_below
 
 
 pub const SDK_SETTINGS: str = "SDKSettings.json"
@@ -221,7 +222,7 @@ def sdk_member(sdk: Path, name: str) -> Result[Path, str]:
     if not path.is_file():
         return Err(f"Apple SDK member is missing: {name}")
     physical = io_result(path.resolve())?
-    if not physical.0.startswith(root.0 + "/"):
+    if not path_below(physical.0, root.0):
         return Err(f"Apple SDK member resolves outside the selected SDK: {name}")
     return Ok(physical)
 

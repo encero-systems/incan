@@ -6,8 +6,9 @@
 //! closure bytes, and each reader resolves the anchors against its own toolchain and bakery.
 
 use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
+use incan_loaf_names::{is_unaddressable, path_spelling::portable_spelling, physical};
 use serde::{Deserialize, Serialize};
 
 use super::{LoafIndexError, LoafNativeClosure, located};
@@ -62,12 +63,15 @@ impl Anchor {
     }
 }
 
-/// A native closure input that cannot be published because its path is not UTF-8.
+/// A native closure input that cannot be published: its path is not UTF-8, or names a file Windows cannot address
+/// without the verbatim prefix.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("native closure path {} is not UTF-8", path.display())]
-pub struct NonUtf8NativePath {
+#[error("native closure path {} cannot be published: {reason}", path.display())]
+pub struct UnpublishableNativePath {
     /// The path as the closure holds it, relative to its anchor.
     pub path: PathBuf,
+    /// Why it cannot be published.
+    pub reason: String,
 }
 
 /// A native closure as `<name>.native.json` spells it: anchored references in place of paths.
@@ -93,13 +97,13 @@ impl LoafNativeClosure {
         &self,
         directory: &Path,
         anchors: &NativeAnchors,
-    ) -> Result<PublishedNativeClosure, NonUtf8NativePath> {
-        let roots = Roots::new(directory, anchors);
+    ) -> Result<PublishedNativeClosure, UnpublishableNativePath> {
+        let roots = Roots::new(directory, anchors)?;
         let pairs = |items: &[(String, PathBuf)]| {
             items
                 .iter()
                 .map(|(name, path)| Ok((name.clone(), roots.reference(path)?)))
-                .collect::<Result<Vec<_>, NonUtf8NativePath>>()
+                .collect::<Result<Vec<_>, UnpublishableNativePath>>()
         };
         Ok(PublishedNativeClosure {
             schema: Some(NATIVE_CLOSURE_SCHEMA.to_owned()),
@@ -165,24 +169,24 @@ struct Roots<'a> {
 }
 
 impl<'a> Roots<'a> {
-    /// Capture each root as given and canonically, so a path spelled through either form is anchored.
-    fn new(directory: &'a Path, anchors: &'a NativeAnchors) -> Self {
-        let both = |root: &'a Option<PathBuf>| root.as_deref().map(|root| (root, std::fs::canonicalize(root).ok()));
-        Self {
+    /// Capture each root as given and canonically, so a path spelled through either form is anchored. A root Windows
+    /// cannot address plainly is refused.
+    fn new(directory: &'a Path, anchors: &'a NativeAnchors) -> Result<Self, UnpublishableNativePath> {
+        let both = |root: &'a Option<PathBuf>| root.as_deref().map(|root| Ok((root, resolve(root)?))).transpose();
+        Ok(Self {
             sibling: directory.parent().and_then(Path::parent),
-            toolchain: both(&anchors.toolchain),
-            bakery: both(&anchors.bakery),
+            toolchain: both(&anchors.toolchain)?,
+            bakery: both(&anchors.bakery)?,
             linked: OnceCell::new(),
-        }
+        })
     }
 
     /// The reference naming `path` from the most specific anchor it is under.
-    fn reference(&self, path: &Path) -> Result<String, NonUtf8NativePath> {
+    fn reference(&self, path: &Path) -> Result<String, UnpublishableNativePath> {
         let resolved = OnceCell::new();
         for (anchor, root) in [(Anchor::Toolchain, &self.toolchain), (Anchor::Bakery, &self.bakery)] {
-            if let Some(relative) = root
-                .as_ref()
-                .and_then(|(root, canonical)| beneath(path, root, canonical.as_deref(), &resolved))
+            if let Some((root, canonical)) = root
+                && let Some(relative) = beneath(path, root, canonical.as_deref(), &resolved)?
             {
                 return spelled(anchor, &relative);
             }
@@ -192,9 +196,11 @@ impl<'a> Roots<'a> {
         }
         if path.is_absolute() {
             if let Some((toolchain, _)) = self.toolchain.as_ref() {
-                let linked = self.linked.get_or_init(|| linked_trees(toolchain));
-                for (relative, target) in linked {
-                    if let Some(suffix) = beneath(path, target, Some(target), &resolved) {
+                if self.linked.get().is_none() {
+                    let _ = self.linked.set(linked_trees(toolchain)?);
+                }
+                for (relative, target) in self.linked.get().into_iter().flatten() {
+                    if let Some(suffix) = beneath(path, target, Some(target), &resolved)? {
                         return if suffix.as_os_str().is_empty() {
                             spelled(Anchor::Toolchain, relative)
                         } else {
@@ -216,18 +222,39 @@ fn beneath(
     root: &Path,
     canonical: Option<&Path>,
     resolved: &OnceCell<Option<PathBuf>>,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, UnpublishableNativePath> {
     if let Ok(relative) = path.strip_prefix(root) {
-        return Some(relative.to_path_buf());
+        return Ok(Some(relative.to_path_buf()));
     }
-    let canonical = canonical?;
-    let resolved = resolved.get_or_init(|| std::fs::canonicalize(path).ok()).as_deref()?;
-    resolved.strip_prefix(canonical).ok().map(Path::to_path_buf)
+    let Some(canonical) = canonical else {
+        return Ok(None);
+    };
+    if resolved.get().is_none() {
+        let _ = resolved.set(resolve(path)?);
+    }
+    Ok(resolved
+        .get()
+        .and_then(Option::as_deref)
+        .and_then(|resolved| resolved.strip_prefix(canonical).ok())
+        .map(Path::to_path_buf))
+}
+
+/// The physical spelling of `path`, `None` when it does not resolve; a path Windows cannot address plainly is
+/// refused, because its plain spelling names another file.
+fn resolve(path: &Path) -> Result<Option<PathBuf>, UnpublishableNativePath> {
+    match physical(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(error) if is_unaddressable(&error) => Err(UnpublishableNativePath {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        }),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Find toolchain-owned aliases once per publication, and only for paths outside the ordinary roots.
 /// A candidate owns its registry receipt while borrowing the seed's compiled entries in a nested link.
-fn linked_trees(toolchain: &Path) -> Vec<(PathBuf, PathBuf)> {
+fn linked_trees(toolchain: &Path) -> Result<Vec<(PathBuf, PathBuf)>, UnpublishableNativePath> {
     let registry_entries = PathBuf::from("registry/entries");
     let mut trees = std::fs::read_dir(toolchain)
         .into_iter()
@@ -240,25 +267,30 @@ fn linked_trees(toolchain: &Path) -> Vec<(PathBuf, PathBuf)> {
         trees.push(registry_entries);
     }
     trees.sort();
-    trees
-        .into_iter()
-        .filter_map(|tree| {
-            let target = std::fs::canonicalize(toolchain.join(&tree)).ok()?;
-            if !target.is_dir() || !target.ends_with(&tree) {
-                return None;
-            }
-            let owner = tree.components().try_fold(target.as_path(), |path, _| path.parent())?;
-            owner.join("toolchain.json").is_file().then_some((tree, target))
-        })
-        .collect()
+    let mut linked = Vec::new();
+    for tree in trees {
+        let Some(target) = resolve(&toolchain.join(&tree))? else {
+            continue;
+        };
+        if !target.is_dir() || !target.ends_with(&tree) {
+            continue;
+        }
+        let owner = tree.components().try_fold(target.as_path(), |path, _| path.parent());
+        if owner.is_some_and(|owner| owner.join("toolchain.json").is_file()) {
+            linked.push((tree, target));
+        }
+    }
+    Ok(linked)
 }
 
-/// The text of one anchored reference; a non-UTF-8 path cannot be published.
-fn spelled(anchor: Anchor, path: &Path) -> Result<String, NonUtf8NativePath> {
-    let text = path.to_str().ok_or_else(|| NonUtf8NativePath {
+/// The text of one anchored reference, with `/` between components on every host; a non-UTF-8 path cannot be
+/// published.
+fn spelled(anchor: Anchor, path: &Path) -> Result<String, UnpublishableNativePath> {
+    let text = path.to_str().ok_or_else(|| UnpublishableNativePath {
         path: path.to_path_buf(),
+        reason: "it is not UTF-8".to_owned(),
     })?;
-    Ok(format!("{}:{text}", anchor.name()))
+    Ok(format!("{}:{}", anchor.name(), portable_spelling(text, MAIN_SEPARATOR)))
 }
 
 /// Resolve one reference. A legacy closure's bare paths keep their meaning: relative to the Loaf, or as written.

@@ -539,7 +539,7 @@ pub def resident_settings(settings: dict[str, str]) -> list[str]:
 def physical_store_identity(store: Path) -> Result[str, str]:
     """Name the physical root by its filesystem identity, independent of homes, aliases and directory contents."""
     match file_metadata(store)?:
-        Some(found) => return fingerprint(["incan.engine.physical-store/1", str(found.device), str(found.inode)])
+        Some(found) => return fingerprint(["incan.engine.physical-store/1", str(found.device), found.file_id()])
         None => return Err("engine store root disappeared during admission")
 
 

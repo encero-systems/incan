@@ -534,7 +534,7 @@ pub(super) fn visibility_spelling(visibility: Visibility) -> &'static str {
 pub(super) fn module_id(module: &ParsedModule) -> String {
     format!(
         "module:{}:{}",
-        module.file_path.to_string_lossy(),
+        incan_loaf_names::portable(&module.file_path),
         module.path_segments.join("::")
     )
 }
@@ -546,14 +546,14 @@ pub(super) fn declaration_id(module: &ParsedModule, declaration: &Spanned<Declar
         .unwrap_or_else(|| format!("decl-{index}"));
     format!(
         "decl:{}:{}:{name}",
-        module.file_path.to_string_lossy(),
+        incan_loaf_names::portable(&module.file_path),
         declaration.span.start
     )
 }
 
 /// Build an import id from file and declaration index.
 pub(super) fn import_id(module: &ParsedModule, index: usize) -> String {
-    format!("import:{}:{index}", module.file_path.to_string_lossy())
+    format!("import:{}:{index}", incan_loaf_names::portable(&module.file_path))
 }
 
 /// Infer a fallback module name for independently parsed directory files.
@@ -603,7 +603,8 @@ pub(super) fn source_span(module: &ParsedModule, span: Span) -> CodegraphSourceS
     }
 }
 
-/// Format a filesystem path using the process-native display spelling.
+/// Format a filesystem path for a graph record: `/` between components on every host, so record IDs and anchors
+/// read the same on Windows as elsewhere.
 pub(super) fn path_string(path: &Path) -> String {
-    path.to_string_lossy().to_string()
+    incan_loaf_names::portable(path)
 }

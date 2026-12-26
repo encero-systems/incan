@@ -11,6 +11,7 @@ use crate::error::{CliError, CliResult};
 use crate::unit::UnitLoaf;
 use incan_frontend::ast::Span;
 use incan_frontend::diagnostics;
+use incan_loaf_names::{physical, physical_or_unresolved};
 use incan_semantics_core::source_modules::{is_incan_source, source_module_candidates};
 use sha2::{Digest, Sha256};
 
@@ -109,7 +110,7 @@ pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option
     source_module_candidates(&joined)
         .into_iter()
         .find(|candidate| candidate.is_file())
-        .map(|path| path.canonicalize().unwrap_or(path))
+        .and_then(|path| physical_or_unresolved(&path).ok())
 }
 
 /// Read a diagnostic excerpt's producer file from the workspace source root or selected standard installation.
@@ -128,10 +129,10 @@ pub fn published_loaf_source(
     }
     let (root, path) = if let Some(root) = &loaf.source_root {
         let path = package_source_path(root, module_path)?;
-        (root.canonicalize().ok()?, path)
+        (physical(root).ok()?, path)
     } else if loaf.standard {
-        let root = installed_standard_source_root(loaf, version)?.canonicalize().ok()?;
-        let path = root.join(relative).canonicalize().ok()?;
+        let root = physical(&installed_standard_source_root(loaf, version)?).ok()?;
+        let path = physical(&root.join(relative)).ok()?;
         (root, path)
     } else {
         return None;
@@ -284,7 +285,7 @@ pub(crate) fn collect_incan_source_files_with_directories(
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_incan_source_files, package_source_path};
+    use super::{collect_incan_source_files, package_source_path, physical};
     use std::{fs, io};
 
     /// Published lookup follows the import order, and the library walk admits sources of either suffix.
@@ -311,7 +312,7 @@ mod tests {
         let module = ["helper".to_owned()];
         for name in candidates {
             let path = root.join(name);
-            assert_eq!(package_source_path(root, &module), Some(path.canonicalize()?));
+            assert_eq!(package_source_path(root, &module), Some(physical(&path)?));
             fs::remove_file(path)?;
         }
         assert_eq!(package_source_path(root, &module), None);
@@ -326,9 +327,9 @@ mod tests {
         fs::write(root.join("lib.incn"), "")?;
         fs::write(root.join("main.incn"), "")?;
         let main = package_source_path(root, &["main".to_owned()]);
-        assert_eq!(main, Some(root.join("main.incn").canonicalize()?));
+        assert_eq!(main, Some(physical(&root.join("main.incn"))?));
         let library = package_source_path(root, &["lib".to_owned()]);
-        assert_eq!(library, Some(root.join("lib.incn").canonicalize()?));
+        assert_eq!(library, Some(physical(&root.join("lib.incn"))?));
         Ok(())
     }
 }

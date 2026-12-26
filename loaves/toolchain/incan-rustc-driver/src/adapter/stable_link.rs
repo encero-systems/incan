@@ -1,5 +1,6 @@
 //! Darwin linker boundary that gives development objects durable, content-derived debug-map paths.
 
+use incan_platform_clock::{settled_change, stamp_clock};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -799,29 +800,6 @@ pub(crate) fn file_identity(metadata: &fs::Metadata) -> String {
 /// The later of a file's modification and status change times, as seconds and nanoseconds.
 fn newest_change(metadata: &fs::Metadata) -> (i64, i64) {
     (metadata.mtime(), metadata.mtime_nsec()).max((metadata.ctime(), metadata.ctime_nsec()))
-}
-
-/// Whether a file whose last change is `newest` may be recorded by its identity, given `now` read from
-/// [`stamp_clock`] before its bytes: only once the clock has left that change's tick, so any later write carries a
-/// newer change time. Linux stamps file times from a coarse clock that advances once per kernel tick, so a rewrite
-/// within the tick of the last change keeps every time and only the bytes tell it apart. A whole-second time, as a
-/// filesystem without finer times keeps, waits for its second to pass. An unread clock settles nothing.
-fn settled_change(newest: (i64, i64), now: Option<(i64, i64)>) -> bool {
-    now.is_some_and(|now| if newest.1 == 0 { now.0 > newest.0 } else { now > newest })
-}
-
-/// The clock Linux stamps file times from: its coarse realtime clock.
-#[cfg(target_os = "linux")]
-const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME_COARSE;
-/// The clock the kernel stamps file times from: the realtime clock.
-#[cfg(not(target_os = "linux"))]
-const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
-
-/// The current time of [`STAMP_CLOCK`] as seconds and nanoseconds, or none when it cannot be read.
-fn stamp_clock() -> Option<(i64, i64)> {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: `now` is a valid, writable `timespec` for the whole call.
-    (unsafe { libc::clock_gettime(STAMP_CLOCK, &mut now) } == 0).then_some((now.tv_sec, now.tv_nsec))
 }
 
 /// Wait for the production clock to admit each test input's last change before testing a memo hit.

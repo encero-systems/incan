@@ -5,7 +5,6 @@
 //! Dependencies are sorted before dependents so typechecking sees imported types resolved.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use incan_lang::lang::conventions::{ENTRYPOINT_NAME, RESERVED_COMPILER_NAME_PREFIX};
@@ -13,7 +12,7 @@ use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_lang::lang::stdlib;
 
 use crate::diagnostics::{CliDiagnosticFailure, render_module_warnings};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
 use crate::sources::{read_captured_source, read_source_for_diagnostics};
 use crate::unit::UnitKind;
@@ -25,6 +24,7 @@ use incan_frontend::module::{
 };
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::{diagnostics, typechecker};
+use incan_loaf_names::{is_unaddressable, physical, physical_or_unresolved, portable};
 
 mod library_seeds;
 
@@ -251,42 +251,47 @@ fn collect_seeded_library(
     seeds: Vec<(PathBuf, String, Vec<String>)>,
     reads: &mut SourceGraphReads,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
-    let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let entry_path = physical_or_unresolved(&path).map_err(|error| unaddressable_source(&path, &error))?;
     let seeds = seeds
         .into_iter()
         .map(|(file, module_name, path_segments)| (file.to_string_lossy().into_owned(), module_name, path_segments))
         .collect();
-    collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)
-        .map(|modules| entry_last(modules, &entry_path))
+    let modules = collect_modules_detailed_from_seeds(path, session, seeds, &HashMap::new(), reads)?;
+    entry_last(modules, &entry_path).map_err(|error| unaddressable_source(&entry_path, &error))
 }
 
 /// Keep the selected library entry last, as checked library publication expects.
-fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> Vec<ParsedModule> {
-    if let Some(entry_index) = modules.iter().position(|module| {
-        module
-            .file_path
-            .canonicalize()
-            .unwrap_or_else(|_| module.file_path.clone())
-            == entry_path
-    }) {
+fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> std::io::Result<Vec<ParsedModule>> {
+    let mut entry_index = None;
+    for (index, module) in modules.iter().enumerate() {
+        if physical_or_unresolved(&module.file_path)? == entry_path {
+            entry_index = Some(index);
+            break;
+        }
+    }
+    if let Some(entry_index) = entry_index {
         let entry = modules.remove(entry_index);
         modules.push(entry);
     }
-    modules
+    Ok(modules)
 }
 
 /// Return whether a root `lib.incn` is the package's library root and not the entry this build selected. Only the
 /// package's library unit holds it, as its root; a program's entry module, `main.incn` included, is an ordinary module.
-fn is_unselected_library_root(source_root: &Path, source_file: &Path, selected_entrypoint: &Path) -> bool {
-    let canonical_source_root = source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf());
-    let canonical_source_file = source_file.canonicalize().unwrap_or_else(|_| source_file.to_path_buf());
+fn is_unselected_library_root(
+    source_root: &Path,
+    source_file: &Path,
+    selected_entrypoint: &Path,
+) -> std::io::Result<bool> {
+    let canonical_source_root = physical_or_unresolved(source_root)?;
+    let canonical_source_file = physical_or_unresolved(source_file)?;
     if canonical_source_file == selected_entrypoint || canonical_source_file.parent() != Some(&canonical_source_root) {
-        return false;
+        return Ok(false);
     }
-    canonical_source_file
+    Ok(canonical_source_file
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem == "lib")
+        .is_some_and(|stem| stem == "lib"))
 }
 
 /// Key one source file by identity rather than by the spelling used to reach it.
@@ -299,8 +304,8 @@ fn is_unselected_library_root(source_root: &Path, source_file: &Path, selected_e
 /// and reports the real failure. A module's [`ParsedModule::file_path`] keeps the spelling it was reached by, so
 /// callers that located the entry themselves can still find it by the path they passed in. The test runner's
 /// collector keys its edges with this function, which uses the same physical observation as module collection.
-pub(crate) fn source_identity_key(path: &str) -> String {
-    canonical_source_identity(path).unwrap_or_else(|| path.to_owned())
+pub(crate) fn source_identity_key(path: &str) -> std::io::Result<String> {
+    Ok(canonical_source_identity(path)?.unwrap_or_else(|| path.to_owned()))
 }
 
 #[cfg(test)]
@@ -309,27 +314,30 @@ thread_local! {
     static SOURCE_IDENTITY_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available.
-fn canonical_source_identity(path: &str) -> Option<String> {
+/// Make one physical observation. Callers can preserve the authored spelling when no canonical path is available;
+/// a path Windows cannot address plainly is refused, never kept.
+fn canonical_source_identity(path: &str) -> std::io::Result<Option<String>> {
     #[cfg(test)]
     SOURCE_IDENTITY_QUERIES.with(|queries| queries.set(queries.get() + 1));
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_driver::source_identity_key", input = path).entered();
-    fs::canonicalize(path)
-        .ok()
-        .map(|canonical| canonical.to_string_lossy().into_owned())
+    match physical(Path::new(path)) {
+        Ok(canonical) => Ok(Some(canonical.to_string_lossy().into_owned())),
+        Err(error) if is_unaddressable(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Reuse an observed import target or record the physical identity of an explicit seed.
-fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> (String, bool) {
+fn observe_source_identity(path: &str, observed: &mut HashMap<String, String>) -> std::io::Result<(String, bool)> {
     if let Some(identity) = observed.get(path) {
-        return (identity.clone(), true);
+        return Ok((identity.clone(), true));
     }
-    let Some(identity) = canonical_source_identity(path) else {
-        return (path.to_owned(), false);
+    let Some(identity) = canonical_source_identity(path)? else {
+        return Ok((path.to_owned(), false));
     };
     observed.insert(path.to_owned(), identity.clone());
-    (identity, false)
+    Ok((identity, false))
 }
 
 /// Collect one source graph from explicit seed modules through an already-resolved compilation session.
@@ -353,7 +361,8 @@ fn collect_modules_detailed_from_seeds(
     let mut id_by_key = HashMap::new();
     let mut dependency_edges: HashMap<String, HashSet<String>> = HashMap::new();
     while let Some((file_path, module_name, path_segments)) = to_process.pop() {
-        let (file_key, observed_import) = observe_source_identity(&file_path, &mut observed_identities);
+        let (file_key, observed_import) = observe_source_identity(&file_path, &mut observed_identities)
+            .map_err(|error| unaddressable_source(Path::new(&file_path), &error))?;
         let std::collections::hash_map::Entry::Vacant(discovery) = id_by_key.entry(file_key.clone()) else {
             continue;
         };
@@ -454,7 +463,8 @@ fn collect_file(
     let file_path_obj = Path::new(&file_path);
 
     let current_base = file_path_obj.parent().unwrap_or(base_dir);
-    respell_project_library_imports(&mut ast, current_base, session);
+    respell_project_library_imports(&mut ast, current_base, session)
+        .map_err(|error| unaddressable_source(file_path_obj, &error))?;
     let mut surface = SourceFileSurface {
         path: PathBuf::from(file_path),
         modules: Vec::new(),
@@ -468,9 +478,14 @@ fn collect_file(
     for mut resolved in resolve_program_source_imports(&ast, current_base, Some(import_root)) {
         let span = resolved.span;
         if let SourceModuleImportResolution::Stdlib { module_path } = &resolved.resolution
-            && let Some(module_ref) = own_standard_module(session, module_path, &mut resolved.probed)
+            && let Some(found) = own_standard_module(session, module_path, &mut resolved.probed)
         {
-            resolved.resolution = SourceModuleImportResolution::Local(module_ref);
+            resolved.resolution = match found {
+                Ok(module_ref) => SourceModuleImportResolution::Local(module_ref),
+                Err(error) => SourceModuleImportResolution::Unaddressable {
+                    message: error.to_string(),
+                },
+            };
         }
         for probe in resolved.probed {
             if let Some(paths) = absent.as_deref_mut() {
@@ -501,6 +516,10 @@ fn collect_file(
             }
             SourceModuleImportResolution::OutsideSourceRoot { spelling } => {
                 missing_modules.push(diagnostics::errors::source_module_outside_root(&spelling, span));
+                continue;
+            }
+            SourceModuleImportResolution::Unaddressable { message } => {
+                missing_modules.push(diagnostics::CompileError::new(message, span));
                 continue;
             }
             SourceModuleImportResolution::Stdlib { .. } | SourceModuleImportResolution::External => continue,
@@ -655,19 +674,22 @@ fn library_entry_root(
 /// the excluded ones and a root `lib.incn`, entry modules included, as [`library_source_seeds`] selects them. Only
 /// the import's kind changes: its span, alias and items stay, so diagnostics and panic locations still name the
 /// authored file and line.
-fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: &CompilationSession) {
+fn respell_project_library_imports(
+    ast: &mut Program,
+    base_dir: &Path,
+    session: &CompilationSession,
+) -> std::io::Result<()> {
     let unit = session.unit();
     let Some(library) = &unit.project_library else {
-        return;
+        return Ok(());
     };
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let root = canonical(&session.source_root);
-    let entry = canonical(&unit.source);
+    let root = physical_or_unresolved(&session.source_root)?;
+    let entry = physical_or_unresolved(&unit.source)?;
     let excluded = unit
         .excluded_sources
         .iter()
-        .map(|source| canonical(source))
-        .collect::<BTreeSet<_>>();
+        .map(|source| physical_or_unresolved(source))
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
     let current_source_file = ast.source_path.clone().map(PathBuf::from);
     for declaration in &mut ast.declarations {
         let Declaration::Import(import) = &mut declaration.node else {
@@ -685,7 +707,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
             continue;
         };
         let file = module_ref.physical_path;
-        if !file.starts_with(&root) || excluded.contains(&file) || is_unselected_library_root(&root, &file, &entry) {
+        if !file.starts_with(&root) || excluded.contains(&file) || is_unselected_library_root(&root, &file, &entry)? {
             continue;
         }
         let Some(path) = logical_module_segments_from_file(&root, &file) else {
@@ -704,6 +726,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
             },
         };
     }
+    Ok(())
 }
 
 /// The physical source module a standard package's own `std.<root>.…` import names, when the session is that
@@ -712,7 +735,7 @@ fn own_standard_module(
     session: &CompilationSession,
     module_path: &[String],
     probes: &mut Vec<PathBuf>,
-) -> Option<SourceModuleRef> {
+) -> Option<std::io::Result<SourceModuleRef>> {
     let policy = session.own_standard_package()?;
     let root = module_path.get(1)?;
     if !policy.namespace_roots.contains(&root.as_str()) {
@@ -729,15 +752,15 @@ fn missing_module_error(
     span: incan_frontend::ast::Span,
 ) -> diagnostics::CompileError {
     let project_root = &session.unit().project_root;
-    let project_root = project_root.canonicalize().unwrap_or_else(|_| project_root.clone());
+    // The root only shortens the file names this refusal shows; a root Windows cannot address plainly shortens
+    // nothing, so each file is shown whole.
+    let project_root = physical_or_unresolved(project_root).ok();
     let module_files = missing
         .module_files
         .iter()
         .map(|file| {
-            file.strip_prefix(&project_root)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .into_owned()
+            let relative = project_root.as_deref().and_then(|root| file.strip_prefix(root).ok());
+            portable(relative.unwrap_or(file))
         })
         .collect::<Vec<_>>();
     diagnostics::errors::source_module_not_found(
@@ -745,6 +768,16 @@ fn missing_module_error(
         missing.standard_module.as_deref(),
         &module_files,
         span,
+    )
+}
+
+/// Refuse a source whose path Windows cannot address without the verbatim prefix, naming the component and why.
+fn unaddressable_source(path: &Path, error: &std::io::Error) -> CliDiagnosticFailure {
+    CliDiagnosticFailure::single(
+        path.to_string_lossy(),
+        "",
+        diagnostics::CompileError::new(error.to_string(), incan_frontend::ast::Span::default()),
+        diagnostics::DiagnosticPhase::Import,
     )
 }
 
@@ -767,8 +800,9 @@ pub fn topologically_sort_modules(
     let id_by_key = modules
         .iter()
         .enumerate()
-        .map(|(id, module)| (source_identity_key(&module.file_path.to_string_lossy()), id))
-        .collect();
+        .map(|(id, module)| Ok((source_identity_key(&module.file_path.to_string_lossy())?, id)))
+        .collect::<std::io::Result<_>>()
+        .map_err(|error| CliError::failure(error.to_string()))?;
     Ok(order_source_modules(modules, dependency_edges, &id_by_key))
 }
 

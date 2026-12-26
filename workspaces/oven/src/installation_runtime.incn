@@ -17,7 +17,7 @@ from rust::std::fs import Permissions, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.path_components import is_portable_relative_path
 from frozen_inputs import Document
 from home_paths import home
 from jec import begin, record
@@ -197,9 +197,8 @@ def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str
     for character in digest:
         if character not in "0123456789abcdef":
             return Err(f"{document.path}: invalid retained Rust runtime digest")
-    for part in member.split("/"):
-        if names_no_entry(part):
-            return Err(f"{document.path}: invalid retained Rust runtime member")
+    if not is_portable_relative_path(member):
+        return Err(f"{document.path}: invalid retained Rust runtime member")
     if not root.endswith(f"/{digest}/{member}"):
         return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")
     return Ok(InstalledRuntime(root=root, member=member, digest=digest, install_scope=scope))

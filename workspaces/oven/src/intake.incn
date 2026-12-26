@@ -37,6 +37,7 @@ from rust_activation import ActivationPurpose
 from error_text import intake_result, toml_result
 from workspace_inheritance import WorkspaceMembers, root_members
 from overlay_location import OverlayLocation
+from pub::incan_platform.path_components import path_within
 
 
 pub model LocalProject:
@@ -323,7 +324,7 @@ model ManifestStore:
                     match root.joinpath(dependency.path).resolve():
                         Err(_) => pass
                         Ok(found) =>
-                            if found.0 != tree and not found.0.startswith(tree + "/"):
+                            if not path_within(found.0, tree):
                                 field = ["dependencies", dependency.alias, "path"]
                                 detail = f"a path dependency of a Loaf fetched from Git stays inside its tree, {tree}"
                                 return Err(edge_refusal(evidence, field, detail))

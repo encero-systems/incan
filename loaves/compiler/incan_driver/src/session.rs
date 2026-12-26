@@ -448,7 +448,8 @@ impl CompilationSession {
     pub(crate) fn publish_vocabulary_replies(&self, entry: &Path, modules: &[ParsedModule]) {
         // A native attempt collects from the canonical spelling of the unit's source.
         let source = &self.unit.source;
-        let own_entry = entry == source.as_path() || source.canonicalize().is_ok_and(|source| source == entry);
+        let own_entry =
+            entry == source.as_path() || incan_loaf_names::physical(source).is_ok_and(|source| source == entry);
         if self.checked_metadata || !own_entry {
             return;
         }

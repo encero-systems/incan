@@ -4,6 +4,7 @@ from rust::std::mem import take
 pub from rust::incan_std_primitives::collections import list_get
 pub from rust::incan_std_primitives::crumb import RowAdmission, RowRead, RowRequest, RowWriteRequest
 pub from rust::incan_std_primitives::errors import json_decode_error_string
+pub from rust::incan_std_primitives::file_status import FileStatus
 from rust::incan_std_primitives::mapping import MappedFile as NativeMapping
 pub from pub::incan_platform.store import BindingLookup, Snapshot, lookup_binding, lookup_binding_metadata, lookup_members
 pub from pub::incan_platform.store.failure_kind import StoreFailure

@@ -38,6 +38,7 @@ from native_references import NativeAnchors, anchored_reference, closure_referen
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from error_text import json_result
+from pub::incan_platform.path_components import path_within
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
 # A Bakery binds a library in `libraries/<layout>` beside the view that names its unit, and keeps each payload at
@@ -579,7 +580,7 @@ def installed_toolchain_root(toolchain: Toolchain) -> Result[Path, str]:
 
 def within(path: Path, root: Path) -> bool:
     """Whether an absolute path belongs to one directory tree, with a component boundary."""
-    return path.0 == root.0 or path.0.startswith(root.0 + "/")
+    return path_within(path.0, root.0)
 
 
 def native_artifact(path: str) -> bool:

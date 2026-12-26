@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 use crate::rust_graph_records::GraphSignature;
 use crate::rust_source_scope::SourceScope;
 
+mod archive_names;
+
+use archive_names::{NameTable, member_name};
+
 /// Analyze a Rust invocation and publish only a complete checked graph. Failed analysis never creates a cache entry.
 pub fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run(arguments, false)
@@ -178,71 +182,10 @@ struct ArchivePatch {
     replacement: Vec<u8>,
 }
 
-/// One member's name, where its bytes sit in the archive, and how many leading payload bytes it occupies.
-struct MemberName {
-    name: Vec<u8>,
-    /// Where a long name's bytes sit, so a replacement of the same length can overwrite them; none for a header name.
-    offset: Option<u64>,
-    /// Payload bytes the name takes: a BSD long name precedes the member's own data.
-    embedded: u64,
-}
-
-/// Read one member's name after its header. A BSD archive, as rustc writes for Darwin, stores a long name at the start
-/// of the member (`#1/<length>`); a GNU archive, as rustc writes for Linux, stores it in the `//` name table
-/// (`/<offset>`, ended by `/\n`); a short name sits in the header itself.
-fn member_name(
-    archive: &mut std::fs::File,
-    field: &str,
-    data_start: u64,
-    size: u64,
-    table: Option<&(u64, Vec<u8>)>,
-) -> Result<MemberName, Box<dyn std::error::Error>> {
-    if let Some(length) = field.strip_prefix("#1/") {
-        let length = length.trim().parse::<usize>()?;
-        let embedded = u64::try_from(length)?;
-        if embedded > size {
-            return Err("rlib member name exceeds its member size".into());
-        }
-        let mut name = vec![0_u8; length];
-        archive.read_exact(&mut name)?;
-        name.truncate(name.iter().rposition(|byte| *byte != 0).map_or(0, |end| end + 1));
-        return Ok(MemberName {
-            name,
-            offset: Some(data_start),
-            embedded,
-        });
-    }
-    let position = field
-        .strip_prefix('/')
-        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
-    if let Some(position) = position {
-        let (table_start, names) = table.ok_or("rlib names a long member name before its name table")?;
-        let position = position.parse::<usize>()?;
-        let rest = names
-            .get(position..)
-            .ok_or("rlib long member name lies outside its name table")?;
-        let length = rest
-            .windows(2)
-            .position(|pair| pair == b"/\n")
-            .ok_or("rlib long member name is unterminated")?;
-        let offset = table_start
-            .checked_add(u64::try_from(position)?)
-            .ok_or("rlib name table offset overflow")?;
-        return Ok(MemberName {
-            name: rest[..length].to_vec(),
-            offset: Some(offset),
-            embedded: 0,
-        });
-    }
-    Ok(MemberName {
-        name: field.trim_end_matches('/').as_bytes().to_vec(),
-        offset: None,
-        embedded: 0,
-    })
-}
-
 /// Canonicalize the Rust object names and the linker metadata that points at them. Both replacements preserve the
-/// member sizes and offsets the archive's symbol table records, in the BSD and the GNU archive format alike.
+/// member sizes and offsets the archive's symbol tables record, in the BSD, GNU and Windows (COFF) forms alike: a
+/// COFF archive's two linker members record member offsets and symbol names, never member names, so a rename of the
+/// same length leaves both as they were.
 fn canonicalize_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut archive = OpenOptions::new().read(true).write(true).open(path)?;
     let mut magic = [0_u8; 8];
@@ -275,7 +218,7 @@ fn canonicalize_archive(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         if name_field == "//" {
             let mut long_names = vec![0_u8; usize::try_from(size)?];
             archive.read_exact(&mut long_names)?;
-            table = Some((data_start, long_names));
+            table = Some(NameTable::new(data_start, long_names)?);
             archive.seek(SeekFrom::Start(next))?;
             continue;
         }
@@ -718,6 +661,102 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&directory)?;
+        Ok(())
+    }
+
+    /// A Windows (COFF) archive, as rustc writes for MSVC targets: two empty linker members named `/`, then the
+    /// object's long name in a `//` table ended by NUL and padded to an even size.
+    fn coff_archive(object: &str, payload: &[u8]) -> Vec<u8> {
+        let mut table = format!("{object}\0").into_bytes();
+        table.extend(std::iter::repeat_n(b'\n', table.len() % 2));
+        let mut bytes = ARCHIVE_MAGIC.to_vec();
+        bytes.extend(header("/", 4));
+        bytes.extend([0_u8; 4]);
+        bytes.extend(header("/", 8));
+        bytes.extend([0_u8; 8]);
+        bytes.extend(header("//", table.len()));
+        bytes.extend(&table);
+        bytes.extend(header("/0", payload.len()));
+        bytes.extend(payload);
+        bytes.extend(std::iter::repeat_n(b'\n', payload.len() % 2));
+        bytes
+    }
+
+    /// The suffix canonicalization holds in the Windows form: one archive from both invocations, renamed in place.
+    #[test]
+    fn invocation_suffixes_canonicalize_in_the_windows_archive_form() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut archives = Vec::new();
+        for (index, object) in ["unit-0123.cgu0.1t5b42f.rcgu.o", "unit-0123.cgu0.1ggxlf0.rcgu.o"]
+            .iter()
+            .enumerate()
+        {
+            let path = directory.path().join(format!("coff-{index}.rlib"));
+            let original = coff_archive(object, b"object bytes");
+            std::fs::write(&path, &original)?;
+            canonicalize_archive(&path)?;
+            let canonical = std::fs::read(&path)?;
+            assert_eq!(canonical.len(), original.len());
+            assert!(!canonical.windows(object.len()).any(|name| name == object.as_bytes()));
+            assert_eq!(
+                canonical[..8 + 2 * 60 + 12],
+                original[..8 + 2 * 60 + 12],
+                "the linker members changed"
+            );
+            archives.push(canonical);
+        }
+        assert_eq!(archives[0], archives[1]);
+        Ok(())
+    }
+
+    /// rustc's own Windows rlib: the object name in the NUL table and in the link metadata takes its canonical name,
+    /// every size and offset stays, and the linker members, the crate metadata and the object's bytes are unchanged.
+    #[test]
+    fn a_windows_rlib_from_rustc_canonicalizes_in_place() -> Result<(), Box<dyn std::error::Error>> {
+        const ORIGINAL: &[u8] = include_bytes!("fixtures/windows_rlib/name-table.rlib");
+        const OBJECT: &[u8] = b"coff_names.coff_names.7e3357fd3590ffb0-cgu.0.rcgu.o";
+        // Member starts in the fixture: the first linker member, `//`, `lib.rmeta`, `lib.rmeta-link`, the object.
+        const TABLE: usize = 0xea;
+        const METADATA: usize = 0x15a;
+        const LINK: usize = 0x908;
+        const OBJECT_MEMBER: usize = 0x9e6;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("libcoff_names.rlib");
+        std::fs::write(&path, ORIGINAL)?;
+        canonicalize_archive(&path)?;
+        let canonical = std::fs::read(&path)?;
+        assert_eq!(canonical.len(), ORIGINAL.len());
+        assert!(!canonical.windows(OBJECT.len()).any(|name| name == OBJECT));
+        assert_eq!(canonical[..TABLE], ORIGINAL[..TABLE], "the linker members changed");
+        assert_eq!(
+            canonical[METADATA..LINK],
+            ORIGINAL[METADATA..LINK],
+            "the crate metadata changed"
+        );
+        assert_eq!(
+            canonical[OBJECT_MEMBER..],
+            ORIGINAL[OBJECT_MEMBER..],
+            "the object member changed"
+        );
+        let name = &canonical[TABLE + 60..TABLE + 60 + OBJECT.len()];
+        assert!(name.starts_with(b"incan-") && name.ends_with(b".rcgu.o"));
+        assert_eq!(
+            canonical[TABLE + 60 + OBJECT.len()],
+            0,
+            "the name lost its NUL terminator"
+        );
+        assert!(
+            canonical[LINK..OBJECT_MEMBER]
+                .windows(name.len())
+                .any(|link| link == name)
+        );
+        let again = canonical.clone();
+        canonicalize_archive(&path)?;
+        assert_eq!(
+            std::fs::read(&path)?,
+            again,
+            "a second canonicalization changed the archive"
+        );
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-"""Locate the member payloads written by the pinned GNU or Darwin archive writer."""
+"""Locate the member payloads written by the pinned GNU, Windows (COFF) or Darwin archive writer."""
 
 
 pub model ArchiveMemberRange:
@@ -17,31 +17,41 @@ model Record:
     following: int
 
 
+model NameTable:
+    """The `//` long-name table's bounds and what ends each name in it: a slash and a newline (GNU) or a NUL (COFF)."""
+
+    start: int
+    stop: int
+    terminator: bytes
+
+
 pub def member_ranges(archive: bytes, darwin: bool) -> Result[list[ArchiveMemberRange], str]:
     """Walk the regular writer's bounded records. The object reader still verifies names and symbols."""
     if len(archive) < 8 or archive[:8] != b"!<arch>\n":
         return Err("expected the pinned writer's regular archive magic")
     mut offset = 8
-    mut saw_index = false
-    mut names_size = 0
+    mut indexes = 0
+    mut table = NameTable(start=0, stop=0, terminator=b"")
     mut ranges: list[ArchiveMemberRange] = []
     while offset < len(archive):
         record = read_record(archive, offset, darwin)?
         offset = record.following
         if symbol_index(record.name, darwin):
-            if saw_index or names_size != 0 or len(ranges) != 0 or record.mode != b"0       ":
+            # A COFF archive opens with two linker members named `/`; GNU and Darwin archives have one index.
+            second = indexes == 1 and not darwin and record.name == b"/"
+            if (indexes != 0 and not second) or table.stop != 0 or len(ranges) != 0 or record.mode != b"0       ":
                 return Err("the indexed archive has an out-of-order symbol table")
-            saw_index = true
+            indexes += 1
         elif not darwin and record.name == b"//":
             size = record.body.stop - record.body.start
-            if names_size != 0 or len(ranges) != 0 or record.mode != b"        " or size == 0 or size % 2 != 0:
-                return Err("the indexed archive has an invalid GNU long-name table")
-            names_size = size
+            if table.stop != 0 or len(ranges) != 0 or record.mode != b"        " or size == 0 or size % 2 != 0:
+                return Err("the indexed archive has an invalid GNU or COFF long-name table")
+            table = name_table(archive, record.body)?
         else:
             if record.mode != b"644     " or record.body.start == record.body.stop:
                 return Err("the indexed archive contains a non-regular or empty member")
             if not darwin:
-                check_gnu_name(record.name, names_size)?
+                check_table_name(archive, record.name, table)?
             ranges.append(record.body)
     return Ok(ranges)
 
@@ -101,16 +111,33 @@ def symbol_index(name: bytes, darwin: bool) -> bool:
     return name == b"/" or name == b"/SYM64/"
 
 
-def check_gnu_name(name: bytes, names_size: int) -> Result[None, str]:
-    """Recognize an inline short name or a bounded offset into the leading long-name table."""
+def name_table(archive: bytes, body: ArchiveMemberRange) -> Result[NameTable, str]:
+    """Read the table's form from how its first name ends: a NUL (COFF) or a slash and a newline (GNU)."""
+    for index in range(body.start, body.stop):
+        if archive[index] == 0u8:
+            return Ok(NameTable(start=body.start, stop=body.stop, terminator=b"\x00"))
+        if archive[index] == 47u8 and index + 1 < body.stop and archive[index + 1] == 10u8:
+            return Ok(NameTable(start=body.start, stop=body.stop, terminator=b"/\n"))
+    return Err("the indexed archive's long-name table ends no name with a slash and a newline (GNU) or a NUL (COFF)")
+
+
+def check_table_name(archive: bytes, name: bytes, table: NameTable) -> Result[None, str]:
+    """Recognize an inline short name or an offset to a terminated name in the leading long-name table."""
     if len(name) < 2:
-        return Err("the indexed archive member lacks a GNU name")
+        return Err("the indexed archive member lacks a GNU or COFF name")
     if name[0] == 47u8:
         position = decimal_field(name[1:])?
-        if position >= names_size:
-            return Err("the GNU archive name offset exceeds its long-name table")
+        if position >= table.stop - table.start:
+            return Err("the GNU or COFF archive name offset exceeds its long-name table")
+        width = len(table.terminator)
+        mut index = table.start + position
+        while index + width <= table.stop:
+            if archive[index:index + width] == table.terminator:
+                return Ok(None)
+            index += 1
+        return Err("the GNU or COFF archive long member name is unterminated in its long-name table")
     elif name[len(name) - 1] != 47u8:
-        return Err("the GNU archive short member name has no slash terminator")
+        return Err("the GNU or COFF archive short member name has no slash terminator")
     return Ok(None)
 
 

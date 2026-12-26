@@ -43,7 +43,7 @@ pub use rust_witnesses::{RustLookupCapture, RustLookupError, RustLookupWitness, 
 
 use lazy_entry::IndexedLoaf;
 pub use lazy_entry::{CHECKED_BODY_ARCHIVE_EXTENSION, EXECUTABLE_REPRESENTATION_EXTENSION};
-pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
+pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, PublishedNativeClosure, UnpublishableNativePath};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
 pub fn retained_inventory() -> [(&'static str, usize, u64); 4] {

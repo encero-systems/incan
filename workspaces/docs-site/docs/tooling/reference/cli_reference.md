@@ -461,7 +461,7 @@ A bake whose producer released its claim without sealing has ended. Its staging 
 
 ## Storage policy
 
-`config.toml` in the Incan home may hold `[trust]`, `[storage]`, and `[macro-authority]` tables. The read-only organization file is `/Library/Application Support/Incan/config.toml` on macOS and `/etc/incan/config.toml` on Linux. Authority entries from a configuration file inside the consuming project are refused.
+`config.toml` in the Incan home may hold `[trust]`, `[storage]`, and `[macro-authority]` tables. The read-only organization file is `/Library/Application Support/Incan/config.toml` on macOS and `/etc/incan/config.toml` on Linux; on a host with no known location for it, a command that decides external authority is refused and names the host. Authority entries from a configuration file inside the consuming project, in any folder below its root, are refused.
 
 `[macro-authority]` accepts a `mode` string and an `artifacts` array of distinct lowercase `sha256:` digests. The default mode is `governed`. An applicable policy must name every macro artifact in the compiler process. When both files select a mode for that process, their modes must agree. `observe` and `permissive` select uncontained compilation and produce no reusable build result. Build evidence records the selected mode. A governed product carries its compiler containment receipt.
 

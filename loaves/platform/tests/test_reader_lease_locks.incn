@@ -1,0 +1,63 @@
+"""Reader leases lock through the standard file methods, which exclude the flock that process leases still take."""
+
+from rust::std::env import current_exe
+from rust::std::mem import drop
+from rust::std::process import Command, exit
+from std.primitives.environ import read
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result
+from loaf.process_lease import held, hold
+from loaf.store.disk import root as disk_root
+from loaf.store.reader_leases import ReaderStatus, acquire_reader, lock_entry, probe_reader
+
+const PROBE_ENTRY: str = "INCAN_TEST_FLOCK_PROBE_ENTRY"
+
+
+pub def test_a_reader_lease_excludes_an_old_route_lock_in_another_process() -> Result[None, str]:
+    """A shared lease taken with the standard methods refuses another process's exclusive flock until it ends."""
+    probe = read(PROBE_ENTRY).unwrap_or("")
+    if probe != "":
+        # The exit status reports the observation: 86 while the lock is held elsewhere, 0 once it is free.
+        if held(probe, reap=false)?:
+            exit(86i32)
+        exit(0i32)
+    directory = io_result(TemporaryDirectory.try_new())?
+    snapshot = disk_root(directory.path().0).joinpath("snapshot")
+    # No gate file exists, so the lease's end only unlocks its entry and leaves the name for the second probe.
+    gate = disk_root(directory.path().0).joinpath("gate")
+    lease = store_io_result(acquire_reader(snapshot, gate))?
+    entry = lock_entry(snapshot).value
+    assert old_route_probe(entry)? == Some(86i32), "another process took an exclusive flock beside the lease"
+    drop(lease)
+    assert old_route_probe(entry)? == Some(0i32), "the ended lease still excluded the old route"
+    return Ok(None)
+
+
+pub def test_an_old_route_lock_in_another_process_keeps_a_reader_lease_live() -> Result[None, str]:
+    """A process lease's flock, inherited by a child, makes the standard methods see a live reader."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    snapshot = disk_root(directory.path().0).joinpath("snapshot")
+    entry = lock_entry(snapshot)
+    lease = hold(directory.path().0, entry.name())?
+    mut child = Command.new("/bin/sleep").arg("30").spawn().map_err((error) => str(error))?
+    drop(lease)
+    live = store_io_result(probe_reader(snapshot))
+    _ = child.kill()
+    _ = child.wait().map_err((error) => str(error))?
+    match live?:
+        ReaderStatus.Live => ()
+        _ => return Err("the standard methods locked an entry that another process holds through flock")
+    match store_io_result(probe_reader(snapshot))?:
+        ReaderStatus.Ended(guard) => drop(guard)
+        _ => return Err("the entry stayed locked after the other process ended")
+    return Ok(None)
+
+
+def old_route_probe(entry: str) -> Result[Option[i32], str]:
+    """Run this test file again as another process that only tries the old route's exclusive flock."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_a_reader_lease_excludes_an_old_route_lock_in_another_process", "--test-threads=1"])
+    command.env(PROBE_ENTRY, entry)
+    status = command.status().map_err((error) => str(error))?
+    return Ok(status.code())

@@ -191,7 +191,9 @@ fn native_path(bytes: Vec<u8>) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
-/// Non-Unix homes never issue generation-stamped cache records.
+/// Elsewhere, Windows among them, the key bound the path's encoded bytes (WTF-8), which are UTF-8 for every path
+/// that is valid Unicode. A path with an unpaired surrogate has no safe decoding: its record reads as missing, and
+/// collection retires it, which costs that path one fresh hash.
 #[cfg(not(unix))]
 fn native_path(bytes: Vec<u8>) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)

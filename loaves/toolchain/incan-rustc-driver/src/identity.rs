@@ -77,8 +77,47 @@ fn loaded_library() -> Result<PathBuf, IdentityError> {
     )))?)
 }
 
+/// Verify the module actually loaded by this process: Windows names the DLL that holds an address through
+/// `GetModuleHandleExW` and `GetModuleFileNameW`, without taking a reference on it.
+#[cfg(windows)]
+fn loaded_library() -> Result<PathBuf, IdentityError> {
+    use std::os::windows::ffi::OsStringExt;
+
+    /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`.
+    const FROM_ADDRESS_UNCHANGED: u32 = 0x4 | 0x2;
+    /// The longest path `GetModuleFileNameW` can return with the long-path prefix.
+    const MAX_NAME: usize = 32_768;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
+        fn GetModuleFileNameW(module: *mut std::ffi::c_void, name: *mut u16, size: u32) -> u32;
+    }
+
+    let address = rustc_driver::run_compiler as *const () as *const u16;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the address is only looked up, and the call writes one module handle.
+    if unsafe { GetModuleHandleExW(FROM_ADDRESS_UNCHANGED, address, &mut module) } == 0 || module.is_null() {
+        return Err(IdentityError::Mismatch(
+            "cannot identify the loaded rustc_driver library".into(),
+        ));
+    }
+    let mut name = vec![0_u16; MAX_NAME];
+    let size = u32::try_from(name.len()).map_err(std::io::Error::other)?;
+    // SAFETY: the module stays loaded while its code runs, and the call writes at most `size` units.
+    let written = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), size) };
+    let written = usize::try_from(written).map_err(std::io::Error::other)?;
+    if written == 0 || written >= name.len() {
+        return Err(IdentityError::Mismatch(
+            "cannot name the loaded rustc_driver library".into(),
+        ));
+    }
+    name.truncate(written);
+    Ok(fs::canonicalize(PathBuf::from(std::ffi::OsString::from_wide(&name)))?)
+}
+
 /// Unsupported loader APIs are a refusal, never an unverified assumption about library identity.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn loaded_library() -> Result<PathBuf, IdentityError> {
     Err(IdentityError::Mismatch(
         "this platform's loaded-library identity API is not implemented".into(),

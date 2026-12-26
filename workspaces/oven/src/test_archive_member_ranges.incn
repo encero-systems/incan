@@ -1,0 +1,105 @@
+"""The archive member reader reads the GNU, Windows (COFF) and Darwin forms and refuses a damaged name table."""
+
+from archive_member_ranges import ArchiveMemberRange, member_ranges
+from engine_wire import joined
+
+
+pub def test_a_coff_archive_with_header_names_has_two_linker_members() -> Result[None, str]:
+    """The layout rustc writes for a Windows rlib whose names fit their headers: two `/` members, no `//` table."""
+    archive = joined(
+        [
+            b"!<arch>\n", member("/", "0", b"\x00\x00\x00\x00"), member("/", "0", b"\x02\x00\x00\x00\x00\x00\x00\x00"),
+            member("lib.rmeta/", "644", b"object"), member("lib.rmeta-link/", "644", b"object"),
+        ],
+    )
+    assert bounds(member_ranges(archive, false)?) == [200, 206, 266, 272]
+    return Ok(None)
+
+
+pub def test_a_coff_name_table_ends_each_name_with_nul() -> Result[None, str]:
+    """The layout rustc writes for a Windows rlib with long names: NUL-ended names, newline-padded to an even size."""
+    archive = joined(
+        [
+            b"!<arch>\n", member("/", "0", b"\x00\x00\x00\x00"), member("/", "0", b"\x00\x00\x00\x00\x00\x00\x00\x00"),
+            member("//", "", b"first-unit.rcgu.o\x00second-unit.rcgu.o\x00\n"), member("/0", "644", b"object"),
+            member("/18", "644", b"object"),
+        ],
+    )
+    assert bounds(member_ranges(archive, false)?) == [298, 304, 364, 370]
+    return Ok(None)
+
+
+pub def test_a_gnu_name_table_ends_each_name_with_a_slash_and_newline() -> Result[None, str]:
+    """The layout rustc writes for Linux: one `/` index and `/\\n`-ended names, beside an inline short name."""
+    archive = joined(
+        [
+            b"!<arch>\n", member("/", "0", b"\x00\x00\x00\x00"),
+            member("//", "", b"first-unit.rcgu.o/\nsecond-unit.rcgu.o/\n\n"), member("/0", "644", b"object"),
+            member("/19", "644", b"object"), member("short.o/", "644", b"object"),
+        ],
+    )
+    assert bounds(member_ranges(archive, false)?) == [232, 238, 298, 304, 364, 370]
+    return Ok(None)
+
+
+pub def test_a_darwin_archive_keeps_its_name_inside_the_member() -> Result[None, str]:
+    """The Darwin form: the `#1/` name and its NUL alignment precede the data, which starts on eight bytes."""
+    archive = joined(
+        [
+            b"!<arch>\n", member("#1/12", "0", b"__.SYMDEF\x00\x00\x00\x00\x00\x00\x00"),
+            member("#1/8", "644", b"unit.o\x00\x00object"),
+        ],
+    )
+    assert bounds(member_ranges(archive, true)?) == [152, 158]
+    return Ok(None)
+
+
+pub def test_a_damaged_name_table_is_refused() -> Result[None, str]:
+    """A table that ends no name, a name whose NUL is lost and a third linker member are each refused."""
+    index = member("/", "0", b"\x00\x00\x00\x00")
+    unterminated = joined([b"!<arch>\n", index, member("//", "", b"unit-name.rcgu.o"), member("/0", "644", b"object")])
+    match member_ranges(unterminated, false):
+        Ok(_) => return Err("a long-name table that ends no name was accepted")
+        Err(message) => assert "ends no name" in message and "GNU" in message and "COFF" in message, message
+    lost = joined(
+        [
+            b"!<arch>\n", index, index, member("//", "", b"first-unit.rcgu.o\x00second-unit.rcgu.o"),
+            member("/18", "644", b"object"),
+        ],
+    )
+    match member_ranges(lost, false):
+        Ok(_) => return Err("a long name without its terminator was accepted")
+        Err(message) =>
+            assert message == "the GNU or COFF archive long member name is unterminated in its long-name table", message
+    third = joined([b"!<arch>\n", index, index, index, member("short.o/", "644", b"object")])
+    match member_ranges(third, false):
+        Ok(_) => return Err("a third linker member was accepted")
+        Err(message) => assert message == "the indexed archive has an out-of-order symbol table", message
+    return Ok(None)
+
+
+def member(name: str, mode: str, data: bytes) -> bytes:
+    """One member: its 60-byte header as the pinned writer pads it, the data, and the newline after odd data."""
+    header = (
+        pad(name, 16) + pad("0", 12) + pad("0", 6) + pad("0", 6) + pad(mode, 8) + pad(str(len(data)), 10) + "`\n"
+    )
+    if name == "//":
+        header = pad(name, 48) + pad(str(len(data)), 10) + "`\n"
+    mut parts = [header.encode(), data]
+    if len(data) % 2 != 0:
+        parts.append(b"\n")
+    return joined(parts)
+
+
+def pad(text: str, width: int) -> str:
+    """Pad a header field on the right with ASCII spaces."""
+    return text + "                                                "[:width - len(text)]
+
+
+def bounds(ranges: list[ArchiveMemberRange]) -> list[int]:
+    """Flatten member ranges into start and stop offsets."""
+    mut flat: list[int] = []
+    for selected in ranges:
+        flat.append(selected.start)
+        flat.append(selected.stop)
+    return flat

@@ -102,8 +102,7 @@ impl PlanningReads {
             if segment.len() != 64 || !segment.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
                 return None;
             }
-            let metadata = std::fs::metadata(root.join("segments").join(format!("{segment}.seg"))).ok()?;
-            FileGeneration::observe(&metadata)
+            FileGeneration::of_path(&root.join("segments").join(format!("{segment}.seg")))
         })
     }
 

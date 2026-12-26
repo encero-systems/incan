@@ -1,0 +1,105 @@
+"""Every stored disk stamp keeps the text that the Unix status fields spell, byte for byte."""
+
+from rust::std::fs import File, metadata, symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.tempfile import TemporaryDirectory
+from loaf.error_text import io_result, store_io_result
+from loaf.capacity import followed_status
+from loaf.directory_retention import root_stamp
+from loaf.store.backing import file_id_text
+from loaf.store.disk import root as disk_root
+from loaf.store.path import StorePath
+
+
+def unix_stamp(path: str, follow: bool) -> Result[str, str]:
+    """Spell the eight fields the stamps have always stored, read through the Unix status extension."""
+    mut info = symlink_metadata(path).map_err((error) => str(error))?
+    if follow:
+        info = metadata(path).map_err((error) => str(error))?
+    identity = f"{info.dev()}:{info.ino()}:{info.size()}:{info.mode()}"
+    return Ok(f"{identity}:{info.mtime()}:{info.mtime_nsec()}:{info.ctime()}:{info.ctime_nsec()}")
+
+
+def unix_generation(path: str) -> Result[Option[str], str]:
+    """A generation is the stamp of a regular file whose change time has a nanosecond part."""
+    info = metadata(path).map_err((error) => str(error))?
+    if not info.is_file() or info.ctime_nsec() == 0:
+        return Ok(None)
+    return Ok(Some(unix_stamp(path, true)?))
+
+
+def known_file(directory: str) -> Result[StorePath, str]:
+    """Write one ordinary file into the store's disk placement."""
+    path = disk_root(directory).joinpath("payload")
+    store_io_result(path.store_write_bytes(b"known bytes"))?
+    return Ok(path)
+
+
+pub def test_backing_generations_spell_the_unix_stamp() -> Result[None, str]:
+    """A backing observed by name and the descriptor it maps both keep the stored stamp text."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    path = known_file(directory.path().0)?
+    expected = unix_generation(path.value)?
+    assert expected.is_some(), "the test filesystem gives no nanosecond change time"
+    backing = store_io_result(path.store_open_backing())?
+    assert backing.generation == expected, f"{backing.generation} != {expected}"
+    assert backing.length == 11
+    mut mapped = backing.clone()
+    _ = mapped.map()?
+    assert mapped.generation == expected, f"{mapped.generation} != {expected}"
+    observed = store_io_result(path.store_file_generation())?
+    assert observed == expected, f"{observed} != {expected}"
+    return Ok(None)
+
+
+pub def test_a_captured_payload_keeps_the_source_stamp() -> Result[None, str]:
+    """A copied capture records the source's generation as the Unix status fields spell it."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    source = known_file(directory.path().0)?
+    expected = unix_generation(source.value)?
+    target = disk_root(directory.path().0).joinpath("captured")
+    captured = store_io_result(source.store_capture_payload(target, Some(11), false))?
+    assert captured.generation == expected, f"{captured.generation} != {expected}"
+    assert captured.written_bytes == 11
+    return Ok(None)
+
+
+pub def test_a_retained_root_stamp_spells_the_unix_stamp() -> Result[None, str]:
+    """The retained root's stamp observes the directory itself, without following a link."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    root = disk_root(directory.path().0).joinpath("root")
+    store_io_result(root.store_mkdir(false, false))?
+    _ = File.create(f"{root.value}/member").map_err((error) => str(error))?
+    store_io_result(root.store_chmod(true))?
+    expected = unix_stamp(root.value, false)
+    observed = root_stamp(root.value)
+    store_io_result(root.store_chmod(false))?
+    assert observed == expected, f"{observed} != {expected}"
+    return Ok(None)
+
+
+pub def test_a_followed_status_is_the_unix_status() -> Result[None, str]:
+    """Oven's followed status reports the Unix status fields, with the times in nanoseconds and no high id half."""
+    directory = io_result(TemporaryDirectory.try_new())?
+    path = known_file(directory.path().0)?
+    info = metadata(path.value).map_err((error) => str(error))?
+    match followed_status(path.value, true)?:
+        Some(found) =>
+            stamp, _ = found
+            device, inode, inode_high, size, mode, modified, changed = stamp
+            assert (device, inode, inode_high) == (int(info.dev()), int(info.ino()), 0)
+            assert (size, mode) == (11, int(info.mode()))
+            assert modified == int(info.mtime()) * 1000000000 + int(info.mtime_nsec())
+            assert changed == int(info.ctime()) * 1000000000 + int(info.ctime_nsec())
+        None => assert false, "a present file gave no status"
+    assert followed_status(f"{path.value}.absent", false)? is None
+    return Ok(None)
+
+
+pub def test_a_file_id_high_half_shows_only_where_set() -> Result[None, str]:
+    """A zero high half keeps the plain id; a set one is spelled after a `+`, which no other stamp field holds."""
+    assert file_id_text(42, 0) == "42"
+    assert file_id_text(-7, 0) == "-7"
+    assert file_id_text(42, 3) == "42+3"
+    assert file_id_text(42, -1) == "42+-1"
+    return Ok(None)

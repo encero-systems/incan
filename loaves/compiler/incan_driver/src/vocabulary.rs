@@ -5,6 +5,7 @@ use std::path::Path;
 use incan_frontend::ast::{Declaration, FunctionDecl, ImportKind, Program, Span, Visibility};
 use incan_frontend::diagnostics::CompileError;
 use incan_lang::lang::standard_packages::standard_package_namespace_policy;
+use incan_loaf_names::{is_unaddressable, physical};
 
 use crate::unit::UnitDescription;
 
@@ -16,7 +17,7 @@ pub(crate) fn validate_source(
     source: &Path,
 ) -> Result<(), Vec<CompileError>> {
     validate_entry_export(program, unit, source)?;
-    if unit.vocab_desugarer && is_entry_source(unit, source) {
+    if unit.vocab_desugarer && is_entry_source(unit, source)? {
         validate_desugar_export(program)?;
     }
     let policy = standard_package_namespace_policy(&unit.package);
@@ -50,7 +51,7 @@ pub(crate) fn validate_source(
 /// Require the designated entry to export a synchronous function with no parameters or type parameters.
 /// The generated adapter's explicit `VocabRegistration` annotation delegates return-type identity to the checker.
 fn validate_entry_export(program: &Program, unit: &UnitDescription, source: &Path) -> Result<(), Vec<CompileError>> {
-    if is_entry_source(unit, source) {
+    if is_entry_source(unit, source)? {
         registration_export(program)?;
     }
     Ok(())
@@ -78,13 +79,16 @@ pub(crate) fn registration_export(program: &Program) -> Result<&FunctionDecl, Ve
 }
 
 /// Match only an existing authored entry file; missing paths never become equal by both failing canonicalization.
-fn is_entry_source(unit: &UnitDescription, source: &Path) -> bool {
+fn is_entry_source(unit: &UnitDescription, source: &Path) -> Result<bool, Vec<CompileError>> {
     let Some(entry) = &unit.vocab_entry else {
-        return false;
+        return Ok(false);
     };
-    match (unit.project_root.join(entry).canonicalize(), source.canonicalize()) {
-        (Ok(entry), Ok(source)) => entry == source,
-        _ => false,
+    match (physical(&unit.project_root.join(entry)), physical(source)) {
+        (Ok(entry), Ok(source)) => Ok(entry == source),
+        (Err(error), _) | (_, Err(error)) if is_unaddressable(&error) => {
+            Err(vec![CompileError::new(error.to_string(), Span::default())])
+        }
+        _ => Ok(false),
     }
 }
 
