@@ -1,0 +1,56 @@
+"""
+A home a relink has just committed builds its own relink bootstrap: `--home-bootstrap`.
+
+A whole relink builds its bootstrap with the generation installed before it, so a new home holds no bootstrap of its own
+generation, and every clone of it built one from nothing before its first relink, support run or check. After a relink
+commits, the home builds that bootstrap once with the new selection and stops its engines, so each clone of the home
+replays it. The step writes only under `relink-work/relink-bootstrap`, where its log and step row also go, and into the
+home's Bakery. A home that cannot build its own bootstrap is not a base, so a failure fails the relink with its own
+message.
+"""
+
+from rust::std::time import Instant
+from std.fs import Path
+from bootstrap_selection import select_bootstrap_for
+from check_after import CheckedStep, owner_stop
+from options import RelinkLocation
+from projection import bootstrap_build, prepare_bootstrap
+from seed_scripts import installed
+
+pub const HOME_BOOTSTRAP_OPTION: str = "--home-bootstrap"
+# The step's name in its log, its step row and the relink's printed timings.
+pub const HOME_BOOTSTRAP_STEP: str = "home-bootstrap"
+
+
+pub def committed_generation(home: Path) -> Result[str, str]:
+    """The installed generation the home selects, which a relink that commits replaces."""
+    return Ok(installed(home)?.0)
+
+
+pub def home_bootstrap(location: RelinkLocation) -> Result[None, str]:
+    """
+    1. Select the bootstrap's sources for the home's own installation, as the home's next relink selects them. A seed
+       commit the caller names in `SELFBUILD_SEED_SOURCE` describes the installation the relink has just replaced, so
+       it is not read: the selection proves the checkout against the new installation instead.
+    2. Project and build the bootstrap with the home's compiler, then stop the home's engines on every outcome.
+    3. Print the step's duration among the relink's timings, or refuse with the step's own message and log.
+    """
+    started = Instant.now()
+    # 1. The produced home is its own helper home: its bootstrap is built from its installed generation.
+    home = RelinkLocation(
+        repo=location.repo, home=location.home, lane=location.lane, builder=location.builder,
+        helper_home=location.home,
+    )
+    selection = select_bootstrap_for(home, "")?
+    project = prepare_bootstrap(home, selection.platform, selection.seed)?
+    # 2. The log and the step row stay in the projection's own folder, which the next relink reuses.
+    folder = project.parent().parent()
+    built = CheckedStep(name=HOME_BOOTSTRAP_STEP, folder=folder).run(bootstrap_build(home.home, project))
+    stopped = CheckedStep(name=f"{HOME_BOOTSTRAP_STEP}-owner-stop", folder=folder).run(owner_stop(home))
+    # 3. A base that cannot build its bootstrap is refused as such.
+    match built:
+        Err(reason) => return Err(f"the relinked home cannot build its own relink bootstrap: {reason}")
+        Ok(_) => pass
+    stopped?
+    println(f"relink timing {HOME_BOOTSTRAP_STEP}: {started.elapsed().as_secs_f64()}")
+    return Ok(None)

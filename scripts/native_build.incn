@@ -327,7 +327,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
     )
 
 
-def standard_profile_name(profile: StandardProfile) -> str:
+pub def standard_profile_name(profile: StandardProfile) -> str:
     """Map the closed native profile set to the spelling consumed by unit description and rustc."""
     match profile:
         StandardProfile.Release => return "release"
@@ -514,7 +514,7 @@ pub def runtime_root(toolchain: Path) -> Path:
     return toolchain.joinpath("native")
 
 
-def build_standard_package(
+pub def build_standard_package(
     context: NativeContext,
     helper: Path,
     package: str,

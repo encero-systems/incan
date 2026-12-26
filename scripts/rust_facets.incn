@@ -1,0 +1,70 @@
+"""
+Which Loaves have a Rust facet whose suite installed verification runs, and which of them a batch of changes reaches.
+
+Installed verification runs every such suite once per release. Between releases, the relink's `--check-rust --since`
+form runs only the suites a batch can have changed: those of each facet Loaf with a changed file under it, and of each
+facet Loaf whose path dependencies reach a Loaf with a changed file. Both read the same rule, `owns_rust_facet`.
+"""
+
+from std.fs import Path
+from check_support import read
+from release_paths import folded_path, is_within, place_in
+from verification_options import path_closure
+
+
+pub def owns_rust_facet(manifest: str) -> bool:
+    """Return whether a production Loaf manifest declares a Rust library or binary facet."""
+    for line in manifest.split("\n"):
+        selected = line.split("#")[0].strip()
+        if selected == "[rust]" or selected == "[[rust.bin]]":
+            return true
+    return false
+
+
+pub def changed_facet_loaves(root: Path, manifests: list[str], changed: list[str]) -> Result[list[str], str]:
+    """
+    The checkout-relative folders of the facet Loaves a batch reaches, sorted.
+
+    Args:
+        root: The checkout.
+        manifests: Checkout-relative paths of the Loaf manifests under `loaves/`, each read once.
+        changed: Checkout-relative paths of the files the batch changed.
+
+    A changed file belongs to the innermost Loaf folder that holds it. A facet Loaf is selected when a changed file lies
+    under its folder, or when its path dependencies, followed through the Loaves they name, reach a Loaf that holds a
+    changed file. Each facet Loaf's closure is read once.
+    """
+    folders = sorted([folded_path(root.0, Path(manifest).parent().0) for manifest in manifests])
+    mut touched: set[str] = set()
+    for path in changed:
+        if let Some(folder) = innermost(folders, folded_path(root.0, path)):
+            touched.add(folder)
+    mut selected: list[str] = []
+    for folder in folders:
+        if not owns_rust_facet(read(Path(folder).joinpath("loaf.toml"))?):
+            continue
+        if reaches_touched(folder, touched):
+            selected.append(place_in(folder, root.0).unwrap_or(folder))
+    return Ok(selected)
+
+
+def innermost(folders: list[str], path: str) -> Option[str]:
+    """The deepest of `folders` that holds `path`, if any."""
+    mut found: Option[str] = None
+    mut depth = -1
+    for folder in folders:
+        if is_within(path, folder) and len(folder) > depth:
+            found = Some(folder)
+            depth = len(folder)
+    return found
+
+
+def reaches_touched(folder: str, touched: set[str]) -> bool:
+    """Whether a Loaf folder holds a touched Loaf, or its path dependencies reach one."""
+    for touched_folder in touched:
+        if is_within(touched_folder, folder):
+            return true
+    for dependency in path_closure(Path(folder)):
+        if dependency in touched:
+            return true
+    return false
