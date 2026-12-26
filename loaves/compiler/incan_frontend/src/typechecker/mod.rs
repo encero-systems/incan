@@ -195,8 +195,7 @@ use crate::ast::{
 use crate::diagnostics::{CompileError, ErrorKind, errors};
 use crate::loaf_index::LoafIndex;
 use crate::module::{
-    ExportedSymbol, canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
-    exported_symbols, logical_source_import_candidates,
+    ExportedSymbol, canonicalize_source_module_segments, exported_symbols, logical_source_import_candidates,
 };
 use crate::nominal_inventory::{InventoryRevision, NominalInventory};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
@@ -496,6 +495,9 @@ pub struct TypeChecker {
     record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,
     /// The project library this unit links, when it is a unit of that library's own package (DD-0007).
     project_library: Option<String>,
+    /// The module path of this program's entry, set only while checking that entry in a program unit; it is the
+    /// one module that may import its own `main` from the project library's package-internal section.
+    program_entry_module: Option<Vec<String>>,
     /// Test-only cold baseline bypasses local table extraction while retaining the original semantic operations.
     #[cfg(test)]
     legacy_body_checking: bool,

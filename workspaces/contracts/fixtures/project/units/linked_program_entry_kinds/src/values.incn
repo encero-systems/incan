@@ -1,0 +1,6 @@
+"""The value every entry of the project reads."""
+
+
+pub def answer() -> int:
+    """The project's value."""
+    return 7

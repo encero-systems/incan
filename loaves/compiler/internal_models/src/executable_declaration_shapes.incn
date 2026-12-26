@@ -71,6 +71,10 @@ def describe_body_ir_module() -> Description:
             storage="list<record@fd3a233fa0c5>", canonical=true,
         ),
         ModelField(
+            identity=b"\xec\x8c\xb9\x0e\x59\x96", name="decorator_applications",
+            storage="list<record@9d026c8d7e2f>", canonical=true,
+        ),
+        ModelField(
             identity=b"\x51\x5c\x29\xb4\x85\xab", name="entrypoint_effects",
             storage="list<enum@632a0c548a1a>", canonical=true,
         ),
@@ -178,14 +182,12 @@ def describe_constant_declaration() -> Description:
     ])
 
 def describe_decorated_binding_row() -> Description:
-    """Keep a decorated binding as its frame and storage positions and its checked decorator application."""
+    """Keep a decorated binding as its frame and storage positions and the stored decorator application it applies."""
     return model_description(b"\xfd\x3a\x23\x3f\xa0\xc5\x00", "incan.graph.executable/1/DecoratedBindingRow", [
         ModelField(identity=b"\x9d\xff\x50\xdf\x08\xc6", name="frame", storage="u64", canonical=true),
         ModelField(identity=b"\x49\xa2\x5f\x9f\xee\xfa", name="storage", storage="option<u64>", canonical=true),
-        ModelField(
-            identity=b"\x1f\xe2\x89\x20\x59\x36", name="application",
-            storage="record@9d026c8d7e2f", canonical=true,
-        ),
+        ModelField(identity=b"\x81\xcf\xf2\xa8\xc1\xd3", name="application", storage="u64", canonical=true),
+        ModelField(identity=b"\xed\xaf\x3a\x73\x81\x7f", name="relative", storage="boolean", canonical=true),
         ModelField(
             identity=b"\x09\x3c\x63\xf0\xe4\x26", name="frame_scope",
             storage="option<map<string,record@28cdd429f7ec>>", canonical=true,

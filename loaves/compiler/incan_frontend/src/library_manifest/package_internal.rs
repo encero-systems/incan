@@ -1,26 +1,35 @@
 //! The package-internal declaration family of a project's shared library (DD-0007).
 //!
-//! A project's shared library holds every module of its source root but its tests and root entry files, and only the
+//! A project's shared library holds every module of its source root but its tests and its root `lib.incn`, and only the
 //! units of that same project link it: its programs and its tests. Those units are the library's own package, and a
 //! caller in another module of the same package receives every default, private name and field a whole-program
 //! compile gives it. The public family of the library's manifest carries what another package may see, as for any
 //! Loaf; this family carries, beside it, what only the same package may see. It is written only for a project's shared
 //! library and opened only by a unit that names that library as its project library, so another package's view of any
 //! Loaf is unchanged, and a manifest without it is byte for byte what it was before the family existed.
+//!
+//! The family also lists the library's program entries: the `main` of each module that has one, with or without
+//! `pub`. A program of the package whose entry module the library holds binds its entry's `main` from this list, and
+//! only that program may; the name is no public export and no other module can import it.
 
 use incan_semantics_core::CanonicalSymbolId;
 use serde::{Deserialize, Serialize};
 
 use super::{CanonicalIdentityExport, param_default_from_checked};
+use crate::api_metadata::ApiFunction;
 use crate::ast::{Declaration, MethodPartialDecl, Program, Spanned};
 use crate::library_exports::{CheckedExportKind, CheckedMethod, CheckedNamedExport};
 use crate::numeric_conversions::table_position;
 
-/// Stable schema version of the package-internal section.
-pub const PACKAGE_INTERNAL_SCHEMA_VERSION: u32 = 1;
+/// Stable schema version of the package-internal section. Version 2 adds the program entries; a version 1 section
+/// lists none.
+pub const PACKAGE_INTERNAL_SCHEMA_VERSION: u32 = 2;
+
+/// The first section version that lists program entries; an earlier section's library predates them.
+pub const PROGRAM_ENTRIES_SCHEMA_VERSION: u32 = 2;
 
 /// What a project's shared library publishes for the units of its own package alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackageInternalExports {
     pub schema_version: u32,
     /// The parameters a unit of the same package may omit although the public family leaves them required.
@@ -30,6 +39,18 @@ pub struct PackageInternalExports {
     /// family has no record of it, and a unit of the same package may still call it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_partials: Vec<MemberPartialExport>,
+    /// The program entry of each library module that declares one, in module order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_entries: Vec<ProgramEntryExport>,
+}
+
+/// One module's program entry, its module-level `main`: the module, the checked identity of `main` and its
+/// signature, declared as a public function's is, so the program that runs it types it as it types any linked call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramEntryExport {
+    pub module_path: Vec<String>,
+    pub identity: CanonicalIdentityExport,
+    pub function: ApiFunction,
 }
 
 /// One member partial, `capped = partial add(n=COUNT)` inside a class: the owner it belongs to, its name and identity,
@@ -61,7 +82,28 @@ impl PackageInternalExports {
             schema_version: PACKAGE_INTERNAL_SCHEMA_VERSION,
             source_defaults: Vec::new(),
             member_partials: Vec::new(),
+            program_entries: Vec::new(),
         }
+    }
+
+    /// Add each module's program entry, in the order `entries` gives the modules.
+    pub fn with_program_entries<'a>(mut self, entries: impl IntoIterator<Item = &'a ProgramEntryExport>) -> Self {
+        self.program_entries.extend(entries.into_iter().cloned());
+        self
+    }
+
+    /// The program entry of the library module `module_path`, if the library lists one. A section written before
+    /// program entries existed lists none.
+    pub fn program_entry(&self, module_path: &[String]) -> Option<&ProgramEntryExport> {
+        self.program_entries
+            .iter()
+            .find(|entry| entry.module_path == module_path)
+    }
+
+    /// The checked identity of each listed program entry. The library's executable surface publishes each one's frame
+    /// beside its public declarations, outside its public index, so only the program that binds it reads it.
+    pub fn program_entry_identities(&self) -> impl Iterator<Item = CanonicalSymbolId> + '_ {
+        self.program_entries.iter().filter_map(|entry| entry.identity.hydrate())
     }
 
     /// Inventory source defaults outside the compact expression vocabulary for same-package contract compatibility.
@@ -304,6 +346,162 @@ mod tests {
                     .collect::<Vec<_>>()
             });
         assert_eq!(flags, Some(vec![false, true]));
+    }
+
+    /// A module's `main` without `pub` is the library's program entry for that module, and still no public export
+    /// and no API declaration.
+    #[test]
+    fn a_project_library_lists_a_private_main_as_its_modules_program_entry_and_publishes_it_nowhere_else()
+    -> Result<(), String> {
+        let source = "pub def shown() -> int:\n    return 1\n\n\ndef main() -> None:\n    println(shown())\n";
+        let tokens = crate::lexer::lex(source).unwrap_or_default();
+        let program = crate::parser::parse(&tokens).map_err(|_| "unparsed entry module")?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_current_package_identity(Some("demo_project_library".into()));
+        checker.set_current_module_path(Some(vec!["app".to_owned()]));
+        checker
+            .check_test_program(&program)
+            .map_err(|_| "unchecked entry module")?;
+        let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
+        let names = exports.iter().map(|export| export.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["shown"]);
+        let api = crate::api_metadata::collect_checked_api_metadata(&program, &checker, vec!["app".to_owned()]);
+        assert_eq!(api.declarations.len(), 1);
+        let entry = crate::api_metadata::checked_program_entry(
+            &program,
+            &checker,
+            "demo_project_library",
+            vec!["app".to_owned()],
+        )
+        .ok_or("no program entry")?;
+        assert_eq!(
+            (entry.function.name.as_str(), entry.identity.declaration_name.as_str()),
+            ("main", "main")
+        );
+        let section = PackageInternalExports::new().with_program_entries([&entry]);
+        assert!(section.program_entry(&["app".to_owned()]).is_some());
+        assert!(section.program_entry(&["other".to_owned()]).is_none());
+        let metadata = crate::library_manifest::LibraryContractMetadata::default();
+        let contract = crate::typechecker::contract_projection::encode(&metadata, Some(&section))?;
+        let decoded = crate::typechecker::contract_projection::decode(&contract)?.ok_or("missing typed contract")?;
+        assert_eq!(decoded.package_internal, Some(section));
+        Ok(())
+    }
+
+    /// Publish the project library `demo_project_library` holding the entry module `app`, whose `main` has no `pub`,
+    /// with `section_version` as its package-internal section's version, and index it in `directory`.
+    fn indexed_entry_library(
+        directory: &std::path::Path,
+        section_version: u32,
+    ) -> Result<std::sync::Arc<crate::loaf_index::LoafIndex>, Box<dyn std::error::Error>> {
+        let library = "demo_project_library";
+        let module = vec!["app".to_owned()];
+        let source = "pub def shown() -> int:\n    return 1\n\n\ndef main() -> None:\n    println(shown())\n";
+        let program = crate::parser::parse(&crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_current_package_identity(Some(library.into()));
+        checker.set_current_module_path(Some(module.clone()));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
+        let mut api = crate::api_metadata::CheckedApiMetadataPackage {
+            schema_version: crate::api_metadata::CHECKED_API_METADATA_SCHEMA_VERSION,
+            package: None,
+            modules: vec![crate::api_metadata::collect_checked_api_metadata(
+                &program,
+                &checker,
+                module.clone(),
+            )],
+            public_namespaces: Vec::new(),
+        };
+        crate::api_metadata::materialize_checked_api_public_namespaces(&mut api)?;
+        let entry = crate::api_metadata::checked_program_entry(&program, &checker, library, module.clone())
+            .ok_or("no program entry")?;
+        let mut manifest = LibraryManifest::new(library, "0.1.0");
+        manifest
+            .contract_metadata
+            .identity_graph
+            .extend_checked_api_exports(library, &api, &[(module, exports)])?;
+        manifest.contract_metadata.api = Some(api);
+        let mut section = PackageInternalExports::new();
+        section.schema_version = section_version;
+        if section_version >= super::PROGRAM_ENTRIES_SCHEMA_VERSION {
+            section = section.with_program_entries([&entry]);
+        }
+        manifest.package_internal = Some(section);
+        let stem = incan_loaf_names::artifact_stem(library);
+        manifest.write_checked_interface(&directory.join(format!("{stem}.incnlib")))?;
+        Ok(std::sync::Arc::new(crate::loaf_index::LoafIndex::deferred([(
+            library.to_owned(),
+            library.to_owned(),
+            directory.to_owned(),
+            false,
+        )])?))
+    }
+
+    /// Check the generated root of a program whose entry is `app`, as a unit naming `project_library`, against the
+    /// library in `loaves`, and return the refusals.
+    fn check_program_root(
+        loaves: &std::sync::Arc<crate::loaf_index::LoafIndex>,
+        project_library: Option<&str>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let source = "from pub::demo_project_library.app import main\n";
+        let program = crate::parser::parse(&crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_current_package_identity(Some("demo_program".into()));
+        checker.set_current_module_path(Some(vec!["app".to_owned()]));
+        checker.set_project_library(project_library.map(str::to_owned));
+        checker.set_program_entry_module(Some(vec!["app".to_owned()]));
+        checker.set_loaves(std::sync::Arc::clone(loaves));
+        Ok(match checker.check_test_program(&program) {
+            Ok(_) => Vec::new(),
+            Err(errors) => errors.iter().map(|error| format!("{error:?}")).collect(),
+        })
+    }
+
+    /// Only a program of the library's own package binds its entry's `main` without `pub`; a program of another package
+    /// is refused with the ordinary message, and a library built before it listed program entries is refused with the
+    /// advice to rebuild it.
+    #[test]
+    fn a_program_binds_its_private_entry_main_from_its_own_project_library_only()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let current = tempfile::tempdir()?;
+        let loaves = indexed_entry_library(current.path(), super::PACKAGE_INTERNAL_SCHEMA_VERSION)?;
+        assert_eq!(
+            check_program_root(&loaves, Some("demo_project_library"))?,
+            Vec::<String>::new()
+        );
+        let foreign = check_program_root(&loaves, None)?;
+        assert!(
+            foreign.iter().any(|error| error.contains("is not exported by")),
+            "{foreign:?}"
+        );
+        let older = tempfile::tempdir()?;
+        let loaves = indexed_entry_library(older.path(), 1)?;
+        let stale = check_program_root(&loaves, Some("demo_project_library"))?;
+        assert!(
+            stale.iter().any(|error| error.contains("Rebuild the project library")),
+            "{stale:?}"
+        );
+        Ok(())
+    }
+
+    /// A section written before program entries existed reads as one that lists none.
+    #[test]
+    fn a_version_one_section_lists_no_program_entries() -> Result<(), String> {
+        let mut section = PackageInternalExports::new();
+        section.schema_version = 1;
+        let metadata = crate::library_manifest::LibraryContractMetadata::default();
+        let contract = crate::typechecker::contract_projection::encode(&metadata, Some(&section))?;
+        let decoded = crate::typechecker::contract_projection::decode(&contract)?
+            .and_then(|contract| contract.package_internal)
+            .ok_or("missing package-internal section")?;
+        assert_eq!(decoded.schema_version, 1);
+        assert!(decoded.program_entry(&["main".to_owned()]).is_none());
+        Ok(())
     }
 
     /// An empty package-only section omits its default inventory in the typed projection.

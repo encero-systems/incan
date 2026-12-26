@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use incan_frontend::module::{canonicalize_library_declaration_module_path, logical_module_segments_from_file};
+use incan_frontend::module::logical_module_segments_from_file;
+use incan_frontend::registry_metadata::LIBRARY_REGISTRY_ENTRY_MODULE;
 use incan_semantics_core::source_modules::source_module_candidates;
 
 use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
 use crate::sources::collect_incan_source_files;
 
-use super::is_unselected_package_entrypoint;
+use super::is_unselected_library_root;
 
 /// Build the single validated source set used by checked and unprojected library publication.
 ///
@@ -42,7 +43,9 @@ pub fn library_source_seeds(
         .map(|source| source.canonicalize().unwrap_or_else(|_| source.clone()))
         .collect::<BTreeSet<_>>();
     let mut logical_sources = BTreeMap::<Vec<String>, usize>::new();
-    let mut seeds = vec![(path.to_path_buf(), "main".to_string(), vec!["main".to_string()])];
+    // The library's root is the package's root module, `lib`, whatever file holds it; `main` is an ordinary module.
+    let root = LIBRARY_REGISTRY_ENTRY_MODULE.to_owned();
+    let mut seeds = vec![(path.to_path_buf(), root.clone(), vec![root])];
     for source_file in source_files {
         let canonical = source_file.canonicalize().unwrap_or_else(|_| source_file.clone());
         if canonical == entry_path || excluded.contains(&canonical) {
@@ -51,7 +54,7 @@ pub fn library_source_seeds(
         let Some(path_segments) = logical_module_segments_from_file(&session.source_root, &source_file) else {
             continue;
         };
-        if is_unselected_package_entrypoint(&session.source_root, &source_file, &entry_path) {
+        if is_unselected_library_root(&session.source_root, &source_file, &entry_path) {
             continue;
         }
         if own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str()))) {
@@ -95,7 +98,7 @@ pub fn library_source_seeds(
             selected_source.display()
         )));
     }
-    let existing = if canonicalize_library_declaration_module_path(&path_segments) == ["lib"] {
+    let existing = if path_segments == [LIBRARY_REGISTRY_ENTRY_MODULE] {
         Some(entry_path.as_path())
     } else {
         logical_sources

@@ -1,0 +1,220 @@
+//! Capture and admit one source module's publication contribution under its checked namespace identity.
+
+use super::{
+    Arc, BTreeMap, BTreeSet, Declaration, ImportKind, LIBRARY_REGISTRY_ENTRY_MODULE, ParsedModule, PublicationFacts,
+    TypeChecker, Visibility, collect_checked_api_alias_metadata, collect_checked_api_metadata,
+    collect_checked_made_private_types, collect_checked_public_exports_with_origin_pool,
+    collect_checked_registry_metadata,
+};
+use incan_frontend::api_metadata::checked_program_entry;
+use incan_frontend::library_publication::ModulePublication;
+
+#[cfg(test)]
+mod tests;
+
+type ModuleRows = (
+    (Vec<String>, Arc<[super::CheckedNamedExport]>),
+    super::CheckedApiMetadata,
+    super::CheckedApiMetadata,
+    super::CheckedRegistryMetadataModule,
+);
+
+impl PublicationFacts {
+    /// Gather declaration-owned values once, before the checker releases its transient expression facts.
+    pub(super) fn capture_module(
+        &mut self,
+        module: &ParsedModule,
+        checker: &TypeChecker,
+        entry: bool,
+    ) -> ModulePublication {
+        let exports = collect_checked_public_exports_with_origin_pool(&module.ast, checker, &mut self.type_origins);
+        let published_path = if entry {
+            Vec::new()
+        } else {
+            module.path_segments.clone()
+        };
+        let registry_path = match (entry, self.inspection) {
+            (false, _) => module.path_segments.clone(),
+            (true, false) => vec![LIBRARY_REGISTRY_ENTRY_MODULE.to_owned()],
+            (true, true) => module
+                .file_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(|stem| vec![stem.to_owned()])
+                .unwrap_or_else(|| module.path_segments.clone()),
+        };
+        let mut native_queries = checker.observed_rust_metadata_queries();
+        let mut public_native = BTreeSet::new();
+        for declaration in &module.ast.declarations {
+            let Declaration::Import(import) = &declaration.node else {
+                continue;
+            };
+            let ImportKind::RustFrom {
+                crate_name,
+                path,
+                items,
+                ..
+            } = &import.kind
+            else {
+                continue;
+            };
+            for item in items {
+                let canonical = std::iter::once(crate_name.as_str())
+                    .chain(path.iter().map(String::as_str))
+                    .chain(std::iter::once(item.name.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if import.visibility == Visibility::Public {
+                    public_native.insert(canonical.clone());
+                }
+                native_queries.insert(canonical);
+            }
+        }
+        let aliases = collect_checked_api_alias_metadata(&module.ast, registry_path.clone());
+        let registries = collect_checked_registry_metadata(checker.type_info(), registry_path, &self.package);
+        let registry_types = registries
+            .entries
+            .iter()
+            .map(|entry| entry.owner_types.clone())
+            .collect();
+        let mut operations: Vec<_> = checker
+            .type_info()
+            .declarations
+            .provider_operations
+            .values()
+            .cloned()
+            .collect();
+        operations.sort_by(|left, right| left.operation.cmp(&right.operation));
+        let mut capabilities: Vec<_> = checker
+            .type_info()
+            .declarations
+            .capabilities
+            .values()
+            .filter(|value| value.is_public)
+            .cloned()
+            .collect();
+        capabilities.sort_by(|left, right| left.capability.cmp(&right.capability));
+        let export_origins = exports
+            .first()
+            .map(|export| Arc::clone(&export.identity.type_origins))
+            .unwrap_or_default();
+        ModulePublication {
+            package: self.package.clone(),
+            module_path: module.path_segments.clone(),
+            exports: exports.into(),
+            export_origins,
+            api: collect_checked_api_metadata(&module.ast, checker, module.path_segments.clone()),
+            aliases,
+            registries,
+            registry_types,
+            made_private_types: collect_checked_made_private_types(&module.ast, &published_path),
+            operations,
+            capabilities,
+            native_meanings: checker
+                .type_info()
+                .selected_native_meanings()
+                .map(|(owner, meaning)| (owner.clone(), Arc::clone(meaning)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+            native_queries,
+            public_native,
+            program_entry: checked_program_entry(&module.ast, checker, &self.package, module.path_segments.clone()),
+        }
+    }
+
+    /// Reassemble sparse checker observations and admitted namespaces in the original collected-module order.
+    /// Moving the four aligned projections preserves package bytes without copying metadata payloads.
+    pub(super) fn order_modules(&mut self, modules: &[ParsedModule]) -> super::CliResult<()> {
+        let count = self.exports_by_source_module.len();
+        if [
+            self.api_modules.len(),
+            self.alias_modules.len(),
+            self.registry_modules.len(),
+        ]
+        .iter()
+        .any(|length| *length != count)
+        {
+            return Err(super::CliError::failure(
+                "library publication module projections are misaligned",
+            ));
+        }
+        let positions: std::collections::HashMap<_, _> = modules
+            .iter()
+            .enumerate()
+            .map(|(index, module)| (module.path_segments.as_slice(), index))
+            .collect();
+        let mut ordered: Vec<Option<ModuleRows>> = (0..modules.len()).map(|_| None).collect();
+        let exports = std::mem::take(&mut self.exports_by_source_module);
+        let api = std::mem::take(&mut self.api_modules);
+        let aliases = std::mem::take(&mut self.alias_modules);
+        let registries = std::mem::take(&mut self.registry_modules);
+        for (((exports, api), aliases), registries) in exports.into_iter().zip(api).zip(aliases).zip(registries) {
+            let index = positions.get(exports.0.as_slice()).ok_or_else(|| {
+                super::CliError::failure(format!(
+                    "library publication names an uncollected module `{}`",
+                    exports.0.join("::")
+                ))
+            })?;
+            if ordered[*index].replace((exports, api, aliases, registries)).is_some() {
+                return Err(super::CliError::failure("library publication repeats a source module"));
+            }
+        }
+        self.exports_by_source_module.reserve(count);
+        self.api_modules.reserve(count);
+        self.alias_modules.reserve(count);
+        self.registry_modules.reserve(count);
+        for (row, module) in ordered.into_iter().zip(modules) {
+            let (exports, api, aliases, registries) = row.ok_or_else(|| {
+                super::CliError::failure(format!(
+                    "library publication has no contribution for `{}`",
+                    module.path_segments.join("::")
+                ))
+            })?;
+            self.exports_by_source_module.push(exports);
+            self.api_modules.push(api);
+            self.alias_modules.push(aliases);
+            self.registry_modules.push(registries);
+        }
+        Ok(())
+    }
+
+    /// Move unretained exports, API, registry and native-query collections into the ordinary package projection.
+    pub(super) fn absorb_module(&mut self, contribution: ModulePublication, checker: &TypeChecker) {
+        self.collect_native_rust_items(contribution.native_queries, &contribution.public_native, checker);
+        self.collect_provider_operations(&contribution.operations);
+        self.collect_capability_declarations(&contribution.capabilities);
+        self.made_private_types.extend(contribution.made_private_types);
+        self.api_modules.push(contribution.api);
+        self.alias_modules.push(contribution.aliases);
+        self.registry_modules.push(contribution.registries);
+        self.exports_by_source_module
+            .push((contribution.module_path, contribution.exports));
+        self.program_entries.extend(contribution.program_entry);
+    }
+
+    /// Feed the ordinary package projection with either a freshly checked or an admitted module contribution.
+    /// API, registry and native-query projections are copied at their mutable package boundary; exports share one
+    /// payload.
+    pub fn admit_module(&mut self, contribution: &ModulePublication, checker: &TypeChecker) {
+        self.collect_native_rust_items(
+            contribution.native_queries.clone(),
+            &contribution.public_native,
+            checker,
+        );
+        self.collect_provider_operations(&contribution.operations);
+        self.collect_capability_declarations(&contribution.capabilities);
+        self.made_private_types
+            .extend(contribution.made_private_types.iter().cloned());
+        self.api_modules.push(contribution.api.clone());
+        self.alias_modules.push(contribution.aliases.clone());
+        let mut registries = contribution.registries.clone();
+        for (entry, types) in registries.entries.iter_mut().zip(&contribution.registry_types) {
+            entry.owner_types = types.clone();
+        }
+        self.registry_modules.push(registries);
+        self.exports_by_source_module
+            .push((contribution.module_path.clone(), Arc::clone(&contribution.exports)));
+        self.program_entries.extend(contribution.program_entry.iter().cloned());
+    }
+}

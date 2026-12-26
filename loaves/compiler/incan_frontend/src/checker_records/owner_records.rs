@@ -171,8 +171,8 @@ impl OwnerRecordContext<'_> {
         }))
     }
 
-    /// The projectable declarations an owner reads, by their stable identities; the reason to fall back when a
-    /// method's dependency, or a package function, has no stable identity.
+    /// Project stable declaration dependencies. The owner's library reads local source signatures; foreign packages
+    /// retain their boundary. Missing stable method or package-function identities remain explicit refusals.
     fn dependency_reads(
         &self,
         canonical: &incan_semantics_core::CanonicalSymbolId,
@@ -180,6 +180,10 @@ impl OwnerRecordContext<'_> {
         method: bool,
     ) -> Result<Vec<CheckedOwnerDependencyRead>, String> {
         let mut dependency_reads = Vec::new();
+        let own_package = match &canonical.origin {
+            incan_semantics_core::SymbolOrigin::Package { library, .. } => Some(library.as_str()),
+            _ => None,
+        };
         for dependency in semantic_owner
             .into_iter()
             .flat_map(|owner| self.dependencies.direct_dependencies_from([owner.clone()]))
@@ -188,9 +192,10 @@ impl OwnerRecordContext<'_> {
                 continue;
             }
             let (package, module_path) = match &dependency.target.origin {
-                incan_semantics_core::SymbolOrigin::Package { library, module_path } => {
-                    (Some(library.clone()), module_path)
-                }
+                incan_semantics_core::SymbolOrigin::Package { library, module_path } => (
+                    (own_package != Some(library.as_str())).then(|| library.clone()),
+                    module_path,
+                ),
                 incan_semantics_core::SymbolOrigin::Module(module_path) => (None, module_path),
                 _ => continue,
             };
@@ -200,7 +205,10 @@ impl OwnerRecordContext<'_> {
             ) else {
                 if method
                     || (dependency.target.kind == incan_semantics_core::SemanticSourceTargetKind::Function
-                        && package.is_some())
+                        && matches!(
+                            &dependency.target.origin,
+                            incan_semantics_core::SymbolOrigin::Package { .. }
+                        ))
                 {
                     let owner_kind = if method { "method" } else { "checked" };
                     return Err(format!(

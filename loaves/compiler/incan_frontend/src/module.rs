@@ -14,9 +14,8 @@ mod source_imports;
 
 pub use exports::{exported_symbols, exported_type_like_docs};
 pub use source_imports::{
-    canonicalize_library_declaration_module_path, canonicalize_source_module_segments,
-    logical_module_segments_from_file, logical_source_import_candidates, logical_source_path_candidates,
-    resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
+    canonicalize_source_module_segments, logical_module_segments_from_file, logical_source_import_candidates,
+    logical_source_path_candidates, resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
     resolve_source_module_import_from_source_file, resolve_source_module_import_probing,
     resolve_standard_source_module, self_import_diagnostic_message,
 };

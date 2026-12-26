@@ -41,7 +41,7 @@ fn functions(count: usize, decorated: bool) -> String {
 }
 
 /// Check one library module and build its Body IR.
-fn checked_module(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
+pub(super) fn checked_module(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Error>> {
     let parse = |source: &str| -> Result<_, String> {
         let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
@@ -72,15 +72,15 @@ fn checked_module(source: &str) -> Result<BodyIrModule, Box<dyn std::error::Erro
 }
 
 /// The encoded namespace record and planning roster of one module, with its scope records.
-struct Records {
-    namespace: Vec<u8>,
+pub(super) struct Records {
+    pub(super) namespace: Vec<u8>,
     roster: Vec<u8>,
     scopes: ExecutableScopeRecords,
 }
 
 impl Records {
     /// Pack the module's scopes and encode both records the way the producer publishes them.
-    fn of(module: &mut BodyIrModule) -> Result<Self, String> {
+    pub(super) fn of(module: &mut BodyIrModule) -> Result<Self, String> {
         let scopes = ExecutableScopeRecords::pack(SOURCE, module)?;
         let namespace = encode_graph_executable_namespace(SOURCE, module, &scopes.digests, &scopes.slots)?;
         let roster = encode_namespace_plan_roster(SOURCE, module, &scopes, &[])?;
@@ -92,7 +92,7 @@ impl Records {
     }
 
     /// Resolve a scope digest from this module's own scope records.
-    fn scope(&self, digest: &str) -> Result<SharedIdentities, String> {
+    pub(super) fn scope(&self, digest: &str) -> Result<SharedIdentities, String> {
         let bytes = self.scopes.values.get(digest).ok_or("missing decorated test scope")?;
         Ok(open_graph_executable_scope(bytes, SOURCE, digest)?)
     }

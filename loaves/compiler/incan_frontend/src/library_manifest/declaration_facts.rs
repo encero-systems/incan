@@ -70,13 +70,9 @@ impl<'a> DeclarationFacts<'a> {
         Some(identity)
     }
 
-    /// Locate the selected checked source module, using the same stable root spelling as its API declarations.
+    /// Locate the selected checked source module by the module path its API declarations name.
     pub(super) fn authored_source(&self, module: &[String]) -> Option<&AuthoredSource> {
-        let sources = self.authored?;
-        sources.get(module).or_else(|| {
-            let path = crate::module::canonicalize_library_declaration_module_path(module);
-            sources.get(&path)
-        })
+        self.authored?.get(module)
     }
 
     /// Require every captured API declaration to have one admitted authored file.

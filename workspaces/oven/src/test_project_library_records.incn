@@ -68,16 +68,107 @@ pub def test_a_library_body_edit_checks_and_lowers_only_that_body() -> Result[No
 
 def count_library_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
     """Compare the work of a first run, a run after one library edit and a run of the second program."""
-    # 1. Three functions of the edited module, one of the nested module and one entry; the program's native entry is
-    #    one more lowered function.
-    assert run_counts(binary, project, bakery, "src/main.incn", "7\n")? == [5, 0, 6, 0]
-    # 2. The entry's own checked body is not read again, because the library's interface is the same. The edited
-    #    body is lowered; `steady`, `doubled` and the native entry are reused, and `main` and `nested_marker` come back
-    #    with their unchanged modules.
+    # 1. Three functions of the edited module, one of the nested module and the entry `main`, all in the library. The
+    #    program links that `main` and lowers nothing of its own: its native entry is emitted by the driver, not lowered.
+    assert run_counts(binary, project, bakery, "src/main.incn", "7\n")? == [5, 0, 5, 0]
+    # 2. The edited body is checked and lowered; `steady` and `doubled` are reused, and `main` and `nested_marker` come
+    #    back with their unchanged modules, uncounted. The program has nothing to lower again.
     write_three_functions(project, 9)?
-    assert run_counts(binary, project, bakery, "src/main.incn", "9\n")? == [1, 3, 1, 3]
+    assert run_counts(binary, project, bakery, "src/main.incn", "9\n")? == [1, 2, 1, 2]
     # 3. Only the second entry and its native entry are new.
     assert run_counts(binary, project, bakery, "tools/second.incn", "9\n")? == [1, 0, 2, 0]
+    return Ok(None)
+
+
+pub def test_each_program_runs_its_entry_module_from_the_library() -> Result[None, str]:
+    """
+    The entry modules of a project's two programs are modules of its shared library, compiled there once.
+
+    1. The first program's run checks the library's functions: `answer`, both entry modules' `main`, `shown` and
+       `nested_marker`; the program itself lowers nothing, since the driver emits its native entry.
+    2. The second program's run checks and lowers nothing.
+    3. A body edit of the second entry module's `main` and one of the library module's `answer` rebuild the same work.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    bakery = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_project(project, 7)?
+    write(project.joinpath("src/main.incn"), ENTRY_MAIN)?
+    write(project.joinpath("src/second.incn"), ENTRY_SECOND.replace("OFFSET", "1"))?
+    outcome = count_entry_edits(binary, project, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+const ENTRY_MAIN: str = """from values import answer
+
+
+pub def shown() -> int:
+    return answer()
+
+
+def main() -> None:
+    println(shown())
+"""
+
+
+const ENTRY_SECOND: str = """from main import shown
+
+
+def main() -> None:
+    println(shown() + OFFSET)
+"""
+
+
+def count_entry_edits(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """Run both programs, then compare an entry module's body edit with a library module's."""
+    # 1. `answer`, `shown`, both `main` functions and `nested_marker`, all in the library; a program that links its
+    #    entry lowers nothing of its own, since the driver emits its native entry.
+    assert run_counts(binary, project, bakery, "src/main.incn", "7\n")? == [5, 0, 5, 0]
+    # 2. The library is linked as it is, and the second program has nothing to lower either.
+    assert run_counts(binary, project, bakery, "src/second.incn", "8\n")? == [0, 0, 0, 0]
+    # 3. One body each, checked and lowered again; the native entries stay.
+    write(project.joinpath("src/second.incn"), ENTRY_SECOND.replace("OFFSET", "2"))?
+    entry_edit = run_counts(binary, project, bakery, "src/second.incn", "9\n")?
+    write_provider(project, 8)?
+    module_edit = run_counts(binary, project, bakery, "src/second.incn", "10\n")?
+    assert entry_edit[0] == 1 and entry_edit[2] == 1, f"an entry body edit did {entry_edit}"
+    assert entry_edit == module_edit, f"an entry body edit did {entry_edit}, a library body edit {module_edit}"
+    return Ok(None)
+
+
+pub def test_an_entry_body_edit_rebuilds_only_the_library_body() -> Result[None, str]:
+    """
+    A program's own entry module is a module of the shared library, so a body edit of it does the work a body edit of
+    any other library module does: one body checked and lowered in the library, and the program, which compiles none
+    of its own source, links the library again without its unit being compiled again.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    bakery = scratch.path().joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_project(project, 7)?
+    write(project.joinpath("src/main.incn"), ENTRY_MAIN)?
+    outcome = count_own_entry_edit(binary, project, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def count_own_entry_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """Run the first program, then compare a body edit of its own entry module with one of a library module."""
+    run_counts(binary, project, bakery, "src/main.incn", "7\n")?
+    write(project.joinpath("src/main.incn"), ENTRY_MAIN.replace("println(shown())", "println(shown() + 1)"))?
+    entry_edit = run_counts(binary, project, bakery, "src/main.incn", "8\n")?
+    write_provider(project, 8)?
+    module_edit = run_counts(binary, project, bakery, "src/main.incn", "9\n")?
+    # Each edit checks and lowers one library body and compiles nothing of the program. The edited entry module also
+    # holds the unchanged `shown`, which is reused within it; the edited `values` holds `answer` alone, and unchanged
+    # modules come back uncounted.
+    assert entry_edit == [1, 1, 1, 1], f"an entry body edit did {entry_edit}"
+    assert module_edit == [1, 0, 1, 0], f"a library body edit did {module_edit}"
     return Ok(None)
 
 

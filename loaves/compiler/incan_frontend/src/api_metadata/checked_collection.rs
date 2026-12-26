@@ -124,6 +124,49 @@ fn collect_api(
     )
 }
 
+/// The program entry of one checked module of the library `package`: its module-level `main`, with or without `pub`,
+/// declared as the public API declares a function. None when the module declares no `main`.
+pub fn checked_program_entry(
+    program: &Program,
+    checker: &TypeChecker,
+    package: &str,
+    module_path: Vec<String>,
+) -> Option<crate::library_manifest::ProgramEntryExport> {
+    let (entry, span) = crate::library_exports::checked_program_entry(program, checker)?;
+    let Declaration::Function(function) = &program.declarations.iter().find(|decl| decl.span == span)?.node else {
+        return None;
+    };
+    let identity =
+        crate::library_manifest::CanonicalIdentityExport::from_canonical(package, entry.identity.canonical.as_ref()?)?;
+    let (export, signature) = checked_source_function(std::slice::from_ref(&entry), checker, span)?;
+    let declaration = api_function(
+        function,
+        span,
+        export,
+        signature,
+        checker,
+        &module_path,
+        ParameterDefaults::Public,
+    );
+    let metadata = crate::library_manifest::with_checked_type_origins(
+        CheckedApiMetadata {
+            schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+            derivable_traits: Vec::new(),
+            module_path: module_path.clone(),
+            declarations: vec![ApiDeclaration::Function(declaration)],
+        },
+        &checker.checked_nominal_type_origins(),
+    );
+    match metadata.declarations.into_iter().next()? {
+        ApiDeclaration::Function(function) => Some(crate::library_manifest::ProgramEntryExport {
+            module_path,
+            identity,
+            function,
+        }),
+        _ => None,
+    }
+}
+
 /// Attach checked alias targets after the source declaration list has been collected.
 fn attach_checked_alias_projections(
     declarations: &mut [ApiDeclaration],

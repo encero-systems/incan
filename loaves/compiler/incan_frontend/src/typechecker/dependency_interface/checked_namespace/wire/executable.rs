@@ -45,7 +45,7 @@ use incan_semantics_core::record_identity::{CheckedRename, RecordIdentityAbsence
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
 pub(super) mod decorated;
-use decorated::{DecoratedBindingRow, DecoratedLayout};
+use decorated::{DecoratedBindingRow, DecoratedLayout, DecoratedRows};
 
 /// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their
 /// member identities, and the `default [...]` fields are not written and restored as `Default::default()`.
@@ -86,21 +86,22 @@ macro_rules! model_with_omissions {
     };
 }
 
-/// Project a module with its decorated bindings as [`DecoratedBindingRow`]s, and keep the selective module reader on
-/// the same field identities as the complete projection.
+/// Project a module with its decorated bindings as [`DecoratedBindingRow`]s, and keep the selective module
+/// reader on the same field identities as the complete projection.
 ///
 /// Each binding's original travels at its wrapper's position in `bodies`, and its module storage is left out of
 /// `static_declarations`; [`decorated::expand`] rebuilds both when the module is restored. The schema lists
-/// `decorated_bindings` first.
+/// `decorated_bindings` first and the distinct applications they point at, `decorator_applications`, second.
 macro_rules! module_projection {
     (BodyIrModule {
         decorated_bindings : $decorated:literal,
+        decorator_applications : $applications:literal,
         $($field:ident : $id:literal),* $(,)?
     } default [$($omitted:ident),+]) => {
         /// Project every persisted field, taking the frames, storage and binding rows from the decorated layout.
         fn project_module(module: &BodyIrModule, layout: &DecoratedLayout) -> Cell {
             let BodyIrModule { decorated_bindings: _, $($field),*, $($omitted: _),+ } = module;
-            let mut fields = vec![($decorated, layout.rows())];
+            let mut fields = vec![($decorated, layout.rows()), ($applications, layout.applications())];
             $(fields.push(($id, match stringify!($field) {
                 "bodies" => layout.bodies(module),
                 "static_declarations" => layout.statics(module),
@@ -110,24 +111,29 @@ macro_rules! module_projection {
         }
 
         /// Restore the persisted fields and return the binding rows that complete the frames and storage.
-        fn restore_module(value: Cell) -> Result<(BodyIrModule, Vec<DecoratedBindingRow>), String> {
+        fn restore_module(value: Cell) -> Result<(BodyIrModule, DecoratedRows), String> {
             let Cell::Record(fields) = value else {
                 return Err("expected checked executable BodyIrModule".into());
             };
-            let [decorated, $($field),*] = read_fields(fields, [$decorated, $($id),*])?;
+            let [decorated, applications, $($field),*] = read_fields(fields, [$decorated, $applications, $($id),*])?;
             let module = BodyIrModule {
                 decorated_bindings: Vec::new(),
                 $($field: Project::restore($field)?,)*
                 $($omitted: Default::default(),)+
             };
-            Ok((module, Vec::restore(decorated)?))
+            let rows = DecoratedRows { rows: Vec::restore(decorated)?, applications: Vec::restore(applications)? };
+            Ok((module, rows))
         }
 
         /// Read the module shell without the three declaration lists supplied by indexed row selection.
         pub(super) fn restore_module_shell(
             mut read: impl FnMut(&[u8]) -> Result<Cell, String>,
-        ) -> Result<(BodyIrModule, Vec<DecoratedBindingRow>), String> {
-            let fields: [(&str, u64); 16] = [("decorated_bindings", $decorated), $( (stringify!($field), $id), )*];
+        ) -> Result<(BodyIrModule, DecoratedRows), String> {
+            let fields: [(&str, u64); 17] = [
+                ("decorated_bindings", $decorated),
+                ("decorator_applications", $applications),
+                $( (stringify!($field), $id), )*
+            ];
             let cells = fields.into_iter().map(|(name, identity)| {
                 let cell = match name {
                     "bodies" | "nominal_declarations" | "loaf_callables" => Cell::List(Vec::new()),

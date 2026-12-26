@@ -3,8 +3,14 @@
 //! A binding's visible wrapper, its module storage and its replacement initializer are each the original declaration
 //! plus parts of that application, so the wire carries the original once, at the wrapper's position in `bodies`, and
 //! leaves the storage out of `static_declarations`. Opening the record rebuilds both with the producer's builders.
+//!
+//! The module stores each distinct application once. An application is stored relative to its original: the original's
+//! identity appears with an empty name and its spans count from the original's start, so every function one decorator
+//! applies to in the same way shares one stored application, and a binding's row stays the same size whatever its
+//! decorator does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use incan_semantics_core::CanonicalSymbolId;
@@ -23,10 +29,19 @@ pub(in super::super) struct DecoratedBindingRow {
     pub(in super::super) frame: usize,
     /// Position of the binding's module storage in `static_declarations`; a generic binding has none.
     pub(in super::super) storage: Option<usize>,
-    /// What the decorator chain adds to the original in the replacement initializer.
-    pub(in super::super) application: DecoratorApplication,
+    /// Position in the module's stored applications of what the decorator chain adds to the original.
+    pub(in super::super) application: usize,
+    /// Whether that application is stored relative to the original; one that cannot be is stored as it is.
+    pub(in super::super) relative: bool,
     /// The wrapper's own nominal scope, when a projection gives it a different one than the original's.
     pub(in super::super) frame_scope: Option<SharedIdentities>,
+}
+
+/// A restored module's binding rows and the distinct applications they point at.
+#[derive(Debug, Default)]
+pub(in super::super) struct DecoratedRows {
+    pub(in super::super) rows: Vec<DecoratedBindingRow>,
+    pub(in super::super) applications: Vec<DecoratorApplication>,
 }
 
 /// A binding's visible wrapper and the module storage whose initializer evaluates its decorator chain.
@@ -51,13 +66,23 @@ fn computed_initializer(storage: StaticDeclaration) -> Result<Body, String> {
 }
 
 impl DecoratedBindingRow {
-    /// Rebuild the wrapper and storage from the original body that this row's frame position holds on the wire.
+    /// Rebuild the wrapper and storage from the original body that this row's frame position holds on the wire, and
+    /// `stored`, the application at this row's position in the module's stored applications.
     ///
     /// A declaration projection carries no statements: its application has none, and the rebuilt wrapper drops its
     /// own the same way.
-    pub(in super::super) fn rebuild(&self, original: &Body) -> Result<RebuiltBinding, String> {
-        let projected = self.application.block.stmts.is_empty();
-        let initializer = self.application.clone().initializer(original);
+    pub(in super::super) fn rebuild(
+        &self,
+        stored: &DecoratorApplication,
+        original: &Body,
+    ) -> Result<RebuiltBinding, String> {
+        let application = if self.relative {
+            placed(stored, original, Placement::Absolute).ok_or("decorator application does not fit its original")?
+        } else {
+            stored.clone()
+        };
+        let projected = application.block.stmts.is_empty();
+        let initializer = application.initializer(original);
         let storage =
             replacement_storage(original, initializer).ok_or("decorated original has no canonical identity")?;
         let mut wrapper = decorated_wrapper(original, &storage).ok_or("decorated replacement is not callable")?;
@@ -74,6 +99,7 @@ impl DecoratedBindingRow {
 /// Where each decorated binding of a module sits, proven to rebuild exactly before anything is written.
 pub(in super::super) struct DecoratedLayout {
     rows: Vec<DecoratedBindingRow>,
+    applications: StoredApplications,
     frames: HashMap<usize, usize>,
     storage: BTreeSet<usize>,
 }
@@ -83,6 +109,7 @@ impl DecoratedLayout {
     pub(in super::super) fn of(module: &BodyIrModule) -> Result<Self, String> {
         let mut layout = Self {
             rows: Vec::with_capacity(module.decorated_bindings.len()),
+            applications: StoredApplications::default(),
             frames: HashMap::new(),
             storage: BTreeSet::new(),
         };
@@ -110,15 +137,18 @@ impl DecoratedLayout {
                 }
                 _ => return Err("decorated binding has an invalid initialization".into()),
             };
+            let application = DecoratorApplication::of(initializer);
+            if application.clone().initializer(original) != *initializer {
+                return Err("decorated initializer differs from its original and application".into());
+            }
+            let (stored, relative) = stored_application(application, original);
             let mut row = DecoratedBindingRow {
                 frame: 0,
                 storage,
-                application: DecoratorApplication::of(initializer),
+                application: layout.applications.position(stored),
+                relative,
                 frame_scope: None,
             };
-            if row.application.clone().initializer(original) != *initializer {
-                return Err("decorated initializer differs from its original and application".into());
-            }
             row.frame = layout.frame_of(module, frames.get(identity), original, &mut row)?;
             layout.frames.insert(row.frame, layout.rows.len());
             if let Some(position) = row.storage {
@@ -167,7 +197,11 @@ impl DecoratedLayout {
             let frame = &module.bodies[position];
             let scope = &frame.named_type_identities;
             row.frame_scope = (*scope != original.named_type_identities).then(|| Arc::clone(scope));
-            if row.rebuild(original)?.wrapper == *frame {
+            if row
+                .rebuild(&self.applications.stored[row.application], original)?
+                .wrapper
+                == *frame
+            {
                 return Ok(position);
             }
         }
@@ -177,6 +211,11 @@ impl DecoratedLayout {
     /// Project the binding rows in binding order.
     pub(in super::super) fn rows(&self) -> Cell {
         Cell::List(self.rows.iter().map(Project::project).collect())
+    }
+
+    /// Project the distinct stored applications in first-use order.
+    pub(in super::super) fn applications(&self) -> Cell {
+        Cell::List(self.applications.stored.iter().map(Project::project).collect())
     }
 
     /// Project the frames, with each binding's original at its wrapper's position.
@@ -222,11 +261,15 @@ fn by_identity<'a>(
 }
 
 /// Complete a restored module: rebuild each wrapper at its frame and each storage at its position, and the bindings.
-pub(in super::super) fn expand(module: &mut BodyIrModule, rows: Vec<DecoratedBindingRow>) -> Result<(), String> {
+pub(in super::super) fn expand(module: &mut BodyIrModule, decorated: DecoratedRows) -> Result<(), String> {
+    let DecoratedRows { rows, applications } = decorated;
     let mut frames = BTreeSet::new();
     let mut storage = BTreeMap::new();
     module.decorated_bindings.reserve(rows.len());
     for row in rows {
+        let stored = applications
+            .get(row.application)
+            .ok_or("decorated binding names no stored application")?;
         if !frames.insert(row.frame) {
             return Err("decorated bindings share a frame".into());
         }
@@ -237,7 +280,7 @@ pub(in super::super) fn expand(module: &mut BodyIrModule, rows: Vec<DecoratedBin
         let RebuiltBinding {
             wrapper,
             storage: declaration,
-        } = row.rebuild(frame)?;
+        } = row.rebuild(stored, frame)?;
         let original = std::mem::replace(frame, wrapper);
         let binding = match row.storage {
             Some(position) => {
@@ -334,4 +377,173 @@ impl DecoratedPositions {
             Err(before) => StaticRow::Stored(position - before),
         }
     }
+}
+
+/// The distinct applications of a module's bindings, each stored once, in first-use order.
+#[derive(Default)]
+struct StoredApplications {
+    stored: Vec<DecoratorApplication>,
+    /// Stored positions by a hash of their projection; equal applications share a hash.
+    by_hash: HashMap<u64, Vec<usize>>,
+}
+
+impl StoredApplications {
+    /// The position of an equal stored application, storing this one first when there is none.
+    fn position(&mut self, application: DecoratorApplication) -> usize {
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}", application.project()).hash(&mut hasher);
+        let candidates = self.by_hash.entry(hasher.finish()).or_default();
+        if let Some(&position) = candidates
+            .iter()
+            .find(|&&position| self.stored[position] == application)
+        {
+            return position;
+        }
+        let position = self.stored.len();
+        candidates.push(position);
+        self.stored.push(application);
+        position
+    }
+}
+
+/// The direction of a [`placed`] application.
+#[derive(Clone, Copy, PartialEq)]
+enum Placement {
+    /// From the application a binding applies to the one stored relative to its original.
+    Relative,
+    /// From the stored application back to the one its binding applies.
+    Absolute,
+}
+
+/// The form to store an application in and whether it is relative: relative only when it converts back exactly.
+fn stored_application(application: DecoratorApplication, original: &Body) -> (DecoratorApplication, bool) {
+    match placed(&application, original, Placement::Relative) {
+        Some(relative) if placed(&relative, original, Placement::Absolute).as_ref() == Some(&application) => {
+            (relative, true)
+        }
+        _ => (application, false),
+    }
+}
+
+/// Move an application between its absolute and its stored relative form against `original`.
+///
+/// Only the original's identity and the authored spans change. The original's identity is stored with an empty name
+/// and its own spans relative; another declaration's identity stays as it is. Every other authored span (one without
+/// an expansion) moves by the original's start. `None` when the original has no identity.
+fn placed(application: &DecoratorApplication, original: &Body, placement: Placement) -> Option<DecoratorApplication> {
+    let identity = original.canonical.as_ref()?.project();
+    let base = u64::try_from(original.span.start).ok()?;
+    let mut stored = identity.clone();
+    if let Cell::Record(fields) = &mut stored {
+        for (id, value) in fields.iter_mut() {
+            *value = match std::mem::replace(value, Cell::None) {
+                Cell::Text(_) if *id == DECLARATION_NAME => Cell::Text(String::new()),
+                other => place_cell(other, &CellPlacement::spans(base, Placement::Relative)),
+            };
+        }
+    }
+    let (from, to) = match placement {
+        Placement::Relative => (identity, stored),
+        Placement::Absolute => (stored, identity),
+    };
+    let how = CellPlacement {
+        identity: (&from, &to),
+        ..CellPlacement::spans(base, placement)
+    };
+    DecoratorApplication::restore(place_cell(application.project(), &how)).ok()
+}
+
+/// The member identity of a canonical identity's declaration name.
+const DECLARATION_NAME: u64 = 0xd63bdabe07a6;
+/// The member identities of a canonical identity, in projection order.
+const CANONICAL_FIELDS: [u64; 6] = [
+    0x9359f3bb2efa,
+    0x181fdd46fc4a,
+    DECLARATION_NAME,
+    0x0b27c158feb3,
+    0xe471ce42545e,
+    0xbbf073bf62dc,
+];
+
+/// What [`place_cell`] moves: the original's identity cell into its other form, and authored spans by its start.
+struct CellPlacement<'a> {
+    identity: (&'a Cell, &'a Cell),
+    base: u64,
+    placement: Placement,
+}
+
+impl CellPlacement<'static> {
+    /// Move spans only.
+    fn spans(base: u64, placement: Placement) -> Self {
+        Self {
+            identity: (&Cell::None, &Cell::None),
+            base,
+            placement,
+        }
+    }
+}
+
+/// Move one projected cell, and every cell inside it, as [`placed`] describes. Offsets wrap, so the two directions
+/// always invert each other.
+fn place_cell(cell: Cell, how: &CellPlacement<'_>) -> Cell {
+    let all = |items: Vec<Cell>| items.into_iter().map(|item| place_cell(item, how)).collect();
+    match cell {
+        Cell::Record(fields) => {
+            let ids: Vec<u64> = fields.iter().map(|(id, _)| *id).collect();
+            if ids == crate::typechecker::source_span_field_ids() {
+                return Cell::Record(place_span(fields, how));
+            }
+            if ids == CANONICAL_FIELDS {
+                let cell = Cell::Record(fields);
+                return if cell == *how.identity.0 {
+                    how.identity.1.clone()
+                } else {
+                    cell
+                };
+            }
+            Cell::Record(
+                fields
+                    .into_iter()
+                    .map(|(id, value)| (id, place_cell(value, how)))
+                    .collect(),
+            )
+        }
+        Cell::Variant(id, fields) => Cell::Variant(
+            id,
+            fields
+                .into_iter()
+                .map(|(id, value)| (id, place_cell(value, how)))
+                .collect(),
+        ),
+        Cell::Some(inner) => Cell::Some(Box::new(place_cell(*inner, how))),
+        Cell::List(items) => Cell::List(all(items)),
+        Cell::Tuple(items) => Cell::Tuple(all(items)),
+        Cell::Map(entries) => Cell::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (place_cell(key, how), place_cell(value, how)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Move an authored span's start and end by the original's start; a generated span stays.
+fn place_span(fields: Vec<(u64, Cell)>, how: &CellPlacement<'_>) -> Vec<(u64, Cell)> {
+    if !matches!(fields.last(), Some((_, Cell::None))) {
+        return fields;
+    }
+    fields
+        .into_iter()
+        .map(|(id, value)| match value {
+            Cell::Unsigned(offset) => {
+                let moved = match how.placement {
+                    Placement::Relative => offset.wrapping_sub(how.base),
+                    Placement::Absolute => offset.wrapping_add(how.base),
+                };
+                (id, Cell::Unsigned(moved))
+            }
+            value => (id, value),
+        })
+        .collect()
 }

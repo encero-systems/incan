@@ -107,7 +107,8 @@ impl TypeChecker {
         let result = self.check_program_internal(program, preserve_dependency_semantics);
         self.clear_nominal_identity_cache();
         result?;
-        let (_, diagnostics) = super::StoredCallableContracts::settle([self.type_info.stored_callable_evidence()]);
+        let (_, diagnostics) =
+            super::StoredCallableContracts::settle([(self.type_info.stored_callable_evidence(), true)]);
         if diagnostics.is_empty() {
             Ok(())
         } else {

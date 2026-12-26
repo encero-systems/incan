@@ -178,6 +178,9 @@ impl TypeChecker {
         items: &[ImportItem],
         span: Span,
     ) {
+        if self.collect_program_entry_import(import, items, span) {
+            return;
+        }
         // Importing only public namespaces, or only members their records settle, needs those records alone, never the
         // Loaf's whole checked API.
         if self.collect_record_namespace_imports(import, items, span)

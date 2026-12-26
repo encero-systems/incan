@@ -530,7 +530,7 @@ def stage_compiled_namespaces(
     return Ok(None)
 
 
-def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
+pub def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
     """Use the published record or seal the same typed executable payload with its checked namespace fields."""
     if len(namespace.published_record) > 0:
         return Ok(namespace.published_record)

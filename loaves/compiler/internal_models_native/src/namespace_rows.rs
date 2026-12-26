@@ -311,7 +311,7 @@ pub struct PreparedNamespaceReader {
 crate::incan_debug::incan_debug!(PreparedNamespaceReader { reader });
 
 static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::new(|| {
-    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false);
+    let descriptions = namespace_descriptions_for_signature(false, false, false, false, false, true);
     let mut reader = revision_reader(
         &namespace_root(),
         &descriptions,
@@ -321,7 +321,7 @@ static NAMESPACE_WIRE: LazyLock<Result<PreparedWireReader, String>> = LazyLock::
     .with_revision(API_METHOD_DESCRIPTION, decorated_method_description())?
     .with_revision(
         NAMESPACE_INTERFACE_DESCRIPTION,
-        checked_namespace_interface_description(true),
+        checked_namespace_interface_description(true, true),
     )?
     .with_revision(NEWTYPE_CONSTRAINT_KEY_DESCRIPTION, checked_scalar_key_description())?;
     for (slot, description) in callable_result_api_descriptions() {
@@ -349,6 +349,7 @@ fn namespace_writer(shape: &NamespaceShape) -> Result<&'static PreparedWireReade
                 shape.result_dependencies,
                 shape.registries,
                 shape.check_known_scalars,
+                true,
             );
             PreparedWireReader::create(&namespace_root(), &descriptions, "checked namespace")
         })
@@ -746,6 +747,7 @@ pub struct ExecutableBodyRows {
     open_sibling: Box<dyn Fn(&[u8]) -> Result<IndexedCheckedItems, String> + Send + Sync>,
     statics: OnceLock<Result<IndexedCheckedItems, String>>,
     decorators: OnceLock<Result<IndexedCheckedItems, String>>,
+    applications: OnceLock<Result<IndexedCheckedItems, String>>,
 }
 
 /// The metadata admitted beside the indexed bodies, in the same immutable namespace frame.
@@ -775,6 +777,11 @@ impl ExecutableBodyRows {
     /// Index the published decorated bindings once; the caller reads their fields one at a time.
     pub fn decorators(&self) -> Result<&IndexedCheckedItems, String> {
         self.sibling(&self.decorators, b"\x68\xa7\x53\xa7\x1d\x25")
+    }
+
+    /// Index the distinct decorator applications the decorated bindings point at; the caller reads one at a time.
+    pub fn decorator_applications(&self) -> Result<&IndexedCheckedItems, String> {
+        self.sibling(&self.applications, b"\xec\x8c\xb9\x0e\x59\x96")
     }
 
     /// Index one sibling list of the body list at its first demand.
@@ -822,6 +829,7 @@ pub fn index_executable_body_rows(
         open_sibling: Box::new(move |list| indexed_sibling!(siblings, list, bytes, elements, depth)),
         statics: OnceLock::new(),
         decorators: OnceLock::new(),
+        applications: OnceLock::new(),
     };
     Ok((bodies, directory))
 }

@@ -855,7 +855,7 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
 
 
 def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> Result[None, str]:
-    """Only an eligible ProjectMember binds to the linked project library."""
+    """Only an eligible ProjectMember binds to the linked project library, a program's entry module included."""
     library = library_key(unit.package)
     source = project.joinpath("src")
     unit.project_library = Some(library)
@@ -878,7 +878,8 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
     declarations = [key for key in selected.keys if key.family == "declaration-index"]
     assert len(declarations) == 2
     assert declarations[0].origin == library and declarations[0].identity == "helper"
-    assert declarations[1].origin == "app" and declarations[1].identity == "src/main.incn"
+    # The entry module is a module of the shared library like any other, so the library owns its declarations.
+    assert declarations[1].origin == library and declarations[1].identity == "main"
 
     resolved = captured([helper])?
     fallback = prepare_captured_source_inputs(empty, begin(empty), unit, resolved)?

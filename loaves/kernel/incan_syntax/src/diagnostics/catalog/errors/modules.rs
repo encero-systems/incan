@@ -476,6 +476,19 @@ pub fn unknown_pub_library(library: &str, known_libraries: &[String], span: Span
         .with_hint(format!("Known libraries: {known}"))
 }
 
+/// A program's entry module is held by its project's shared library, but that library was built before it listed the
+/// program entries of its modules, so the program cannot bind its entry's `main`.
+pub fn project_library_lists_no_program_entries(library: &str, module_path: &[String], span: Span) -> CompileError {
+    CompileError::new(
+        format!(
+            "the project library `{library}` lists no program entries, so the program cannot run `main` of module `{}`",
+            module_path.join(".")
+        ),
+        span,
+    )
+    .with_hint("Rebuild the project library: it was built before it listed the program entry of each module")
+}
+
 /// A symbol was requested from a known `pub::` library but is not part of its manifest exports.
 pub fn pub_library_symbol_not_exported(
     symbol: &str,

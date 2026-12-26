@@ -27,6 +27,8 @@ mod editor_document;
 pub use editor_document::{editor_callable_signature, editor_loaves};
 #[cfg(test)]
 mod editor_document_tests;
+#[cfg(test)]
+mod library_reach_tests;
 mod retained_modules;
 #[cfg(test)]
 mod rust_record_tests;
@@ -235,7 +237,14 @@ fn check_report_observed(
     }
     session.set_graph_body_records(records);
     session.retain_document_tokens(document);
-    let modules = match collect_modules_detailed_with_session(unit.source.clone(), &session) {
+    // A library is checked as it is built: every module of its source root, imported by its root or not, so a check
+    // reports what the build would refuse.
+    let collected = if unit.kind == UnitKind::Library {
+        crate::modules::collect_library_modules_detailed_with_session(unit.source.clone(), &session)
+    } else {
+        collect_modules_detailed_with_session(unit.source.clone(), &session)
+    };
+    let modules = match collected {
         Ok(modules) => modules,
         Err(failure) => return Ok(diagnostic_report_from_failure(failure)),
     };

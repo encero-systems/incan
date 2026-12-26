@@ -1,0 +1,21 @@
+# behavior: Entry modules are ordinary modules: modules and tests import their `pub` names, and each program runs its own `main`
+# cli-commands:
+#   check src/main.incn
+#   run src/main.incn
+#   run src/second.incn
+#   test src/test_entries.incn --fail-on-empty
+# expect-exit: 0
+
+from helper import doubled
+from reader import four
+
+
+pub def shown() -> int:
+    """Name the value that the helper module doubles."""
+    return 3
+
+
+def main() -> None:
+    """Check the values read through the modules that import the entry modules."""
+    assert doubled() == 6
+    assert four() == 4

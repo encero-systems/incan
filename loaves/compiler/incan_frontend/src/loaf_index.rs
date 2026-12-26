@@ -241,6 +241,8 @@ pub struct LoafIndex {
     native_links: BTreeSet<String>,
     /// Keys of the Loaves whose source is a copy Oven admitted from a local directory.
     admitted_copies: BTreeSet<String>,
+    /// The project library a program unit links its entry `main` from, when that library holds its entry module.
+    program_entry_library: Option<String>,
     /// The ABI caches of the Rust crates the compilation links: the toolchain's standard crates and each compiled
     /// unit's.
     rust_abi_caches: Vec<rust_facts::BoundRustAbi>,
@@ -309,6 +311,7 @@ impl LoafIndex {
             published_rust_paths: Arc::default(),
             native_links: BTreeSet::new(),
             admitted_copies: BTreeSet::new(),
+            program_entry_library: None,
             rust_abi_caches: Vec::new(),
             declared_rust_crates: BTreeSet::new(),
             bound_rust_crates: BTreeSet::new(),
@@ -345,6 +348,17 @@ impl LoafIndex {
             .filter(|key| self.entries.contains_key(*key))
             .map(str::to_owned)
             .collect();
+    }
+
+    /// Record the project library this program unit links its entry `main` from. Set only for a program whose entry
+    /// module that library holds; executable resolution reads the listed entry from it and from no other library.
+    pub fn bind_program_entry_library(&mut self, library: Option<&str>) {
+        self.program_entry_library = library.map(str::to_owned);
+    }
+
+    /// The project library the unit links its entry `main` from, if any.
+    pub fn program_entry_library(&self) -> Option<&str> {
+        self.program_entry_library.as_deref()
     }
 
     /// The package name of the Loaf under `key` when the unit reads it from an admitted copy, which `oven update`

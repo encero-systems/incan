@@ -186,6 +186,7 @@ fn selected_body_roles_share_a_roster_without_sharing_authority() -> Result<(), 
         return Err("test requires two checked frames".into());
     };
     let mut recorded = RecordedLayouts::default();
+    recorded.admit_authored_frames(&module);
     recorded.record_plan_frames("app", Vec::new(), namespace_nominal_frames(&module), "test".into())?;
     let duplicate = recorded.record_plan_frames("app", Vec::new(), Vec::new(), "other".into());
     assert!(matches!(duplicate, Err(reason) if reason.contains("multiple namespace Plan witness rosters")));

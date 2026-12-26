@@ -64,7 +64,7 @@ pub def unit_compiler_reads(
 
 
 
-def test_compiler_files(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
+pub def test_compiler_files(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
     """Include the selected test modules and their project-owned fixture files."""
     project = io_result(Path(unit.project_root).resolve())?
     mut files: list[str] = []

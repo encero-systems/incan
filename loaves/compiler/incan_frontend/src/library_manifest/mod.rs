@@ -65,7 +65,7 @@ pub use native_publication::{
     RustFactSetFiles, prepare_rust_fact_set, select_rust_declaration, write_rust_fact_set, write_rust_library_records,
 };
 pub use ownership::OwnershipExport;
-pub use package_internal::{MemberPartialExport, PackageInternalExports, SourceDefaultExport};
+pub use package_internal::{MemberPartialExport, PackageInternalExports, ProgramEntryExport, SourceDefaultExport};
 pub use type_projection::{
     TypeOriginLookup, VisitTypeRefs, contains_native_union, visit_copied_type_refs, with_checked_type_origins,
     with_checked_type_routes, with_native_nominal_origins, with_self_owned_native_unions,

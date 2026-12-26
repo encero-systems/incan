@@ -1,0 +1,25 @@
+# behavior: A name that is not `pub` in an entry module, its `main` included, is refused to the modules that import it
+# cli-commands:
+#   check src/main.incn
+# expect-stderr-contains:
+#   Cannot import `hidden` from `main`: it is private or not exported. Mark it `pub` in that module.
+#   Cannot import `main` from `main`: it is private or not exported. Mark it `pub` in that module.
+#   Public exports from `main`: shown
+# expect-exit: 1
+
+from helper import reads
+
+
+pub def shown() -> int:
+    """Name the one value this module exports."""
+    return 3
+
+
+def hidden() -> int:
+    """Keep a value that no other module may import."""
+    return 4
+
+
+def main() -> None:
+    """Run the program."""
+    println(reads())

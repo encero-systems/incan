@@ -97,6 +97,7 @@ from publication import place
 from view_directory import replace_view_directory
 from view_lock import write_view_lock
 from runner_executables import RunnerExecutable, publish_runner_executable, retire_runner_executable, runner_store
+from keyed_test_namespaces import TestNamespaces, publish_test_namespaces, select_test_namespaces
 from unit_freshness import Key, unit_key
 from preparation_evidence import CompilerRejection, PreparationCause, record_compiler_refusal
 from unit_rust import obtain_library_unit, prepare_native
@@ -766,14 +767,32 @@ def compile_staged(
     report_directory: Option[Path] = None,
     test_worker: Option[Rc[TestWorker]] = None,
 ) -> Result[PreparedUnitCompletion, str]:
-    """Compile a unit to its staged name and retain its successful dispatch authority."""
-    return compile_prepared_unit_completion(
+    """
+    Compile a unit to its staged name and retain its successful dispatch authority.
+
+    A keyed test unit is offered its stored namespaces, or publishes the ones its compile checked (see
+    `keyed_test_namespaces`). A unit whose inputs cannot be named portably is never keyed.
+    """
+    mut namespaces: Option[TestNamespaces] = None
+    mut store = Path("")
+    if unit.kind == "test" and graph_body_records is None and key.refusal == "":
+        store = bakery()?
+        namespaces = select_test_namespaces(store, unit, key)?
+    let keyed: Borrowed[Option[TestNamespaces]] = namespaces
+    offered = match keyed:
+        Some(selected) => Some(selected.offered.clone())
+        None => graph_body_records
+    completed = compile_prepared_unit_completion(
         unit, toolchain, staged, Some(key), UnitCompileOptions(
-            reason=reason, development=shared, graph_body_records=graph_body_records,
+            reason=reason, development=shared, graph_body_records=offered,
             records_directory=records_directory, checked_warnings=checked_warnings,
             report_directory=report_directory, test_worker=test_worker,
         ),
-    )
+    )?
+    if completed.code == 0:
+        if let Some(selected) = namespaces:
+            publish_test_namespaces(store, unit, key, selected)?
+    return Ok(completed)
 
 
 pub def executable_outputs(kind: str, output: Path, shared: bool = false) -> list[Path]:

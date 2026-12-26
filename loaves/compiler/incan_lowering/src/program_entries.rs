@@ -1002,6 +1002,13 @@ pub fn validate_program_entry_selection<'a>(
         if !found {
             found = validate_retained_entry_body(retained, identity)?;
         }
+        // A program links an entry its project library compiled: the entry has no body here, only a linked frame.
+        if !found {
+            found = selection::linked_program_entry(retained, identity).is_some()
+                || modules
+                    .clone()
+                    .any(|module| selection::linked_program_entry(module, identity).is_some());
+        }
         if !found {
             return Err("selected program entry has no owning module body".into());
         }

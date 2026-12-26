@@ -1022,21 +1022,23 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     assert_eq!(settled, owner.final_value);
     let before = "def supported_schema(version: int) -> bool:\n    return version >= 1 and version <= 9\n";
     let after = before.replace("version", "schema_version");
-    let checked = |source: &str| -> Result<super::CheckedOwnerRecordFields, Box<dyn std::error::Error>> {
-        let parsed = program(source)?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_module_path(Some(module.clone()));
-        checker
-            .check_test_program(&parsed)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
-        let [CheckedOwnerRecordOutput::Value(output)] = outputs.as_slice() else {
-            return Err("missing closed owner".into());
+    let checked =
+        |source: &str, package: Option<&str>| -> Result<super::CheckedOwnerRecordFields, Box<dyn std::error::Error>> {
+            let parsed = program(source)?;
+            let mut checker = TypeChecker::new();
+            checker.set_current_module_path(Some(module.clone()));
+            checker.set_current_package_identity(package.map(str::to_owned));
+            checker
+                .check_test_program(&parsed)
+                .map_err(|errors| format!("{errors:?}"))?;
+            let outputs = checked_owner_record_outputs(&parsed, &checker, &module)?;
+            let [CheckedOwnerRecordOutput::Value(output)] = outputs.as_slice() else {
+                return Err("missing closed owner".into());
+            };
+            Ok(output.clone())
         };
-        Ok(output.clone())
-    };
-    let previous = checked(before)?;
-    let changed = checked(&after)?;
+    let previous = checked(before, None)?;
+    let changed = checked(&after, None)?;
     assert_eq!(previous.identity, changed.identity);
     let fresh = super::produce_closed_declaration(&after, "supported_schema", previous.declaration.clone())?
         .ok_or("missing independently checked declaration")?;
@@ -1047,6 +1049,19 @@ fn scoped_producers_recompute_a_qualified_project_owner() -> Result<(), Box<dyn 
     );
     let nonlocal = after.replace("schema_version >= 1 and schema_version <= 9", "check(schema_version)");
     assert!(super::produce_closed_declaration(&nonlocal, "supported_schema", previous.declaration)?.is_none());
+    for package in ["provider", "another_provider"] {
+        let published_before = before.replace("def ", "pub def ");
+        let published_after = after.replace("def ", "pub def ");
+        let previous = checked(&published_before, Some(package))?;
+        let changed = checked(&published_after, Some(package))?;
+        let fresh = super::produce_closed_declaration(&published_after, "supported_schema", previous.declaration)?
+            .ok_or("missing independently checked package declaration")?;
+        assert_eq!(fresh, changed.declaration);
+        assert_eq!(
+            super::produce_local_record(&published_after, "supported_schema", fresh, vec![])?,
+            changed.local,
+        );
+    }
     Ok(())
 }
 

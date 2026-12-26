@@ -275,8 +275,9 @@ fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> Vec<ParsedMo
     modules
 }
 
-/// Return whether a root `main.incn` or `lib.incn` is the package entrypoint not selected by this build.
-fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, selected_entrypoint: &Path) -> bool {
+/// Return whether a root `lib.incn` is the package's library root and not the entry this build selected. Only the
+/// package's library unit holds it, as its root; a program's entry module, `main.incn` included, is an ordinary module.
+fn is_unselected_library_root(source_root: &Path, source_file: &Path, selected_entrypoint: &Path) -> bool {
     let canonical_source_root = source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf());
     let canonical_source_file = source_file.canonicalize().unwrap_or_else(|_| source_file.to_path_buf());
     if canonical_source_file == selected_entrypoint || canonical_source_file.parent() != Some(&canonical_source_root) {
@@ -285,7 +286,7 @@ fn is_unselected_package_entrypoint(source_root: &Path, source_file: &Path, sele
     canonical_source_file
         .file_stem()
         .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| matches!(stem, "lib" | "main"))
+        .is_some_and(|stem| stem == "lib")
 }
 
 /// Key one source file by identity rather than by the spelling used to reach it.
@@ -360,6 +361,10 @@ fn collect_modules_detailed_from_seeds(
         let physical_import_path = (observed_import && file_key != file_path).then(|| PathBuf::from(&file_key));
         let dependencies = dependency_edges.entry(file_key).or_default();
 
+        if let Some(root) = library_entry_root(&file_path, &module_name, &path_segments, session) {
+            modules.push(root);
+            continue;
+        }
         reads.read.push(PathBuf::from(&file_path));
         let mut collected = collect_file(
             &file_path,
@@ -600,10 +605,56 @@ fn source_import_root<'a>(session: &'a CompilationSession, source: &Path) -> &'a
     &session.source_root
 }
 
+/// The generated root of a program whose entry module the project's shared library provides: one import of the
+/// entry's `main` from that library module, so the program compiles none of its own source and links the entry the
+/// library compiled. The entry file is not read, so an edit of it reaches the program only through the library.
+/// [`UnitDescription::library_entry_module`](crate::unit::UnitDescription::library_entry_module) decides which
+/// entry qualifies; a unit that selects explicit program entries keeps collecting them.
+fn library_entry_root(
+    file_path: &str,
+    module_name: &str,
+    path_segments: &[String],
+    session: &CompilationSession,
+) -> Option<ParsedModule> {
+    let unit = session.unit();
+    let path = unit.library_entry_module(Path::new(file_path))?;
+    let library = unit.project_library.as_ref()?;
+    let import = incan_frontend::ast::ImportDecl {
+        visibility: incan_frontend::ast::Visibility::Private,
+        kind: ImportKind::PubFrom {
+            library: library.clone(),
+            path,
+            items: vec![incan_frontend::ast::ImportItem {
+                name: ENTRYPOINT_NAME.to_string(),
+                alias: None,
+            }],
+        },
+        alias: None,
+    };
+    let span = incan_frontend::ast::Span::default();
+    Some(ParsedModule {
+        name: module_name.to_owned(),
+        path_segments: path_segments.to_vec(),
+        file_path: PathBuf::from(file_path),
+        physical_import_path: None,
+        source_positions: diagnostics::SourcePositionIndex::new(""),
+        document_tokens: None,
+        native_trivia: Vec::new(),
+        source: String::new(),
+        ast: Program {
+            declarations: vec![incan_frontend::ast::Spanned::new(Declaration::Import(import), span)],
+            source_path: Some(file_path.to_owned()),
+            ..Program::default()
+        },
+        gated_exports: Vec::new(),
+    })
+}
+
 /// Respell each project-local import of a module the project's shared library provides as an import of that
 /// library, so the module is linked rather than compiled again. The library provides every source-root module but
-/// the excluded ones and the root entry files, as [`library_source_seeds`] selects them. Only the import's kind
-/// changes: its span, alias and items stay, so diagnostics and panic locations still name the authored file and line.
+/// the excluded ones and a root `lib.incn`, entry modules included, as [`library_source_seeds`] selects them. Only
+/// the import's kind changes: its span, alias and items stay, so diagnostics and panic locations still name the
+/// authored file and line.
 fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: &CompilationSession) {
     let unit = session.unit();
     let Some(library) = &unit.project_library else {
@@ -634,10 +685,7 @@ fn respell_project_library_imports(ast: &mut Program, base_dir: &Path, session: 
             continue;
         };
         let file = module_ref.physical_path;
-        if !file.starts_with(&root)
-            || excluded.contains(&file)
-            || is_unselected_package_entrypoint(&root, &file, &entry)
-        {
+        if !file.starts_with(&root) || excluded.contains(&file) || is_unselected_library_root(&root, &file, &entry) {
             continue;
         }
         let Some(path) = logical_module_segments_from_file(&root, &file) else {

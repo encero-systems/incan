@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use incan_frontend::checker_records::GraphNamespaceInterface;
-use incan_frontend::typechecker::{CheckedNamespaceInterface, ModuleDependencyInterface};
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::package_paths::{PackageInterfaces, package_interfaces, package_interfaces_current};
+use incan_frontend::typechecker::{
+    CheckedNamespaceError, CheckedNamespaceInterface, ModuleDependencyInterface, NamespaceCell, TypeChecker,
+};
 #[cfg(test)]
 use incan_frontend::typechecker::{NamespaceCell as Cell, NamespaceCrumb};
 pub(super) use incan_frontend::typechecker::{to_atom, to_cell};
@@ -31,20 +35,58 @@ pub(super) fn publish(
     internal_models::publish_namespace_interface(&to_atom(interface.wire_value()?))
 }
 
+/// Encode a checked namespace as it is stored, naming each package declaration `checker` reached by its path, with the
+/// Loaf interfaces those paths name. A declaration without a path keeps the namespace positioned, as it was stored
+/// before paths, and is counted by its reason: a move in its library then has the module checked again.
+pub(super) fn publish_stored(
+    interface: &CheckedNamespaceInterface,
+    checker: &TypeChecker,
+) -> Result<(internal_models::NamespacePublication, PackageInterfaces), String> {
+    let writer = checker.package_path_writer();
+    let (root, libraries) = match interface.stored_wire_value(|identity| writer.path(identity)) {
+        Ok(stored) => stored,
+        Err(CheckedNamespaceError::PackagePath(refusal)) => {
+            refused_package_path(interface.module_name(), refusal.reason());
+            (interface.wire_value()?, Default::default())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let publication = internal_models::publish_namespace_interface(&to_atom(root))?;
+    let interfaces = package_interfaces(&checker.loaves, libraries.iter().map(String::as_str));
+    Ok((publication, interfaces))
+}
+
+/// Trace a namespace stored or restored without its package paths, by the reason one was refused.
+fn refused_package_path(module: &str, reason: &'static str) {
+    #[cfg(test)]
+    REFUSED_PACKAGE_PATHS.with(|refused| refused.borrow_mut().push(reason));
+    tracing::debug!(target: "incan::invocation", module, reason, "incan_rustc_driver::package_path_refused");
+}
+
 /// One resident declaration's immutable checked product and its installed dependency lookup tables.
 #[derive(Debug)]
 struct RetainedInterface {
     checked: CheckedNamespaceInterface,
     installed: OnceLock<Result<Arc<ModuleDependencyInterface>, String>>,
+    /// The Loaf interfaces its package paths were resolved against; empty when it names no package declaration by
+    /// path.
+    package_interfaces: PackageInterfaces,
 }
 
 impl RetainedInterface {
     /// Keep the wire-level declaration and prepare the lookup tables only when a consumer needs them.
-    fn new(checked: CheckedNamespaceInterface) -> Self {
+    fn new(checked: CheckedNamespaceInterface, package_interfaces: PackageInterfaces) -> Self {
         Self {
             checked,
             installed: OnceLock::new(),
+            package_interfaces,
         }
+    }
+
+    /// Whether `loaves`, when known, still admit every Loaf this interface was resolved against.
+    fn current_in(&self, loaves: Option<&LoafIndex>) -> bool {
+        self.package_interfaces.is_empty()
+            || loaves.is_some_and(|loaves| package_interfaces_current(loaves, &self.package_interfaces))
     }
 }
 
@@ -66,13 +108,32 @@ impl GraphNamespaceInterface for RetainedInterface {
             })
             .clone()
     }
+
+    fn package_interfaces(&self) -> PackageInterfaces {
+        self.package_interfaces.clone()
+    }
+
+    /// Return the immutable module facts under this interface's admitted identity.
+    fn publication(&self) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+        Ok(self.checked.publication())
+    }
+
+    /// Lend the same checked nominal names used by ordinary library documentation validation.
+    fn publication_type_info(&self) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+        Ok(self.checked.publication_type_info())
+    }
+
     fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
         Ok(self.checked.lowering_member_owners())
     }
 }
 
 /// Resident builds can consume the same physical namespace the compiler just published. Its full Crumb
-/// digest includes documentation and positions as well as the semantic projection.
+/// digest includes documentation and positions as well as the semantic projection. A namespace that names package
+/// declarations by path is served only while the Loaves it was resolved against are still the ones admitted, so an
+/// entry is keyed by its bytes' digest and those Loaves' digests. The bytes hold one entry: restoring them against
+/// other Loaves replaces it, so an entry for a superseded Loaf leaves the set when the bytes are next restored, and the
+/// count and byte bounds below remove the rest, oldest first.
 #[derive(Default)]
 struct PublishedInterfaces {
     entries: HashMap<[u8; 32], PublishedInterface>,
@@ -93,8 +154,16 @@ static PUBLISHED: LazyLock<Mutex<PublishedInterfaces>> = LazyLock::new(Mutex::de
 impl PublishedInterfaces {
     /// Retain the checked interface under the digest and size of its complete encoded declaration.
     fn keep(&mut self, digest: [u8; 32], size: usize, interface: Arc<RetainedInterface>) {
-        if size > MAX_WIRE_BYTES || self.entries.contains_key(&digest) {
+        if size > MAX_WIRE_BYTES {
             return;
+        }
+        if let Some(kept) = self.entries.get(&digest) {
+            if kept.interface.package_interfaces == interface.package_interfaces {
+                return;
+            }
+            let superseded = self.entries.remove(&digest).map_or(0, |entry| entry.wire_bytes);
+            self.wire_bytes -= superseded;
+            self.order.retain(|kept| *kept != digest);
         }
         while self.entries.len() >= MAX_INTERFACES || self.wire_bytes > MAX_WIRE_BYTES - size {
             let Some(oldest) = self.order.pop_front() else {
@@ -129,6 +198,7 @@ pub(super) fn remember_published(
     source: &str,
     bytes: &[u8],
     interface: CheckedNamespaceInterface,
+    package_interfaces: PackageInterfaces,
     request_proof: bool,
 ) -> Result<(Vec<u8>, Arc<dyn GraphNamespaceInterface>), String> {
     let digest: [u8; 32] = Sha256::digest(bytes).into();
@@ -143,20 +213,23 @@ pub(super) fn remember_published(
     } else {
         Vec::new()
     };
-    let owned = Arc::new(RetainedInterface::new(interface));
+    let owned = Arc::new(RetainedInterface::new(interface, package_interfaces));
     insert(digest, bytes.len(), Arc::clone(&owned));
     Ok((proof, owned))
 }
 
-/// The owned decoded interface of a namespace already admitted in this process.
+/// The owned decoded interface of a namespace already admitted in this process. One that names package declarations by
+/// path is not served here, where no Loaves tell whether it is current; a checker restores it with its own.
 pub(super) fn resident_interface(digest: &[u8; 32]) -> Option<Arc<dyn GraphNamespaceInterface>> {
-    published(digest).map(|interface| interface as Arc<dyn GraphNamespaceInterface>)
+    published(digest, None).map(|interface| interface as Arc<dyn GraphNamespaceInterface>)
 }
 
-/// The retained interface under `digest`, while the process-wide cache still holds it.
-fn published(digest: &[u8; 32]) -> Option<Arc<RetainedInterface>> {
+/// The retained interface under `digest`, while the process-wide cache still holds it and, for one that names package
+/// declarations by path, while `loaves` still admit the Loaves it was resolved against.
+fn published(digest: &[u8; 32], loaves: Option<&LoafIndex>) -> Option<Arc<RetainedInterface>> {
     let cache = PUBLISHED.lock().ok()?;
-    cache.entries.get(digest).map(|entry| Arc::clone(&entry.interface))
+    let entry = cache.entries.get(digest)?;
+    entry.interface.current_in(loaves).then(|| Arc::clone(&entry.interface))
 }
 
 /// An admitted interface's bytes inside their authenticated namespace frame, with the identity the compiler's proof
@@ -170,6 +243,8 @@ pub(super) struct EncodedInterface {
     source: String,
     proof: Vec<u8>,
     digest: OnceLock<[u8; 32]>,
+    /// The declarations as the first checker that installed them restored them, for the consumers that follow it.
+    installed: OnceLock<Arc<RetainedInterface>>,
 }
 
 impl EncodedInterface {
@@ -202,21 +277,69 @@ impl EncodedInterface {
 }
 
 impl EncodedInterface {
-    /// Authenticate and share the same checked declaration revision for either consumer.
-    fn checked_interface(&self) -> Result<Arc<RetainedInterface>, String> {
+    /// Authenticate and share the same checked declaration revision for either consumer. A consumer without Loaves
+    /// reads the declarations a checker installed, if one did.
+    fn checked_interface(&self, loaves: Option<&Arc<LoafIndex>>) -> Result<Arc<RetainedInterface>, String> {
+        if loaves.is_none()
+            && let Some(installed) = self.installed.get()
+        {
+            return Ok(Arc::clone(installed));
+        }
         let byte_count = self.bytes.0.as_bytes().len();
-        let checked = restore_digest(byte_count, self.verified_digest()?, || {
+        let checked = restore_digest(byte_count, self.verified_digest()?, loaves, || {
             if byte_count > 64 * 1024 * 1024 {
                 return Err("checked namespace exceeds its byte limit".into());
             }
             let root = internal_models::decode_prepared_namespace_view(namespace_reader()?, &self.bytes)?;
-            Ok(CheckedNamespaceInterface::from_wire_value(to_cell(root)?)?)
+            restore_stored(to_cell(root)?, loaves)
         })?;
         if !checked.belongs_to(&self.name, &self.path) {
             return Err("checked namespace identity disagrees with the admitted root".into());
         }
+        if loaves.is_some() {
+            let _ = self.installed.set(Arc::clone(&checked));
+        }
         Ok(checked)
     }
+}
+
+/// Restore a stored namespace, resolving each package path it names against `loaves`, with the Loaf interfaces it was
+/// resolved against. A namespace that names package declarations by path is not restored without Loaves; one whose
+/// path no longer resolves is counted by its reason, and its module is checked.
+fn restore_stored(
+    root: NamespaceCell,
+    loaves: Option<&Arc<LoafIndex>>,
+) -> Result<(CheckedNamespaceInterface, PackageInterfaces), String> {
+    let resolver = std::cell::OnceCell::new();
+    let libraries = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    let restored = CheckedNamespaceInterface::from_stored_wire_value(root, |path| {
+        let loaves = loaves.ok_or(incan_frontend::package_paths::PackagePathRefusal::Unreadable(
+            "a namespace naming package declarations is restored only with Loaves".into(),
+        ))?;
+        if let Some((library, _)) = path.package() {
+            libraries.borrow_mut().insert(library.to_owned());
+        }
+        resolver
+            .get_or_init(|| {
+                let mut checker = TypeChecker::new();
+                checker.set_loaves(Arc::clone(loaves));
+                checker
+            })
+            .resolve_package_path(path)
+    });
+    let restored = match restored {
+        Ok(restored) => restored,
+        Err(CheckedNamespaceError::PackagePath(refusal)) => {
+            refused_package_path("restored", refusal.reason());
+            return Err(refusal.to_string());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let interfaces = match loaves {
+        Some(loaves) => package_interfaces(loaves, libraries.borrow().iter().map(String::as_str)),
+        None => Vec::new(),
+    };
+    Ok((restored, interfaces))
 }
 
 impl GraphNamespaceInterface for EncodedInterface {
@@ -225,11 +348,32 @@ impl GraphNamespaceInterface for EncodedInterface {
     }
 
     fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
-        self.checked_interface()?.installable()
+        self.checked_interface(None)?.installable()
+    }
+
+    fn installable_in(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
+        self.checked_interface(Some(loaves))?.installable()
+    }
+
+    fn package_interfaces(&self) -> PackageInterfaces {
+        self.installed
+            .get()
+            .map(|installed| installed.package_interfaces.clone())
+            .unwrap_or_default()
+    }
+
+    /// Decode the same admitted namespace once when the library publisher consumes its contribution.
+    fn publication(&self) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+        self.checked_interface(None)?.publication()
+    }
+
+    /// Lend the same checked nominal names used by ordinary library documentation validation.
+    fn publication_type_info(&self) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+        self.checked_interface(None)?.publication_type_info()
     }
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
-        self.checked_interface()?.lowering_member_owners()
+        self.checked_interface(None)?.lowering_member_owners()
     }
 }
 
@@ -268,6 +412,7 @@ pub(super) fn admit(
             source: source.to_owned(),
             proof: proof.to_vec(),
             digest: OnceLock::new(),
+            installed: OnceLock::new(),
         });
         return Ok((
             Arc::clone(&interface) as Arc<dyn GraphNamespaceInterface>,
@@ -277,7 +422,7 @@ pub(super) fn admit(
     #[cfg(test)]
     count_interface_digest();
     let digest = Sha256::digest(bytes.0.as_bytes()).into();
-    if let Some(hit) = published(&digest) {
+    if let Some(hit) = published(&digest, None) {
         return Ok((hit, InterfaceDigest::Known(digest)));
     }
     let root = internal_models::identify_prepared_namespace_view(
@@ -292,6 +437,7 @@ pub(super) fn admit(
         source: source.to_owned(),
         proof: Vec::new(),
         digest: OnceLock::from(digest),
+        installed: OnceLock::new(),
     };
     Ok((Arc::new(interface), InterfaceDigest::Known(digest)))
 }
@@ -313,16 +459,39 @@ fn interface_digests() -> usize {
     INTERFACE_DIGESTS.with(std::cell::Cell::get)
 }
 
-/// The resident interface published or restored under `digest`, decoded and retained only on a cache miss.
+#[cfg(test)]
+thread_local! {
+    static RESIDENT_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REFUSED_PACKAGE_PATHS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Count one restore this thread served from the resident set.
+#[cfg(test)]
+fn count_resident_hit() {
+    RESIDENT_HITS.with(|count| count.set(count.get() + 1));
+}
+
+/// The restores this thread served from the resident set.
+#[cfg(test)]
+fn resident_hits() -> usize {
+    RESIDENT_HITS.with(std::cell::Cell::get)
+}
+
+/// The resident interface published or restored under `digest` and still current in `loaves`, decoded and retained
+/// only on a cache miss.
 fn restore_digest(
     size: usize,
     digest: [u8; 32],
-    decode: impl FnOnce() -> Result<CheckedNamespaceInterface, String>,
+    loaves: Option<&Arc<LoafIndex>>,
+    decode: impl FnOnce() -> Result<(CheckedNamespaceInterface, PackageInterfaces), String>,
 ) -> Result<Arc<RetainedInterface>, String> {
-    if let Some(hit) = published(&digest) {
+    if let Some(hit) = published(&digest, loaves.map(Arc::as_ref)) {
+        #[cfg(test)]
+        count_resident_hit();
         return Ok(hit);
     }
-    let interface = Arc::new(RetainedInterface::new(decode()?));
+    let (checked, package_interfaces) = decode()?;
+    let interface = Arc::new(RetainedInterface::new(checked, package_interfaces));
     insert(digest, size, Arc::clone(&interface));
     Ok(interface)
 }
@@ -347,10 +516,19 @@ impl NamespaceCrumb for CheckedNamespaceCrumb {
 /// Restore an interface from its complete bytes, keyed by their SHA-256 digest, as an admitted page would.
 #[cfg(test)]
 fn restore(bytes: &[u8]) -> Result<Arc<RetainedInterface>, String> {
-    restore_digest(bytes.len(), Sha256::digest(bytes).into(), || {
-        Ok(CheckedNamespaceInterface::from_bytes(bytes, &CheckedNamespaceCrumb)?)
+    restore_in(bytes, None)
+}
+
+/// Restore an interface from its complete bytes for a checker that loads `loaves`.
+#[cfg(test)]
+fn restore_in(bytes: &[u8], loaves: Option<&Arc<LoafIndex>>) -> Result<Arc<RetainedInterface>, String> {
+    restore_digest(bytes.len(), Sha256::digest(bytes).into(), loaves, || {
+        restore_stored(CheckedNamespaceCrumb.read(bytes)?, loaves)
     })
 }
+
+#[cfg(test)]
+mod package_path_tests;
 
 #[cfg(test)]
 mod tests {
@@ -364,7 +542,7 @@ mod tests {
 
     /// Carry interface bytes through a graph namespace record, as a selected page does, and return the anchored view
     /// that admission reads in place.
-    fn view(bytes: &[u8]) -> Result<super::MappedView, String> {
+    pub(super) fn view(bytes: &[u8]) -> Result<super::MappedView, String> {
         let value = internal_models::GraphNamespaceValue {
             module: "domain".into(),
             interface: bytes.to_vec(),
@@ -402,7 +580,7 @@ mod tests {
                 .ok_or("missing checked namespace")?;
             let owners = value.lowering_member_owners().into_values().collect();
             let publication = super::publish(&value)?;
-            super::remember_published("domain.incn", &publication.interface, value, true)?;
+            super::remember_published("domain.incn", &publication.interface, value, Vec::new(), true)?;
             Ok((publication, owners))
         }
         let (before, before_owners) = publication("Blue doc.", "int", "24")?;
@@ -466,7 +644,7 @@ mod tests {
         let interface = CheckedNamespaceInterface::from_checked("shapes", &path, &provider, &checker)?
             .ok_or("missing provider interface")?;
         let bytes = interface.to_bytes(&CheckedNamespaceCrumb)?;
-        let (proof, _) = super::remember_published("shapes.incn", &bytes, interface, true)?;
+        let (proof, _) = super::remember_published("shapes.incn", &bytes, interface, Vec::new(), true)?;
 
         let before = super::interface_digests();
         let (admitted, _) = super::admit("shapes.incn", &proof, view(&bytes)?)?;
@@ -509,9 +687,9 @@ mod tests {
             .ok_or("missing provider interface")?;
         let codec = CheckedNamespaceCrumb;
         let bytes = original.to_bytes(&codec)?;
-        let (without_proof, _) = super::remember_published("domain.incn", &bytes, original.clone(), false)?;
+        let (without_proof, _) = super::remember_published("domain.incn", &bytes, original.clone(), Vec::new(), false)?;
         assert!(without_proof.is_empty());
-        let (proof, _) = super::remember_published("domain.incn", &bytes, original, true)?;
+        let (proof, _) = super::remember_published("domain.incn", &bytes, original, Vec::new(), true)?;
         let truncated = &bytes[..bytes.len() - 1];
         let (selected, _) = super::admit("domain.incn", &proof, view(&bytes)?)?;
         // A proof for another source, or bytes the proof does not name, are refused where the interface is installed.

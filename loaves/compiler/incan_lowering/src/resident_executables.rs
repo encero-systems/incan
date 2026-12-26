@@ -255,6 +255,12 @@ pub struct AuthoredFrameMeanings {
 }
 
 impl AuthoredFrameMeanings {
+    /// Lend the producer's positioned frame witnesses to a namespace companion published after native admission.
+    /// The caller selects its admitted owners and copies only these compact witnesses, never the retired body payload.
+    pub fn frame_witnesses(&self) -> &[PlanFrameWitness] {
+        &self.frames
+    }
+
     /// Match the exact prepared scopes of every role in the unchanged authenticated source owner. One comparison per
     /// distinct immutable scope pair is enough; both source modules keep the pointer identities alive throughout it.
     fn matches_module(&self, module: &BodyIrModule) -> bool {

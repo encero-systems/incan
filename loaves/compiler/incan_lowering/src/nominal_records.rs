@@ -245,7 +245,8 @@ impl RecordedLayouts {
         self.enums.insert(canonical, witness);
     }
 
-    /// Keep a position-bearing key witness for one exact source frame in the selected namespace.
+    /// Keep the namespace's position-bearing witnesses, completing its transient authored census when present.
+    /// A selected or already published roster remains the unique authority and cannot be replaced.
     pub fn record_plan_frames(
         &mut self,
         module: &str,
@@ -301,10 +302,20 @@ impl RecordedLayouts {
         Ok(())
     }
 
-    /// Admit a module's single producer roster, including an empty roster, before replacing any existing authority.
+    /// Keep one selected or published roster per module. An authored census has no positioned frames or revision;
+    /// publication completes that same source owner without replacing an authenticated companion.
     fn add_plan_frames(&mut self, module: &str, frames: RecordedPlanFrames) -> Result<(), String> {
         match self.frames.entry(module.to_owned()) {
             Entry::Vacant(slot) => {
+                slot.insert(Arc::new(frames));
+                Ok(())
+            }
+            Entry::Occupied(mut slot)
+                if matches!(
+                    slot.get().as_ref(),
+                    RecordedPlanFrames::Produced { frames, revision: None, .. } if frames.is_empty()
+                ) && matches!(&frames, RecordedPlanFrames::Produced { revision: Some(_), .. }) =>
+            {
                 slot.insert(Arc::new(frames));
                 Ok(())
             }

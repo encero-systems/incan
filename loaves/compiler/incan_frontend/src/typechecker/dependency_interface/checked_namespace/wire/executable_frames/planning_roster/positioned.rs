@@ -8,6 +8,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan};
 use internal_models::MappedView;
 use internal_models_native::namespace_rows::{IndexedCheckedItems, IndexedCheckedList};
 
+use crate::body_ir::DecoratorApplication;
 use crate::checker_records::{NamespacePlanningError, NamespaceReceiverDemand, NamespaceReceiverRow};
 
 use super::super::super::executable::decorated::{self, DecoratedBindingRow, DecoratedPositions};
@@ -20,6 +21,7 @@ const CALLABLE_FIELD: &[u8] = b"\x50\xaf\x4d\x6d\x0e\x2d";
 const CANONICAL_FIELD: &[u8] = b"\x0d\xee\xb8\xfa\x1d\xbb";
 const INHERITANCE_FIELD: &[u8] = b"\xa9\x79\xb0\x14\x16\x76";
 const DECORATED_FIELD: &[u8] = b"\x68\xa7\x53\xa7\x1d\x25";
+const APPLICATIONS_FIELD: &[u8] = b"\xec\x8c\xb9\x0e\x59\x96";
 
 /// One selected namespace and the exact declaration positions already opened by this request.
 pub struct PositionedDeclarations {
@@ -27,7 +29,7 @@ pub struct PositionedDeclarations {
     positions: DeclarationPositions,
     classes: Option<IndexedCheckedItems>,
     callable_rows: Option<IndexedCheckedItems>,
-    decorated: Option<(IndexedCheckedItems, DecoratedPositions)>,
+    decorated: Option<(IndexedCheckedItems, IndexedCheckedItems, DecoratedPositions)>,
     opened: BTreeMap<DeclarationPosition, Arc<NamespaceReceiverRow>>,
 }
 
@@ -134,24 +136,24 @@ impl PositionedDeclarations {
     /// Rebuild a decorated binding's wrapper from the original its frame position holds in the roster.
     fn decorated_frame(
         records: &IndexedCheckedList,
-        decorated: &mut Option<(IndexedCheckedItems, DecoratedPositions)>,
+        decorated: &mut Option<(IndexedCheckedItems, IndexedCheckedItems, DecoratedPositions)>,
         position: usize,
         body: Body,
     ) -> Result<Body, String> {
         if decorated.is_none() {
             let rows = records.sibling(DECORATED_FIELD)?;
             let positions = DecoratedPositions::read(rows.len(), |binding, field| rows.item_field(binding, field))?;
-            *decorated = Some((rows, positions));
+            *decorated = Some((rows, records.sibling(APPLICATIONS_FIELD)?, positions));
         }
-        let Some((rows, positions)) = decorated.as_ref() else {
+        let Some((rows, applications, positions)) = decorated.as_ref() else {
             return Err("missing decorated binding rows".into());
         };
-        match positions.binding_at(position) {
-            Some(binding) => Ok(DecoratedBindingRow::restore(to_cell(rows.item(binding)?)?)?
-                .rebuild(&body)?
-                .wrapper),
-            None => Ok(body),
-        }
+        let Some(binding) = positions.binding_at(position) else {
+            return Ok(body);
+        };
+        let row = DecoratedBindingRow::restore(to_cell(rows.item(binding)?)?)?;
+        let stored = DecoratorApplication::restore(to_cell(applications.item(row.application)?)?)?;
+        Ok(row.rebuild(&stored, &body)?.wrapper)
     }
 
     /// Index a sibling list against the same immutable checked projection at first demand.
@@ -185,7 +187,7 @@ impl PositionedDeclarations {
             ..
         } = self;
         let (mut module, decorated_rows) = restore_module_shell(|field| Ok(to_cell(records.field(true, field)?)?))?;
-        let decorated_frames: BTreeSet<usize> = decorated_rows.iter().map(|row| row.frame).collect();
+        let decorated_frames: BTreeSet<usize> = decorated_rows.rows.iter().map(|row| row.frame).collect();
         let mut bodies = BTreeMap::new();
         let mut nominals = BTreeMap::new();
         let mut callables = BTreeMap::new();

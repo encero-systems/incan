@@ -5,6 +5,7 @@
 //! [`crate::session::CompilationSession::analyze_unit`] visits it; nothing here checks again.
 
 mod exports;
+mod module;
 mod staged;
 pub(crate) mod vocab;
 
@@ -38,7 +39,8 @@ use incan_frontend::library_manifest::install_record::LoafInstallRecord;
 use incan_frontend::library_manifest::public_identities::public_executable_identities;
 use incan_frontend::library_manifest::{
     CanonicalIdentityExport, ExecutableRepresentationExport, LibraryManifest, LibraryRustAbi, MadePrivateTypeExport,
-    NativeUnionExport, NativeUnionOwnerExport, PackageInternalExports, ProviderOperationMetadata, TypeRef,
+    NativeUnionExport, NativeUnionOwnerExport, PackageInternalExports, ProgramEntryExport, ProviderOperationMetadata,
+    TypeRef,
 };
 use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
@@ -134,8 +136,11 @@ fn withdraw_member(path: &Path) -> CliResult<()> {
 pub struct PublicationFacts {
     /// The package identity every declaration of the unit carries.
     package: String,
-    /// Checked public exports by source module, in checking order.
-    exports_by_source_module: Vec<(Vec<String>, Vec<CheckedNamedExport>)>,
+    /// Checked public exports by source module; settlement restores collected-module order.
+    exports_by_source_module: Vec<(Vec<String>, Arc<[CheckedNamedExport]>)>,
+    /// The program entry of each source module that declares `main`; the package-internal section lists them in
+    /// module-path order.
+    program_entries: Vec<ProgramEntryExport>,
     /// One immutable payload for each accepted name and provider/declaration value across this publication.
     type_origins: CheckedTypeOriginPool,
     /// Migration refusals for private nominal types, across every checked source module.
@@ -171,6 +176,7 @@ impl PublicationFacts {
         Self {
             package: package.to_string(),
             exports_by_source_module: Vec::new(),
+            program_entries: Vec::new(),
             type_origins: CheckedTypeOriginPool::default(),
             made_private_types: Vec::new(),
             api_modules: Vec::new(),
@@ -210,51 +216,28 @@ impl PublicationFacts {
     /// file's name for an inspection; a migration tombstone from that same module is published at the package root
     /// because that is where consumers import its former name.
     pub fn visit(&mut self, module: &ParsedModule, checker: &TypeChecker, entry: bool) {
-        self.collect_native_rust_items(module, checker);
-        self.collect_provider_operations(checker.type_info());
-        self.collect_capability_declarations(checker.type_info());
-        let exports = collect_checked_public_exports_with_origin_pool(&module.ast, checker, &mut self.type_origins);
-        let published_module_path = if entry {
-            Vec::new()
-        } else {
-            module.path_segments.clone()
-        };
-        self.made_private_types
-            .extend(collect_checked_made_private_types(&module.ast, &published_module_path));
-        let registry_path = match (entry, self.inspection) {
-            (false, _) => module.path_segments.clone(),
-            (true, false) => vec![LIBRARY_REGISTRY_ENTRY_MODULE.to_string()],
-            (true, true) => module
-                .file_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(|stem| vec![stem.to_string()])
-                .unwrap_or_else(|| module.path_segments.clone()),
-        };
-        self.api_modules.push(collect_checked_api_metadata(
-            &module.ast,
-            checker,
-            module.path_segments.clone(),
-        ));
-        self.alias_modules
-            .push(collect_checked_api_alias_metadata(&module.ast, registry_path.clone()));
-        self.registry_modules.push(collect_checked_registry_metadata(
-            checker.type_info(),
-            registry_path,
-            &self.package,
-        ));
-        self.exports_by_source_module
-            .push((module.path_segments.clone(), exports));
+        let contribution = self.capture_module(module, checker, entry);
+        self.absorb_module(contribution, checker);
+    }
+
+    /// Retain the checked contribution when the same activation will publish a complete source namespace.
+    pub fn visit_namespace(
+        &mut self,
+        module: &ParsedModule,
+        checker: &TypeChecker,
+        entry: bool,
+    ) -> Arc<incan_frontend::library_publication::ModulePublication> {
+        let contribution = Arc::new(self.capture_module(module, checker, entry));
+        self.admit_module(&contribution, checker);
+        contribution
     }
 
     /// Publish grant scope from checked declarations; the provider's source spelling does not select grant authority.
-    fn collect_capability_declarations(&mut self, info: &TypeCheckInfo) {
-        for checked in info
-            .declarations
-            .capabilities
-            .values()
-            .filter(|checked| checked.is_public)
-        {
+    fn collect_capability_declarations(
+        &mut self,
+        capabilities: &[incan_frontend::typechecker::CapabilityDeclarationInfo],
+    ) {
+        for checked in capabilities.iter().filter(|checked| checked.is_public) {
             if let Some(identity) = CanonicalIdentityExport::from_canonical(&self.package, &checked.capability)
                 .and_then(|identity| identity.hydrate())
             {
@@ -266,8 +249,11 @@ impl PublicationFacts {
     }
 
     /// Collect checked authority requirements in the same identity domain as the manifest's public API.
-    fn collect_provider_operations(&mut self, info: &TypeCheckInfo) {
-        for checked in info.declarations.provider_operations.values() {
+    fn collect_provider_operations(
+        &mut self,
+        operations: &[incan_frontend::typechecker::ProviderOperationDeclarationInfo],
+    ) {
+        for checked in operations {
             let Some(operation) = CanonicalIdentityExport::from_canonical(&self.package, &checked.operation)
                 .and_then(|identity| identity.hydrate())
             else {
@@ -295,37 +281,15 @@ impl PublicationFacts {
     /// Retain the bounded extraction's structural records even if this Loaf did not ask a thread-safety question.
     /// The consumer can then prove the property for a published carrier and its private parts. Private ordinary
     /// trait snapshots are excluded because the consumer can add implementations and associated definitions.
-    fn collect_native_rust_items(&mut self, module: &ParsedModule, checker: &TypeChecker) {
-        let mut paths = checker.observed_rust_metadata_queries();
+    fn collect_native_rust_items(
+        &mut self,
+        mut paths: BTreeSet<String>,
+        public_paths: &BTreeSet<String>,
+        checker: &TypeChecker,
+    ) {
         if !self.retained_thread_safety {
             paths.extend(checker.loaves.extracted_thread_safety_paths().map(str::to_owned));
             self.retained_thread_safety = true;
-        }
-        let mut public_paths = BTreeSet::new();
-        for declaration in &module.ast.declarations {
-            let Declaration::Import(import) = &declaration.node else {
-                continue;
-            };
-            let ImportKind::RustFrom {
-                crate_name,
-                path,
-                items,
-                ..
-            } = &import.kind
-            else {
-                continue;
-            };
-            for item in items {
-                let canonical = std::iter::once(crate_name.as_str())
-                    .chain(path.iter().map(String::as_str))
-                    .chain(std::iter::once(item.name.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("::");
-                if import.visibility == Visibility::Public {
-                    public_paths.insert(canonical.clone());
-                }
-                paths.insert(canonical);
-            }
         }
         paths.extend(checker.loaves.reexported_thread_safety_paths(
             public_paths.iter().map(String::as_str),
@@ -368,6 +332,7 @@ impl PublicationFacts {
         analysis: &CompilationAnalysis,
         model_bundles: &[CanonicalModelBundle],
     ) -> CliResult<LibraryManifest> {
+        self.order_modules(modules)?;
         materialize_api_alias_projections(&mut self.api_modules);
         // A project's shared library is checked as its program is: it publishes no API, so its docstrings are free.
         let documented = if unit.program_checks {
@@ -398,16 +363,17 @@ impl PublicationFacts {
             abi.declarations = std::mem::take(&mut self.rust_declarations);
         }
         // A project's shared library publishes its package-internal section; no other Loaf does (DD-0007). It lists
-        // the defaults its public family leaves required, which the units of its own package may omit.
+        // the defaults its public family leaves required, which the units of its own package may omit, and the
+        // program entry of each module, which only a program of the package binds.
         if unit.program_checks {
             let mut section = PackageInternalExports::new();
-            for (module_path, exports) in &self.exports_by_source_module {
+            for (module, (_, exports)) in modules.iter().zip(&self.exports_by_source_module) {
                 section = section.with_source_defaults(&self.package, exports);
-                if let Some(module) = modules.iter().find(|module| &module.path_segments == module_path) {
-                    section = section.with_member_partials(&self.package, &module.ast, exports);
-                }
+                section = section.with_member_partials(&self.package, &module.ast, exports);
             }
-            manifest.package_internal = Some(section);
+            self.program_entries
+                .sort_by(|left, right| left.module_path.cmp(&right.module_path));
+            manifest.package_internal = Some(section.with_program_entries(&self.program_entries));
         }
         retain_feature_requirements(&mut manifest, modules, unit);
         manifest.contract_metadata.models = ContractMetadataPackage::new(
@@ -700,7 +666,13 @@ pub fn prepare_executable_fragments(
         .filter(|body| body.first_representation_gap().is_some())
         .filter_map(|body| body.canonical.clone())
         .collect::<BTreeSet<_>>();
-    let fragments = prepare_surface_fragments(bodies, &manifest.name, &public, &unrepresentable, native_storage)
+    // A project library's program entries are reachability roots beside the public declarations, so each entry's
+    // frame is published as an implementation declaration: it joins neither the public index nor the exports.
+    let mut roots = public.clone();
+    if let Some(section) = &manifest.package_internal {
+        roots.extend(section.program_entry_identities());
+    }
+    let fragments = prepare_surface_fragments(bodies, &manifest.name, &roots, &unrepresentable, native_storage)
         .map_err(|error| {
             CliError::failure(format!(
                 "failed to produce the executable representation of {}: {error}",

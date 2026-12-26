@@ -10,7 +10,7 @@ struct AttemptObservers {
     retained_meanings: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     /// Individual native proofs stay owned by the same selected physical frames until native admission.
     native_meanings: incan_lowering::AdmittedNativeMeanings,
-    /// A library has no module namespace to publish before native preparation; encode its source owners afterward.
+    /// Library namespace capsules and source owners publish after native preparation completes.
     defer_native_output: bool,
     /// The concrete callable bodies checked in this attempt.
     body_evaluations: usize,
@@ -70,27 +70,59 @@ impl AttemptObservers {
                             &module.file_path,
                             checker.type_info(),
                         );
+                        let publication = self.publication.as_mut().and_then(|facts| {
+                            if self.graph_body_output.requests_contracts() {
+                                Some(facts.visit_namespace(module, checker, module.file_path == *sources.path))
+                            } else {
+                                facts.visit(module, checker, module.file_path == *sources.path);
+                                None
+                            }
+                        });
                         if let Some(indexes) = &namespace_indexes
                             && let Some(&index) = indexes.get(module.file_path.as_path())
                         {
                             let dependencies = sources.project_dependencies(index);
-                            // Package-owned library declarations cannot enter the module namespace interface.
-                            let namespace_provider = provider.filter(|_| !library);
-                            self.graph_body_output.observe(
+                            self.graph_body_output.observe_publication(
                                 module,
                                 checker,
-                                namespace_provider,
+                                provider,
                                 &dependencies,
                                 package_identity,
+                                publication,
                             );
-                        }
-                        if let Some(publication) = self.publication.as_mut() {
-                            publication.visit(module, checker, module.file_path == *sources.path);
                         }
                     },
                 )
                 .map_err(|failure| receipt.diagnostic(failure))?
         };
+        if let Some(publication) = self.publication.as_mut() {
+            let mut reader = incan_frontend::typechecker::TypeChecker::new();
+            reader.set_loaves(std::sync::Arc::clone(session.loaves()));
+            for module in sources.modules {
+                let Ok(source) = module.file_path.strip_prefix(&sources.unit.project_root) else {
+                    continue;
+                };
+                let source = source.to_string_lossy();
+                let Some(interface) = analysis.lowering_namespace_interface(&source) else {
+                    continue;
+                };
+                let contribution = interface.publication()?.ok_or_else(|| format!(
+                    "library namespace `{source}` has no publication contribution; rebuild it with the current compiler"
+                ))?;
+                if contribution.package != package_identity || contribution.module_path != module.path_segments {
+                    return Err(format!(
+                        "library namespace `{source}` publication belongs to another package or module"
+                    ));
+                }
+                self.native_meanings.extend(
+                    contribution
+                        .native_meanings
+                        .iter()
+                        .map(|(owner, meaning)| (owner.clone(), std::sync::Arc::clone(meaning))),
+                );
+                publication.admit_module(&contribution, &reader);
+            }
+        }
         if let Some(indexes) = &namespace_indexes {
             self.graph_body_output
                 .include_restored_imports(sources.path, indexes, |index| sources.project_dependencies(index))?;

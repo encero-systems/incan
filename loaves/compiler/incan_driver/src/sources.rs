@@ -103,9 +103,6 @@ pub fn read_source_for_diagnostics(file_path: &str) -> Result<String, CliDiagnos
 
 /// Locate the source of a published module under its declared source root.
 pub(crate) fn package_source_path(root: &Path, module_path: &[String]) -> Option<PathBuf> {
-    if module_path == ["main"] && root.join("lib.incn").is_file() {
-        return root.join("lib.incn").canonicalize().ok();
-    }
     let joined = module_path
         .iter()
         .fold(root.to_path_buf(), |path, segment| path.join(segment));
@@ -318,6 +315,20 @@ mod tests {
             fs::remove_file(path)?;
         }
         assert_eq!(package_source_path(root, &module), None);
+        Ok(())
+    }
+
+    /// A published `main` module is the package's `main.incn`, an ordinary module; `lib` is the library root.
+    #[test]
+    fn published_main_module_is_main_incn_beside_the_library_root() -> io::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let root = scratch.path();
+        fs::write(root.join("lib.incn"), "")?;
+        fs::write(root.join("main.incn"), "")?;
+        let main = package_source_path(root, &["main".to_owned()]);
+        assert_eq!(main, Some(root.join("main.incn").canonicalize()?));
+        let library = package_source_path(root, &["lib".to_owned()]);
+        assert_eq!(library, Some(root.join("lib.incn").canonicalize()?));
         Ok(())
     }
 }

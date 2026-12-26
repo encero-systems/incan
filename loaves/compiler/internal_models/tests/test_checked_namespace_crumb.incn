@@ -129,6 +129,7 @@ def namespace(
     ])
     return record([
         field("schema", NamespaceAtom.Unsigned(CheckedNamespaceInterface.SCHEMA.saturating_resize[u64]())),
+        field("publication", NamespaceAtom.Missing),
         field("module_name", NamespaceAtom.Text("provider")),
         field("module_path", path),
         field("api", api), field("identities", NamespaceAtom.Mapping(identities)),

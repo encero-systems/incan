@@ -9,6 +9,8 @@ use incan_frontend::checker_records::{
     GraphNamespaceAdmission, GraphNamespaceHeader, GraphNamespaceInterface, NamespacePlanningSource, RecordAdapterFault,
 };
 use incan_frontend::diagnostics::{CompileError, ErrorKind};
+use incan_frontend::loaf_index::LoafIndex;
+use incan_frontend::package_paths::{PackageInterfaces, package_interfaces_current};
 use incan_frontend::typechecker::{DependencyInterfaceRelease, ModuleDependencyInterface};
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, SymbolOrigin};
 use internal_models::NamespaceReference;
@@ -150,17 +152,29 @@ pub(super) struct ResidentInterfaces {
 #[derive(Debug)]
 struct InterfaceRegistration {
     interface: Weak<ModuleDependencyInterface>,
+    /// The Loaf interfaces its package paths were resolved against; empty when it names none by path.
+    package_interfaces: PackageInterfaces,
     _release: DependencyInterfaceRelease,
 }
 
 impl ResidentInterfaces {
-    /// Borrow tables only from the exact authenticated revision currently selected in this program.
-    fn get(&self, revision: &FrameRevision) -> Option<Arc<ModuleDependencyInterface>> {
-        self.installed.lock().ok()?.get(revision)?.interface.upgrade()
+    /// Borrow tables only from the exact authenticated revision currently selected in this program, and, for one that
+    /// names package declarations by path, only while `loaves` still admit the Loaves it was resolved against.
+    fn get(&self, revision: &FrameRevision, loaves: Option<&LoafIndex>) -> Option<Arc<ModuleDependencyInterface>> {
+        let installed = self.installed.lock().ok()?;
+        let registration = installed.get(revision)?;
+        let current = registration.package_interfaces.is_empty()
+            || loaves.is_some_and(|loaves| package_interfaces_current(loaves, &registration.package_interfaces));
+        current.then(|| registration.interface.upgrade())?
     }
 
     /// Keep a revision witness until its exact interface allocation releases this registration.
-    fn remember(self: &Arc<Self>, revision: FrameRevision, interface: &Arc<ModuleDependencyInterface>) {
+    fn remember(
+        self: &Arc<Self>,
+        revision: FrameRevision,
+        interface: &Arc<ModuleDependencyInterface>,
+        package_interfaces: PackageInterfaces,
+    ) {
         use std::collections::hash_map::Entry;
 
         let Ok(mut interfaces) = self.installed.lock() else {
@@ -171,7 +185,11 @@ impl ResidentInterfaces {
         let installed = Arc::downgrade(interface);
         let entry = interfaces.entry(Arc::clone(&revision));
         match &entry {
-            Entry::Occupied(entry) if entry.get().interface.ptr_eq(&installed) => return,
+            Entry::Occupied(entry)
+                if entry.get().interface.ptr_eq(&installed) && entry.get().package_interfaces == package_interfaces =>
+            {
+                return;
+            }
             Entry::Vacant(_) if !has_capacity => return,
             _ => {}
         }
@@ -186,6 +204,7 @@ impl ResidentInterfaces {
         };
         let registration = InterfaceRegistration {
             interface: installed,
+            package_interfaces,
             _release: release,
         };
         match entry {
@@ -427,7 +446,7 @@ struct FrameInterface {
 
 impl FrameInterface {
     /// Share the installed tables when the request selects their authenticated frame and matching header identity.
-    fn install(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
+    fn install(&self, loaves: Option<&Arc<LoafIndex>>) -> Result<Arc<ModuleDependencyInterface>, String> {
         let selection = self.resident.as_ref().map(|interfaces| {
             let frame = super::namespace_pages::frame_reference(&self.frame);
             let revision = FrameRevision {
@@ -439,16 +458,20 @@ impl FrameInterface {
             (interfaces, revision)
         });
         if let Some((interfaces, revision)) = &selection
-            && let Some(interface) = interfaces.get(revision)
+            && let Some(interface) = interfaces.get(revision, loaves.map(Arc::as_ref))
         {
             if interface.module_name != self.name || interface.module_path != self.path {
                 return Err("checked namespace identity disagrees with its admitted header".into());
             }
             return Ok(interface);
         }
-        let interface = self.open()?.installable()?;
+        let opened = self.open()?;
+        let interface = match loaves {
+            Some(loaves) => opened.installable_in(loaves)?,
+            None => opened.installable()?,
+        };
         if let Some((interfaces, revision)) = selection {
-            interfaces.remember(revision, &interface);
+            interfaces.remember(revision, &interface, opened.package_interfaces());
         }
         Ok(interface)
     }
@@ -481,7 +504,28 @@ impl GraphNamespaceInterface for FrameInterface {
     }
 
     fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
-        self.admitted.get_or_init(|| self.install()).clone()
+        self.admitted.get_or_init(|| self.install(None)).clone()
+    }
+
+    /// One unit's checkers load the same Loaves, so the first install serves every later one.
+    fn installable_in(&self, loaves: &Arc<LoafIndex>) -> Result<Arc<ModuleDependencyInterface>, String> {
+        self.admitted.get_or_init(|| self.install(Some(loaves))).clone()
+    }
+
+    fn package_interfaces(&self) -> PackageInterfaces {
+        self.open()
+            .map(|opened| opened.package_interfaces())
+            .unwrap_or_default()
+    }
+
+    /// Read publication from the same authenticated interface frame that supplies its declarations.
+    fn publication(&self) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
+        self.open()?.publication()
+    }
+
+    /// Keep library documentation under the selected frame's declaring nominal scope.
+    fn publication_type_info(&self) -> Result<Option<Arc<incan_frontend::typechecker::TypeCheckInfo>>, String> {
+        self.open()?.publication_type_info()
     }
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<CanonicalSymbolId, String>, String> {
@@ -520,16 +564,16 @@ mod interface_tests {
         let resident = Arc::new(ResidentInterfaces::default());
         let original = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
         let replacement = checker.seal_current_module_dependency_interface("value", &program, Arc::default(), true);
-        resident.remember(revision(), &original);
-        resident.remember(revision(), &replacement);
+        resident.remember(revision(), &original, Vec::new());
+        resident.remember(revision(), &replacement, Vec::new());
         resident.release(&revision(), &Arc::downgrade(&original));
         drop(original);
         let reader = resident
-            .get(&revision())
+            .get(&revision(), None)
             .ok_or("replacement registration was removed")?;
         assert!(Arc::ptr_eq(&reader, &replacement));
         drop(replacement);
-        assert!(resident.get(&revision()).is_some());
+        assert!(resident.get(&revision(), None).is_some());
         drop(reader);
         assert!(resident.installed.lock().map_err(|error| error.to_string())?.is_empty());
         Ok(())

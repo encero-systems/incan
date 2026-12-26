@@ -23,5 +23,5 @@ pub use canonical_symbols::{
     CanonicalStableDeclarationContext, CanonicalSymbolId, ScopeDiscriminant, SymbolNamespace, SymbolOrigin,
     canonical_module_identity, module_identity_for_path, package_module_identity,
 };
-pub use source_span::HirSourceSpan;
+pub use source_span::{HirSourceSpan, PACKAGE_PATH_ROW};
 pub use source_targets::{SemanticSourceTarget, SemanticSourceTargetKind};
