@@ -29,10 +29,10 @@ This page specifies the frozen collection types a `const` holds, `FrozenList[T]`
 | `key in d`, `key not in d` | `FrozenDict[K, V]` | `bool`: whether an entry holds `key` |
 | `for item in c:` | `FrozenList[T]`, `FrozenSet[T]` | `item` is each element, a `T` |
 | `for key in d:` | `FrozenDict[K, V]` | `key` is each key, a `K` |
-| `list(c)`, `set(c)` | `FrozenList[T]`, `FrozenSet[T]` | `list[T]`, `set[T]` |
+| `list(c)`, `set(c)` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | `list[T]`, `set[T]`; for a `FrozenDict`, its keys: `list[K]`, `set[K]` |
 | `[expr for item in c]` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | `list[U]`, where `item` is a `T` (a key `K` of a `FrozenDict`) and `expr` is a `U` |
-| `sorted(c)` | `FrozenList[T]`, with `T` a `float` or an ordered type (see [Ord](derives/comparison.md#ord)) | `list[T]`, the elements in ascending order |
-| `min(c)`, `max(c)` | `FrozenList[T]`, with `T` one of `int`, `float`, `bool`, `str`, `FrozenStr` | `T`: the least or greatest element |
+| `sorted(c)` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]`, with `T` or `K` a `float` or an ordered type (see [Ord](derives/comparison.md#ord)) | `list[T]`, the elements in ascending order; for a `FrozenDict`, `list[K]`, its keys in ascending order |
+| `min(c)`, `max(c)` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]`, with `T` or `K` one of `int`, `float`, `bool`, `str`, `FrozenStr` | `T`: the least or greatest element; for a `FrozenDict`, `K`: the least or greatest key |
 | `enumerate(c)` | `FrozenList[T]`, `FrozenSet[T]` | `list[tuple[int, T]]`: each element with its stored position, from `0` |
 | `enumerate(d)` | `FrozenDict[K, V]` | `list[tuple[int, K]]`: each key with its stored position, from `0` |
 | `print(c)`, `str(c)`, `f"{c}"` | `FrozenList[T]`, `FrozenSet[T]`, `FrozenDict[K, V]` | The elements' structure, as a `list`, `set` or `dict` displays (see [Display](strings.md#display)) |
@@ -40,7 +40,7 @@ This page specifies the frozen collection types a `const` holds, `FrozenList[T]`
 - `key` is a `K`, and `x` is a `T`. When `K` or `T` is `str` or `FrozenStr`, `key` or `x` may be any `str` or `FrozenStr` value.
 - A `str` or `bytes` item, key or value that a read produces is a `str` or `bytes`.
 
-Refused: `items[i]` with an `i` that is not an `int`; `d[key]`, `d.contains_key(key)` and `key in d` with a `key` that is not a `K`; `s.contains(x)` and `x in c` with an `x` that is not a `T`; `sorted`, `min` and `max` of a `FrozenSet` or a `FrozenDict`.
+Refused: `items[i]` with an `i` that is not an `int`; `d[key]`, `d.contains_key(key)` and `key in d` with a `key` that is not a `K`; `s.contains(x)` and `x in c` with an `x` that is not a `T`; `sorted(c)` of elements or keys that are not a `float` and do not implement `Ord`; `min(c)` and `max(c)` of elements or keys of any other type.
 
 ## Examples
 

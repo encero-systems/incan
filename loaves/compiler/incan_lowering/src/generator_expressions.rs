@@ -94,7 +94,7 @@ pub fn source_generator(builder: &mut Builder, value: Operand, span: &SourceSpan
         PlanType::Set(..) => set_source_declaration(ty, span)?,
         PlanType::ZipIterator(..) => zip_source_declaration(ty, span)?,
         PlanType::List(..) => list_source_declaration(ty, span)?,
-        _ => return Err("unsupported Body IR generator expression source".into()),
+        _ => return Err(format!("unsupported Body IR generator expression source {ty:?}")),
     };
     let output = temporary(builder, declaration.return_type.clone(), span);
     builder
@@ -161,8 +161,15 @@ pub(crate) fn checked_step_item(builder: &Builder, binding: i64, source: &Operan
     let Some((leaf, depth)) = generator_shape(&value_type(builder, source)?) else {
         return Err("invalid native generator expression source".into());
     };
-    if checked.ty != generator_element(&leaf, depth) {
-        return Err("unsupported Body IR generator expression item binding".into());
+    let polled = generator_element(&leaf, depth);
+    if crate::closure_lifting::converted_item(&checked.ty, &polled) {
+        return Ok(polled);
+    }
+    if checked.ty != polled {
+        return Err(format!(
+            "unsupported Body IR generator expression item binding {:?} of a source polling {polled:?}",
+            checked.ty
+        ));
     }
     Ok(checked.ty.clone())
 }
@@ -185,8 +192,8 @@ fn item_family(item: &PlanType) -> Result<&'static str, String> {
     }
 }
 
-/// Admit reusable step captures: Copy numeric values and function pointers, or owned text, collection, tuple,
-/// nominal, callable and zip snapshots.
+/// Admit reusable step captures: Copy numeric values, function pointers and frozen collection handles, or owned text,
+/// collection, tuple, nominal, callable and zip snapshots.
 ///
 /// Owned values are cloned out of the environment for each call, because the step runs once per item. A zip clone
 /// preserves both cursors without polling; borrowed zip handles and arbitrary generators remain refused. A shared

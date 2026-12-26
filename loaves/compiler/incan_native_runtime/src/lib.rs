@@ -75,9 +75,9 @@ pub use builtins::{
 pub use carriers::{clone_carrier_payload, format_carrier};
 pub use checked_json::checked_json_result;
 pub use collections::{
-    clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set, extend_dict,
-    extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set, nth_dict, nth_set,
-    unequal_dict, unequal_set, values_dict,
+    DictEntryWalk, clear_dict, clear_set, clone_dict, clone_set, empty_dict, empty_set, equal_dict, equal_set,
+    extend_dict, extend_list_set, extend_set, insert_dict, insert_set, keys_dict, length_dict, length_set,
+    next_dict_entry, nth_dict, nth_set, unequal_dict, unequal_set, values_dict, walk_dict_entries,
 };
 pub use decimals::{
     decimal_from_parts, equal_decimal, format_decimal, greater_decimal, greater_equal_decimal, less_decimal,

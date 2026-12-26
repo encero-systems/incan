@@ -84,7 +84,7 @@ impl<'a> Parser<'a> {
         if let TokenKind::FString(parts) = &self.peek().kind {
             let parts = parts.clone();
             self.advance();
-            let fparts = self.convert_fstring_parts(&parts);
+            let fparts = self.convert_fstring_parts(&parts)?;
             let end = self.tokens[self.pos - 1].span.end;
             return Ok(Spanned::new(Expr::FString(fparts), Span::new(start, end)));
         }

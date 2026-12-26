@@ -1,4 +1,4 @@
-# behavior: a generator's filter, take_while, skip_while and find lend each item to a predicate that only reads it, so they copy nothing, with a named function and with a closure alike; a predicate that stores its item takes its own copy of each tested item, and storing it copies it again (8 for 4 items)
+# behavior: a generator's filter, take_while, skip_while and find lend each item to a predicate that only reads it, so they copy nothing, with a named function and with a closure alike; a predicate that stores its item costs one copy of each tested item, not two (4 for 4 items)
 # expect-stdout:
 #   filter 2 clones 0
 #   filter closure 2 clones 0
@@ -6,7 +6,7 @@
 #   skip_while 2 clones 0
 #   find closure 2 clones 0
 #   find named true clones 0
-#   keeping filter 2 kept 4 clones 8
+#   keeping filter 2 kept 4 clones 4
 
 from rust::clone_counter import Token, clones, token
 

@@ -449,7 +449,11 @@ impl TypeChecker {
             while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = input {
                 input = inner;
             }
-            if !matches!(input, ResolvedType::Str | ResolvedType::FrozenStr) {
+            // An argument that failed to check has its error already, as the numeric builtins leave it.
+            if !matches!(
+                input,
+                ResolvedType::Str | ResolvedType::FrozenStr | ResolvedType::Unknown
+            ) {
                 self.errors.push(
                     errors::type_mismatch("str", &self.diagnostic_type(actual), Self::call_arg_expr(argument).span)
                         .with_hint("Pass a string path and, for write_file, string contents."),
@@ -557,17 +561,17 @@ impl TypeChecker {
         ResolvedType::Int
     }
 
-    /// Restrict min and max to the existing comparable scalar list elements.
+    /// Restrict min and max to comparable scalar items of any source a `for` loop can walk.
     fn check_builtin_min_max(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
         let Some(arg_expr) = self.builtin_single_argument(name, args, call_span) else {
             return ResolvedType::Unknown;
         };
         let arg_ty = self.check_expr(arg_expr);
 
-        let inner = Self::builtin_ordering_list_element(&arg_ty);
+        let inner = self.builtin_ordering_item(&arg_ty, arg_expr.span);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors.push(errors::builtin_expects_list(
+            self.errors.push(errors::builtin_expects_iterable(
                 name,
                 &self.diagnostic_type(&arg_ty),
                 call_span,
@@ -593,19 +597,15 @@ impl TypeChecker {
         }
     }
 
-    /// Read the list element admitted by builtin ordering operations; other iterable shapes remain unknown.
-    fn builtin_ordering_list_element(source: &ResolvedType) -> ResolvedType {
-        match source {
-            ResolvedType::Generic(name, args)
-                if matches!(
-                    collection_type_id(name),
-                    Some(CollectionTypeId::List | CollectionTypeId::FrozenList)
-                ) =>
-            {
-                args.first().cloned().unwrap_or(ResolvedType::Unknown)
-            }
-            ResolvedType::FrozenList(element) => element.as_ref().clone(),
-            _ => ResolvedType::Unknown,
+    /// Read the item `sorted`, `min` and `max` order: what a `for` loop over the source yields, as `list(source)`
+    /// collects it, owned. A source a loop cannot walk, or a Rust value, gives `Unknown`, which the caller refuses.
+    fn builtin_ordering_item(&mut self, source: &ResolvedType, span: Span) -> ResolvedType {
+        if matches!(source, ResolvedType::RustPath(_)) {
+            return ResolvedType::Unknown;
+        }
+        match self.list_constructor_item_type(source) {
+            Some(item) => self.owned_collection_item(item, span),
+            None => ResolvedType::Unknown,
         }
     }
 
@@ -773,17 +773,18 @@ impl TypeChecker {
         ResolvedType::Generic(core_traits::as_str(TraitId::Iterator).to_string(), vec![pair_ty])
     }
 
-    /// Require the selected list ordering contract, including a direct type parameter's active Ord bound.
+    /// Require the ordering contract of the items a `for` loop over the source walks, including a direct type
+    /// parameter's active Ord bound, and return the list of those items in order.
     fn check_builtin_sorted(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
         let Some(arg_expr) = self.builtin_single_argument(name, args, call_span) else {
             return ResolvedType::Unknown;
         };
         let arg_ty = self.check_expr(arg_expr);
 
-        let inner = Self::builtin_ordering_list_element(&arg_ty);
+        let inner = self.builtin_ordering_item(&arg_ty, arg_expr.span);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors.push(errors::builtin_expects_list(
+            self.errors.push(errors::builtin_expects_iterable(
                 name,
                 &self.diagnostic_type(&arg_ty),
                 call_span,
@@ -824,7 +825,8 @@ impl TypeChecker {
         );
         self.errors
             .push(self.explain_operator_only_comparison(error, &holder, DeriveId::Ord));
-        ResolvedType::Unknown
+        // The result keeps its list type, so the refusal is reported once rather than again where it is used.
+        list_ty(inner)
     }
 
     /// Require a serialization form for the single value supplied to JSON stringify.
@@ -1041,7 +1043,8 @@ impl TypeChecker {
         list_ty(elem_ty)
     }
 
-    /// Check the existing set-source shapes and hashed-element requirement before retaining construction.
+    /// Type a set conversion from the items a `for` loop over its source yields, require them hashable, and retain the
+    /// construction.
     fn check_builtin_set_constructor(
         &mut self,
         args: &[CallArg],
@@ -1056,17 +1059,7 @@ impl TypeChecker {
             };
             let source_elem_ty = match &arg_ty {
                 ResolvedType::Generic(name, type_args)
-                    if (name == surface_types::as_str(SurfaceTypeId::Vec)
-                        || matches!(
-                            collection_type_id(name.as_str()),
-                            Some(
-                                CollectionTypeId::List
-                                    | CollectionTypeId::Set
-                                    | CollectionTypeId::FrozenList
-                                    | CollectionTypeId::FrozenSet
-                            )
-                        ))
-                        && !type_args.is_empty() =>
+                    if name == surface_types::as_str(SurfaceTypeId::Vec) && !type_args.is_empty() =>
                 {
                     type_args[0].clone()
                 }
@@ -1083,7 +1076,19 @@ impl TypeChecker {
                     }
                     self.owned_collection_item(item_ty, arg_expr.span)
                 }
-                _ => ResolvedType::Unknown,
+                // `set(source)` collects exactly the items `for item in source` yields, as `list(source)` does:
+                // a frozen set's elements, a dictionary's keys, a generator's values.
+                _ => match self.list_constructor_item_type(&arg_ty) {
+                    Some(item_ty) => self.owned_collection_item(item_ty, arg_expr.span),
+                    None => {
+                        self.errors.push(errors::builtin_expects_iterable(
+                            "set",
+                            &self.diagnostic_type(&arg_ty),
+                            call_span,
+                        ));
+                        return ResolvedType::Unknown;
+                    }
+                },
             };
             // `set(source)` hashes every item of its source (#1758).
             self.refuse_unhashable_collection_member(HashedCollectionRole::SetElement, &source_elem_ty, arg_expr.span);
@@ -1104,41 +1109,37 @@ mod tests {
     use crate::symbols::ResolvedType;
     use crate::typechecker::helpers::{dict_ty, list_ty, set_ty};
 
-    /// Builtin inputs outside the language are refused before lowering, with a concrete alternative at each call.
+    /// Builtin inputs outside the language are refused before lowering, each with its own refusal or alternative.
     #[test]
     fn builtin_inputs_are_checked_before_lowering() -> Result<(), Box<dyn std::error::Error>> {
-        for expression in [
-            "len(() => 1)",
-            "len(None)",
-            "len(Some(1))",
-            "sum(values=[1])",
-            "sum([\"x\"])",
-            "sum([[1]])",
-            "int([1])",
-            "float([1])",
-            "range(1.5)",
-            "range(\"3\")",
-            "range(true)",
-            "str(1, 2)",
-            "1.0.sin(1)",
-            "1.0.powi(1.0)",
-            "read_file()",
-            "read_file([1])",
-            "write_file(1, \"text\")",
-            "write_file(\"path\")",
-            "int(*(1,))",
-            "print(*(1,))",
+        const POSITIONAL: &str = "accepts positional arguments only";
+        for (expression, expected) in [
+            ("len(() => 1)", "Pass text or a collection to len"),
+            ("len(None)", "Pass text or a collection to len"),
+            ("len(Some(1))", "Pass text or a collection to len"),
+            ("sum(values=[1])", POSITIONAL),
+            ("sum([\"x\"])", "sum adds int, float"),
+            ("sum([[1]])", "sum adds int, float"),
+            ("int([1])", "Pass a number, a bool or numeric text to int(...)"),
+            ("float([1])", "Pass a number, a bool or numeric text to float(...)"),
+            ("range(1.5)", "a float bound is not part of range"),
+            ("range(\"3\")", "Pass int bounds to range(...)"),
+            ("range(true)", "Write int(flag)"),
+            ("str(1, 2)", "Write str() or str(value)."),
+            ("1.0.sin(1)", "sin"),
+            ("1.0.powi(1.0)", "powi"),
+            ("read_file()", "Write read_file(path)."),
+            ("read_file([1])", "Pass a string path"),
+            ("write_file(1, \"text\")", "Pass a string path"),
+            ("write_file(\"path\")", "Write write_file(path, text)."),
+            ("int(*(1,))", POSITIONAL),
+            ("print(*(1,))", POSITIONAL),
         ] {
-            let source = format!("def observe() -> None:\n    value = {expression}\n");
-            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
-            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-            let errors = TypeChecker::new()
-                .check_test_program(&program)
-                .err()
-                .ok_or_else(|| format!("unchecked builtin input accepted: {expression}"))?;
+            let errors = refused(expression)?;
             assert!(
-                errors.iter().any(|error| !error.hints().is_empty()),
-                "{expression}: {errors:?}"
+                errors.iter().any(|error| error.message.contains(expected)
+                    || error.hints().iter().any(|hint| hint.contains(expected))),
+                "{expression}: expected `{expected}` in {errors:?}"
             );
         }
         for expression in [
@@ -1161,6 +1162,29 @@ mod tests {
             TypeChecker::new()
                 .check_test_program(&program)
                 .map_err(|errors| format!("{expression}: {errors:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// The errors that refuse `value = {expression}` in a function.
+    fn refused(expression: &str) -> Result<Vec<crate::diagnostics::CompileError>, Box<dyn std::error::Error>> {
+        let source = format!("def observe() -> None:\n    value = {expression}\n");
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        Ok(TypeChecker::new()
+            .check_test_program(&program)
+            .err()
+            .ok_or_else(|| format!("unchecked builtin input accepted: {expression}"))?)
+    }
+
+    /// A file builtin's argument that already failed to check gets no second "expected str" error, as the numeric
+    /// builtins give none.
+    #[test]
+    fn a_file_builtin_adds_no_error_to_an_argument_that_failed() -> Result<(), Box<dyn std::error::Error>> {
+        for expression in ["read_file(missing)", "write_file(\"path\", missing)"] {
+            let errors = refused(expression)?;
+            assert_eq!(errors.len(), 1, "{expression}: {errors:?}");
+            assert!(!errors[0].message.contains("str"), "{expression}: {errors:?}");
         }
         Ok(())
     }

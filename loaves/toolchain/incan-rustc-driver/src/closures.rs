@@ -325,6 +325,16 @@ pub(crate) fn loans_owned_receiver(owner: &PlanType, input: &PlanType) -> bool {
     }
 }
 
+/// Whether a lifted input is the shared reference to an owned capture that a call borrows from its environment: a
+/// scalar reference to exactly that carrier, or the list reference to an owned list.
+fn lends_shared_owner(capture: &PlanType, input: &PlanType) -> bool {
+    match (capture, input) {
+        (_, PlanType::ScalarRef(referent)) => matches!(referent.as_slice(), [value] if value == capture),
+        (PlanType::List(leaf, depth), PlanType::ListRef(lent, lent_depth)) => leaf == lent && depth == lent_depth,
+        _ => false,
+    }
+}
+
 /// Select capture transfer once for both the callback and its native trait check.
 pub(crate) fn capture_transfer(
     consumes_environment: bool,
@@ -338,8 +348,7 @@ pub(crate) fn capture_transfer(
         CaptureTransfer::Reborrow
     } else if exclusive && input.is_some_and(|ty| loans_owned_receiver(capture, ty)) {
         CaptureTransfer::BorrowOwned
-    } else if matches!(input, Some(PlanType::ScalarRef(referent)) if matches!(referent.as_slice(), [value] if value == capture))
-    {
+    } else if input.is_some_and(|input| lends_shared_owner(capture, input)) {
         CaptureTransfer::BorrowSharedOwner
     } else if crate::plan::owned_capture(capture.clone()) {
         CaptureTransfer::Clone
@@ -544,3 +553,7 @@ fn terminated<'tcx>(
         false,
     )
 }
+
+#[cfg(test)]
+#[path = "capture_transfer_tests.rs"]
+mod capture_transfer_tests;

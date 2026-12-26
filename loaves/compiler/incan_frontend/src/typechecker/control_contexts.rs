@@ -47,6 +47,7 @@ impl TypeChecker {
             break_types: Vec::new(),
             span,
             borrowed_iteration: None,
+            hashed_iteration: None,
         });
     }
 

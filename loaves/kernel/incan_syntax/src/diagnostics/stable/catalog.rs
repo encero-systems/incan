@@ -221,14 +221,24 @@ pub(super) const COLLECTION_ANNOTATION_REQUIRES_TYPE_ARGUMENTS: DiagnosticCatalo
 
 pub(super) const ITERATED_PLACE_REPLACEMENT: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-T0121",
-    title: "Replacement of an iterated collection",
+    title: "Change to an iterated collection",
     severity: "error",
     phase: "typecheck",
-    summary: "A statement loop still borrows a list whose storage an assignment would replace.",
-    explanation: "Direct list iteration borrows the existing collection. Replacing that collection or its parent invalidates the iterator and its item views. Duckborrowing cannot repair the conflict with an implicit clone because that would change which storage the loop observes.",
-    examples: &["for item in client.pending:\n    client.pending = []"],
-    common_causes: &["Replacing a list field inside a loop over the same field."],
-    fixes: &["Finish the borrowed iteration before replacing the collection, or iterate an explicit clone."],
+    summary: "A statement loop still holds a list, dict or set that its body would replace, add to or remove from.",
+    explanation: "Direct iteration over a list, a dict or a set holds the existing collection until the loop ends. Replacing that collection or its parent invalidates the iterator and its item views, and adding to or removing from a dict or set changes which entries are left to visit. A loop over a dict may change the value of the entry it visits by its own key; it then holds the dict exclusively, so its body reaches the dict only through that entry and fields beside it. Duckborrowing cannot repair the conflict with an implicit clone because that would change which storage the loop observes.",
+    examples: &[
+        "for item in client.pending:\n    client.pending = []",
+        "for key in table:\n    table[key + \"!\"] = 1",
+        "for key in table:\n    table[key] = len(table)",
+    ],
+    common_causes: &[
+        "Replacing a list field inside a loop over the same field.",
+        "Adding or removing dict entries or set items inside a loop over the same collection.",
+    ],
+    fixes: &[
+        "Finish the borrowed iteration before replacing the collection, or iterate an explicit clone.",
+        "Loop over a copy of the keys, `for key in table.keys():`, or collect the changes and apply them after the loop.",
+    ],
     docs_url: None,
 };
 
@@ -1097,7 +1107,24 @@ const RETIRED_RUST_IMPORT_PATH: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
     docs_url: None,
 };
 
+const ENTRY_ERROR_NOT_REPORTABLE: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-T0151",
+    title: "Entry error is not reportable",
+    severity: "error",
+    phase: "typecheck",
+    summary: "A module-level `def main` returns a `Result` whose error type has no Debug form.",
+    explanation: "A program entry that returns `Err` reports the error by printing its Debug form and exits with a failure status, so its error type must support Debug. Text, the standard library's error types, models, classes and enums, and unions of such types all do. A callable or generator value, or a Rust type that does not implement `Debug`, has none, and the diagnostic names the type inside the error that lacks it.",
+    examples: &["def main() -> Result[None, Callable[() -> int]]:\n    return Ok(None)"],
+    common_causes: &["Returning a value without a Debug form, such as a callable, as the error of `main`."],
+    fixes: &[
+        "Derive Debug for the type the diagnostic names with `@derive(Debug)`.",
+        "Return an error type that supports Debug, such as `str`, and convert the error where it is raised.",
+    ],
+    docs_url: None,
+};
+
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    ENTRY_ERROR_NOT_REPORTABLE,
     RETIRED_RUST_IMPORT_PATH,
     CONSTRAINED_SCALAR_VALUE,
     STORED_CALLABLE_CAPTURE_NOT_THREAD_SAFE,

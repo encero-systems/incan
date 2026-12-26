@@ -154,7 +154,9 @@ where
         Type::Function(params, ret) => resolve_function_annotation(params, &ret.node, &resolve, &value_slot),
         Type::AsyncFunction(_) => ResolvedType::Unknown,
         Type::SignatureParameter(parameter) => resolve(&parameter.ty.node),
-        Type::Ref(inner) => ResolvedType::Ref(Box::new(resolve(&inner.node))),
+        // A shared borrow of a Callable lends a held Callable, the value slot that stores it, never a function pointer
+        // of its own; a borrow of anything else borrows its type.
+        Type::Ref(inner) => ResolvedType::Ref(Box::new(value_slot(&inner.node, resolve(&inner.node), false))),
         // The parser produces the marker only inside a callable type's parameters, handled above; anywhere else it
         // names its type.
         Type::MutParam(inner) => resolve(&inner.node),

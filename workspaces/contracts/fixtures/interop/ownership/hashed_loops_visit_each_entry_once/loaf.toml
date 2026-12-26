@@ -1,0 +1,9 @@
+[project]
+name = "hashed_loops_visit_each_entry_once"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+entry_counter = { loaf = "entry_counter", path = "rust/entry_counter" }

@@ -66,6 +66,9 @@ pub(super) struct StoredHashWalk {
     pub(super) next: ExternalFunction,
 }
 
+/// The runtime state of a walk over a dictionary that its loop holds exclusively.
+const ENTRY_WALK: &str = "incan_native_runtime::DictEntryWalk";
+
 impl StoredHashWalk {
     /// Choose the same checked borrowed item for the iterator input and its Option result.
     pub(super) fn item(kind: StoredSequenceKind, arguments: &[IncanType]) -> Result<(IncanType, IncanType), String> {
@@ -75,6 +78,20 @@ impl StoredHashWalk {
         } else {
             elements.next().ok_or("stored set iterator lacks its element")?
         };
+        let option = generic(collections::as_str(CollectionTypeId::Option).into(), vec![item.clone()]);
+        Ok((item, option))
+    }
+
+    /// The item of a dictionary walk whose loop changes the visited values: the key's shared reference and the value's
+    /// exclusive one.
+    pub(super) fn exclusive_item(arguments: &[IncanType]) -> Result<(IncanType, IncanType), String> {
+        let [key, value] = arguments else {
+            return Err("an exclusive hashed walk needs a dictionary's key and value".into());
+        };
+        let item = IncanType::Tuple(vec![
+            IncanType::Ref(Box::new(key.clone())),
+            IncanType::RefMut(Box::new(value.clone())),
+        ]);
         let option = generic(collections::as_str(CollectionTypeId::Option).into(), vec![item.clone()]);
         Ok((item, option))
     }
@@ -100,6 +117,40 @@ impl StoredHashWalk {
         };
         Ok(Self { length, start, next })
     }
+
+    /// Whether a loop's cursor is the state of a walk rather than a position.
+    pub(crate) fn is_state(ty: &PlanType) -> bool {
+        matches!(ty, PlanType::HashedIterator(_)) || matches!(ty, PlanType::Applied(path, _) if path == ENTRY_WALK)
+    }
+
+    /// The runtime walk over a dictionary that its loop holds exclusively, lending each value for a change in place.
+    pub(super) fn select_exclusive(native: &PlanType, option: PlanType, span: &SourceSpan) -> Result<Self, String> {
+        let reference = collection_reference(native, true);
+        let arguments = collection_arguments(native);
+        let iterator = PlanType::Applied(ENTRY_WALK.into(), arguments.clone());
+        let length = collection_declaration(
+            native,
+            "length",
+            vec![collection_reference(native, false)],
+            PlanType::Int,
+            span,
+        )?;
+        let start = ExternalFunction {
+            path: "incan_native_runtime::walk_dict_entries".into(),
+            type_arguments: arguments.clone(),
+            parameters: vec![reference],
+            return_type: iterator.clone(),
+            span: span.clone(),
+        };
+        let next = ExternalFunction {
+            path: "incan_native_runtime::next_dict_entry".into(),
+            type_arguments: arguments,
+            parameters: vec![PlanType::ScalarMutRef(vec![iterator])],
+            span: span.clone(),
+            return_type: option,
+        };
+        Ok(Self { length, start, next })
+    }
 }
 
 /// Declare the same typed empty vector that reconstruction initializes before taking its first element.
@@ -115,7 +166,15 @@ pub(super) fn retain_walk_carriers(
     retain: &mut impl FnMut(&IncanType) -> Result<(), String>,
 ) -> Result<(), String> {
     match ty {
-        IncanType::Ref(inner) | IncanType::RefMut(inner) => retain_walk_carriers(inner, retain),
+        // A loop that holds its dictionary exclusively lends each value for a change in place; a stored walk of the
+        // same dictionary still lends shared items.
+        IncanType::RefMut(inner) => {
+            if let Some(arguments) = inner.collection_arguments(CollectionTypeId::Dict) {
+                retain(&StoredHashWalk::exclusive_item(arguments)?.1)?;
+            }
+            retain_walk_carriers(inner, retain)
+        }
+        IncanType::Ref(inner) => retain_walk_carriers(inner, retain),
         IncanType::Generic { args, .. } if ty.is_union() => {
             for member in args {
                 retain_walk_carriers(member, retain)?;

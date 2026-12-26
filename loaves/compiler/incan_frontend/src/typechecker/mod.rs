@@ -132,6 +132,7 @@ use public_library_types::{LibraryTypeRows, PUBLIC_LIBRARY_NAMESPACE, PUBLIC_LIB
 pub use public_library_types::{
     PublicLibraryTypeIdentity, canonical_public_library_type_name, split_canonical_public_library_type_name,
 };
+mod hashed_loop_changes;
 mod receiver_change;
 mod record_identities;
 mod rename_history;
@@ -275,6 +276,8 @@ pub struct LoopContext {
     /// Canonical graph place borrowed by direct list iteration, retained only to activate that body's graph once an
     /// overlapping replacement is checked.
     pub(in crate::typechecker) borrowed_iteration: Option<ownership_contracts::flow::Place>,
+    /// The builtin dict or set a statement loop visits, with what its body does with it.
+    pub(in crate::typechecker) hashed_iteration: Option<hashed_loop_changes::HashedIteration>,
 }
 
 /// Resolved target for a source-level `type Alias = Target` declaration.

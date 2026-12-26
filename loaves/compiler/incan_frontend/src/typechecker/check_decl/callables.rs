@@ -1,6 +1,10 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
+use incan_lang::lang::conventions::ENTRYPOINT_NAME;
+use incan_lang::lang::derives::DeriveId;
+
 use crate::ast::Program;
+use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::diagnostic_values::DiagnosticPositions;
 
 use super::{
@@ -203,6 +207,34 @@ impl TypeChecker {
         ));
     }
 
+    /// A module-level `def main` is a program entry, and an entry reports an `Err` by printing its error's `Debug`
+    /// form. Refuse, at the return annotation, an error type that has none, naming the type inside it that lacks
+    /// it.
+    fn refuse_unreportable_entry_error(&mut self, func: &FunctionDecl, return_type: &ResolvedType) {
+        if func.name != ENTRYPOINT_NAME {
+            return;
+        }
+        let Some(error) = return_type.result_err_type() else {
+            return;
+        };
+        let holder = match self.derive_support(error, DeriveId::Debug) {
+            DeriveSupport::Missing(holder) => holder,
+            DeriveSupport::Supported | DeriveSupport::Unknown => match callable_inside(error) {
+                Some(callable) => callable.clone(),
+                None => return,
+            },
+        };
+        let derivable = matches!(holder, ResolvedType::Named(_) | ResolvedType::Generic(_, _))
+            && callable_inside(&holder).is_none()
+            && self.rust_identity_for_type(&holder).is_none();
+        self.errors.push(errors::entry_error_lacks_debug(
+            &self.diagnostic_type(error),
+            &self.diagnostic_type(&holder),
+            derivable,
+            func.return_type.span,
+        ));
+    }
+
     /// Produce function validation, defaults and prepared lexical inputs without checking any statement.
     pub(in crate::typechecker) fn prepare_function_declaration(
         &mut self,
@@ -246,6 +278,7 @@ impl TypeChecker {
         }
         self.record_function_ownership(func, decl_span, &resolved_param_types, &return_type);
         self.check_route_handler_signature(func, &return_type, &resolved_param_types);
+        self.refuse_unreportable_entry_error(func, &return_type);
 
         // Define parameters after checking defaults so a declaration-owned default cannot resolve a callable-frame
         // binding. The function body still receives its ordinary parameter locals below. Its `mut` bindings are its
@@ -908,3 +941,21 @@ impl TypeChecker {
         ))
     }
 }
+
+/// The first callable inside `ty`, its own type or an argument's: a callable value has no Debug form, which the
+/// derive relation leaves unanswered.
+fn callable_inside(ty: &ResolvedType) -> Option<&ResolvedType> {
+    if matches!(ty, ResolvedType::Function(..)) || ty.stored_callable_signature().is_some() {
+        return Some(ty);
+    }
+    match ty {
+        ResolvedType::Generic(_, items) | ResolvedType::Tuple(items) => items.iter().find_map(callable_inside),
+        ResolvedType::FrozenList(inner) | ResolvedType::FrozenSet(inner) => callable_inside(inner),
+        ResolvedType::FrozenDict(key, value) => callable_inside(key).or_else(|| callable_inside(value)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "entry_error_tests.rs"]
+mod entry_error_tests;

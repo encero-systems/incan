@@ -1,0 +1,13 @@
+# behavior: A later clause of a generator expression walks a frozen list and a range, once for each item of the clause before it.
+# expect-stdout:
+#   1x 1y 2x 2y
+#   10 11 20 21
+
+const LETTERS: FrozenList[str] = ["x", "y"]
+
+
+def main() -> None:
+    pairs = (f"{number}{letter}" for number in [1, 2] for letter in LETTERS)
+    println(" ".join(pairs.collect()))
+    sums = (base + step for base in [10, 20] for step in range(2))
+    println(" ".join([str(value) for value in sums.collect()]))

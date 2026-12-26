@@ -1,0 +1,45 @@
+# behavior: a for loop over a dict or a set that adds to, removes from or replaces the collection it visits is refused at check time, and so is one that changes the value of its own key while it uses the dict another way; a loop over a copy of the keys may change the dict
+# expect-diagnostic: INCAN-T0121
+
+
+model Holder:
+    pub table: dict[str, int]
+
+
+def grow(mut table: dict[str, int]) -> int:
+    for key in table:
+        table[key + "!"] = 1
+    return len(table)
+
+
+def empty(mut table: dict[str, int]) -> int:
+    for key in table:
+        table.clear()
+    return len(table)
+
+
+def widen(mut names: set[str]) -> int:
+    for name in names:
+        names.add(name + "!")
+    return len(names)
+
+
+def replace(mut holder: Holder) -> int:
+    for key in holder.table:
+        holder.table = {}
+    return 0
+
+
+def measured(mut table: dict[str, int]) -> int:
+    for key in table:
+        table[key] = len(table)
+    return 0
+
+
+def main() -> None:
+    mut table: dict[str, int] = {"a": 1}
+    for key in table.keys():
+        table[key + "!"] = 2
+    for key in table:
+        table[key] = table[key] + 1
+    println(grow(table) + empty(table) + widen({"a"}) + replace(Holder(table={})) + measured(table))

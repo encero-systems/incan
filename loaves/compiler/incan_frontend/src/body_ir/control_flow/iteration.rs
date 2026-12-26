@@ -156,7 +156,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Poll a nonrange source using its checked native, source, or builtin collection iteration protocol.
     /// Special collection adapters retain the same pattern callback and exclusive receiver adjustments.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lower_nonrange_iteration(
+    pub(in crate::body_ir) fn lower_nonrange_iteration(
         &mut self,
         iter_expr: &ast::Spanned<ast::Expr>,
         pattern_local: bir::LocalId,

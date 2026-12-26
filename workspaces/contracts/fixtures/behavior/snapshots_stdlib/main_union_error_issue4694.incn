@@ -1,0 +1,23 @@
+# behavior: a `main` whose error is the union `std.environ` returns builds and runs, and reports that error as it reports a single error type (#4694)
+# expect-stdout:
+#   no deployment
+
+from std.environ import EnvironError, get_as
+from std.runtime import CapabilityDenied
+from std.traits.convert import TryFrom
+
+model Deployment with TryFrom[str]:
+    name: str
+
+    @classmethod
+    def try_from(cls, value: str) -> Result[Self, str]:
+        if len(value) == 0:
+            return Err("deployment must not be empty")
+        return Ok(Deployment(name=value))
+
+
+def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
+    match get_as[Deployment]("INCAN_CONTRACT_UNSET_DEPLOYMENT")?:
+        Some(deployment) => println(deployment.name)
+        None => println("no deployment")
+    return Ok(None)

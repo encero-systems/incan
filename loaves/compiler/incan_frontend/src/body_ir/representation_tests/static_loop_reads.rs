@@ -208,8 +208,6 @@ pub(super) fn item_copies(plan: &incan_lowering::Plan, name: &str) -> Result<usi
                 if [
                     "get_list",
                     "slice_list_view",
-                    "nth_dict",
-                    "nth_set",
                     "keys_dict",
                     "values_dict",
                     "enumerate_list",

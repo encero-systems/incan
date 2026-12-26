@@ -13,7 +13,7 @@ use internal_models_native::namespace_nominal_records::FrameCarrierRead;
 
 use crate::constructor_fields::ConstructorFields;
 use crate::frame_storage_inputs::FrameStorage;
-use crate::hashed_walks::walked_collection;
+use crate::hashed_walks::{polled_collection, walked_collection};
 use crate::nominal_frames::closed_arguments;
 use crate::static_matches::pattern_locals;
 
@@ -100,7 +100,7 @@ pub(crate) fn visit_carrier_reads<'a, E>(
     // table, so its carriers are this body's demands, as a closure's are.
     for parameter in &body.params {
         if let CallableParamDefault::Source(computation) = &parameter.default {
-            let taking = FrameStorage::of_closure(&computation.stmts).taking;
+            let taking = FrameStorage::of_closure(&computation.stmts, Some(&computation.result)).taking;
             let mut default = CarrierFrame {
                 taking: &taking,
                 locals: &body.locals,
@@ -178,11 +178,11 @@ fn visit_statement<'a, E>(
                     visit(CarrierRead::Iteration(
                         destination.local_id().map(|local| local.index()),
                     ))?;
-                } else if frame
-                    .locals
-                    .get(local.index())
-                    .is_some_and(|local| walked_collection(&local.ty).is_some())
-                {
+                } else if frame.locals.get(local.index()).is_some_and(|local| {
+                    walked_collection(&local.ty)
+                        .or_else(|| polled_collection(&local.ty))
+                        .is_some()
+                }) {
                     visit(CarrierRead::StoredWalk(local.index()))?;
                 }
             }
@@ -218,7 +218,7 @@ fn visit_statement<'a, E>(
                     )))?;
                 }
             }
-            let taking = FrameStorage::of_closure(&body.stmts).taking;
+            let taking = FrameStorage::of_closure(&body.stmts, None).taking;
             let mut closure = CarrierFrame {
                 taking: &taking,
                 locals: frame.locals,

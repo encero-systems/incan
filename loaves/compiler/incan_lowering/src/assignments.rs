@@ -110,6 +110,9 @@ fn lower_selected_assignment(
     if crate::static_generator_loans::initialize_clause(builder, destination, value, span)? {
         return Ok(());
     }
+    if crate::range_values::copy(builder, destination, value, span)? {
+        return Ok(());
+    }
     // RFC 164: a write through a whole exclusive reference (`*x = value`) replaces its referent; it is no element,
     // index or field write.
     let through_reference = matches!(destination.projection.as_slice(), [PlaceElem::Deref]);
@@ -673,6 +676,11 @@ fn element_assignment(
     lower_local_assignment(module, builder, replacement.clone(), None, value, span)?;
     let owned = builder.owned.contains(&replacement.local);
     let argument = element_plan_operand(builder, read_place(replacement, owned, span), &ty, span)?;
+    // A loop that changes the value of its own key replaces the value its walk lends, with no lookup.
+    if let Some(target) = crate::hashed_walks::walked_target(builder, destination, span)? {
+        write_replacement(builder, target, &ty, argument, span);
+        return Ok(());
+    }
     let last = destination.projection.len() - 1;
     let container_type = element_prefix_type(builder, destination, last)?;
     if let PlaceElem::Index(index) = &destination.projection[last] {

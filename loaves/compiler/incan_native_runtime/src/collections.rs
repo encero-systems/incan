@@ -89,6 +89,27 @@ pub fn values_dict<K, V: Clone>(values: &HashMap<K, V>) -> Vec<V> {
     values.values().cloned().collect()
 }
 
+/// A loop's walk over a dictionary whose body changes the visited values in place: each poll lends the next key and
+/// an exclusive reference to its value, so the loop visits each entry once and copies no key.
+pub struct DictEntryWalk<'a, K, V> {
+    entries: std::collections::hash_map::IterMut<'a, K, V>,
+}
+
+/// Start walking every entry of a dictionary that the loop holds exclusively.
+pub fn walk_dict_entries<K, V>(values: &mut HashMap<K, V>) -> DictEntryWalk<'_, K, V> {
+    DictEntryWalk {
+        entries: values.iter_mut(),
+    }
+}
+
+/// The next entry of the walk, or none once every entry was visited.
+pub fn next_dict_entry<'a, K, V>(walk: &mut DictEntryWalk<'a, K, V>) -> Option<(&'a K, &'a mut V)> {
+    walk.entries.next()
+}
+
+// `nth_set` and `nth_dict` serve only standard Loaves that the 0.6.0-dev.16 seed lowered during a release hop, which
+// still fetched a loop's entries by position. Remove both once the seed is a toolchain that walks hashed loops.
+
 /// Copy one element in the live HashSet order; lowering proves the cursor in bounds.
 pub fn nth_set<T: Clone>(values: &HashSet<T>, index: i64) -> T {
     match values.iter().nth(nonnegative_count(index)) {

@@ -389,6 +389,29 @@ pub fn dictionary_method_signature(
     }
 }
 
+/// Copy a dictionary's keys into an owned list the frame drops, as `keys()` returns them. A loop source that names the
+/// dictionary itself, such as a generator expression's clause, iterates these keys.
+pub(crate) fn dictionary_keys(builder: &mut Builder, receiver: &Place, span: &SourceSpan) -> Result<Place, String> {
+    let ty = place_type(&builder.locals, receiver);
+    let (operation, parameters, result) = dictionary_method_signature(&ty, DictMethodId::Keys, 1)?;
+    let reference = borrow_collection(builder, receiver, false, span)?;
+    let output = temporary(builder, result.clone(), span);
+    let parameters = std::iter::once(collection_reference(&ty, false))
+        .chain(parameters)
+        .collect();
+    collection_call(
+        builder,
+        &ty,
+        &operation,
+        parameters,
+        result,
+        vec![reference],
+        output.clone(),
+        span,
+    )?;
+    Ok(output)
+}
+
 /// Require the frontend's exclusive-access decision before mutating a method receiver.
 pub fn require_mutable_receiver(arguments: &[ArgumentElement]) -> Result<(), String> {
     let Some(first) = arguments.first() else {

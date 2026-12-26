@@ -16,6 +16,8 @@ pub const AUTOMATIC_DERIVE_FIELD_CODE: &str = "INCAN-T0113";
 pub const HASHED_COLLECTION_MEMBER_CODE: &str = "INCAN-T0114";
 /// Stable code of [`argument_is_not_a_task`].
 pub const TASK_ARGUMENT_CODE: &str = "INCAN-T0115";
+/// Stable code of [`entry_error_lacks_debug`].
+pub const ENTRY_ERROR_REPORT_CODE: &str = "INCAN-T0151";
 
 /// The member of a nominal declaration whose type must support a derive the declaration carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,4 +479,34 @@ pub fn argument_is_not_a_task(callee: &str, argument: TaskArgument<'_>, span: Sp
         .with_note(
             "A task is a direct call of an `async def` written as the argument, a JoinHandle, or another awaitable value",
         )
+}
+
+/// Refuse a program entry whose `Result` error type has no `Debug`: the entry reports an `Err` by printing that form.
+/// `holder_type` is the type inside the error that lacks it, the error itself when they are the same. `derivable` says
+/// whether the holder is a declared type that can derive Debug; a callable or a foreign type cannot, and the hint then
+/// names only the other way out.
+pub fn entry_error_lacks_debug(error_type: &str, holder_type: &str, derivable: bool, span: Span) -> CompileError {
+    let subject = if error_type == holder_type {
+        "which".to_string()
+    } else {
+        format!("whose '{holder_type}'")
+    };
+    let hint = if derivable {
+        format!(
+            "Derive Debug for '{holder_type}' with `@derive(Debug)`, or return an error type that supports it, such as \
+             `str`"
+        )
+    } else {
+        format!("'{holder_type}' cannot derive Debug: return an error type that supports it, such as `str`")
+    };
+    CompileError::type_error(
+        format!(
+            "`main` returns errors of type '{error_type}', {subject} does not support Debug, the form a program entry \
+             reports an error in"
+        ),
+        span,
+    )
+    .with_stable_code(ENTRY_ERROR_REPORT_CODE)
+    .with_hint(hint)
+    .with_note("A program entry that returns `Err` prints the error's Debug form and exits with a failure status")
 }

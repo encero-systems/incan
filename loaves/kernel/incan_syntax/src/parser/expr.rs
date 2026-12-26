@@ -345,8 +345,9 @@ include!("expr/literals_and_spans.rs");
 include!("expr/match_and_control.rs");
 include!("expr/collections_and_calls.rs");
 
-/// Split a raw f-string interpolation body into expression text plus the supported top-level format marker.
-fn split_fstring_format(text: &str) -> (&str, FStringFormat) {
+/// Split a raw f-string interpolation body, which starts at byte `text_start` of the source, into expression text
+/// plus its top-level format marker. Text after the `:?` marker is refused at its first word.
+fn split_fstring_format(text: &str, text_start: usize) -> Result<(&str, FStringFormat), CompileError> {
     let mut depth = 0usize;
     let mut quote = None;
     let mut escaped = false;
@@ -373,13 +374,20 @@ fn split_fstring_format(text: &str) -> (&str, FStringFormat) {
         }
     }
 
-    if let Some(idx) = format_colon {
-        let spec = text[idx + 1..].trim();
-        if spec == "?" {
-            return (text[..idx].trim_end(), FStringFormat::Debug);
-        }
-        return (text[..idx].trim_end(), FStringFormat::Unsupported(spec.to_string()));
+    let Some(idx) = format_colon else {
+        return Ok((text, FStringFormat::Display));
+    };
+    let spec = text[idx + 1..].trim();
+    let Some(after_debug) = spec.strip_prefix('?') else {
+        return Ok((text[..idx].trim_end(), FStringFormat::Unsupported(spec.to_string())));
+    };
+    if let Some(found) = after_debug.split_whitespace().next() {
+        // `after_debug` ends where the trimmed body ends, so its first word starts this far into the body.
+        let found_start = text_start + text.trim_end().len() - after_debug.trim_start().len();
+        return Err(errors::fstring_format_spec_trailing_text(
+            found,
+            Span::new(found_start, found_start + found.len()),
+        ));
     }
-
-    (text, FStringFormat::Display)
+    Ok((text[..idx].trim_end(), FStringFormat::Debug))
 }

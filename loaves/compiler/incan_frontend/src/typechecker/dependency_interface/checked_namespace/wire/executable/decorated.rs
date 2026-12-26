@@ -51,6 +51,22 @@ pub(in super::super) struct RebuiltBinding {
 }
 
 impl RebuiltBinding {
+    /// Rebuild the wrapper and storage from the application a binding applies to its original.
+    ///
+    /// A declaration projection carries no statements: its application has none, and the rebuilt wrapper drops its
+    /// own the same way.
+    fn applied(application: DecoratorApplication, original: &Body) -> Result<Self, String> {
+        let projected = application.block.stmts.is_empty();
+        let initializer = application.initializer(original);
+        let storage =
+            replacement_storage(original, initializer).ok_or("decorated original has no canonical identity")?;
+        let mut wrapper = decorated_wrapper(original, &storage).ok_or("decorated replacement is not callable")?;
+        if projected {
+            wrapper.take_statement_block();
+        }
+        Ok(Self { wrapper, storage })
+    }
+
     /// Take the replacement initializer out of the storage declaration.
     pub(in super::super) fn initializer(self) -> Result<Body, String> {
         computed_initializer(self.storage)
@@ -68,9 +84,6 @@ fn computed_initializer(storage: StaticDeclaration) -> Result<Body, String> {
 impl DecoratedBindingRow {
     /// Rebuild the wrapper and storage from the original body that this row's frame position holds on the wire, and
     /// `stored`, the application at this row's position in the module's stored applications.
-    ///
-    /// A declaration projection carries no statements: its application has none, and the rebuilt wrapper drops its
-    /// own the same way.
     pub(in super::super) fn rebuild(
         &self,
         stored: &DecoratorApplication,
@@ -81,18 +94,11 @@ impl DecoratedBindingRow {
         } else {
             stored.clone()
         };
-        let projected = application.block.stmts.is_empty();
-        let initializer = application.initializer(original);
-        let storage =
-            replacement_storage(original, initializer).ok_or("decorated original has no canonical identity")?;
-        let mut wrapper = decorated_wrapper(original, &storage).ok_or("decorated replacement is not callable")?;
-        if projected {
-            wrapper.take_statement_block();
-        }
+        let mut rebuilt = RebuiltBinding::applied(application, original)?;
         if let Some(scope) = &self.frame_scope {
-            wrapper.named_type_identities = Arc::clone(scope);
+            rebuilt.wrapper.named_type_identities = Arc::clone(scope);
         }
-        Ok(RebuiltBinding { wrapper, storage })
+        Ok(rebuilt)
     }
 }
 
@@ -137,11 +143,24 @@ impl DecoratedLayout {
                 }
                 _ => return Err("decorated binding has an invalid initialization".into()),
             };
+            // The application is placed into its stored form and back once, and rebuilt once: the rebuild checks the
+            // initializer here and each candidate frame in `frame_of`.
             let application = DecoratorApplication::of(initializer);
-            if application.clone().initializer(original) != *initializer {
+            let (stored, relative, rebuilt) = match relative_application(&application, original) {
+                Some(relative) => (relative, true, RebuiltBinding::applied(application, original)?),
+                None => (
+                    application.clone(),
+                    false,
+                    RebuiltBinding::applied(application, original)?,
+                ),
+            };
+            let RebuiltBinding {
+                mut wrapper,
+                storage: rebuilt,
+            } = rebuilt;
+            if !matches!(&rebuilt.initial, StaticInitializer::Computed(rebuilt) if **rebuilt == *initializer) {
                 return Err("decorated initializer differs from its original and application".into());
             }
-            let (stored, relative) = stored_application(application, original);
             let mut row = DecoratedBindingRow {
                 frame: 0,
                 storage,
@@ -149,7 +168,7 @@ impl DecoratedLayout {
                 relative,
                 frame_scope: None,
             };
-            row.frame = layout.frame_of(module, frames.get(identity), original, &mut row)?;
+            row.frame = layout.frame_of(module, frames.get(identity), &mut wrapper, original, &mut row)?;
             layout.frames.insert(row.frame, layout.rows.len());
             if let Some(position) = row.storage {
                 layout.storage.insert(position);
@@ -182,14 +201,17 @@ impl DecoratedLayout {
             .ok_or_else(|| "decorated binding has no module storage".into())
     }
 
-    /// Select the unclaimed frame that the row rebuilds exactly, recording the frame's own scope when it differs.
+    /// Select the unclaimed frame that the row's rebuilt `wrapper` equals, recording the frame's own scope when it
+    /// differs from the original's. Only the wrapper's scope changes between candidates.
     fn frame_of(
         &self,
         module: &BodyIrModule,
         candidates: Option<&Vec<usize>>,
+        wrapper: &mut Body,
         original: &Body,
         row: &mut DecoratedBindingRow,
     ) -> Result<usize, String> {
+        let rebuilt_scope = Arc::clone(&wrapper.named_type_identities);
         for &position in candidates.into_iter().flatten() {
             if self.frames.contains_key(&position) {
                 continue;
@@ -197,11 +219,8 @@ impl DecoratedLayout {
             let frame = &module.bodies[position];
             let scope = &frame.named_type_identities;
             row.frame_scope = (*scope != original.named_type_identities).then(|| Arc::clone(scope));
-            if row
-                .rebuild(&self.applications.stored[row.application], original)?
-                .wrapper
-                == *frame
-            {
+            wrapper.named_type_identities = Arc::clone(row.frame_scope.as_ref().unwrap_or(&rebuilt_scope));
+            if *wrapper == *frame {
                 return Ok(position);
             }
         }
@@ -355,7 +374,7 @@ impl StoredApplications {
     /// The position of an equal stored application, storing this one first when there is none.
     fn position(&mut self, application: DecoratorApplication) -> usize {
         let mut hasher = DefaultHasher::new();
-        format!("{:?}", application.project()).hash(&mut hasher);
+        hash_cell(&application.project(), &mut hasher);
         let candidates = self.by_hash.entry(hasher.finish()).or_default();
         if let Some(&position) = candidates
             .iter()
@@ -370,6 +389,45 @@ impl StoredApplications {
     }
 }
 
+/// Hash a projected cell as its value, as the debug text it replaces did: a float by its bits, so a zero of either sign
+/// hashes apart and is only not shared.
+fn hash_cell(cell: &Cell, hasher: &mut DefaultHasher) {
+    std::mem::discriminant(cell).hash(hasher);
+    match cell {
+        Cell::Text(text) => text.hash(hasher),
+        Cell::Binary(bytes) => bytes.hash(hasher),
+        Cell::Boolean(value) => value.hash(hasher),
+        Cell::Signed(value) => value.hash(hasher),
+        Cell::Unsigned(value) => value.hash(hasher),
+        Cell::WideSigned(value) => value.hash(hasher),
+        Cell::WideUnsigned(value) => value.hash(hasher),
+        Cell::Float(value) => value.to_bits().hash(hasher),
+        Cell::None => {}
+        Cell::Some(inner) => hash_cell(inner, hasher),
+        Cell::List(items) | Cell::Tuple(items) => {
+            items.len().hash(hasher);
+            items.iter().for_each(|item| hash_cell(item, hasher));
+        }
+        Cell::Map(entries) => {
+            entries.len().hash(hasher);
+            for (key, value) in entries {
+                hash_cell(key, hasher);
+                hash_cell(value, hasher);
+            }
+        }
+        Cell::Record(fields) | Cell::Variant(_, fields) => {
+            if let Cell::Variant(tag, _) = cell {
+                tag.hash(hasher);
+            }
+            fields.len().hash(hasher);
+            for (id, value) in fields {
+                id.hash(hasher);
+                hash_cell(value, hasher);
+            }
+        }
+    }
+}
+
 /// The direction of a [`placed`] application.
 #[derive(Clone, Copy, PartialEq)]
 enum Placement {
@@ -379,14 +437,10 @@ enum Placement {
     Absolute,
 }
 
-/// The form to store an application in and whether it is relative: relative only when it converts back exactly.
-fn stored_application(application: DecoratorApplication, original: &Body) -> (DecoratorApplication, bool) {
-    match placed(&application, original, Placement::Relative) {
-        Some(relative) if placed(&relative, original, Placement::Absolute).as_ref() == Some(&application) => {
-            (relative, true)
-        }
-        _ => (application, false),
-    }
+/// The application's form relative to its original, when it converts back exactly; else it is stored as it is.
+fn relative_application(application: &DecoratorApplication, original: &Body) -> Option<DecoratorApplication> {
+    placed(application, original, Placement::Relative)
+        .filter(|relative| placed(relative, original, Placement::Absolute).as_ref() == Some(application))
 }
 
 /// Move an application between its absolute and its stored relative form against `original`.
@@ -417,17 +471,10 @@ fn placed(application: &DecoratorApplication, original: &Body, placement: Placem
     DecoratorApplication::restore(place_cell(application.project(), &how)).ok()
 }
 
-/// The member identity of a canonical identity's declaration name.
-const DECLARATION_NAME: u64 = 0xd63bdabe07a6;
-/// The member identities of a canonical identity, in projection order.
-const CANONICAL_FIELDS: [u64; 6] = [
-    0x9359f3bb2efa,
-    0x181fdd46fc4a,
-    DECLARATION_NAME,
-    0x0b27c158feb3,
-    0xe471ce42545e,
-    0xbbf073bf62dc,
-];
+/// The member identities of a canonical identity, in projection order, and of its declaration name: the one list
+/// the identity's projection writes.
+const CANONICAL_FIELDS: [u64; 6] = super::super::declarations::CANONICAL_FIELDS;
+const DECLARATION_NAME: u64 = CANONICAL_FIELDS[2];
 
 /// What [`place_cell`] moves: the original's identity cell into its other form, and authored spans by its start.
 struct CellPlacement<'a> {

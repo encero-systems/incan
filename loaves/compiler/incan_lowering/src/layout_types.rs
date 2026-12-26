@@ -155,15 +155,6 @@ pub fn native_source_type(
             if is_native_str(inner) {
                 return Ok(PlanType::StrRef);
             }
-            // A shared borrow of a Callable lends the Callable itself, whatever holds it: a function, a closure or a
-            // held Callable is given as the owned callable it is or becomes.
-            if matches!(inner.as_ref(), IncanType::Function { .. }) {
-                let callable = IncanType::Generic {
-                    base: incan_semantics_core::OWNED_CALLABLE_STORAGE.to_string(),
-                    args: vec![inner.as_ref().clone()],
-                };
-                return shared_receiver_type(resolve(&callable, source_file)?);
-            }
             return shared_receiver_type(resolve(inner, source_file)?);
         }
         IncanType::RefMut(inner) => return mutable_receiver_type(resolve(inner, source_file)?),

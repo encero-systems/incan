@@ -277,6 +277,7 @@ impl TypeChecker {
             }
         }
         self.note_iteration_field_replacement(&field_assign.object, field_assign.target_span);
+        self.note_hashed_field_write(&field_assign.object, field, field_assign.target_span);
     }
 
     /// Check an assigned field value against the field's checked type, recording the field's type at its target and
@@ -348,6 +349,7 @@ impl TypeChecker {
         let index_ty = self.check_expr_with_expected(&index_assign.index, slot_types.as_ref().map(|(key, _)| key));
         // Check the value expression
         let value_ty = self.check_expr_with_expected(&index_assign.value, slot_types.as_ref().map(|(_, value)| value));
+        self.note_hashed_index_write(&index_assign.object, &index_assign.index, span);
         if let Some((_, value_slot_ty)) = &slot_types {
             self.record_value_destination_if_compatible(index_assign.value.span, &value_ty, value_slot_ty);
         }

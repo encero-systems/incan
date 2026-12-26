@@ -501,10 +501,11 @@ pub(crate) fn lent_item(ty: &PlanType) -> bool {
 /// Keep a deferred step and its constructor on the existing #2426 erased runtime ABI when their inputs retain
 /// loans. A stored environment uses the native owned Callable carrier without auto traits, rather than a
 /// call-scoped borrowed callback. The checked local reader lifetime owns its loans and grants no source escape. A
-/// step's loan of its own environment's list is no such input: the call borrows it and keeps nothing.
-pub(crate) fn retain_step_lifetimes(function: &mut Function) {
-    if function.parameters.iter().any(|parameter| {
-        !crate::clause_sources::environment_loan(&parameter.ty)
+/// step's loan of its own environment's list, marked in `loans` by parameter position, is no such input: the call
+/// borrows it and keeps nothing.
+pub(crate) fn retain_step_lifetimes(function: &mut Function, loans: &[bool]) {
+    if function.parameters.iter().enumerate().any(|(index, parameter)| {
+        !loans.get(index).copied().unwrap_or(false)
             && (lent_item(&parameter.ty) || crate::closures::borrowed_capture(&parameter.ty))
     }) {
         function.signature_lifetimes =
