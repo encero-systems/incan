@@ -12,6 +12,9 @@ from error_text import io_result
 pub const ENGINE_ROLE: str = " --internal-engine "
 pub const SETTLEMENT_ROLE: str = " --internal-engine-settlement "
 pub const SNAPSHOT_WORKER_DIRECTORY: str = "engine/console"
+# A supervising invocation's private directory, used as launch provenance and never as a reuse input.
+pub const OWNER_SCOPE: str = "INCAN_OWNER_SCOPE"
+pub const OWNER_JOIN: str = "--internal-owner-join"
 const COMPILER_ROLE: str = " --resident "
 const ENGINE_IDENTITY_WORDS: int = 5
 const SETTLEMENT_IDENTITY_WORDS: int = 3
@@ -26,6 +29,36 @@ pub model ResidentProcess:
 
     pub pid: str
     pub command: str
+
+
+pub def scoped_program(program: str, scope: str, slot: str = "") -> str:
+    """Label a newly started resident in the host's process table, without changing its discovery identity."""
+    return program + scope_label(scope) + slot + "]"
+
+
+pub def scoped_residents(scope: str) -> Result[list[ResidentProcess], str]:
+    """Read the existing process census for residents whose starters assigned this scope."""
+    return Ok([row for row in process_rows()? if scope_slot(row, scope) is not None])
+
+
+pub def scope_slot(row: ResidentProcess, scope: str) -> Option[str]:
+    """Read the owned compiler slot, or the empty slot for an owned engine, from the resident's launch name."""
+    fields = row.command.split(scope_label(scope))
+    if len(fields) != 2:
+        return None
+    member = fields[1].split("] ")
+    if len(member) < 2:
+        return None
+    if member[0] == "" and member[1].startswith(ENGINE_ROLE.strip() + " "):
+        return Some("")
+    if member[0] != "" and member[1].startswith(COMPILER_ROLE.strip() + " "):
+        return Some(member[0])
+    return None
+
+
+def scope_label(scope: str) -> str:
+    """Use only the unique directory name, so launch names can be read even when the scope path contains spaces."""
+    return f" [incan-owner:{Path(scope).name()}:"
 
 
 def retire_scratch(oven: Path, directory: Path) -> Result[None, str]:

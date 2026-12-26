@@ -1,5 +1,16 @@
 # behavior: Deferred generators refuse loans and retained predicate items without Clone before lowering
-# expect-diagnostic: INCAN-T0001
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   A deferred generator's input cannot retain the borrowed type 'Borrowed[Int]'
+#   A deferred generator's input item cannot retain the borrowed type 'Borrowed[Int]'
+#   An iterator predicate that retains its item requires Clone for 'Generator[Int]'
+#   --> <project>/src/main.incn:16:13
+#   --> <project>/src/main.incn:26:32
+#   --> <project>/src/main.incn:37:5
+#   --> <project>/src/main.incn:39:5
+#   --> <project>/src/main.incn:41:5
 
 
 def produce(value: Borrowed[int]) -> Generator[int]:

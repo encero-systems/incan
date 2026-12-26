@@ -61,6 +61,8 @@ from testing_batches import Collected, module_cases
 from project_library import planned_program
 from inline_source import inline, inline_arguments
 from resident_stop import stop_residents
+from resident_join import join as join_residents
+from pub::incan_platform.resident_processes import OWNER_JOIN, OWNER_SCOPE
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
 from installation_page import report_seed_driver
@@ -363,6 +365,15 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
         match serve_engine(rest):
             Ok(_) => return true
             Err(reason) => fail(f"incan engine: refusal {refusal_code(reason.kind)}: {reason.detail}", 1)
+        return true
+    if command == OWNER_JOIN:
+        require_no_arguments(command, rest)
+        scope = get_or(OWNER_SCOPE, "")
+        if scope == "":
+            syntax_error(command, "missing owner scope")
+        match join_residents(scope):
+            Ok(_) => return true
+            Err(reason) => fail(f"incan owner join: {reason}", 1)
         return true
     if command == "--internal-engine-settlement":
         match serve_settlement(rest):

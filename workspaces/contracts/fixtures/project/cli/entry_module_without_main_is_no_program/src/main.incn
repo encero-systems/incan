@@ -1,13 +1,11 @@
-# behavior: A declared program whose entry module defines no `main` is refused when it runs, though other modules import from it
+# behavior: A declared program whose entry module defines no `main` is refused when it runs
 # cli-commands:
 #   run src/values.incn
 # expect-stderr-contains:
 #   selected program has no main entrypoint
 # expect-exit: 1
 
-from values import seven
-
 
 def main() -> None:
-    """Read a value from the entry module that defines no `main`."""
-    assert seven() == 7
+    """The project's other program, which has its `main`."""
+    pass

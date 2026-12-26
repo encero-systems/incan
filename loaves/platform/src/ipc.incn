@@ -60,10 +60,17 @@ pub model ProcessWatch:
     @staticmethod
     pub def capture(pid: int, role: str) -> Result[ProcessWatch, str]:
         """Bind the watch to a live process before waiting; a later process at its PID cannot substitute."""
+        match ProcessWatch.observe(pid, role)?:
+            Some(watch) => return Ok(watch)
+            None => return Err(f"{role} (pid {pid}) exited before answering")
+
+    @staticmethod
+    pub def observe(pid: int, role: str) -> Result[Option[ProcessWatch], str]:
+        """Bind a watch when the process is still alive, or report its absence."""
         probe = ProcessProbe.open(pid).map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?
         match probe.stamp().map_err((error) => f"cannot identify {role} (pid {pid}): {error}")?:
-            Some(stamp) => return Ok(ProcessWatch(pid=pid, stamp=stamp, role=role, probe=probe))
-            None => return Err(f"{role} (pid {pid}) exited before answering")
+            Some(stamp) => return Ok(Some(ProcessWatch(pid=pid, stamp=stamp, role=role, probe=probe)))
+            None => return Ok(None)
 
     @staticmethod
     pub def recorded(pid: int, stamp: int, role: str) -> Result[ProcessWatch, str]:
@@ -125,6 +132,10 @@ pub class Connection:
         self.read_wait_seconds = 0
         self.write_wait_seconds = 0
         return Ok(None)
+
+    pub def has_peer(self, owner: ProcessWatch) -> Result[bool, str]:
+        """Check that the connected process is the recorded lifetime, including protection against PID reuse."""
+        return Ok(self.peer_process()? == owner.pid and owner.alive()?)
 
     def peer_process(self) -> Result[int, str]:
         """Read the process identity from the attached socket while its descriptor remains owned."""

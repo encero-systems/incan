@@ -1,5 +1,11 @@
 # behavior: A local partial refuses a preset of a borrowed parameter and names the closure that lends the value instead
-# expect-diagnostic: INCAN-T0123
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   A partial cannot preset the borrowed parameter `value` of type 'Borrowed[Int]'
+#   Write a closure that passes the borrow instead, for example `() => read_partial_loan(value=value)`.
+#   --> <project>/src/main.incn:18:44
 
 
 def read_partial_loan(value: Borrowed[int]) -> int:

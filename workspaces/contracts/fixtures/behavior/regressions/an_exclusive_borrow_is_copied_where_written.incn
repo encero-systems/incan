@@ -1,4 +1,4 @@
-# behavior: the `.clone()` a stored exclusive borrow asks for copies it, through a BorrowedMut input and a writable alias of a mut parameter, for a dict and a model; later writes reach only the caller's value (RFC 164, F160, F161)
+# behavior: the `.clone()` a stored exclusive borrow asks for copies it, through a BorrowedMut input and a writable alias of a mut parameter, for a dict and a model; later writes reach only the caller's value (RFC 164)
 # expect-stdout:
 #   1 2 h g 1 2
 

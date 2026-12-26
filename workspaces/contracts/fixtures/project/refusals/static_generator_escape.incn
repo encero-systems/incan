@@ -1,0 +1,15 @@
+# behavior: An escaping static generator names the retained source and requires an explicit snapshot
+# cli-commands:
+#   check src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   cannot let the generator expression escape while it is still reading `ROWS`
+#   move an owned list into the escaping generator, or iterate over `ROWS.clone()` to give it an independent copy
+#   --> <project>/src/main.incn:15:12
+
+static ROWS: list[int] = [1]
+
+
+def values() -> Generator[int]:
+    """Refuse to return a reader whose static source is still lent."""
+    return (row for row in ROWS)

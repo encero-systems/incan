@@ -5,3 +5,4 @@ version = "0.1.0"
 [project.scripts]
 main = "src/main.incn"
 second = "src/second.incn"
+values = "src/values.incn"

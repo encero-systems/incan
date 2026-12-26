@@ -18,6 +18,7 @@ from std.json import JsonValue
 from pub::incan_platform.children import retain_child, spawn_unmasked
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
+from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from files import discard_file, json_text, open_stream, write
 from git_store import GitStore
 from home import owners_dir
@@ -547,9 +548,8 @@ model CompilerPool:
 
     def endpoint(self, slot: int) -> Result[Endpoint, str]:
         """Name this slot's socket, lock, and the readiness endpoint unique to its starting caller."""
-        worker = fingerprint([self.generation, str(slot)])?[0:16]
         readiness = fingerprint([self.generation, str(slot), str(id())])?[0:16]
-        socket = f"{self.prefix}c-{worker}.sock"
+        socket = worker_socket(self.prefix, self.generation, str(slot))?
         ready = f"{self.prefix}r-{readiness}.ready"
         bindable(socket)?
         bindable(ready)?
@@ -557,6 +557,12 @@ model CompilerPool:
             generation=self.generation, directory=self.directory.0, socket=socket,
             lock=self.slots().joinpath(f"{slot}.lock").0, ready=ready, mailbox="",
         ))
+
+
+pub def worker_socket(prefix: str, generation: str, slot: str) -> Result[str, str]:
+    """Name the listener paired with this generation's existing slot lock."""
+    worker = fingerprint([generation, slot])?[0:16]
+    return Ok(f"{prefix}c-{worker}.sock")
 
 
 def attach_worker(endpoint: Endpoint) -> Result[Option[Connection], str]:
@@ -666,6 +672,10 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     mut listener = listen(f"{endpoint.ready}", false)?
     mut command = Command.new(toolchain.driver)
     set_environment(command, environment)
+    if let Some(scope) = environment_value(OWNER_SCOPE)?:
+        if scope != "":
+            lock = Path(endpoint.lock).name()
+            command.arg0(scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}"))
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())

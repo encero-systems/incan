@@ -1,4 +1,4 @@
-# behavior: a field read through a BorrowedMut input and a matched payload of an owned local are stored as copies only where the source is read again; the stored value keeps what it held at the store (RFC 129, RFC 164, #4598, F160)
+# behavior: a field read through a BorrowedMut input, and a matched payload of an owned local that is read again, are stored as copies: the stored value keeps what it held at the store while the source changes after it; a payload stored at its last use keeps its value too (RFC 129, RFC 164, #4598)
 # expect-stdout:
 #   h g
 #   s

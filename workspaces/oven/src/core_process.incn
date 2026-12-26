@@ -17,6 +17,7 @@ from request_environment import issuing_executable, temporary_root
 from pub::incan_platform.children import (
     ChildTerminal, OwnedChild, capture_contained, capture_contained_with_jobs, spawn_unmasked, terminal_from_status,
 )
+from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
 from pub::incan_platform.error_text import io_result
 
@@ -180,6 +181,8 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
     resident directory: a service outlives its starter, whose working directory may be deleted before its next request.
     """
     mut command = Command.new(executable)
+    if OWNER_SCOPE in environment:
+        command.arg0(scoped_program(executable, environment[OWNER_SCOPE]))
     for argument in arguments:
         command.arg(argument)
     set_environment(command, environment)

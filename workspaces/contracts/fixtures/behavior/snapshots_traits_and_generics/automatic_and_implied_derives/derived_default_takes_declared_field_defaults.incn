@@ -1,6 +1,6 @@
-from rust::std::time import Duration
-
 # Former case derived_default_takes_declared_field_defaults: Type.default() from @derive(Default) gives each field its declared default and its type's default only to a field that declares none, for a model, a class and a generic model, and T.default() under a Default bound builds the same value
+
+from rust::std::time import Duration
 
 @derive(Default)
 model Settings:
