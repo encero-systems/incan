@@ -10,7 +10,7 @@ from std.io import BytesIO
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import open_stream
-from home_paths import home, release_directory
+from home_paths import home, release_directory, written_home
 from native_jobs import governed_jobs_ended, withhold_request_jobs
 from observation import trace
 from request_environment import issuing_executable, temporary_root
@@ -280,7 +280,7 @@ def launch_value(name: str, value: str) -> Result[str, str]:
 
 pub def resident_directory() -> Result[Path, str]:
     """Where a resident starts: its home's owners directory, made when absent, which no command removes."""
-    directory = home()?.joinpath("owners")
+    directory = written_home()?.joinpath("owners")
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     return Ok(directory)
 

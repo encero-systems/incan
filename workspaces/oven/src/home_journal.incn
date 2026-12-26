@@ -5,7 +5,7 @@ something recovered.
 """
 
 from std.fs import Path
-from home_paths import home
+from home_paths import home, written_home
 
 # Each request a client submitted again after its engine went away.
 pub const RESUBMISSION_JOURNAL: str = "engine-resubmissions"
@@ -26,6 +26,7 @@ pub class HomeJournal:
 
     pub def record(self, store: Path, cause: str) -> Result[None, str]:
         """Append one entry for `store` under the journal's lock, dropping the oldest past the bound."""
+        _ = written_home()?
         self.path.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
         held = self.path.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
         mut entries: list[str] = []

@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::{own_owner, path_owner, restrict_to_owner};
+use crate::{entry_status, only_owner_reaches, own_owner, restrict_to_owner};
 
 /// The user's private folder for sockets whose own folder has too long a path, made if it is missing.
 ///
@@ -27,24 +27,39 @@ fn private_folder(root: &str, name: &str) -> io::Result<String> {
         .into_os_string()
         .into_string()
         .map_err(|_| refused(root, "is not Unicode"))?;
-    // Another process may make the folder at the same moment, so what is there now is judged in either case.
-    match std::fs::create_dir(&folder) {
+    // Another process may make the folder at the same moment, so what is there now is judged in either case. A new
+    // folder is private from its creation, in the creating call.
+    match create_private_folder(&folder) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
     }
-    // A link could lead to another folder after these checks. A junction on Windows counts as one.
-    let found = std::fs::symlink_metadata(&folder)?;
-    if found.file_type().is_symlink() {
+    // A link could lead to another folder after these checks; a junction on Windows counts as one. Kind and owner come
+    // from one observation of the entry itself.
+    let found = entry_status(&folder)?;
+    if found.status.link {
         return Err(refused(&folder, "is a link"));
     }
-    if !found.is_dir() {
+    if !found.status.directory {
         return Err(refused(&folder, "is not a folder"));
     }
-    restrict_to_owner(&folder)?;
-    if path_owner(&folder)? != own_owner()? {
+    if found.owner != own_owner()? {
         return Err(refused(&folder, "belongs to another user"));
     }
+    // A folder of this user that an earlier toolchain left open to others is closed. Nobody else can replace it
+    // meanwhile: `/tmp` is sticky, and the profile folder is the user's.
+    if !only_owner_reaches(&folder)? {
+        restrict_to_owner(&folder)?;
+    }
     Ok(folder)
+}
+
+/// Create the folder `folder` private from its creation: mode 0700 in the creating call on Unix, owned by the account
+/// with an access list for it alone on Windows. A name in use is [`io::ErrorKind::AlreadyExists`].
+fn create_private_folder(folder: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(folder);
+    #[cfg(windows)]
+    incan_std_primitives::ownership::create_private_folder(folder)
 }
 
 /// The refusal of a folder, with the reason.

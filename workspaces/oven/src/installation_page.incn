@@ -13,7 +13,7 @@ from std.json import JsonValue
 from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.trace import Clock
-from home_paths import home, installation_catalog, release_directory, release_directory_at
+from home_paths import home, installation_catalog, release_directory, release_directory_at, written_installation_catalog
 from generation_folders import generation_folder
 from seed_driver_answer import SEED_DRIVER_COMMAND, ask_seed_toolchain, profile_lines
 from intake import ManifestReader, load_project
@@ -260,7 +260,7 @@ pub def restore_selection(directory: Path, previous: Option[str]) -> Result[None
     """Restore the catalog binding saved before an archive install, after restoring the physical directory."""
     SCOPE.forget()
     clear_documents()
-    store = installation_catalog()?
+    store = written_installation_catalog()?
     key = question(directory)
     held = store_result(claim(store, key))?
     view = store_result(snapshot(store))?
@@ -282,7 +282,7 @@ def retain_generation(
 ) -> Result[Installation, str]:
     """Admit through the single installation-page route, optionally replacing an owner-mutated build generation."""
     # Concurrent first admissions recheck under the same installation claim.
-    store = installation_catalog()?
+    store = written_installation_catalog()?
     key = question(directory)
     held = store_result(claim(store, key))?
     if not replace:

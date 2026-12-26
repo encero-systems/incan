@@ -13,7 +13,7 @@ from std.fs import Path
 from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, generation_name, selected_generation,
 )
-from pub::incan_platform.ipc import make_own_folder, require_own_folder
+from pub::incan_platform.ipc import folder_identity, made_folder_identity, own_folder_identity
 from pub::incan_platform.store import FORMAT_GENERATION
 from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
@@ -71,32 +71,68 @@ model InstalledHome:
 static INSTALLED: InstalledHome = InstalledHome()
 
 
-model OwnedFolders:
-    """The home and bakery this process found its user owns, so later resolutions read no owner again."""
+pub model SpelledFolder:
+    """
+    A home or bakery as the developer selected it, and its one spelling. The check is given `written`, so it sees a
+    link the developer named and judges the folder it leads to; every other use takes `resolved`.
+    """
 
-    home: str = ""
-    bakery: str = ""
+    pub written: Path
+    pub resolved: Path
 
-    def own_home(mut self, home: Path) -> Result[None, str]:
-        """
-        Refuse a home of another user, and create a missing one as this user's own: every command that uses a home
-        gets it here first, so no other code is the first to create it. One found its own is not read again.
-        """
-        if self.home != home.0:
-            make_own_folder(home.0, "home")?
-            self.home = home.0
+
+model CheckedFolder:
+    """
+    A home or bakery this process checked, and the identity the check read with its owner. A folder that passed is
+    not judged again: each later resolution compares its identity, so one replaced meanwhile is refused at its next
+    resolution. A missing one passed with the folders that would hold it; it is judged when it exists.
+    """
+
+    path: str = ""
+    identity: str = ""
+    # Whether this process made sure of the folder for a write, which also gives a home its mark.
+    made: bool = false
+
+    def resolve(mut self, selected: SpelledFolder, role: str) -> Result[None, str]:
+        """Refuse a folder when another user owns it or may replace it, or when it was replaced since its check."""
+        folder = selected.resolved
+        if self.path == folder.0:
+            if self.identity != "":
+                return self.unchanged(folder, role)
+            if not folder.exists():
+                return Ok(None)
+        identity = own_folder_identity(selected.written.0, role)?
+        self.made = self.made and self.path == folder.0
+        self.path = folder.0
+        self.identity = identity
         return Ok(None)
 
-    def own_bakery(mut self, bakery: Path) -> Result[None, str]:
-        """Refuse a bakery of another user; one this process found its own is not read again."""
-        if self.bakery != bakery.0:
-            require_own_folder(bakery.0, "bakery")?
-            if bakery.exists():
-                self.bakery = bakery.0
+    def make(mut self, selected: SpelledFolder, role: str) -> Result[None, str]:
+        """Create a missing folder as this user's own, for a command that writes into it, and check it as `resolve`."""
+        folder = selected.resolved
+        if self.path == folder.0 and self.identity != "":
+            self.unchanged(folder, role)?
+            if self.made:
+                return Ok(None)
+        identity = made_folder_identity(selected.written.0, role)?
+        self.path = folder.0
+        self.identity = identity
+        self.made = true
         return Ok(None)
 
+    def unchanged(self, folder: Path, role: str) -> Result[None, str]:
+        """Refuse `folder` when another folder has taken the place of the one this process checked."""
+        if folder_identity(folder.0)? == self.identity:
+            return Ok(None)
+        return Err(
+            f"this {role} {folder.0} was replaced or removed while this command ran, so it may not be yours; run the "
+            + "same command again"
+        )
 
-static OWNED: OwnedFolders = OwnedFolders()
+
+# The home and the bakery this process checked.
+static OWNED_HOME: CheckedFolder = CheckedFolder()
+static OWNED_BAKERY: CheckedFolder = CheckedFolder()
 
 
 model ProvisionedFolder:
@@ -133,12 +169,20 @@ pub model BakeryLocation:
     pub source: str
     pub location: Path = Path("")
     pub generation: int = FORMAT_GENERATION
+    # The location as the developer wrote it, links unresolved; empty when it is `resolved()` itself.
+    pub written: Path = Path("")
 
     pub def resolved(self) -> Path:
         """The location the selection resolved, which holds the store of every generation."""
         if self.location.0 == "":
             return self.path
         return self.location
+
+    pub def spelled(self) -> SpelledFolder:
+        """The location as written, for its check, and as resolved."""
+        if self.written.0 == "":
+            return SpelledFolder(written=self.resolved(), resolved=self.resolved())
+        return SpelledFolder(written=self.written, resolved=self.resolved())
 
 
 pub def home() -> Result[Path, str]:
@@ -147,20 +191,40 @@ pub def home() -> Result[Path, str]:
     home this Oven is installed in, else the user's default home. A toolchain therefore never uses another home than
     its own unless `INCAN_HOME` names it.
 
-    A home is used by the user who owns it: one another user owns is refused here, before anything in it is read.
-    One that does not exist yet is created here, one checked level at a time, as this user's own; this is the only
-    place a home is first created.
+    A home is used by the user who owns it: one another user owns, or that another user may replace, is refused here,
+    before anything in it is read. One that does not exist yet passes and is not created: `written_home` creates it for
+    the first command that writes into it.
     """
-    selected = selected_home()?
-    OWNED.own_home(selected)?
-    return Ok(selected)
+    selected = spelled_home()?
+    OWNED_HOME.resolve(selected, "home")?
+    return Ok(selected.resolved)
+
+
+pub def written_home() -> Result[Path, str]:
+    """
+    The home, for a command about to write into it: `home`, created through the one routine when missing, one checked
+    level at a time, as this user's own.
+    """
+    selected = spelled_home()?
+    OWNED_HOME.make(selected, "home")?
+    return Ok(selected.resolved)
 
 
 def selected_home() -> Result[Path, str]:
-    """The home `home` selects, before its owner is checked."""
+    """The home `home` selects, in its one spelling, before its owner is checked."""
+    return Ok(spelled_home()?.resolved)
+
+
+def spelled_home() -> Result[SpelledFolder, str]:
+    """The home `home` selects, as written and in its one spelling, before its owner is checked."""
+    return spelled_location(written_home_location()?)
+
+
+def written_home_location() -> Result[Path, str]:
+    """The home `home` selects, as the developer wrote it: links in it are not resolved."""
     configured = get_or("INCAN_HOME", "")
     if configured != "":
-        return resolved_location(Path(configured))
+        return Ok(Path(configured))
     if not INSTALLED.known:
         mut found = ""
         if let Ok(running) = current_exe():
@@ -172,8 +236,14 @@ def selected_home() -> Result[Path, str]:
     for name in ["HOME", "USERPROFILE"]:
         user = get_or(name, "")
         if user != "":
-            return resolved_location(Path(user).joinpath(".incan"))
+            return Ok(Path(user).joinpath(".incan"))
     return Err("no home directory: set INCAN_HOME, or HOME")
+
+
+def spelled_location(path: Path) -> Result[SpelledFolder, str]:
+    """`path` made absolute without resolving a link, and its one spelling."""
+    written = path.absolute().map_err((error) => f"cannot {error.message()}")?
+    return Ok(SpelledFolder(written=written, resolved=resolved_location(written)?))
 
 
 pub def installed_home(executable: Path) -> Result[Option[Path], str]:
@@ -229,8 +299,12 @@ pub def bakery_location() -> Result[BakeryLocation, str]:
     """
     location = selected_bakery()?
     if PROVISIONED.path != location.path.0:
+        # A bakery in the home creates the home as a home first, so it carries the home's mark.
+        if let Ok(selected) = selected_home():
+            if location.resolved().0.startswith(selected.0 + "/"):
+                _ = written_home()?
         # The bakery is this user's own from its creation, also when every process of the machine is elevated.
-        make_own_folder(location.resolved().0, "bakery")?
+        OWNED_BAKERY.make(location.spelled(), "bakery")?
         mut said = ""
         if let Some(line) = provision_generation(location.resolved(), location.generation)?:
             said = line
@@ -248,22 +322,24 @@ pub def created_generation_line() -> Option[str]:
 
 pub def require_own_folders() -> Result[None, str]:
     """
-    Refuse the home or the bakery this process selected when another user owns it, before a command reads or starts
-    anything. A missing home is created as this user's own; a missing bakery passes until `bakery_location` creates
-    it. A home or a bakery that cannot be selected at all is left to the command that needs it, which reports why.
+    Refuse the home or the bakery this process selected when another user owns it or may replace it, before a command
+    reads or starts anything. A missing home or bakery passes and is not created here: the first command that writes
+    into it creates it. A home or a bakery that cannot be selected at all is left to the command that needs it, which
+    reports why.
     """
-    if let Ok(selected) = selected_home():
-        OWNED.own_home(selected)?
-    if let Ok(selection) = bakery_folder(get_or(BAKERY_OVERRIDE, ""), selected_home()):
+    if let Ok(selected) = spelled_home():
+        OWNED_HOME.resolve(selected, "home")?
+    if let Ok(selection) = bakery_folder(get_or(BAKERY_OVERRIDE, ""), written_home_location()):
         _source, location = selection
-        OWNED.own_bakery(location)?
+        OWNED_BAKERY.resolve(location, "bakery")?
     return Ok(None)
 
 
-def bakery_folder(requested: str, directory: Result[Path, str]) -> Result[tuple[str, Path], str]:
+def bakery_folder(requested: str, directory: Result[Path, str]) -> Result[tuple[str, SpelledFolder], str]:
     """
-    The source that selects the bakery and the location it selects, in its one spelling, as `select_bakery` reads
-    them, before the location's owner is checked.
+    The source that selects the bakery and the location it selects, as written and in its one spelling, as
+    `select_bakery` reads them, before the location's owner is checked. The default location is `bakery` in the home
+    `directory` as it is given, so a link the developer named in the home is seen by the check.
     """
     mut source = str(BAKERY_OVERRIDE)
     mut location = Path(requested)
@@ -271,12 +347,15 @@ def bakery_folder(requested: str, directory: Result[Path, str]) -> Result[tuple[
         policy = read_policy(policy_file(directory?))?
         source = policy.root_source
         location = Path(policy.root)
-    return Ok((source, resolved_location(location)?))
+    return Ok((source, spelled_location(location)?))
 
 
 pub def selected_bakery() -> Result[BakeryLocation, str]:
     """The work bakery this process uses, selected without creating anything, as a status report reads it."""
-    return select_bakery(get_or(BAKERY_OVERRIDE, ""), home())
+    mut directory = home()
+    if directory.is_ok():
+        directory = written_home_location()
+    return select_bakery(get_or(BAKERY_OVERRIDE, ""), directory)
 
 
 pub def select_bakery(
@@ -289,15 +368,17 @@ pub def select_bakery(
     for this invocation and leaves the configuration file unread and unchanged. Otherwise the home's `[storage] root`
     selects the location, or `bakery` in the home by default; an invalid configuration is refused, never replaced by
     the default. Every location is spelled the same way, and the store is the generation's folder in it. A location
-    another user owns is refused, as a home is; one that does not exist yet passes.
+    another user owns or may replace is refused, as a home is; one that does not exist yet passes.
     """
-    source, resolved = bakery_folder(requested, directory)?
-    OWNED.own_bakery(resolved)?
+    source, spelled = bakery_folder(requested, directory)?
+    OWNED_BAKERY.resolve(spelled, "bakery")?
+    resolved = spelled.resolved
     return Ok(BakeryLocation(
         path=generation_folder(resolved, generation),
         source=source,
         location=resolved,
         generation=generation,
+        written=spelled.written,
     ))
 
 
@@ -307,6 +388,20 @@ pub def installation_catalog() -> Result[Path, str]:
     this toolchain's generation in the home's `bakery`.
     """
     return Ok(generation_folder(home()?.joinpath("bakery"), FORMAT_GENERATION))
+
+
+pub def written_installation_catalog() -> Result[Path, str]:
+    """
+    `installation_catalog`, for a command about to write into it: the home, its `bakery` and the generation's folder
+    are created through the one routine when missing, as this user's own, also when `INCAN_BAKERY` selects another
+    bakery for the work.
+    """
+    home = spelled_home()?
+    OWNED_HOME.make(home, "home")?
+    location = home.written.joinpath("bakery")
+    _ = made_folder_identity(location.0, "bakery")?
+    _ = provision_generation(home.resolved.joinpath("bakery"), FORMAT_GENERATION)?
+    return Ok(generation_folder(home.resolved.joinpath("bakery"), FORMAT_GENERATION))
 
 
 pub def toolchain_directory() -> Result[Path, str]:

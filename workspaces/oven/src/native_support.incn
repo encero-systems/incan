@@ -8,7 +8,7 @@ from std.environ import get_or
 from features import FeatureRequest
 from files import json_text, read_json
 from home import home, standard_artifact_dir, standard_packages
-from home_paths import native_support_directory
+from home_paths import native_support_directory, written_home
 from intake import ManifestReader
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
@@ -115,6 +115,7 @@ def publish_support(repository: Path) -> Result[None, str]:
     """
     # 1. Re-read publication only after the generation lock excludes another support producer.
     generation = native_support_directory()?
+    _ = written_home()?
     generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     publishing = generation.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
     toolchain = load_toolchain()?
@@ -296,6 +297,7 @@ def installed_support(
 def require_fresh_generation(toolchain: Toolchain) -> Result[None, str]:
     """Refuse support replacement once its generation is published, including before runtime bootstrap begins."""
     generation = native_support_directory()?
+    _ = written_home()?
     generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     support = generation.resolve().map_err((error) => f"cannot {error.message()}")?.0
     for native in toolchain.externs:

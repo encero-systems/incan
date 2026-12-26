@@ -67,8 +67,8 @@ pub def test_a_client_refuses_an_engine_of_another_owner() -> Result[None, str]:
 pub def test_a_store_of_another_owner_is_refused_with_its_cause_and_remedy() -> Result[None, str]:
     """
     A home, a bakery, a store and a resident folder this process's user does not own are refused by one routine, with
-    the same cause and remedy; a store of its own is admitted. The user that owns none of them is named through the
-    routine's seam, so no test needs another user or root.
+    the same cause and remedy; a store of its own is admitted, and so is a missing home in a folder of its own. The
+    user that owns none of them is named through the routine's seam, so no test needs another user or root.
     """
     scratch = scratch_directory()?
     folder = scratch.path()
@@ -84,8 +84,15 @@ pub def test_a_store_of_another_owner_is_refused_with_its_cause_and_remedy() -> 
     match prepare_directory_for(folder.0, other):
         Ok(_) => return Err("a resident folder of another owner was made private")
         Err(reason) => assert reason.startswith(f"this folder {cause}"), reason
-    # A folder that does not exist yet passes: this process creates it, so its user owns it.
-    own_folder(folder.joinpath("later").0, "home", other)?
+    # A folder that does not exist yet passes in this user's own folder: the first command that writes creates it,
+    # so its user owns it. In a folder of another user it is refused: that user could replace it once it exists.
+    later = folder.joinpath("later")
+    own_folder(later.0, "home", mine)?
+    match own_folder(later.0, "home", other):
+        Ok(_) => return Err("a home in a folder of another owner was taken")
+        Err(reason) =>
+            holds = f", which holds this home {later.0}, belongs to the user {mine.0}, who could replace the home"
+            assert holds in reason, reason
     return Ok(None)
 
 

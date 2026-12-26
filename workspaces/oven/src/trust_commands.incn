@@ -2,6 +2,7 @@
 
 from std.fs import Path
 from files import make_directory, read
+from home_paths import written_home
 from publication import publish
 from trust_policy import (
     COMMIT,
@@ -63,6 +64,7 @@ pub def trust_command(arguments: list[str]) -> Result[str, str]:
         entries[listed] = editable.values(listed)
     entries[kind] = values
     if changed:
+        _ = written_home()?
         write_user_policy(file, entries)?
     mut action = "removed"
     if arguments[ACTION_ARGUMENT] == "add":

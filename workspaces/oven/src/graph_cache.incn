@@ -12,7 +12,7 @@ from view_lock import project_view, read_view_locks
 from std.json import JsonValue, parse
 from bakery import bakery, claim
 from files import json_text, make_directory, parse_json, read
-from home import home
+from home import home, written_home
 from graph_store import ROWS_ENTRY, project_rows
 from driver_command import driver_command
 from toolchain import Toolchain
@@ -371,6 +371,11 @@ def graph_observations(root: Path) -> Result[Ledger, str]:
 
 pub def save_observations(mut ledger: Ledger) -> None:
     """An unavailable optional cache must leave inspection using the exact freshly computed content digests."""
+    match written_home():
+        Err(reason) =>
+            trace(f"graph observations not retained: {reason}")
+            return
+        Ok(_) => pass
     match ledger.save():
         Ok(_) => pass
         Err(reason) => trace(f"graph observations not retained: {reason}")
@@ -405,7 +410,7 @@ def observed_tree(root: Path, physical: Path, store: Path, mut ledger: Ledger) -
 
 pub def cache_file(digest: str) -> Result[Path, str]:
     """Locate a home-owned projection; its key retains every anchor the rendered bytes depend on."""
-    directory = home()?.joinpath("cache").joinpath("codegraph-projections")
+    directory = written_home()?.joinpath("cache").joinpath("codegraph-projections")
     make_directory(directory)?
     return Ok(directory.joinpath(f"{digest}.incngraph"))
 

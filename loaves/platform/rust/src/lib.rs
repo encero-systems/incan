@@ -26,7 +26,7 @@ pub use filesystem_volume::{
     anonymous_input_clock, followed_volume, named_entry, opened_volume, timestamp_ns, volume_scratch,
 };
 pub use folder_owner::{
-    foreign_folder, make_folder_as, make_own_folder, own_folder, require_own_folder, writable_folder,
+    folder_identity, foreign_folder, make_folder_as, make_own_folder, own_folder, require_own_folder, writable_folder,
 };
 pub use mirror_path::mirror_relative;
 pub use named_program::named_program;

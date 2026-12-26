@@ -10,7 +10,7 @@ from std.fs import Path
 from std.json import JsonValue
 from apple_sdk_receipt import SDK_SETTINGS
 from files import json_text, read_json
-from home_paths import home
+from home_paths import home, written_home
 from json_fields import required_text
 from observation import observe
 from publication import publish
@@ -267,6 +267,7 @@ def decode(content: bytes) -> Result[str, str]:
 
 def remember(record: Path, basis: str, root: str) -> Result[None, str]:
     """Publish a complete cache record; a racing owner may publish the same observation without weakening it."""
+    _ = written_home()?
     record.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     document = JsonValue.object(
         {"basis": JsonValue.string(basis), "root": JsonValue.string(root), "sdk": JsonValue.string(sdk_observation(root))},

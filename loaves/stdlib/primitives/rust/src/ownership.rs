@@ -15,7 +15,9 @@ mod windows;
 #[cfg(windows)]
 use windows as host;
 #[cfg(windows)]
-pub use windows::{create_private_folder, process_owner};
+pub use windows::{
+    create_private_folder, entry_and_place, private_command, process_owner, take_over_from, would_take_over_from,
+};
 
 /// The owner of the file or folder at `path`, following a link.
 pub fn path_owner(path: &str) -> io::Result<String> {
@@ -29,6 +31,9 @@ pub struct EntryStatus {
     pub status: FileStatus,
     /// The entry's owner, read as [`path_owner`] reads one.
     pub owner: String,
+    /// The entry's group, by its number, from the same observation: whose members its group write bit lets in.
+    #[cfg(unix)]
+    pub group: String,
 }
 
 /// Observe the entry at `path` without following a link: its status and its owner come from the same observation, so
@@ -58,6 +63,26 @@ pub fn restrict_to_owner(path: &str) -> io::Result<()> {
 /// Whether only its owner can reach the file or folder at `path`.
 pub fn only_owner_reaches(path: &str) -> io::Result<bool> {
     host::only_owner_reaches(path)
+}
+
+/// Who else may change the file or folder at `path`, add to it, remove from it, or decide who may: empty where only
+/// this process's user can. A link is followed. The owner is not looked at; [`path_owner`] tells who it is.
+///
+/// It is a weaker question than [`only_owner_reaches`]: reading does not count, and neither do the accounts that can
+/// always take access. On Unix the answer holds `group` and `others` where their write bit is set. On Windows it holds
+/// the accounts, other than the system, its installer service and the administrators, that the access list gives a
+/// right to change the path or what is created in it; a missing list lets everyone in. An entry for another account
+/// counts even where a refusal takes some of its rights away.
+pub fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
+    host::others_who_may_change(path)
+}
+
+/// Who else may remove or rename what the folder at `path` holds, whatever that allows itself. It is a narrower
+/// question than [`others_who_may_change`], for a folder that must let everyone add to it, as a drive's root does: an
+/// account that may only add to the folder is not in the answer.
+#[cfg(windows)]
+pub fn others_who_may_replace(path: &str) -> io::Result<Vec<String>> {
+    host::others_who_may_replace(path)
 }
 
 /// Create the file at `path`, open for reading and writing, and let only its owner reach it from its first moment.
@@ -127,6 +152,7 @@ mod host {
         Ok(super::EntryStatus {
             status: super::FileStatus::of_metadata(&info),
             owner: info.uid().to_string(),
+            group: info.gid().to_string(),
         })
     }
 
@@ -143,6 +169,17 @@ mod host {
     /// Whether the group and others have no right.
     pub(super) fn only_owner_reaches(path: &str) -> io::Result<bool> {
         Ok(std::fs::metadata(path)?.permissions().mode() & SHARED == 0)
+    }
+
+    /// The group and others, each where its write bit is set.
+    pub(super) fn others_who_may_change(path: &str) -> io::Result<Vec<String>> {
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        let may = [(0o020, "group"), (0o002, "others")];
+        Ok(may
+            .into_iter()
+            .filter(|(bit, _)| mode & bit != 0)
+            .map(|(_, who)| who.to_owned())
+            .collect())
     }
 
     /// Clear or set the write bits, as a read-only mark does.
@@ -170,7 +207,10 @@ mod host {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_private, only_owner_opens, only_owner_reaches, path_owner, refuse_writes, restrict_to_owner};
+    use super::{
+        create_private, only_owner_opens, only_owner_reaches, others_who_may_change, path_owner, refuse_writes,
+        restrict_to_owner,
+    };
     use incan_stdlib_tempfile::tempdir;
     use std::fs;
     use std::io::Write;
@@ -290,6 +330,44 @@ mod tests {
         fs::remove_dir(&folder)?;
         assert!(path_owner(name).is_err() && only_owner_reaches(name).is_err());
         assert!(restrict_to_owner(name).is_err());
+        Ok(())
+    }
+
+    /// Others who may read a folder cannot change it, others who may write it are named, and restricting it ends that.
+    #[test]
+    fn who_else_may_change_a_folder_is_named() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder)?;
+        let name = folder.to_str().ok_or("not Unicode")?;
+        restrict_to_owner(name)?;
+        assert!(others_who_may_change(name)?.is_empty());
+        open_to_others(name)?;
+        assert!(!only_owner_reaches(name)? && others_who_may_change(name)?.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for (mode, who) in [
+                (0o770, &["group"][..]),
+                (0o757, &["others"]),
+                (0o777, &["group", "others"]),
+            ] {
+                fs::set_permissions(&folder, fs::Permissions::from_mode(mode))?;
+                assert_eq!(others_who_may_change(name)?, who);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let granted = std::process::Command::new("icacls")
+                .args([name, "/grant", "*S-1-1-0:(OI)(CI)M"])
+                .output()?;
+            assert!(granted.status.success());
+            assert_eq!(others_who_may_change(name)?, ["S-1-1-0"]);
+        }
+        restrict_to_owner(name)?;
+        assert!(others_who_may_change(name)?.is_empty());
+        assert!(others_who_may_change(&format!("{name}/missing")).is_err());
         Ok(())
     }
 

@@ -501,6 +501,13 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     file = home.joinpath("config.toml")
     implicit = select_bakery("", Ok(home))?
     assert implicit.path.0 == home.joinpath("bakery").0 and implicit.source == "default", implicit.path.0
+    # The check is given the location as written, so it sees a link the developer named; every use takes the
+    # resolved location.
+    home_link = scratch.path().joinpath("home-link")
+    symlink(home.0, home_link.0).map_err((error) => str(error))?
+    through_link = select_bakery("", Ok(home_link))?
+    assert through_link.written.0 == home_link.joinpath("bakery").0, through_link.written.0
+    assert through_link.path.0 == home.joinpath("bakery").0, through_link.path.0
     write(file, "[storage]\nroot = \"work/bakery\"\n")?
     relative = select_bakery("", Ok(home))?
     assert relative.path.0 == home.joinpath("work").joinpath("bakery").0, relative.path.0
@@ -520,7 +527,8 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     assert unhomed.path.0 == chosen.0 and unhomed.source == "INCAN_BAKERY"
     linked = scratch.path().joinpath("chosen-link")
     symlink(chosen.0, linked.0).map_err((error) => str(error))?
-    assert select_bakery(linked.0, Ok(home))?.path.0 == chosen.0
+    linked_selection = select_bakery(linked.0, Ok(home))?
+    assert linked_selection.path.0 == chosen.0 and linked_selection.written.0 == linked.0, linked_selection.written.0
     assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == chosen.joinpath("later").0
     status = store_status(selected)?
     document = status_document(status)
