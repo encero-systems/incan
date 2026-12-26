@@ -13,7 +13,7 @@ from std.json import JsonValue
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.path_components import place_below, same_place
 from pub::incan_platform.path_places import is_absolute_path
-from home_paths import bakery, toolchain_directory
+from home_paths import bakery, home, toolchain_directory
 from json_fields import field, strings
 from native_closure_input import NativeClosureInput
 from toolchain import located
@@ -46,6 +46,9 @@ pub model NativeAnchors:
     # installation's `native` tree: each tree's name and its physical spelling. A path under one is inside the
     # selected toolchain and is anchored there, not written by the generation its link names today.
     pub linked: list[Tuple[str, str]] = []
+    # The home in its physical spelling. A published reference is never anchored there; an identity names the home's
+    # other files from it (`callable_products.path_spelling`), so a copied home keeps them.
+    pub home: str = ""
 
     pub def arguments(self) -> list[str]:
         """The compiler options that give a unit compilation the same anchors."""
@@ -53,9 +56,17 @@ pub model NativeAnchors:
 
 
 pub def native_anchors() -> Result[NativeAnchors, str]:
-    """The selected toolchain's directory and this process's bakery, each in its physical spelling when it exists."""
+    """
+    The selected toolchain's directory and this process's bakery, each in its physical spelling when it exists, and
+    the home as `home` resolves it.
+    """
     toolchain = physical(toolchain_directory()?)?
-    return Ok(NativeAnchors(toolchain=toolchain, bakery=physical(bakery()?)?, linked=linked_trees(Path(toolchain))?))
+    return Ok(
+        NativeAnchors(
+            toolchain=toolchain, bakery=physical(bakery()?)?, linked=linked_trees(Path(toolchain))?,
+            home=home()?.0,
+        ),
+    )
 
 
 pub def linked_trees(toolchain: Path) -> Result[list[Tuple[str, str]], str]:

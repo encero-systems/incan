@@ -1,19 +1,14 @@
-"""Authenticate receipt frames and reuse their verified namespace metadata across leased selections."""
+"""Authenticate receipt frames and the rank certificates read through them."""
 
 from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame
 from pub::incan_platform.store.index import Location
-from pub::incan_platform.trace import Operation
 from pub::internal_models import decode_read_receipt_view
 from pub::internal_models.records import encode_record_key
 from std.primitives.views import MappedView
 from compiler_graph_rows import Evaluation
 from compiler_plan_reads import PlanReads
 from graph_read_demands import note_graph_demand
-from jec import begin as begin_work, record as record_work
 from pub::incan_platform.error_text import store_result
-
-const MAX_RECEIPT_PROJECTIONS: int = 1024
-const RECEIPT_PROJECTION_BYTES: int = 2097152
 
 
 pub def receipt_record_key(receipt_root: str) -> str:
@@ -50,112 +45,15 @@ pub def validate_receipt_authority(profile: str, output: str, evaluation: Evalua
     return Ok(None)
 
 
-model ReceiptProjection:
-    """Verified receipt metadata and the exact backing generation and frame it came from."""
-
-    revision: bytes
-    inline_value: bool
-    segment: str
-    offset: int
-    length: int
-    generation: str
-    output: str
-    profile: str
-    certificate: str
-    size: int
-
-    def matches(self, location: Location, generation: str) -> bool:
-        """Require the original authenticated bytes at their current physical placement."""
-        return (
-            self.segment == location.segment and self.offset == location.offset
-            and self.length == location.length and self.revision == location.digest
-            and self.inline_value == location.inline_value
-            and self.generation == generation
-        )
-
-
-pub class ReceiptProjectionCache:
-    """A bounded memo scoped to one store path and view, with backing identity checked at each segment."""
-
-    view: tuple[str, str, str] = ("", "", "")
-    entries: Dict[str, ReceiptProjection] = {}
-    retained_bytes: int = 0
-    observed: Dict[str, Option[str]] = {}
-    observations: int = 0
-
-    @staticmethod
-    pub def empty() -> ReceiptProjectionCache:
-        """Start without a selected store or any retained receipt facts."""
-        return ReceiptProjectionCache()
-
-    pub def select_view(mut self, selected: Snapshot) -> None:
-        """Select the store and view for this inventory and renew its backing observations."""
-        view = (selected.root.value, selected.root.placement, selected.view)
-        if view != self.view:
-            self.entries = {}
-            self.retained_bytes = 0
-        self.view = view
-        self.observed = {}
-        self.observations = 0
-
-    pub def generation_observations(self) -> int:
-        """Count the physical backing observations made by the current inventory."""
-        return self.observations
-
-    pub def certificate(mut self, selected: Snapshot, evaluation: Evaluation, frames: PlanReads) -> Result[str, str]:
-        """Reuse verified metadata at the pinned frame revision and the current backing generation."""
-        key = receipt_record_key(evaluation.receipt_root)
-        location = match frames.location(selected, key)?:
-            Some(found) if not found.tombstone => found
-            _ => return Err("selected compiler evaluation is incomplete")
-        mut generation: Option[str] = None
-        if self.view == (selected.root.value, selected.root.placement, selected.view):
-            generation = self.observe_segment(selected, location.segment)
-        if let Some(stamp) = generation:
-            if let Some(prior) = self.entries.get(evaluation.receipt_root):
-                if prior.matches(location, stamp):
-                    validate_receipt_authority(prior.profile, prior.output, evaluation)?
-                    return Ok(prior.certificate)
-        mapped = match frames.frame(selected, key, "receipt-frame", Some(location))?:
-            Some(found) => found
-            None => return Err("selected compiler evaluation is incomplete")
-        receipt = decode_read_receipt_view(mapped)?
-        output = encode_record_key(receipt.preparation.output)?
-        certificate = receipt.preparation.rank_certificate
-        validate_receipt_authority(receipt.scope.profile, output, evaluation)?
-        if let Some(stamp) = generation:
-            self.keep(evaluation.receipt_root, location, stamp, output, receipt.scope.profile, certificate)
-        return Ok(certificate)
-
-    def observe_segment(mut self, selected: Snapshot, segment: str) -> Option[str]:
-        """Observe one segment once for this inventory, including a failed or unsettled observation."""
-        if segment in self.observed:
-            return self.observed[segment]
-        path = selected.root.joinpath("segments").joinpath(f"{segment}.seg")
-        clock = begin_work()
-        stamp = match path.store_file_generation():
-            Ok(found) => found
-            Err(_) => None
-        record_work(Operation.EngineSelect, f"namespace-receipt-generation\t{segment}", clock)
-        self.observations += 1
-        self.observed[segment] = stamp
-        return stamp
-
-    def keep(mut self, key: str, location: Location, generation: str, output: str, profile: str, certificate: str) -> None:
-        """Retain only bounded metadata from an authenticated frame."""
-        cost = 4 * (len(output) + len(profile) + len(certificate) + len(location.segment) + len(generation)) + 128
-        if cost > RECEIPT_PROJECTION_BYTES:
-            return
-        mut replaced = 0
-        if let Some(prior) = self.entries.get(key):
-            replaced = prior.size
-        self.retained_bytes -= replaced
-        if (replaced == 0 and len(self.entries) >= MAX_RECEIPT_PROJECTIONS) or self.retained_bytes + cost > RECEIPT_PROJECTION_BYTES:
-            self.entries = {}
-            self.retained_bytes = 0
-        self.entries[key] = ReceiptProjection(
-            revision=location.digest, inline_value=location.inline_value,
-            segment=location.segment, offset=location.offset, length=location.length,
-            generation=generation, output=output, profile=profile, certificate=certificate, size=cost,
-        )
-        self.retained_bytes += cost
+pub def receipt_certificate(selected: Snapshot, evaluation: Evaluation, frames: PlanReads) -> Result[str, str]:
+    """Read an evaluation's rank certificate through its authenticated receipt, which must describe the evaluation."""
+    key = receipt_record_key(evaluation.receipt_root)
+    location = match frames.location(selected, key)?:
+        Some(found) if not found.tombstone => found
+        _ => return Err("selected compiler evaluation is incomplete")
+    mapped = match frames.frame(selected, key, "receipt-frame", Some(location))?:
+        Some(found) => found
+        None => return Err("selected compiler evaluation is incomplete")
+    receipt = decode_read_receipt_view(mapped)?
+    validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
+    return Ok(receipt.preparation.rank_certificate)

@@ -64,7 +64,6 @@ from compiler_graph_records import (
     authenticated_bytes,
     OutputSlots,
     PublishedEvaluation,
-    ReceiptProjectionCache,
     prepare_evaluation,
     edit_cutoff,
     publish_evaluation,
@@ -75,7 +74,8 @@ from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_source_staging import stage_editable_dependency
 from compiler_ranked_build import RankedBuildInputs, contextual_ranked_pages
 from compiler_body_keys import body_key, namespace_header_key, namespace_key
-from compiler_plan_values import LOWERING_PROFILE, select_plan_modules, stage_plan_selection
+from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
+from compiler_plan_summaries import stage_selected_summaries
 from compiler_plan_modules import plan_module_key
 from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, decode_plan_module_selection, encode_plan_module
 from compiler_owner_records import encode_body_frame, read_body_frame
@@ -108,7 +108,8 @@ pub def test_selected_namespaces_offer_their_headers_beside_their_frames() -> Re
 def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     """
     Offer only the selected namespace and its header and layout. Across generations, preserve their exact pages
-    without reopening unchanged receipts or witnesses. A cached receipt cannot mask damage.
+    without reopening unchanged receipts or witnesses: their certificates are recorded beside their evaluations. A
+    receipt the index no longer holds is still refused.
     """
     origin = "coverage"
     left = "src/left.incn"
@@ -140,9 +141,8 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
             published_layout = prepare_evaluation(transaction, "layout-" + file, rank, b"selected namespace layout", layout)?
             selected_receipts = [published.receipt_key, published_header.receipt_key, published_layout.receipt_key]
         graph = store_result(commit(transaction))?
-    mut projections = ReceiptProjectionCache.empty()
     unchanged = EditCutoff(active=true)
-    offered = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true)?
+    offered = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], true, unchanged, true)?
     pages = {page.key: page.value for page in offered.pages}
     assert len(pages) == 3, "the selected namespace must offer one page for each product"
     frames = decode_namespace_references(pages[namespace_reference_filename()].clone())?
@@ -156,12 +156,12 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     assert later.generation > graph.generation, "the unrelated commit must publish a new generation"
     measure_frame_reads(true)
     decoded = read_counts().decoded
-    warm = select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true)
+    warm = select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], true, unchanged, true)
     copied = read_counts().decoded - decoded
     observed = finish_frame_reads()
     inventory = warm?
     assert set(inventory.complete.keys()) == set([left]), "the compact selection must retain the certified cycle"
-    assert projections.generation_observations() == 1, "three warm receipts need one segment observation in an ordinary Bakery"
+    assert len(inventory.healed) == 0, "a namespace whose certificate is recorded was read through its receipt"
     assert len(inventory.pages) == len(pages), "unchanged receipts must preserve the page inventory"
     for page in inventory.pages:
         assert page.value == pages[page.key], f"unchanged receipt altered {page.key}"
@@ -174,16 +174,13 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     changed = store_result(commit(put(begin(later), input_key, b"after")))?
     cutoff = edit_cutoff(changed, [dependency.key], [CHECKER_PROFILE])?
     assert cutoff.revalidates(encode_record_key(namespace_key(origin, left))?)
-    assert len(select_namespace_inventory_except(changed, CHECKER_PROFILE, origin, [right], projections, true, cutoff, true)?.complete) == 0
+    revalidated = select_namespace_inventory_except(changed, CHECKER_PROFILE, origin, [right], true, cutoff, true)?
+    assert len(revalidated.complete) == 0
     assert reusable_evaluation(later, namespace_key(origin, "missing.incn"), CHECKER_PROFILE, unchanged)? is None
     incomplete = store_result(commit(delete(begin(changed), selected_receipts[0])))?
-    match select_namespace_inventory_except(incomplete, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true):
+    match select_namespace_inventory_except(incomplete, CHECKER_PROFILE, origin, [right], true, unchanged, true):
         Ok(_) => return Err("unchanged namespace selection accepted a missing receipt")
         Err(reason) => assert reason == "selected compiler evaluation is incomplete", reason
-    damage_graph_frame(later, selected_receipts[0])?
-    match select_namespace_inventory_except(later, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true):
-        Ok(_) => return Err("unchanged namespace selection accepted a damaged receipt")
-        Err(reason) => assert "digest" in reason or "integrity" in reason, reason
     assert copied <= other_values, f"unchanged namespace selection copied {copied - other_values} receipt payload bytes"
     return Ok(None)
 
@@ -204,13 +201,12 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
         mut source = PreparedBodyRecordSource.open(scope)
         receipt = source.receipt(scope, namespace_key(origin, file), [], order[file].evidence)?
         graph = publish_evaluation(graph, file, rank, b"selected namespace page", receipt)?.snapshot
-    mut projections = ReceiptProjectionCache.empty()
-    namespaces = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [], projections)?
+    namespaces = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [])?
     assert len(namespaces.pages) == 2 and set(namespaces.complete.keys()) == set([left, right])
-    incomplete = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections)?
+    incomplete = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right])?
     assert len(incomplete.pages) == 1 and len(incomplete.complete) == 0
     measure_frame_reads(true)
-    reference_selection = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections, true)
+    reference_selection = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], true)
     reference_reads = finish_frame_reads()
     offered = reference_selection?
     assert len(offered.pages) == 1 and len(offered.complete) == 0
@@ -379,18 +375,18 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     no_namespaces: Dict[str, str] = {}
     first = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged)?
     assert len(first.pages) == 2 and len(first.records) == 2 and first.authority is None
-    assert not first.kept_unchanged
+    assert len(first.refreshed) == 2, "a slot with no summary was not summarized"
     capable = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged, compact_authority=true)?
     assert capable.authority is not None, "the capable selector produced 0 authority pages, expected 1"
     mut recording = begin(graph)
-    stage_plan_selection(recording, origin, first.kept)?
+    stage_selected_summaries(recording, graph, origin, first.refreshed)?
     graph = store_result(commit(recording))?
     measure_frame_reads(true)
     kept = select_plan_modules(graph, origin, [], [], no_namespaces, nothing, unchanged)
     mut reads = finish_frame_reads()
     again = kept?
     assert again.outputs == first.outputs and len(again.records) == 2 and again.authority is None
-    assert again.kept_unchanged, "the same kept slots would rewrite the stored selection"
+    assert len(again.refreshed) == 0, "a slot with a current summary was summarized again"
     selected_again = select_plan_modules(
         graph, origin, [], [], no_namespaces, nothing, unchanged, compact_authority=true,
     )?
@@ -417,7 +413,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     reads = finish_frame_reads()
     third = changed?
     assert len(third.pages) == 2 and len(third.records) == 2
-    assert not third.kept_unchanged, "a changed Plan module would leave the old stored selection"
+    assert [entry.module for entry in third.refreshed] == ["right"], "only the republished slot's stale summary is replaced"
     evaluations = [read.key for read in reads if read.key.startswith("incan.engine.evaluation\t")]
     assert len(evaluations) == 1, f"{len(evaluations)} evaluations were read for one republished slot"
     return verify_returned_plan_product_copy()

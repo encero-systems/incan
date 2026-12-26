@@ -289,6 +289,17 @@ def relay_file(prefix: str, stream: str, destination: str) -> Result[None, str]:
     return write_console(contents, stream, destination)
 
 
+pub def withdraw_console(prefix: str) -> Result[tuple[bytes, bytes], str]:
+    """A completed request's output and error bytes, withdrawn and kept for a later `replay_console`."""
+    return Ok((collected(Path(f"{prefix}.out"))?, collected(Path(f"{prefix}.err"))?))
+
+
+pub def replay_console(output: bytes, errors: bytes, destination: str) -> Result[None, str]:
+    """Deliver streams `withdraw_console` kept, as `relay_console` delivers a request's own."""
+    write_console(authored_stream(output)?, "out", destination)?
+    return write_console(authored_stream(errors)?, "err", destination)
+
+
 def write_console(contents: bytes, stream: str, destination: str) -> Result[None, str]:
     """Append one completed stream to the request sink or its terminal stream."""
     if len(contents) == 0:

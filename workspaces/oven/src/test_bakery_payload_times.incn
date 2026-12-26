@@ -1,0 +1,37 @@
+"""A payload whose file time reads as unknown is hashed each time it is checked and leaves no receipt to trust."""
+
+from rust::std::fs import File, FileTimes
+from rust::std::thread import sleep
+from rust::std::time import Duration, UNIX_EPOCH
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from bakery import forget_verified, payload_current
+from bakery_records import FactFile
+from scratch import scratch_directory
+from store_path_conversion import payload_path
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_payload_whose_time_is_unknown_leaves_no_receipt() -> Result[None, str]:
+    """
+    A file time of 0 is the convention for a time the platform cannot tell, such as a date outside what it can
+    represent, not 1970. Such a payload is hashed and current, but its file generation is not settled, so it leaves no
+    receipt that would let a later process trust it without hashing it.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    content = "time unknown"
+    digest = hexlify(sha256.digest(content.encode("utf-8")))
+    payload = payload_path(store, digest)
+    io_result(payload.parent().mkdir(true, true))?
+    io_result(payload.write_text(content, "utf-8", "strict", None))?
+    file = File.open(payload.0).map_err((error) => str(error))?
+    file.set_times(FileTimes.new().set_modified(UNIX_EPOCH)).map_err((error) => str(error))?
+    # The status change time is the write's; let it age past the capture settle time, which a time of 0 always has.
+    sleep(Duration.from_millis(2100))
+    forget_verified()
+    member = FactFile(path="time-unknown", digest=digest, size=len(content), program=false)
+    assert payload_current(store, member), "an intact payload was not current"
+    receipt = store.joinpath("verified-payloads").joinpath(digest)
+    assert not receipt.is_file(), "a payload whose time is unknown left a receipt as if it were long settled"
+    return Ok(None)

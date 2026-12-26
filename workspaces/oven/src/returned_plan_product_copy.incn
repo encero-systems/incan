@@ -10,9 +10,9 @@ from compiler_plan_modules import plan_module_admissions, plan_module_key, stage
 from compiler_plan_values import (
     LOWERING_PROFILE,
     PlanModuleSelection,
-    stage_plan_selection,
     select_plan_modules,
 )
+from compiler_plan_summaries import stage_selected_summaries
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from compiler_source_projection import positioned_source_key
 from pub::incan_mir_plan import (
@@ -172,7 +172,7 @@ def refresh_plan_selection(
     """Publish the new receipt before reusing the selected Plan without reading its frame."""
     prior = select_plan_modules(first, origin, [], [], cutoff=cutoff, compact_authority=true)?
     mut saving = begin(first)
-    stage_plan_selection(saving, origin, prior.kept)?
+    stage_selected_summaries(saving, first, origin, prior.refreshed)?
     saved = store_result(commit(saving))?
     reissued_receipt = fixture_fold_receipt(saved, output, inputs)?
     reissued = publish_evaluation(saved, "plan-right-new-receipt", rank, value, reissued_receipt)?
@@ -187,9 +187,9 @@ def refresh_plan_selection(
     refreshed = refreshing?
     selected_values = [read for read in refreshed_reads if read.key == value_key]
     assert len(selected_values) == 1 and selected_values[0].reads == 1
-    # The next warm selection can withhold events only after the new evaluation is recorded in the store.
+    # The next warm selection can withhold events only after the new evaluation's summary is recorded in the store.
     mut keeping = begin(republished)
-    stage_plan_selection(keeping, origin, refreshed.kept)?
+    stage_selected_summaries(keeping, republished, origin, refreshed.refreshed)?
     current = store_result(commit(keeping))?
     assert evaluation_revision(current, LOWERING_PROFILE, value_key)? == current_evaluation
     measure_frame_reads(true)

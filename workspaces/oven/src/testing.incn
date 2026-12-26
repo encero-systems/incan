@@ -25,6 +25,7 @@ from bakery import bakery, fact_file
 from compiler_worker import TestWorker
 from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
+from library_preparation import PreparedLibrary
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
 from exit_status import signal_text
 from program_authority import ProgramPolicy, rust_harness_catalog
@@ -139,6 +140,7 @@ pub def tests_binary(unit: UnitDescription) -> Path:
 
 pub def compile_tests(
     unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+    prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """
     Compile a test unit once, unless its stored executable is current; the compiler's status and the executable. A
@@ -146,6 +148,7 @@ pub def compile_tests(
     """
     return make_unit(
         with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true, test_worker=test_worker,
+        prepared_library=prepared_library,
     )
 
 

@@ -114,6 +114,8 @@ def source_command(binary: str, project: Path, store: Path, trace: Path) -> Comm
     command.env("OVEN_ENGINE_BINARY", binary)
     command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
     command.env_remove("OVEN_TRACE").env_remove("INCAN_NATIVE_TIMING")
+    # A standalone program is indexed only on the installed standard library; these tests run with the checkout's.
+    command.env_remove("INCAN_STDLIB")
     return command
 
 

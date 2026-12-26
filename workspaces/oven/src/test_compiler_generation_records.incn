@@ -4,8 +4,9 @@ compiler generation, so after a toolchain update over the same Bakery the first 
 the next one reuses what the new compiler wrote.
 """
 
-from pub::incan_platform.store import begin, commit
+from pub::incan_platform.store import begin, commit, get
 from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.codec import Write
 from pub::incan_platform.store.memory import root as memory_root
 from pub::internal_models import (
     CompiledBodyDependencyRead,
@@ -17,7 +18,9 @@ from pub::internal_models import (
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
 from std.fs import Path
 from checker_record_fixtures import empty_checker_record, executable_namespace, executable_owner
-from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
+from compiler_body_publication import (
+    CompiledBodyInputs, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
+)
 from compiler_body_values import body_owners_reading
 from compiler_source_projection import compiler_generation_record, dependency_interface_record
 from compiler_body_keys import namespace_key
@@ -37,36 +40,11 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     old compiler checked; a capture under the compiler that wrote them withdraws none.
     """
     scratch = scratch_directory()?
-    root = scratch.path().joinpath("project")
-    source = root.joinpath("src").joinpath("main.incn")
-    io_result(source.parent().mkdir(true, true))?
-    io_result(source.write_text("def main() -> int:\n    return 1\n", "utf-8", "strict", None))?
-    mut unit = UnitDescription(
-        source=source.0, project_root=root.0, source_root=source.parent().0, package="app", version="0.1.0",
-        profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[],
-        c_headers=[],
-    )
-    identity = "app|module:main|main|function|module|0|() -> int"
+    mut unit = main_project(scratch.path().joinpath("project"))?
+    source = Path(unit.source)
+    identity = MAIN_IDENTITY
     output = scratch.path().joinpath("compiled-body-output")
-    write_output(
-        output,
-        CompiledBodyOutputs(
-            namespaces=[],
-            values=[
-                CompiledBodyValue(
-                    module="src/main.incn",
-                    name="main",
-                    identity=identity,
-                    declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
-                    local=empty_checker_record(identity, CheckedFamily.Local)?,
-                    final=empty_checker_record(identity, CheckedFamily.Final)?,
-                    body_ir=executable_owner("src/main.incn", "main", identity)?,
-                    dependency_reads=[],
-                ),
-            ],
-            fallbacks=[],
-        ),
-    )?
+    write_main_output(output)?
     empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output, "compiler-a")?
     generation = compiler_generation_record("app", "compiler-a").key
@@ -129,6 +107,67 @@ pub def test_two_projects_in_one_graph_witness_the_selected_provider_interface()
     )?
     assert interface in returned.keys, "returning to the first interface did not reach its prior readers"
     return Ok(None)
+
+
+pub def test_the_same_compile_again_stages_the_receipts_and_evaluations_the_graph_holds() -> Result[None, str]:
+    """
+    A receipt names the compiler basis it read, not the transaction, process or store position that staged it. The
+    same compile published again stages each receipt under the key the graph already holds and each evaluation record
+    with the bytes it already holds.
+    """
+    scratch = scratch_directory()?
+    project = main_project(scratch.path().joinpath("project"))?
+    output = scratch.path().joinpath("compiled-body-output")
+    empty = store_result(store_snapshot(memory_root()))?
+    write_main_output(output)?
+    original = publish_compiled_bodies(empty, project, output, "compiler")?
+    write_main_output(output)?
+    again = prepare_compiled_bodies(
+        begin(original.snapshot), project, output, CompiledBodyInputs(compiler="compiler"),
+    )?
+    mut receipts = 0
+    mut evaluations = 0
+    for staged in again.transaction.writes:
+        let write: Borrowed[Write] = staged.as_ref()
+        receipt = write.key.startswith("incan.engine.receipt\t")
+        evaluation = write.key.startswith("incan.engine.evaluation\t")
+        if not receipt and not evaluation:
+            continue
+        held = store_result(get(original.snapshot, write.key))?
+        assert held == Some(write.copy_payload()), f"the same compile staged a new or changed {write.key}"
+        if receipt:
+            receipts += 1
+        else:
+            evaluations += 1
+    assert receipts > 0 and evaluations > 0, "the second compile staged no receipt or evaluation to compare"
+    return Ok(None)
+
+
+const MAIN_IDENTITY: str = "app|module:main|main|function|module|0|() -> int"
+
+
+def main_project(root: Path) -> Result[UnitDescription, str]:
+    """A project whose one module declares `main`."""
+    source = root.joinpath("src").joinpath("main.incn")
+    io_result(source.parent().mkdir(true, true))?
+    io_result(source.write_text("def main() -> int:\n    return 1\n", "utf-8", "strict", None))?
+    return Ok(UnitDescription(
+        source=source.0, project_root=root.0, source_root=source.parent().0, package="app", version="0.1.0",
+        profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[],
+        c_headers=[],
+    ))
+
+
+def write_main_output(output: Path) -> Result[None, str]:
+    """The compiler's checked records of `main`, as fresh sidecar rows."""
+    value = CompiledBodyValue(
+        module="src/main.incn", name="main", identity=MAIN_IDENTITY,
+        declaration=empty_checker_record(MAIN_IDENTITY, CheckedFamily.Declaration)?,
+        local=empty_checker_record(MAIN_IDENTITY, CheckedFamily.Local)?,
+        final=empty_checker_record(MAIN_IDENTITY, CheckedFamily.Final)?,
+        body_ir=executable_owner("src/main.incn", "main", MAIN_IDENTITY)?, dependency_reads=[],
+    )
+    return write_output(output, CompiledBodyOutputs(namespaces=[], values=[value], fallbacks=[]))
 
 
 def interface_project(root: Path, package: str, identity: str) -> Result[UnitDescription, str]:

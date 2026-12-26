@@ -95,11 +95,13 @@ def cold_project(root: Path) -> Result[Path, str]:
     project = root.joinpath("cold_library")
     make_directory(project.joinpath("src"))?
     mut manifest = "[project]\nname = \"cold_library\"\nversion = \"0.1.0\"\n\n"
-    manifest += "[project.scripts]\nmain = \"src/main.incn\"\n"
+    # A program links the project's shared library only when the project declares a second executable.
+    manifest += "[project.scripts]\nmain = \"src/main.incn\"\nsecond = \"src/second.incn\"\n"
     write(project.joinpath("loaf.toml"), manifest + "\n[dependencies]\nhelper = { path = \"../helper\" }\n")?
     write(project.joinpath("src/values.incn"), VALUES)?
     program = "from values import answer\n\ndef main() -> None:\n    println(answer())\n"
     write(project.joinpath("src/main.incn"), program)?
+    write(project.joinpath("src/second.incn"), program)?
     return Ok(project)
 
 

@@ -164,8 +164,16 @@ def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -
     return Ok(values)
 
 
-pub def stage_executable_scopes(mut transaction: Transaction, mut source: PreparedBodyRecordSource, inputs: Borrowed[ExecutableScopeInputs]) -> None:
-    """Stage each authenticated scope before a dependent body or namespace writes its receipt."""
+pub def stage_executable_scopes(
+    mut transaction: Transaction, mut source: PreparedBodyRecordSource, inputs: Borrowed[ExecutableScopeInputs],
+) -> Result[None, str]:
+    """
+    Stage each authenticated scope before a dependent body or namespace writes its receipt, unless the graph the
+    transaction stages over already holds it: a scope or item is named by its content, so it is not written again.
+    """
     for key in sorted([key for key in inputs.values.keys()]):
-        stage_put(transaction, key, inputs.values[key].value)
-        source.add_verified_executable_scope(key, inputs.values[key].digest)
+        payload = inputs.values[key]
+        if not source.staged_over_has(key, payload.digest)?:
+            stage_put(transaction, key, payload.value)
+        source.add_verified_executable_scope(key, payload.digest)
+    return Ok(None)

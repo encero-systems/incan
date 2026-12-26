@@ -26,15 +26,23 @@ const EDITS: int = 24
 
 model PackReport:
     """
-    The packs in a store's index directory, their bytes, how many of those bytes are pages a view reaches, and the content
-    names of the leaves the views reach, sorted.
+    The packs in a store's index directory, their bytes, how many of those bytes are pages a view reaches, the content
+    names of the leaves the views reach, each with the segments its locations name.
     """
 
     packs: int = 0
     size: int = 0
     live: int = 0
     mostly_dead: int = 0
-    leaves: list[str] = []
+    leaf_segments: Dict[str, set[str]] = {}
+
+    def segments(self) -> set[str]:
+        """Every segment a leaf of the current views names."""
+        mut named: set[str] = set()
+        for leaf in self.leaf_segments:
+            for segment in self.leaf_segments[leaf]:
+                named.add(segment)
+        return named
 
 
 pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
@@ -42,7 +50,7 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     A commit's pack holds every index page it wrote, and later commits replace most of them, so one live page used to
     keep a whole pack. Collection rewrites the live pages of each pack that is less than half live in bounded batches.
     The entire live index exceeds the working allowance. The collector keeps every key readable, and a leaf keeps its
-    content name because its bytes are unchanged.
+    content name unless the collection moved the live frames of a segment it names: then it points at the copies.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
@@ -57,7 +65,10 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
     assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
-    assert after.leaves == before.leaves, "a leaf compaction moved changed its content name"
+    kept = after.segments()
+    for leaf in before.leaf_segments:
+        if len([segment for segment in before.leaf_segments[leaf] if segment not in kept]) == 0:
+            assert leaf in after.leaf_segments, f"a leaf whose segments all stayed changed its content name: {leaf}"
     verify_contents(root, expected)?
     verify_retained_selection(scratch.path().joinpath("retained-store"))?
     println(
@@ -278,7 +289,7 @@ def pack_report(root: Path) -> Result[PackReport, str]:
     """Every pack in the index directory, with the bytes of the pages the current views reach in each."""
     latest = store_result(snapshot(root))?
     mut live: Dict[str, int] = {}
-    mut leaves: list[str] = []
+    mut leaf_segments: Dict[str, set[str]] = {}
     mut seen: set[str] = set()
     mut pending: list[str] = [entry.root for entry in latest.views.as_ref()]
     mut position = 0
@@ -294,11 +305,15 @@ def pack_report(root: Path) -> Result[PackReport, str]:
         )
         page = read_page(store_path(root), reference).map_err((error) => error.detail)?
         if page.level == 0:
-            leaves.append(parts[REFERENCE_DIGEST_PART])
+            mut segments: set[str] = set()
+            for entry in page.entries:
+                if let Some(location) = entry.location:
+                    segments.add(location.segment)
+            leaf_segments[parts[REFERENCE_DIGEST_PART]] = segments
         if page.level > 0:
             for entry in page.entries:
                 pending.append(entry.child)
-    mut report = PackReport(leaves=sorted(leaves))
+    mut report = PackReport(leaf_segments=leaf_segments)
     for path in io_result(root.joinpath("indexes").iterdir())?:
         name = path.name()
         if not name.endswith(".pack"):

@@ -442,11 +442,11 @@ pub def test_a_caller_answers_a_welcome_of_another_body_schema_and_reports_both(
             assert f"body schema 1; this side reads body schema {GREETING_SCHEMA}" in refused.detail, refused.detail
         _ => return Err("the caller answered another body schema with something else than a refusal")
     # 2. An engine's version refusal stays a version refusal for the caller.
-    caller_side, engine_side = LocalStream.pair().map_err((error) => str(error))?
-    mut refusing = Channel(transport=Connection.from_stream(engine_side)?)
+    refused_caller, refusing_engine = LocalStream.pair().map_err((error) => str(error))?
+    mut refusing = Channel(transport=Connection.from_stream(refusing_engine)?)
     reason = "engine message 1 has body schema 3; this side reads body schema 2"
     _ = refusing.send(zero_id(), Message.Refused(Refused(code=2, command="Hello", detail=reason))).map_err(detail)?
-    match handshake(Channel(transport=Connection.from_stream(caller_side)?), wire_identity(owner)):
+    match handshake(Channel(transport=Connection.from_stream(refused_caller)?), wire_identity(owner)):
         Ok(_) => return Err("a caller took a refusal for a Welcome")
         Err(refusal) =>
             assert refusal.kind == RefusalKind.Version
