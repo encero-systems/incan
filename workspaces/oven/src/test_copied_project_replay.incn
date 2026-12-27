@@ -1,10 +1,14 @@
-"""A project copied to another folder replays what it built at its first place (RFC 124: a location is no identity)."""
+"""Copied projects share byte-equal work and keep different module contents distinct on one home (RFC 124)."""
 
+from rust::std::process import Command, Output
+from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from files import json_text
+from files import json_text, read_bytes, write
+from engine_endpoint import serving_engines
 from lowering_record_fixtures import proof_count, report_fixture_build, stop_example_engine
-from scratch import scratch_directory
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 
 
@@ -12,6 +16,8 @@ pub def test_a_copied_project_replays_its_checked_and_native_work() -> Result[No
     """
     A project built once and then copied, with its build folder, to another folder checks, lowers and bakes nothing
     again through the same Bakery: its checked-source context and its Rust records do not name where it is.
+    Different module bytes under the same package and module names keep their own exports and runtime values,
+    in either build order, while the engine stays alive between checkouts.
     """
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
@@ -34,4 +40,116 @@ pub def test_a_copied_project_replays_its_checked_and_native_work() -> Result[No
     assert proof_count(replayed, "body_evaluations")? == 0, diagnostic
     assert proof_count(replayed, "plan_function_evaluations")? == 0, diagnostic
     assert proof_count(replayed, "native_bakes")? == 0, diagnostic
+    for shared in [false, true]:
+        for real_first in [false, true]:
+            pair = CheckoutPair(
+                binary=binary, store=root.joinpath(f"store-{shared}-{real_first}"),
+            )
+            pair.verify(root.joinpath(f"checkouts-{shared}-{real_first}"), shared, real_first)?
     return Ok(None)
+
+
+model CheckoutPair:
+    """Two different source trees of one package using the same home and one live Bakery engine."""
+
+    binary: str
+    store: Path
+
+    def verify(self, root: Path, shared: bool, real_first: bool) -> Result[None, str]:
+        """
+        1. Build both module variants, then revisit each without editing either provider.
+        2. Require the full module's extra export and the stub's exact unresolved-import export list.
+        3. Stop the engine only after both checkouts have been observed in both states.
+        """
+        # 1. The source and test entries are equal except for the expected runtime value in each test.
+        stub = checkout(root.joinpath("stub"), false, shared)?
+        real = checkout(root.joinpath("real"), true, shared)?
+        mut order = [stub, real, stub, real]
+        if real_first:
+            order = [real, stub, real, stub]
+        for project in order:
+            mut expected = "stub"
+            if project == real:
+                expected = "real"
+            self.build_and_run(project, expected)?
+            _ = self.success(project, "check", "src/main.incn")?
+            _ = self.success(project, "test", "src/test_records.incn")?
+            assert serving_engines(self.store)? == 1, "the pair did not retain its Bakery engine"
+
+        # 2. An entry edit must not select the other checkout's unchanged checked provider or cached refusal.
+        stub_bytes = read_bytes(stub.joinpath("src/oven_records.incn"))?
+        real_bytes = read_bytes(real.joinpath("src/oven_records.incn"))?
+        for project in [stub, real]:
+            write(project.joinpath("src/main.incn"), resolution_entry())?
+        for project in order:
+            if project == real:
+                self.build_and_run(project, "real resolution")?
+                _ = self.success(project, "check", "src/main.incn")?
+            else:
+                for verb in ["build", "check"]:
+                    refused = self.command(project, verb, "src/main.incn")?
+                    errors = str(from_utf8(refused.stderr).map_err((error) => str(error))?)
+                    assert not refused.status.success(), f"{verb} admitted an export absent from the stub"
+                    assert "Cannot import `read_resolution` from `oven_records`" in errors, errors
+                    assert "Public exports from `oven_records`: StoreArtifact, read_store_artifact" in errors, errors
+        assert read_bytes(stub.joinpath("src/oven_records.incn"))? == stub_bytes
+        assert read_bytes(real.joinpath("src/oven_records.incn"))? == real_bytes
+        # 3. No stop separates builds of the two checkouts.
+        return stop_example_engine(self.binary, self.store)
+
+    def build_and_run(self, project: Path, expected: str) -> Result[None, str]:
+        """A successful build must select native code belonging to the provider this checkout actually holds."""
+        _ = self.success(project, "build", "src/main.incn")?
+        ran = self.success(project, "run", "src/main.incn")?
+        assert ran.stdout == (expected + "\n").encode("utf-8"), f"another checkout's module ran in {project.0}"
+        return Ok(None)
+
+    def success(self, project: Path, verb: str, entry: str) -> Result[Output, str]:
+        """Keep the command and its actual diagnostics in a failed checkout-isolation assertion."""
+        result = self.command(project, verb, entry)?
+        errors = str(from_utf8(result.stderr).map_err((error) => str(error))?)
+        assert result.status.success(), f"{verb} {project.0}/{entry}: {errors}"
+        return Ok(result)
+
+    def command(self, project: Path, verb: str, entry: str) -> Result[Output, str]:
+        """Use ordinary user commands through the selected Oven, sharing one home and Bakery between roots."""
+        return Command.new(self.binary).arg(verb).arg(entry).current_dir(project.0)
+            .env("INCAN_BAKERY", self.store.0).env("OVEN_ENGINE_BINARY", self.binary)
+            .env_remove("INCAN_STDLIB").output().map_err((error) => str(error))
+
+
+def checkout(root: Path, real: bool, shared: bool) -> Result[Path, str]:
+    """Write one checkout of a common package with either the two-export stub or the larger provider module."""
+    io_result(root.joinpath("src").mkdir(true, true))?
+    mut manifest = "[project]\nname = \"checkout_surface\"\nversion = \"0.1.0\"\n"
+    manifest += "[project.scripts]\nmain = \"src/main.incn\"\n"
+    if shared:
+        manifest += "helper = \"src/helper.incn\"\n"
+        write(root.joinpath("src/helper.incn"), "def main() -> None:\n    pass\n")?
+    write(root.joinpath("loaf.toml"), manifest)?
+    mut value = "stub"
+    if real:
+        value = "real"
+    mut module = "pub model StoreArtifact:\n    pub name: str\n\n"
+    module += f"pub def read_store_artifact() -> StoreArtifact:\n    return StoreArtifact(name=\"{value}\")\n"
+    if real:
+        module += "\npub def read_resolution() -> str:\n    return \"real resolution\"\n"
+    write(root.joinpath("src/oven_records.incn"), module)?
+    write(root.joinpath("src/main.incn"), "from oven_records import read_store_artifact\n\n"
+        + "def main() -> None:\n    println(read_store_artifact().name)\n")?
+    write(root.joinpath("src/test_records.incn"), "from oven_records import read_store_artifact\n\n"
+        + f"def test_surface() -> None:\n    assert read_store_artifact().name == \"{value}\"\n")?
+    return Ok(root)
+
+
+def resolution_entry() -> str:
+    """An identical reader that only the full module can satisfy."""
+    return "from oven_records import read_resolution\n\ndef main() -> None:\n    println(read_resolution())\n"
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Stop the case's engines before deleting its checkouts, including when a surface assertion fails."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

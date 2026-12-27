@@ -168,7 +168,7 @@ impl AttemptObservers {
         loaves: &std::sync::Arc<incan_frontend::loaf_index::LoafIndex>,
         observes_graph: bool,
         collects_codegraph: bool,
-    ) -> Result<(Option<Vec<u8>>, CheckedPublication), String> {
+    ) -> Result<(Option<Vec<u8>>, Publication), String> {
         let documentation = super::super::signature_documentation::encode(
             std::mem::take(&mut self.signature_documentation),
             restored,
@@ -189,6 +189,8 @@ impl AttemptObservers {
     }
 
     /// Attach the settled Body IR and release checker-owned data before the sidecar writer allocates its rows.
+    /// A restored module whose stored namespace refuses the restore lowering needs publishes nothing: the refusal is
+    /// returned.
     fn publish_checked(
         self,
         modules: &[incan_frontend::ParsedModule],
@@ -200,7 +202,7 @@ impl AttemptObservers {
         observes_graph: bool,
         collects_codegraph: bool,
         signature_documentation: Option<&[u8]>,
-    ) -> Result<CheckedPublication, String> {
+    ) -> Result<Publication, String> {
         if !collects_codegraph {
             analysis.release_source_check_facts();
             if observes_graph {
@@ -227,8 +229,12 @@ impl AttemptObservers {
             settled_inputs.as_ref(),
             graph_body_records.publishes_namespace_planning(),
         )?;
-        let member_owners =
+        let members =
             graph_body_output.selected_generic_members(modules, own_bodies, &analysis, &cacheable_bodies, loaves)?;
+        if !members.refused.is_empty() {
+            return Ok(Publication::RestoreRefused(members.refused));
+        }
+        let member_owners = members.selected;
         drop(reads_by_module);
         drop(settled_inputs);
         // Ordinary graph rows own their inputs. Only the optional codegraph still reads the analysis.
@@ -239,12 +245,12 @@ impl AttemptObservers {
             graph_body_output.publish(graph_body_records, signature_documentation, None)?;
             None
         };
-        Ok(CheckedPublication {
+        Ok(Publication::Checked(CheckedPublication {
             pending_graph_output,
             native_meanings: self.native_meanings,
             cacheable_bodies,
             member_owners,
             codegraph_analysis,
-        })
+        }))
     }
 }

@@ -23,6 +23,8 @@ use input_witnesses::lowering_inputs;
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
     ReopenNamespaces(BTreeSet<String>, usize),
+    /// Restored modules whose stored namespace refused the restore lowering needed, by source, with the reason.
+    RestoreRefused(BTreeMap<String, String>, usize),
     Reopen(
         BTreeMap<String, BTreeSet<String>>,
         Vec<incan_frontend::checker_records::CompletedGraphBody>,
@@ -148,6 +150,10 @@ fn finish_checked_attempt(
         observes_graph,
         collects_codegraph,
     )?;
+    let checked = match checked {
+        Publication::Checked(checked) => checked,
+        Publication::RestoreRefused(refused) => return Ok(CheckedAttempt::RestoreRefused(refused, body_evaluations)),
+    };
     let CheckedPublication {
         pending_graph_output,
         native_meanings,
@@ -611,6 +617,13 @@ struct CheckedPublication {
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     codegraph_analysis: Option<CompilationAnalysis>,
+}
+
+/// What publishing an attempt gives: its checked witnesses, or the restored modules whose stored namespace refused the
+/// restore lowering needed, by source, with the reason, before anything was published.
+enum Publication {
+    Checked(CheckedPublication),
+    RestoreRefused(BTreeMap<String, String>),
 }
 
 /// The Body IR modules an attempt lowers: the Loaf declarations it reaches first, then its own modules.

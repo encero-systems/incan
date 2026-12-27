@@ -124,7 +124,9 @@ pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
     edited = project_source("member_source_app", path, source.replace("self.side *", "self.side +"))?
     for projected, changed in [(unrelated, false), (edited, true)]:
         owner = compiled_owner_source(projected, "shapes", "perimeter", identity)?
-        assert (signature_record(owner).digest() != signature_record(original).digest()) == changed
+        assert (owner.digest() != original.digest()) == changed
+        # A property's body is not part of its model's signature: the property's readers reach it through its owner.
+        assert signature_record(owner).digest() == signature_record(original).digest()
     return Ok(None)
 
 

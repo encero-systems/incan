@@ -37,7 +37,8 @@ fn recorded<'a>(surfaces: &'a [SourceFileSurface], name: &str) -> Result<&'a Sou
 
 /// A file's surface is what its graph's collection found for it: the modules its imports resolved to and the paths
 /// their lookups probed. Collecting the one file again finds the same surface, also after an edit that keeps its
-/// imports, and a different one after an edit that changes them.
+/// imports, and a different one after an edit that changes them. Standard namespace children must also remain in the
+/// checking dependency graph that discovery admitted.
 #[test]
 fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> TestResult {
     let root = tempfile::tempdir()?;
@@ -79,6 +80,52 @@ fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> T
     let changed = collect(&helper.path)?.0;
     assert_ne!(changed, helper, "a new import kept the surface");
     assert!(changed.modules[0].ends_with("other.incn"));
+
+    // ---- Standard namespace checking dependencies ----
+    // Discovery and checking keep the same child provider, including a locally renamed namespace import.
+    let compression = sources.join("compression");
+    fs::create_dir(&compression)?;
+    fs::write(compression.join("prelude.incn"), "pub const VALUE: int = 1\n")?;
+    fs::write(
+        compression.join("brotli.incn"),
+        "pub def value() -> int:\n    return 2\n",
+    )?;
+    let mut standard = unit;
+    standard.package = incan_lang::lang::stdlib::find_namespace("compression")
+        .and_then(|namespace| namespace.package)
+        .ok_or("compression has no owning standard package")?
+        .to_owned();
+    let session = CompilationSession::for_formatting(&standard).map_err(|error| error.message)?;
+    for (imports, expected) in [
+        ("from std.compression import brotli as codec\n", 1),
+        ("from std.compression import VALUE, brotli as codec\n", 2),
+    ] {
+        fs::write(
+            sources.join("main.incn"),
+            format!("{imports}\ndef main() -> int:\n    return codec.value()\n"),
+        )?;
+        let (_, collected) = collect_source_graph_reads(standard.source.clone(), &session);
+        let modules = collected.map_err(|failure| failure.render_human())?;
+        let entry = modules
+            .iter()
+            .position(|module| module.path_segments == ["main"])
+            .ok_or("the standard test has no entry module")?;
+        let dependencies = super::SourceModuleImports::new(&modules, session.own_standard_package());
+        let direct = &dependencies.direct_edges()[entry];
+        assert_eq!(direct.len(), expected);
+        assert!(
+            direct
+                .iter()
+                .any(|index| modules[*index].path_segments == ["compression", "brotli"])
+        );
+        assert_eq!(
+            direct
+                .iter()
+                .any(|index| modules[*index].path_segments == ["compression"]),
+            expected == 2,
+            "a child-only import read the parent facade, or a mixed import dropped it"
+        );
+    }
     Ok(())
 }
 

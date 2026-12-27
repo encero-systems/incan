@@ -65,16 +65,17 @@ pub fn resolve_program_source_imports(
 }
 
 /// The items of one import that are stdlib submodules of the namespace it imports from.
-pub(super) struct StdlibNamespaceItems {
+pub struct StdlibNamespaceItems {
     /// The module path of each item of `from std.<namespace> import ...` that is a submodule of that namespace, in
     /// item order; empty for any other import.
-    submodules: Vec<Vec<String>>,
+    pub submodules: Vec<Vec<String>>,
     /// Whether the import names submodules and nothing else, so it does not depend on the namespace's own module.
-    only_submodules: bool,
+    pub only_submodules: bool,
 }
 
-/// Classify the items of a `from std.<namespace> import ...` declaration as that namespace's submodules or members.
-pub(super) fn stdlib_namespace_items(import: &ImportDecl) -> StdlibNamespaceItems {
+/// Classify standard namespace imports for both source discovery and the checking dependency graph.
+/// Each recognized child retains its registry module path; an import of children alone reads no parent facade.
+pub fn stdlib_namespace_items(import: &ImportDecl) -> StdlibNamespaceItems {
     let ImportKind::From { module, items } = &import.kind else {
         return StdlibNamespaceItems {
             submodules: Vec::new(),
