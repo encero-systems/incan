@@ -50,7 +50,7 @@ pub def standard_caller(host: bool, target: str, profile: str) -> Result[Standar
 
 
 pub model CallerArtifact:
-    """The selected Rust carrier, with its location-independent unit and source-map receipt."""
+    """A carrier declaration whose transported path, digest and receipt gain authenticity in `verified`."""
 
     pub artifact: str
     pub payload: str
@@ -63,6 +63,31 @@ pub model CallerArtifact:
             "payload": JsonValue.string(self.payload),
             "receipt": self.receipt,
         })
+
+    @staticmethod
+    pub def from_document(document: JsonValue) -> Result[CallerArtifact, str]:
+        """Decode the transported carrier fields without lending them authenticity or reading its artifact."""
+        return Ok(CallerArtifact(
+            artifact=required_text(document, "artifact")?, payload=required_text(document, "payload")?,
+            receipt=json_result(document.require("receipt"))?,
+        ))
+
+    pub def current_form(self) -> Result[bool, str]:
+        """Whether the transported receipt names this reader's schema and ABI; unknown forms need a new memo."""
+        return Ok(
+            required_text(self.receipt, "schema")? == CALLER_RECEIPT_SCHEMA
+            and required_text(self.receipt, "abi")? == CALLER_ABI
+        )
+
+    pub def verified(self) -> Result[CallerArtifact, str]:
+        """Authenticate the actual carrier once and require its digest and full receipt to match the transport."""
+        path = self.artifact
+        carrier = caller_artifact(Path(path))?
+        if carrier.payload != self.payload or json_text(carrier.receipt)? != json_text(self.receipt)?:
+            return Err(
+                f"{path}: caller receipt differs from the selected Rust unit receipt; bake the Loaves together",
+            )
+        return Ok(carrier)
 
     pub def require_callee(self, caller: str, callee: str, selected: Path) -> Result[None, str]:
         """Refuse an invalid artifact pair before lending either native path to rustc."""
@@ -84,12 +109,7 @@ pub model CallerArtifact:
 
 pub def read_caller_artifact(document: JsonValue) -> Result[CallerArtifact, str]:
     """Read the exact carrier the parent selected and verify its receipt was transported verbatim."""
-    path = required_text(document, "artifact")?
-    selected = json_result(document.require("receipt"))?
-    carrier = caller_artifact(Path(path))?
-    if carrier.payload != required_text(document, "payload")? or json_text(carrier.receipt)? != json_text(selected)?:
-        return Err(f"{path}: caller receipt differs from the selected Rust unit receipt; bake the Loaves together")
-    return Ok(carrier)
+    return CallerArtifact.from_document(document)?.verified()
 
 
 pub def caller_artifact(path: Path) -> Result[CallerArtifact, str]:

@@ -5,15 +5,17 @@ Each entry names a library's crate, artifact, directory and search directories, 
 and, for a hybrid provider, its own Rust facet. A keyed receipt also carries each unit's key.
 """
 
+from rust::std::str import from_utf8
 from std.fs import Path
 from std.json import JsonValue
 from error_text import json_result
-from files import json_text, parse_json, read, read_json
+from files import json_text, parse_json, read_json
+from build_state import read_build_state
 from json_fields import field, required_items, required_text, strings
 from loaf_local_graph import LocalFacet
 from rust_build import BuiltUnit, rust_output
 from rust_caller_plan import CallerPlan
-from rust_caller_receipt import read_caller_artifact
+from rust_caller_receipt import CallerArtifact, read_caller_artifact
 
 
 # The schema of the receipt a build leaves of the libraries it built.
@@ -124,17 +126,48 @@ pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltU
     """
     The exact native libraries a build recorded in its receipt, by crate name or, with `keyed`, by unit key.
 
-    A library is never selected by scanning directories, and one whose artifact is gone is left out.
+    An unreadable or unknown stored form supplies no previous libraries. A library is never selected by scanning
+    directories, and one whose artifact is gone is left out. A decoded current receipt still passes binding validation.
     """
-    if not path.is_file():
-        return Ok({})
-    return receipt_units(parse_json(read(path)?)?, path, keyed)
+    bindings = match read_build_state(path, (data) => decode_receipt_text(data, path, keyed))?:
+        Some(found) => found
+        None => return Ok({})
+    return bindings.selected()
+
+
+enum ReceiptBindings:
+    """The decoded memo's bindings or its content refusal, which unreadable-form admission must never hide."""
+
+    Complete(Dict[str, BuiltUnit])
+    Invalid(str)
+
+    def selected(self) -> Result[Dict[str, BuiltUnit], str]:
+        """Preserve duplicate-binding and authenticated caller refusals after representation admission."""
+        match self:
+            ReceiptBindings.Complete(units) => return Ok(units)
+            ReceiptBindings.Invalid(reason) => return Err(reason)
+
+
+def decode_receipt_text(data: bytes, path: Path, keyed: bool) -> Result[ReceiptBindings, str]:
+    """Decode the stored representation once, retaining content refusals as part of the decoded report."""
+    text = from_utf8(data).map_err((error) => str(error))?
+    return decode_receipt_bindings(parse_json(text)?, path, keyed)
 
 
 pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dict[str, BuiltUnit], str]:
-    """Validate a receipt embedded in a worker reply with the same rules as a standalone receipt."""
+    """Validate a worker reply strictly, without the disposable memo's unreadable-form policy."""
+    return decode_receipt_bindings(receipt, path, keyed)?.selected()
+
+
+def decode_receipt_bindings(receipt: JsonValue, path: Path, keyed: bool) -> Result[ReceiptBindings, str]:
+    """
+    1. Require the current stored form; an unreadable form supplies no memo.
+    2. Decode each binding once, retaining content refusals separately from unreadable fields.
+    """
+    # 1. A worker reply requires this form too, without memo recovery.
     if required_text(receipt, "schema")? != RECEIPT_SCHEMA:
         return Err(f"{path.0}: unsupported native unit receipt")
+    # 2. Only files still present contribute bindings; caller checks keep their exact refusal.
     mut result: Dict[str, BuiltUnit] = {}
     for item in required_items(receipt, "units")?:
         name = required_text(item, "crate")?
@@ -144,7 +177,7 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
         if keyed:
             key = required_text(item, "key")?
         if key in result:
-            return Err(f"{path.0}: ambiguous native library {name}")
+            return Ok(ReceiptBindings.Invalid(f"{path.0}: ambiguous native library {name}"))
         if Path(artifact).is_file():
             listed = field(item, "search", []).map_err((_) => f"{path.0}: missing search")?
             search = strings(listed, ["search"]).map_err((_) => f"{path.0}: search is not a list of directories")?
@@ -159,9 +192,14 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
             if item.contains_key("native_artifact"):
                 native_crate = required_text(item, "native_crate")?
                 native_artifact = required_text(item, "native_artifact")?
-            caller = match field(item, "caller", []):
-                Ok(selected) => Some(read_caller_artifact(selected)?)
-                Err(_) => None
+            mut caller: Option[CallerArtifact] = None
+            if let Ok(selected) = field(item, "caller", []):
+                transported = CallerArtifact.from_document(selected)?
+                if not transported.current_form()?:
+                    return Err(f"{path.0}: unsupported native caller receipt form")
+                match transported.verified():
+                    Ok(carrier) => caller = Some(carrier)
+                    Err(reason) => return Ok(ReceiptBindings.Invalid(reason))
             result[key] = BuiltUnit(
                 crate_name=name,
                 artifact=artifact,
@@ -173,4 +211,4 @@ pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dic
                 native_artifact=native_artifact,
                 caller=caller,
             )
-    return Ok(result)
+    return Ok(ReceiptBindings.Complete(result))

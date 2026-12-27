@@ -3,15 +3,16 @@
 from std.fs import Path
 from view_lock import read_view_locks
 from std.json import JsonValue
-from files import make_directory, parse_json, read_bytes, read_json
+from files import make_directory, parse_json, read_bytes
 from driver_command import driver_command
 from compiler_worker import captured_resident, show_compiler_warnings
 from home import standard_intents
-from json_fields import array, field, required_items, required_text, strings
+from json_fields import array, field, required_text, strings
 from loaf_local_graph import unique
 from observation import trace
 from publication import publish_binary
 from source_graph_records import decode_imports, encode_imports
+from build_state import decoded_build_state
 from rust_registry import read_registry_units
 from registry_units import RegistrySelection
 from rust_target import decoded
@@ -257,22 +258,14 @@ def imports_identity(unit: UnitDescription, toolchain: Toolchain) -> Result[str,
 
 def retained_imports(path: Path, identity: str) -> Option[list[JsonValue]]:
     """The records retained for exactly `identity`; a missing, other or malformed record is a miss."""
-    match retained_records(path, identity):
-        Ok(found) => return found
-        Err(_) => return None
+    return decoded_build_state(retained_records(path, identity)).unwrap_or(None)
 
 
 def retained_records(path: Path, identity: str) -> Result[Option[list[JsonValue]], str]:
     """Read a record and admit it only for the same schema and identity."""
     if path.is_file():
         return decode_imports(read_bytes(path)?, identity)
-    legacy = path.parent().joinpath(path.stem() + ".json")
-    if not legacy.is_file():
-        return Ok(None)
-    document = read_json(legacy)?
-    if required_text(document, "schema")? != IMPORTS_SCHEMA or required_text(document, "identity")? != identity:
-        return Ok(None)
-    return Ok(Some(required_items(document, "records")?))
+    return Ok(None)
 
 
 def retain_imports(path: Path, identity: str, records: list[JsonValue]) -> Result[None, str]:

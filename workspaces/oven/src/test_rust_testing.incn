@@ -47,6 +47,7 @@ from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from pub::incan_platform.error_text import io_result
+from source_graph_records import encode_imports
 
 
 pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
@@ -345,7 +346,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     1. Read actual typed records for the frontend and a companion; do not admit peaks that cannot fit together.
     2. Require unknown, differently scoped, and large-source units to receive conservative defaults.
     3. Admit newly ready work immediately with arbitrary reservations and run oversized units alone.
-    4. Reject malformed measurements rather than silently using an unsafe reservation.
+    4. Replace unreadable measurements with conservative defaults, retaining decoded value checks.
     """
     temporary = scratch_directory()?
     root = temporary.path()
@@ -416,7 +417,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     assert zero.admit() == [1]
     mut fitting = RustUnitSchedule.start([left, right, unknown], [3, 8, 2], jobs=3, memory=5)
     assert fitting.admit() == [0, 2], "an earlier nonfitting unit hid a later fitting reservation"
-    # 4. A successful replacement updates this one slot; invalid records refuse admission.
+    # 4. A successful replacement updates this one slot; unreadable records receive conservative reservations.
     mut observed = CompileObservation()
     observed.observe(Ok(TreeUsage(footprint=17, root_peak=999)))
     observed.observe(Ok(TreeUsage(footprint=12, root_peak=999)))
@@ -430,8 +431,20 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     memory.record(frontend, CompileMemory(peak_bytes=17, elapsed_ms=30))?
     assert memory.reservation(frontend)? == 22
     assert memory.record(frontend, CompileMemory(peak_bytes=0, elapsed_ms=0)).is_err()
-    io_result(memory.path(frontend).write_bytes(b"not a compile memory row"))?
-    assert memory.read(frontend).is_err()
+    encoded = read_bytes(memory.path(frontend))?
+    make_directory(Path(frontend.project))?
+    wrong_kind = encode_imports("other record", [])?
+    for damaged in [b"not a compile memory row", encoded[:12], wrong_kind]:
+        io_result(memory.path(frontend).write_bytes(damaged))?
+        assert memory.read(frontend)? is None
+        assert memory.reservation(frontend)? == UNKNOWN_RELEASE_BYTES
+        memory.record(frontend, CompileMemory(peak_bytes=17, elapsed_ms=30))?
+        assert memory.read(frontend)? == Some(CompileMemory(peak_bytes=17, elapsed_ms=30))
+    assert memory.record(frontend, CompileMemory(peak_bytes=17, elapsed_ms=-1)).is_err()
+    mut unusable = memory.clone()
+    unusable.output = root.joinpath("unusable")
+    make_directory(unusable.path(frontend))?
+    assert unusable.read(frontend).is_err(), "a filesystem failure was treated as an unreadable form"
     return Ok(None)
 
 

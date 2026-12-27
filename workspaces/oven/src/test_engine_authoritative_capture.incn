@@ -311,8 +311,12 @@ def check_selected(store: Path, capture_identity: str, complete: Complete, stdou
     assert complete.snapshot == selected.digest
     heads = store_result(keys_with_prefix(selected, HEAD))?
     assert len(heads) == 1
-    revision, identity = read_head(record(selected, heads[0])?)?
-    epoch = read_epoch(record(selected, EPOCH + revision)?)?
+    revision, identity = match read_head(record(selected, heads[0])?)?:
+        Some(found) => found
+        None => return Err("current selected head was absent")
+    epoch = match read_epoch(record(selected, EPOCH + revision)?)?:
+        Some(found) => found
+        None => return Err("current selected capture was absent")
     assert identity == capture_identity and identity == epoch.identity()?
     producer = service_identity(store)?.compiler_generation
     assert complete.result_handles == program_handle(identity, producer, VIEW)?

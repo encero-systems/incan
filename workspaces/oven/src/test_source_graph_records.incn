@@ -1,17 +1,33 @@
-"""The source graph and standalone import records consumed during request capture."""
+"""Project source/import records and native preparation memos recover unreadable forms and retain content checks."""
 
+from std.fs import Path
 from std.json import JsonValue
 from engine_capture import BuildEpoch, Declarations, InputSelection
 from engine_epoch_records import encode_epoch, read_epoch
 from source_graph_records import decode_imports, decode_scopes, encode_imports, encode_scopes
 from error_text import json_result
-from files import parse_json
+from files import json_text, make_directory, parse_json, write
+from pub::incan_platform.error_text import io_result
+from scratch import scratch_directory
+from unit_sources import graph_location, recorded_linked_reach
+from rust_unit_receipts import read_receipt, receipt_document, receipt_units
+from rust_build import BuiltUnit
+from rust_caller_receipt import CallerArtifact, standard_caller
+from target_selection import build_host
+from rust_freshness import library_key, recorded_rust_source_removed
+from freshness_fixtures import fixture
+from trace_adapter import count_work, finish_counting
 from json_fields import array_value
 from record_pages import frame_end
 
 
 pub def test_source_graph_and_import_projections() -> Result[None, str]:
-    """A reach query omits import data. A full graph preserves absent, empty and populated import reports."""
+    """
+    1. Round-trip source/import projections with absent, empty and populated import reports.
+    2. Recover unreadable project and native memos while retaining authenticated-content refusals.
+    3. Preserve bounded large pages and complete epoch inventories.
+    """
+    # 1. Reach queries omit imports; full graphs retain their exact presence and values.
     old = parse_json(
         """[{"scope":"a","absent":["missing"],"read":[{"path":"a.incn","digest":"abcd"}]},
       {"scope":"b","absent":[],"read":[],"imports":[]},
@@ -36,8 +52,106 @@ pub def test_source_graph_and_import_projections() -> Result[None, str]:
             assert JsonValue.array(restored).equals(imports)
         None => return Err("Rust imports were absent under their retained identity")
     assert decode_imports(encoded, "identity").is_err()
+    # 2. Only unreadable state is absent; readable invalid content still refuses.
+    prove_project_memo_admission(encoded, row)?
+    prove_native_receipt_admission()?
+    prove_dependency_scan_admission()?
+    # 3. A stored inventory remains complete across its bounded pages.
     prove_large_scope()?
     return prove_epoch_inventory()
+
+
+def prove_project_memo_admission(scopes: bytes, imports: bytes) -> Result[None, str]:
+    """The public project-reach reader misses truncated and wrong-kind memos and reuses a current replacement."""
+    temporary = scratch_directory()?
+    source = temporary.path().joinpath("main.incn")
+    write(source, "def main() -> None:\n    pass\n")?
+    graph = graph_location(temporary.path().0, "debug", "linked-program", source.0)
+    make_directory(graph.parent())?
+    io_result(graph.write_bytes(scopes))?
+    assert recorded_linked_reach(temporary.path(), source, "debug").is_some()
+    for damaged in [scopes[:12], imports]:
+        io_result(graph.write_bytes(damaged))?
+        assert recorded_linked_reach(temporary.path(), source, "debug").is_none()
+        io_result(graph.write_bytes(scopes))?
+        assert recorded_linked_reach(temporary.path(), source, "debug").is_some()
+    return Ok(None)
+
+
+def prove_native_receipt_admission() -> Result[None, str]:
+    """
+    1. Unreadable native memos and unknown schemas supply no previous bindings.
+    2. Current memos decode their fields before reuse; worker replies remain strict.
+    3. Caller-integrity and duplicate-binding refusals survive memo admission.
+    """
+    temporary = scratch_directory()?
+    path = temporary.path().joinpath("units.receipt")
+    # 1. Neither a different record kind nor retired text gives this build its previous libraries.
+    assert len(read_receipt(path)?) == 0
+    for damaged in [b"{", b"\xff", encode_imports("other record", [])?]:
+        io_result(path.write_bytes(damaged))?
+        assert len(read_receipt(path)?) == 0
+    write(path, json_text(JsonValue.object({"schema": JsonValue.string("retired")}))?)?
+    assert len(read_receipt(path)?) == 0
+    artifact = temporary.path().joinpath("library.rlib")
+    write(artifact, "native artifact")?
+    unit = BuiltUnit(crate_name="library", artifact=artifact.0, directory=temporary.path().0)
+    # 2. A field that cannot be decoded is a memo miss, while the worker reply is still refused.
+    current = receipt_document({"library": unit}, false)
+    broken = JsonValue.object({
+        "schema": json_result(current.require("schema"))?,
+        "units": JsonValue.array([JsonValue.string("unreadable unit")]),
+    })
+    write(path, json_text(broken)?)?
+    assert len(read_receipt(path)?) == 0
+    assert receipt_units(broken, path, false).is_err(), "a malformed worker reply was treated as absent"
+    write(path, json_text(current)?)?
+    count_work(path.0)
+    assert len(read_receipt(path)?) == 1
+    assert finish_counting().reads == 1, "one memo admission read its record more than once"
+    unknown = CallerArtifact(
+        artifact=artifact.0, payload="unknown", receipt=JsonValue.object({"schema": JsonValue.string("unknown")}),
+    )
+    retired = BuiltUnit(
+        crate_name="library", artifact=artifact.0, directory=artifact.parent().0, caller=Some(unknown),
+    )
+    unreadable = receipt_document({"library": retired}, false)
+    write(path, json_text(unreadable)?)?
+    assert len(read_receipt(path)?) == 0
+    assert receipt_units(unreadable, path, false).is_err(), "an unknown worker caller form was treated as absent"
+    # 3. Readable content cannot change the caller artifact or bind a library twice.
+    write(path, json_text(receipt_document({"first": unit, "second": unit}, false))?)?
+    assert read_receipt(path).is_err(), "a decoded ambiguous native binding was treated as absent"
+    return prove_caller_digest_refusal(path, artifact)
+
+
+def prove_caller_digest_refusal(path: Path, artifact: Path) -> Result[None, str]:
+    """Change only the promised digest of a real authenticated carrier and require the existing content refusal."""
+    admitted = standard_caller(true, build_host(), "debug")?.artifact
+    wrong = CallerArtifact(artifact=admitted.artifact, payload=admitted.payload + "changed", receipt=admitted.receipt)
+    unit = BuiltUnit(
+        crate_name="library", artifact=artifact.0, directory=artifact.parent().0, caller=Some(wrong),
+    )
+    write(path, json_text(receipt_document({"library": unit}, false))?)?
+    match read_receipt(path):
+        Ok(_) => return Err("a decoded caller digest mismatch was treated as absent")
+        Err(reason) => assert "caller receipt differs" in reason, reason
+    return Ok(None)
+
+
+def prove_dependency_scan_admission() -> Result[None, str]:
+    """Unreadable retained dep-info requests a fresh scan, while current source validation remains separate."""
+    temporary = scratch_directory()?
+    setup = fixture(temporary.path())?
+    directory = setup.root.joinpath("native")
+    dependencies = directory.joinpath("library.d")
+    make_directory(directory)?
+    for unreadable in [b"unfinished dependency rule", b"\xff", encode_imports("other record", [])?]:
+        io_result(dependencies.write_bytes(unreadable))?
+        key = library_key(setup.root, directory, dependencies, [], {}, [], setup.toolchain, compiler="compiler")?
+        assert key.digest == "" and "no current dependency scan" in key.refusal
+        assert not recorded_rust_source_removed(setup.root, dependencies, [])?
+    return Ok(None)
 
 
 def prove_large_scope() -> Result[None, str]:
@@ -78,7 +192,10 @@ def prove_epoch_inventory() -> Result[None, str]:
     encoded = encode_epoch(epoch)?
     header = frame_end(encoded, frame_end(encoded, 0)?)?
     assert header < len(encoded) and frame_end(encoded, header)? == len(encoded)
-    assert read_epoch(encoded)? == epoch
-    assert encode_epoch(read_epoch(encoded)?)? == encoded
+    restored = match read_epoch(encoded)?:
+        Some(found) => found
+        None => return Err("current graph capture was absent")
+    assert restored == epoch
+    assert encode_epoch(restored)? == encoded
     assert read_epoch(encoded[:header]).is_err()
     return Ok(None)

@@ -82,7 +82,7 @@ def missing_project_selections(current: Snapshot) -> Result[dict[str, str], str]
 
 
 def missing_capture_owner(selected: Snapshot, mut exists: dict[str, bool]) -> Result[bool, str]:
-    """Use exact capture heads for existing views, leaving a selection unclassified when its owner is unknown."""
+    """Use current capture heads for existing views; absent or obsolete evidence cannot classify an owner as gone."""
     heads = store_result(keys_with_prefix(selected, CAPTURE_HEAD_PREFIX))?
     if len(heads) == 0:
         return Ok(false)
@@ -90,9 +90,14 @@ def missing_capture_owner(selected: Snapshot, mut exists: dict[str, bool]) -> Re
         encoded = match store_result(get(selected, head))?:
             Some(data) => data
             None => return Ok(false)
-        revision, _ = read_head(encoded)?
-        epoch = match store_result(get(selected, EPOCH_PREFIX + revision))?:
-            Some(data) => read_epoch(data)?
+        revision, _ = match read_head(encoded)?:
+            Some(found) => found
+            None => return Ok(false)
+        encoded_epoch = match store_result(get(selected, EPOCH_PREFIX + revision))?:
+            Some(data) => data
+            None => return Ok(false)
+        epoch = match read_epoch(encoded_epoch)?:
+            Some(found) => found
             None => return Ok(false)
         owner = capture_owner(epoch)
         if owner == "" or owner_exists(owner, exists)?:

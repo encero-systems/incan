@@ -1,6 +1,7 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
 from rust::std::mem import take
+from rust::std::str import from_utf8
 from rust_macro_inputs import macro_artifacts, macro_source_reach
 pub from rust_macro_inputs import extern_paths
 from macro_policy import MacroMode
@@ -9,6 +10,7 @@ from std.fs import Path
 from pub::incan_platform.path_places import is_absolute_path, joined_place
 pub from pub::incan_platform.native_source_evidence import dependency_inputs
 from files import read, write
+from build_state import read_build_state
 from observation import Ledger, PassReads, file_metadata, load_ledger, note_variable, observe, skipped_directory
 from toolchain import Toolchain
 from unit_freshness import Key, compiler_fingerprint, fingerprint
@@ -94,10 +96,10 @@ def observed_library_key(
     3. Bind them to the compiler, arguments and package environment, spelling the project's own paths from it.
     """
     # 1. Read the files and environment keys rustc recorded, in whichever checkout it compiled.
-    if not dependencies.is_file():
-        return Err(f"{STALE_SCAN}: none is recorded")
-    text = read(dependencies)?
-    paths, variables = dependency_inputs(text)?
+    inventory = match retained_dependencies(dependencies)?:
+        Some(found) => found
+        None => return Err(f"{STALE_SCAN}: none is readable")
+    paths, variables = inventory
     selected = source_paths(project, dependencies, arguments, paths)?
     require_declared_reads(project, selected, reader, published)?
     if source_root != "":
@@ -305,9 +307,10 @@ def removed_input(paths: list[str]) -> Result[Option[str], str]:
 
 pub def recorded_rust_source_removed(project: Path, dependencies: Path, arguments: list[str]) -> Result[bool, str]:
     """Distinguish a missing source named by a retained dependency scan from a library with no scan."""
-    if not dependencies.is_file():
-        return Ok(false)
-    paths, _ = dependency_inputs(read(dependencies)?)?
+    inventory = match retained_dependencies(dependencies)?:
+        Some(found) => found
+        None => return Ok(false)
+    paths, _ = inventory
     match source_paths(project, dependencies, arguments, paths):
         Ok(selected) => return Ok(removed_input(selected)? is not None)
         Err(_) => return Ok(false)
@@ -431,16 +434,21 @@ pub def compilation_observations(
 
 def retained_dependency_sources(dependencies: Path) -> Option[list[str]]:
     """Offer prior dep-info for early observation. The final freshness check still requires every reported input."""
-    if not dependencies.is_file():
-        return None
-    match dependencies.read_text("utf-8", "strict"):
-        Err(_) => return None
-        Ok(text) =>
-            match dependency_inputs(text):
-                Err(_) => return None
-                Ok(inputs) =>
-                    sources, _ = inputs
-                    return Some(sources)
+    if let Some(inventory) = retained_dependencies(dependencies).unwrap_or(None):
+        sources, _ = inventory
+        return Some(sources)
+    return None
+
+
+def retained_dependencies(path: Path) -> Result[Option[tuple[list[str], list[str]]], str]:
+    """Admit only a readable retained scan; the source and artifact checks follow this representation boundary."""
+    return read_build_state(path, decode_dependency_scan)
+
+
+def decode_dependency_scan(data: bytes) -> Result[tuple[list[str], list[str]], str]:
+    """Decode retained rustc text once without applying any source-authority or content validation."""
+    text = from_utf8(data).map_err((error) => str(error))?
+    return dependency_inputs(text)
 
 
 pub def inputs_unchanged(

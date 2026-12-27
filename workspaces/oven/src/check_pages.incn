@@ -25,6 +25,7 @@ from compiler_body_keys import IDENTITY_PROFILE
 from compiler_body_values import encode_body_inventory, select_checking_pairs
 from compiler_graph_records import family_listing, owner_evaluations
 from files import discard_file, read_bytes
+from build_state import decoded_build_state
 from observation import trace
 from publication import place, publish_binary
 from record_pages import PageLane, encode_pages, read_page_envelope, write_paged_record, read_page_lanes
@@ -176,9 +177,9 @@ def refresh_pages(
 
 def recorded_selection(directory: Path) -> KeptPages:
     """The selection recorded beside `directory`; an absent or unreadable record selects every page again."""
-    match read_selection(directory):
-        Ok(state) => return state
-        Err(_) => return KeptPages(source="")
+    match decoded_build_state(read_selection(directory)):
+        Some(state) => return state
+        None => return KeptPages(source="")
 
 
 def read_selection(directory: Path) -> Result[KeptPages, str]:
