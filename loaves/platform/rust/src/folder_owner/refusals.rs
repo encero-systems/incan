@@ -1,7 +1,9 @@
 //! The refusals of the folder rule: each names the folder, the cause and a remedy that works where the command meets
-//! it. A `chmod` is offered only for a folder of the running user on a volume that keeps Unix modes; "without sudo"
-//! only to a process that `sudo` started.
+//! it. A `chmod` is offered only for a folder of the running user on a volume that keeps Unix modes, with the folder
+//! quoted where a shell would split or read its path; "without sudo" only to a process that `sudo` started.
 
+#[cfg(not(windows))]
+use std::borrow::Cow;
 use std::io;
 
 use super::{ADMINISTRATORS, ROOT};
@@ -46,8 +48,19 @@ fn repair(folder: &str, others: &[String]) -> String {
         } else {
             super::unix_changes::cleared_bits(others)
         };
-        format!("run `chmod {bits} {folder}`, or ")
+        format!("run `chmod {bits} {}`, or ", shell_word(folder))
     }
+}
+
+/// `path` as one word of a POSIX shell command: as it is where every character is one the shell reads as itself, and
+/// otherwise in single quotes, each quote in it written as `'\''`.
+#[cfg(not(windows))]
+fn shell_word(path: &str) -> Cow<'_, str> {
+    let plain = |character: char| character.is_ascii_alphanumeric() || "/._-+,:=@%".contains(character);
+    if !path.is_empty() && path.chars().all(plain) {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(format!("'{}'", path.replace('\'', r"'\''")))
 }
 
 /// The others a folder lets change it, in words: the other members of its group and `others` on Unix, the accounts
@@ -102,9 +115,10 @@ pub(super) fn own_open_holder(holder: &str, folder: &str, role: &str, others: &[
     let name = role_name(role);
     format!(
         "the folder {holder}, which holds this {name} {folder}, can be changed by {}, who could replace the {name}; \
-         run `chmod {} {holder}`, or set {} to a {} in a folder only you can change",
+         run `chmod {} {}`, or set {} to a {} in a folder only you can change",
         who(others),
         super::unix_changes::cleared_bits(others),
+        shell_word(holder),
         role_variable(role),
         role_selected(role)
     )
@@ -122,7 +136,7 @@ pub(super) fn unreadable_group(
 ) -> String {
     let (subject, changed, place) = subject(holder, folder, role);
     let chmod = if fixable {
-        format!("run `chmod g-w {changed}`, or ")
+        format!("run `chmod g-w {}`, or ", shell_word(changed))
     } else {
         String::new()
     };
@@ -144,9 +158,12 @@ pub(super) fn listed_access(holder: Option<&str>, folder: &str, role: &str, fixa
     let remedy = if !fixable {
         String::new()
     } else if cfg!(target_os = "macos") {
-        format!("run `chmod -N {changed}` to remove the list, or ")
+        format!("run `chmod -N {}` to remove the list, or ", shell_word(changed))
     } else {
-        format!("run `setfacl -b {changed}` to remove the entries beyond its mode, or ")
+        format!(
+            "run `setfacl -b {}` to remove the entries beyond its mode, or ",
+            shell_word(changed)
+        )
     };
     format!(
         "{subject} has an access list that gives other accounts rights to it, so it is not only yours; {remedy}set {} \

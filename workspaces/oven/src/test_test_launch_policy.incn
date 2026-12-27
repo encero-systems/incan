@@ -175,7 +175,7 @@ pub def test_a_contained_test_declaring_no_file_or_environment_access_gets_no_te
         )
         marker, private = test_case.group_stop(scratch, position)?
         assert private is None, "a test that declares no file or environment access was given a private directory"
-        assert marker.0 == scratch.joinpath(f"{position}.stop").0, f"its stop marker is at {marker.0}"
+        assert marker is None, "a group with no private directory was given a stop marker"
         assert not scratch.joinpath(f"{position}.tmp").exists(), "its private directory was made"
         mut command = Command.new("/bin/sh")
         for name in ["TMPDIR", "TEMP", "TMP"]:

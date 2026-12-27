@@ -19,11 +19,24 @@ const EXECUTE: u64 = 1 << 0;
 const READ_FILE: u64 = 1 << 2;
 const READ_DIR: u64 = 1 << 3;
 const READ: u64 = READ_FILE | READ_DIR;
+// A granted file may be written and truncated; the rights to create or remove entries apply to folders alone.
+const CHANGE_FILE: u64 = (1 << 1) | (1 << 14);
 // Scratch may be populated, renamed and cleaned. Device nodes, FIFOs and sockets stay outside the write grant.
-const WRITE: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14);
+const WRITE: u64 = CHANGE_FILE | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13);
 // Landlock ABI 3 added truncation; older hosts cannot enforce the output boundary.
 const FILE_RIGHTS: u64 = (1 << 15) - 1;
+// Landlock ABI 6 scopes abstract Unix sockets and signals to the domain and the domains nested in it.
+const SCOPED: u64 = (1 << 0) | (1 << 1);
+const SCOPED_ABI: libc::c_long = 6;
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
+/// The kernel's `landlock_ruleset_attr`. A kernel older than ABI 6 is handed only its leading file rights.
+#[repr(C)]
+struct RulesetAttributes {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
 
 #[repr(C, packed)]
 struct PathBeneath {
@@ -56,7 +69,7 @@ fn configure(command: &mut Command, grant: &Grant, report_denials: bool) -> io::
     let audit = (report_denials && abi >= 7).then(Audit::listen).and_then(Result::ok);
     // LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON enables denial records after exec on ABI 7 and later.
     let flags = if audit.is_some() { 1u32 << 1 } else { 0 };
-    let filter = filter(true)?;
+    let filter = filter(true, abi >= SCOPED_ABI)?;
     let pipe = grant.child_pipe();
     // SAFETY: owned rules and instructions were prepared in the parent and outlive the child callback, which runs
     // `restrict` in the forked child before exec, as its contract requires. It uses raw syscalls with live arguments
@@ -69,11 +82,11 @@ fn configure(command: &mut Command, grant: &Grant, report_denials: bool) -> io::
 
 /// Prepare the same irreversible restrictions with the program's independent read, write and process rights.
 pub(super) fn prepare_program(command: &mut Command, program: &Path, grant: &Grant, may_spawn: bool) -> io::Result<()> {
-    let (rules, _) = ruleset(grant, false)
+    let (rules, abi) = ruleset(grant, false)
         .map_err(|error| io::Error::new(error.kind(), format!("governed program Landlock: {error}")))?;
     admit_program_startup(&rules, program, grant, may_spawn)
         .map_err(|error| io::Error::new(error.kind(), format!("governed program loader: {error}")))?;
-    let filter = filter(may_spawn)?;
+    let filter = filter(may_spawn, abi >= SCOPED_ABI)?;
     // SAFETY: the callback owns the prepared kernel rules and runs `restrict` in the forked child before exec, the
     // same post-fork setup as the compiler.
     unsafe {
@@ -139,7 +152,13 @@ fn admit_trusted_startup_file(rules: &OwnedFd, path: &Path, access: u64) -> io::
     add_path(rules, &physical, access)
 }
 
-/// Require a kernel with the file operations needed by the complete write boundary.
+/// Require a kernel with the file operations needed by the complete write boundary, then add the grant's rules. An
+/// executable grant carries the right to read the file as well as to run it: `execve` opens its file for reading, so
+/// Landlock refuses to start a program it may execute but not read. A write grant that names a
+/// file carries only the rights a file can hold, which Landlock requires of a rule on a file.
+///
+/// From ABI 6 the ruleset also scopes signals and abstract Unix sockets to the domain, which `filter` relies on to
+/// leave the signal calls open; the returned ABI tells it whether the kernel did.
 fn ruleset(grant: &Grant, compiler: bool) -> io::Result<(OwnedFd, libc::c_long)> {
     // SAFETY: the query takes no user memory. Creating the ruleset reads just the initial u64 ABI field.
     let abi = checked(unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0usize, 0usize, 1u32) })?;
@@ -149,11 +168,17 @@ fn ruleset(grant: &Grant, compiler: bool) -> io::Result<(OwnedFd, libc::c_long)>
             "Landlock ABI 3 or newer is required",
         ));
     }
+    let size = if abi >= SCOPED_ABI {
+        size_of::<RulesetAttributes>()
+    } else {
+        size_of::<u64>()
+    };
+    // SAFETY: the kernel reads `size` bytes of the static attributes, which hold at least that many.
     let raw = checked(unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
-            &raw const FILE_RIGHTS_VALUE,
-            size_of::<u64>(),
+            &raw const RULESET_ATTRIBUTES,
+            size,
             0u32,
         )
     })?;
@@ -166,23 +191,27 @@ fn ruleset(grant: &Grant, compiler: bool) -> io::Result<(OwnedFd, libc::c_long)>
         add_path(&fd, path, if path.is_dir() { READ } else { READ_FILE })?;
     }
     for path in &grant.write {
-        let access = if compiler {
-            READ | WRITE
-        } else if path.is_dir() {
-            WRITE
-        } else {
-            // The grant names the file, so rights to create or remove directory entries are out of scope.
-            (1 << 1) | (1 << 14)
+        let access = match (compiler, path.is_dir()) {
+            (true, true) => READ | WRITE,
+            (true, false) => READ_FILE | CHANGE_FILE,
+            (false, true) => WRITE,
+            (false, false) => CHANGE_FILE,
         };
         add_path(&fd, path, access)?;
     }
     for path in &grant.execute {
-        add_path(&fd, path, if compiler { READ_FILE | EXECUTE } else { EXECUTE })?;
+        add_path(&fd, path, READ_FILE | EXECUTE)?;
     }
     Ok((fd, abi))
 }
 
-static FILE_RIGHTS_VALUE: u64 = FILE_RIGHTS;
+/// What every ruleset handles: the file rights, no network rights, which the system call filter refuses whole, and
+/// from ABI 6 the scopes.
+static RULESET_ATTRIBUTES: RulesetAttributes = RulesetAttributes {
+    handled_access_fs: FILE_RIGHTS,
+    handled_access_net: 0,
+    scoped: SCOPED,
+};
 
 /// Add one rule using an O_PATH handle to the exact filesystem object.
 fn add_path(rules: &OwnedFd, path: &Path, access: u64) -> io::Result<()> {
@@ -273,8 +302,14 @@ fn audit_architecture() -> io::Result<u32> {
     ))
 }
 
-/// Refuse network, local IPC and cross-process descriptor acquisition. Only the native syscall ABI is admitted.
-fn filter(may_spawn: bool) -> io::Result<Vec<libc::sock_filter>> {
+/// Refuse network, local IPC, cross-process descriptor acquisition, the user's kernel keyrings, which no path names,
+/// and typing into a terminal. Only the native syscall ABI is admitted.
+///
+/// Where Landlock scopes signals to the domain (`signals_scoped`), the signal calls stay open, so a process can still
+/// abort itself and end what it started, and Landlock refuses a signal to anything outside. An older kernel refuses
+/// every signal call here instead, which ends an abort by `SIGSEGV`. A terminal request is matched on its low 32 bits,
+/// the command the kernel reads.
+fn filter(may_spawn: bool, signals_scoped: bool) -> io::Result<Vec<libc::sock_filter>> {
     const LOAD: u16 = 0x20;
     const EQUAL: u16 = 0x15;
     const AT_LEAST: u16 = 0x35;
@@ -323,16 +358,36 @@ fn filter(may_spawn: bool) -> io::Result<Vec<libc::sock_filter>> {
         libc::SYS_msgctl,
         libc::SYS_mq_open,
         libc::SYS_mq_unlink,
-        libc::SYS_kill,
-        libc::SYS_tkill,
-        libc::SYS_tgkill,
-        libc::SYS_pidfd_send_signal,
-        libc::SYS_rt_sigqueueinfo,
-        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_keyctl,
     ] {
         rules.push(instruction(EQUAL, 0, 1, call.try_into().map_err(io::Error::other)?));
         rules.push(instruction(RETURN, 0, 0, DENY));
     }
+    if !signals_scoped {
+        for call in [
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+        ] {
+            rules.push(instruction(EQUAL, 0, 1, call.try_into().map_err(io::Error::other)?));
+            rules.push(instruction(RETURN, 0, 0, DENY));
+        }
+    }
+    // An ioctl returns here, so the accumulator still holds the call number for every rule that follows.
+    let request = |command: libc::Ioctl| u32::try_from(command).map_err(io::Error::other);
+    rules.extend([
+        instruction(EQUAL, 0, 5, libc::SYS_ioctl.try_into().map_err(io::Error::other)?),
+        instruction(LOAD, 0, 0, 24), // The low half of the second argument: the request.
+        instruction(EQUAL, 2, 0, request(libc::TIOCSTI)?),
+        instruction(EQUAL, 1, 0, request(libc::TIOCLINUX)?),
+        instruction(RETURN, 0, 0, ALLOW),
+        instruction(RETURN, 0, 0, DENY),
+    ]);
     if !may_spawn {
         // clone3's flags reside in caller memory. Returning ENOSYS makes libc use clone for threads.
         rules.push(instruction(

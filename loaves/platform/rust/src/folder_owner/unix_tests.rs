@@ -39,6 +39,48 @@ fn shared_group() -> Result<Option<(u32, String)>, Box<dyn std::error::Error>> {
     Ok(None)
 }
 
+/// Whether login gives an account besides `running` and root the group `gid`, over the accounts `getent passwd` lists
+/// and the groups `getgrouplist` gives each: the membership the folder rule must agree with. The accounts are listed by
+/// another process, since a walk here would share this process's one account cursor with the rule's own walk.
+#[cfg(target_os = "linux")]
+fn login_puts_another_in(gid: u32, running: u32) -> Result<bool, Box<dyn std::error::Error>> {
+    let listed = std::process::Command::new("getent").arg("passwd").output()?;
+    if !listed.status.success() {
+        return Err("getent passwd failed".into());
+    }
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        let (Some(name), Some(uid), Some(primary)) = (fields.first(), fields.get(2), fields.get(3)) else {
+            continue;
+        };
+        let (uid, primary): (u32, u32) = (uid.parse()?, primary.parse()?);
+        if uid != running && uid != 0 && (primary == gid || login_groups(name, primary)?.contains(&gid)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The groups login gives the account `name` whose primary group is `primary`, as `getgrouplist` reads them.
+#[cfg(target_os = "linux")]
+fn login_groups(name: &str, primary: u32) -> Result<Vec<libc::gid_t>, Box<dyn std::error::Error>> {
+    let named = std::ffi::CString::new(name)?;
+    let mut groups: Vec<libc::gid_t> = vec![0; 64];
+    while groups.len() <= 1 << 20 {
+        let mut count = libc::c_int::try_from(groups.len())?;
+        // SAFETY: `named` is a terminated string and `groups` holds `count` writable entries.
+        let found = unsafe { libc::getgrouplist(named.as_ptr(), primary, groups.as_mut_ptr(), &mut count) };
+        let needed = usize::try_from(count)?;
+        if found >= 0 {
+            groups.truncate(needed);
+            return Ok(groups);
+        }
+        // Too few entries: `count` is how many the account has.
+        groups.resize(needed.max(groups.len() * 2), 0);
+    }
+    Err(format!("{name} has more groups than this test reads").into())
+}
+
 /// Give `path` the group `gid`, which this process belongs to.
 fn set_group(path: &Path, gid: u32) -> TestResult {
     std::os::unix::fs::chown(path, None, Some(gid))?;
@@ -90,7 +132,8 @@ fn a_holder_a_shared_group_can_change_is_refused() -> TestResult {
 }
 
 /// A folder that others may change and that is not sticky is refused as a holder, naming `chmod` for a folder of this
-/// user; a sticky one passes, as `/tmp` does.
+/// user; a sticky one passes, as `/tmp` does. The same holds for a folder that holds a link on the way to a home that
+/// lies elsewhere: others could point the link at a folder of theirs after the check.
 #[test]
 fn a_holder_others_can_change_is_refused_unless_sticky() -> TestResult {
     in_fresh("open-holder", |root, _| {
@@ -98,6 +141,11 @@ fn a_holder_others_can_change_is_refused_unless_sticky() -> TestResult {
         std::fs::create_dir(&holder)?;
         let folder = holder.join("home");
         let named = text(&folder)?;
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere)?;
+        std::os::unix::fs::symlink(&elsewhere, holder.join("linked"))?;
+        std::os::unix::fs::symlink(root, holder.join("via"))?;
+        let linked = [holder.join("linked"), holder.join("via").join("elsewhere")];
         set_mode(&holder, 0o777)?;
         let refused = make_own_folder(named, "home")
             .err()
@@ -109,22 +157,41 @@ fn a_holder_others_can_change_is_refused_unless_sticky() -> TestResult {
         assert_eq!(refused, own_open_holder(text(&resolved)?, named, "home", &others));
         assert!(!folder.exists(), "a home was created in a folder others can change");
         assert!(require_own_folder(named, "home").is_err());
+        for link in &linked {
+            let path = text(link)?;
+            let expected = Err(own_open_holder(text(&resolved)?, path, "home", &others));
+            assert_eq!(require_own_folder(path, "home"), expected, "{path}");
+            assert!(make_own_folder(&format!("{path}/bakery"), "bakery").is_err(), "{path}");
+        }
+        assert!(
+            !elsewhere.join("bakery").exists(),
+            "a bakery was created through a link others can replace"
+        );
         set_mode(&holder, 0o1777)?;
         make_own_folder(named, "home")?;
         require_own_folder(named, "home")?;
+        for link in &linked {
+            require_own_folder(text(link)?, "home")?;
+        }
         set_mode(&holder, 0o755)?;
         Ok(())
     })
 }
 
 /// A home, bakery or store that others, or a shared group, can write is refused with the `chmod` that ends it; one its
-/// group can write passes where no other account is found in the group and that answer can be trusted. A folder of no
-/// such role is not judged by its mode here.
+/// group can write passes where no other account is found in the group and that answer can be trusted. On Linux that
+/// answer agrees with the groups login gives every other account, also one that a second entry of the group database
+/// with the same number lists. A folder of no such role is not judged by its mode here.
 #[test]
 fn a_folder_others_can_write_is_refused() -> TestResult {
     in_fresh("writable-folder", |root, path| {
         let running = own_owner()?;
         let private = others_in_group(group_of(root)?, running.parse()?)?.1 == GroupReach::Alone;
+        #[cfg(target_os = "linux")]
+        assert!(
+            !private || !login_puts_another_in(group_of(root)?, running.parse()?)?,
+            "a group that login gives another account was taken for this user's alone"
+        );
         for bits in [0o775, 0o757, 0o777] {
             set_mode(root, bits)?;
             let others = others_who_may_change(&entry_status(path)?, &running).map_err(|group| group.error)?;

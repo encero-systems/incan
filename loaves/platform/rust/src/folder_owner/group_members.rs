@@ -4,9 +4,13 @@
 //! An account belongs to a group three ways: the group lists it as a member, the group is the account's primary group,
 //! or, on macOS, the directory counts it in through a nested or computed group (`everyone`, `localaccounts`), which
 //! only the directory's own membership check knows. The first is read with `getgrgid_r` and `getpwnam_r`, the second
-//! by walking every account with `getpwent`, the third with `mbr_check_membership` for each account walked. A
-//! directory that does not list its accounts (a network directory set not to enumerate) is told apart by the walk not
-//! meeting the user it is asked for; then the answer cannot be read, and the caller refuses.
+//! by walking every account with `getpwent`, the third with `mbr_check_membership` for each account walked. Elsewhere
+//! than on macOS the walk also reads every entry of the group database with `getgrent`: login gives an account the
+//! group of each entry that lists it, and a second entry with the same number, which `getgrgid_r` never returns, may
+//! list accounts the first does not. A directory that does not list its accounts (a network directory set not to
+//! enumerate) is told apart by the walk not meeting the user it is asked for, where the directory names that user; then
+//! the answer cannot be read, and the caller refuses. A user the directory does not name, as a container started with a
+//! bare user number runs, is never met, and on a host whose sources are all local the walk is whole without it.
 //!
 //! A walk that meets the user can still leave accounts out: a directory service may list some accounts and answer
 //! lookups of others (SSSD does by default), and an account it leaves out may have the group as its primary group. So
@@ -26,7 +30,7 @@ use std::sync::Mutex;
 
 use super::account_sources::sources_are_local;
 
-/// The walk over the account directory reads one shared cursor of the process; one walk at a time.
+/// The walks over the account and group lists read cursors the whole process shares; one walk at a time.
 static ACCOUNT_WALK: Mutex<()> = Mutex::new(());
 /// The answers this process read: the group, the user it was asked for, the group's name, and who else it may hold.
 static KNOWN: Mutex<Vec<(u32, u32, String, GroupReach)>> = Mutex::new(Vec::new());
@@ -66,15 +70,15 @@ fn read_group(gid: u32, running: u32) -> io::Result<(String, GroupReach)> {
         lists_others(&listed, running)?,
         || Ok(is_private_group(&name, gid, primary_group(running)?.as_ref())),
         sources_are_local,
-        || accounts_in(gid, running),
+        || Ok(accounts_in(gid, running)? || lists_others(&members_by_number(gid)?, running)?),
     )?;
     Ok((name, reach))
 }
 
 /// Who a group may hold, from whether its member list names another account, whether it is the user's `private`
-/// group, whether the host's account sources are all `local`, and the `walk` of the account list, each asked only
-/// when the answers before it leave the question open. The walk is trusted only on a host whose sources are all local
-/// or for the user's private group.
+/// group, whether the host's account sources are all `local`, and the `walk` of the account and group lists, each
+/// asked only when the answers before it leave the question open. The walk is trusted only on a host whose sources are
+/// all local or for the user's private group.
 fn judged(
     lists_others: bool,
     private: impl FnOnce() -> io::Result<bool>,
@@ -130,24 +134,88 @@ fn group_entry(gid: u32) -> io::Result<(String, Vec<String>)> {
                 format!("the group {gid} is not in the account directory"),
             ));
         }
-        // SAFETY: a found entry's name is a terminated string in `buffer`, which lives to the end of this scope.
-        let name = unsafe { text(entry.gr_name) };
-        let mut listed = Vec::new();
-        let mut member = entry.gr_mem;
-        // `gr_mem` is a null-terminated array of terminated strings in `buffer`. macOS places it at any byte, so each
-        // pointer is read without assuming its alignment.
-        while !member.is_null() {
-            // SAFETY: `member` points into the array, at most at its terminating null.
-            let name = unsafe { member.read_unaligned() };
-            if name.is_null() {
-                break;
-            }
-            // SAFETY: a listed name is a terminated string in `buffer`.
-            listed.push(unsafe { text(name) });
-            // SAFETY: the array goes on to its terminating null.
-            member = unsafe { member.add(1) };
+        // SAFETY: a found entry's name and member list are terminated strings and a terminated array in `buffer`,
+        // which lives to the end of this scope.
+        return Ok(unsafe { (text(entry.gr_name), listed_names(entry.gr_mem)) });
+    }
+}
+
+/// The names a group entry's member list `member` holds.
+///
+/// # Safety
+///
+/// `member` is null or a null-terminated array of terminated strings, as a found entry's `gr_mem` is.
+unsafe fn listed_names(mut member: *mut *mut c_char) -> Vec<String> {
+    let mut listed = Vec::new();
+    // macOS places the array at any byte, so each pointer is read without assuming its alignment.
+    while !member.is_null() {
+        // SAFETY: `member` points into the array, at most at its terminating null.
+        let name = unsafe { member.read_unaligned() };
+        if name.is_null() {
+            break;
         }
-        return Ok((name, listed));
+        // SAFETY: a listed name is a terminated string.
+        listed.push(unsafe { text(name) });
+        // SAFETY: the array goes on to its terminating null.
+        member = unsafe { member.add(1) };
+    }
+    listed
+}
+
+/// The members that every entry of the group database numbered `gid` lists, among the entries the directory lists:
+/// login gives an account the group of each entry that lists it, also of a second entry with the number of the first.
+/// A list that ends in an error cannot be read. On macOS the directory's own membership check counts these already.
+#[cfg(not(target_os = "macos"))]
+fn members_by_number(gid: u32) -> io::Result<Vec<String>> {
+    let _walk = ACCOUNT_WALK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: the cursor is this process's own, held under the lock for the whole walk and closed below.
+    unsafe { libc::setgrent() };
+    let mut members = Vec::new();
+    let read = loop {
+        // SAFETY: the lock is held and the cursor open; a found entry is read before the next call.
+        match unsafe { next_entry(libc::getgrent) } {
+            None => break Ok(members),
+            Some(Err(error)) => break Err(error),
+            // SAFETY: a returned entry is a valid `group` until the next call on the cursor, and its member list is
+            // read before that call.
+            Some(Ok(entry)) => unsafe {
+                if (*entry).gr_gid == gid {
+                    members.extend(listed_names((*entry).gr_mem));
+                }
+            },
+        }
+    };
+    // SAFETY: closes the cursor this walk opened, also when the list ended in an error.
+    unsafe { libc::endgrent() };
+    read
+}
+
+/// [`members_by_number`] on macOS, where `mbr_check_membership` counts every entry's members for each account walked.
+#[cfg(target_os = "macos")]
+fn members_by_number(_gid: u32) -> io::Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+/// The next entry of a walk over one of the directory's shared cursors, read with `next` (`getpwent` or `getgrent`):
+/// none past the last entry, an error where the walk failed.
+///
+/// # Safety
+///
+/// The caller holds [`ACCOUNT_WALK`] with the cursor of `next` open, and reads the entry before the next call on it.
+unsafe fn next_entry<T>(next: unsafe extern "C" fn() -> *mut T) -> Option<io::Result<*mut T>> {
+    // `next` returns null both past the last entry and on an error; only `errno` tells them apart.
+    // SAFETY: this thread's own `errno`.
+    unsafe { *errno() = 0 };
+    // SAFETY: the caller's promise: no other walk moves the cursor.
+    let entry = unsafe { next() };
+    if !entry.is_null() {
+        return Some(Ok(entry));
+    }
+    let error = io::Error::last_os_error();
+    // The end leaves `errno` as it was, or sets `ENOENT` as glibc's sources do.
+    match error.raw_os_error() {
+        Some(0 | libc::ENOENT) => None,
+        _ => Some(Err(error)),
     }
 }
 
@@ -208,9 +276,13 @@ fn account_entry(
 }
 
 /// Whether an account other than `running` and root has `gid` as its primary group, or on macOS belongs to it as the
-/// directory counts membership, among the accounts the directory lists. An error when the walk never meets `running`:
-/// the directory does not list every account then, so an account it leaves out could belong to the group.
+/// directory counts membership, among the accounts the directory lists. An error when the walk never meets `running`
+/// though the directory names that account: the directory does not list every account then, so an account it leaves
+/// out could belong to the group. A process whose user the directory does not name at all, as a container started
+/// with a bare user number runs, is never met; the walk is reached for it only where every source is local, and so
+/// whole.
 fn accounts_in(gid: u32, running: u32) -> io::Result<bool> {
+    let named = primary_group(running)?.is_some();
     let _walk = ACCOUNT_WALK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     #[cfg(target_os = "macos")]
     let group = directory::group_uuid(gid)?;
@@ -221,39 +293,30 @@ fn accounts_in(gid: u32, running: u32) -> io::Result<bool> {
         if ended {
             return None;
         }
-        // `getpwent` returns null both past the last account and on an error; only `errno` tells them apart.
-        // SAFETY: this thread's own `errno`.
-        unsafe { *errno() = 0 };
-        // SAFETY: as above; the entry it returns is read before the next call replaces it.
-        let entry = unsafe { libc::getpwent() };
-        if entry.is_null() {
-            ended = true;
-            let error = io::Error::last_os_error();
-            // The end leaves `errno` as it was, or sets `ENOENT` as glibc's sources do.
-            return match error.raw_os_error() {
-                Some(0 | libc::ENOENT) => None,
-                _ => Some(Err(error)),
-            };
-        }
+        // SAFETY: the lock is held and the cursor open; a found entry is read below, before the next call.
+        let entry = unsafe { next_entry(libc::getpwent) };
+        ended = !matches!(entry, Some(Ok(_)));
         // SAFETY: a returned entry is a valid `passwd` until the next call on the cursor.
-        Some(Ok(unsafe { ((*entry).pw_uid, (*entry).pw_gid) }))
+        entry.map(|read| read.map(|entry| unsafe { ((*entry).pw_uid, (*entry).pw_gid) }))
     });
     #[cfg(target_os = "macos")]
-    let others = others_among(listed, gid, running, |uid| directory::is_member(uid, &group));
+    let others = others_among(listed, gid, running, named, |uid| directory::is_member(uid, &group));
     #[cfg(not(target_os = "macos"))]
-    let others = others_among(listed, gid, running, |_| Ok(false));
+    let others = others_among(listed, gid, running, named, |_| Ok(false));
     // SAFETY: closes the cursor this walk opened, also when a membership check failed.
     unsafe { libc::endpwent() };
     others
 }
 
 /// [`accounts_in`] over the `listed` accounts, each its user id and primary group or the error that ended the list,
-/// with `counted_in` telling whether the directory counts an account in the group otherwise. Each account is asked
-/// about once, also one listed twice, as macOS lists its local ones. A list that ends in an error cannot be read.
+/// with `counted_in` telling whether the directory counts an account in the group otherwise, and `named` whether the
+/// directory names `running`. Each account is asked about once, also one listed twice, as macOS lists its local ones.
+/// A list that ends in an error cannot be read.
 fn others_among(
     listed: impl Iterator<Item = io::Result<(u32, u32)>>,
     gid: u32,
     running: u32,
+    named: bool,
     mut counted_in: impl FnMut(u32) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut met_running = false;
@@ -271,7 +334,7 @@ fn others_among(
             return Ok(true);
         }
     }
-    if !met_running {
+    if named && !met_running {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "the account directory does not list its accounts, so who else belongs to the group cannot be read",
@@ -363,7 +426,7 @@ mod tests {
     /// there, and the walk is not made.
     #[test]
     fn a_walk_that_leaves_an_account_out_is_trusted_only_where_it_can_be() -> TestResult {
-        let walk = || others_among([Ok((1000, 100))].into_iter(), 100, 1000, |_| Ok(false));
+        let walk = || others_among([Ok((1000, 100))].into_iter(), 100, 1000, true, |_| Ok(false));
         assert!(!walk()?);
         let unwalked = || -> std::io::Result<bool> { Err(std::io::Error::other("the walk was made")) };
         let shared = judged(
@@ -388,14 +451,16 @@ mod tests {
     }
 
     /// The walk finds another account by its primary group or by the directory's count, asks about an account listed
-    /// twice once, passes over root, and cannot answer when it never meets the running account or its list ends in an
-    /// error.
+    /// twice once, passes over root, and cannot answer when it never meets a running account the directory names or its
+    /// list ends in an error. A running account the directory does not name, as a container's bare user number, is
+    /// never met, and the walk still answers.
     #[test]
     fn the_walk_finds_other_accounts_and_refuses_a_partial_list() -> TestResult {
         assert!(others_among(
             [Ok((1000, 100)), Ok((0, 100)), Ok((1001, 100))].into_iter(),
             100,
             1000,
+            true,
             |_| Ok(false)
         )?);
         let mut asked = Vec::new();
@@ -403,6 +468,7 @@ mod tests {
             [Ok((1001, 5)), Ok((1001, 5)), Ok((1000, 100))].into_iter(),
             100,
             1000,
+            true,
             |uid| {
                 asked.push(uid);
                 Ok(false)
@@ -414,14 +480,21 @@ mod tests {
             [Ok((1000, 100)), Ok((1002, 7))].into_iter(),
             100,
             1000,
+            true,
             |uid| Ok(uid == 1002)
         )?);
-        let partial = others_among([Ok((1001, 5))].into_iter(), 100, 1000, |_| Ok(false))
+        let partial = others_among([Ok((1001, 5))].into_iter(), 100, 1000, true, |_| Ok(false))
             .err()
             .ok_or("a walk that never met the running account was trusted")?;
         assert_eq!(partial.kind(), std::io::ErrorKind::Unsupported);
+        assert!(!others_among([Ok((1001, 5))].into_iter(), 100, 4242, false, |_| Ok(
+            false
+        ))?);
+        assert!(others_among([Ok((1001, 100))].into_iter(), 100, 4242, false, |_| Ok(
+            false
+        ))?);
         let failed = [Ok((1000, 100)), Err(std::io::Error::from_raw_os_error(libc::EIO))];
-        let broken = others_among(failed.into_iter(), 100, 1000, |_| Ok(false))
+        let broken = others_among(failed.into_iter(), 100, 1000, true, |_| Ok(false))
             .err()
             .ok_or("a walk that ended in an error was trusted")?;
         assert_eq!(broken.raw_os_error(), Some(libc::EIO));

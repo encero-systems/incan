@@ -6,14 +6,15 @@
 //! first command that writes into it creates it through [`make_own_folder`], so its user owns it, even on Windows where
 //! everything an elevated process creates belongs to the Administrators group.
 //!
-//! Whoever may replace a folder on the way to it could swap the whole home after the check, so the folders that hold
-//! it are judged too, as ssh judges the folders that hold a user's keys: each belongs to this user or to the system,
-//! and none lets others replace what it holds. On Unix a group counts among the others unless no account besides this
-//! user and root is found in it, and that answer is trusted only on a host whose account sources are all local or for
-//! the user's private group, the user's primary group named as the user is. So a folder made under a umask of 002 in a
-//! user's private group passes, and a folder a shared group such as `users` may change is refused on a host with a
-//! directory service. A folder whose group may change it and whose members cannot be read is refused. The caller
-//! remembers the identity a check returns and compares it at its next resolution.
+//! Whoever may replace a folder on the way to it could swap the whole home after the check, so the folders that hold it
+//! are judged too, as ssh judges the folders that hold a user's keys: each belongs to this user or to the system, and
+//! none lets others replace what it holds. On Unix the same holds for each folder that holds a link on the way to it.
+//! On Unix a group counts among the others unless no account besides this user and root is found in it, and that answer
+//! is trusted only on a host whose account sources are all local or for the user's private group, the user's primary
+//! group named as the user is. So a folder made under a umask of 002 in a user's private group passes, and a folder a
+//! shared group such as `users` may change is refused on a host with a directory service. A folder whose group may
+//! change it and whose members cannot be read is refused. The caller remembers the identity a check returns and
+//! compares it at its next resolution.
 //!
 //! The routine that creates a home also writes the file [`HOME_MARK`] into it, which says that the folder is a home.
 
@@ -75,10 +76,11 @@ pub fn require_own_folder(folder: &str, role: &str) -> Result<String, String> {
 ///
 /// A folder whose last component is a link is judged at its target, as a home linked onto another volume is an
 /// ordinary setup, and a refusal names the target. A link whose target is missing is refused: nothing creates a
-/// folder through it. A home, bakery or store that anyone but its owner may change is refused, as ssh refuses such a
-/// folder of its own; on Windows one the Administrators group owns passes unchanged where
-/// `left_by_administrators` allows it, and a drive's root is refused. A missing folder is judged by the folders
-/// that would hold it.
+/// folder through it. On Unix the folder that holds each link on the way to `folder`, the last component's included,
+/// must hold it as safely as the folders that hold the target, and a refusal of one names `folder` as given. A home,
+/// bakery or store that anyone but its owner may change is refused, as ssh refuses such a folder of its own; on
+/// Windows one the Administrators group owns passes unchanged where `left_by_administrators` allows it, and a drive's
+/// root is refused. A missing folder is judged by the folders that would hold it.
 pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, String> {
     let named = judged_name(folder);
     let resolved = match std::fs::canonicalize(folder) {
@@ -89,6 +91,7 @@ pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, Str
             }
             let (present, _) = deepest_existing(folder)?;
             trusted_holders(&present, folder, role, running)?;
+            trusted_link_holders(folder, role, running)?;
             return Ok(String::new());
         }
         Err(error) => return Err(format!("cannot resolve {folder}: {error}")),
@@ -101,6 +104,7 @@ pub fn own_folder(folder: &str, role: &str, running: &str) -> Result<String, Str
     if let Some(holder) = resolved.parent() {
         trusted_holders(holder, &named, role, running)?;
     }
+    trusted_link_holders(folder, role, running)?;
     Ok(identity)
 }
 
@@ -377,6 +381,69 @@ fn trusted_holder(holder: &Path, named: &str, role: &str, running: &str) -> Resu
     }
 }
 
+/// Judge, as [`trusted_holders`] does, every folder that holds a link on the way to `folder`, naming `folder` as given:
+/// whoever may replace what such a folder holds could point the link, and with it every later use of `folder`, at a
+/// folder of theirs after the check, though the folders that hold the target are safe. Elsewhere than on Unix nothing
+/// is judged here.
+fn trusted_link_holders(folder: &str, role: &str, running: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut holders = Vec::new();
+        let start = if Path::new(folder).is_absolute() {
+            PathBuf::from("/")
+        } else {
+            std::env::current_dir().map_err(|error| format!("cannot resolve {folder}: {error}"))?
+        };
+        follow_links(start, Path::new(folder), &mut holders, &mut 0)
+            .map_err(|error| format!("cannot resolve {folder}: {error}"))?;
+        for holder in holders {
+            trusted_holders(&holder, folder, role, running)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (folder, role, running);
+    Ok(())
+}
+
+/// The most links one resolution follows, as Linux's own path walk allows.
+#[cfg(unix)]
+const MOST_LINKS: u32 = 40;
+
+/// Walk `path` from the resolved folder `at` as the system resolves it, following every link, a link in a link's
+/// target included, and add the resolved folder that holds each link met to `holders`; `followed` counts the links
+/// across the whole walk. The result is where the walk leads; a part that does not exist is taken as written, since
+/// nothing below it is a link.
+#[cfg(unix)]
+fn follow_links(mut at: PathBuf, path: &Path, holders: &mut Vec<PathBuf>, followed: &mut u32) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    for part in path.components() {
+        match part {
+            Component::Prefix(_) | Component::RootDir => at = PathBuf::from(part.as_os_str()),
+            Component::CurDir => {}
+            // `at` holds no link, so its parent is the folder `..` leads to.
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                let entry = at.join(name);
+                if !std::fs::symlink_metadata(&entry).is_ok_and(|found| found.file_type().is_symlink()) {
+                    at = entry;
+                    continue;
+                }
+                *followed += 1;
+                if *followed > MOST_LINKS {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                let target = std::fs::read_link(&entry)?;
+                holders.push(at.clone());
+                at = follow_links(at, &target, holders, followed)?;
+            }
+        }
+    }
+    Ok(at)
+}
+
 /// Whether `owner` is the system's own account: root on Unix; on Windows the system, the Administrators group or the
 /// installer service.
 fn system_account(owner: &str) -> bool {
@@ -402,8 +469,9 @@ pub fn make_own_folder(folder: &str, role: &str) -> Result<String, String> {
 ///    `/tmp` does on macOS and a home linked onto another volume does, and a link whose target is missing fails.
 ///    Nothing that exists is changed, except that on Windows a `folder` the Administrators group owns becomes this
 ///    user's where `left_by_administrators` allows it.
-/// 2. That part and every folder above it must hold the new folder safely, as for [`own_folder`], before anything is
-///    created: a process running as root creates nothing below a folder another user owns.
+/// 2. That part and every folder above it, and on Unix the folder that holds each link on the way, must hold the new
+///    folder safely, as for [`own_folder`], before anything is created: a process running as root creates nothing below
+///    a folder another user owns.
 /// 3. The missing levels are created below that resolved place, one at a time, each private from its creation: mode
 ///    0700 in the creating call on Unix, and on Windows owned by the account with an access list for it alone, also
 ///    when the process runs elevated. Each is read at once without following, kind and owner in one observation: it
@@ -423,6 +491,7 @@ pub fn make_folder_as(folder: &str, role: &str, running: &str) -> Result<String,
         return Ok(identity);
     }
     trusted_holders(&present, folder, role, running)?;
+    trusted_link_holders(folder, role, running)?;
     let mut level = present;
     let mut made = String::new();
     for name in missing.iter().rev() {
@@ -680,12 +749,17 @@ mod tests {
 
     /// A missing home in a folder another ordinary user owns is refused before anything is made, naming that folder
     /// and its owner: that user could replace the home once it exists. The seam names a user that owns none of this
-    /// test's folders, so the first folder of the real user on the way down is the one named.
+    /// test's folders, so the first folder of the real user on the way down is the one named. Run as root, whose
+    /// folders are the system's, it has no such folder and checks nothing.
     #[test]
     fn a_home_in_a_folder_of_another_user_is_refused() -> TestResult {
         in_fresh("foreign-holder", |root, _| {
             let folder = root.join("home");
             let owner = own_owner()?;
+            // Root's folders are the system's, which hold a home of any user.
+            if owner == "0" {
+                return Ok(());
+            }
             for refused in [
                 own_folder(text(&folder)?, "home", "someone-else"),
                 make_folder_as(text(&folder)?, "home", "someone-else"),
@@ -1159,6 +1233,13 @@ mod tests {
                 open_holder("/shared", "/shared/home", "home", &["others".to_owned()]),
                 "the folder /shared, which holds this home /shared/home, can be changed by others, who could replace \
                  the home; set INCAN_HOME to a home in a folder that only you and the system can change"
+            );
+            // A path the shell would split or read is quoted, so the remedy runs as it is written.
+            let spaced = "/Users/dev/Library/Application Support/dev's incan";
+            assert!(
+                writable_folder(spaced, "home", &["others".to_owned()])
+                    .contains(r"run `chmod o-w '/Users/dev/Library/Application Support/dev'\''s incan'`, or "),
+                "{spaced}"
             );
         }
     }

@@ -479,9 +479,12 @@ mod tests {
     fn a_process_that_ends_removes_its_fixture_directories() -> Result<(), Box<dyn std::error::Error>> {
         for ending in ["passes", "fails"] {
             let directory = std::env::temp_dir().join(format!("incan-test-{}-{ending}", std::process::id()));
+            // A contained test has no `/dev/null` to open, so standard input is a pipe, not the null device that
+            // `output` would give it.
             let ended = std::process::Command::new(std::env::current_exe()?)
                 .args(["tests::a_process_uses_a_fixture_directory", "--exact", "--ignored"])
                 .env(ENDING, format!("{ending} {}", directory.display()))
+                .stdin(std::process::Stdio::piped())
                 .output()?;
             let output = String::from_utf8_lossy(&ended.stdout);
             assert!(output.contains("running 1 test"), "{output}");
