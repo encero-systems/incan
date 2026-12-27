@@ -1,13 +1,32 @@
-"""A source-position row carries byte and character columns; debug data maps bytes and caller locations characters."""
+"""
+A source-position row carries byte and character columns; debug data maps bytes and caller locations characters. A Linux
+image takes its rows whether or not its link compressed the debug sections.
+"""
 
+from rust::std::env::consts import EXE_SUFFIX, OS
+from rust::std::process import Command
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
 from dwarf_line_program import LineCoordinate, authored_at, line_positions
+from elf_debug_positions import write_authored_elf_positions
+from files import read_bytes, write
+from scratch import scratch_directory
+from toolchain import load_toolchain
+from linked_source_positions import linked_position_rows
+from mach64_layout import little_u32
+from rust::std::str import from_utf8
+from std.environ import get_or
+from lowering_record_fixtures import stop_example_engine
 
 # Text of 9 bytes and 5 characters (` # 日本`) was removed at byte 20, character 14, of authored line 3.
 const ROW: str = "source/main.incn\t3\t20\t14\t3\t29\t19\t3\t20\t14\t3\t20\t14\n"
+# A Rust program whose four lines the rows move down by 100, and the link argument a Linux debug test unit carries.
+const RUST_PROGRAM: str = "fn main() {\n    let total = 40 + 2;\n    println!(\"{total}\");\n}\n"
+const COMPRESSED_DEBUG: str = "-Clink-arg=-Wl,--compress-debug-sections=zlib"
 
 
 pub def test_a_point_after_an_elision_maps_in_its_own_kind_of_column() -> Result[None, str]:
-    """The same row moves a byte column by the removed bytes and a character column by the removed characters."""
+    """Coordinate kinds and complete file-map selection preserve the same authored points."""
     positions = line_positions(ROW)?
     anchors = positions["source/main.incn"]
     after_bytes = authored_at(LineCoordinate(line=3, column=22), anchors)
@@ -16,10 +35,143 @@ pub def test_a_point_after_an_elision_maps_in_its_own_kind_of_column() -> Result
     assert after_characters.column == 21
     before = authored_at(LineCoordinate(line=3, column=12), anchors)
     assert before.column == 12
+    # Keep every anchor of a matched file, even when another file's rows separate its anchors.
+    absent = ROW.replace("source/main.incn", "source/unused.incn")
+    rows = ROW + absent + ROW
+    assert linked_position_rows(b"code\x00<source/main.incn>\x00", rows) == ROW + ROW
+    assert linked_position_rows(b"no source names", rows) == ""
+    # Windows logical names may mix separators; binary bytes outside their UTF-8 names need no decoding.
+    assert linked_position_rows(b"\xff<source\\main.incn>\xfe", rows) == ROW + ROW
+    # A shorter candidate may end at the same byte as a longer one, or overlap a previous match.
+    suffix = ROW.replace("source/main.incn", "main.incn")
+    overlapping = ROW.replace("source/main.incn", "in.incn")
+    assert linked_position_rows(b"source/main.incn", ROW + suffix + overlapping) == ROW + suffix + overlapping
+    unicode = ROW.replace("source/main.incn", "source/日本.incn")
+    assert linked_position_rows("<source/日本.incn>".encode("utf-8"), unicode) == unicode
     return Ok(None)
 
 
 pub def test_a_row_without_both_columns_is_refused() -> Result[None, str]:
     """A row in the earlier form, with one column per point, is refused rather than read as another position."""
     assert line_positions("source/main.incn\t3\t14\t3\t20\t3\t14\t3\t14\n").is_err()
+    assert len(line_positions(linked_position_rows(b"code", ROW))?) == 0
     return Ok(None)
+
+
+pub def test_a_compressed_linux_image_takes_the_same_rows_as_an_uncompressed_one() -> Result[None, str]:
+    """
+    A Linux debug test is linked with zlib-compressed debug sections, and its rows are written into them.
+
+    1. Link one Rust program twice with the installed rustc, the second time with compressed debug sections.
+    2. Write the same rows into both images.
+    3. The compressed image stays compressed and still runs.
+    """
+    if OS != "linux":
+        return Ok(None)
+    # 1. The second link carries the debug test unit's own argument.
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    source = root.joinpath("main.rs")
+    write(source, RUST_PROGRAM)?
+    toolchain = load_toolchain()?
+    rustc = Path(toolchain.sysroot).joinpath("bin/rustc")
+    plain = link_rust_program(rustc, source, root.joinpath("plain"), [])?
+    packed = link_rust_program(rustc, source, root.joinpath("packed"), [COMPRESSED_DEBUG])?
+    # 2. rustc runs in the program's folder, so both line tables name it by its path there.
+    positions = line_positions(moved_rows(source, 4))?
+    assert write_authored_elf_positions(plain, positions)?, "the uncompressed image takes the rows"
+    assert write_authored_elf_positions(packed, positions)?, "the compressed image takes the rows"
+    # 3. Written back uncompressed, the image would be about as large as the uncompressed one.
+    plain_size = len(read_bytes(plain)?)
+    packed_size = len(read_bytes(packed)?)
+    assert packed_size * 2 < plain_size, f"the rewritten image is {packed_size} bytes against {plain_size}"
+    ran = Command.new(packed.0).output().map_err((error) => str(error))?
+    assert ran.status.success(), "the rewritten compressed image runs"
+    printed = ran.stdout.decode("utf-8", "strict").map_err((error) => str(error))?
+    assert printed == "42\n", f"the rewritten compressed image printed {printed}"
+    return Ok(None)
+
+
+def link_rust_program(rustc: Path, source: Path, output: Path, extra: list[str]) -> Result[Path, str]:
+    """Link `source` as a Linux debug test unit is linked: unoptimized, with line tables only."""
+    mut command = Command.new(rustc.0)
+    command.current_dir(source.parent().0)
+    command.args([source.0, "--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=line-tables-only"])
+    linked = command.args(["-o", output.0]).args(extra).output().map_err((error) => str(error))?
+    if not linked.status.success():
+        diagnostic = linked.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        return Err(f"rustc refused the probe program: {diagnostic}")
+    return Ok(output)
+
+
+def moved_rows(source: Path, lines: int) -> str:
+    """One row per line of `source`, each moving the whole line from line N to line N + 100."""
+    mut rows = ""
+    for line in range(1, lines + 1):
+        authored = line + 100
+        rows += f"{source.0}\t{authored}\t1\t1\t{authored}\t40\t40\t{line}\t1\t1\t{line}\t40\t40\n"
+    return rows
+
+
+pub def test_linked_standard_positions_preserve_panics_in_both_profiles() -> Result[None, str]:
+    """Ordinary and instantiated standard code retain their authored panic locations and drop an unlinked file."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    store = root.joinpath("bakery")
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan{EXE_SUFFIX}")
+    outcome = verify_standard_positions(root, store, binary)
+    if store.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, store)?
+    return outcome
+
+
+def verify_standard_positions(root: Path, store: Path, binary: str) -> Result[None, str]:
+    """Build and run each panic through the normal entry point, then inspect the table actually placed in its image."""
+    probes = [
+        (
+            "standard",
+            "from std.logging import basic_config\n\ndef main() -> None:\n    basic_config(target=\"invalid\")\n",
+            "source/loaves/incan_stdlib_primitives/src/primitives/_logging.incn",
+            "473:13",
+        ),
+        (
+            "generic",
+            "from std.collections._values import _lower_bound\n\ndef main() -> None:\n"
+            + "    println(_lower_bound([1], 2, low=-100))\n",
+            "source/loaves/incan_stdlib_data/src/collections/_values.incn",
+            "18:12",
+        ),
+    ]
+    for name, source, _file, _point in probes:
+        write(root.joinpath(f"{name}.incn"), source)?
+    for name, _source, file, point in probes:
+        for profile in ["debug", "release"]:
+            output = Command.new(binary).args(["run", f"{name}.incn", "--profile", profile])
+                .current_dir(root.0).env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
+            reported = from_utf8(output.stderr).map_err((error) => str(error))?
+            if output.status.success():
+                return Err(f"the {profile} {name} probe did not panic")
+            if f"--> {file}:{point}" not in reported:
+                return Err(f"the {profile} {name} panic lost its authored location: {reported}")
+            image = read_bytes(root.joinpath(f"target/incan/{profile}/bin/{name}{EXE_SUFFIX}"))?
+            rows = executable_rows(image)?
+            if f"{file}\t" not in rows:
+                return Err(f"the {profile} {name} image lost its defining file's anchors")
+            if "source/loaves/incan_stdlib_web/src/web/app.incn\t" in rows:
+                return Err("an unlinked web file kept its rows")
+    return Ok(None)
+
+
+def executable_rows(image: bytes) -> Result[str, str]:
+    """Read the unchanged footer wherever the platform placed it, before any signature or alignment bytes."""
+    for end in range(len(image) - 8, 7, -1):
+        if image[end:end + 8] != b"INCNPOS2":
+            continue
+        length = little_u32(image, end - 8)?
+        high = little_u32(image, end - 4)?
+        if high != 0 or length > end - 8 or length > 64 * 1024 * 1024:
+            return Err("the executable's position table has an invalid extent")
+        return from_utf8(image[end - 8 - length:end - 8].as_slice()).map(
+            (text) => str(text),
+        ).map_err((error) => str(error))
+    return Err("the executable carries no runtime position table")

@@ -18,8 +18,9 @@ use crate::native_plan_report::PlanDigest;
 use crate::native_shared::InstalledNative;
 use crate::rustc_process::{PlanRecordProducts, place_governed_link};
 
-/// Version 7 names each settled frame by its position, checked input and staged product, and carries no checked body.
-pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/7\n";
+/// Version 8 carries text-free dependency source registrations beside settled frames, checked inputs and staged
+/// products. It carries no checked body and refuses the earlier packet layout.
+pub(crate) const MAGIC: &[u8] = b"incan.positioned-native-handoff/8\n";
 
 /// The worker's already verified sysroot and fixed exchange for one authenticated request.
 pub(crate) struct CheckedWorker<'a> {
@@ -49,6 +50,11 @@ pub(super) struct PositionedNativeHandoff<P = StagedLoafPublication, A = crate::
     pub(super) products: Option<PlanRecordProducts>,
     pub(super) capture: Option<PathBuf>,
     pub(super) native_documentation: crate::spans::NativeDocumentation,
+    #[serde(
+        serialize_with = "crate::spans::serialize_sources",
+        deserialize_with = "crate::spans::deserialize_sources"
+    )]
+    pub(super) published_sources: crate::spans::PublishedSources,
     pub(super) project_root: PathBuf,
     pub(super) staging: PathBuf,
     pub(super) governed: bool,
@@ -192,6 +198,7 @@ impl PositionedNativeHandoff {
                     captured: crate::spans::CapturedSourceInput {
                         directory: capture,
                         documentation: Arc::new(self.native_documentation),
+                        published: Arc::new(self.published_sources),
                         ..Default::default()
                     },
                     project_root: &self.project_root,

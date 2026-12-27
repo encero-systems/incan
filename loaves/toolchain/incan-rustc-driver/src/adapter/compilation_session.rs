@@ -389,7 +389,7 @@ impl CompilationSession<'_> {
     /// Admit or prepare a library archive using the metadata bound to this reader's authored projection.
     fn reuse_library(&mut self, reader: &PlanReader, options: &mut [String]) -> Result<bool, DriverError> {
         let metadata = crate::native_plan_report::library_metadata(&self.identity.target, options, || {
-            incan_mir_plan_native::with_native_positions(&self.captured.documentation, || {
+            incan_mir_plan_native::with_native_positions(self.captured.positions(), || {
                 reader.library_digest(self.project_root)
             })
         })

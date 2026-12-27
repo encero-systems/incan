@@ -1,0 +1,21 @@
+"""Select complete source-file maps by the caller filenames retained in a linked executable."""
+
+from rust::incan_std_primitives::byte_patterns import path_pattern_matches
+
+
+pub def linked_position_rows(image: bytes, rows: str) -> str:
+    """
+    Retain every anchor of exactly the files whose caller names occur in the linked image.
+
+    1. Index the candidate filenames without interpreting their coordinate transforms.
+    2. Match all names in the borrowed image with one native operation, folding Windows logical separators.
+    3. Emit complete rows in their original order; no match is a valid empty table.
+    """
+    # 1. Row groups preserve the original order, including interleaved anchors for the same file.
+    entries = [(row.split("\t")[0], row) for row in rows.split("\n") if row != ""]
+    candidates = list(set([name for name, _row in entries]))
+    # 2. The native scan borrows the image already read for placement; it opens no file and copies no image bytes.
+    matches = path_pattern_matches(image.as_slice(), candidates)
+    found = set([candidates[index] for index in range(len(candidates)) if matches[index]])
+    # 3. Predecessor anchors of a retained file must survive even outside the retained function's body.
+    return "".join([f"{row}\n" for name, row in entries if name in found])

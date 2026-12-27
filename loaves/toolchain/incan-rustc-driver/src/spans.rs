@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The test files of the unit this process compiles that were checked with generated case entries
 /// (`crate::test_cases`), by the file name plans give them, each with the text it was checked as. The entries lie past
@@ -27,6 +27,14 @@ struct CheckedSource {
     text: String,
 }
 static CAPTURED_SOURCES: Mutex<Option<CapturedSources>> = Mutex::new(None);
+
+#[path = "spans/published.rs"]
+mod published;
+pub(crate) use published::{deserialize_sources, serialize_sources};
+
+/// One text-free source registration per admitted logical dependency file.
+pub(crate) type PublishedSources =
+    BTreeMap<String, Arc<incan_semantics_core::executable_representation::PublishedFile>>;
 
 /// How rustc names the Incan text it receives from a checked source capture.
 pub(crate) enum CapturedSourceNames {
@@ -143,8 +151,39 @@ pub(crate) struct CapturedSourceInput {
     pub(crate) texts: BTreeMap<String, String>,
     /// Shared ranges that also travel through the worker's authenticated handoff.
     pub(crate) documentation: Arc<NativeDocumentation>,
+    /// Producer indexes for consumer-instantiated generic and lifted frames; no dependency text is retained.
+    pub(crate) published: Arc<PublishedSources>,
+    /// Immutable coordinate view computed once for this input. Authored source geometry still reads `documentation`
+    /// alone; a dependency's index never becomes an authored text input or a position record of this Loaf.
+    pub(crate) native_positions: OnceLock<Arc<NativeDocumentation>>,
     /// Projected source files already registered for the mixed crate's written declarations.
     pub(crate) registered: BTreeMap<String, StableSourceFileId>,
+}
+
+/// Join span projections without mixing dependency indexes into the owning Loaf's source receipt or publication.
+/// Each map is copied once at this boundary, only when dependency frames need the combined view.
+pub(crate) fn native_positions(
+    authored: &Arc<NativeDocumentation>,
+    published: &PublishedSources,
+) -> Arc<NativeDocumentation> {
+    if published.is_empty() {
+        return Arc::clone(authored);
+    }
+    let mut positions = authored.as_ref().clone();
+    positions.extend(
+        published
+            .iter()
+            .map(|(file, source)| (file.clone(), source.positions.clone())),
+    );
+    Arc::new(positions)
+}
+
+impl CapturedSourceInput {
+    /// Share the same combined span projection between native digest preparation and rustc's source readers.
+    pub(crate) fn positions(&self) -> &Arc<NativeDocumentation> {
+        self.native_positions
+            .get_or_init(|| native_positions(&self.documentation, &self.published))
+    }
 }
 
 /// Captured inputs and their registrations in the invocation's single rustc source map.
@@ -184,6 +223,11 @@ impl CapturedSources {
                 .source_file_by_stable_id(registration)
                 .map(Some)
                 .ok_or_else(|| format!("captured source {logical} is missing from this rustc source map"));
+        }
+        if let Some(index) = self.input.published.get(logical) {
+            let source = published::register(map, logical, index)?;
+            self.registered.insert(logical.to_owned(), source.stable_id);
+            return Ok(Some(source));
         }
         let Some(text) = self.read_text(logical, path)? else {
             return Ok(None);
@@ -351,14 +395,16 @@ pub(crate) fn captured_source_scope(
     let mut active = CAPTURED_SOURCES
         .lock()
         .map_err(|_| "captured source registry is poisoned")?;
-    let capture = (input.directory.is_some() || !input.texts.is_empty() || !input.documentation.is_empty()).then_some(
-        CapturedSources {
-            registered: std::mem::take(&mut input.registered),
-            input,
-            authored: HashMap::new(),
-            names,
-        },
-    );
+    let capture = (input.directory.is_some()
+        || !input.texts.is_empty()
+        || !input.documentation.is_empty()
+        || !input.published.is_empty())
+    .then_some(CapturedSources {
+        registered: std::mem::take(&mut input.registered),
+        input,
+        authored: HashMap::new(),
+        names,
+    });
     Ok(CapturedSourceScope(std::mem::replace(&mut *active, capture)))
 }
 
@@ -456,7 +502,7 @@ impl<'a> Sources<'a> {
         let documentation = CAPTURED_SOURCES
             .lock()
             .ok()
-            .and_then(|capture| capture.as_ref().map(|capture| Arc::clone(&capture.input.documentation)));
+            .and_then(|capture| capture.as_ref().map(|capture| Arc::clone(capture.input.positions())));
         Self {
             map,
             documentation,
@@ -495,8 +541,8 @@ impl<'a> Sources<'a> {
     /// Map a byte column into its source line's byte offset, refusing a coordinate outside its line or inside a
     /// character: no valid program produces one, so it stays an internal error.
     /// The origin of an empty file is its EOF and maps to a zero-width span in that file.
-    /// Published package identities have no source file; preserve that absence with a dummy span instead of loading
-    /// a canonical identity as a path or attributing the declaration to the consumer.
+    /// Published declarations bind to an imported source index without loading text. A canonical package identity
+    /// without published position evidence still has no source file and keeps its dummy span.
     /// Lookups borrow the shared filename; only a new cache entry or an owned refusal copies its text.
     pub fn span(&self, location: &SourceSpan) -> Result<Span, PlanError> {
         let file = location.file.as_str();
@@ -513,7 +559,6 @@ impl<'a> Sources<'a> {
         }
         let files = self.files.borrow();
         let source = files.get(file).ok_or_else(invalid)?;
-        let text = source.src.as_ref().ok_or_else(invalid)?;
         let authored = SourceCoordinate {
             line: location.line,
             column: location.column,
@@ -523,6 +568,10 @@ impl<'a> Sources<'a> {
             .as_ref()
             .and_then(|documentation| documentation.get(file))
             .map_or(authored, |positions| positions.native(authored));
+        if source.src.is_none() {
+            return published::span(source, point).ok_or_else(invalid);
+        }
+        let text = source.src.as_ref().ok_or_else(invalid)?;
         let line = usize::try_from(point.line - 1).map_err(|_| invalid())?;
         let column = usize::try_from(point.column - 1).map_err(|_| invalid())?;
         // rustc's line table, computed once per file, locates the line; rescanning the text before it for every

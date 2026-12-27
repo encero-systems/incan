@@ -7,6 +7,8 @@
 )]
 
 pub mod authority;
+/// Multi-pattern matching of logical path bytes in a borrowed native buffer.
+pub mod byte_patterns;
 // The seed builds the stable primitives closure. The candidate admits this module with its declared Rust features.
 #[cfg(incan_unstable_library)]
 #[doc(hidden)]

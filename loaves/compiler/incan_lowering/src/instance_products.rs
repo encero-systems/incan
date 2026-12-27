@@ -30,7 +30,8 @@ use crate::generic_callable_defaults::{current_default_requests, encode_supplier
 use crate::nominal_frames::closed_type;
 use crate::nominal_records::encode_named_scalar;
 use crate::plan_product_inputs::{
-    ProductInputs, graph_owner, ordinary_product_inputs, producer_generation, recorded_frame, signed_template,
+    ProductInputs, PublishedProductSource, graph_owner, ordinary_product_inputs_with_published_source,
+    producer_generation, recorded_frame, signed_template,
 };
 use crate::program_context::ProgramContext;
 use crate::scalar_store::{
@@ -542,7 +543,17 @@ pub fn instance_key<'a>(
     } else {
         symbol
     };
-    let selected = ordinary_product_inputs(
+    let geometry = program
+        .dependency_diagnostics
+        .sources
+        .get(canonical)
+        .and_then(|source| {
+            let SymbolOrigin::Package { library, .. } = &canonical.origin else {
+                return None;
+            };
+            Some(PublishedProductSource { source, library })
+        });
+    let selected = ordinary_product_inputs_with_published_source(
         context,
         &request.body,
         frame.source,
@@ -554,6 +565,7 @@ pub fn instance_key<'a>(
         products.generation.as_deref(),
         witness.as_deref(),
         &program.recorded,
+        geometry,
     )?;
     let Some(mut inputs) = selected else {
         return Ok(Err("generic instance has no checked body witness".into()));

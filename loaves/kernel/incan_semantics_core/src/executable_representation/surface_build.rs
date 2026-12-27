@@ -1073,16 +1073,23 @@ fn encode_declaration<'source>(
     declaration: &ExecutableDeclaration,
     witness: Option<&(String, String)>,
     sources: &BTreeMap<&'source str, PublicationSource<'_>>,
-    line_indexes: &mut BTreeMap<&'source str, Vec<usize>>,
+    line_indexes: &mut BTreeMap<&'source str, Vec<u8>>,
 ) -> Result<Vec<u8>, ExecutableRepresentationError> {
-    let source = if let Some(body) = declaration.portable_body()
+    let source = if declaration.portable_body().is_some()
         && let Some(owner) = canonical_module_identity(identity)
         && let Some((owner, source)) = sources.get_key_value(owner.as_str())
     {
-        let starts = line_indexes
-            .entry(*owner)
-            .or_insert_with(|| source_locations::line_starts(source.text));
-        Some(PublishedSource::from_index(source.file, starts, body.span))
+        if !line_indexes.contains_key(*owner) {
+            let index = source_locations::PublishedFile::from_source(source)?;
+            let source = PublishedSource {
+                file: source.file.to_owned(),
+                index: std::sync::Arc::new(index),
+            };
+            line_indexes.insert(*owner, super::source_records::encode(&source)?);
+        }
+        line_indexes
+            .get(*owner)
+            .map(|bytes| super::source_records::Encoded(bytes))
     } else {
         None
     };
