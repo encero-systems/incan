@@ -1,0 +1,118 @@
+"""Exercise exact Rust harness selection and admission without changing the existing reporting fixture."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from files import make_directory, write
+from rust_build import RustBuild
+from rust_registry import read_registry_units
+from rust_testing import build_rust_tests
+from testing import run_rust_harness
+from toolchain import load_toolchain, rust_compiler
+from rust_source_reads import require_declared_reads
+from scratch import scratch_directory
+
+
+pub def verify_test_source_selection() -> Result[None, str]:
+    """
+    1. Prepare a selected integration entry and its observed module and data includes.
+    2. Admit only observed test inputs and keep the ordinary build's undeclared-read refusal.
+    3. Refuse missing-root evidence, escaping files, nested Loaves and symbolic-link aliases.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("project")
+    for directory in ["src", "tests/support"]:
+        make_directory(project.joinpath(directory))?
+    write(project.joinpath("loaf.toml"), "[project]\nname='test_sources'\nversion='1.0.0'\n[rust]\ntype='lib'\n")?
+    write(project.joinpath("src/lib.rs"), "pub fn value() {}\n")?
+    entry = project.joinpath("tests/direct.rs").0
+    included = project.joinpath("tests/support/helper.rs").0
+    data = project.joinpath("tests/support/value.txt").0
+    # 1. Only a selected entry and its observed includes contribute test-unit read authority.
+    for path in [entry, included, data]:
+        write(Path(path), "")?
+    # 2. Only a selected test unit can use its reported includes without extra manifest inputs.
+    observed = [entry, included, data]
+    require_declared_reads(project, observed, test_source=entry)?
+    for path in observed:
+        match require_declared_reads(project, [path]):
+            Ok(_) => return Err(f"an ordinary build admitted unselected test input {path}")
+            Err(reason) => assert "not among the declared Rust sources" in reason, reason
+    # 3. A dependency inventory cannot replace its selected root with arbitrary neighboring reads.
+    match require_declared_reads(project, [included], test_source=entry):
+        Ok(_) => return Err("a test scan without its selected root was admitted")
+        Err(reason) => assert "does not name the selected Rust test root" in reason, reason
+    outside = root.joinpath("outside.rs")
+    write(outside, "")?
+    refused_test_input(project, entry, outside.0)?
+    make_directory(project.joinpath("tests/nested"))?
+    write(project.joinpath("tests/nested/loaf.toml"), "[project]\nname='nested'\nversion='1.0.0'\n")?
+    nested = project.joinpath("tests/nested/inside.rs")
+    write(nested, "")?
+    refused_test_input(project, entry, nested.0)?
+    for directory in [".hidden", "target", "node_modules"]:
+        make_directory(project.joinpath(directory))?
+        excluded = project.joinpath(directory).joinpath("input.rs")
+        write(excluded, "")?
+        refused_test_input(project, entry, excluded.0)?
+    alias = project.joinpath("tests/support/alias.rs")
+    io_result(alias.symlink_to(Path(included)))?
+    refused_test_input(project, entry, alias.0)?
+    # The selected root itself cannot be an escaping path or symbolic-link alias.
+    refused_test_input(project, outside.0, outside.0)?
+    refused_test_input(project, alias.0, alias.0)?
+    return Ok(None)
+
+
+pub def verify_conventional_test_units() -> Result[None, str]:
+    """
+    1. Prepare flat and directory harnesses, with included modules and data and invalid unselected neighbors.
+    2. Build and execute the conventional harnesses through the normal Rust test producer.
+    3. Refuse two conventional roots that claim one harness name before either can replace the other.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path()
+    # 1. The production library and each integration root carry one observable passing test.
+    for directory in ["src", "tests/directory", "tests/support", "benches", "examples"]:
+        make_directory(project.joinpath(directory))?
+    write(project.joinpath("loaf.toml"), "[project]\nname='test_selection'\nversion='1.0.0'\n[rust]\ntype='lib'\n")?
+    library = "/// Return the library value.\npub fn value() -> u32 { 7 }\n"
+    write(project.joinpath("src/lib.rs"), library + "#[test]\nfn unit() { assert_eq!(value(), 7); }\n")?
+    write(project.joinpath("tests/direct.rs"), "#[test]\nfn direct() { assert_eq!(test_selection::value(), 7); }\n")?
+    write(project.joinpath("tests/directory/main.rs"), "mod included;\n")?
+    included = '#[test]\nfn nested() { assert_eq!(include_str!("../support/value.txt"), "selected"); }\n'
+    write(project.joinpath("tests/directory/included.rs"), included)?
+    write(project.joinpath("tests/support/value.txt"), "selected")?
+    invalid = 'compile_error!("unselected Rust source");\n'
+    for directory in ["tests/support", "benches", "examples"]:
+        write(project.joinpath(directory).joinpath("unused.rs"), invalid)?
+    # 2. Every output retains its selected root's name, including the directory harness.
+    toolchain = load_toolchain()?
+    request = RustBuild(
+        project=project.0,
+        rustc=rust_compiler(toolchain),
+        registry=read_registry_units(Path(toolchain.registry_units))?,
+        toolchain=Some(toolchain),
+        toolchain_search=toolchain.search,
+    )
+    programs = build_rust_tests(request)?
+    assert [Path(path).name() for path in programs] == [
+        "lib-test_selection-tests", "integration-direct-tests", "integration-directory-tests",
+    ]
+    for program in programs:
+        assert run_rust_harness(Path(program), project, request.rustc)? == 0
+    # 3. Name collisions are source-selection errors, not overwrites of an earlier successful executable.
+    make_directory(project.joinpath("tests/direct"))?
+    write(project.joinpath("tests/direct/main.rs"), "")?
+    match build_rust_tests(request):
+        Ok(_) => return Err("two conventional integration roots shared one harness name")
+        Err(reason) => assert "selects both a file and a directory harness" in reason, reason
+    return Ok(None)
+
+
+def refused_test_input(project: Path, entry: str, input: str) -> Result[None, str]:
+    """Require the selected harness to retain the undeclared-read diagnostic for an input beyond its authority."""
+    match require_declared_reads(project, [entry, input], test_source=entry):
+        Ok(_) => return Err(f"a selected test admitted {input}")
+        Err(reason) => assert "not among the declared Rust sources" in reason, reason
+    return Ok(None)

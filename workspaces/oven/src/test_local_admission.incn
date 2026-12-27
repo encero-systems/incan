@@ -243,8 +243,8 @@ pub def test_the_digest_follows_the_selected_bytes_only() -> Result[None, str]:
 pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, str]:
     """
     A Loaf with an Incan, a Rust and a C part is archived as the union of what each part's build routine names: the
-    Incan unit's files, the Rust tree membership capture watches, the Clove's expanded sources and the headers under
-    its include directory, with the manifest and README. Nothing else rides along.
+    Incan unit's files, the Rust tree membership capture watches, the Clove's expanded sources and the complete
+    include directory trees, with the manifest and README. Nothing else rides along.
     """
     scratch = scratch_directory()?
     root = io_result(mixed(scratch.path().joinpath("mixed"))?.resolve())?
@@ -254,6 +254,7 @@ pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, st
         "csrc/m.c",
         "csrc/n.c",
         "include/m.h",
+        "include/readme.txt",
         "include/sub/deep.h",
         "loaf.toml",
         "src/inner.rs",

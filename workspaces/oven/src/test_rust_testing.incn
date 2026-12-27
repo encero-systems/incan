@@ -26,6 +26,7 @@ from features import FeatureRequest
 from request_environment import EnvironmentEntry, begin_environment, end_environment
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from rust_testing import build_rust_tests
+from rust_test_source_fixtures import verify_conventional_test_units, verify_test_source_selection
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_units import build_rust
@@ -52,10 +53,14 @@ from source_graph_records import encode_imports
 
 pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
     """
-    1. Put a program that is not the Rust compiler first on PATH and point RUSTC at it.
-    2. Run a Rust Loaf test that checks both lookup routes against the installed compiler.
+    1. Check conventional harness selection and exact test-input admission.
+    2. Put a program that is not the Rust compiler first on PATH and point RUSTC at it.
+    3. Run a Rust Loaf test that checks both lookup routes against the installed compiler.
     """
-    # 1. The ambient compiler is wrong even on a host whose default Rust matches Oven's pin.
+    # 1. Test-unit admission follows the selected roots and their reported includes, without a folder exemption.
+    verify_test_source_selection()?
+    verify_conventional_test_units()?
+    # 2. The ambient compiler is wrong even on a host whose default Rust matches Oven's pin.
     scratch = scratch_directory()?
     project = scratch.path()
     tools = project.joinpath("tools")
@@ -80,7 +85,7 @@ mode = "permissive"
     make_directory(project.joinpath("tests"))?
     write(project.joinpath("tests/test_incan.incn"), incan_fixture("def test_incan() -> None:", "assert false"))?
 
-    # 2. Only the test child should see the compiler selected by Oven for the build.
+    # 3. Only the test child should see the compiler selected by Oven for the build.
     oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut search = split_search_path(get_or("PATH", ""))
     search.insert(0, tools.0)

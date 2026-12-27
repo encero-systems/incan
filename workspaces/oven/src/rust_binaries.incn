@@ -443,6 +443,10 @@ def binary_key(
     if source_root != "":
         # A scoped binary also consumes the driver's source-reach verdict.
         compiler = fingerprint([compiler, fact_identity(Path(toolchain.driver))?])?
+    # Only the planned harness gets test-unit admission; the production library keeps ordinary source admission.
+    test_source = match "--test" in arguments:
+        true => binary.source
+        false => ""
     key = library_key(
         Path(facet.project),
         directory,
@@ -455,6 +459,7 @@ def binary_key(
         source_root=source_root,
         source_pass=request.source_pass,
         reader=request.manifests,
+        test_source=test_source,
     )?
     if link.refusal != "":
         return Ok(refuse_binary_reuse(key, link.refusal))

@@ -10,7 +10,7 @@ A Rust facet is a Rust compilation unit declared by `loaf.toml`. Oven selects th
 | `rust.type` | String; `lib` | `lib` or `proc-macro`. A procedural macro compiles for the build host. |
 | `rust.edition` | String; `build.rust-edition`, otherwise `2024` | `2015`, `2018`, `2021` or `2024`. |
 | `rust.source.root` | String; the project directory | Project-relative root containing the library at `src/lib.rs`. Explicit Rust and Incan roots must neither overlap nor contain one another. An explicit Rust root confines all compiler reads. |
-| `rust.source.inputs` | Array of distinct file paths; empty | Files the Rust compiler or its procedural macros may read, relative to `loaf.toml`. A file outside the selected `.rs` tree, including an `include_str!`, `include_bytes!` or `#[path]` module input, must be listed here. Publication and copy admission archive every listed file. Missing files, symbolic links, duplicate paths and files outside the project are refused. Files rustc reads enter the unit's input identity; all declared inputs enter a governed procedural-macro compiler's input identity. |
+| `rust.source.inputs` | Array of distinct file paths; empty | Files the Rust compiler or its procedural macros may read, relative to `loaf.toml`. Except for a selected test unit's inputs described below, a file outside the selected `.rs` tree, including an `include_str!`, `include_bytes!` or `#[path]` module input, must be listed here. Publication and copy admission archive every listed file. Missing files, symbolic links, duplicate paths and files outside the project are refused. Files rustc reads enter the unit's input identity; all declared inputs enter a governed procedural-macro compiler's input identity. |
 | `rust.lib.unstable_features` | Array of distinct Rust identifiers; empty | Unstable compiler features enabled for this library and its unit-test harness. Part of the library's compilation identity. `rust.lib` does not replace library source discovery. |
 | `rust.build-script` | Boolean; `false` | Upstream build-script inventory. A local `true` is refused; an adopted Loaf requires an exact recorded build fact for its selected binding. This key never authorizes script execution. |
 | `rust.bin` | Array of tables; empty | Additional binary roles, with the fields below. |
@@ -32,13 +32,21 @@ name = "counter"
 path = "src/main.rs"
 ```
 
-A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are outside this local facet envelope. `rlib` is spelled `lib` in the manifest. `dylib` is excluded because Rust's own dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
+A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are outside this local facet envelope. `rlib` is spelled `lib` in the manifest. `dylib` is excluded: that dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
 
 ## Dependency roles and features
 
 Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host.
 
 Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. There is no separate build-script dependency role. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
+
+## Rust tests
+
+`incan test` and `oven test` compile unit-test harnesses for the selected Rust library and binaries. They also select conventional integration harnesses at `tests/<name>.rs` and `tests/<name>/main.rs` beneath the Rust facet root (`rust.source.root`, or the project directory). Integration harness names are `<name>`; selecting both forms with the same name is refused. Each integration harness is a separate target-domain test crate linked to the production library. A procedural macro's production library compiles for the host, while its integration harness compiles for the target.
+
+A selected harness and the files rustc reports it includes are that test unit's inputs without restatement in `rust.source.inputs`. Each additional test input must be a regular file inside the same Loaf, without symbolic links, outside hidden directories, build outputs, vendored packages and nested Loaves. The dependency scan must name the selected harness itself. This rule admits only that harness's observed inputs; neighboring files and directories receive no read admission. Explicit `rust.source.root` confinement and admitted-copy source constraints still apply. An ordinary build selects and admits no test inputs. This test operation selects neither `examples/` nor `benches/`.
+
+The `test` environment applies to the root's harnesses. Test reporting includes passing and failing Rust tests; a failing test makes the command fail. `--rust-only` excludes Incan tests, and `--fail-on-empty` refuses a selection with no tests.
 
 ## Native linkage and generated inputs
 
