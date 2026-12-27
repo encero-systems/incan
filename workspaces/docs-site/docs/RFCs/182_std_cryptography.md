@@ -249,7 +249,7 @@ pub class SealedMessage:
 
 Each encoded value must begin with a format version, the kind of value and its algorithm, followed by the algorithm's own byte encoding. `decode` must refuse an unknown version, a different kind, an unknown algorithm, a wrong length and trailing bytes. It must perform every key check its algorithm's specification requires.
 
-The encoding is Incan's own envelope. Importing and exporting standard key formats is an unresolved question.
+The encoding is Incan's own envelope. Keys must also be importable and exportable in the standard formats other tools use: SubjectPublicKeyInfo for public keys and PKCS #8 for private keys, wherever a published standard defines that encoding for the algorithm. A private key exported this way is `SecretBytes`. Importing must perform the same checks as `decode`.
 
 ### Secrets and randomness
 
@@ -306,6 +306,8 @@ This is a new module and breaks nothing.
 - **Allow new Ed25519 signing keys.** Rejected: nothing planned needs them, and adding them later is compatible while withdrawing them is not.
 - **Expose the component algorithms and let callers combine them.** Rejected: combining them safely is the hard part.
 - **Leave it to third-party Loaves.** Rejected: each program would again make the choices this RFC exists to settle.
+- **Return plain `bytes` from `open`.** Rejected: what was sealed was confidential, and plain bytes can be logged or serialized by accident. `SecretBytes` costs one scoped reveal where the content is used.
+- **Offer SLH-DSA at the 128-bit level instead of `slh-dsa-sha2-192s`.** Rejected: the 192-bit level matches the security category of ML-DSA-65, and this algorithm serves long-lived, rarely used keys, where the larger signature matters least.
 - **Write the algorithms in Incan.** Rejected for operations on secrets, because the compiler does not promise constant-time code. Verification handles only public values and could be written in Incan.
 
 ## Drawbacks
@@ -339,10 +341,6 @@ This is a new module and breaks nothing.
 ## Unresolved questions
 
 - Which exact specifications should be referenced for composite ML-DSA and for hybrid HPKE, and which key derivation function and cipher does the HPKE suite fix? The hybrid HPKE suite was still an IETF draft when this RFC was written.
-- If hybrid HPKE is not published in time, should signatures ship first?
-- Should `open` return `SecretBytes`, as drafted, or plain `bytes`? `SecretBytes` prevents accidental logging, but every use of an ordinary document then goes through a scoped reveal.
 - Which backing library meets the target, build and algorithm requirements? If none covers a listed algorithm, should that algorithm wait?
-- Is `slh-dsa-sha2-192s` the right balance of margin and size, or should the smaller 128-bit level be offered instead?
-- Should keys be importable and exportable in standard formats such as PKCS #8 and SubjectPublicKeyInfo from the start?
 
 <!-- Rename this section to "Design Decisions" once all questions have been resolved. An RFC cannot move from Draft to Planned until no unresolved questions remain. -->
