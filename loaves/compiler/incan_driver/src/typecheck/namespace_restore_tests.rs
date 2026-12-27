@@ -155,6 +155,54 @@ fn a_reused_namespace_that_cannot_be_restored_is_checked_again() -> TestResult {
     Ok(())
 }
 
+/// The entry module `main` is kept with lowering inputs, and no checked module imports it: checking opens nothing of
+/// its stored namespace. Lowering restores what it reads when it reads it.
+#[test]
+fn a_reused_namespace_no_checked_module_reads_is_not_restored_by_checking() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("src");
+    fs::create_dir_all(&directory)?;
+    for (name, source) in [
+        (
+            "main.incn",
+            "from base import Base\n\ndef main() -> int:\n    return Base(value=1).value\n",
+        ),
+        ("base.incn", "pub model Base:\n    pub value: int\n"),
+    ] {
+        fs::write(directory.join(name), source)?;
+    }
+    let unit = unit(root.path())?;
+    let rust = RustFactsSetup {
+        caches: Vec::new(),
+        local_headers: None,
+    };
+    let mut session = CompilationSession::for_checked_metadata(&unit, &rust).map_err(|error| error.message)?;
+    let base = Arc::new(Unrestorable::default());
+    let lowered = vec![(
+        incan_semantics_core::CompilerNodeId::declaration_span("main", 0, 1),
+        "witness".to_owned(),
+    )];
+    session.set_graph_body_records(GraphBodyRecords::from_source(Arc::new(OfferedHeader(
+        Arc::clone(&base) as Arc<dyn GraphNamespaceInterface>,
+        lowered.into(),
+        "main.incn",
+        incan_semantics_core::IncanPrimitiveType::Int,
+        None,
+    ))));
+    let modules =
+        collect_modules_detailed_with_session(unit.source.clone(), &session).map_err(|error| error.render_human())?;
+    if let Err(failure) = session.analyze_unit(&modules, None, &mut |_, _| {}) {
+        let messages = failure.diagnostics.iter().map(|error| error.error.message.clone());
+        return Err(messages.collect::<Vec<_>>().join("; ").into());
+    }
+    assert_eq!(
+        base.attempts.load(Ordering::Relaxed),
+        0,
+        "checking restored a namespace no checked module reads"
+    );
+    Ok(())
+}
+
 /// An entry restored from an ordinary module's namespace is checked against the selected program's ABI, without
 /// installing that namespace's declaration tables or rechecking its body.
 #[test]

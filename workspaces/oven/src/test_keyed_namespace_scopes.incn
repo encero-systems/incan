@@ -199,12 +199,9 @@ pub def test_keyed_test_scope_values_leave_with_the_namespaces_that_name_them() 
 
 pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -> Result[None, str]:
     """
-    `src/test_cells.incn` calls the library generic `helpers.pick`, whose instance the test module's compile makes from
-    the library's body. A cold run passes; then only the value `pick` returns changes, and the warm run must observe it:
-    the test fails, and is not served a stored check made from the old body. What keys this: the library's published
-    declaration record of an observable body, a generic's, carries that body's digest (`authored_record` in the
-    frontend's `library_manifest/compiler_records.rs`), and the semantic facts digest the namespace key names covers
-    that record, so the edit checks the test module again.
+    The library checks a generic declaration against its own binders; a consumer instantiates its checked body later.
+    A body-only edit preserves the consumer's declaration facts and checked namespace. The warm test must observe the
+    new body without checking the test module again: the first body passes, and the edited body fails its assertion.
     """
     header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
     return run_steps(Steps(
@@ -212,7 +209,7 @@ pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -
         sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", GENERIC_TEST)],
         command=["test", "src/test_cells.incn"],
         libraries=[f"{header}    return 1\n", f"{header}    return 2\n"],
-        expected=[1, 1],
+        expected=[1, 0],
         passes=[true, false],
     ))
 
