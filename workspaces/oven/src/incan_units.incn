@@ -12,6 +12,8 @@ same identity. A normal repeat replays them; crashes, signals, resource failures
 retryable.
 """
 
+from pub::incan_platform.names import folder_name, name_leads_to
+
 from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
@@ -63,7 +65,7 @@ from compiler_refusals import (
 )
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from compiler_worker import TestWorker, relay_console
-from core_process import wait_for_command
+from pub::incan_platform.children import run_program
 from exit_status import waited_status
 from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
@@ -893,14 +895,18 @@ def publish_execution_aliases(output: Path, selected: Path, fact: Fact, kind: st
 
 def publish_execution_alias(output: Path, target: Path, directory: bool) -> Result[None, str]:
     """Atomically point an ordinary name at the selected payload, retaining a matching link."""
-    if let Ok(existing) = read_link(output.0):
-        if str(existing.to_string_lossy().into_owned()) == target.0:
-            return Ok(None)
+    if directory and name_leads_to(output.0, output.parent().joinpath(target.0).0)?:
+        return Ok(None)
+    if not directory:
+        if let Ok(existing) = read_link(output.0):
+            if str(existing.to_string_lossy().into_owned()) == target.0:
+                return Ok(None)
     scratch = io_result(TemporaryDirectory.try_new_with(".execution-link-", "", Some(output.parent())))?
     staged = scratch.path().joinpath(output.name())
-    io_result(staged.symlink_to(target))?
     if directory:
+        folder_name(target.0, staged.0, output.parent().0)?
         return replace_view_directory(staged, output)
+    io_result(staged.symlink_to(target))?
     return place(staged, output)
 
 
@@ -1129,14 +1135,11 @@ pub class ProgramLaunch:
                     return Ok(waited_status(terminal?, "run", "the program"))
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
-        # 2. A waiting launcher ends its hold only after the child has exited.
-        if wait or trace_failed or self.scratch is not None:
-            finished = wait_for_command(command, self.logical)
-            self.release_pin()
-            return Ok(waited_status(finished?, "run", "the program"))
-        failure = command.exec()
+        # 2. A waiting launcher ends its hold only after the child has exited; Unix may replace it instead.
+        waiting = wait or trace_failed or self.scratch is not None
+        finished = run_program(command, waiting).map_err((error) => f"cannot run {self.logical}: {error}")
         self.release_pin()
-        return Err(f"cannot run {self.logical}: {failure}")
+        return Ok(waited_status(finished?, "run", "the program"))
 
     def release_pin(mut self) -> None:
         """Drop this launcher's hold and remove the pin if no descendant still holds it."""

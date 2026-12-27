@@ -1,5 +1,7 @@
 """Records invalidation follows the Rust items a checked Incan owner reads."""
 
+from pub::incan_platform.names import immutable_file_name
+
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -93,7 +95,7 @@ pub def test_rust_records_can_load_a_dependency_from_its_selected_view() -> Resu
     current = root.joinpath("current")
     for directory in [original, current]:
         make_directory(directory)?
-        io_result(directory.joinpath(payload.name()).symlink_to(payload))?
+        immutable_file_name(payload.0, directory.joinpath(payload.name()).0)?
     upstream = original.joinpath(payload.name())
     middle = native_record_fixture(
         root, rustc, "record_middle", "pub use record_leaf::value;\n",
@@ -130,6 +132,7 @@ def native_record_fixture(root: Path, rustc: str, name: str, source: str, extern
     invoke_rustc(rustc, [
         input.0, "--crate-name", name, "--crate-type", "rlib", "--edition", "2024", "-o", artifact.0,
     ] + externs, {}, false, name)?
+    io_result(artifact.chmod(true))?
     record_payload(artifact, name)?
     return Ok(artifact)
 

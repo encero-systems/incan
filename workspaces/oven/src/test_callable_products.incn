@@ -3,6 +3,8 @@ Checked-source selection contracts: a selection resolves each native path it com
 is read for its vocabulary once per generation.
 """
 
+from pub::incan_platform.names import immutable_file_name
+
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
 from std.json import JsonValue
@@ -203,11 +205,12 @@ pub def test_own_rust_facet_reuses_the_checked_context_across_archive_publicatio
     for generation in ["before", "after"]:
         path = scratch.path().joinpath(generation).joinpath("payload")
         write(path, generation)?
+        io_result(path.chmod(true))?
         record_payload(path, generation)?
         view = scratch.path().joinpath(generation).joinpath("search")
         io_result(view.mkdir(true, true))?
         alias = view.joinpath("libprovider_native.rlib")
-        io_result(alias.symlink_to(path))?
+        immutable_file_name(path.0, alias.0)?
         record_payload(alias, generation)?
         unit.externs = [NativeCrate(name="provider_native", path=alias.0)]
         unit.search = sorted([view.0, shared.0])

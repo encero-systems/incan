@@ -2,7 +2,8 @@
 
 from rust::incan_authority::authority import LaunchAuthority, prepare_launch_authority
 from rust::std::fs import Permissions, metadata, set_permissions
-from rust::std::os::unix::fs import PermissionsExt, symlink
+from rust::std::os::unix::fs import PermissionsExt
+from pub::incan_platform.names import folder_name
 from rust::std::process import Command, Stdio
 from std.fs import Path
 from compiler_runtime import compiler_executables
@@ -85,7 +86,7 @@ pub def test_a_private_directory_is_never_one_the_launch_did_not_make() -> Resul
     assert not scratch.joinpath("run/4.tmp").exists(), "a refused name was made"
     target = scratch.joinpath("elsewhere")
     make_directory(target)?
-    symlink(target.0, scratch.joinpath("3.tmp").0).map_err((error) => str(error))?
+    folder_name(target.0, scratch.joinpath("3.tmp").0)?
     assert private_directory(scratch, "3.tmp").is_err(), "a link at a private directory's name was followed"
     for name in ["", ".", ".."]:
         assert private_directory(scratch, name).is_err(), f"the private directory name `{name}` was admitted"
@@ -132,7 +133,7 @@ pub def test_a_scratch_open_to_others_or_reached_through_a_link_is_refused() -> 
     set_permissions(exposed.0, Permissions.from_mode(493)).map_err((error) => str(error))?
     assert check_private_folder(exposed).is_err(), "a scratch open to others was admitted"
     linked = root.joinpath("linked")
-    symlink(private.0, linked.0).map_err((error) => str(error))?
+    folder_name(private.0, linked.0)?
     assert check_private_folder(linked).is_err(), "a scratch reached through a link was admitted"
     return Ok(None)
 

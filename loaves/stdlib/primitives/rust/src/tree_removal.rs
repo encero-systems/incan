@@ -138,4 +138,39 @@ mod tests {
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
         Ok(())
     }
+
+    /// Read-only files and folders go with their tree, a link goes without what it names, and a file is no folder.
+    #[cfg(windows)]
+    #[test]
+    fn marks_and_links_do_not_stop_a_removal() -> TestResult {
+        let directory = tempdir()?;
+        let at = |name: &str| directory.path().join(name);
+        tree(&at("tree"))?;
+        tree(&at("kept"))?;
+        crate::file_mode::set_file_mode(&at("tree/sub/file"), 0o444)?;
+        crate::file_mode::set_file_mode(&at("tree/sub"), 0o555)?;
+        crate::links::create_junction(at("kept"), at("tree/link"))?;
+        crate::links::create_junction(at("kept"), at("link"))?;
+        remove_tree_when_free(&at("tree"))?;
+        remove_tree_when_free(&at("link"))?;
+        assert_eq!(entries(directory.path())?, 1);
+        assert_eq!(entries(&at("kept"))?, 2);
+        assert!(remove_tree_when_free(&at("kept/file")).is_err());
+        assert!(at("kept/file").exists());
+        Ok(())
+    }
+
+    /// What an earlier removal left aside goes with a later one, also where that spells the folder in other case.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_left_aside_goes_with_a_later_call() -> TestResult {
+        let directory = tempdir()?;
+        for name in ["Tree", ".Tree.old-1-0", ".Tree.old-kept"] {
+            tree(&directory.path().join(name))?;
+        }
+        remove_tree_when_free(&directory.path().join("tREE"))?;
+        assert_eq!(entries(directory.path())?, 1);
+        assert!(directory.path().join(".Tree.old-kept").exists());
+        Ok(())
+    }
 }

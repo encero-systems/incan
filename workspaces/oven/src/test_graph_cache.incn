@@ -1,5 +1,7 @@
 """A published graph's relationships are read by the keys a term selects; its origins and digest once."""
 
+from pub::incan_platform.names import folder_name
+
 from std.fs import Path
 from rust::incan_std_testing import TestEnv
 from rust::std::time import Instant
@@ -60,7 +62,7 @@ pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: Test
     store = project.joinpath("store")
     make_directory(store)?
     env.set(BAKERY_OVERRIDE, store.0)
-    io_result(project.joinpath("store-alias").symlink_to(store))?
+    folder_name(store.0, project.joinpath("store-alias").0)?
     source = project.joinpath("main.incn")
     asset = project.joinpath("message.txt")
     write(source, "def main() -> None:\n    pass\n")?

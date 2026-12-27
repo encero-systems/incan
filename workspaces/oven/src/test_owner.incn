@@ -4,6 +4,8 @@ engine serving; while it waits, it names the request an engine is still finishin
 workers wherever they listen; a resident's socket path stays short however deep its home is.
 """
 
+from pub::incan_platform.names import folder_name
+
 from std.fs import Path
 from std.environ import get_or
 from rust::std::os::unix::process import CommandExt
@@ -119,7 +121,7 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
     assert not socket.startswith(deep.0)
     assert socket_prefix(deep.0)? == prefix
     alias = scratch.path().joinpath("linked-deep")
-    io_result(alias.symlink_to(deep))?
+    folder_name(deep.0, alias.0)?
     assert socket_prefix(alias.0)? == prefix
     assert socket_prefix(scratch.path().0)? != prefix
     bindable(f"{prefix}rabcdefghij")?

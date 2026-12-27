@@ -12,10 +12,12 @@ use std::process::{Child, Command, Stdio};
 /// replaced. Only its owner can reach the file; when it cannot be made so, the stream is null as it is without a path.
 /// Bounding the file is the service's own work.
 ///
-/// On Unix the service leads a process group of its own and starts with an empty signal mask. On Windows it has no
-/// console, and the starter's three standard handles can no longer be inherited, now or later: a service would hold
-/// them open, and whoever reads the starter's output would wait for the service to end. A stream that the starter
-/// passes to another child on purpose still reaches it. A service that is started inside a job stays in it.
+/// On Unix the service leads a session of its own, and so a process group of its own, without a controlling terminal,
+/// and starts with an empty signal mask: a terminal that the starter runs in neither signals the service nor stops it
+/// when it reads or writes there. On Windows it has no console, and the starter's three standard handles can no longer
+/// be inherited, now or later: a service would hold them open, and whoever reads the starter's output would wait for
+/// the service to end. A stream that the starter passes to another child on purpose still reaches it. A service that is
+/// started inside a job stays in it.
 ///
 /// On Windows Ctrl+C, Ctrl+Break and a closing window in the starter's console do not reach the service, and it
 /// outlives a starter that exits or is ended. Signing out ends it, and so does the end of a job that it was started in,
@@ -28,7 +30,18 @@ pub fn spawn_detached(command: &mut Command, errors: Option<String>) -> io::Resu
         use std::os::unix::process::CommandExt;
 
         let _ = errors;
-        crate::spawn_unmasked(command.process_group(0))
+        // SAFETY: the callback runs in the child before it starts its program and makes only the system calls
+        // `getsid`, `getpid` and `setsid`, which take no lock. A command started here before carries this callback
+        // twice, and the first call has made the session already.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::getsid(0) != libc::getpid() && libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        crate::spawn_unmasked(command)
     }
     #[cfg(windows)]
     {
@@ -158,7 +171,19 @@ mod tests {
     fn a_copy_plays_its_role() -> Result<(), Box<dyn std::error::Error>> {
         match std::env::var(ROLE).as_deref() {
             Ok("service") => std::thread::sleep(LIFE),
-            Ok("starter") => println!("service {}.", spawn_detached(&mut copy("service")?, None)?.id()),
+            Ok("starter") => {
+                #[cfg(target_os = "linux")]
+                take_terminal()?;
+                let id = spawn_detached(&mut copy("service")?, None)?.id();
+                println!("service {id}.");
+                // Linux clears a session's terminal when its leader ends, so the service is read while its starter
+                // runs.
+                #[cfg(target_os = "linux")]
+                {
+                    let (session, terminal) = session_and_terminal(id)?;
+                    println!("session {session} terminal {terminal}.");
+                }
+            }
             #[cfg(windows)]
             Ok("echo") => {
                 let mut line = String::new();
@@ -182,8 +207,10 @@ mod tests {
             Ok("speaker") => eprintln!("a last word"),
             #[cfg(windows)]
             Ok("owner") => {
+                let earlier = copy("service")?.stdout(Stdio::null()).spawn()?.id();
                 super::end_children_with_this_process()?;
-                println!("service {}.", copy("service")?.stdout(Stdio::null()).spawn()?.id());
+                let later = copy("service")?.stdout(Stdio::null()).spawn()?.id();
+                println!("earlier {earlier}, service {later}.");
                 std::thread::sleep(LIFE);
             }
             _ => {}
@@ -202,13 +229,83 @@ mod tests {
         Ok(crate::process_arguments()?.iter().any(|(listed, _)| *listed == id))
     }
 
-    /// A reader of the starter's output and errors is done when the starter is, though the service still runs.
+    /// The session and the controlling terminal of the process `id` as Linux lists them; a terminal of 0 is none.
+    #[cfg(target_os = "linux")]
+    fn session_and_terminal(id: u32) -> Result<(u32, i64), Box<dyn std::error::Error>> {
+        let status = std::fs::read_to_string(format!("/proc/{id}/stat"))?;
+        // The program name can hold spaces and parentheses; the fields after it are state, parent, group, session and
+        // terminal.
+        let (_, fields) = status.rsplit_once(')').ok_or("a malformed process status")?;
+        let mut fields = fields.split_whitespace().skip(3);
+        let session = fields.next().ok_or("no session")?.parse()?;
+        let terminal = fields.next().ok_or("no terminal")?.parse()?;
+        Ok((session, terminal))
+    }
+
+    /// Lead a session of its own whose controlling terminal is this process's input, as a program that a terminal
+    /// window starts is in such a session. The starter does this itself rather than through a callback in the test's
+    /// start of it: a callback makes the test process fork, and until the copy starts its program it holds files that
+    /// other tests write and then run.
+    #[cfg(target_os = "linux")]
+    fn take_terminal() -> std::io::Result<()> {
+        // SAFETY: both calls take plain integers and change only this process's session and terminal.
+        if unsafe { libc::setsid() } == -1 || unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A new pseudo-terminal: the side that keeps it open, and the side a program has as its terminal.
+    #[cfg(target_os = "linux")]
+    fn pseudo_terminal() -> std::io::Result<(std::fs::File, std::fs::File)> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // SAFETY: the call takes plain flags and returns a new descriptor or -1.
+        let opened = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if opened < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the descriptor is new and nothing else owns it.
+        let controller = unsafe { std::fs::File::from_raw_fd(opened) };
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: the descriptor is open for each call, and `name` is writable for its whole length.
+        if unsafe { libc::grantpt(opened) } != 0
+            || unsafe { libc::unlockpt(opened) } != 0
+            || unsafe { libc::ptsname_r(opened, name.as_mut_ptr(), name.len()) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `ptsname_r` succeeded, so `name` holds a terminated path.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        let terminal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name.to_str().map_err(std::io::Error::other)?)?;
+        Ok((controller, terminal))
+    }
+
+    /// A reader of the starter's output and errors is done when the starter is, though the service still runs. On
+    /// Linux the starter runs from a terminal of its own, as one started in a terminal window does, and the service
+    /// keeps neither the starter's session nor that terminal.
     #[test]
     fn a_service_does_not_hold_its_starter_s_output() -> Result<(), Box<dyn std::error::Error>> {
+        let mut starter = copy("starter")?;
+        // The starter takes its input as its terminal.
+        #[cfg(target_os = "linux")]
+        let _controller = {
+            let (controller, terminal) = pseudo_terminal()?;
+            starter.stdin(terminal);
+            controller
+        };
+        #[cfg(not(target_os = "linux"))]
+        starter.stdin(Stdio::piped());
         let begun = Instant::now();
-        let output = copy("starter")?.stdin(Stdio::piped()).output()?;
+        let output = starter.output()?;
         assert!(begun.elapsed() < LIFE / 2, "the reader waited for the service");
-        let id = service(&String::from_utf8(output.stdout)?).ok_or("no service was started")?;
+        let printed = String::from_utf8(output.stdout)?;
+        let id = service(&printed).ok_or("no service was started")?;
         #[cfg(windows)]
         {
             assert!(lives(id)?);
@@ -218,7 +315,17 @@ mod tests {
             assert!(stopped.status.success());
         }
         #[cfg(unix)]
-        assert!(id > 0);
+        {
+            let group = libc::pid_t::try_from(id)?;
+            // SAFETY: `killpg` takes plain integers; the service leads its own group, which holds nothing else.
+            let ended = unsafe { libc::killpg(group, libc::SIGKILL) };
+            assert_eq!(ended, 0, "the service does not lead a group of its own");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            printed.contains(&format!("session {id} terminal 0.")),
+            "the service kept its starter's session or terminal: {printed}"
+        );
         Ok(())
     }
 
@@ -382,7 +489,8 @@ mod tests {
         Ok(())
     }
 
-    /// What a service started ends with it, also when the service is ended from outside.
+    /// What a service started ends with it, also when the service is ended from outside. What it had started before it
+    /// asked for that lives on.
     #[cfg(windows)]
     #[test]
     fn what_a_service_started_ends_with_it() -> Result<(), Box<dyn std::error::Error>> {
@@ -396,14 +504,20 @@ mod tests {
             text.push(char::from(byte[0]));
         }
         let id = service(&text).ok_or("no service was started")?;
-        assert!(lives(id)?);
+        let earlier = text.split_once("earlier ").and_then(|(_, rest)| rest.split_once(','));
+        let earlier: u32 = earlier.ok_or("no earlier process was started")?.0.parse()?;
+        assert!(lives(id)? && lives(earlier)?);
         owner.kill()?;
         owner.wait()?;
         let ended = Instant::now() + Duration::from_secs(5);
         while lives(id)? && Instant::now() < ended {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!lives(id)?);
+        let (ended, kept) = (!lives(id)?, lives(earlier)?);
+        let stopped = Command::new("taskkill")
+            .args(["/f", "/pid", &earlier.to_string()])
+            .output()?;
+        assert!(ended && kept && stopped.status.success(), "{ended} {kept}");
         Ok(())
     }
 }

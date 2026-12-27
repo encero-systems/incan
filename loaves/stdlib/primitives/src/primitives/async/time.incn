@@ -30,10 +30,11 @@ Examples:
 from std.primitives.async import Send, Static
 from std.primitives.errors import Error
 from rust::incan_std_primitives::task import RuntimeFuture
-from rust::incan_std_primitives::time import clamp_seconds, clamp_millis
-from rust::incan_std_primitives::__private::tokio::time import (
-    sleep as tokio_sleep,
-    timeout as tokio_timeout,
+from rust::incan_std_primitives::time import (
+    clamp_seconds,
+    clamp_millis,
+    sleep as runtime_sleep,
+    timeout as runtime_timeout,
 )
 
 pub model TimeoutError with Error:
@@ -107,7 +108,7 @@ pub async def sleep(seconds: float) -> None:
     Example:
         await sleep(0.1)
     """
-    await tokio_sleep(clamp_seconds(seconds))
+    await runtime_sleep(clamp_seconds(seconds))
 
 
 pub async def sleep_ms(milliseconds: int) -> None:
@@ -117,7 +118,7 @@ pub async def sleep_ms(milliseconds: int) -> None:
     Example:
         await sleep_ms(100)
     """
-    await tokio_sleep(clamp_millis(milliseconds))
+    await runtime_sleep(clamp_millis(milliseconds))
 
 
 pub async def timeout[T with (Send, Static), TaskFuture with RuntimeFuture[T]](seconds: float, task: TaskFuture) -> Result[T, TimeoutError]:
@@ -127,7 +128,7 @@ pub async def timeout[T with (Send, Static), TaskFuture with RuntimeFuture[T]](s
     If the deadline expires, the supplied future is cancelled by being dropped. This is cancel-safe for futures that do
     not need to finish after their final suspension point; spawn the work first if it must be durable once spawned.
     """
-    match await tokio_timeout(clamp_seconds(seconds), task):
+    match await runtime_timeout(clamp_seconds(seconds), task):
         Ok(value) => return Ok(value)
         Err(_err) => return Err(TimeoutError())
 
@@ -139,6 +140,6 @@ pub async def timeout_ms[T with (Send, Static), TaskFuture with RuntimeFuture[T]
     If the deadline expires, the supplied future is cancelled by being dropped. This is cancel-safe for futures that do
     not need to finish after their final suspension point; spawn the work first if it must be durable once spawned.
     """
-    match await tokio_timeout(clamp_millis(milliseconds), task):
+    match await runtime_timeout(clamp_millis(milliseconds), task):
         Ok(value) => return Ok(value)
         Err(_err) => return Err(TimeoutError())

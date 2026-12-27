@@ -14,6 +14,8 @@ installer that stops leaves it whole for the next one.
 from rust::std::fs import File as NativeFile, Metadata, Permissions, copy as copy_file, create_dir, hard_link
 from rust::std::fs import set_permissions, symlink_metadata
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt
+from rust::incan_std_primitives::file_status import FileStatus
+from pub::incan_platform.store.backing import file_id_text
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from release_trust import Carried
@@ -33,7 +35,7 @@ model LinkedFile:
 model StagedTree:
     """The packed members a staging has placed, so a file with several links is cloned once and linked after."""
 
-    # Each multiply linked file, by its device and inode.
+    # Each multiply linked file, by its volume, whole id and creation time.
     linked: Dict[str, LinkedFile] = {}
     # Each staged directory and the packed one it copies, in creation order, for their metadata once filled.
     directories: list[tuple[Path, Path]] = []
@@ -110,7 +112,9 @@ def stage_file(
 ) -> Result[None, str]:
     """Clone one packed file, or link it to its first staged placement when the tree links it several times."""
     if metadata.nlink() > 1u64:
-        key = f"{metadata.dev()}:{metadata.ino()}"
+        observed = FileStatus.of_metadata(metadata).map_err((error) => str(error))?
+        object_id = file_id_text(observed.file_id, observed.file_id_high, observed.created)
+        key = f"{observed.volume}:{object_id}"
         if let Some(found) = staged.linked.get(key):
             mut linked = found.clone()
             linked.placed += 1

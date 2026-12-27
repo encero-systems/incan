@@ -55,7 +55,8 @@ pub fn timestamp_ns(seconds: i64, nanos: i64) -> i64 {
 /// and Windows. A case-insensitive lookup that finds the entry under another spelling returns the stored one; on
 /// Windows that includes a short 8.3 name and a name whose final dots or spaces the path rules drop, and a junction is
 /// a link. A missing entry, one below a path that is no directory, the root of a volume on Windows, and every other
-/// host give no entry: there the exact name is all a lookup can match.
+/// host give no entry. A case-insensitive directory on another host can still find an entry under another spelling,
+/// and only the directory's listing names the stored one.
 pub fn named_entry(path: &str) -> io::Result<Option<(String, bool, bool)>> {
     #[cfg(target_os = "macos")]
     {
@@ -276,6 +277,20 @@ mod windows {
             let drive = std::env::var("SystemDrive")?;
             let entry = named_entry(Path::new(&format!(r"{drive}\DOCUMENTS and settings")))?;
             assert_eq!(entry, Some(("Documents and Settings".to_owned(), false, true)));
+            Ok(())
+        }
+
+        /// A short 8.3 name finds the entry and gives the stored one. A volume can be told to make none, and then there
+        /// is nothing to ask for.
+        #[test]
+        fn a_short_name_gives_the_stored_name() -> TestResult {
+            let drive = std::env::var("SystemDrive")?;
+            let short = format!(r"{drive}\PROGRA~1");
+            if std::fs::metadata(&short).is_ok() {
+                let stored = named_entry(Path::new(&short))?.ok_or("the short name names nothing")?.0;
+                assert!(!stored.contains('~'), "{stored}");
+                assert!(std::fs::metadata(format!(r"{drive}\{stored}"))?.is_dir());
+            }
             Ok(())
         }
 

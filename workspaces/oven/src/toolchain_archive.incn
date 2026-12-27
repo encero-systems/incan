@@ -1,5 +1,6 @@
 """Pack the installed toolchain's named closure, rewriting paths at the archive boundary."""
 
+from pub::incan_platform.names import folder_name
 from pub::incan_platform.store import sync_durable
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
@@ -1188,9 +1189,7 @@ def install_unpacked(
         Some(value) => Some(string_value(value)?)
     sysroot = retain_install_runtime(rust_root, stage, dispatch)?
     sysroot_link = stage.joinpath("sysroot")
-    symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
-        (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",
-    )?
+    folder_name(install_runtime_link(sysroot), sysroot_link.0)?
     if io_result(sysroot_link.resolve())?.0 != sysroot.root():
         return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
     native = stage.joinpath("native")

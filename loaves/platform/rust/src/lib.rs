@@ -30,6 +30,7 @@ pub use folder_owner::{
 };
 pub use mirror_path::mirror_relative;
 pub use named_program::named_program;
+pub use names::{folder_name, folder_name_target, immutable_file_name, name_leads_to, remove_file_name, retire_folder};
 pub use ownership::{
     EntropySource, EntryStatus, create_private, entry_status, only_owner_opens, only_owner_reaches, own_owner,
     path_owner, peer_owner, refuse_writes, restrict_to_owner,
@@ -41,7 +42,8 @@ pub use process_boundary::{
     short_endpoint_folder, spawn_unmasked, stream_as_stdio, stream_descriptor, wait_socket, write_socket,
 };
 pub use process_group::{
-    ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, signal_name, without_window,
+    ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, run_program, signal_name,
+    without_window,
 };
 pub use process_leases::{hold_lease, open_free_lease};
 pub use process_list::process_arguments;
@@ -84,6 +86,7 @@ mod folder_owner;
 mod local_sockets_tests;
 mod mirror_path;
 mod named_program;
+mod names;
 mod ownership;
 #[cfg(test)]
 mod primitive_children;
@@ -316,7 +319,7 @@ pub fn current_process_footprint() -> io::Result<u64> {
 }
 
 /// The CPU time, user plus system, that the Linux process `pid` and all of its threads have used, in nanoseconds, or
-/// none once it has ended.
+/// none once it has been reaped. A process that has ended and waits to be reaped still gives the total it used.
 ///
 /// This is the process's scheduler clock, which counts in nanoseconds. The user and system times of
 /// `/proc/<pid>/stat` count in clock ticks, usually 100 a second, so they cannot tell a process that used 10 ms apart

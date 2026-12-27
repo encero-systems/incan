@@ -1,7 +1,7 @@
 """Simple lexical paths for primitive filesystem operations."""
 
 from rust::incan_std_primitives::directory import program_current_dir
-from rust::incan_std_primitives::filesystem import remove_entry, sync_entry, volume_space
+from rust::incan_std_primitives::filesystem import remove_directory_tree, remove_entry, sync_entry, volume_space
 from rust::std::fs import (
     copy,
     create_dir,
@@ -9,7 +9,6 @@ from rust::std::fs import (
     metadata,
     read,
     read_dir,
-    remove_dir_all,
     rename,
     set_permissions,
     write,
@@ -141,7 +140,7 @@ pub class PrimitivePath:
 
     pub def remove_directory_tree(self) -> Result[None, str]:
         """Remove this directory tree; callers remain responsible for refusing a symbolic-link root."""
-        return remove_dir_all(RustPath.new(self.value)).map_err((error) => f"{error}")
+        return remove_directory_tree(RustPath.new(self.value)).map_err((error) => f"{error}")
 
     pub def replace(self, target: PrimitivePath) -> Result[None, str]:
         """Rename this path over an explicit same-filesystem target."""

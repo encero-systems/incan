@@ -10,8 +10,9 @@ use std::path::Path;
 
 /// One observation of a file's identity, size, mode, link count and change times.
 ///
-/// `volume`, `file_id` and `file_id_high` together name the file. Times are seconds since the Unix epoch with their
-/// nanoseconds. At most one of `regular`, `directory` and `link` is true; a socket or a device has none of them.
+/// `volume`, `file_id`, `file_id_high` and `created` together name the file. Modification and change times are seconds
+/// since the Unix epoch with their nanoseconds. At most one of `regular`, `directory` and `link` is true; a socket or a
+/// device has none of them.
 ///
 /// A limit on Windows: a write through a mapped view (`CreateFileMapping`, `MapViewOfFile`) need not update the
 /// last-write time, as Microsoft documents, and was measured to keep the size, both times and the file id. There an
@@ -24,6 +25,10 @@ pub struct FileStatus {
     pub file_id: i64,
     /// Always 0 on Unix; on Windows the high eight bytes of the 128-bit file id, which only ReFS fills.
     pub file_id_high: i64,
+    /// The creation time: Unix nanoseconds since 1970, Windows ticks of 100 nanoseconds since 1601, or 0 where the
+    /// filesystem records none. A Unix time outside the signed nanosecond range refuses the observation. Writes,
+    /// renames, hard links and attribute changes preserve it.
+    pub created: i64,
     /// The length in bytes.
     pub size: i64,
     /// The mode bits on Unix; the file attributes on Windows.
@@ -67,20 +72,23 @@ impl FileStatus {
         host::of_path(path, follow)
     }
 
-    /// The status the `stat` fields of `info` give, for a caller that needs other fields of the same observation.
+    /// Project the same metadata a caller already read, without another status query. Unsupported birth time is zero;
+    /// an unrepresentable birth time or another metadata error refuses the observation.
     #[cfg(unix)]
-    pub(crate) fn of_metadata(info: &std::fs::Metadata) -> Self {
+    pub fn of_metadata(info: &std::fs::Metadata) -> io::Result<Self> {
         host::project(info)
     }
 
-    /// Whether two observations name the same file: the same volume and the same whole file id.
+    /// Whether two observations name the same file: volume, both file id halves and creation time must agree. Where the
+    /// filesystem records no creation time, zero preserves the id-only comparison.
     ///
-    /// The answer holds while one of the two files is open or keeps its name. Of an earlier observation of a file that
-    /// is gone since, a new file can have the same id: on many Unix filesystems the next one does. NTFS gives the next
-    /// file the same place with a counter in the id, which returns to its first value after 65,535 files of that place.
-    /// FAT has no lasting id. A caller that keeps an observation for longer compares size and times as well.
+    /// Windows can preserve a deleted file's creation time when the same name is recreated without a pause, so repeated
+    /// id reuse under that name can still match an earlier observation.
     pub fn same_file(&self, other: &Self) -> bool {
-        self.volume == other.volume && self.file_id == other.file_id && self.file_id_high == other.file_id_high
+        self.volume == other.volume
+            && self.file_id == other.file_id
+            && self.file_id_high == other.file_id_high
+            && self.created == other.created
     }
 }
 
@@ -99,7 +107,7 @@ mod host {
 
     /// The status of the open `file`.
     pub(super) fn of_file(file: &File) -> io::Result<FileStatus> {
-        Ok(project(&file.metadata()?))
+        project(&file.metadata()?)
     }
 
     /// The status of `path`, of the final link's target when `follow` is set, else of the link itself.
@@ -109,15 +117,16 @@ mod host {
         } else {
             fs::symlink_metadata(path)?
         };
-        Ok(project(&info))
+        project(&info)
     }
 
-    /// The status the `stat` fields of `info` give.
-    pub(super) fn project(info: &Metadata) -> FileStatus {
-        FileStatus {
+    /// Project the observed stat fields, refusing a recorded birth time that cannot be represented exactly.
+    pub(super) fn project(info: &Metadata) -> io::Result<FileStatus> {
+        Ok(FileStatus {
             volume: info.dev().cast_signed(),
             file_id: info.ino().cast_signed(),
             file_id_high: 0,
+            created: creation_time(info)?,
             size: info.size().cast_signed(),
             mode: i64::from(info.mode()),
             links: info.nlink().cast_signed(),
@@ -129,7 +138,33 @@ mod host {
             directory: info.is_dir(),
             link: info.file_type().is_symlink(),
             readonly: info.mode() & WRITE_BITS == 0,
+        })
+    }
+
+    /// Read birth time from this metadata observation without another status query. Only an unsupported creation time
+    /// becomes zero; other errors and unrepresentable times refuse the observation.
+    fn creation_time(info: &Metadata) -> io::Result<i64> {
+        match info.created() {
+            Ok(created) => creation_nanos(created),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(0),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Encode a recorded Unix birth time exactly; an out-of-range time must not masquerade as an absent birth time and
+    /// permit an id-only match.
+    pub(super) fn creation_nanos(created: std::time::SystemTime) -> io::Result<i64> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file creation time is outside the signed nanosecond range",
+            )
+        };
+        let nanos = match created.duration_since(std::time::UNIX_EPOCH) {
+            Ok(since) => i128::try_from(since.as_nanos()).map_err(|_| invalid())?,
+            Err(before) => -i128::try_from(before.duration().as_nanos()).map_err(|_| invalid())?,
+        };
+        i64::try_from(nanos).map_err(|_| invalid())
     }
 }
 
@@ -290,6 +325,7 @@ mod host {
             volume,
             file_id,
             file_id_high,
+            created: basic.creation,
             size: file_index(by_handle.size_high, by_handle.size_low),
             mode: i64::from(attributes),
             links: i64::from(by_handle.links),
@@ -732,6 +768,174 @@ mod tests {
             assert!(!next.same_file(&first));
             assert!(seen.insert((next.file_id_high, next.file_id)), "an id was given twice");
         }
+        Ok(())
+    }
+
+    /// An observation with the id of another and another creation time is of another file.
+    #[test]
+    fn an_id_with_another_creation_time_is_another_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let first = FileStatus::of_path(folder.path(), true)?;
+        let later = FileStatus {
+            created: first.created + 1,
+            ..first
+        };
+        assert!(first.same_file(&first) && !later.same_file(&first));
+        Ok(())
+    }
+
+    /// Recreating a removed file under another name cannot inherit identity through id reuse; simulate that reuse when
+    /// the host assigns a different id.
+    #[test]
+    fn a_recreated_file_under_a_new_name_is_another_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let original = folder.path().join("original");
+        let replacement = folder.path().join("replacement");
+        fs::write(&original, "first")?;
+        let first = FileStatus::of_path(&original, false)?;
+        fs::remove_file(&original)?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        fs::write(&replacement, "other")?;
+        let next = FileStatus::of_path(&replacement, false)?;
+        if first.created != 0 && next.created != 0 {
+            assert_ne!(first.created, next.created);
+            let reused = FileStatus {
+                volume: first.volume,
+                file_id: first.file_id,
+                file_id_high: first.file_id_high,
+                ..next
+            };
+            assert!(!first.same_file(&reused));
+        }
+        Ok(())
+    }
+
+    /// With no creation time, identity remains volume plus both id halves; size, write and change times are not
+    /// identity.
+    #[test]
+    fn an_unrecorded_creation_time_keeps_the_whole_id_rule() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let first = FileStatus {
+            created: 0,
+            ..FileStatus::of_path(folder.path(), true)?
+        };
+        assert!(first.same_file(&FileStatus {
+            size: first.size + 1,
+            changed_seconds: first.changed_seconds + 1,
+            ..first
+        }));
+        assert!(!first.same_file(&FileStatus {
+            file_id: first.file_id ^ 1,
+            ..first
+        }));
+        assert!(!first.same_file(&FileStatus {
+            file_id_high: first.file_id_high ^ 1,
+            ..first
+        }));
+        assert!(!first.same_file(&FileStatus {
+            volume: first.volume ^ 1,
+            ..first
+        }));
+        assert!(!first.same_file(&FileStatus { created: 1, ..first }));
+        Ok(())
+    }
+
+    /// Unix creation time is projected from the metadata already read, with zero only when unavailable.
+    #[cfg(unix)]
+    #[test]
+    fn unix_creation_time_comes_from_the_same_metadata() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let metadata = fs::metadata(folder.path())?;
+        let status = FileStatus::of_metadata(&metadata)?;
+        match metadata.created() {
+            Ok(created) => {
+                let expected = i64::try_from(created.duration_since(std::time::UNIX_EPOCH)?.as_nanos())?;
+                assert_eq!(status.created, expected);
+            }
+            Err(_) => assert_eq!(status.created, 0),
+        }
+        Ok(())
+    }
+
+    /// Nanosecond encoding preserves both signed boundaries and refuses overflow instead of inventing an absent time.
+    #[cfg(unix)]
+    #[test]
+    fn unix_creation_time_overflow_is_not_an_absent_time() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let maximum = UNIX_EPOCH
+            .checked_add(Duration::from_nanos(i64::MAX.cast_unsigned()))
+            .ok_or("cannot form maximum time")?;
+        let minimum = UNIX_EPOCH
+            .checked_sub(Duration::from_nanos(i64::MIN.unsigned_abs()))
+            .ok_or("cannot form minimum time")?;
+        assert_eq!(super::host::creation_nanos(maximum)?, i64::MAX);
+        assert_eq!(super::host::creation_nanos(minimum)?, i64::MIN);
+        for outside in [
+            maximum.checked_add(Duration::from_nanos(1)),
+            minimum.checked_sub(Duration::from_nanos(1)),
+        ] {
+            let error = super::host::creation_nanos(outside.ok_or("cannot form outside time")?)
+                .err()
+                .ok_or("overflow was accepted")?;
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+        Ok(())
+    }
+
+    /// A file stays the same file through a write, another name, a rename and an attribute change.
+    #[test]
+    fn a_changed_file_is_still_the_same_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let [path, link, moved] = ["file", "link", "moved"].map(|name| folder.path().join(name));
+        fs::write(&path, "content")?;
+        let first = FileStatus::of_path(&path, true)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_ne!(first.created, 0);
+        // Longer than a tick of the clock that stamps files, so a time that followed a change would differ.
+        let same = |path: &std::path::Path| {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            FileStatus::of_path(path, true).map(|now| now.same_file(&first))
+        };
+        fs::write(&path, "other content")?;
+        assert!(same(&path)?);
+        fs::hard_link(&path, &link)?;
+        assert!(same(&link)?);
+        fs::rename(&path, &moved)?;
+        assert!(same(&moved)?);
+        let mut permissions = fs::metadata(&moved)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&moved, permissions.clone())?;
+        let readonly = same(&moved)?;
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&moved, permissions)?;
+        assert!(readonly);
+        Ok(())
+    }
+
+    /// A new file is another one even when it has the whole id of a deleted one, which NTFS gives again after 65,535
+    /// files of one place.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates and deletes files until ids come back, 20 seconds or more"]
+    fn a_new_file_with_a_reused_id_is_another_file() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = tempdir()?;
+        let mut seen = std::collections::HashMap::new();
+        let mut reused = 0;
+        // One place gives its ids again after 65,535 files, and a new file can take one of several places.
+        for turn in 0..1_000_000 {
+            if reused == 1_000 {
+                break;
+            }
+            let path = folder.path().join(turn.to_string());
+            let status = FileStatus::of_file(&File::create_new(&path)?)?;
+            fs::remove_file(&path)?;
+            if let Some(earlier) = seen.insert((status.file_id_high, status.file_id), status) {
+                reused += 1;
+                assert!(!status.same_file(&earlier), "turn {turn}");
+            }
+        }
+        assert!(reused > 0, "no id was given twice, so nothing was compared");
         Ok(())
     }
 }

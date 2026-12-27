@@ -1,5 +1,6 @@
 """Admit the one immutable Rust runtime selected by the ordinary toolchain installer."""
 
+from pub::incan_platform.names import folder_name_target
 from pub::incan_platform.directory_retention import (
     RetainedRuntimeReceipt,
     portable_tree_digest,
@@ -118,7 +119,7 @@ pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[Re
     """Authenticate the runtime retained by the physical installation, including an installation shared by a link."""
     if not alias.is_symlink():
         return Ok(None)
-    root = io_result(alias.resolve())?
+    root = Path(folder_name_target(alias.0, home()?.0)?)
     parent = root.parent()
     # Target components and linked toolchains use the physical release generation's runtime cache.
     generation = match directory.parent().name() == TARGET_SUPPORT:
@@ -150,11 +151,11 @@ def bind_existing(generation: Path, member: str, directory: Path) -> Result[Opti
 
 pub def runtime_document(directory: Path, alias: Path, runtime: RetainedRuntimeReceipt) -> Result[Document, str]:
     """Bind a verified placement to the final installed alias and its observed metadata."""
-    root = io_result(alias.resolve())?
+    root = Path(folder_name_target(alias.0, home()?.0)?)
     if runtime.install_scope != directory.0 or root.0 != runtime.root() or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime differs from the verified selection")
     stamp = observe(alias)?.stamp
-    if io_result(alias.resolve())?.0 != root.0 or root_stamp(root.0)? != runtime.root_stamp:
+    if folder_name_target(alias.0, home()?.0)? != root.0 or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime changed during observation")
     value = JsonValue.object(
         {

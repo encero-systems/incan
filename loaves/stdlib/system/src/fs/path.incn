@@ -12,7 +12,6 @@ from rust::std::fs import (
     read_dir,
     read_link,
     remove_dir,
-    remove_dir_all,
     rename as rust_rename,
     set_permissions,
     symlink_metadata,
@@ -23,6 +22,7 @@ from rust::incan_std_primitives::filesystem import (
     error_kind,
     open_to_set_times,
     remove_entry,
+    remove_directory_tree,
     sync_entry,
 )
 from rust::incan_std_primitives::path_spelling import canonical_path, home_directory, home_relative
@@ -577,13 +577,14 @@ pub type Path = newtype str:
         Remove a directory tree.
 
         This refuses to operate on a symlink path so callers do not accidentally delete a symlink target.
+        Removing a read-only file name keeps any shared payload read-only through its other names.
 
         Returns:
             `Ok(None)` after recursive removal, or `Err(IoError)` if the path is a symlink or removal fails.
         """
         if self.is_symlink():
             return Err(_fs_error(self, "remove tree", "invalid_input", "remove_tree refuses to follow symbolic links"))
-        match remove_dir_all(RustPath.new(self.0)):
+        match remove_directory_tree(RustPath.new(self.0)):
             Ok(_) => return Ok(None)
             Err(err) => return Err(_io_error(self, "remove tree", err))
 

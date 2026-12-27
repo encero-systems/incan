@@ -304,14 +304,18 @@ fn clear_meeting_points(folder: &str) {
 pub struct PeerAddress;
 
 /// One end of a connection between two processes of this computer. Beside its socket it keeps which directions it shut
-/// down itself, which its clones share.
+/// down itself. Its clones share both: a second handle of a socket is one that Windows lets a child inherit, and a
+/// child that has it keeps the connection open.
+///
+/// A clone that the standard library makes of a socket, such as `TcpStream::try_clone`, is such a second handle, and
+/// every program started on Windows while it exists inherits it; [`LocalStream::try_clone`] is the one to use.
 #[derive(Debug)]
-pub struct LocalStream(OwnedSocket, Arc<Ending>);
+pub struct LocalStream(Arc<OwnedSocket>, Arc<Ending>);
 
 impl LocalStream {
     /// The end that a new connection's socket is.
     fn new(socket: OwnedSocket) -> Self {
-        Self(socket, Arc::default())
+        Self(Arc::new(socket), Arc::default())
     }
 
     /// Make two connected ends. They meet at a socket file with a random name in the user's private endpoint folder,
@@ -389,7 +393,7 @@ impl LocalStream {
 
     /// End one or both directions. What waits in them on this end or a clone of it wakes, also while the peer keeps its
     /// own end open, and the peer reads the end of the stream. Ending only the reading can also end a send that another
-    /// thread is blocked in, with an error.
+    /// thread is blocked in, with an error, and Windows ends the whole connection once the peer sends more.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         let (how, reading, writing) = match how {
             Shutdown::Read => (0, true, false),
@@ -404,9 +408,9 @@ impl LocalStream {
         Ok(())
     }
 
-    /// Another handle of the same end.
+    /// Another owner of the same end, which stays open until the last one is dropped.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self(self.0.try_clone()?, Arc::clone(&self.1)))
+        Ok(Self(Arc::clone(&self.0), Arc::clone(&self.1)))
     }
 
     /// Read waiting bytes without consuming them.
@@ -422,13 +426,6 @@ impl LocalStream {
             let count = unsafe { recv(socket, buffer.as_mut_ptr(), length(buffer.len()), flags) };
             usize::try_from(count).map_err(|_| io::Error::last_os_error())
         })
-    }
-}
-
-impl From<LocalStream> for OwnedSocket {
-    /// Give up the end's socket, for instance to hand it to a child.
-    fn from(stream: LocalStream) -> Self {
-        stream.0
     }
 }
 
@@ -586,6 +583,10 @@ pub fn dial_nonblocking(path: &str) -> io::Result<LocalStream> {
 
 /// Wait on one borrowed socket for input or output. A closed socket, hangup, error or shutdown of either end wakes its
 /// owner.
+///
+/// The bound ends at a tick of the system's clock, about every 16 milliseconds. So a wait can end about that long after
+/// its bound, and one with a bound shorter than a tick can end before it; a caller that needs at least that time
+/// compares the clock itself.
 pub fn wait_socket(stream: &LocalStream, writing: bool, milliseconds: i64) -> io::Result<bool> {
     let socket = number(&stream.0)?;
     let started = Instant::now();

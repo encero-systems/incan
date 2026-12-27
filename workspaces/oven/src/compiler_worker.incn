@@ -15,7 +15,7 @@ from rust::std::time import Duration
 from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
-from pub::incan_platform.children import retain_child, spawn_unmasked
+from pub::incan_platform.children import retain_child, spawn_detached
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
 from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
@@ -686,7 +686,8 @@ def compiler_request_inputs(toolchain: Toolchain) -> Result[dict[str, JsonValue]
 
 def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]) -> Result[None, str]:
     """
-    Start the exact driver detached from the owner with only its immutable launch environment.
+    Start the exact driver through the Platform detached start, apart from the owner's console interrupts,
+    with only its immutable launch environment.
     """
     mut listener = listen(f"{endpoint.ready}", false)?
     mut command = Command.new(toolchain.driver)
@@ -697,8 +698,6 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
             command.arg0(scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}"))
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
-    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
-    command.process_group(0)
     # A worker returns to its own directory after each request, so it must start where nothing deletes it.
     directory = resident_directory()?
     prepare_directory(directory.0)?
@@ -711,7 +710,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
         JsonValue.string(retirement_receipts(endpoint).0),
     ]))?)?
     clock = begin()
-    started_child = spawn_unmasked(command).map_err((error) => f"cannot start compiler worker: {error}")
+    started_child = spawn_detached(command, None).map_err((error) => f"cannot start compiler worker: {error}")
     if started_child.is_err():
         discard_file(settings)
     mut child = started_child?

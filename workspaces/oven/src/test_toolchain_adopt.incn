@@ -1,7 +1,9 @@
 """A packed tree holds what its archive unpacks to, and an installation stages it as it stages that archive."""
 
 from rust::std::fs import Permissions, hard_link, set_permissions, symlink_metadata
-from rust::std::os::unix::fs import MetadataExt, PermissionsExt, symlink
+from rust::std::os::unix::fs import PermissionsExt, symlink
+from rust::incan_std_primitives::file_status import FileStatus
+from pub::incan_platform.store.backing import file_id_text
 from rust::std::process import Command
 from rust::std::time import UNIX_EPOCH
 from std.encoding.base64 import b64decode, b64encode
@@ -9,6 +11,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.names import immutable_file_name
 from error_text import encoding_result
 from files import make_directory, read_bytes, write
 from observation import observed_metadata
@@ -101,7 +104,8 @@ def staged_pack(root: Path, stage: Path) -> Result[ArchivePayloads, str]:
         set_permissions(stage.joinpath(name).0, Permissions.from_mode(292u32)).map_err((error) => str(error))?
     payload = root.joinpath("payload/native.rlib")
     fixture(payload, "native bytes\n")?
-    symlink(payload.0, stage.joinpath("lib/native.rlib").0).map_err((error) => str(error))?
+    io_result(payload.chmod(true))?
+    immutable_file_name(payload.0, stage.joinpath("lib/native.rlib").0)?
     mut payloads = ArchivePayloads()
     for relative in ["bin/tool", "lib/a.rlib", "lib/b.rlib", "lib/native.rlib"]:
         member = stage.joinpath(relative)
@@ -149,7 +153,8 @@ def member_lines(
             listed.append(f"{path}/ {mode} {seconds}")
             member_lines(entry, path + "/", listed, first)?
         else:
-            inode = f"{metadata.dev()}:{metadata.ino()}"
+            status = FileStatus.of_metadata(metadata).map_err((error) => str(error))?
+            inode = f"{status.volume}:{file_id_text(status.file_id, status.file_id_high, status.created)}"
             if inode not in first:
                 first[inode] = path
             digest = hexlify(sha256.digest(read_bytes(entry)?))

@@ -4,6 +4,11 @@ from std.async.race import race_timeout
 from std.async.time import sleep
 
 
+async def ready() -> int:
+    """Complete without suspending, so readiness wins over a zero deadline."""
+    return 7
+
+
 async def quick() -> int:
     await sleep(0.01)
     return 7
@@ -15,6 +20,8 @@ async def slow() -> int:
 
 
 pub async def main() -> None:
+    """Exercise public race deadlines with ready and suspending tasks."""
+    assert await race_timeout(0.0, ready()) == Some(7)
     match await race_timeout(0.5, quick()):
         Some(value) => println(f"finished {value}")
         None => println("deadline won")

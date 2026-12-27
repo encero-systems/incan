@@ -395,9 +395,10 @@ pub fn peer_pid(_stream: &UnixStream) -> io::Result<i64> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no Unix peer process probe"))
 }
 
-/// Read `pid` as a process number of this host, or refuse a number that does not fit one.
+/// Read `pid` as a process number of this host, or refuse a number that does not fit one. A negative number fits the
+/// signed `pid_t` but names a process group, never a process.
 fn host_pid(pid: i64) -> io::Result<libc::pid_t> {
-    libc::pid_t::try_from(pid).map_err(|_| {
+    libc::pid_t::try_from(pid).ok().filter(|pid| *pid >= 0).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{pid} is not a process number on this host"),
@@ -437,8 +438,9 @@ impl ProcessProbe {
         Ok(ProcessProbe { pid })
     }
 
-    /// Read the process's kernel start time; None once it ended, including while it awaits reaping. The held stat
-    /// file of a reaped process reads as gone, even after its PID was reused.
+    /// Read the process's kernel start time; None once it ended, including while it awaits reaping, but not while
+    /// another thread runs after its first one ended. The held stat file of a reaped process reads as gone, even after
+    /// its PID was reused.
     #[cfg(target_os = "linux")]
     pub fn stamp(&self) -> io::Result<Option<i64>> {
         let Some(file) = &self.stat else {
@@ -491,18 +493,20 @@ fn process_stamp(pid: i64) -> io::Result<Option<i64>> {
     Ok(Some(i64::try_from(stamp).map_err(io::Error::other)?))
 }
 
-/// Read a process's start time from its stat line. Parse after the final parenthesis because comm may contain spaces.
+/// Read a process's start time from its stat line, or none once the process has ended under the rule the process
+/// walk follows (`linux_process_ended`). Parse after the final parenthesis because comm may contain spaces and
+/// parentheses.
 #[cfg(target_os = "linux")]
 fn stat_stamp(stat: &str) -> io::Result<Option<i64>> {
     let (_, fields) = stat
         .rsplit_once(')')
         .ok_or_else(|| io::Error::other("malformed process stat"))?;
-    let mut fields = fields.split_whitespace();
-    if matches!(fields.next(), Some("Z" | "X" | "x")) {
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    if crate::process_table::linux_process_ended(&fields) {
         return Ok(None);
     }
     let started = fields
-        .nth(18)
+        .get(19)
         .ok_or_else(|| io::Error::other("missing process start time"))?;
     Ok(Some(started.parse().map_err(io::Error::other)?))
 }

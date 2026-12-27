@@ -1,5 +1,6 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
+from pub::incan_platform.names import name_leads_to
 from rust::std::process import Command, Output, Stdio
 from rust::std::env::consts import OS
 from rust::std::fs import File, FileTimes
@@ -324,8 +325,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
     match runtime:
         Some(admitted) =>
             alias = initial_driver.parent().parent().joinpath("sysroot")
-            assert alias.is_symlink()
-            assert io_result(alias.resolve())?.0 == admitted.root
+            assert name_leads_to(alias.0, admitted.root)?
             driver_identity = binary_fact(store, initial_driver.parent(), driver, "src/driver.rs")?
             launched = Command.new(initial_driver.0).env_remove("RUSTC_BOOTSTRAP").output().map_err(
                 (error) => error.to_string(),

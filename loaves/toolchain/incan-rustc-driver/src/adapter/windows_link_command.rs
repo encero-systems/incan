@@ -132,8 +132,10 @@ mod tests {
             let mut expected: Vec<String> = before.iter().map(|&argument| argument.to_owned()).collect();
             expected.push(format!("@{}", listed.display()));
             assert_eq!(given, expected);
-            // No folder of these names exists, so each path stays as it was given.
-            assert_eq!(read(listed)?[..arguments.len()], arguments);
+            // No folder of these names exists, so each path stays as it was given. LLVM's linker gets the folder the
+            // link was started in before them.
+            let first = usize::from(!before.is_empty());
+            assert_eq!(read(listed)?[first..][..arguments.len()], arguments);
             std::fs::write(listed, "/OUT:a.exe")?;
             assert!(read(listed).is_err());
         }

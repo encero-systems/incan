@@ -24,6 +24,7 @@ from source_archive_stage import write_entries
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.path_places import joined_place, place_parts
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.path_components import place_below
 
 # The store's directories: a bare mirror per repository, an extracted tree per commit, and private stages.
@@ -494,14 +495,14 @@ def write_tree(tree: Path, entries: list[TarEntry]) -> Result[None, str]:
 
 
 def place_directory(staged: Path, target: Path) -> Result[None, str]:
-    """Publish a complete immutable directory, also accepting a concurrent publisher of the same identity."""
+    """Publish an immutable directory once held files are released, accepting a concurrent identical publisher."""
     make_directory(target.parent())?
-    match staged.rename(target):
+    match rename_directory(staged.0, target.0):
         Ok(_) => return Ok(None)
         Err(error) =>
             if target.is_dir():
                 return Ok(None)
-            return Err(f"cannot place {target.0}: {error.message()}")
+            return Err(f"cannot place {target.0}: {error}")
 
 
 def repository_key(repository: str) -> str:

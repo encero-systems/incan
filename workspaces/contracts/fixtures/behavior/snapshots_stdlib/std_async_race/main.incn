@@ -1,4 +1,4 @@
-# behavior: Standard library snapshots include a loop calling the compiled Data Loaf's GCD (#3532).
+# behavior: Standard library snapshots include a loop calling the compiled Data Loaf's GCD (#3532); public sleeps and timeouts share the precise wait route, and ready work wins at a zero deadline.
 # expect-stdout:
 #  answered by cache
 #  1

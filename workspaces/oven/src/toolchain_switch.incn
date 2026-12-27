@@ -1,5 +1,7 @@
 """Prepare and retire sibling installations around the home's single executable selector."""
 
+from pub::incan_platform.names import retire_folder
+
 from rust::std::fs import rename
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -129,7 +131,7 @@ def retire(directory: Path) -> Result[None, str]:
     if directory.is_dir():
         if admitted_identity(directory)?.is_some():
             restore_selection(directory, None)?
-        io_result(directory.remove_tree())?
+        _ = retire_folder(directory.0)?
     return Ok(None)
 
 

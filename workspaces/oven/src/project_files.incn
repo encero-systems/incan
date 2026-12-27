@@ -53,16 +53,15 @@ pub def project_file(file: Path) -> Result[bool, str]:
     """
     Probe a project file at its exact name. On Darwin the name-and-type lookup replaces the ordinary status call: it
     returns the stored spelling, so an entry found under another spelling on an insensitive volume is refused. Only
-    an exactly named link needs its target checked.
+    an exactly named link needs its target checked. Elsewhere the directory's listing, which holds the stored
+    spelling, is read when the volume may have found the file under another spelling.
     """
-    if OS == "windows":
-        # A Windows volume finds the file under any case; its directory's listing holds the stored spelling.
+    if OS != "macos":
         if not file.is_file():
             return Ok(false)
-        inspect_directory(file)?
+        if OS == "windows" or found_in_upper_case(file):
+            inspect_directory(file)?
         return Ok(true)
-    if OS != "macos":
-        return Ok(file.is_file())
     match named_entry(file.0):
         Ok(Some(entry)) =>
             name, regular, link = entry
@@ -88,6 +87,15 @@ pub def admitted_lock_file(file: Path) -> Result[bool, str]:
     if PROJECT_FILE_CHECKS.active:
         return discover_project_file(file)
     return project_file(file)
+
+
+def found_in_upper_case(file: Path) -> bool:
+    """
+    Whether the file's directory also finds it under its name in upper case, as a case-insensitive directory on Linux
+    does: ext4 or tmpfs with casefolding, FAT and exFAT, an SMB share, a Windows drive under WSL, or a macOS folder
+    shared into a virtual machine. A Windows volume always does.
+    """
+    return file.parent().joinpath(file.name().upper()).is_file()
 
 
 def inspect_directory(file: Path) -> Result[None, str]:

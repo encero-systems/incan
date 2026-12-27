@@ -4,7 +4,7 @@ counted once, ended attempts kept only for their window, and a status that attri
 """
 
 from rust::std::fs import remove_dir_all
-from rust::std::os::unix::fs import symlink
+from pub::incan_platform.names import folder_name
 from std.fs import Path
 from std.json import JsonValue
 from bakery import claim, find, prior_size, seal, staging
@@ -504,7 +504,7 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     # The check is given the location as written, so it sees a link the developer named; every use takes the
     # resolved location.
     home_link = scratch.path().joinpath("home-link")
-    symlink(home.0, home_link.0).map_err((error) => str(error))?
+    folder_name(home.0, home_link.0)?
     through_link = select_bakery("", Ok(home_link))?
     assert through_link.written.0 == home_link.joinpath("bakery").0, through_link.written.0
     assert through_link.path.0 == home.joinpath("bakery").0, through_link.path.0
@@ -526,7 +526,7 @@ pub def test_the_storage_root_selects_the_bakery_and_incan_bakery_overrides_it()
     unhomed = select_bakery(chosen.0, Err("no home directory"))?
     assert unhomed.path.0 == chosen.0 and unhomed.source == "INCAN_BAKERY"
     linked = scratch.path().joinpath("chosen-link")
-    symlink(chosen.0, linked.0).map_err((error) => str(error))?
+    folder_name(chosen.0, linked.0)?
     linked_selection = select_bakery(linked.0, Ok(home))?
     assert linked_selection.path.0 == chosen.0 and linked_selection.written.0 == linked.0, linked_selection.written.0
     assert select_bakery(linked.joinpath("later").0, Ok(home))?.path.0 == chosen.joinpath("later").0

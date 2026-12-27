@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use internal_models_bindings::FileStatus;
 
-use super::stable_link::file_id;
+use super::stable_link::file_object;
 use super::{DriverError, PrivateOutput};
 
 const INDEX: &str = ".sessions-v1";
@@ -136,8 +136,8 @@ fn remove_session(session: &Path) -> io::Result<()> {
     remove_file_when_free(session)
 }
 
-/// Every file of a session's finished directories with its file id, size and modification time. A `-working` directory
-/// belongs to a compile that did not finish: rustc never starts from one, and removes it by itself.
+/// Every file of a session's finished directories with its file object, size and modification time. A `-working`
+/// directory belongs to a compile that did not finish: rustc never starts from one, and removes it by itself.
 fn finished_files(session: &Path) -> io::Result<BTreeSet<String>> {
     let mut files = BTreeSet::new();
     for owner in subdirectories(session)? {
@@ -151,7 +151,7 @@ fn finished_files(session: &Path) -> io::Result<BTreeSet<String>> {
                 files.insert(format!(
                     "{}\t{}\t{}\t{}.{}",
                     file.path().strip_prefix(session).map_err(io::Error::other)?.display(),
-                    file_id(&status),
+                    file_object(&status),
                     status.size,
                     status.modified_seconds,
                     status.modified_nanos,

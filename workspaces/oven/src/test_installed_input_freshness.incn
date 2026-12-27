@@ -1,5 +1,7 @@
 """Installed-input admission, immutable selection and sealed-page contracts."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::fs import rename
 from rust::incan_std_testing import TestEnv
 from std.encoding.hex import hexlify
@@ -339,7 +341,7 @@ pub def test_a_home_admitting_an_installation_traces_its_runtime_verification(mu
     installed = toolchain_directory()?
     runtime = io_result(installed.joinpath("sysroot").resolve())?
     scratch = scratch_directory()?
-    io_result(scratch.path().joinpath("toolchains").symlink_to(installed.parent()))?
+    folder_name(installed.parent().0, scratch.path().joinpath("toolchains").0)?
     env.set("INCAN_HOME", scratch.path().0)
     count_work(runtime.0)
     _ = load_toolchain_at(installed)?

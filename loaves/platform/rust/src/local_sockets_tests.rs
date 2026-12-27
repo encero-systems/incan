@@ -84,7 +84,17 @@ fn a_dial_says_why_nobody_answers() -> TestResult {
 #[test]
 fn a_full_queue_does_not_block_a_dial() -> TestResult {
     let path = SocketPath::new("full");
-    let _listener = LocalListener::bind(path.text()?)?;
+    let listener = LocalListener::bind(path.text()?)?;
+    // A Unix listener queues as many callers as the host allows, 4,096 on current Linux and more than the dials below
+    // make; listening again with a queue of one lets a few dials fill it on every Unix host.
+    #[cfg(unix)]
+    {
+        let descriptor = i32::try_from(listener_descriptor(&listener))?;
+        // SAFETY: the descriptor is the live listener's, and listen only sets the length of its queue.
+        if unsafe { libc::listen(descriptor, 1) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     let (sent, received) = std::sync::mpsc::channel();
     let target = path.text()?.to_owned();
     std::thread::spawn(move || {
@@ -215,21 +225,24 @@ fn a_bounded_read_ends() -> TestResult {
     Ok(())
 }
 
+/// Start a program that waits for a line, so it runs until its input is closed.
+fn waiting_child() -> std::io::Result<std::process::Child> {
+    let (shell, arguments) = if cfg!(windows) {
+        ("cmd", ["/c", "set /p line="])
+    } else {
+        ("/bin/sh", ["-c", "read line"])
+    };
+    Command::new(shell)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+}
+
 /// A probe gives a running process one unchanging start time, and none once it ended, however it is asked.
 #[test]
 fn a_probe_reports_a_process_until_it_ends() -> TestResult {
-    let (shell, option) = if cfg!(windows) {
-        ("cmd", "/c")
-    } else {
-        ("/bin/sh", "-c")
-    };
-    // The child waits for a line, so it runs until this test closes its input.
-    let line = if cfg!(windows) { "set /p line=" } else { "read line" };
-    let mut child = Command::new(shell)
-        .args([option, line])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
+    let mut child = waiting_child()?;
     let pid = i64::from(child.id());
     let probe = ProcessProbe::open(pid)?;
     let started = probe.stamp()?;
@@ -244,7 +257,7 @@ fn a_probe_reports_a_process_until_it_ends() -> TestResult {
 }
 
 /// A number that no process has gives a probe that reports it gone, also one that Windows rounds to a running process;
-/// a number that no process can have is an error.
+/// a number that no process can have, too large or negative, is an error.
 #[test]
 fn a_probe_of_no_process_reports_none() -> TestResult {
     if cfg!(windows) {
@@ -255,6 +268,10 @@ fn a_probe_of_no_process_reports_none() -> TestResult {
         assert_eq!(ProcessProbe::open(i64::from(u32::MAX - 3))?.stamp()?, None);
     }
     assert!(ProcessProbe::open(1 << 40).is_err());
+    assert!(
+        ProcessProbe::open(-1).is_err(),
+        "a negative number is probed as a process that ended"
+    );
     Ok(())
 }
 
@@ -309,5 +326,112 @@ fn the_short_socket_folder_is_absolute() -> TestResult {
     if cfg!(unix) {
         assert_eq!(folder, "/tmp/i-501");
     }
+    Ok(())
+}
+
+/// A read that ran out of time costs nothing: what the peer sends later arrives whole. Without a time a read waits
+/// again.
+#[test]
+fn a_read_after_its_time_loses_nothing() -> TestResult {
+    let (mut near, mut far) = LocalStream::pair()?;
+    near.set_read_timeout(Some(Duration::from_millis(20)))?;
+    let mut read = [0; 3];
+    for _ in 0..5 {
+        assert!(near.read(&mut read).is_err());
+        far.write_all(b"abc")?;
+        near.read_exact(&mut read)?;
+        assert_eq!(std::mem::take(&mut read), *b"abc");
+    }
+    near.set_read_timeout(None)?;
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        far.write_all(b"def")
+    });
+    near.read_exact(&mut read)?;
+    writer.join().map_err(|_| "the writer panicked")??;
+    assert_eq!(&read, b"def");
+    Ok(())
+}
+
+/// The end of a stream stays open while a clone of it does.
+#[test]
+fn a_clone_keeps_its_end_open() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    let mut kept = near.try_clone()?;
+    drop(near);
+    kept.write_all(b"a")?;
+    far.read_exact(&mut [0; 1])?;
+    assert!(!wait_socket(&far, false, 20)?, "the peer saw an end");
+    drop(kept);
+    assert_eq!(far.read(&mut [0; 1])?, 0);
+    Ok(())
+}
+
+/// A program that is started while a connection is open does not keep it: its peer sees the end once this process drops
+/// its last owner of the end, though the program still runs.
+#[test]
+fn a_started_program_does_not_keep_a_connection() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    let clone = near.try_clone()?;
+    let mut child = waiting_child()?;
+    drop((near, clone));
+    let ended = wait_socket(&far, false, 2_000);
+    child.kill()?;
+    child.wait()?;
+    assert!(ended?, "the started program kept the connection open");
+    assert_eq!(far.read(&mut [0; 1])?, 0);
+    Ok(())
+}
+
+/// A connection that a nonblocking listener takes waits for its input on Windows as on Unix.
+#[cfg(windows)]
+#[test]
+fn a_taken_connection_waits_whatever_its_listener_does() -> TestResult {
+    let path = SocketPath::new("taken");
+    let listener = LocalListener::bind(path.text()?)?;
+    listener.set_nonblocking(true)?;
+    let mut near = LocalStream::connect(path.text()?)?;
+    let (mut far, _address) = listener.accept()?;
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        near.write_all(b"late").map(|()| near)
+    });
+    let mut read = [0; 4];
+    far.read_exact(&mut read)?;
+    writer.join().map_err(|_| "the writer panicked")??;
+    assert_eq!(&read, b"late");
+    Ok(())
+}
+
+/// A link in the place of a socket is not a socket, whatever is asked, and is not followed.
+#[cfg(windows)]
+#[test]
+fn a_link_is_no_socket() -> TestResult {
+    let (target, link) = (SocketPath::new("led"), SocketPath::new("link"));
+    std::fs::create_dir(&target.0)?;
+    let inside = target.0.join("s");
+    let _listener = LocalListener::bind(inside.to_str().ok_or("not Unicode")?)?;
+    incan_std_primitives::links::create_junction(&target.0, &link.0)?;
+    let seen = [false, true].map(|follow| is_socket(link.0.to_str().unwrap_or_default(), follow));
+    let through = is_socket(link.0.join("s").to_str().ok_or("not Unicode")?, false);
+    incan_std_primitives::links::remove_junction(&link.0)?;
+    std::fs::remove_dir_all(&target.0)?;
+    for socket in seen {
+        assert!(!socket?);
+    }
+    assert!(through?, "a socket in a linked folder was not found");
+    Ok(())
+}
+
+/// Windows refuses to hand a connection to a child and to take one from a starter, and names no other way.
+#[cfg(windows)]
+#[test]
+fn a_connection_is_not_handed_to_a_child() -> TestResult {
+    let (near, mut far) = LocalStream::pair()?;
+    let refused = super::stream_as_stdio(near).err().map(|error| error.kind());
+    assert_eq!(refused, Some(ErrorKind::Unsupported));
+    assert_eq!(far.read(&mut [0; 1])?, 0, "the refused end stayed open");
+    let refused = super::inherited_stream().err().map(|error| error.kind());
+    assert_eq!(refused, Some(ErrorKind::Unsupported));
     Ok(())
 }

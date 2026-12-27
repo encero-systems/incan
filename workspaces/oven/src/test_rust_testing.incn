@@ -1,5 +1,8 @@
 """Rust facets use their test dependencies and report both passing and failing unit tests."""
 
+from core_process import issuing_oven
+from pub::incan_platform.children import join_search_path, split_search_path
+
 from std.fs import Path
 from std.environ import get_or
 from std.io import BytesIO
@@ -43,7 +46,7 @@ from pub::incan_platform.error_text import io_result
 
 pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
     """
-    1. Put a failing `rustc` first on PATH and point RUSTC at it.
+    1. Put a program that is not the Rust compiler first on PATH and point RUSTC at it.
     2. Run a Rust Loaf test that checks both lookup routes against the installed compiler.
     """
     # 1. The ambient compiler is wrong even on a host whose default Rust matches Oven's pin.
@@ -51,8 +54,10 @@ pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Res
     project = scratch.path()
     tools = project.joinpath("tools")
     make_directory(tools)?
-    decoy = tools.joinpath("rustc")
-    io_result(decoy.symlink_to("/usr/bin/false"))?
+    expected_compiler = rust_compiler(load_toolchain()?)
+    decoy = tools.joinpath(Path(expected_compiler).name())
+    # This native program is not a Rust compiler; copying it needs neither a link privilege nor a Unix utility.
+    _ = io_result(Path(issuing_oven()?).copy(decoy, true, true))?
     make_directory(project.joinpath("src"))?
     manifest = """[project]
 name = "test_compiler"
@@ -71,11 +76,14 @@ mode = "permissive"
 
     # 2. Only the test child should see the compiler selected by Oven for the build.
     oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut search = split_search_path(get_or("PATH", ""))
+    search.insert(0, tools.0)
+    path = join_search_path(search).map_err((error) => str(error))?
     output = Command.new(oven)
         .args(["test", project.0, "--fail-on-empty", "--rust-only"])
-        .env("PATH", f"{tools.0}:{get_or("PATH", "/usr/bin:/bin")}")
+        .env("PATH", path)
         .env("RUSTC", decoy.0)
-        .env("EXPECTED_RUSTC", rust_compiler(load_toolchain()?))
+        .env("EXPECTED_RUSTC", expected_compiler)
         .env_remove("RUSTUP_TOOLCHAIN")
         .output()
         .map_err((error) => str(error))?

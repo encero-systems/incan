@@ -1,5 +1,6 @@
 """Compile a Rust facet's binaries against its built libraries, and bake each one under its producer identity."""
 
+from pub::incan_platform.names import folder_name, name_leads_to
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from rust::std::env::consts import OS
@@ -392,12 +393,10 @@ def bind_binary_sysroot(view: Path, root: str) -> Result[None, str]:
     """Bind this physical view once, leaving earlier compiler generations and their readers in place."""
     alias = view.joinpath("sysroot")
     binding = io_result(alias.lock_exclusive())?
-    if alias.is_symlink():
-        pinned = io_result(alias.resolve())?
-        if pinned.0 == root:
-            return Ok(None)
-    elif not io_result(alias.try_exists())?:
-        return io_result(alias.symlink_to(Path(root)))
+    if name_leads_to(alias.0, root)?:
+        return Ok(None)
+    if not alias.exists() and not alias.is_symlink():
+        return folder_name(root, alias.0)
     return Err(f"{alias.0}: existing Rust runtime view differs from {root}")
 
 

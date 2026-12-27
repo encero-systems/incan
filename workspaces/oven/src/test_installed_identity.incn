@@ -1,5 +1,7 @@
 """A home installed from a pack keys each unit as the home it was packed from, so it reuses what that home compiled."""
 
+from pub::incan_platform.names import folder_name
+
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from publication import publish_binary
 from rust::std::fs import read_link, rename
@@ -226,7 +228,7 @@ pub def test_installed_native_inputs_are_read_only() -> Result[None, str]:
     installed = release_directory()?
     caller = root.joinpath("home")
     io_result(caller.mkdir(true, true))?
-    io_result(caller.joinpath("toolchains").symlink_to(installed.parent()))?
+    folder_name(installed.parent().0, caller.joinpath("toolchains").0)?
     probe = installed_probe_project(root)?
     source = probe.joinpath("src/main.incn")
     program = (
@@ -335,7 +337,7 @@ pub def test_a_home_whose_toolchains_directory_is_a_link_runs_a_program() -> Res
     binary = get_or("OVEN_ENGINE_BINARY", installed.joinpath("bin/incan").0)
     home = root.joinpath("home")
     io_result(home.joinpath("owners").mkdir(true, true))?
-    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    folder_name(installed.joinpath("toolchains").0, home.joinpath("toolchains").0)?
     store = root.joinpath("bakery")
     source = root.joinpath("main.incn")
     io_result(source.write_text("def main() -> None:\n    println(\"linked\")\n", "utf-8", "strict", None))?
