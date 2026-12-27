@@ -1,5 +1,7 @@
 """Procedural macro modes are selected by external policy for a complete compiler process."""
 
+from pub::incan_platform.names import folder_name
+
 from files import make_directory, write
 from macro_policy import MacroMode, read_macro_authority
 from rust_macro_inputs import macro_artifacts
@@ -70,7 +72,7 @@ pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> R
     registry = root.joinpath("registry")
     make_directory(registry)?
     linked = root.joinpath("compiler-registry")
-    io_result(linked.symlink_to(registry))?
+    folder_name(registry.0, linked.0)?
     support = registry.joinpath("libsupport.rlib")
     reader = registry.joinpath("libreader.so")
     write(support, "support bytes")?
@@ -100,7 +102,7 @@ pub def test_a_rust_consumer_retains_a_selected_incan_facades_macro_reach() -> R
     write(previous_artifacts.joinpath(reader.name()), "reader bytes")?
     current = root.joinpath("current-registry")
     make_directory(current.joinpath("entries"))?
-    io_result(current.joinpath(carried).symlink_to(previous_entry))?
+    folder_name(previous_entry.0, current.joinpath(carried).0)?
     current_artifacts = current.joinpath(carried).joinpath("artifacts")
     write(current.joinpath("closure.json"), """{"units":[
         {"entry":"support","artifact":"sibling:entries/sha256-support/artifacts/libsupport.rlib",

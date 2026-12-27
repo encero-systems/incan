@@ -9,11 +9,13 @@
 use std::io;
 use std::path::Path;
 
-/// Rename the closed file `staged` over `destination` in one step, so a reader finds the old file or the new one.
+/// Rename the closed file or complete folder `staged` to `destination` in one step, replacing an existing file.
+/// A folder replaces only an empty folder, where the host permits it. A reader finds the old entry or the new one.
 ///
 /// On Windows a refusal because either file is held is tried again for two seconds, and then returned; nothing has
 /// changed then. A read-only `destination`, a folder in its place, a file that this user may not remove and a folder
 /// that this user may not add to are refused at once, as is every other error. A program that runs counts as held.
+/// The bound preserves the error kind and reports that a program still holds a file.
 ///
 /// A name that Windows would silently turn into another one is refused there
 /// ([`crate::path_spelling::check_new_name`]).
@@ -24,14 +26,16 @@ pub fn replace_file_when_free(staged: &Path, destination: &Path) -> io::Result<(
 
 /// Remove the file `path`. On Windows a refusal because the file is held is tried again as
 /// [`replace_file_when_free`] does, and one because this user may not remove it is returned at once. A missing file is
-/// [`io::ErrorKind::NotFound`] on every host.
+/// [`io::ErrorKind::NotFound`] on every host. A link is removed itself, one to a folder included. A folder, and the
+/// place of a mounted volume, is refused at once.
 pub fn remove_file_when_free(path: &Path) -> io::Result<()> {
     host::remove(path)
 }
 
 /// Take `step`, one call that renames, exchanges or removes the entries `moved`. On Windows a refusal because a program
 /// holds one of them, or a file in one that is a folder, is tried again as [`replace_file_when_free`] does; one because
-/// this user may not remove an entry of `moved` is returned at once. Elsewhere the step is taken once.
+/// this user may not remove an entry of `moved` is returned at once. A held-file refusal after the bound says that a
+/// program still holds a file, with the original error kind. Elsewhere the step is taken once.
 ///
 /// For a step that neither [`replace_file_when_free`] nor [`remove_file_when_free`] is.
 pub fn when_free(moved: &[&Path], step: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -65,10 +69,11 @@ mod host {
 mod host {
     //! Take the step, else wait and take it again.
 
+    use crate::links::host::holds_volume;
     use crate::program_files::host::{folder, is_held};
     use std::fs::{self, OpenOptions};
     use std::io;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -110,7 +115,21 @@ mod host {
 
     /// Remove until the file is not held.
     pub(super) fn remove(path: &Path) -> io::Result<()> {
-        when_free(|| fs::remove_file(path), || is_denied(path, DELETE))
+        // The kind of the entry is asked only after a refusal, so the usual removal stays one call.
+        let kind = || fs::symlink_metadata(path).map(|found| found.file_type());
+        let is_link = || kind().is_ok_and(|kind| kind.is_symlink_dir()) && !holds_volume(path).unwrap_or(true);
+        when_free(
+            || match fs::remove_file(path) {
+                Err(refused) if refused.raw_os_error() == Some(ERROR_ACCESS_DENIED) && is_link() => {
+                    fs::remove_dir(path)
+                }
+                result => result,
+            },
+            || {
+                let folder = kind().is_ok_and(|kind| kind.is_dir() || kind.is_symlink_dir());
+                (folder && !is_link()) || is_denied(path, DELETE)
+            },
+        )
     }
 
     /// Take the step until no entry of `moved` is held.
@@ -138,10 +157,14 @@ mod host {
         loop {
             match step() {
                 Err(refused)
-                    if is_held(&refused)
-                        && started.elapsed() < BOUND
-                        && !(refused.raw_os_error() == Some(ERROR_ACCESS_DENIED) && is_final()) =>
+                    if is_held(&refused) && !(refused.raw_os_error() == Some(ERROR_ACCESS_DENIED) && is_final()) =>
                 {
+                    if started.elapsed() >= BOUND {
+                        return Err(io::Error::new(
+                            refused.kind(),
+                            format!("a program still holds a file after the held-file wait: {refused}"),
+                        ));
+                    }
                     std::thread::sleep(pause);
                 }
                 result => return result,
@@ -418,6 +441,46 @@ mod tests {
             replace_file_when_free(&staged, &file)
         })?;
         assert_eq!(fs::read_to_string(&file)?, "new");
+        Ok(())
+    }
+
+    /// A folder is no file and is held by nobody, so removing it as a file is refused at once and leaves it.
+    #[test]
+    fn a_folder_is_not_removed_as_a_file() -> TestResult {
+        let directory = tempdir()?;
+        let folder = directory.path().join("folder");
+        fs::create_dir(&folder)?;
+        let started = std::time::Instant::now();
+        assert!(remove_file_when_free(&folder).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a folder was waited for"
+        );
+        assert!(folder.is_dir());
+        Ok(())
+    }
+
+    /// A link to a folder is removed itself, as on Unix, and its folder stays; the place of a mounted volume is refused
+    /// at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_folder_is_removed_as_a_file() -> TestResult {
+        let directory = tempdir()?;
+        let (folder, link) = (directory.path().join("folder"), directory.path().join("link"));
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("file"), "kept")?;
+        crate::links::create_junction(&folder, &link)?;
+        remove_file_when_free(&link)?;
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(folder.join("file"))?, b"kept");
+        crate::links::host::mount_no_volume(&link)?;
+        let started = std::time::Instant::now();
+        assert!(remove_file_when_free(&link).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a volume was waited for"
+        );
+        assert!(fs::symlink_metadata(&link).is_ok());
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 
 from rust::std::fs import File, metadata, symlink_metadata
 from rust::std::os::unix::fs import MetadataExt
+from rust::incan_std_primitives::file_status import FileStatus
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result
 from loaf.capacity import followed_status
@@ -86,7 +87,9 @@ pub def test_a_followed_status_is_the_unix_status() -> Result[None, str]:
     match followed_status(path.value, true)?:
         Some(found) =>
             stamp, _ = found
-            device, inode, inode_high, size, mode, modified, changed = stamp
+            device, inode, inode_high, size, mode, modified, changed, created = stamp
+            projected = FileStatus.of_metadata(info).map_err((error) => str(error))?
+            assert created == projected.created
             assert (device, inode, inode_high) == (int(info.dev()), int(info.ino()), 0)
             assert (size, mode) == (11, int(info.mode()))
             assert modified == int(info.mtime()) * 1000000000 + int(info.mtime_nsec())
@@ -102,4 +105,7 @@ pub def test_a_file_id_high_half_shows_only_where_set() -> Result[None, str]:
     assert file_id_text(-7, 0) == "-7"
     assert file_id_text(42, 3) == "42+3"
     assert file_id_text(42, -1) == "42+-1"
+    assert file_id_text(42, 0, 9) == "42@9"
+    assert file_id_text(-7, -1, 42) == "-7+-1@42"
+    assert file_id_text(42, 3, 0) == "42+3"
     return Ok(None)

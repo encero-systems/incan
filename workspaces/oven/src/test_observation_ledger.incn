@@ -2,7 +2,7 @@
 
 from rust::std::fs import File, FileTimes
 from rust::std::env::consts import OS
-from rust::std::os::unix::fs import symlink
+from pub::incan_platform.names import immutable_file_name
 from rust::std::process import Command
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
@@ -17,6 +17,21 @@ from observation import (
 from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_creation_time_separates_reused_file_ids() -> Result[None, str]:
+    """Creation separates reused ids and grants, while ctime-bearing stamps keep their existing spelling."""
+    first = FileMetadata(device=2, inode=7, inode_high=3, created=41, size=1, mode=33188, modified_ns=9, changed_ns=10)
+    later = FileMetadata(device=2, inode=7, inode_high=3, created=42, size=1, mode=33188, modified_ns=9, changed_ns=10)
+    absent = FileMetadata(device=2, inode=7, inode_high=3, size=1, mode=33188, modified_ns=9, changed_ns=10)
+    assert first.same_inode(first) and not first.same_inode(later)
+    assert not absent.same_inode(first) and absent.same_inode(absent)
+    assert first.file_id() == "7+3@41"
+    assert absent.file_id() == "7+3"
+    assert first.stamp() == later.stamp() and first.stamp() == absent.stamp()
+    assert Observation.editable(Path("input"), first).physical_key() == "2:7+3@41"
+    assert Observation.editable(Path("input"), later).physical_key() != "2:7+3@41"
+    return Ok(None)
 
 
 pub def test_unproved_source_is_read_once_per_pass() -> Result[None, str]:
@@ -239,7 +254,7 @@ def verify_boot_and_data(root: Path) -> Result[None, str]:
         return Ok(None)
     target = Path("/usr/bin/xcrun")
     link = root.joinpath("snapshot-link")
-    symlink(target.0, link.0).map_err((error) => str(error))?
+    immutable_file_name(target.0, link.0)?
     boot_status = match file_metadata(link)?:
         Some(info) => info
         None => return Err("missing followed system input")

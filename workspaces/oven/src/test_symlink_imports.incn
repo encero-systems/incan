@@ -1,5 +1,7 @@
 """Exercise source-module imports through project symlinks with the installed compiler."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::process import Command, Output
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -39,7 +41,7 @@ pub def test_a_named_import_through_a_directory_symlink_checks_and_runs() -> Res
     make_directory(provider)?
     target = provider.joinpath("mod.incn")
     write(target, PROVIDER)?
-    io_result(project.joinpath("toolchain_location").symlink_to(provider))?
+    folder_name(provider.0, project.joinpath("toolchain_location").0)?
     store = root.joinpath("bakery")
     check_and_run(project, store)?
     write(target, "pub def generation_name(name: str) -> bool:\n    return 17\n")?

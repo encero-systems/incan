@@ -338,6 +338,7 @@ fn completed_objects(modules: &CompiledModules, products: &WorkProductMap) -> Ve
                 device: observed.volume.cast_unsigned(),
                 inode: observed.file_id.cast_unsigned(),
                 inode_high: observed.file_id_high.cast_unsigned(),
+                created: observed.created,
                 length: observed.size.cast_unsigned(),
                 modified: (observed.modified_seconds, observed.modified_nanos),
             })

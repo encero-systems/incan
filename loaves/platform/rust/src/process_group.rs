@@ -103,6 +103,45 @@ impl ProcessGroup {
     }
 }
 
+/// Start the foreground program whose launcher waits for it, retaining its host-specific lifetime owner.
+///
+/// Unix keeps the inherited foreground process group and empty signal mask; force-ending the launcher leaves the
+/// program running. Windows holds the child in an owner-bound job before resuming it, so even an interrupt that
+/// arrives before the child joins the console ends it with the launcher. The returned group stays through wait.
+pub(crate) fn start_run(command: &mut Command) -> io::Result<(Child, Option<ProcessGroup>)> {
+    #[cfg(unix)]
+    {
+        Ok((crate::spawn_unmasked(command)?, None))
+    }
+    #[cfg(windows)]
+    {
+        let (child, job) = crate::windows_host::spawn_in_owned_job(command)?;
+        Ok((child, Some(ProcessGroup { job })))
+    }
+}
+
+/// Start the program a run is waiting for and return its complete host exit status.
+///
+/// The interrupt that ends the launcher ends its program. On macOS and Linux the child stays in the foreground
+/// process group, as with a plain unmasked start; a launcher ended by force leaves the program running. On Windows
+/// the child is held in a group that ends with its owner, because an interrupt can miss a newly started child before
+/// it joins the console; a launcher ended by force therefore ends its program too. The group is held until wait ends.
+/// With `wait` false, Unix replaces the launcher instead, returning only an exec error; Windows has no replacement
+/// and always waits under the same owner-bound job. No stream, working directory, environment, argument or program
+/// selection is changed.
+pub fn run_program(command: &mut Command, wait: bool) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    if !wait {
+        use std::os::unix::process::CommandExt;
+
+        return Err(command.exec());
+    }
+    #[cfg(windows)]
+    let _ = wait;
+    let (mut child, _group) = start_run(command)?;
+    child.wait()
+}
+
 /// Send `SIGKILL` to every process of the group `leader` leads. A group with no process left is not an error.
 ///
 /// Darwin refuses a group whose processes have all ended but are not yet reaped with `EPERM`, where Linux reports
@@ -287,6 +326,10 @@ pub fn signal_name(signal: i32) -> Option<String> {
             (libc::SIGWINCH, "SIGWINCH"),
             (libc::SIGIO, "SIGIO"),
             (libc::SIGSYS, "SIGSYS"),
+            #[cfg(target_os = "linux")]
+            (libc::SIGSTKFLT, "SIGSTKFLT"),
+            #[cfg(target_os = "linux")]
+            (libc::SIGPWR, "SIGPWR"),
         ];
         names
             .iter()
@@ -303,7 +346,8 @@ pub fn signal_name(signal: i32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, signal_name, without_window,
+        ProcessGroup, ended_by_kill, exit_code, exit_code_name, exit_signal, kill_child, run_program, signal_name,
+        without_window,
     };
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -367,6 +411,19 @@ mod tests {
     /// A child that ended on its own keeps its own status, also when its group is ended afterwards.
     #[test]
     fn an_own_exit_is_not_taken_for_a_kill() -> Result<(), Box<dyn std::error::Error>> {
+        const CODE: &str = "INCAN_TEST_RUN_EXIT_CODE";
+        if let Ok(code) = std::env::var(CODE) {
+            std::process::exit(code.parse()?);
+        }
+        for code in [3, 256, 70_000, 0xC000_0005_u32.cast_signed()] {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "process_group::tests::an_own_exit_is_not_taken_for_a_kill"])
+                .env(CODE, code.to_string())
+                .stdout(Stdio::null());
+            let expected = if cfg!(windows) { code } else { code & 255 };
+            assert_eq!(exit_code(run_program(&mut command, true)?), expected);
+        }
         let (mut child, group) = ProcessGroup::spawn(short_child().stdout(Stdio::piped()))?;
         let mut output = child.stdout.take().ok_or("the child has no output pipe")?;
         // The pipe ends when the child does; the child is not reaped yet, so its group still names it.
@@ -526,12 +583,17 @@ mod tests {
         Ok(processes)
     }
 
-    /// Unix names its signals; no host names a number that is not one.
+    /// Unix names its signals, and Linux also the two that only it has; no host names a number that is not one.
     #[test]
     fn a_signal_number_has_its_name() {
         let expected = if cfg!(unix) { Some("SIGKILL".to_owned()) } else { None };
         assert_eq!(signal_name(9), expected);
         assert_eq!(signal_name(0), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            [libc::SIGSTKFLT, libc::SIGPWR].map(signal_name),
+            [Some("SIGSTKFLT".to_owned()), Some("SIGPWR".to_owned())]
+        );
     }
 
     /// A code that a program returns itself has no name on any host, and on Windows a crash and an interrupt have one.

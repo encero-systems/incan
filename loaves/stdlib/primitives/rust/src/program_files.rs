@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 ///
 /// The old program runs to its end from its new name. Each call first deletes the old files of this program that are
 /// free; one that still runs, or that belongs to another process that still runs, stays for a later call. To find them,
-/// each call on Windows lists the folder of `destination`.
+/// each call on Windows lists the folder of `destination`. A name of more than about 230 characters leaves no room for
+/// that ending, so such a program is replaced only while it does not run and is not read-only.
 ///
 /// 1. A failure of the first rename for any other reason is returned as it is, and so is a refusal when `destination`
 ///    is not a regular file or cannot be renamed. Nothing has changed then.
@@ -29,9 +30,9 @@ pub fn replace_running_program(staged: &Path, destination: &Path) -> io::Result<
 ///
 /// Windows starts no program by a plain path of 260 or more characters, and Rust hands it such a path unchanged: the
 /// start fails with "cannot find the path" although the file is there. The verbatim spelling starts, so a path of that
-/// length gets it, and the program then sees itself under it. A shorter path, a bare name that is searched for, and a
-/// batch file, which `cmd` opens and which takes no verbatim path of that length, stay as they are; so does every path
-/// on Unix.
+/// length gets it, and the program then sees itself under it. A program given without `.exe` counts with it. A shorter
+/// path, a bare name that is searched for, and a batch file, which `cmd` opens and which takes no verbatim path of that
+/// length, stay as they are; so does every path on Unix.
 pub fn startable_program(program: &Path) -> PathBuf {
     host::startable_program(program)
 }
@@ -58,6 +59,7 @@ mod host {
 pub(crate) mod host {
     //! Move the old file aside where Windows refuses to replace it.
 
+    use crate::environment_names::environment_name_key;
     use crate::file_status::FileStatus;
     use std::ffi::{OsStr, OsString, c_void};
     use std::fs;
@@ -104,10 +106,15 @@ pub(crate) mod host {
         /// the folder has one, for all processes of the user's session.
         fn take(path: &Path) -> io::Result<Self> {
             let folder = FileStatus::of_path(folder(path), true)?;
-            let name = format!(
-                r"Local\incan-replace-program-{:x}-{:x}-{:x}",
-                folder.volume, folder.file_id_high, folder.file_id
-            );
+            let id = match folder.file_id_high {
+                0 => folder.file_id.to_string(),
+                high => format!("{}+{high}", folder.file_id),
+            };
+            let object = match folder.created {
+                0 => id,
+                created => format!("{id}@{created}"),
+            };
+            let name = format!(r"Local\incan-replace-program-{}:{object}", folder.volume);
             let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
             // SAFETY: the name ends in a zero and lives for the call; null attributes are the default ones.
             let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -146,7 +153,16 @@ pub(crate) mod host {
         let Ok(absolute) = std::path::absolute(program) else {
             return program.to_owned();
         };
-        if absolute.as_os_str().encode_wide().count() < UNSTARTABLE_UNITS {
+        // Rust appends `.exe` to a program that is given without it, and the start gets that longer path.
+        let ending = if absolute
+            .extension()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("exe"))
+        {
+            0
+        } else {
+            ".exe".len()
+        };
+        if absolute.as_os_str().encode_wide().count() + ending < UNSTARTABLE_UNITS {
             return program.to_owned();
         }
         let prefix = match absolute.components().next() {
@@ -260,12 +276,14 @@ pub(crate) mod host {
         let (Ok(prefix), Ok(entries)) = (old_prefix(path), fs::read_dir(folder(path))) else {
             return Vec::new();
         };
+        // Windows compares names without case, so an old file is found under every spelling of its program.
+        let key = |name: &OsStr| environment_name_key(&name.to_string_lossy());
+        let prefix = key(&prefix);
         entries
             .flatten()
             .filter_map(|entry| {
-                let name = entry.file_name();
-                let rest = name.as_encoded_bytes().strip_prefix(prefix.as_encoded_bytes())?;
-                let (process, number) = std::str::from_utf8(rest).ok()?.split_once('-')?;
+                let name = key(&entry.file_name());
+                let (process, number) = name.strip_prefix(&prefix)?.split_once('-')?;
                 number.parse::<u32>().ok()?;
                 Some((entry.path(), process.parse().ok()?))
             })
@@ -427,5 +445,56 @@ mod tests {
         ] {
             assert_eq!(startable_program(Path::new(&kept)).as_os_str(), kept.as_str(), "{kept}");
         }
+    }
+
+    /// The old file of a program goes with the next call, also where that spells the program with other letter case,
+    /// which names the same program on Windows; what belongs to another name stays.
+    #[cfg(windows)]
+    #[test]
+    fn an_old_file_goes_whatever_the_case_of_the_name() -> TestResult {
+        let directory = tempdir()?;
+        let at = |name: &str| directory.path().join(name);
+        let gone = format!(".Tool.exe.old-{}-7", std::process::id());
+        let other = format!(".Tool2.exe.old-{}-7", std::process::id());
+        for name in ["Tool.exe", &gone, &other] {
+            fs::write(at(name), "old")?;
+        }
+        fs::write(at("staged"), "new")?;
+        replace_running_program(&at("staged"), &at("tOOL.EXE"))?;
+        assert!(!at(&gone).exists() && at(&other).exists());
+        assert_eq!(fs::read(at("Tool.exe"))?, b"new");
+        Ok(())
+    }
+
+    /// A program given without `.exe`, which the start appends, gets the spelling by its whole length, and starts.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_without_its_ending_starts_from_a_long_path() -> TestResult {
+        use super::startable_program;
+        use std::os::windows::ffi::OsStrExt;
+
+        let directory = tempdir()?;
+        let source = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("no Windows folder")?)
+            .join(r"System32\where.exe");
+        let units = |path: &std::path::Path| path.as_os_str().encode_wide().count();
+        let mut folder = directory.path().canonicalize()?;
+        folder = folder.to_str().ok_or("not Unicode")?.trim_start_matches(r"\\?\").into();
+        while units(&folder) < 200 {
+            folder.push("d".repeat(20));
+        }
+        fs::create_dir_all(&folder)?;
+        for length in [255, 256, 259, 260] {
+            let program = folder.join("p".repeat(length - units(&folder) - 1));
+            assert_eq!(units(&program), length);
+            fs::copy(&source, program.with_extension("exe"))?;
+            let ended = std::process::Command::new(startable_program(&program))
+                .arg("/?")
+                .output();
+            assert!(
+                ended.is_ok_and(|output| output.status.success()),
+                "{length} characters without the ending"
+            );
+        }
+        Ok(())
     }
 }

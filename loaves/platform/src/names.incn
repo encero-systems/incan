@@ -1,0 +1,40 @@
+"""Managed names for immutable files and folders, independent of host link privileges."""
+
+from rust::incan_platform_clock import (
+    folder_name as native_folder_name,
+    folder_name_target as native_folder_target,
+    immutable_file_name as native_file_name,
+    name_leads_to as native_leads_to,
+    remove_file_name as native_remove_file_name,
+    retire_folder as native_retire_folder,
+)
+
+
+pub def immutable_file_name(target: str, name: str) -> Result[None, str]:
+    """Name a sealed read-only file; relative target text is measured from the name's parent."""
+    return native_file_name(target, name).map_err((error) => f"cannot name immutable file {name}: {error}")
+
+
+pub def folder_name(target: str, name: str, published_parent: str = "") -> Result[None, str]:
+    """Name a folder without a symbolic-link privilege; preserve relative text on Unix."""
+    return native_folder_name(target, name, published_parent).map_err((error) => f"cannot name folder {name}: {error}")
+
+
+pub def name_leads_to(name: str, target: str) -> Result[bool, str]:
+    """Prove this managed name still reaches that selected object, including an independently verified copy."""
+    return native_leads_to(name, target).map_err((error) => f"cannot verify name {name}: {error}")
+
+
+pub def folder_name_target(name: str, home: str) -> Result[str, str]:
+    """Read a folder, repairing a dangling relative name inside a moved home once or naming the broken folder."""
+    return native_folder_target(name, home).map_err((error) => f"cannot read folder {name}: {error}")
+
+
+pub def remove_file_name(name: str) -> Result[None, str]:
+    """Retire a managed file name while its sealed payload stays read-only through every other name."""
+    return native_remove_file_name(name).map_err((error) => f"cannot remove managed file name {name}: {error}")
+
+
+pub def retire_folder(name: str) -> Result[bool, str]:
+    """Retire an unselected folder, leaving a held generation at its name for the next switch to retry."""
+    return native_retire_folder(name).map_err((error) => f"cannot retire folder {name}: {error}")

@@ -29,7 +29,7 @@ mod windows_replace;
 
 pub(crate) use completed_objects::{CompletedObject, CompletedObjects, LinkedObject, LinkedObjects, PreviousObject};
 use file_stamps::newest_change;
-pub(crate) use file_stamps::{file_id, file_identity, file_name, open_unfollowed};
+pub(crate) use file_stamps::{file_id, file_identity, file_name, file_object, open_unfollowed};
 
 /// Private argument through which the adapter supplies its already validated absolute native store.
 /// A governed link can use only the predecessor objects staged by Oven for this request.
@@ -247,11 +247,7 @@ impl CompletedLink {
                             .is_some_and(|name| name == completed.saved_name.as_str())
                 })
                 && completed.saved_name == prior.saved_name
-                && completed.device == prior.device
-                && completed.inode == prior.inode
-                && completed.inode_high == prior.inode_high
-                && completed.length == prior.length
-                && completed.modified == prior.modified
+                && completed.continues(prior)
                 && verified_content_object(admitted.unwrap_or(store), store, &prior.selected)
         });
         let selected = match previous.filter(|_| current_object(&completed)) {
@@ -505,9 +501,9 @@ fn stable_input_from(store: &Path, admitted: Option<&Path>, source: &Path, suffi
     Ok(target)
 }
 
-/// Every governed ld operand names its published location beneath the debug-map prefix. Exact predecessor bytes
-/// stay in read-only staging, and a private alias supplies those bytes under the same linker spelling: a symbolic
-/// link, or on Windows, where that needs a privilege, a second name of the staged file.
+/// Every governed ld operand names its published location beneath the debug-map prefix. Exact predecessor bytes stay in
+/// read-only staging; the Platform supplies a private symbolic link, protected hard link or verified copy without
+/// requiring a Windows symbolic-link privilege.
 fn mirror_admitted_object(store: &Path, path: &Path, admitted: Option<&Path>) -> io::Result<PathBuf> {
     let Some(root) = admitted else {
         return Ok(path.to_owned());
@@ -515,25 +511,20 @@ fn mirror_admitted_object(store: &Path, path: &Path, admitted: Option<&Path>) ->
     let digest = content_object_digest(root, path).ok_or_else(published_content_error)?;
     let target = content_object_path(store, digest).ok_or_else(published_content_error)?;
     fs::create_dir_all(target.parent().ok_or_else(published_content_error)?)?;
-    #[cfg(windows)]
-    {
-        if fs::hard_link(path, &target).is_ok() {
-            return Ok(target);
-        }
-        // The name is taken, or the store is on another volume: verify what is there, or place a copy.
-        stable_input_from(store, None, path, "o")
+    let source = path.to_str().ok_or_else(published_content_error)?;
+    let name = target.to_str().ok_or_else(published_content_error)?;
+    if incan_platform_clock::name_leads_to(name, source)? {
+        return Ok(target);
     }
-    #[cfg(unix)]
-    match std::os::unix::fs::symlink(path, &target) {
-        Ok(()) => Ok(target),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                && fs::read_link(&target).is_ok_and(|found| found == path) =>
-        {
-            Ok(target)
-        }
-        Err(error) => Err(error),
+    match fs::symlink_metadata(&target) {
+        // A damaged existing publication is repaired by the ordinary verified publisher, not by changing the
+        // permissions of a name that may still share its payload's identity.
+        Ok(_) => return stable_input_from(store, None, path, "o"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    incan_platform_clock::immutable_file_name(source, name)?;
+    Ok(target)
 }
 
 /// Put a finished file in the place of a damaged one, so that the name always holds one or the other. Both are
@@ -1150,7 +1141,7 @@ pub(super) mod tests {
             mirrored
         );
 
-        fs::remove_file(&mirrored)?;
+        incan_platform_clock::remove_file_name(mirrored.to_str().ok_or_else(super::published_content_error)?)?;
         fs::write(&mirrored, b"Object bytes")?;
         assert_eq!(
             super::mirror_admitted_object(&store, &staged, Some(&staging))?,

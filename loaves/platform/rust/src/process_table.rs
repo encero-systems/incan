@@ -31,7 +31,7 @@ mod host;
 /// 6. The largest footprint it ever had, read the same way (the resident set's peak on Linux).
 /// 7. Its resident bytes, shared pages included.
 /// 8. Its processor time, user plus system, in nanoseconds.
-/// 9. Its program's name as the kernel keeps it.
+/// 9. Its program's name as the kernel keeps it, a part that is not valid Unicode replaced.
 ///
 /// A reading the host does not give for this process, such as the memory of another user's process on macOS or of a
 /// kernel thread on Linux, is none.
@@ -96,14 +96,16 @@ fn table_text(records: &[ProcessRecord]) -> String {
 /// One record from a process's `stat` line and `status` record: none for a process that has ended or a record that
 /// cannot be read.
 ///
-/// The `stat` fields are read after the last `)`, since the name between the parentheses may hold spaces and
-/// parentheses. The footprint is the resident set (`VmRSS`), as `current_process_footprint` reads it here, and the
-/// largest one its peak (`VmHWM`); a process without a user address space, such as a kernel thread, has neither.
+/// The `stat` fields are read after the last `)`, since the name between the parentheses may hold spaces,
+/// parentheses and line breaks. The name is that text as it stands, since the `status` record escapes a line break and
+/// a backslash in it. The footprint is the resident set (`VmRSS`), as `current_process_footprint` reads it here, and
+/// the largest one its peak (`VmHWM`); a process without a user address space, such as a kernel thread, has neither.
 #[cfg(any(target_os = "linux", test))]
 fn linux_record(pid: i64, stat: &str, status: &str, user: u32, processor: Option<u64>) -> Option<ProcessRecord> {
-    let (_, fields) = stat.rsplit_once(')')?;
+    let (named, fields) = stat.rsplit_once(')')?;
+    let (_, name) = named.split_once('(')?;
     let fields: Vec<&str> = fields.split_whitespace().collect();
-    if matches!(fields.first(), Some(&("Z" | "X" | "x"))) {
+    if linux_process_ended(&fields) {
         return None;
     }
     let parent = fields.get(1)?.parse().ok()?;
@@ -132,8 +134,26 @@ fn linux_record(pid: i64, stat: &str, status: &str, user: u32, processor: Option
         bytes("VmHWM"),
         resident,
         processor,
-        field("Name").unwrap_or("").to_owned(),
+        name.to_owned(),
     ))
+}
+
+/// Whether the fields of a Linux `stat` line after the name, from the state on, tell that the process has ended: it is
+/// dead, or a zombie whose threads have all ended and that waits to be reaped.
+///
+/// The state is that of the process's first thread, so a process whose first thread has ended while another still
+/// runs shows a zombie too; its thread count (the 18th of these fields), which still counts the first thread until the
+/// process is reaped, tells the two apart.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_process_ended(fields: &[&str]) -> bool {
+    match fields.first() {
+        Some(&("X" | "x")) => true,
+        Some(&"Z") => fields
+            .get(17)
+            .and_then(|threads| threads.parse::<u64>().ok())
+            .is_none_or(|threads| threads <= 1),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -184,20 +204,33 @@ mod tests {
     }
 
     /// A child that has ended is not listed, also while it waits to be reaped; while it runs it is listed under this
-    /// process.
+    /// process. On Linux the child's record has the start time its probe reads and its name as the kernel keeps it,
+    /// although that name holds spaces, parentheses, a line break and a backslash and the kernel cuts its last
+    /// character in half; and a child whose first thread has ended while another still runs is listed and probed as
+    /// running.
     #[cfg(unix)]
     #[test]
     fn a_child_is_listed_while_it_runs_and_not_once_it_has_ended() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+        let folder = crate::test_folder::TestFolder::new("listed")?;
+        let name: &[u8] = b" x) (y\nz\\w abc\xc3\xa9";
+        let program = if cfg!(target_os = "linux") {
+            let link = folder
+                .path()
+                .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
+            std::os::unix::fs::symlink("/bin/cat", &link)?;
+            link
+        } else {
+            std::path::PathBuf::from("/bin/cat")
+        };
+        let mut child = Command::new(program).stdin(Stdio::piped()).spawn()?;
         let pid = i64::from(child.id());
         let own = i64::from(std::process::id());
-        let parent = process_records()?
-            .iter()
-            .find(|record| record.0 == pid)
-            .map(|record| record.1);
+        let running = process_records()?.into_iter().find(|record| record.0 == pid);
+        let probed = crate::ProcessProbe::open(pid)?.stamp()?;
+        let parent = running.as_ref().map(|record| record.1);
         child.stdin.take().ok_or("no input")?.write_all(b"")?;
         let mut listed = true;
         for _ in 0..200 {
@@ -208,10 +241,108 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let status = child.wait()?;
+        if cfg!(target_os = "linux") {
+            let record = running.as_ref().ok_or("the running child is not listed")?;
+            assert_eq!(
+                Some(record.3),
+                probed,
+                "the record and the probe read other start times"
+            );
+            // The kernel keeps 15 bytes of the name.
+            assert_eq!(record.9, String::from_utf8_lossy(&name[..15]));
+        }
         assert_eq!(parent, Some(own));
         assert!(!listed, "the ended child {pid} stayed listed");
         assert!(status.success());
+        #[cfg(target_os = "linux")]
+        a_child_whose_first_thread_ended_runs()?;
         Ok(())
+    }
+
+    /// A Linux child whose first thread has ended while a second one still runs is a running process: the walk lists
+    /// it and its probe reads its start time, though its `stat` line shows the first thread's zombie state.
+    #[cfg(target_os = "linux")]
+    fn a_child_whose_first_thread_ended_runs() -> Result<(), Box<dyn std::error::Error>> {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "process_table::tests::a_child_that_ends_its_first_thread",
+                "--exact",
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let observed = observe_first_thread_ended(i64::from(child.id()));
+        child.kill()?;
+        child.wait()?;
+        let (listed, probed) = observed?;
+        assert!(listed, "a running child whose first thread ended is not listed");
+        assert!(
+            probed.is_some(),
+            "a running child whose first thread ended is probed as ended"
+        );
+        Ok(())
+    }
+
+    /// Started by the test above on Linux: end this process's first thread, and run on in another until the input
+    /// ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "started as a child process by a_child_is_listed_while_it_runs_and_not_once_it_has_ended"]
+    fn a_child_that_ends_its_first_thread() -> Result<(), Box<dyn std::error::Error>> {
+        /// End the thread that receives the signal, and only that thread.
+        extern "C" fn end_this_thread(_: libc::c_int) {
+            // SAFETY: the exit system call ends the calling thread alone and touches no memory.
+            unsafe { libc::syscall(libc::SYS_exit, 0) };
+        }
+
+        std::thread::spawn(|| {
+            use std::io::Read as _;
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            // SAFETY: ending the process at once runs no handler, which the ended first thread could block.
+            unsafe { libc::_exit(0) };
+        });
+        // SAFETY: the action is a zeroed record with an empty mask and a handler that only makes a system call, and
+        // the signal goes to this process's own first thread, whose id is the process id.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = (end_this_thread as *const ()).addr();
+            if libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let process = libc::getpid();
+            if libc::syscall(libc::SYS_tgkill, process, process, libc::SIGUSR1) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        // The thread above ends the process.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// Wait until the first thread of the child `pid` has ended, then whether the walk lists the child and what its
+    /// probe reads.
+    #[cfg(target_os = "linux")]
+    fn observe_first_thread_ended(pid: i64) -> Result<(bool, Option<i64>), Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stat = String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/stat"))?).into_owned();
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, fields)| fields.split_whitespace().next());
+            if state == Some("Z") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!("the first thread of {pid} did not end: {stat}").into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let listed = process_records()?.iter().any(|record| record.0 == pid);
+        Ok((listed, crate::ProcessProbe::open(pid)?.stamp()?))
     }
 
     /// Only this user's processes whose memory is read become rows, each of six columns, with a tab or line break in a
@@ -240,12 +371,13 @@ mod tests {
         assert_eq!(table_text(&records), "10\t1\t4096\t4096\t4096\ta b\n");
     }
 
-    /// A Linux process's two records become one record in bytes; an ended process and a broken line become none, and
-    /// a kernel thread has no memory readings.
+    /// A Linux process's two records become one record in bytes, named as its `stat` line names it; an ended process
+    /// and a broken line become none, a zombie with a second thread is a process whose first thread ended while
+    /// another runs, and a kernel thread has no memory readings.
     #[test]
     fn a_linux_process_becomes_one_record() {
         let stat = "42 (incan (worker)) S 41 40 40 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 1 2";
-        let status = "Name:\tincan worker\nPPid:\t41\nUid:\t501\t501\t501\t501\nVmHWM:\t    2048 kB\n\
+        let status = "Name:\tincan (worker)\nPPid:\t41\nUid:\t501\t501\t501\t501\nVmHWM:\t    2048 kB\n\
                       VmRSS:\t    1024 kB\n";
         let expected = (
             42,
@@ -257,7 +389,7 @@ mod tests {
             Some(2 << 20),
             Some(1 << 20),
             Some(7),
-            "incan worker".to_owned(),
+            "incan (worker)".to_owned(),
         );
         assert_eq!(linux_record(42, stat, status, 501, Some(7)), Some(expected));
         assert_eq!(
@@ -266,6 +398,11 @@ mod tests {
         );
         let ended = stat.replacen(") S ", ") Z ", 1);
         assert_eq!(linux_record(42, &ended, status, 501, None), None);
+        let first_ended = ended.replacen(" 20 0 1 0 98765", " 20 0 2 0 98765", 1);
+        assert_eq!(
+            linux_record(42, &first_ended, status, 501, None).map(|record| record.3),
+            Some(98765)
+        );
         assert_eq!(linux_record(42, "42 (cut) S 41", status, 501, None), None);
         let thread = linux_record(7, stat, "Name:\tkworker/0:1\nPPid:\t2\nUid:\t0\t0\t0\t0\n", 0, None);
         assert_eq!(

@@ -55,10 +55,8 @@ pub def signal_text(signal: int) -> str:
 
 
 pub def status_code(code: int) -> i32:
-    """An exit status as the process type. Incan has no conversion from `int` to `i32`; statuses are 0 to 255."""
-    if code < 0 or code > 255:
-        return 1
-    mut status: i32 = 0
-    for step in range(code):
-        status += 1
-    return status
+    """
+    Preserve all 32 bits of the host's exit code in the signed process type, including Windows system codes.
+    Unix has already reduced an ordinary exit code to eight bits before reporting it to its parent.
+    """
+    return code.wrapping_resize[i32]()

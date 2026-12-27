@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::job_pipe::MOST_EXTRA_JOBS;
-use super::{contained_compiler, contained_compiler_with_jobs, open_job_pool};
+use super::{contained_compiler, contained_compiler_with_jobs, open_job_pool, own_program_loader};
 
 /// Set in a probe child to its mode; the parent test never sees it.
 const PROBE_VARIABLE: &str = "INCAN_TEST_HANDOVER_PROBE";
@@ -97,8 +97,9 @@ fn this_test(name: &str) -> io::Result<(Command, PathBuf)> {
     Ok((command, program))
 }
 
-/// This test binary, started again as the ignored probe, contained with only itself to run.
-fn probe(mode: &str, signals: Option<&Path>) -> io::Result<(Command, Vec<String>)> {
+/// This test binary, started again as the ignored probe, contained with only itself to run and the host runtime its
+/// start needs, as `startup_grant` gives it: the command, its reads and its executables.
+fn probe(mode: &str, signals: Option<&Path>) -> io::Result<(Command, Vec<String>, Vec<String>)> {
     let (mut command, program) = this_test("handover_probe")?;
     command
         .env_clear()
@@ -107,7 +108,25 @@ fn probe(mode: &str, signals: Option<&Path>) -> io::Result<(Command, Vec<String>
     if let Some(directory) = signals {
         command.env(SIGNAL_VARIABLE, directory);
     }
-    Ok((command, vec![program.to_string_lossy().into_owned()]))
+    let (read, execute) = startup_grant(&program)?;
+    Ok((command, read, execute))
+}
+
+/// The grant that lets `program` start, as a compiler's caller gives it: the program to execute and, when its header
+/// names an ELF loader, that loader to execute and the host's system library folders to read. Without them a
+/// dynamically linked program cannot start under Linux containment; a program that names no loader needs neither.
+fn startup_grant(program: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
+    let mut execute = vec![program.to_string_lossy().into_owned()];
+    let Some(loader) = own_program_loader(program.to_string_lossy().into_owned())? else {
+        return Ok((Vec::new(), execute));
+    };
+    execute.push(loader);
+    let read = ["/usr/lib", "/usr/lib64", "/lib", "/lib64"]
+        .into_iter()
+        .filter(|folder| Path::new(folder).exists())
+        .map(str::to_owned)
+        .collect();
+    Ok((read, execute))
 }
 
 /// What a probe printed: its open descriptors, its job flags and the tokens its pipe held.
@@ -223,9 +242,9 @@ fn a_contained_compiler_keeps_exactly_its_job_pipe_and_returns_every_job() -> io
     let pool = Pool::holding("only", 4)?;
     let flags_before = pool.flags();
     let _high = high_descriptor()?;
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, jobs, lost, _) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 8)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 8)?;
     assert_eq!(lost, 0);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report = reported(&output.stdout);
@@ -249,9 +268,9 @@ fn a_contained_compiler_keeps_exactly_its_job_pipe_and_returns_every_job() -> io
 #[test]
 fn a_contained_compiler_without_a_job_pipe_keeps_no_descriptor() -> io::Result<()> {
     let _high = high_descriptor()?;
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     command.env_remove("CARGO_MAKEFLAGS");
-    let (_, output, _) = contained_compiler(&mut command, vec![], vec![], vec![], execute)?;
+    let (_, output, _) = contained_compiler(&mut command, read, vec![], vec![], execute)?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report = reported(&output.stdout);
     assert_eq!(
@@ -269,15 +288,15 @@ fn a_start_takes_at_most_its_share_and_an_empty_pool_leaves_its_own_job() -> io:
     let first_pool = pool.pipe.try_clone()?;
     let first_signals = signals.clone();
     let first = thread::spawn(move || -> io::Result<_> {
-        let (mut command, execute) = probe("wait", Some(&first_signals))?;
+        let (mut command, read, execute) = probe("wait", Some(&first_signals))?;
         let write = vec![first_signals.to_string_lossy().into_owned()];
-        contained_compiler_with_jobs(&mut command, vec![], vec![], write, execute, &first_pool, 2)
+        contained_compiler_with_jobs(&mut command, read, vec![], write, execute, &first_pool, 2)
     });
     await_signal(&signals.join("started"))?;
     // The first start holds its share of two; the second takes the other two.
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, second, lost, _) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 2)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 2)?;
     assert_eq!(lost, 0);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!((reported(&output.stdout).tokens, second), (2, 3));
@@ -285,9 +304,9 @@ fn a_start_takes_at_most_its_share_and_an_empty_pool_leaves_its_own_job() -> io:
     let held = pool.count()?;
     let mut drained = vec![0u8; held];
     (&pool.pipe).read_exact(&mut drained)?;
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, empty, _, _) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 2)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 2)?;
     (&pool.pipe).write_all(&drained)?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report = reported(&output.stdout);
@@ -312,8 +331,8 @@ fn a_start_takes_at_most_its_share_and_an_empty_pool_leaves_its_own_job() -> io:
 fn a_blocking_pool_handle_is_refused_and_keeps_its_tokens() -> io::Result<()> {
     let pool = Pool::holding("blocking", 3)?;
     let blocking = pool.blocking()?;
-    let (mut command, execute) = probe("report", None)?;
-    let refused = contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &blocking, 3);
+    let (mut command, read, execute) = probe("report", None)?;
+    let refused = contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &blocking, 3);
     assert_eq!(
         refused.err().map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
@@ -339,8 +358,8 @@ fn a_pool_that_is_not_a_named_pipe_is_refused_and_left_unchanged() -> io::Result
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&path)?;
-    let (mut command, execute) = probe("report", None)?;
-    let refused = contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &file, 4);
+    let (mut command, read, execute) = probe("report", None)?;
+    let refused = contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &file, 4);
     assert_eq!(
         refused.err().map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
@@ -357,9 +376,9 @@ fn jobs_the_pool_cannot_take_back_are_reported_beside_a_successful_compile() -> 
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(&pool.path)?;
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, jobs, lost, reason) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &reader, 4)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &reader, 4)?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(reported(&output.stdout).tokens, 4);
     assert_eq!((jobs, lost), (5, 4));
@@ -375,9 +394,9 @@ fn a_start_takes_what_other_readers_left_and_never_waits() -> io::Result<()> {
     let mut shared = pool.blocking()?;
     let mut two = [0u8; 2];
     shared.read_exact(&mut two)?;
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, jobs, lost, _) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 4)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 4)?;
     assert_eq!(lost, 0);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!((reported(&output.stdout).tokens, jobs), (1, 2));
@@ -389,9 +408,9 @@ fn a_start_takes_what_other_readers_left_and_never_waits() -> io::Result<()> {
         shared.read_exact(&mut token)?;
         Ok(shared)
     });
-    let (mut command, execute) = probe("report", None)?;
+    let (mut command, read, execute) = probe("report", None)?;
     let (_, output, _, jobs, lost, _) =
-        contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 4)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 4)?;
     assert_eq!(lost, 0);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!((reported(&output.stdout).tokens, jobs), (0, 1));
@@ -410,7 +429,7 @@ fn a_start_that_fails_returns_every_job_it_took() -> io::Result<()> {
     let unrunnable = pool.directory.join("unrunnable");
     fs::write(&unrunnable, "not a program")?;
     fs::set_permissions(&unrunnable, fs::Permissions::from_mode(0o600))?;
-    let (_, execute) = probe("report", None)?;
+    let (_, _, execute) = probe("report", None)?;
     let mut command = Command::new(&unrunnable);
     let started = contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute, &pool.pipe, 4);
     assert!(
@@ -500,7 +519,7 @@ fn handover_limit_driver() -> io::Result<()> {
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut original) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let execute = vec!["/usr/bin/true".to_owned()];
+    let (read, execute) = startup_grant(Path::new("/usr/bin/true"))?;
     let (mut plain, mut jobs) = (String::new(), String::new());
     for slots in 0..SLOTS_TRIED {
         let limited = libc::rlimit {
@@ -516,10 +535,18 @@ fn handover_limit_driver() -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
             let started = if with_jobs {
-                contained_compiler_with_jobs(&mut command, vec![], vec![], vec![], execute.clone(), &pool.pipe, 4)
-                    .map(|_| ())
+                contained_compiler_with_jobs(
+                    &mut command,
+                    read.clone(),
+                    vec![],
+                    vec![],
+                    execute.clone(),
+                    &pool.pipe,
+                    4,
+                )
+                .map(|_| ())
             } else {
-                contained_compiler(&mut command, vec![], vec![], vec![], execute.clone()).map(|_| ())
+                contained_compiler(&mut command, read.clone(), vec![], vec![], execute.clone()).map(|_| ())
             };
             // SAFETY: setrlimit reads one live struct, restoring the limits read at the start.
             if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) } != 0 {

@@ -24,6 +24,7 @@ from pub::incan_platform.ipc import (
     restrict_to_owner,
     short_endpoint_folder,
 )
+from pub::incan_platform.store.backing import file_id_text
 from files import discard_file
 from publication import publish
 from unit_freshness import fingerprint
@@ -193,12 +194,13 @@ pub def socket_prefix(directory: str) -> Result[str, str]:
     # 2. Count the bytes the OS must store in a Unix socket address.
     resolved = Path(directory).resolve().map_err((error) => f"cannot {error.message()}")?
     physical = FileStatus.of_path(RustPath.new(directory), true).map_err((error) => f"{directory}: {error}")?
-    identity = short_digest([str(physical.volume), str(physical.file_id)], DIRECTORY_CHARACTERS)?
+    object_id = file_id_text(physical.file_id, physical.file_id_high, physical.created)
+    identity = short_digest([str(physical.volume), object_id], DIRECTORY_CHARACTERS)?
     # The separator, the directory's digest and the longest resident name.
     if len(resolved.0.encode()) + 1 + DIRECTORY_CHARACTERS + RESIDENT_NAME <= MAX_SOCKET_PATH:
         return Ok(resolved.joinpath(identity).0)
-    # 3. Device and inode identify the directory independently of its spelling. The short folder is the one this
-    #    process's user owns, the same user the Platform's endpoint folder is named after.
+    # 3. The complete object identity identifies the directory independently of its spelling. The short folder belongs
+    #    to this process's user, the same user the Platform's endpoint folder is named after.
     owner = process_owner()?
     endpoints = short_endpoint_folder(owner)?
     prepare_endpoints(endpoints, owner)?

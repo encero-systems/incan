@@ -1,0 +1,14 @@
+"""Move a complete directory when programs have released the files that prevent its rename."""
+
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::held_files import replace_file_when_free
+
+
+pub def rename_directory(staged: str, destination: str) -> Result[None, str]:
+    """
+    Rename a complete folder in one step. On Windows, wait up to the held-file operation's bound when a program
+    holds a file in it; a final refusal names both folders. Other hosts try the rename once without waiting.
+    """
+    return replace_file_when_free(RustPath.new(staged), RustPath.new(destination)).map_err(
+        (error) => f"cannot rename folder {staged} to {destination}: {error}",
+    )

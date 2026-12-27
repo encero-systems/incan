@@ -1,5 +1,7 @@
 """Sealed sets preserve identities, share contents, refuse damage and admit without selecting a namespace."""
 
+from pub::incan_platform.names import folder_name
+
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import file_digest, sha256
@@ -254,7 +256,7 @@ def prove_refusals(
     io_result(payload_file.write_bytes(payload_bytes))?
     prove_manifest_length(left, root, profile, payload, len(payload_bytes))?
     io_result(payload_file.unlink())?
-    io_result(payload_file.symlink_to(base.joinpath("native-file")))?
+    folder_name(base.0, payload_file.0)?
     match verify(left, root, profile):
         Ok(_) =>
             assert false, "a symlinked payload was accepted"

@@ -7,6 +7,8 @@ A local Loaf is one admission however an edge spells or reaches it: nested in an
 shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
 """
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::str import from_utf8
@@ -764,7 +766,7 @@ pub def test_a_diamond_admits_its_shared_loaf_once() -> Result[None, str]:
     store = root.joinpath("bakery")
     deps = root.joinpath("app/deps")
     incan_loaf(deps.joinpath("core"), "core", [], "40")?
-    _ = io_result(deps.joinpath("core-link").symlink_to(deps.joinpath("core")))?
+    folder_name(deps.joinpath("core").0, deps.joinpath("core-link").0)?
     incan_loaf(deps.joinpath("left"), "left", [("core", "../core")], "core_value() + 1")?
     incan_loaf(deps.joinpath("right"), "right", [("core", "../core-link")], "core_value() + 1")?
     reached = [("left", "deps/left"), ("right", "deps/right"), ("core", "deps/core")]
@@ -789,7 +791,7 @@ pub def test_projects_sharing_a_bakery_by_a_relative_path_compile_a_loaf_once() 
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
     leaf(root.joinpath("leaf"), "7")?
-    _ = io_result(root.joinpath("leaf-link").symlink_to(root.joinpath("leaf")))?
+    folder_name(root.joinpath("leaf").0, root.joinpath("leaf-link").0)?
     _ = consumer(root.joinpath("first"), "../leaf")?
     _ = consumer(root.joinpath("second"), "../leaf-link")?
     first = run(binary(), ["run", "first/src/main.incn", "--engine-report"], root, Path("bakery"))?

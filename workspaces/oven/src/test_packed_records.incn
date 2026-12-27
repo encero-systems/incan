@@ -1,6 +1,6 @@
 """A pack seals the compiler records of the Loaves it ships, whatever else its home holds."""
 
-from rust::std::os::unix::fs import symlink
+from pub::incan_platform.names import immutable_file_name
 from std.fs import Path
 from files import make_directory, read, write
 from scratch import scratch_directory
@@ -40,7 +40,8 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
         write(home.joinpath(relative), f"artifact {relative}")?
     for relative in shipped + rust_facts:
         make_directory(stage.joinpath(relative).parent())?
-        symlink(home.joinpath(relative).0, stage.joinpath(relative).0).map_err((error) => str(error))?
+        io_result(home.joinpath(relative).chmod(true))?
+        immutable_file_name(home.joinpath(relative).0, stage.joinpath(relative).0)?
     write(stage.joinpath("toolchain.json"), "{}")?
     # 2. The export reads exactly what ships.
     shipped_manifests(stage, view)?

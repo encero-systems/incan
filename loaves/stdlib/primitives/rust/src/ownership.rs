@@ -110,8 +110,9 @@ pub fn create_private(path: &str) -> io::Result<File> {
 
 /// Make the folder at `path` refuse writes, or take the refusal back. A link is followed.
 ///
-/// On Unix this clears or sets the write bits, as a read-only mark does. On Windows that mark protects nothing in a
-/// folder, so this adds one entry to the folder's access list that denies this process's user to create a file or
+/// On Unix this clears every write bit; taking the refusal back gives the owner its write bit again and the group and
+/// others none, so a folder only its owner could write to is as it was. On Windows a read-only mark protects nothing in
+/// a folder, so this adds one entry to the folder's access list that denies this process's user to create a file or
 /// folder in it, to delete through the folder's own right, and to change its attributes. `false` removes exactly that
 /// entry, and does nothing where it is missing; `true` twice leaves one entry. A volume without access lists is
 /// [`io::ErrorKind::Unsupported`].
@@ -140,17 +141,22 @@ mod host {
 
     /// The rights of the group and of others.
     const SHARED: u32 = 0o077;
+    /// The write bits of the owner, the group and others.
+    const WRITE_BITS: u32 = 0o222;
+    /// The owner's write bit.
+    const OWNER_WRITE: u32 = 0o200;
 
     /// The user id that owns the path.
     pub(super) fn path_owner(path: &str) -> io::Result<String> {
         Ok(std::fs::metadata(path)?.uid().to_string())
     }
 
-    /// The entry's status and owner from one `lstat`.
+    /// The entry's status and owner from one `lstat`, propagating an invalid recorded birth time instead of inventing
+    /// an id-only observation.
     pub(super) fn entry_status(path: &str) -> io::Result<super::EntryStatus> {
         let info = std::fs::symlink_metadata(path)?;
         Ok(super::EntryStatus {
-            status: super::FileStatus::of_metadata(&info),
+            status: super::FileStatus::of_metadata(&info)?,
             owner: info.uid().to_string(),
             group: info.gid().to_string(),
         })
@@ -182,11 +188,16 @@ mod host {
             .collect())
     }
 
-    /// Clear or set the write bits, as a read-only mark does.
+    /// Clear every write bit, or give the owner its write bit back. `Permissions::set_readonly(false)` would set all
+    /// three, so taking a refusal back would let the group and others write where they could not before.
     pub(super) fn refuse_writes(path: &Path, refused: bool) -> io::Result<()> {
-        let mut permissions = std::fs::metadata(path)?.permissions();
-        permissions.set_readonly(refused);
-        std::fs::set_permissions(path, permissions)
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        let mode = if refused {
+            mode & !WRITE_BITS
+        } else {
+            mode | OWNER_WRITE
+        };
+        std::fs::set_permissions(path, Permissions::from_mode(mode))
     }
 
     /// Create a file with mode 0600, which the process's mask can only narrow.
@@ -261,15 +272,22 @@ mod tests {
         Ok(())
     }
 
-    /// The write bits go and come back.
+    /// The write bits go and come back, and afterwards the folder's mode is what it was: taking the refusal back gives
+    /// the group and others no write right they did not have.
     #[cfg(unix)]
     #[test]
     fn a_folder_refuses_writes_and_takes_them_again() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = tempdir()?;
-        refuse_writes(directory.path(), true)?;
-        assert!(fs::metadata(directory.path())?.permissions().readonly());
-        refuse_writes(directory.path(), false)?;
-        assert!(!fs::metadata(directory.path())?.permissions().readonly());
+        for before in [0o700, 0o755] {
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(before))?;
+            refuse_writes(directory.path(), true)?;
+            assert!(fs::metadata(directory.path())?.permissions().readonly());
+            refuse_writes(directory.path(), false)?;
+            assert!(!fs::metadata(directory.path())?.permissions().readonly());
+            assert_eq!(fs::metadata(directory.path())?.permissions().mode() & 0o777, before);
+        }
         Ok(())
     }
 
@@ -460,6 +478,77 @@ mod tests {
         );
         let inner = inner.to_str().ok_or("the folder's name is not Unicode")?;
         assert!(only_owner_reaches(inner)?);
+        Ok(())
+    }
+
+    /// The refusal covers the folder alone: its files can still be written and removed and its folders still take
+    /// files, while its own times and entries stay; asked for twice it is taken back once.
+    #[cfg(windows)]
+    #[test]
+    fn a_refusal_covers_the_folder_alone() -> Result<(), Box<dyn std::error::Error>> {
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("folder");
+        std::fs::create_dir_all(folder.join("below"))?;
+        std::fs::write(folder.join("file"), "a")?;
+        std::fs::write(root.path().join("outside"), "")?;
+        super::refuse_writes(&folder, true)?;
+        super::refuse_writes(&folder, true)?;
+        let name = folder.to_str().ok_or("not Unicode")?;
+        assert!(std::fs::rename(root.path().join("outside"), folder.join("outside")).is_err());
+        assert!(crate::filesystem::open_to_set_times(name).is_err());
+        std::fs::write(folder.join("file"), "b")?;
+        std::fs::remove_file(folder.join("file"))?;
+        std::fs::write(folder.join("below").join("new"), "")?;
+        super::refuse_writes(&folder, false)?;
+        std::fs::write(folder.join("new"), "")?;
+        Ok(())
+    }
+
+    /// An entry is observed with its place: where its path says, or in the folder that a junction on the path leads to.
+    /// A link is told as a link. A file that another handle shares with nobody can be observed all the same.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_is_observed_where_it_lies() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let base = crate::path_spelling::canonical_path(root.path().to_str().ok_or("not Unicode")?)?;
+        let (file, through) = (format!(r"{base}\real\file"), format!(r"{base}\link\file"));
+        std::fs::create_dir(format!(r"{base}\real"))?;
+        let _held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&file)?;
+        crate::links::create_junction(format!(r"{base}\real"), format!(r"{base}\link"))?;
+        let (direct, place) = super::entry_and_place(&file)?;
+        assert!(direct.status.regular && place.is_none(), "{place:?}");
+        assert_eq!(direct.owner, super::path_owner(&file)?);
+        let (reached, place) = super::entry_and_place(&through)?;
+        assert!(reached.status.same_file(&direct.status));
+        let place = place.ok_or("the junction does not show")?;
+        assert_eq!(place.as_os_str().to_string_lossy().to_lowercase(), file.to_lowercase());
+        assert!(super::entry_status(&format!(r"{base}\link"))?.status.link);
+        Ok(())
+    }
+
+    /// A process that this one starts runs as the same account, which owns what this one creates.
+    #[cfg(windows)]
+    #[test]
+    fn a_started_process_has_this_user() -> Result<(), Box<dyn std::error::Error>> {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/d", "/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let owner = super::process_owner(&child);
+        child.kill()?;
+        child.wait()?;
+        let root = incan_stdlib_tempfile::tempdir()?;
+        let folder = root.path().join("private");
+        let name = folder.to_str().ok_or("not Unicode")?;
+        super::create_private_folder(name)?;
+        assert_eq!(owner?, super::path_owner(name)?);
         Ok(())
     }
 }

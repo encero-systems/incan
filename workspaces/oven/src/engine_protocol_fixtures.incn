@@ -1,6 +1,8 @@
 """Helpers the engine protocol tests share: a refusal's detail as test text, stopping a records engine, a JSON text
 field check, and reaping a test's child process."""
 
+from pub::incan_platform.names import folder_name
+
 from core_process import Process, spawn_detached
 from rust::std::process import Command
 from rust::std::str import from_utf8
@@ -28,14 +30,18 @@ pub def detail(refusal: Refusal) -> str:
 
 pub def linked_home(home: Path) -> Result[Path, str]:
     """
-    A home of the test's own: each entry links to the installed home's entry of the same name, except `owners`, which
+    A home of the test's own: folders name the installed home's same-named folders, files are copied, and `owners`
     is its own, so the engines, compiler workers and resubmission journal of its commands are its own.
     """
     installed = Path(get_or("INCAN_HOME", ""))
     io_result(home.joinpath("owners").mkdir(true, true))?
     for entry in io_result(installed.iterdir())?:
         if entry.name() != "owners":
-            io_result(home.joinpath(entry.name()).symlink_to(entry))?
+            target = home.joinpath(entry.name())
+            if entry.is_dir():
+                folder_name(entry.0, target.0)?
+            else:
+                _ = io_result(entry.copy(target, true, true))?
     return Ok(home)
 
 

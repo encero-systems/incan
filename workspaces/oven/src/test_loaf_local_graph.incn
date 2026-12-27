@@ -1,5 +1,7 @@
 """The production local facet graph preserves features, host domains and inactive targets."""
 
+from pub::incan_platform.names import folder_name
+
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fail
@@ -266,7 +268,7 @@ pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Resul
     installed = scratch.path().joinpath("installed")
     make_directory(installed)?
     linked = scratch.path().joinpath("linked")
-    io_result(linked.symlink_to(installed))?
+    folder_name(installed.0, linked.0)?
     return qualify_generation(linked, linked, check_installed_registry_binding)
 
 

@@ -58,6 +58,41 @@ pub fn remove_entry(path: &str) -> io::Result<()> {
     host::remove_entry(path)
 }
 
+/// Remove a directory tree without following links and without clearing any file's read-only attribute. Unix keeps
+/// its ordinary recursive removal. Windows deletes each file name with the same primitive as `remove_entry`, so a
+/// hard-linked sealed payload keeps its protection through every other name. Open programs and access errors are
+/// returned; the caller decides when an unselected generation may be retried.
+pub fn remove_directory_tree(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir_all(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let kind = std::fs::symlink_metadata(path)?.file_type();
+        if kind.is_symlink_dir() {
+            return host::remove_entry_path(path);
+        }
+        if !kind.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "tree root is not a directory",
+            ));
+        }
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() && !kind.is_symlink() {
+                remove_directory_tree(&entry.path())?;
+            } else {
+                host::remove_entry_path(&entry.path())?;
+            }
+        }
+        std::fs::remove_dir(path)
+    }
+}
+
 /// The stable kind name of a failed file system call, from its error text.
 ///
 /// Unix texts are recognized by their words. Windows texts follow the language of the system, so there the error number
@@ -115,14 +150,27 @@ mod host {
         std::os::unix::fs::symlink(target, link)
     }
 
-    /// Any handle can be flushed.
+    /// Any handle can be flushed. It is opened without waiting, so a FIFO is refused by the flush instead of holding
+    /// the call until a writer comes.
     pub(super) fn open_to_sync(path: &str) -> io::Result<File> {
-        File::open(path)
+        open_without_waiting(path)
     }
 
-    /// Any handle of the owner can set times.
+    /// Any handle of the owner can set times. It is opened without waiting, so a FIFO takes its times at once.
     pub(super) fn open_to_set_times(path: &str) -> io::Result<File> {
-        File::open(path)
+        open_without_waiting(path)
+    }
+
+    /// Open `path` for reading without waiting for a peer: a plain open of a FIFO waits until a writer opens it,
+    /// forever when none does, and a device may wait for its line. The flag changes nothing for a file or a folder.
+    fn open_without_waiting(path: &str) -> io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let nonblocking = rustix::fs::OFlags::NONBLOCK.bits().cast_signed();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nonblocking)
+            .open(path)
     }
 
     /// Every link is removed as a file.
@@ -158,8 +206,9 @@ mod host {
     const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
     /// `ERROR_INVALID_FUNCTION` and `ERROR_NOT_SUPPORTED`: the file system has no such operation.
     const NOT_OFFERED: [i32; 2] = [1, 50];
-    /// `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`: another program holds the file or a range of it.
-    const HELD: [i32; 2] = [32, 33];
+    /// `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_USER_MAPPED_FILE`: another program holds the file
+    /// or a range of it, or has it mapped into its memory.
+    const HELD: [i32; 3] = [32, 33, 1224];
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -233,20 +282,54 @@ mod host {
         open_with(path, FILE_WRITE_ATTRIBUTES)
     }
 
-    /// A link to a folder, a symbolic link or a junction, is removed as a folder; anything else as a file.
+    /// Remove one name by the shared path operation.
     pub(super) fn remove_entry(path: &str) -> io::Result<()> {
+        remove_entry_path(Path::new(path))
+    }
+
+    /// A folder link is removed as a folder, with mounted volumes refused. A read-only file name is deleted through
+    /// its own handle without ever clearing the shared file's attribute; all other files keep ordinary removal.
+    pub(super) fn remove_entry_path(path: &Path) -> io::Result<()> {
         use std::os::windows::fs::FileTypeExt;
-        if std::fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
-            if crate::links::host::holds_volume(Path::new(path))? {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink_dir() {
+            if crate::links::host::holds_volume(path)? {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
-                    format!("resource busy: a volume is mounted at {path}"),
+                    format!("resource busy: a volume is mounted at {}", path.display()),
                 ));
             }
             std::fs::remove_dir(path)
+        } else if metadata.is_file() && metadata.permissions().readonly() {
+            remove_sealed_name(path)
         } else {
             std::fs::remove_file(path)
         }
+    }
+
+    /// Delete one read-only name with POSIX semantics and the read-only-attribute override. FORCE_IMAGE_SECTION_CHECK
+    /// keeps a running executable in place. Unsupported volumes are refused; changing shared permissions is never a
+    /// fallback. The handle opens the name itself and shares deletion with other readers.
+    fn remove_sealed_name(path: &Path) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            /// Set a handle's documented file information record; zero reports the thread's last OS error.
+            fn SetFileInformationByHandle(file: *mut std::ffi::c_void, class: i32, data: *const u32, bytes: u32)
+            -> i32;
+        }
+        // DELETE access, OPEN_REPARSE_POINT: deleting a name never opens its referent.
+        let file = OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .custom_flags(0x0020_0000)
+            .open(path)?;
+        // FileDispositionInfoEx; DELETE | POSIX_SEMANTICS | FORCE_IMAGE_SECTION_CHECK | IGNORE_READONLY_ATTRIBUTE.
+        let flags: u32 = 0x1 | 0x2 | 0x4 | 0x10;
+        // SAFETY: the initialized flags have the layout and size of FILE_DISPOSITION_INFO_EX, and the handle is held.
+        if unsafe { SetFileInformationByHandle(file.as_raw_handle(), 21, &raw const flags, 4) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Open an existing file or folder with one right.
@@ -319,6 +402,27 @@ mod tests {
     /// The kind name of a failure as the Incan modules see it: from its text.
     fn kind<T>(result: std::io::Result<T>) -> Option<String> {
         result.err().map(|error| error_kind(&error.to_string()))
+    }
+
+    /// Run `call` on its own thread and return its result if it ends within five seconds, so a call that waits for a
+    /// peer fails the test instead of holding it.
+    #[cfg(target_os = "linux")]
+    fn at_once<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Result<T, &'static str> {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(call()));
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the call waited for a peer")
+    }
+
+    /// A new FIFO named `name` in `folder`, which nobody writes to.
+    #[cfg(target_os = "linux")]
+    fn fifo(folder: &Folder, name: &str) -> TestResult {
+        let made = std::process::Command::new("mkfifo").arg(folder.0.join(name)).status()?;
+        if !made.success() {
+            return Err(format!("mkfifo {name}: {made}").into());
+        }
+        Ok(())
     }
 
     /// A folder and a file in it are on one volume, whose parts add up; a missing path is not found.
@@ -413,10 +517,30 @@ mod tests {
             (50, "unsupported"),
             (32, "busy"),
             (33, "busy"),
+            (1224, "busy"),
         ] {
             let text = format!("Das System kann nicht (os error {number})");
             assert_eq!(error_kind(&text), expected, "{number}");
         }
+    }
+
+    /// A file that is mapped into memory cannot be cut or written anew, reads as busy then, and can be once it is not
+    /// mapped any more.
+    #[cfg(windows)]
+    #[test]
+    fn a_mapped_windows_file_is_read_as_busy() -> TestResult {
+        let folder = Folder::new("mapped")?;
+        let path = folder.text("file")?;
+        fs::write(&path, "held")?;
+        let mapped = crate::mapping::MappedFile::open(&path)?;
+        let refused = fs::write(&path, "new").err().ok_or("a mapped file was written anew")?;
+        assert_eq!(refused.raw_os_error(), Some(1224));
+        assert_eq!(error_kind(&refused.to_string()), "busy");
+        assert_eq!(fs::read(&path)?, b"held");
+        drop(mapped);
+        fs::write(&path, "new")?;
+        assert_eq!(fs::read(&path)?, b"new");
+        Ok(())
     }
 
     /// A link names a file, a folder and a missing target, and is removed without what it names; where the account may
@@ -481,6 +605,15 @@ mod tests {
         sync_entry(&folder.text("")?)?;
         assert_eq!(kind(sync_entry(&folder.text("missing")?)).as_deref(), Some("not_found"));
         assert_eq!(fs::read(folder.0.join("file"))?, b"x");
+        // A FIFO nobody writes to answers at once, whatever the answer, instead of waiting for a writer.
+        // A contained test cannot start `mkfifo`, and the crate features here give no other way to make a FIFO
+        // on macOS, so this part runs on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            fifo(&folder, "fifo")?;
+            let name = folder.text("fifo")?;
+            let _answer = at_once(move || sync_entry(&name).map_err(|error| error.to_string()))?;
+        }
         Ok(())
     }
 
@@ -509,6 +642,35 @@ mod tests {
         fs::set_permissions(&sealed, writable)?;
         result?;
         assert_eq!(fs::read(&sealed)?, b"x");
+        // A FIFO nobody writes to takes its times without waiting for a writer.
+        // A contained test cannot start `mkfifo`, and the crate features here give no other way to make a FIFO
+        // on macOS, so this part runs on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            fifo(&folder, "fifo")?;
+            let name = folder.text("fifo")?;
+            at_once(move || open_to_set_times(&name).and_then(|file| file.set_times(times)))??;
+            assert_eq!(fs::metadata(folder.0.join("fifo"))?.modified()?, past);
+        }
+        Ok(())
+    }
+
+    /// A read-only file is refused where Windows flushes only through a handle that may write, and is flushed on Unix.
+    #[test]
+    fn a_read_only_file_is_flushed_before_its_mark() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let path = directory.path().join("file");
+        std::fs::write(&path, "x")?;
+        super::set_file_mode(&path, 0o444)?;
+        let name = path.to_str().ok_or("not Unicode")?;
+        let flushed = super::sync_entry(name).map_err(|error| error.kind());
+        if cfg!(windows) {
+            assert_eq!(flushed, Err(std::io::ErrorKind::PermissionDenied));
+        } else {
+            assert_eq!(flushed, Ok(()));
+        }
+        super::remove_entry(name)?;
+        assert!(!path.exists());
         Ok(())
     }
 }

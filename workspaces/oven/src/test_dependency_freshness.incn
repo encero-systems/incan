@@ -1,5 +1,7 @@
 """Dependency reuse contracts: a changed dependency artifact, worker or installed interface rekeys its consumers."""
 
+from pub::incan_platform.names import folder_name
+
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from publication import publish_binary
 from rust::std::fs import metadata, remove_dir_all, rename
@@ -1067,7 +1069,7 @@ def verify_toolchain_interface_admission(scratch: Path, toolchain: Toolchain) ->
     write(registry, read(original)?)?
     view = directory.joinpath("registry")
     make_directory(view)?
-    io_result(view.joinpath("entries").symlink_to(seed.joinpath("entries")))?
+    folder_name(seed.joinpath("entries").0, view.joinpath("entries").0)?
     selected_registry = JsonValue.object({
         "path": JsonValue.string(relative),
         "payload_digest": JsonValue.string(file_digest(original)?),

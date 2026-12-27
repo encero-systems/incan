@@ -1,5 +1,7 @@
 """Exercise caller handshakes, request and lease concurrency, and engine lifecycle through real Oven processes."""
 
+from pub::incan_platform.names import folder_name
+
 from core_process import executable
 from rust::std::io import ErrorKind
 from rust::std::process import Child, Command, Stdio
@@ -203,7 +205,7 @@ pub def test_a_governed_debug_link_admits_shared_products_across_grants() -> Res
     home = root.joinpath("home")
     installed = Path(get_or("INCAN_HOME", ""))
     io_result(home.joinpath("owners").mkdir(true, true))?
-    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    folder_name(installed.joinpath("toolchains").0, home.joinpath("toolchains").0)?
     store = root.joinpath("bakery")
     app = root.joinpath("app")
     source = governed_project(app)?
@@ -292,7 +294,7 @@ def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
         )
 
     linked = root.joinpath("enclosing-link")
-    io_result(linked.symlink_to(project))?
+    folder_name(project.0, linked.0)?
     units = built_payloads(store)?
     run_project_argument(binary, root, store, [linked.0])?
     through_link = store_result(snapshot(store))?

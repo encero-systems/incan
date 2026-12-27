@@ -106,12 +106,16 @@ pub def disk_generation_stamp(
     return f"{device}:{file_id_text(inode, inode_high)}:{size}:{mode}:{modified}:{modified_ns}:{changed}:{changed_ns}"
 
 
-pub def file_id_text(file_id: int, file_id_high: int) -> str:
+pub def file_id_text(file_id: int, file_id_high: int, created: int = 0) -> str:
     """
-    A file id as a stamp records it: the decimal id alone, and only where a 128-bit Windows file id has a nonzero high
-    half, `{file_id}+{file_id_high}`. No other stamp field holds a `+`, so the form cannot be read as another field, and
-    every Unix stamp keeps its bytes.
+    Spell both id halves, followed by `@created` when a creation time is recorded.
+
+    Callers comparing identity pass the creation time. Stamps already carrying status change time omit it and retain
+    their existing bytes. A zero high half omits `+high`; zero creation omits `@created`.
     """
-    if file_id_high == 0:
-        return str(file_id)
-    return f"{file_id}+{file_id_high}"
+    mut identity = str(file_id)
+    if file_id_high != 0:
+        identity = f"{identity}+{file_id_high}"
+    if created != 0:
+        return f"{identity}@{created}"
+    return identity

@@ -38,3 +38,5 @@ import error_text
 import toolchain_location
 import target_names
 import target_support
+
+import names

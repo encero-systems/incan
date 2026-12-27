@@ -1,6 +1,8 @@
 """Compiler output publication: successful compiles publish reusable body pairs, executable reads require the current
 callee contract, and a rechecked namespace reads the imports whose bodies were retained."""
 
+from pub::incan_platform.names import folder_name
+
 from compiler_projection_cache import editable_dependency_projection_key, projection_cache
 from compiler_source_projection import compiled_owner_source
 from checker_record_fixtures import compiled_owner_rows, empty_checker_record, executable_namespace, executable_owner
@@ -777,13 +779,13 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     module captured with the bytes its selected projection was made from is carried, never projected again.
     """
     project = root.joinpath("linked-project")
-    io_result(project.symlink_to(Path(unit.project_root)))?
+    folder_name(unit.project_root, project.0)?
     provider = root.joinpath("linked-provider")
-    io_result(provider.symlink_to(root.joinpath("provider/src")))?
+    folder_name(root.joinpath("provider/src").0, provider.0)?
     unit.project_root = project.0
     unit.loaves[0].source_root = Some(provider.0)
     shadow = root.joinpath("linked-provider-shadow")
-    io_result(shadow.symlink_to(root.joinpath("provider/src")))?
+    folder_name(root.joinpath("provider/src").0, shadow.0)?
     unit.loaves.append(
         UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
     )

@@ -75,14 +75,13 @@ impl AuthoredSource {
 fn require_same(original: &FileStatus, current: &FileStatus) -> io::Result<()> {
     let identity = |status: &FileStatus| {
         (
-            (status.volume, status.file_id, status.file_id_high),
             status.size,
             (status.modified_seconds, status.modified_nanos),
             (status.changed_seconds, status.changed_nanos),
             status.links,
         )
     };
-    if identity(original) != identity(current) {
+    if !original.same_file(current) || identity(original) != identity(current) {
         return Err(io::Error::other("source changed while it was being formatted"));
     }
     Ok(())

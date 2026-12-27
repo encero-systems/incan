@@ -19,6 +19,7 @@ Explicit collection reclaims superseded layouts and unreachable payloads under l
 the store has no size ceiling.
 """
 
+from pub::incan_platform.names import immutable_file_name, name_leads_to, remove_file_name
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt
 from rust::std::process import id
@@ -827,6 +828,8 @@ def bind_library(store: Path, fact: Fact, layout: str, scheme: LayoutScheme) -> 
             if target.is_symlink():
                 target.unlink().map_err((error) => f"cannot {error.message()}")?
             view_file(store, file, target)?
+        elif name_leads_to(target.0, source.0)?:
+            pass
         elif target.is_symlink():
             match target.resolve():
                 Ok(resolved) =>
@@ -858,8 +861,8 @@ def bind_library(store: Path, fact: Fact, layout: str, scheme: LayoutScheme) -> 
 
 def link_payload(store: Path, source: Path, target: Path) -> Result[None, str]:
     """
-    Bind `target` to the payload `source` by a link relative to the bakery, so the binding names the same payload
-    wherever the bakery is.
+    Bind `target` to sealed payload `source`, preserving the relative Unix link text. The Platform uses a protected
+    second file name or checked copy where a symbolic link needs a privilege, so a moved bakery keeps its payloads.
     """
     prefix = store.0 + "/"
     if not source.0.startswith(prefix) or not target.0.startswith(prefix):
@@ -867,13 +870,13 @@ def link_payload(store: Path, source: Path, target: Path) -> Result[None, str]:
     mut text = source.0[len(prefix):]
     for _ in range(len(target.0[len(prefix):].split("/")) - 1):
         text = "../" + text
-    return target.symlink_to(Path(text)).map_err((error) => f"cannot {error.message()}")
+    return immutable_file_name(text, target.0)
 
 
 pub def rebind_refreshed_file(store: Path, target: Path) -> Result[bool, str]:
     """
     Bind a file that a producer rewrote inside a bound library to its sealed payload, so the library holds payload
-    links only, and say whether it did. A file that is already a link, or is absent, is left as it is.
+    names only, and say whether it did. An existing payload binding or absent file is left as it is.
     """
     if target.is_symlink() or not target.is_file():
         return Ok(false)
@@ -881,7 +884,9 @@ pub def rebind_refreshed_file(store: Path, target: Path) -> Result[bool, str]:
     source = payload_path(store, digest)
     if not source.is_file():
         return Err(f"{target.0}: refreshed file has no sealed payload")
-    target.unlink().map_err((error) => f"cannot {error.message()}")?
+    if name_leads_to(target.0, source.0)?:
+        return Ok(false)
+    remove_file_name(target.0)?
     link_payload(store, source, target)?
     return Ok(true)
 

@@ -1,0 +1,26 @@
+"""Directory publication retains its bytes and names every refused move."""
+
+from rust::std::env import temp_dir
+from rust::std::process import id
+from std.primitives.fs import Path
+from loaf.directory_moves import rename_directory
+from loaf.directory_retention import remove_retained_tree
+
+
+pub def test_a_directory_move_keeps_members_and_names_a_refusal() -> Result[None, str]:
+    """Move a populated stage; a missing stage and an occupied target fail without changing the existing tree."""
+    root = Path(value=str(temp_dir().join(f"incan-directory-move-{id()}").display()))
+    staged = root.join("staged")
+    destination = root.join("view")
+    staged.create_directory(true, false)?
+    staged.join("member").write_all(b"new")?
+    rename_directory(staged.value, destination.value)?
+    assert not staged.exists() and destination.join("member").read_all()? == b"new"
+    match rename_directory(staged.value, destination.value):
+        Ok(_) => return Err("a missing stage was moved")
+        Err(reason) => assert staged.value in reason and destination.value in reason, reason
+    staged.create_directory(false, false)?
+    staged.join("member").write_all(b"other")?
+    assert rename_directory(staged.value, destination.value).is_err()
+    assert destination.join("member").read_all()? == b"new"
+    return remove_retained_tree(root.value)

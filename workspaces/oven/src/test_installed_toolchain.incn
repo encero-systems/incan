@@ -3,6 +3,8 @@ A fresh home reports missing installation prerequisites, an installation whose s
 at admission, and a zstd archive needs no `zstd`.
 """
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::env import current_exe
 from rust::std::process import Command
 from std.environ import get_or
@@ -170,7 +172,10 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     write_file(broken.joinpath("member.txt"), "alpha\n")?
     unreadable = broken.joinpath("unreadable.txt")
     # The archive has already streamed member.txt when it tries to open this dangling link.
-    io_result(unreadable.symlink_to(scratch.path().joinpath("missing.txt")))?
+    missing = scratch.path().joinpath("missing.txt")
+    make_directory(missing)?
+    folder_name(missing.0, unreadable.0)?
+    io_result(missing.rmdir())?
     failed = scratch.path().joinpath("failed/toolchain.tar.zst")
     match archive(broken, failed):
         Ok(_) => return Err("a pack of an unreadable member published an archive")

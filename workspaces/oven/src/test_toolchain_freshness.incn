@@ -1,5 +1,7 @@
 """Toolchain reuse contracts: a changed compiler, installed digest or registry completion rekeys every unit."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::fs import OpenOptions, metadata
 from rust::std::process import Command
 from rust::std::thread import sleep
@@ -182,7 +184,10 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     artifacts = scratch.joinpath("registry").joinpath(artifact_directory)
     nested = artifacts.joinpath("artifacts")
     make_directory(nested)?
-    io_result(nested.joinpath("previous").symlink_to(scratch.joinpath("missing-previous-generation")))?
+    missing = scratch.joinpath("missing-previous-generation")
+    make_directory(missing)?
+    folder_name(missing.0, nested.joinpath("previous").0)?
+    io_result(missing.rmdir())?
     library = artifacts.joinpath("liblegacy.rlib")
     write_file(library, "legacy library")?
     write_file(artifacts.joinpath("legacy.incngraph"), "shared registry graph")?

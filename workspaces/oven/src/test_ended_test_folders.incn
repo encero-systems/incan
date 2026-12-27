@@ -1,6 +1,6 @@
 """A test runner removes the folders that ended test processes and runners left in the temporary folder."""
 
-from rust::std::os::unix::fs import symlink
+from pub::incan_platform.names import folder_name
 from rust::std::process import Command, id as process_id
 from std.fs import Path
 from ended_test_folders import folder_process, remove_ended_test_folders
@@ -34,7 +34,7 @@ pub def test_a_folder_whose_process_ended_is_removed_and_one_whose_process_lives
     file = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "4567"))
     write(file, "a file, not a folder")?
     link = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "89ab"))
-    symlink(living.0, link.0).map_err((error) => str(error))?
+    folder_name(living.0, link.0)?
     stuck = temporary.joinpath(f"incan-test-{killed}-{random}".replace("0123", "cdef"))
     make_directory(stuck.joinpath("fixture"))?
     write(stuck.joinpath("fixture/kept"), "a file in a folder the test made read-only")?

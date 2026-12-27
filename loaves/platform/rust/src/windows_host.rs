@@ -213,7 +213,18 @@ pub(crate) fn kill_child(child: &Child) -> io::Result<()> {
 /// starts can miss the job. A child that cannot enter the job or resume is ended before the error returns. With
 /// `window` it uses this process's console, or a new shown one when this process has none; without, a hidden one.
 pub(crate) fn spawn_in_job(command: &mut Command, window: bool) -> io::Result<(Child, Job)> {
+    start_in_job(command, window, Job::new()?)
+}
+
+/// Start a console run in a job already configured to end with its owner, before the child can run.
+pub(crate) fn spawn_in_owned_job(command: &mut Command) -> io::Result<(Child, Job)> {
     let job = Job::new()?;
+    job.end_with_its_handle()?;
+    start_in_job(command, true, job)
+}
+
+/// Assign the suspended child to its prepared job and resume it only after assignment succeeds.
+fn start_in_job(command: &mut Command, window: bool, job: Job) -> io::Result<(Child, Job)> {
     let hidden = if window { 0 } else { crate::process_group::NO_WINDOW };
     let spawned = command.creation_flags(CREATE_SUSPENDED | hidden).spawn();
     // A later plain start of the same command must not create a child that nobody resumes.
@@ -358,6 +369,10 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
 /// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
 /// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
 /// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`.
+///
+/// The bound ends at a tick of the system's clock, about every 16 milliseconds. So a wait can end about that long after
+/// its bound, and one with a bound shorter than a tick can end before it; a caller that needs at least that time
+/// compares the clock itself.
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     start_winsock()?;
     // `WSAPoll` reports an ignored entry as an invalid one, so closed descriptors are left out.
@@ -429,13 +444,15 @@ pub(crate) fn start_winsock() -> io::Result<()> {
 mod tests {
     use super::{
         CREATE_SUSPENDED, GetCurrentProcess, NOFILE_UNLIMITED, first_captured_thread, first_listed_thread, read_nofile,
-        resume, set_nofile, spawn_in_job,
+        resume, set_nofile, spawn_in_job, wait_readable,
     };
-    use std::io;
+    use crate::{LocalStream, stream_descriptor};
+    use std::io::{self, Read, Write};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     /// Windows has no open-file limit: both limits read as equal and unlimited, and none can be set.
     #[test]
@@ -501,5 +518,133 @@ mod tests {
     #[test]
     fn a_refused_snapshot_is_an_error() {
         assert!(first_captured_thread(std::ptr::null_mut()).is_err());
+    }
+
+    /// A wait passes over a descriptor that is negative, takes nothing from the one it reports, ends for a peer that is
+    /// gone, and is bounded only by a time that is not negative.
+    #[test]
+    fn a_wait_reports_input_and_a_hang_up() -> io::Result<()> {
+        let (mut near, far) = LocalStream::pair()?;
+        let waited = [-1, stream_descriptor(&far), -7];
+        assert!(!wait_readable(&waited, 0)?);
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                near.write_all(b"ab")
+            });
+            assert!(wait_readable(&waited, -1)?);
+            writer.join().map_err(|_| io::Error::other("the writer panicked"))?
+        })?;
+        assert!(wait_readable(&waited, 0)?, "the wait took the input");
+        let mut read = [0; 2];
+        (&far).read_exact(&mut read)?;
+        assert_eq!((&read, wait_readable(&waited, 0)?), (b"ab", false));
+        drop(near);
+        assert!(wait_readable(&waited, 5_000)?);
+        Ok(())
+    }
+
+    /// A wait on nothing lasts its whole time.
+    #[test]
+    fn a_wait_on_nothing_lasts_its_time() -> io::Result<()> {
+        for none in [&[][..], &[-1]] {
+            let started = Instant::now();
+            assert!(!wait_readable(none, 60)?);
+            assert!(started.elapsed() >= Duration::from_millis(60));
+        }
+        Ok(())
+    }
+
+    /// Of several sockets the one with input ends the wait at once, wherever it stands in the list.
+    #[test]
+    fn any_of_the_sockets_ends_a_wait() -> io::Result<()> {
+        let pairs = (0..5).map(|_| LocalStream::pair()).collect::<io::Result<Vec<_>>>()?;
+        let waited: Vec<i64> = pairs.iter().map(|(near, _)| stream_descriptor(near)).collect();
+        for (near, far) in &pairs {
+            std::thread::scope(|threads| {
+                let writer = threads.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(30));
+                    (&*far).write_all(b"a").map(|()| Instant::now())
+                });
+                assert!(wait_readable(&waited, 10_000)?);
+                let woken = Instant::now();
+                let written = writer.join().map_err(|_| io::Error::other("the writer panicked"))??;
+                assert!(woken.saturating_duration_since(written) < Duration::from_secs(1));
+                Ok::<(), io::Error>(())
+            })?;
+            (&*near).read_exact(&mut [0; 1])?;
+        }
+        Ok(())
+    }
+
+    /// Shutting down one direction of a socket in another thread neither ends nor fails a wait for its input.
+    #[test]
+    fn an_ended_direction_does_not_disturb_a_wait() -> io::Result<()> {
+        let (near, far) = LocalStream::pair()?;
+        let read = stream_descriptor(&near);
+        std::thread::scope(|threads| {
+            let other = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                near.shutdown(std::net::Shutdown::Write)?;
+                std::thread::sleep(Duration::from_millis(50));
+                (&far).write_all(b"a")
+            });
+            let started = Instant::now();
+            assert!(wait_readable(&[read], 10_000)?);
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            other
+                .join()
+                .map_err(|_| io::Error::other("the other thread panicked"))?
+        })
+    }
+
+    /// A wait beside another thread that reads the same socket takes nothing from it, whichever began first, and goes
+    /// on where the other one took the input.
+    #[test]
+    fn a_wait_leaves_input_to_a_reader() -> io::Result<()> {
+        for reader_first in [true, false] {
+            let (near, far) = LocalStream::pair()?;
+            let read = stream_descriptor(&near);
+            std::thread::scope(|threads| {
+                let start = |first: bool| {
+                    if !first {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                };
+                let reader = threads.spawn(move || {
+                    start(reader_first);
+                    let mut taken = [0; 4];
+                    (&near).read(&mut taken).map(|count| (near, taken, count))
+                });
+                let waiter = threads.spawn(move || {
+                    start(!reader_first);
+                    wait_readable(&[read], 300)
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                (&far).write_all(b"abc")?;
+                let (_near, taken, count) = reader.join().map_err(|_| io::Error::other("the reader panicked"))??;
+                assert_eq!((&taken[..count], count), (&b"abc"[..], 3));
+                // The input was there for a moment, so either answer is right; the wait has to end.
+                waiter
+                    .join()
+                    .map_err(|_| io::Error::other("the wait panicked"))?
+                    .map(|_| ())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A listener in the list ends the wait when a caller comes, and does not keep it from ending at its bound.
+    #[test]
+    fn a_listener_is_waited_on_too() -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let read =
+            i64::try_from(std::os::windows::io::AsRawSocket::as_raw_socket(&listener)).map_err(io::Error::other)?;
+        let (near, _far) = LocalStream::pair()?;
+        let waited = [stream_descriptor(&near), read];
+        assert!(!wait_readable(&waited, 20)?);
+        let _caller = std::net::TcpStream::connect(listener.local_addr()?)?;
+        assert!(wait_readable(&waited, 10_000)?);
+        Ok(())
     }
 }

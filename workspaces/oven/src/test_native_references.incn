@@ -1,5 +1,7 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::process import Command
 from rust::incan_std_testing import TestEnv
 from rust::std::str import from_utf8
@@ -184,8 +186,8 @@ pub def test_a_compiler_home_anchors_the_installed_trees_it_links() -> Result[No
     make_directory(runtime.joinpath("lib"))?
     toolchain = root.joinpath("home/compiler-build/toolchains/t")
     make_directory(toolchain)?
-    _ = io_result(toolchain.joinpath("native").symlink_to(installed.joinpath("native")))?
-    _ = io_result(toolchain.joinpath("sysroot").symlink_to(runtime))?
+    folder_name(installed.joinpath("native").0, toolchain.joinpath("native").0)?
+    folder_name(runtime.0, toolchain.joinpath("sysroot").0)?
     linked = linked_trees(toolchain)?
     assert len(linked) == 1 and linked[0][0] == "native", f"{linked}"
     anchors = NativeAnchors(toolchain=toolchain.0, bakery=root.joinpath("bakery").0, linked=linked)
@@ -206,7 +208,7 @@ pub def test_a_completed_command_releases_its_installation_catalog_lease(mut env
     installed = toolchain_directory()?
     scratch = scratch_directory()?
     # Share the installed generation but keep this command's catalog selections in the test home.
-    io_result(scratch.path().joinpath("toolchains").symlink_to(installed.parent()))?
+    folder_name(installed.parent().0, scratch.path().joinpath("toolchains").0)?
     env.set("INCAN_HOME", scratch.path().0)
     store = store_path(installation_catalog()?)
     _ = load_toolchain_at(installed)?

@@ -1,6 +1,7 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
-from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, read_link, rename, set_permissions
+from pub::incan_platform.names import immutable_file_name, name_leads_to
+from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, rename, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import id
 from std.encoding.hex import hexlify
@@ -18,6 +19,7 @@ from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
 from publication import place
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import failure
 from pub::incan_platform.trace import Operation
@@ -103,7 +105,7 @@ def view_unit_directory(
         if link_test_inputs and test_dependency_input(file):
             if not payload_current(store, file):
                 return Err(f"{source.0}: cannot bind an unverified test dependency")
-            io_result(target.symlink_to(source))?
+            immutable_file_name(source.0, target.0)?
         else:
             clone(source, target, file.program)?
     if prefix == "":
@@ -188,6 +190,8 @@ pub def link_dependency_view(destination: Path, bindings: Path, fact: Borrowed[F
             # A record is copied, so the view can bind it to its own file generation.
             if is_record(file):
                 clone(root.joinpath(file.path), target, false)?
+            elif not file.program and root.0 == bindings.0:
+                immutable_file_name(root.joinpath(file.path).0, target.0)?
             else:
                 io_result(target.symlink_to(root.joinpath(file.path)))?
     write_view(staged, ViewSelection(identity=fact.identity.clone()))?
@@ -242,22 +246,17 @@ def linked_members(destination: Path, sources: Borrowed[list[tuple[Path, list[Fa
                 if not path.is_file():
                     return false
             else:
-                if not path.is_symlink():
+                if name_leads_to(path.0, root.joinpath(file.path).0) != Ok(true):
                     return false
-                match (path.resolve(), root.joinpath(file.path).resolve()):
-                    (Ok(found), Ok(expected)) =>
-                        if found.0 != expected.0:
-                            return false
-                    _ => return false
     return true
 
 def swap_in(staged: Path, destination: Path) -> Result[None, str]:
-    """Replace the directory while its exclusive hold excludes every other reader or maker."""
+    """Replace the exclusively held view, waiting for held files on each move and restoring it if placement fails."""
     if not destination.is_dir() and not destination.is_symlink():
-        return rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")
+        return rename_directory(staged.0, destination.0)
     retired = Path(f"{destination.0}.retired-{id()}")
-    rename(destination.0, retired.0).map_err((error) => f"{destination.0}: {error}")?
-    match rename(staged.0, destination.0):
+    rename_directory(destination.0, retired.0)?
+    match rename_directory(staged.0, destination.0):
         Ok(_) =>
             if retired.is_symlink():
                 _ = retired.unlink()
@@ -265,7 +264,7 @@ def swap_in(staged: Path, destination: Path) -> Result[None, str]:
                 _ = retired.remove_tree()
             return Ok(None)
         Err(error) =>
-            rename(retired.0, destination.0).map_err(
+            rename_directory(retired.0, destination.0).map_err(
                 (rollback) => f"{destination.0}: {error}; restoring view: {rollback}",
             )?
             return Err(f"{destination.0}: {error}")
@@ -294,7 +293,8 @@ def matched_view_stamp(source: Path, view: Path, digest: str, just_published: bo
     ):
         return None
     if original.same_inode(copied):
-        return Some(copied.stamp())
+        # An editable view must not share the sealed payload's inode or its read-only attribute.
+        return None
     stamp = copied.stamp()
     proof = PROVEN_STAMP_PREFIX + stamp
     if let Ok(Some(known)) = observed_file_digest(view, proof):
@@ -329,14 +329,14 @@ def all_same(store: Path, files: list[FactFile], view: Path, prefix: str, link_t
         if is_record(file):
             if not target.is_file():
                 return false
-        elif target.is_symlink():
-            if not link_test_inputs or not test_dependency_input(file):
+        elif link_test_inputs and test_dependency_input(file):
+            if name_leads_to(target.0, source.0) == Ok(true):
+                if not payload_current(store, file):
+                    return false
+            elif target.is_symlink() or not same_file(source, target, file.digest):
                 return false
-            match read_link(target.0):
-                Ok(link) =>
-                    if str(link.to_string_lossy().into_owned()) != source.0 or not payload_current(store, file):
-                        return false
-                Err(_) => return false
+        elif target.is_symlink():
+            return false
         elif not same_file(source, target, file.digest):
             return false
     return true

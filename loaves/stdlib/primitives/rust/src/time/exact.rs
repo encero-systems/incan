@@ -44,17 +44,29 @@ unsafe extern "system" {
         timeout: *const c_void,
         reserved: *const c_void,
     ) -> i32;
-    /// Give the object back, at the latest when a callback that still runs returns.
+    /// Give the object back, at the latest when a callback that still runs returns. One that is due but has not begun
+    /// can then never run.
     fn CloseThreadpoolWait(wait: *mut c_void);
 }
 
-/// What the callback and the waiting task share: whether the time has passed, and whom to wake then.
+/// What the callback and the waiting task know of a wait.
 #[derive(Default)]
-struct Shared(Mutex<(bool, Option<Waker>)>);
+struct State {
+    /// The callback ran: the time has passed.
+    ended: bool,
+    /// The wait was dropped while the callback was still due, so the callback gives the thread pool's object back.
+    left_to_callback: bool,
+    /// Whom the callback wakes.
+    waker: Option<Waker>,
+}
+
+/// The state that the callback and the waiting task share.
+#[derive(Default)]
+struct Shared(Mutex<State>);
 
 impl Shared {
     /// The state; nothing that holds it can leave it half written.
-    fn state(&self) -> MutexGuard<'_, (bool, Option<Waker>)> {
+    fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -72,15 +84,19 @@ unsafe impl Send for ExactWait {}
 unsafe impl Sync for ExactWait {}
 
 /// Record that the time has passed and wake the task. The context is the callback's own count of the shared state.
-unsafe extern "system" fn ended(_instance: *mut c_void, context: *mut c_void, _wait: *mut c_void, _result: u32) {
+unsafe extern "system" fn ended(_instance: *mut c_void, context: *mut c_void, wait: *mut c_void, _result: u32) {
     // SAFETY: `start` made the context from an `Arc` for this one callback, and `drop` takes it back only when the
     // system says that the callback will not run.
     let shared = unsafe { Arc::from_raw(context.cast_const().cast::<Shared>()) };
-    let waker = {
+    let (waker, left_to_callback) = {
         let mut state = shared.state();
-        state.0 = true;
-        state.1.take()
+        state.ended = true;
+        (state.waker.take(), state.left_to_callback)
     };
+    if left_to_callback {
+        // SAFETY: `drop` left the open object to this one callback; the system keeps it until the callback returns.
+        unsafe { CloseThreadpoolWait(wait) };
+    }
     // Woken without the lock, since a waker may run the task at once.
     if let Some(waker) = waker {
         waker.wake();
@@ -129,10 +145,10 @@ impl Future for ExactWait {
     /// Ready once the time has passed; until then the last task that asked is woken then.
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let mut state = self.shared.state();
-        if state.0 {
+        if state.ended {
             return Poll::Ready(());
         }
-        state.1 = Some(context.waker().clone());
+        state.waker = Some(context.waker().clone());
         Poll::Pending
     }
 }
@@ -140,14 +156,25 @@ impl Future for ExactWait {
 impl Drop for ExactWait {
     /// Stop the watch. This never waits for a callback, which may be the one that drops this value.
     fn drop(&mut self) {
-        // SAFETY: the object is open, and is closed once here. The timer's handle closes after this.
+        // SAFETY: the object is open. The timer's handle closes after this, when nothing watches it any more.
         let canceled = unsafe { SetThreadpoolWaitEx(self.wait, null_mut(), null(), null()) } != 0;
         if canceled {
             // SAFETY: a canceled callback never runs, so the count that `start` gave it is still held.
             drop(unsafe { Arc::from_raw(Arc::as_ptr(&self.shared)) });
         }
-        // SAFETY: as above; the system keeps the object for a callback that still runs.
-        unsafe { CloseThreadpoolWait(self.wait) };
+        let (waker, due) = {
+            let mut state = self.shared.state();
+            let due = !canceled && !state.ended;
+            state.left_to_callback = due;
+            (state.waker.take(), due)
+        };
+        // Dropped without the lock, since a waker may be the last to hold its task.
+        drop(waker);
+        // A callback that is due closes the object itself: closed here, it might never run and keep the state for good.
+        if !due {
+            // SAFETY: the object is open and nobody else closes it: the callback was canceled or has read the state.
+            unsafe { CloseThreadpoolWait(self.wait) };
+        }
     }
 }
 
@@ -180,6 +207,34 @@ mod tests {
             drop(wait);
             assert!(forgotten(&shared), "round {round}");
         }
+        Ok(())
+    }
+
+    /// A wait dropped just as its time passes, when the callback is due but has not begun, leaves nothing behind
+    /// either. Several threads keep the thread pool busy, so many callbacks are still due at the drop.
+    #[test]
+    fn a_wait_dropped_as_it_ends_leaves_nothing() -> std::io::Result<()> {
+        let kept = std::thread::scope(|scope| {
+            let drops = [(); 16].map(|()| {
+                scope.spawn(|| -> std::io::Result<usize> {
+                    let mut states = Vec::new();
+                    for _ in 0..500 {
+                        let wait = ExactWait::start(Duration::ZERO)?;
+                        states.push(Arc::downgrade(&wait.shared));
+                    }
+                    Ok(states.iter().filter(|shared| !forgotten(shared)).count())
+                })
+            });
+            drops
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|_| Err(std::io::Error::other("a thread panicked")))
+                })
+                .sum::<std::io::Result<usize>>()
+        })?;
+        assert_eq!(kept, 0);
         Ok(())
     }
 

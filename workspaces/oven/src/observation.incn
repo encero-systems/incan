@@ -96,14 +96,16 @@ pub def matches_recorded_digest(path: Path, recorded: str, current: str, digest:
 pub model FileMetadata:
     """
     What the filesystem reports about a file or directory, following symbolic links: a change detector, never content
-    identity. Replacing a file changes its inode; rewriting it in place changes its status change time even when the
-    modification time is put back.
+    identity. Creation time distinguishes reused ids where the filesystem records it; an in-place rewrite changes
+    status change time even when the modification time is put back.
     """
 
     pub device: int
     pub inode: int
     # The high half of a 128-bit Windows file id; 0 on every other host and file system.
     pub inode_high: int = 0
+    # Creation time from the same observation; 0 when the filesystem records none.
+    pub created: int = 0
     pub size: int
     # The file type and permission bits.
     pub mode: int
@@ -117,14 +119,16 @@ pub model FileMetadata:
         """The metadata as one comparable text, as ledgers and stamps record it."""
         modified = f"{self.modified_ns // NANOSECONDS}.{self.modified_ns % NANOSECONDS}"
         changed = f"{self.changed_ns // NANOSECONDS}.{self.changed_ns % NANOSECONDS}"
-        local = f"{self.device}:{self.file_id()}:{self.size}:{self.mode}:{modified}:{changed}"
+        # Ctime-bearing stamps keep their existing bytes; identity-only keys include creation time below.
+        number = file_id_text(self.inode, self.inode_high)
+        local = f"{self.device}:{number}:{self.size}:{self.mode}:{modified}:{changed}"
         if self.volume != "":
             return f"{self.volume}:{local}"
         return local
 
     pub def file_id(self) -> str:
-        """The whole file id as every stamp and key spells it: the id, or `{id}+{high}` where it has a high half."""
-        return file_id_text(self.inode, self.inode_high)
+        """The whole object id, including its creation time where recorded, as identity-only keys spell it."""
+        return file_id_text(self.inode, self.inode_high, self.created)
 
     pub def filesystem(self) -> str:
         """The identity used to compare clock witnesses, following links to their actual volume."""
@@ -137,12 +141,11 @@ pub model FileMetadata:
         return self.volume.startswith("snapshot/")
 
     pub def same_inode(self, other: FileMetadata) -> bool:
-        """Whether the observations select the same inode on a known physical filesystem."""
+        """Compare both id halves and creation time on a known physical filesystem, without allocating identity text."""
         return (
             self.volume != "darwin/unverified"
             and self.filesystem() == other.filesystem()
-            and self.inode == other.inode
-            and self.inode_high == other.inode_high
+            and (self.inode, self.inode_high, self.created) == (other.inode, other.inode_high, other.created)
         )
 
     pub def newest_second(self) -> int:
@@ -1042,10 +1045,10 @@ pub def query_status(path: Path, required: bool = false) -> Result[Option[FileMe
     record(Operation.FileStat, path.0, clock)
     if let Some(found) = result?:
         stamp, volume = found
-        device, inode, inode_high, size, mode, modified, changed = stamp
+        device, inode, inode_high, size, mode, modified, changed, created = stamp
         return Ok(Some(FileMetadata(
             device=device, inode=inode, inode_high=inode_high, size=size, mode=mode, modified_ns=modified,
-            changed_ns=changed, volume=volume,
+            changed_ns=changed, volume=volume, created=created,
         )))
     return Ok(None)
 

@@ -57,13 +57,14 @@ pub enum TimeoutJoinOutcome<T> {
     TimedOut(JoinHandle<T>),
 }
 
-/// Clamp a floating-point second value to a valid `Duration`, treating negative/NaN/infinity as zero.
+/// Clamp a floating-point second value to a valid `Duration`, treating negative/NaN/infinity as zero. More seconds than
+/// a `Duration` holds become the longest one.
 pub fn clamp_seconds(seconds: f64) -> Duration {
     if !seconds.is_finite() || seconds.is_sign_negative() {
         return Duration::from_secs(0);
     }
 
-    Duration::from_secs_f64(seconds)
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
 }
 
 /// Clamp an integer millisecond value to a valid `Duration`, treating negative values as zero.
@@ -294,5 +295,21 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// A number of seconds that no duration holds is the longest one, so a wait of it never ends and never panics.
+    #[tokio::test]
+    async fn more_seconds_than_a_duration_holds_are_the_longest_one() {
+        assert_eq!(clamp_seconds(1e300), Duration::MAX);
+        assert_eq!(clamp_seconds(1.5), Duration::from_millis(1500));
+        for no_time in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(clamp_seconds(no_time), Duration::ZERO);
+        }
+        assert!(
+            timeout(Duration::from_millis(20), sleep(clamp_seconds(1e300)))
+                .await
+                .is_err()
+        );
+        assert_eq!(timeout(clamp_seconds(1e300), async { 7 }).await.ok(), Some(7));
     }
 }

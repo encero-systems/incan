@@ -1,6 +1,7 @@
 //! `remove_tree_when_free` with a file or a program in the tree held by another process.
 
 use crate::test_folder::TestFolder;
+use incan_std_primitives::held_files::replace_file_when_free;
 use incan_std_primitives::tree_removal::remove_tree_when_free;
 use std::fs;
 use std::path::Path;
@@ -114,5 +115,46 @@ fn a_tree_with_a_running_program_leaves_its_name() -> TestResult {
     remove_tree_when_free(&path)?;
     // The other file and its mark.
     assert_eq!(entries(directory.path())?, 2);
+    Ok(())
+}
+
+/// A view swap waits for a file inside the old view on Windows; Unix renames the open tree on its first attempt.
+#[test]
+fn a_view_swap_waits_for_a_held_file() -> TestResult {
+    let directory = TestFolder::new("view-swap")?;
+    let (old, staged, retired) = (
+        directory.path().join("view"),
+        directory.path().join("staged"),
+        directory.path().join("retired"),
+    );
+    tree(&old)?;
+    tree(&staged)?;
+    fs::write(staged.join("file"), "new")?;
+    let mut child = hold(&std::env::current_exe()?, &old.join("sub").join("file"), 400)?;
+    let moved = replace_file_when_free(&old, &retired);
+    let settled = child.wait();
+    moved?;
+    assert!(settled?.success());
+    replace_file_when_free(&staged, &old)?;
+    assert_eq!(fs::read_to_string(old.join("file"))?, "new");
+    assert!(retired.join("sub").join("file").exists());
+    Ok(())
+}
+
+/// The bound leaves the old view in place and says that a program holds a file; release allows the next move.
+#[cfg(windows)]
+#[test]
+fn a_view_swap_reports_a_file_held_past_the_bound() -> TestResult {
+    let directory = TestFolder::new("view-swap-bound")?;
+    let (old, retired) = (directory.path().join("view"), directory.path().join("retired"));
+    tree(&old)?;
+    let mut child = hold(&std::env::current_exe()?, &old.join("file"), 4000)?;
+    let moved = replace_file_when_free(&old, &retired);
+    child.kill()?;
+    child.wait()?;
+    let error = moved.err().ok_or("a held directory was renamed")?;
+    assert!(error.to_string().contains("a program still holds a file"), "{error}");
+    assert!(old.is_dir() && !retired.exists());
+    replace_file_when_free(&old, &retired)?;
     Ok(())
 }

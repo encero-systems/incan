@@ -1,8 +1,7 @@
 """The rustc state of a governed unit stays between compiles, for a compile with the same macros and compiler only."""
 
-from rust::std::fs import hard_link, metadata
+from rust::std::fs import hard_link
 from rust::std::mem import drop
-from rust::std::os::unix::fs import MetadataExt
 from rust::std::process import Command, Stdio
 from rust::std::thread import sleep
 from rust::std::time import Duration
@@ -11,6 +10,7 @@ from compiler_runtime import compiler_executables
 from core_process import CompilerGrant, capture_compiler
 from files import make_directory, read, write
 from native_macro_session import MacroSession
+from observation import observed_metadata
 from native_products import publish_native_product, publish_native_report
 from scratch import scratch_directory
 
@@ -102,14 +102,14 @@ pub def test_a_published_product_has_no_name_its_macro_can_still_reach() -> Resu
     nested = products.joinpath("stage/rust/library")
     for product in [alone, nested]:
         write(product, "admitted")?
-    before = metadata(alone.0).map_err((error) => str(error))?.ino()
+    before = observed_metadata(alone)?
     hard_link(nested.0, session.joinpath("kept").0).map_err((error) => str(error))?
     for name in ["program", "stage"]:
         publish_native_product(products.joinpath(name), published.joinpath(name))?
     write(session.joinpath("kept"), "changed after its digest was recorded")?
     assert read(published.joinpath("stage/rust/library"))? == "admitted", "a macro changed a published product"
-    after = metadata(published.joinpath("program").0).map_err((error) => str(error))?.ino()
-    assert after == before, "a product with one name was copied"
+    after = observed_metadata(published.joinpath("program"))?
+    assert after.same_inode(before), "a product with one name was copied"
     report = products.joinpath("report")
     destination = published.joinpath("report")
     make_directory(report.joinpath("admissions"))?

@@ -1,9 +1,14 @@
 """A waited child's exit status: its own code, or the shell's status and a line that names the signal that ended it."""
 
 from rust::std::process import Command
+from rust::std::env::consts import EXE_SUFFIX
+from rust::std::os::unix::process import CommandExt
 from std.testing import platform, skipif
+from std.environ import get_or
+from scratch import scratch_directory
+from files import write
 from pub::incan_platform.children import signal_name
-from exit_status import settled_status
+from exit_status import settled_status, status_code
 from surfaces import invoked
 
 # Windows has no signals: a child that it ends, or that crashes, exits with a code, negative for a crash.
@@ -28,7 +33,12 @@ pub def test_a_signaled_child_reports_the_shell_status_and_names_the_signal() ->
 
 pub def test_an_exited_child_keeps_its_own_status_without_a_line() -> Result[None, str]:
     """A child that exits on its own, even with a status above 128, is reported by that status alone."""
-    exited = Command.new("/bin/sh").args(["-c", "exit 139"]).status().map_err((error) => str(error))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    _ = command.arg0("incan")
+    command.args(["run", "-c", "from rust::std::process import exit\n\ndef main() -> None:\n    exit(139i32)\n"])
+    command.env_remove("INCAN_STDLIB")
+    exited = command.status().map_err((error) => str(error))?
     settled = settled_status(exited, "run", "the program")
     assert settled.code == 139i32 and settled.report is None, f"{settled.code} {settled.report}"
     return Ok(None)
@@ -40,4 +50,57 @@ pub def test_signal_names_follow_the_host() -> Result[None, str]:
     assert signal_name(11) == Some("SIGSEGV")
     assert signal_name(15) == Some("SIGTERM")
     assert signal_name(0) is None
+    return Ok(None)
+
+
+pub def test_run_preserves_the_host_status_for_exit_256() -> Result[None, str]:
+    """Both command names and the bypass preserve the host status of 256, 70000 and access-violation bits."""
+    for code in [256, 70000, -1073741819]:
+        run_status(code)?
+    return Ok(None)
+
+
+pub def test_run_preserves_exit_3() -> Result[None, str]:
+    """An ordinary nonzero program status passes through both command names."""
+    assert status_code(256) == 256i32
+    assert status_code(70000) == 70000i32
+    assert status_code(-1073741819) == -1073741819i32
+    assert status_code(3221225477) == -1073741819i32
+    return run_status(3)
+
+
+def run_status(code: int) -> Result[None, str]:
+    """
+    Write one program, then run it through each installed command surface and compare the actual OS status.
+    1. Build the program and observe the host's status when it runs directly.
+    2. Compare both command surfaces against that observed status.
+    OVEN_ENGINE_BINARY selects a freshly built Oven when the installed toolchain predates the change.
+    """
+    # 1. The direct executable supplies the host status without a platform branch.
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("exit.incn")
+    write(source, f"from rust::std::process import exit\n\ndef main() -> None:\n    exit({code}i32)\n")?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    output = scratch.path().joinpath("out")
+    built = Command.new(binary).args(["build", source.0, output.0]).env_remove("INCAN_STDLIB").output()
+        .map_err((error) => str(error))?
+    assert built.status.success(), built.stderr.decode("utf-8", "replace").unwrap_or("")
+    direct = Command.new(output.joinpath(f"exit{EXE_SUFFIX}").0).status().map_err((error) => str(error))?
+    if code == 3:
+        assert direct.code() == Some(3i32), f"direct exit 3: {direct}"
+    println(f"exit {code}: direct {direct.code()}")
+    # 2. Argument zero also selects the surface of an explicitly supplied Oven.
+    for surface in ["oven", "incan"]:
+        selected = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/{surface}")
+        mut command = Command.new(selected)
+        _ = command.arg0(surface)
+        command.arg("run").arg(source.0)
+        command.env_remove("INCAN_STDLIB")
+        status = command.status().map_err((error) => str(error))?
+        println(f"exit {code}: {surface} {status.code()}")
+        assert status.code() == direct.code(), f"{surface} exit {code}: {status}"
+        if surface == "incan":
+            bypass = command.arg("--direct").status().map_err((error) => str(error))?
+            println(f"exit {code}: incan --direct {bypass.code()}")
+            assert bypass.code() == direct.code(), f"incan run --direct exit {code}: {bypass}"
     return Ok(None)

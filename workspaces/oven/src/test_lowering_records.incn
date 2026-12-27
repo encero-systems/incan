@@ -1,5 +1,7 @@
 """Real record-scoped lowering reuse through the installed native driver."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -217,7 +219,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
     signature = root.joinpath("signature-source")
     io_result(signature.mkdir(true, true))?
     linked = root.joinpath("signature")
-    io_result(linked.symlink_to(signature))?
+    folder_name(signature.0, linked.0)?
     verify_signature_edit(binary, linked)?
     verify_unit_reads_only_its_graph(binary, root.joinpath("graph"))?
     return verify_rust_closure_debug_reproducibility(binary, root.joinpath("rust-closure"))

@@ -1,5 +1,7 @@
 """Request capture contracts: frozen inputs are never touched, and an editable one is read only when it changed."""
 
+from pub::incan_platform.names import folder_name
+
 from rust::std::env::consts import OS
 from rust::std::fs import File, FileTimes, hard_link, remove_file
 from rust::std::time import Duration, SystemTime
@@ -186,7 +188,7 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     assert repeated.revision == persisted.revision and repeated.epoch == persisted.epoch
     # The submission boundary resolves a symlinked spelling once, so capture and later source identities share one root.
     alias = scratch.path().joinpath("linked-app")
-    io_result(alias.symlink_to(app))?
+    folder_name(app.0, alias.0)?
     submit.requested_roots = alias.joinpath("src/main.incn").0
     linked = capture_submit(scratch.path().joinpath("linked-store"), submit)?
     canonical_source = io_result(app.joinpath("src/main.incn").resolve())?
