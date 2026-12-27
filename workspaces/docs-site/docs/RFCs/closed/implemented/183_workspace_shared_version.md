@@ -1,6 +1,6 @@
 # RFC 183: Workspace-shared version
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Created:** 2026-12-26
 - **Author(s):** Danny Meijer (@dannymeijer)
 - **Related:**
@@ -8,9 +8,9 @@
     - RFC 117 (Loaf project and dependency authority)
     - RFC 118 (Incan and Oven command-line surfaces)
 - **Issue:** —
-- **RFC PR:** —
+- **RFC PR:** [#4759](https://github.com/encero-systems/incan/pull/4759)
 - **Written against:** v0.6
-- **Shipped in:** —
+- **Shipped in:** v0.6
 
 ## Summary
 
@@ -19,6 +19,13 @@ A workspace root may declare one version under `[workspace.project]`. Each membe
 ## Motivation
 
 Loaves that move together currently repeat their version in every manifest. One missed edit leaves them on different versions. An optional shared value removes that repetition using the opt-in spelling members already use for shared dependencies.
+
+## Goals
+
+- Let a workspace root declare one shared version and let each member opt into it explicitly.
+- Resolve an inherited version once, so every reader of a member's version sees the same value and nothing published depends on the root.
+- Change the shared version with one command that names the members it affects.
+- Refuse every malformed declaration at the manifest that holds it, with its remedy.
 
 ## Non-Goals
 
@@ -60,7 +67,7 @@ version = "0.4.0"
 
 ### Manifest and resolution
 
-`[workspace.project].version` is optional and must be a quoted SemVer version. A member's `[project].version` must be either its existing literal form or exactly `{ workspace = true }`. Every member, including RFC 077's implicit root member, may opt in. An ancestor workspace that does not contain a project has no authority over its version.
+`[workspace.project].version` is optional and must be a quoted SemVer version. A member's `[project].version` must be either its existing literal form or exactly `{ workspace = true }`. Every member, including RFC 077's implicit root member, may opt in. An inheriting project takes its version from the nearest workspace root at or above it; when that workspace does not hold the project as a member, the inheritance is refused (refusal 1) and no workspace further up is consulted. An ancestor workspace that does not contain a project has no authority over its version.
 
 Every reader of a member's project version must use the resolved value: project intake, locking, inspection, Rust's `CARGO_PKG_VERSION`, and publishing included. A lock or published record must carry that resolved version, never the opt-in table. A published member must stand alone without the workspace root supplying its version.
 
@@ -78,9 +85,13 @@ Each refusal must identify the manifest, explain what is wrong, and give the rem
 
 ### Version commands
 
-`oven version --workspace BUMP` and `oven version --workspace --set V` must change only `[workspace.project].version` in the workspace root and list the members that inherit it, in workspace order. An existing shared value may be changed even when that list is empty. When the root declares no shared value yet, `--set V` creates it and `BUMP` refuses, naming the `--set` form. Existing bump, explicit-version validation, dry-run, and rules for mutually exclusive selectors apply. Member manifests and locks must not be rewritten by the command.
+`oven version --workspace BUMP` and `oven version --workspace --set V` must change only `[workspace.project].version` in the workspace root and list the members that inherit it, in workspace order. An existing shared value may be changed even when that list is empty. When the root declares no shared value yet, `--set V` creates it and `BUMP` refuses, naming the `--set` form. Existing bump, explicit-version validation, dry-run, and rules for mutually exclusive selectors apply. `--workspace` must refuse `--member` and `--exclude`, because it changes the root rather than a selection of members. The command must check every member's version declaration before it writes, so a malformed member leaves the root unchanged. Member manifests and locks must not be rewritten by the command.
 
 On an inheriting member, `oven version BUMP` or `oven version --set V` must refuse to write, name the member manifest, explain that the version belongs to the workspace, and point to `oven version --workspace BUMP` or `oven version --workspace --set V`, respectively. Commands on a member with a literal version retain their existing behavior. With no arguments, `oven version` still reports the toolchain version.
+
+### Inspection
+
+Workspace inspection must show each member's resolved version and the manifest it comes from: the member's own manifest for a literal version, the workspace root's for an inherited one. Version changes expose their affected members through the command's list. Refusals point to the declarations that need correction.
 
 ## Design details
 
@@ -105,13 +116,28 @@ A member's authored version may require reading the root manifest. Changing one 
 - **CLI / tooling:** must implement the root mutation and member refusal contracts and show resolved versions through inspection.
 - **Locking / publication / Rust interop:** must consume resolved versions; published version metadata must not depend on the workspace root.
 
-## Inspectability and tooling surface
+## Progress Checklist
 
-Project and workspace inspection must show the resolved member version and identify its source manifest. Version changes expose their affected members through the command's list. Refusals point to the declarations that need correction.
+### Manifest / Oven
 
-## Acceptance criteria
+- [x] Accept `[workspace.project].version` and the member opt-in `version = { workspace = true }`, with mixed literal and inheriting members.
+- [x] Resolve an inherited version from the nearest owning workspace for intake, locking, inspection, Rust's `CARGO_PKG_VERSION` and publication.
+- [x] The five manifest refusals, each at its manifest with its remedy.
 
-The two manifest forms, mixed literal and inheriting members, all six refusals, both workspace mutation forms, member refusal, resolved lock and published metadata, and Rust's package version must satisfy the rules above. Existing literal-version projects retain their behavior.
+### CLI / tooling
+
+- [x] `oven version --workspace BUMP` and `oven version --workspace --set V`, listing the inheriting members; `--set` introduces a missing shared value and a bump refuses without one.
+- [x] The member-local refusal on an inheriting member, naming the workspace command.
+- [x] Workspace inspection reports each resolved version and its source manifest.
+
+### Locking / publication
+
+- [x] Locks and published metadata carry the resolved version and stand alone without the root.
+
+### Tests and docs
+
+- [x] Existing literal-version projects keep their behavior.
+- [x] The manifest, command-line and workspace how-to pages and the release notes describe the shared version.
 
 ## Design Decisions
 
