@@ -7,6 +7,7 @@ use super::{
 
 mod alias_hand_over;
 mod body_projection;
+mod builtin_boundaries;
 mod call_overlaps;
 mod call_result_dependencies;
 mod callback_dependencies;

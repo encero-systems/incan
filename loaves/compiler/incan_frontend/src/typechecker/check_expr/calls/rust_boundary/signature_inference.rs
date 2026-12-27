@@ -217,7 +217,9 @@ impl TypeChecker {
             // normalizes those to source str/List, which would change a second inference pass to &String/&Vec.
             let target = if matches!(
                 coercion.kind,
-                RustArgCoercionKind::Builtin(_) | RustArgCoercionKind::Borrow { mutable: false }
+                RustArgCoercionKind::Builtin(_)
+                    | RustArgCoercionKind::Borrow { mutable: false }
+                    | RustArgCoercionKind::TextPath
             ) {
                 self.native_rust_signature_type(&coercion.rust_target_type, "")
             } else {
@@ -457,11 +459,13 @@ impl TypeChecker {
             let Some(parameter) = parameter else {
                 continue;
             };
-            let target = self.resolved_rust_boundary_target_from_param_display_for_owner_path(
-                parameter.type_display.as_str(),
-                owner_path,
-            );
-            let target = self.rust_inference_type(&target, &type_parameters);
+            let target = Self::rust_signature_binder(&parameter.type_display, &type_parameters).unwrap_or_else(|| {
+                let target = self.resolved_rust_boundary_target_from_param_display_for_owner_path(
+                    &parameter.type_display,
+                    owner_path,
+                );
+                self.rust_inference_type(&target, &type_parameters)
+            });
             let native_actual = self.rust_argument_native_type(Self::call_arg_expr(argument));
             let native_actual = native_actual.map(|native| {
                 self.rust_range_bound_destination(sig, &parameter.type_display, Self::call_arg_expr(argument), &native)
@@ -644,6 +648,21 @@ impl TypeChecker {
             .map(|(name, ty)| (name.as_str(), render_rust_signature_argument(ty)))
             .collect();
         self.rust_signature_projections(Self::specialize_rust_signature(sig, &substitutions, owner))
+    }
+
+    /// Read a declared binder before interpreting its display as a native type. Rust names an anonymous input
+    /// binder `impl Fn...`; parsing that name as a callable signature first loses the binder itself. Its predicate
+    /// supplies the contextual signature separately, while inference and retained storage must bind the whole value.
+    fn rust_signature_binder(display: &str, parameters: &[String]) -> Option<ResolvedType> {
+        parameters
+            .iter()
+            .find(|parameter| {
+                parameter
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .eq(display.chars().filter(|ch| !ch.is_whitespace()))
+            })
+            .map(|parameter| ResolvedType::TypeVar(parameter.clone()))
     }
 
     /// Instantiate a checked Rust signature structurally so Incan argument identities survive the foreign boundary.
@@ -888,7 +907,8 @@ impl TypeChecker {
             {
                 parameter.ty = self.native_rust_signature_type(&fully_declared.type_display, path);
             } else {
-                let template = self.native_rust_signature_type(&const_declared.type_display, path);
+                let template = Self::rust_signature_binder(&const_declared.type_display, &signature.type_params)
+                    .unwrap_or_else(|| self.native_rust_signature_type(&const_declared.type_display, path));
                 parameter.ty = self.instantiate_rust_signature_type(&template, &signature.type_params, bindings);
             }
         }

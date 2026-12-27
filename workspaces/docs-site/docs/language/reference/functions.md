@@ -545,6 +545,8 @@ A program's `main`, and a selected additional program entry, takes no parameters
 
 A function imported from a Rust crate has no rest parameters.
 
+A named function, bound method, closure or stored `Callable` can be passed to a Rust generic parameter bounded by `Fn`, `FnMut` or `FnOnce`, including an anonymous `impl Fn…` parameter. The callback's parameter and result types must match the Rust bound; the result may be a `Result`, an ordinary value or `None`. A read-only repeatable callback satisfies all three bounds. A callback that changes its captures or receiver requires `FnMut` or `FnOnce`; a callback that consumes its captures requires `FnOnce`. An incompatible invocation guarantee is refused during checking (`INCAN-T0001`), with the Rust bound and a suggested callable form. The call preserves the callback's checked ownership and environment storage. Passing a consuming closure transfers its environment and owned captures; a later use is refused with `INCAN-T0126`, naming the transferred place and the pass. This applies to a bound closure and to an inline closure.
+
 A closure passed to a Rust parameter whose bounds require `Send` or `Sync`, such as the closure `spawn` from `rust::std::thread` takes, captures its values by move, and each captured value must have that property:
 
 - `int`, `float`, `bool`, `str`, `bytes` and the sized numeric types have both.

@@ -178,12 +178,12 @@ pub use types::{
     rust_trait_method_not_declared, rust_trait_receiver_mode_unavailable, rust_unsafe_call_not_supported,
     rusttype_foreign_trait_impl_orphan, rusttype_forwarding_generic_trait_blocked,
     rusttype_forwarding_requires_metadata, rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
-    self_mutation_requires_mut_self, self_mutation_without_mut, shared_native_field_to_mut_parameter,
-    static_dependency_cycle, static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
-    static_type_cannot_be_shared, static_value_cannot_be_copied, store_reserved_model_field,
-    stored_callable_capture_not_thread_safe, string_index_assignment_not_allowed, supertrait_bound_arity_mismatch,
-    supertrait_bound_invalid, supertrait_bound_not_trait, supertrait_cycle, supertrait_method_ambiguity,
-    supertrait_property_ambiguity, supertrait_requires_conflict, taken_list_used_again,
+    self_mutation_requires_mut_self, self_mutation_without_mut, shared_collection_index_assignment,
+    shared_native_field_to_mut_parameter, static_dependency_cycle, static_initializer_requires_earlier_static,
+    static_initializer_static_write_not_allowed, static_type_cannot_be_shared, static_value_cannot_be_copied,
+    store_reserved_model_field, stored_callable_capture_not_thread_safe, string_index_assignment_not_allowed,
+    supertrait_bound_arity_mismatch, supertrait_bound_invalid, supertrait_bound_not_trait, supertrait_cycle,
+    supertrait_method_ambiguity, supertrait_property_ambiguity, supertrait_requires_conflict, taken_list_used_again,
     testing_marker_runtime_call_not_supported, trait_adoption_bound_arity_mismatch, trait_conflict,
     trait_default_requires_clone, trait_method_signature_mismatch, trait_not_implemented,
     trait_property_body_not_supported, trait_property_conflict, trait_property_signature_mismatch,
@@ -207,4 +207,4 @@ pub use types::{
 pub use types::{CallableDefaultRemedy, with_callable_default_remedy};
 pub use types::{HookUse, ImmutableBinding, change_through_immutable_binding};
 pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
-pub use types::{binding_without_type, expression_without_type, trait_used_as_type_argument};
+pub use types::{binding_without_type, expression_without_type, local_type_not_inferred, trait_used_as_type_argument};

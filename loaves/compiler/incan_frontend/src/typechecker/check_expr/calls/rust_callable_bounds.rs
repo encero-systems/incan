@@ -7,6 +7,7 @@ use crate::ast::{CallArg, Expr, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::{CallableParam, ResolvedType, SymbolKind};
+use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
 use incan_lang::interop::{RustFunctionSig, RustParam, rust_auto_trait, rust_callable_trait};
 use incan_lang::lang::traits::TraitId;
 use incan_semantics_core::body_ir::NativeClosureStorage;
@@ -108,7 +109,7 @@ impl TypeChecker {
     ) -> Vec<ResolvedType> {
         let needs_context = args
             .iter()
-            .any(|argument| matches!(Self::call_arg_expr(argument).node, Expr::Closure(..)))
+            .any(|argument| closure_literal(Self::call_arg_expr(argument)))
             && signature
                 .bounds
                 .iter()
@@ -134,7 +135,7 @@ impl TypeChecker {
                 let Some(parameter) = Self::rust_argument_parameter(signature, argument, index) else {
                     return ty.clone();
                 };
-                let checked = if matches!(expression.node, Expr::Closure(_, _))
+                let checked = if closure_literal(expression)
                     && let Some(expected) =
                         self.instantiated_rust_bound_callable_type(signature, &parameter.type_display, &bindings, true)
                 {
@@ -164,7 +165,7 @@ impl TypeChecker {
             .filter_map(|(index, argument)| {
                 let expression = Self::call_arg_expr(argument);
                 let parameter = Self::rust_argument_parameter(signature, argument, index)?;
-                (matches!(expression.node, Expr::Closure(..))
+                (closure_literal(expression)
                     && self
                         .rust_bound_callable_type(signature, &parameter.type_display)
                         .is_some())
@@ -202,10 +203,11 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a source callable directly against its instantiated native predicate. Return whether this argument
-    /// has a retained callable bound, including a diagnosed mismatch, so callers never validate it a second time
-    /// against a rendered function-pointer display. A borrowed scalar result has no admitted lifetime contract and
-    /// is refused here rather than reaching native plan validation. Other arguments keep ordinary boundary validation.
+    /// Validate a source callable's signature and invocation guarantee against its instantiated native predicate.
+    /// Return whether this argument has a retained callable bound, including a diagnosed mismatch, so callers never
+    /// validate it a second time against a rendered function-pointer display. A borrowed scalar result has no
+    /// admitted lifetime contract and is refused here rather than reaching native plan validation. Other arguments
+    /// keep ordinary boundary validation.
     pub(super) fn validate_rust_bound_callable_argument(
         &mut self,
         signature: &RustFunctionSig,
@@ -214,13 +216,43 @@ impl TypeChecker {
         expression: &Spanned<Expr>,
         actual: &ResolvedType,
     ) -> bool {
-        if !matches!(actual, ResolvedType::Function(..)) {
+        // ---- Selected callable ----
+        if !matches!(actual, ResolvedType::Function(..)) && actual.stored_callable_signature().is_none() {
             return false;
         }
         let Some(expected) = self.instantiated_rust_bound_callable_type(signature, parameter, bindings, false) else {
             return false;
         };
-        let actual_storage = self.rust_inference_type(actual, &[]);
+        let Some((actual_signature, receiver)) = self.stored_callable_carrier(expression, actual) else {
+            return false;
+        };
+
+        // ---- Rust invocation guarantee ----
+        for bound in signature.bounds.iter().filter(|bound| bound.self_type == parameter) {
+            if let Some(required) = rust_callable_trait(&bound.path).and_then(callable_receiver)
+                && receiver > required
+            {
+                let form = match receiver {
+                    CallableReceiver::Shared => "read-only",
+                    CallableReceiver::Mutable => "mutable",
+                    CallableReceiver::Consuming => "call-once",
+                };
+                self.errors.push(
+                    crate::diagnostics::CompileError::type_error(
+                        format!(
+                            "Rust callback cannot satisfy bound `{}` with a {form} Callable",
+                            bound.path
+                        ),
+                        expression.span,
+                    )
+                    .with_hint("Pass a named function or a closure that only reads its captures"),
+                );
+                return true;
+            }
+        }
+
+        // ---- Callback parameter and result types ----
+        let actual_storage = self.rust_inference_type(&actual_signature, &[]);
         let expected_storage = self.rust_inference_type(&expected, &[]);
         if let ResolvedType::Function(_, result) = &actual_storage
             && matches!(result.as_ref(), ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)

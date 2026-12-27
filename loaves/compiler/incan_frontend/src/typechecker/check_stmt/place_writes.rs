@@ -309,11 +309,46 @@ impl TypeChecker {
         self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
     }
 
+    /// Inspect indexed storage without copying its type, retaining whether any access layer is shared.
+    /// A shared layer prevents builtin collection writes even inside an exclusive outer borrow. Binding permissions
+    /// and live-loan conflicts remain obligations of the original place.
+    pub(in crate::typechecker) fn index_assignment_value_type<'ty>(
+        &self,
+        mut ty: &'ty ResolvedType,
+    ) -> (&'ty ResolvedType, bool) {
+        let mut shared = false;
+        loop {
+            match ty {
+                ResolvedType::Ref(inner) => {
+                    shared = true;
+                    ty = inner;
+                }
+                ResolvedType::RefMut(inner) => ty = inner,
+                ResolvedType::Generic(name, arguments) => {
+                    let [inner] = arguments.as_slice() else {
+                        return (ty, shared);
+                    };
+                    let Some(mode) = self.explicit_ownership_mode(name) else {
+                        return (ty, shared);
+                    };
+                    shared |= mode == incan_lang::lang::types::ownership::OwnershipMode::Borrowed;
+                    ty = inner;
+                }
+                _ => return (ty, shared),
+            }
+        }
+    }
+
     /// Return the key and value types a list or dict index assignment writes through: `int` and the element type of a
-    /// `list[T]`, the key and value types of a `dict[K, V]`.
+    /// `list[T]`, the key and value types of a `dict[K, V]`. Shared access has no writable slot; binding permissions
+    /// and the ownership graph separately decide whether exclusive or owned storage may be written.
     pub(in crate::typechecker) fn index_assignment_slot_types(
-        obj_ty: &ResolvedType,
+        receiver: (&ResolvedType, bool),
     ) -> Option<(ResolvedType, ResolvedType)> {
+        let (obj_ty, shared) = receiver;
+        if shared {
+            return None;
+        }
         let ResolvedType::Generic(name, args) = obj_ty else {
             return None;
         };
@@ -341,7 +376,8 @@ impl TypeChecker {
         if let Some(place) = Self::self_rooted_place(&index_assign.object) {
             self.reject_write_through_immutable_self(&format!("{place}[...]"), SelfMutation::Assignment, span);
         }
-        let slot_types = Self::index_assignment_slot_types(&obj_ty);
+        let receiver = self.index_assignment_value_type(&obj_ty);
+        let slot_types = Self::index_assignment_slot_types(receiver);
         if slot_types.is_some() {
             self.refuse_write_through_read_only_binding(&index_assign.object, span);
         }
@@ -355,10 +391,10 @@ impl TypeChecker {
         }
 
         // Verify object is indexable and types match
-        if self.refuse_unassignable_element_receiver(&obj_ty, span) {
+        if self.refuse_unassignable_element_receiver(receiver, span) {
             return;
         }
-        match &obj_ty {
+        match receiver.0 {
             ResolvedType::Generic(name, args) if collection_type_id(name.as_str()) == Some(CollectionTypeId::List) => {
                 // List[T] - index must be int, value must be T
                 if !matches!(index_ty, ResolvedType::Int) {
@@ -445,16 +481,22 @@ impl TypeChecker {
         }
     }
 
-    /// Refuse a write to an element of a value of type `obj_ty` when no element of such a value is assignable, and
-    /// return whether the write was refused.
+    /// Refuse a write through normalized `receiver` when no element of its storage is assignable, and
+    /// return whether the write was refused. Canonical ownership annotations retain the referent's element shape;
+    /// they do not grant write permission. A shared layer refuses builtin collection writes; other permissions
+    /// remain obligations of the original binding and its live loans.
     ///
     /// A list, a dict, a type that defines its own element write and an unknown type are left to the caller. A tuple in
     /// either spelling and a string are immutable, and any other type, such as a frozen collection, is not indexable
     /// for a write. `x[i] = value` and an element target of `a, x[i] = value` share this rule, so a tuple
     /// assignment never writes an element that a single assignment refuses (#1561).
-    pub(super) fn refuse_unassignable_element_receiver(&mut self, obj_ty: &ResolvedType, span: Span) -> bool {
+    pub(super) fn refuse_unassignable_element_receiver(&mut self, receiver: (&ResolvedType, bool), span: Span) -> bool {
+        let (obj_ty, shared) = receiver;
         let refusal = match obj_ty {
             ResolvedType::Generic(name, _) => match collection_type_id(name.as_str()) {
+                Some(CollectionTypeId::List | CollectionTypeId::Dict) if shared => {
+                    Some(errors::shared_collection_index_assignment(span))
+                }
                 Some(CollectionTypeId::List | CollectionTypeId::Dict) => None,
                 // A written `tuple[A, B]` is immutable like a tuple literal's type below.
                 Some(CollectionTypeId::Tuple) => Some(errors::tuple_field_assignment(span)),

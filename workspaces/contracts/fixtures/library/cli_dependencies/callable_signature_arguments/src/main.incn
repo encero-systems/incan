@@ -1,4 +1,4 @@
-# behavior: a consumer binds keywords and reflects the same callable signatures across the package boundary
+# behavior: a consumer binds keywords and reflects canonical callable names, alias parameter spellings and declaration documentation across package and import aliases (#1033)
 # expect-stdout:
 #   hel
 #   he
@@ -20,6 +20,7 @@
 #   int int
 
 from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
+from pub::formatters import short as shortened
 from std.reflection import SignatureInfo
 
 
@@ -84,6 +85,8 @@ def show_published(signature: SignatureInfo) -> None:
     second = signature.parameters[1]
     assert signature.identity.is_some()
     assert first.parent == signature.identity
+    assert second.value_type.name == "Width"
+    assert second.type_name == "Width"
     println(f"{first.kind} {second.kind} {second.required}")
 
 
@@ -107,7 +110,17 @@ def main() -> None:
     println(counter.count(1, 2, label="example"))
     println(render_default(slice))
     println(render_default(slice_published))
-    show_published(slice_published.__signature__())
+    published = slice_published.__signature__()
+    aliased = shortened.__signature__()
+    assert aliased.name == published.name
+    assert aliased.identity == published.identity
+    assert shortened.__name__ == "slice_published"
+    assert aliased.parameters[1].value_type.name == "Width"
+    if let Some(doc) = aliased.doc:
+        assert doc.summary == Some("Limit a published string.")
+    else:
+        assert false, "the published alias lost its declaration documentation"
+    show_published(published)
     local = slice.__signature__()
     if let Some(name) = local.name:
         println(name)

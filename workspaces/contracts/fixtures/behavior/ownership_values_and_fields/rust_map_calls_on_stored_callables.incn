@@ -1,8 +1,22 @@
-# behavior: A Rust HashMap call on a dict whose values store Callables, an Option of one or a plain one, is instantiated at the dict's own value storage and runs
+# behavior: Rust generic calls keep stored Callable carriers, and named functions, methods and closures reach held-file callback parameters
 # expect-stdout:
 #   7
 #   1
+#   step
+#   held function
+#   value 7
+#   held method
+#   step
+#   held empty
+#   value 7
+#   held capture
+#   step
+#   held stored
 
+"""Observe callable storage and source callable forms at native generic boundaries."""
+
+from rust::std::io import Error
+from rust::incan_std_primitives::held_files import when_free
 from rust::std::collections import HashMap
 from rust::std::collections::hash_map import Entry
 
@@ -11,7 +25,41 @@ def seven() -> int:
     return 7
 
 
+def held_step() -> Result[None, Error]:
+    """Print proof that the native call invoked its named callback, then succeed."""
+    println("step")
+    return Ok(None)
+
+
+def held_value(value: int) -> Result[None, Error]:
+    """Read and print the captured value before completing the native Result boundary."""
+    assert value == 7
+    println(f"value {value}")
+    return Ok(None)
+
+
+model HeldStep:
+    """Supply the held-file callback through an ordinary bound method."""
+    value: int
+
+    def step(self) -> Result[None, Error]:
+        """Read the bound receiver without changing it."""
+        return held_value(self.value)
+
+
+def require_held(result: Result[None, Error], form: str) -> None:
+    """Print the callable form only after the native call succeeds."""
+    match result:
+        Ok(_) => println(f"held {form}")
+        Err(_) => assert false, "held callback failed"
+
+
 def main() -> None:
+    """
+    1. Observe both optional and plain stored callables through native map calls.
+    2. Run each source callable form through the held-file callback boundary.
+    """
+    # 1. The native map preserves each stored callable's carrier.
     mut factories: dict[str, Option[Callable[() -> int]]] = {}
     factories["a"] = Some(seven)
     match HashMap.entry(factories, "a"):
@@ -23,3 +71,13 @@ def main() -> None:
     mut plain: dict[str, Callable[() -> int]] = {}
     plain["b"] = seven
     println(HashMap.len(plain))
+
+    # 2. The native callback receives each checked function, method or environment.
+    require_held(when_free([], held_step), "function")
+    step = HeldStep(value=7)
+    require_held(when_free([], step.step), "method")
+    require_held(when_free([], () => held_step()), "empty")
+    value = 7
+    require_held(when_free([], () => held_value(value)), "capture")
+    kept: Callable[() -> Result[None, Error]] = held_step
+    require_held(when_free([], kept), "stored")

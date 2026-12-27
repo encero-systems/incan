@@ -428,8 +428,8 @@ fn explicit_input_whole_parameter_requires_closed_enum_facts() -> Result<(), Box
     Ok(())
 }
 
-/// Builtin concatenation and a stored list materialize owned list elements. A checker-selected user `__add__` result
-/// still needs the operator's checked access facts.
+/// Builtin concatenation and stored list fields materialize owned list elements. Authored addition retains its ordinary
+/// input obligations.
 #[test]
 fn explicit_input_builtin_list_concat_is_fresh_without_transfer_authority() -> Result<(), Box<dyn std::error::Error>> {
     let positive = checked(
@@ -462,9 +462,8 @@ fn explicit_input_builtin_list_concat_is_fresh_without_transfer_authority() -> R
             return Err(format!("{label} acquired append transfer authority: {state:?}").into());
         };
         assert_eq!(
-            unavailable.reason, "operator needs selected callable access facts",
-            "{label}: {:?}",
-            checker.errors
+            unavailable.reason,
+            "ordinary argument requires inferred access or mutable binding facts"
         );
         assert!(!checker.errors.is_empty(), "{label} produced no refusal");
         assert!(

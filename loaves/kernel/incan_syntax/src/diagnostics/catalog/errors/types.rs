@@ -68,8 +68,8 @@ pub use fields_and_aliases::{
 };
 pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
-    CallableDefaultRemedy, binding_without_type, expression_without_type, trait_used_as_type_argument,
-    with_callable_default_remedy,
+    CallableDefaultRemedy, binding_without_type, expression_without_type, local_type_not_inferred,
+    trait_used_as_type_argument, with_callable_default_remedy,
 };
 pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
@@ -93,8 +93,8 @@ pub use mutability::{
     imported_static_reassignment_not_allowed, local_partial_method_target_refused, mutable_c_borrow_requires_mut,
     mutable_callable_lent_shared, mutable_rust_borrow_requires_mut, mutation_without_mut, non_exhaustive_match,
     reassignment_without_mut, rust_callback_capture_missing_auto_trait, self_mutation_requires_mut_self,
-    self_mutation_without_mut, shared_native_field_to_mut_parameter, static_dependency_cycle,
-    static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
+    self_mutation_without_mut, shared_collection_index_assignment, shared_native_field_to_mut_parameter,
+    static_dependency_cycle, static_initializer_requires_earlier_static, static_initializer_static_write_not_allowed,
     stored_callable_capture_not_thread_safe, uncopyable_argument_to_mut_parameter, writable_binding_of_copied_element,
     writable_binding_of_read_only_place,
 };

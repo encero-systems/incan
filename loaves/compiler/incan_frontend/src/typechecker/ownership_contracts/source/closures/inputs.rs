@@ -1,0 +1,139 @@
+//! Transfer a consuming environment at the selected owned input boundary. Borrowed captures remain invocation
+//! dependencies; the call's existing result relation decides whether those dependencies survive the call.
+
+use super::super::retained_results::RetainedResult;
+use super::{Access, Builder, Event, Expr, InputEvaluation, InvocationArgument, Spanned, Unavailable};
+use crate::typechecker::ownership_contracts::InputCallKind;
+use incan_lang::interop::capabilities::CallableReceiver;
+use incan_semantics_core::IncanInputAccess;
+
+impl Builder<'_> {
+    /// Recognize consumption from checked capture facts, without weakening the refusal for arbitrary closure places.
+    pub(in crate::typechecker::ownership_contracts::source) fn consuming_closure_input(
+        &self,
+        expression: &Spanned<Expr>,
+    ) -> bool {
+        let expression = Self::closure_input_expression(expression);
+        if let Some(local) = self.closure_local(expression) {
+            return self.closures[&local].consumes_environment;
+        }
+        matches!(expression.node, Expr::Closure(..))
+            && self.checker.closure_receiver(expression.span) == CallableReceiver::Consuming
+    }
+
+    /// Admit the selected owned input before generic place evaluation. Native checking has already proved its
+    /// invocation guarantee. A bare Incan Callable does not yet retain that guarantee, even when its input is owned.
+    pub(in crate::typechecker::ownership_contracts::source) fn owned_closure_argument(
+        &mut self,
+        kind: InputCallKind,
+        expression: &Spanned<Expr>,
+        position: (usize, usize),
+        incoming: Vec<usize>,
+    ) -> Result<(Vec<usize>, InvocationArgument), Unavailable> {
+        if kind != InputCallKind::Native {
+            return Err(Unavailable {
+                span: expression.span,
+                reason: "an owned Callable input has no consuming invocation guarantee".into(),
+            });
+        }
+        let local = self.closure_local(Self::closure_input_expression(expression));
+        let source = local.map(|local| self.root(&local, expression.span)).transpose()?;
+        let start_node = self.graph.nodes.len();
+        let incoming = self.event(incoming, Event::Nothing, expression.span);
+        let result = self.owned_closure_input(expression, incoming)?;
+        let source_node = if source.is_some() {
+            Some(*result.incoming.last().ok_or_else(|| Unavailable {
+                span: expression.span,
+                reason: "owned closure input has no transfer event".into(),
+            })?)
+        } else {
+            None
+        };
+        let end_node = self.graph.nodes.len();
+        let incoming = self.event(result.incoming, Event::Nothing, expression.span);
+        let argument = InvocationArgument {
+            span: expression.span,
+            slot: position.0,
+            written_position: position.1,
+            access: IncanInputAccess::Owned,
+            loan: None,
+            source,
+            dependencies: result.loans,
+            closed_enum_parameter_observer: false,
+            evaluation: InputEvaluation {
+                start_node,
+                end_node,
+                source_node,
+            },
+        };
+        Ok((incoming, argument))
+    }
+
+    /// Transfer the callable's existing environment once, or construct an inline owned environment once. The capture
+    /// proof stays attached to its construction; passing it cannot copy a consumed capture or discard a reader loan.
+    pub(in crate::typechecker::ownership_contracts::source) fn owned_closure_input(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+    ) -> Result<RetainedResult, Unavailable> {
+        let expression = Self::closure_input_expression(expression);
+        let Some(local) = self.closure_local(expression) else {
+            let mut captured = self.evaluate_closure_captures(expression, false, incoming)?;
+            // An owned input keeps its borrowed captures; it never replaces them with snapshots.
+            captured.snapshot_candidates.clear();
+            let copied = self.copied_capture_loans(&captured.reads);
+            let mut result = self.record_inline_closure(expression, captured);
+            result.loans.extend(copied);
+            result.incoming = self.finish_value_inputs(expression.span, result.loans.iter().copied(), result.incoming);
+            return Ok(result);
+        };
+        let binding = &self.closures[&local];
+        let mut loans: Vec<_> = binding.borrowed.iter().filter_map(|path| path.through).collect();
+        let capture_span = binding.expression;
+        if let Some(captures) = self.graph.closures.get(&capture_span) {
+            loans.extend(self.copied_capture_loans(&captures.reads));
+        }
+        if let Some(captures) = self.graph.closures.get_mut(&capture_span) {
+            captures.snapshot_candidates.clear();
+        }
+        let incoming = self.finish_value_inputs(expression.span, loans.iter().copied(), incoming);
+        let place = self.root(&local, expression.span)?;
+        self.constrained.insert(place.root.clone());
+        let incoming = self.event(
+            incoming,
+            Event::Access {
+                place,
+                access: Access::Move,
+                through: None,
+            },
+            expression.span,
+        );
+        Ok(RetainedResult { incoming, loans })
+    }
+
+    /// A captured reference copies its reference slot, so the construction read's authenticated loan travels with
+    /// the owned environment. This uses the existing capture events, without selecting storage again by syntax.
+    fn copied_capture_loans(&self, reads: &[(incan_semantics_core::CanonicalSymbolId, usize)]) -> Vec<super::LoanId> {
+        reads
+            .iter()
+            .filter_map(|(_, node)| match self.graph.nodes.get(*node)?.event {
+                Event::Access {
+                    through: Some(loan),
+                    access: Access::Read,
+                    ..
+                } => Some(loan),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Parentheses preserve the callable value and its capture identity; other wrappers keep their own evaluation.
+    pub(in crate::typechecker::ownership_contracts::source) fn closure_input_expression(
+        expression: &Spanned<Expr>,
+    ) -> &Spanned<Expr> {
+        match &expression.node {
+            Expr::Paren(inner) => Self::closure_input_expression(inner),
+            _ => expression,
+        }
+    }
+}

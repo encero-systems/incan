@@ -169,8 +169,8 @@ pub fn bind_defaulted_parameter(
 /// How an invocation binds an omitted preset to its parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresetBinding {
-    /// The environment holds a reference to the preset, or the preset itself behind one, and lends it on: the
-    /// parameter borrows, exclusively when `writable`.
+    /// Lend the supplied payload or the captured preset directly for this invocation. The preset may be owned
+    /// storage or an existing loan; the parameter borrows it exclusively when `writable`.
     Lend { writable: bool },
     /// The environment borrows the preset's place and the parameter keeps its value: the invocation copies the
     /// borrowed place once, as a direct call with that place copies it.
@@ -180,9 +180,16 @@ pub(crate) enum PresetBinding {
     Own,
 }
 
-/// Select how an invocation binds an omitted preset from the preset capture's type, the parameter's payload type and
-/// the parameter's storage type.
+/// Select how an invocation binds an omitted preset from its capture, presence payload and parameter storage.
+/// When the presence carrier holds a reference, select and lend either source directly: a loan of a call-local
+/// preset must not be written into the caller's carrier, whose lifetime belongs to supplied arguments.
 pub(crate) fn preset_binding(preset: &PlanType, payload: &PlanType, parameter: &PlanType) -> PresetBinding {
+    if payload == parameter
+        && let Ok((referent, writable)) = crate::explicit_arguments::reference_contract(parameter)
+        && (preset == &referent || preset == parameter)
+    {
+        return PresetBinding::Lend { writable };
+    }
     match crate::explicit_arguments::reference_contract(preset) {
         Ok((referent, _)) if referent == *payload && parameter == payload => PresetBinding::CopyAtCall,
         Ok((referent, writable)) if referent == *payload => PresetBinding::Lend { writable },
@@ -313,25 +320,6 @@ fn default_value(
         CallableParamDefault::PartialPreset { capture } => {
             let preset = i64::from(capture.0) + 1 + lifted.local_offset;
             let source = plan_place(preset, span);
-            // A parameter that borrows a copyable preset the partial owns, such as a `Borrowed[int]` preset copied
-            // when the partial was built, is lent the preset itself; the frame keeps nothing to release.
-            if let Ok((referent, writable)) = crate::explicit_arguments::reference_contract(ty)
-                && lifted.locals[table_position(preset)].ty == referent
-                && !owns_resources(&referent)
-            {
-                let (fact, access) = if writable {
-                    (
-                        incan_semantics_core::body_ir::OwnershipFact::MutBorrow,
-                        IncanInputAccess::Exclusive,
-                    )
-                } else {
-                    (
-                        incan_semantics_core::body_ir::OwnershipFact::Borrow,
-                        IncanInputAccess::Shared,
-                    )
-                };
-                return crate::explicit_arguments::explicit_place_argument(lifted, source, fact, ty, access, span);
-            }
             Ok(read_place(source, owns_resources(ty), span))
         }
         CallableParamDefault::Source(computation) => {

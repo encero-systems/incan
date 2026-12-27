@@ -715,3 +715,37 @@ def main() -> None:
 fn a_generic_frame_closes_the_enums_only_it_names() -> Result<(), Box<dyn std::error::Error>> {
     verify_checked_program(GENERIC_FRAME_ENUMS, "generic-frame-enums")
 }
+
+/// Run named functions, bound methods, empty closures, captured closures and stored values through a real generic
+/// Rust callback with an independent path input and a Result output, in warm and fresh native sessions.
+#[test]
+fn rust_callbacks_run_every_checked_storage_form() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = r#"
+from rust::std::io import Error
+from rust::incan_std_primitives::held_files import when_free
+
+
+def step() -> Result[None, Error]:
+    return Ok(None)
+
+
+model Step:
+    value: int
+
+    def run(self) -> Result[None, Error]:
+        assert self.value == 7
+        return Ok(None)
+
+
+def main() -> None:
+    assert when_free([], step).is_ok()
+    reader = Step(value=7)
+    assert when_free([], reader.run).is_ok()
+    assert when_free([], () => step()).is_ok()
+    value = 7
+    assert when_free([], () => Step(value=value).run()).is_ok()
+    stored: Callable[() -> Result[None, Error]] = step
+    assert when_free([], stored).is_ok()
+"#;
+    verify_checked_program(PROGRAM, "rust-callback-storage")
+}

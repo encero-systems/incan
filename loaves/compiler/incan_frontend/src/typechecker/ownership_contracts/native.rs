@@ -13,6 +13,36 @@ use crate::symbols::ResolvedType;
 use crate::typechecker::RustCheckedCall;
 use crate::typechecker::type_info::{ProtocolArtifacts, RustInteropArtifacts};
 
+/// A native function returning the same callable type binder as exactly one input preserves that environment's
+/// dependencies. Equal substituted function types alone are insufficient: rustc's signature identities must agree.
+fn native_callable_result_source(checked: &RustCheckedCall) -> Option<SourceSlot> {
+    if !matches!(checked.return_type, ResolvedType::Function(..))
+        || checked.signature_loans.len() != checked.parameters.len() + 1
+    {
+        return None;
+    }
+    let result = checked.signature_loans.last()?;
+    let [binder] = result.as_slice() else { return None };
+    if !binder.starts_with("type:") {
+        return None;
+    }
+    let mut sources = checked
+        .parameters
+        .iter()
+        .zip(&checked.signature_loans)
+        .enumerate()
+        .filter(|(_, (parameter, loans))| matches!(parameter.ty, ResolvedType::Function(..)) && *loans == result);
+    let (index, _) = sources.next()?;
+    if sources.next().is_some() {
+        return None;
+    }
+    if checked.has_receiver && index == 0 {
+        Some(SourceSlot::Receiver)
+    } else {
+        Some(SourceSlot::Parameter(index - usize::from(checked.has_receiver)))
+    }
+}
+
 /// The admitted owners retained by one native result and the carrier payload that exposes its borrowed value. An
 /// empty source set is a rustc-proven static result; `None` from selection means the result holds no native loan.
 #[derive(Debug, Clone)]
@@ -164,7 +194,7 @@ fn native_input_call(
         callee,
         parameters,
         receiver,
-        generic_result_source: None,
+        generic_result_source: native_callable_result_source(checked),
     };
     let contract = CheckedOwnershipContract {
         schema_version: 1,

@@ -540,7 +540,9 @@ def main() -> None:
     write(program.joinpath("rust/src/lib.rs"), REUSABLE_RUST.replace("F: Fn() -> i64", "F: Fn() -> i64 + 'static"))?
     match invoke(program, store, ["build", "."]):
         Ok(_) => return Err("a borrowed callback compiled against a Rust static bound")
-        Err(reason) => assert "call-scoped Rust callable input" in reason, reason
+        Err(reason) =>
+            assert "round_trip_native::twice" in reason, reason
+            assert "a borrowed callback requires one direct call-scoped input" in reason, reason
     return Ok(None)
 
 

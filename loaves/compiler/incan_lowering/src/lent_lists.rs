@@ -83,6 +83,8 @@ pub(crate) fn lent_list_generator(
         return_type: PlanType::Generator(leaf, depth - 1),
         span: span.clone(),
     };
+    // SAFETY: the checker retains the source list's shared loan through this cursor's last use, preventing mutation,
+    // reallocation and escape beyond the source's lifetime.
     builder
         .claim_declared(declaration, span)?
         .emit_result(builder, vec![pointer], output.clone(), span)

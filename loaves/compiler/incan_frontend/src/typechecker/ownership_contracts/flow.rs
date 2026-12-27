@@ -10,11 +10,12 @@ use std::rc::Rc;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess};
 
 mod closure_captures;
+mod closure_transfers;
 mod dominance;
 mod held_values;
 pub(in crate::typechecker) use held_values::HeldStore;
 mod lazy_escapes;
-pub(in crate::typechecker) use lazy_escapes::LazyEscape;
+pub(in crate::typechecker) use lazy_escapes::{LazyEscape, first_borrow};
 mod mutation;
 mod operations;
 mod validation;
@@ -842,6 +843,7 @@ fn incoming_states(
     after: &[BTreeSet<LoanId>],
     moves: &BTreeSet<usize>,
 ) -> Vec<Option<State>> {
+    let transfers = closure_transfers::environment_transfers(graph);
     let mut incoming = vec![None; graph.nodes.len()];
     incoming[graph.entry] = Some(State::default());
     let mut pending = VecDeque::from([graph.entry]);
@@ -852,13 +854,16 @@ fn incoming_states(
         let Some(input) = &incoming[node] else {
             continue;
         };
-        let output = input.outgoing(
+        let mut output = input.outgoing(
             &graph.nodes[node].event,
             node,
             &before[node],
             &after[node],
             moves.contains(&node),
         );
+        if let Some(closure) = transfers.get(&node) {
+            output.transfer_capture_origins(graph, closure, node);
+        }
         for successor in &graph.nodes[node].successors {
             let slot = &mut incoming[*successor];
             let changed = match slot {

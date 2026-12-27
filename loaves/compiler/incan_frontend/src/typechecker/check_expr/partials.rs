@@ -393,6 +393,10 @@ impl TypeChecker {
         let bindings = type_param_subst_map_call_site(&target.owner_parameters, arguments);
         let signature = self.method_value_type(receiver, &bindings, &target.info);
         let identity = target.info.identity.clone()?;
+        if let Some(error) = self.erased_reader_source_error(&identity, &target.info.return_type, span) {
+            self.errors.push(error);
+            return Some(ResolvedType::Unknown);
+        }
         let mutable = mode == Receiver::Mutable;
         self.refuse_inaccessible_method(&target.method, &target.info, receiver, span);
         if mutable && !owned_receiver && !reflecting {
@@ -499,7 +503,10 @@ impl TypeChecker {
     }
 
     /// Select a callable object's own checked method and substitute its nominal arguments into the caller's view.
-    pub(super) fn reflected_call_method(&self, receiver: &ResolvedType) -> Option<(ResolvedType, MethodInfo)> {
+    pub(in crate::typechecker) fn reflected_call_method(
+        &self,
+        receiver: &ResolvedType,
+    ) -> Option<(ResolvedType, MethodInfo)> {
         let receiver = match receiver {
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
             receiver => receiver,

@@ -97,3 +97,86 @@ fn a_lent_preset_is_captured_by_its_collection_reference() {
         assert_eq!(lent_preset(&[preset_parameter(access)], LocalId(0), &list), None);
     }
 }
+
+/// A copied scalar preset is lent directly to a borrowed parameter for this invocation. Its reference must never
+/// be stored in the caller's presence carrier, whose lifetime belongs to supplied arguments.
+#[test]
+fn a_copy_preset_is_lent_without_putting_a_temporary_in_the_presence_carrier() -> Result<(), String> {
+    for reference in [
+        PlanType::ScalarRef(vec![PlanType::Int]),
+        PlanType::ScalarMutRef(vec![PlanType::Int]),
+    ] {
+        assert_eq!(
+            preset_binding(&PlanType::Int, &reference, &reference),
+            PresetBinding::Lend {
+                writable: matches!(reference, PlanType::ScalarMutRef(_)),
+            }
+        );
+        let (module, mut builder, carrier) = copied_preset_frame(reference.clone());
+        let parameter = preset_parameter(IncanInputAccess::Shared);
+        let span = incan_mir_plan_native::source_span("presets.incn", 1, 1);
+        crate::partial_callables::bind_defaulted_parameter(&module, &mut builder, &parameter, 2, 3, carrier, &span)?;
+        assert!(
+            !builder
+                .blocks
+                .iter()
+                .flat_map(|block| &block.statements)
+                .any(|statement| {
+                    matches!(&statement.kind, incan_mir_plan_native::StatementKind::Assign(target, _)
+                if target.local == 3)
+                }),
+            "a call-local preset loan must not be stored in its caller's presence carrier"
+        );
+    }
+    Ok(())
+}
+
+/// One copied integer capture and a defaulted parameter whose caller supplies an optional reference. The lifted
+/// parameter's destination is slot 2 and its presence carrier is slot 3, independent of the copied capture at slot 1.
+fn copied_preset_frame(
+    reference: PlanType,
+) -> (
+    incan_semantics_core::body_ir::BodyIrModule,
+    crate::frame::Builder,
+    PlanType,
+) {
+    use crate::program_context::synthetic_program_context;
+    use crate::string_input::{SyntheticFrame, synthetic_builder};
+    use incan_mir_plan_native::record_types::CheckedType;
+    use incan_mir_plan_native::{Local, carrier_index, source_span};
+    use incan_semantics_core::body_ir::BodyIrModule;
+
+    let span = source_span("presets.incn", 1, 1);
+    let integer = CheckedType::Primitive(incan_mir_plan_native::record_types::CheckedPrimitiveType::Int);
+    let checked_reference = if matches!(reference, PlanType::ScalarMutRef(_)) {
+        CheckedType::RefMut(vec![integer])
+    } else {
+        CheckedType::Ref(vec![integer])
+    };
+    let mut option =
+        super::carrier_identities::option_carrier("__IncanCarrier0", checked_reference.clone(), reference.clone());
+    option.semantic_key = Some(CheckedType::Generic(
+        incan_semantics_core::OPTIONAL_CALLABLE_INPUT.into(),
+        vec![checked_reference],
+    ));
+    let carrier = PlanType::Enum(carrier_index(0), option.name.clone());
+    let module = BodyIrModule::declarations_only("copied_preset".into());
+    let mut builder = synthetic_builder(
+        synthetic_program_context(&module, std::sync::Arc::default()),
+        SyntheticFrame {
+            locals: [PlanType::Unit, PlanType::Int, reference, carrier.clone()]
+                .into_iter()
+                .map(|ty| Local { ty, span: span.clone() })
+                .collect(),
+            parameter_count: 0,
+            file: span.file.to_string(),
+            module_identity: "copied_preset".into(),
+            unions: Vec::new(),
+            intrinsics: vec![option],
+            name: "copied_preset".into(),
+            owned: Vec::new(),
+        },
+    );
+    builder.new_block(&span);
+    (module, builder, carrier)
+}

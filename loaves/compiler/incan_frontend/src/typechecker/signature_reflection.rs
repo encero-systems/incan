@@ -82,8 +82,15 @@ impl TypeCheckInfo {
 }
 
 impl TypeChecker {
-    /// Leave a checked type open only when an erased view depends on the reflecting frame's own binders.
-    pub(crate) fn reflected_type(&self, ty: &ResolvedType, specialize: bool) -> ReflectedType {
+    /// Specialize an erased view against its active binders before selecting an already-checked display spelling. A
+    /// declaration's alias spelling is presentation only; open caller types retain semantic specialization instead of
+    /// freezing an unresolved binder into a display string.
+    pub(crate) fn reflected_type(
+        &self,
+        ty: &ResolvedType,
+        specialize: bool,
+        surface_name: Option<&str>,
+    ) -> ReflectedType {
         if specialize {
             let bound = map_resolved_type_leaves(ty, &|leaf| {
                 self.active_type_param_name(leaf)
@@ -94,7 +101,9 @@ impl TypeChecker {
                 return ReflectedType::Specialized(checked);
             }
         }
-        ReflectedType::Display(self.type_info.checked_signature_type_name(ty))
+        ReflectedType::Display(
+            surface_name.map_or_else(|| self.type_info.checked_signature_type_name(ty), str::to_owned),
+        )
     }
 
     /// Recognize the published standard metadata carriers through canonical nominal identity.

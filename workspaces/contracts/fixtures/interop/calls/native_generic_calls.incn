@@ -1,4 +1,4 @@
-# behavior: Native generic calls preserve explicit and opaque loans, binders, callbacks and independent owners, close binders projected from source collections, as for Command.args, Command.envs and Vec.extend, retain exclusive authority through mutable slice dereferences, contextually type range literals, fix a method's open result at a typed use, take an impl binder from a borrowed Option receiver before projecting copied's owned result, and take a local's open owner arguments from its first type-dependent use after length and emptiness reads, as for HashMap.new with insert, Vec.new with push, a typed parameter, a typed return, an annotated place and nested Arc and Mutex constructors, pass a `str` constant to a generic Rust parameter as a `str` value passes, select an implicit native trait method through its bound, and infer a source generic from a native slice view (#2256, #2432, #2434, #2436, #2481, #2590)
+# behavior: Native generic calls preserve explicit and opaque loans, binders, callbacks and independent owners, transfer bound and inline consuming captures to FnOnce, close binders projected from source collections, as for Command.args, Command.envs and Vec.extend, retain exclusive authority through mutable slice dereferences, contextually type range literals, fix a method's open result at a typed use, take an impl binder from a borrowed Option receiver before projecting copied's owned result, and take a local's open owner arguments from its first type-dependent use after length and emptiness reads, as for HashMap.new with insert, Vec.new with push, a typed parameter, a typed return, an annotated place and nested Arc and Mutex constructors, pass a `str` constant to a generic Rust parameter as a `str` value passes, select an implicit native trait method through its bound, and infer a source generic from a native slice view (#2256, #2432, #2434, #2436, #2481, #2590)
 # expect-stdout:
 #   7
 #   leaf
@@ -239,7 +239,7 @@ def guarded_thread_result_size(result: GuardedThreadResult) -> int:
 
 
 def show_thread_capture() -> None:
-    """Join direct and locally retained Rust callbacks that own scalar, byte and model captures."""
+    """Join direct and locally retained Rust callbacks with scalar, byte, model and consuming captures."""
     number = 42
     text = "thread"
     worker = spawn(() => f"{text} {number}")
@@ -302,6 +302,36 @@ def show_thread_capture() -> None:
     )
     match container_worker.join():
         Ok(valid) => assert valid
+        Err(_) =>
+            assert false
+    check_consuming_thread_captures()
+
+
+def consume_thread_text(value: Owned[str]) -> int:
+    """Take the captured text so its closure requires a single consuming invocation."""
+    return len(value)
+
+
+def check_consuming_thread_captures() -> None:
+    """
+    Join Rust threads whose callbacks transfer their captured text.
+
+    1. Transfer a locally bound consuming environment.
+    2. Transfer an inline consuming environment.
+    """
+    # 1. Transfer a locally bound consuming environment.
+    text = "owned"
+    callback = () => consume_thread_text(text)
+    worker = spawn(callback)
+    match worker.join():
+        Ok(size) => assert size == 5
+        Err(_) =>
+            assert false
+    # 2. Transfer an inline consuming environment.
+    inline_text = "inline"
+    inline_worker = spawn(() => consume_thread_text(inline_text))
+    match inline_worker.join():
+        Ok(size) => assert size == 6
         Err(_) =>
             assert false
 

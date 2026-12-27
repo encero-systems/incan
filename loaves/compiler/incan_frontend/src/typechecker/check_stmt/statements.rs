@@ -370,19 +370,20 @@ impl TypeChecker {
             match &target.node {
                 Expr::Index(object, _) | Expr::Field(object, _) => {
                     // Projection writes follow the same ownership checks as single field/element assignments.
-                    if matches!(target.node, Expr::Index(_, _))
-                        && let Some(object_ty) = self.type_info.expr_type(object.span).cloned()
-                    {
-                        self.refuse_unassignable_element_receiver(&object_ty, target.span);
-                    }
+                    let writes_builtin_slot = if matches!(target.node, Expr::Index(_, _)) {
+                        if let Some(object_ty) = self.type_info.expr_type(object.span).cloned() {
+                            let receiver = self.index_assignment_value_type(&object_ty);
+                            self.refuse_unassignable_element_receiver(receiver, target.span);
+                            Self::index_assignment_slot_types(receiver).is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
                     if let Some(place) = Self::self_rooted_place(target) {
                         self.reject_write_through_immutable_self(&place, SelfMutation::Assignment, target.span);
                     }
-                    let writes_builtin_slot = matches!(target.node, Expr::Field(_, _))
-                        || self
-                            .type_info
-                            .expr_type(object.span)
-                            .is_some_and(|ty| Self::index_assignment_slot_types(ty).is_some());
                     if writes_builtin_slot {
                         self.refuse_write_through_read_only_binding(object, target.span);
                     }

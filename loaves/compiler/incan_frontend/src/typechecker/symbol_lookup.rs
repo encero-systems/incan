@@ -744,14 +744,11 @@ impl TypeChecker {
             && !self.type_bound_names_match(adoption, &self.trait_bound_here(&adoption.name))
     }
 
-    /// Whether `adoption` adopts the trait that `trait_name` names in this module.
-    ///
-    /// An adoption whose spelling binds another trait declaration here (see
-    /// [`Self::adoption_spelling_binds_another_trait`]) is compared by declaration, as [`Self::type_bound_names_match`]
-    /// compares two bounds; any other adoption by its spelling, as [`Self::trait_name_matches`] compares two visible
-    /// names.
+    /// Whether `adoption` adopts the trait that `trait_name` names in this module. A recorded declaring module is
+    /// authoritative even when the visible spelling is an alias or the consumer's spelling is a prelude builtin.
+    /// Bare, unqualified records retain the ordinary visible-name relation.
     pub(in crate::typechecker) fn adoption_names_trait(&self, adoption: &TypeBoundInfo, trait_name: &str) -> bool {
-        if self.adoption_spelling_binds_another_trait(adoption) {
+        if adoption.module_path.is_some() {
             return self.type_bound_names_match(adoption, &self.trait_bound_here(trait_name));
         }
         self.trait_name_matches(&adoption.name, trait_name)

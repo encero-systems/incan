@@ -169,7 +169,7 @@ impl TypeChecker {
     }
 
     /// Only a checker-selected, argument-free collection constructor proves that no element exists.
-    fn is_empty_collection_constructor(&self, value: &Spanned<Expr>) -> bool {
+    pub(in crate::typechecker::check_expr) fn is_empty_collection_constructor(&self, value: &Spanned<Expr>) -> bool {
         let args = match &value.node {
             Expr::Call(_, _, args) | Expr::Constructor(_, args) => args,
             _ => return false,

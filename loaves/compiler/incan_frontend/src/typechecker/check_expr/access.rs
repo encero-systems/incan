@@ -230,6 +230,18 @@ struct CompilerBuiltinMethodSelection {
     operation: Option<BuiltinMethodId>,
 }
 
+/// Explain a member read whose union type has no active narrowing proof. References retain the same source-level
+/// suggestion; ordinary missing members keep their existing diagnostic.
+fn union_member_access_refusal(ty: &ResolvedType, error: CompileError) -> CompileError {
+    match ty {
+        ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => union_member_access_refusal(inner, error),
+        _ if ty.is_union() || ty.option_inner_type().is_some_and(ResolvedType::is_union) => {
+            error.with_hint("Use a `T(member)` type pattern in `match value` and access the bound `member`")
+        }
+        _ => error,
+    }
+}
+
 impl TypeChecker {
     /// Publish the open carrier parts a checked destination fills, through branches and source literal descendants.
     /// Preserve each expression's own concrete parts so its recorded type still describes what lowering builds.
@@ -814,10 +826,9 @@ impl TypeChecker {
                 return ResolvedType::Unknown;
             }
         }
-        self.errors.push(errors::missing_method(
-            &self.diagnostic_type(base_ty),
-            call.method,
-            call.span,
+        self.errors.push(union_member_access_refusal(
+            base_ty,
+            errors::missing_method(&self.diagnostic_type(base_ty), call.method, call.span),
         ));
         ResolvedType::Unknown
     }

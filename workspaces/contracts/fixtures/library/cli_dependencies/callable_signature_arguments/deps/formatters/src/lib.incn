@@ -1,3 +1,6 @@
+pub type Width = int
+
+
 pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str]
 
 
@@ -13,7 +16,7 @@ pub def render_default[F with Callable[(text: str, /, *, limit: int = ...) -> st
     return renderer("hello")
 
 
-pub def slice_published(text: str, /, *, limit: int = 2) -> str:
+pub def slice_published(text: str, /, *, limit: Width = 2) -> str:
     """
     Limit a published string.
 
@@ -39,3 +42,6 @@ pub model Counter:
 
 pub def count_through[F with Callable[(*values: int, **options: str) -> int]](mut count: F) -> int:
     return count(1, 2, label="example")
+
+
+pub short = alias slice_published

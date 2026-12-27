@@ -222,7 +222,11 @@ impl CheckedInputBody<'_> {
             if actual.span != expression.span || Some(actual.slot) != slot || actual.written_position != written {
                 return Err("retained input differs from its selected source argument");
             }
-            let source = self.call_place(expression)?;
+            let source = if self.facts.text_path_argument_owns(expression.span) {
+                None
+            } else {
+                self.call_place(expression)?
+            };
             match (source, actual.source.as_ref()) {
                 (Some((source, through)), Some(actual_source)) if &source == actual_source => {
                     let index = actual
@@ -288,7 +292,9 @@ impl CheckedInputBody<'_> {
         if self.facts.immutable_ownership_value(expression) {
             return Ok(None);
         }
-        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some() {
+        if super::super::source::call_results::call_result_projection(self.facts, expression).is_some()
+            || super::super::source::call_results::retained_computed_index(self.facts, expression)
+        {
             return Ok(None);
         }
         match &expression.node {

@@ -22,6 +22,20 @@ impl Builder<'_> {
         Ok(value)
     }
 
+    /// Whether a local needs the stored-environment route. Borrow identities while selecting it; unrelated
+    /// calls neither copy their incoming CFG edges nor allocate a retained value.
+    pub(super) fn stored_callable_callee(&self, callee: &Spanned<Expr>) -> bool {
+        matches!(callee.node, Expr::Ident(_))
+            && !self.graph.dependent_locals.is_empty()
+            && self
+                .checker
+                .type_info
+                .resolved_identity(callee.span)
+                .is_some_and(|identity| {
+                    !self.closures.contains_key(identity) && self.graph.dependent_locals.contains_key(identity)
+                })
+    }
+
     /// Evaluate a prospective value input once. Only checked result relations may carry loans out of evaluation.
     pub(in crate::typechecker::ownership_contracts::source) fn evaluate_input_value(
         &mut self,

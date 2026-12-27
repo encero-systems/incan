@@ -421,7 +421,8 @@ pub(super) fn type_shape<'tcx>(tcx: TyCtxt<'tcx>, field: Ty<'tcx>) -> RustTypeSh
 
 /// Extract the exact signature of a function or tuple-variant constructor. A method retains its written receiver;
 /// a constructor inherits the enum's type parameters so ordinary call inference can close its payload and result.
-/// Async functions retain their logical Future::Output, with construction and polling checked at their ABI boundary.
+/// Async functions and ordinary functions returning an opaque Future retain their logical Future::Output, with
+/// construction and polling checked at their ABI boundary.
 pub(super) fn signature(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>) -> RustFunctionSig {
     let signature = tcx
         .fn_sig(def)
@@ -460,13 +461,12 @@ pub(super) fn signature(tcx: TyCtxt<'_>, def: DefId, named: &mut HashSet<DefId>)
             RustParam { name, type_display }
         })
         .collect();
-    let is_async = !matches!(tcx.def_kind(def), DefKind::Ctor(..)) && tcx.asyncness(def).is_async();
-    let output = if is_async {
-        tcx.get_impl_future_output_ty(signature.output())
-            .unwrap_or(signature.output())
-    } else {
-        signature.output()
-    };
+    // An ordinary function returning an opaque Future has the same await boundary as an async function. Keep its
+    // logical output instead of exporting an unnameable `impl Future` display as a nominal Rust type.
+    let future_output = tcx.get_impl_future_output_ty(signature.output());
+    let is_async =
+        !matches!(tcx.def_kind(def), DefKind::Ctor(..)) && (tcx.asyncness(def).is_async() || future_output.is_some());
+    let output = future_output.unwrap_or(signature.output());
     note_named(output, named);
     let generics = tcx.generics_of(def);
     let first = if matches!(tcx.def_kind(def), DefKind::Ctor(..)) {

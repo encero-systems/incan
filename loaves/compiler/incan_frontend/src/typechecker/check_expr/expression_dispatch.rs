@@ -329,6 +329,9 @@ impl TypeChecker {
         if self.errors.len() == errors_before
             && let Some(expected) = expected
         {
+            if let Some(fixed) = self.constrain_empty_local_read(expr.span, expected) {
+                ty = fixed;
+            }
             self.constrain_open_value_destination(expr.span, expected);
             // A typed destination can fix a watched local's open owner arguments (#2481).
             if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {

@@ -20,7 +20,7 @@ Rest parameters collect a call's arguments into a fresh owned list or dictionary
 
 A returned view is access to existing storage. `def edit_address(mut self) -> Reference[Address] from self.address` gives the caller the customer's own address, so the caller's edits reach the customer and the customer's address stays borrowed while the view is used. The `from` clause is the published relationship: a caller knows which input, and which field of it, the result depends on without reading the implementation, and the implementation must prove that it returns from that place.
 
-A view is only valid while its source is. Some consumers need something else: a cursor that outlives the local binding of the snapshot it reads, or a batch whose buffers stay valid after the reader advances. Those are owned values that hold whatever keeps them valid, such as a lease or retained buffers, and acquiring that retention is an explicit library operation. The language keeps the two contracts distinct; it does not turn an escaping view into a retained one behind the author's back.
+A view borrows its place, so an input that requires ownership needs an explicit copy such as `.clone()` of the view. A view is only valid while its source is. Some consumers need something else: a cursor that outlives the local binding of the snapshot it reads, or a batch whose buffers stay valid after the reader advances. Those are owned values that hold whatever keeps them valid, such as a lease or retained buffers, and acquiring that retention is an explicit library operation. The language keeps the two contracts distinct; it does not turn an escaping view into a retained one behind the author's back.
 
 ## Dependencies follow the value
 
@@ -63,3 +63,5 @@ values = (row for row in ROWS.clone())
 ```
 
 The snapshot owns its copied collection. See [static generator sources](generators.md#reading-a-static-source) for the lifetime rule and [generator source dependencies](../reference/generators.md#generator-expressions) for the general reader rules.
+
+A list iterator returned from a borrowed parameter needs a result source, such as `def gen(xs: Borrowed[list[int]]) -> Iterator[int] from xs`. The caller then keeps its list borrowed while the iterator can still read it. When a result cannot retain that loan, collect the values before returning them, or accept an `Owned[list[T]]` input so the iterator can take the list's storage.

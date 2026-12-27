@@ -34,15 +34,30 @@ pub(super) struct LocalExportPaths(Option<LocalPaths>);
 impl LocalExportPaths {
     /// Name a published nominal by the shortest public lookup this record set can answer.
     pub(super) fn enter(tcx: TyCtxt<'_>, entries: &[(String, DefId)]) -> Self {
+        Self::enter_paths(tcx, entries.iter().map(|(path, def)| (path.as_str(), *def)))
+    }
+
+    /// Public-tree naming considers binding visibility independently of the resolved definition's visibility.
+    pub(super) fn enter_public(tcx: TyCtxt<'_>, entries: &[super::crate_discovery::PublicItem]) -> Self {
+        Self::enter_paths(
+            tcx,
+            entries
+                .iter()
+                .filter(|entry| entry.source_visible)
+                .map(|entry| (entry.path.as_str(), entry.definition)),
+        )
+    }
+
+    /// Share the naming policy between checked mixed headers and a Rust crate's public-tree observations.
+    fn enter_paths<'a>(tcx: TyCtxt<'_>, entries: impl Iterator<Item = (&'a str, DefId)>) -> Self {
         let mut paths = LocalPaths::default();
         for (path, def) in entries {
-            let def = *def;
             if !def.is_local() || !nominal_kind(tcx.def_kind(def)) || super::resolve(tcx, path, false) != Some(def) {
                 continue;
             }
-            let selected = paths.local.entry(def).or_insert_with(|| path.clone());
-            if (path.len(), path.as_str()) < (selected.len(), selected.as_str()) {
-                selected.clone_from(path);
+            let selected = paths.local.entry(def).or_insert_with(|| path.to_owned());
+            if (path.len(), path) < (selected.len(), selected.as_str()) {
+                path.clone_into(selected);
             }
         }
         Self(LOCAL_EXPORT_PATHS.with(|current| current.replace(Some(paths))))
@@ -131,7 +146,8 @@ impl PublicPaths {
     }
 }
 
-/// Walk public modules breadth-first through re-exports, visiting each module and type at most once per root.
+/// Walk public modules breadth-first through re-exports, visiting each module and type at most once per root. A shared
+/// name grants no public route when it exports distinct nominal definitions.
 fn walk_public(
     tcx: TyCtxt<'_>,
     root: String,
@@ -148,9 +164,16 @@ fn walk_public(
             .filter(|child| child.vis.is_public() && child.ident.name != rustc_span::kw::Underscore)
             .filter_map(|child| Some((child.ident.name.as_str(), child.res.opt_def_id()?)))
             .filter(|(_, def)| follow_reexports || def.krate == krate)
+            .filter(|(_, def)| tcx.def_kind(*def) == DefKind::Mod || nominal_kind(tcx.def_kind(*def)))
             .collect::<Vec<_>>();
-        children.sort_unstable_by_key(|(name, _)| *name);
-        for (name, def) in children {
+        children.sort_unstable_by_key(|(name, def)| (*name, tcx.def_path_hash(*def)));
+        for same_name in children.chunk_by(|(left, _), (right, _)| left == right) {
+            let Some(&(name, def)) = same_name.first() else {
+                continue;
+            };
+            if same_name.iter().any(|(_, candidate)| *candidate != def) {
+                continue;
+            }
             let kind = tcx.def_kind(def);
             if (kind == DefKind::Mod || nominal_kind(kind)) && visited.insert(def) {
                 let path = if path.is_empty() {
@@ -310,7 +333,7 @@ fn indirect_crate(tcx: TyCtxt<'_>, krate: CrateNum) -> bool {
 /// Show each indirect crate's type or trait in `printed`, rustc's display of `ty`, by its public path.
 pub(super) fn public_display<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, printed: String) -> String {
     let mut display = printed;
-    for def in nominals(ty) {
+    for def in super::definition_paths::ordered_definitions(tcx, nominals(ty)).into_values() {
         if let Some(public) = public_path(tcx, def) {
             let shown = ty::print::with_no_trimmed_paths!(tcx.def_path_str(def));
             display = incan_frontend::rust_type_display::replace_rust_display_path(&display, &shown, &public);
@@ -319,7 +342,7 @@ pub(super) fn public_display<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, printed: Str
     display
 }
 
-/// The types and traits a type names anywhere inside it; each replacement is independent, so order is free.
+/// The types and traits a type names anywhere inside it, ordered by the caller before textual projection.
 fn nominals(ty: Ty<'_>) -> HashSet<DefId> {
     let mut found = HashSet::new();
     for argument in ty.walk() {

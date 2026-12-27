@@ -1,0 +1,73 @@
+"""Read installed errors through the same union payload that the checker narrowed."""
+
+from std.http import get, HttpError
+from std.io import IoError
+from union_failures import Failure, failure_result
+
+
+def io_failure() -> Result[int, IoError | int]:
+    """Produce a deterministic error without touching the host filesystem."""
+    return Err(IoError(kind="other", detail="failure"))
+
+
+def http_detail() -> str:
+    """Read a field through a guard over an installed function's union result."""
+    match get(""):
+        Ok(_) => return "unexpected success"
+        Err(error) =>
+            if isinstance(error, HttpError):
+                return error.detail
+    return "unexpected error type"
+
+
+def io_message() -> str:
+    """Call an installed method through the guarded union member."""
+    match io_failure():
+        Ok(_) => return "unexpected success"
+        Err(error) =>
+            if isinstance(error, IoError):
+                return error.message()
+    return "unexpected error type"
+
+
+def pattern_message() -> str:
+    """The equivalent type pattern supplies the same member and receiver contract."""
+    match io_failure():
+        Ok(_) => return "unexpected success"
+        Err(error) =>
+            match error:
+                IoError(failure) => return failure.message()
+                int(_) => return "unexpected number"
+
+
+def project_guard() -> int:
+    """Use a field and method on a member imported from another project module."""
+    match failure_result():
+        Ok(_) => return 0
+        Err(error) =>
+            if isinstance(error, Failure):
+                return error.detail + error.message()
+    return 0
+
+
+def project_pattern() -> int:
+    """Bind the same imported member through its canonical type pattern."""
+    match failure_result():
+        Ok(_) => return 0
+        Err(error) =>
+            match error:
+                Failure(failure) => return failure.detail + failure.message()
+                str(_) => return 0
+
+
+pub def main() -> None:
+    """Check both guarded reads against their concrete member contracts."""
+    project_detail = project_guard()
+    assert project_detail == 14
+    assert project_pattern() == project_detail
+    detail = http_detail()
+    message = io_message()
+    assert detail == "expected an http URL"
+    assert message == pattern_message()
+    println(detail)
+    println(message)
