@@ -303,6 +303,7 @@ Skills are reusable workflows in `.agents/skills/`. Use them by name when the ta
 
 | Skill | Trigger | What it does |
 | --- | --- | --- |
+| `/incan-author` | Writing Incan applications and libraries | Uses the installed toolchain, language references, checked APIs and Oven project commands |
 | `/start-work` | Starting work on an issue or RFC | Creates branch, gathers context from issue/RFC, checks learnings; does **not** commit (maintainer-only commits unless explicitly asked) |
 | `/create-project-plan` | Planning a release, dev line, milestone, or RFC-wide effort | Destination, non-goals, acceptance contract, open decisions, and slices; plans only, never implements |
 | `/create-plan` | Drafting an implementation plan before coding | TDD-oriented plan for one change or one project-plan slice, with doc updates and verification commands |
