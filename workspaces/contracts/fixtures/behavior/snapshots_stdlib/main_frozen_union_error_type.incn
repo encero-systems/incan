@@ -1,0 +1,11 @@
+# behavior: a unit Result entry admits the Debug form of this frozen error type (#4694)
+# expect-stdout:
+#   completed
+
+"""Check a frozen error type at the program entry."""
+
+
+def main() -> Result[None, Union[FrozenStr, FrozenBytes]]:
+    """Complete an entry whose error has frozen storage."""
+    println("completed")
+    return Ok(None)

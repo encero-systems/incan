@@ -333,6 +333,11 @@ pub(super) fn admit_header(
     let (value, warnings) =
         internal_models_native::namespace_headers::decode_namespace_header_with_warnings(view.0.as_bytes())
             .map_err(RecordAdapterFault::InvalidField)?;
+    if !value.entry_exit_status_known {
+        return Err(RecordAdapterFault::InvalidField(
+            "namespace header lacks checked entry literal evidence".into(),
+        ));
+    }
     if value.module != source {
         return Err(RecordAdapterFault::InvalidField(
             "graph namespace header disagrees with its requested source".into(),
@@ -362,6 +367,7 @@ pub(super) fn admit_header(
     super::checked_program::settle_lowering_witnesses(&mut lowering_inputs, call_reads.iter())
         .map_err(RecordAdapterFault::InvalidField)?;
     Ok(Arc::new(GraphNamespaceHeader {
+        invalid_exit_status: value.invalid_exit_status,
         source: value.module,
         call_reads,
         warnings: checked_warnings(&warnings)?,

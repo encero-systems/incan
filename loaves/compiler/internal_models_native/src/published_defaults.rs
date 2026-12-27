@@ -65,6 +65,8 @@ published_defaults!(CheckedRecord {
 });
 
 published_defaults!(GraphNamespaceValue {
+    __incan_default_entry_exit_status_known -> bool = false,
+    __incan_default_invalid_exit_status -> Option<i64> = None,
     __incan_default_lowering_inputs -> Vec<Vec<String>> = Vec::new(),
     __incan_default_package_roots -> Vec<String> = Vec::new(),
     __incan_default_call_reads -> Vec<SettledCallRead> = Vec::new(),

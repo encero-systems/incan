@@ -151,6 +151,46 @@ fn only_the_librarys_own_program_resolves_its_listed_entry() -> Result<(), Box<d
                 .collect::<Vec<_>>();
             assert_eq!(modules, ["pub::producer::app"]);
             refused(resolve(&foreign)?, "another package's program")?;
+            let rust = super::RustFactsSetup {
+                caches: Vec::new(),
+                local_headers: None,
+            };
+            let (checked, _) = crate::check::check_unit(&own, &rust, Default::default())?;
+            assert_eq!(checked.exit_code, 0, "{:?}", checked.human_message);
+            let mut invalid = entry.clone();
+            invalid.function.return_type = incan_frontend::library_manifest::TypeRef::Named {
+                name: "str".into(),
+                origin: None,
+            };
+            manifest.package_internal = Some(PackageInternalExports::new().with_program_entries([&invalid]));
+            manifest.write_checked_interface(&dir.join(format!("{LIBRARY}.incnlib")))?;
+            let (checked, _) = crate::check::check_unit(&own, &rust, Default::default())?;
+            assert_eq!(checked.exit_code, 1);
+            assert!(
+                checked
+                    .human_message
+                    .as_deref()
+                    .is_some_and(|message| { message.contains("return None, int, Result[None, E] or Result[int, E]") }),
+                "{:?}",
+                checked.human_message
+            );
+            invalid.function.return_type = incan_frontend::library_manifest::TypeRef::Named {
+                name: "int".into(),
+                origin: None,
+            };
+            invalid.invalid_exit_status = Some(4294967296);
+            manifest.package_internal = Some(PackageInternalExports::new().with_program_entries([&invalid]));
+            manifest.write_checked_interface(&dir.join(format!("{LIBRARY}.incnlib")))?;
+            let (checked, _) = crate::check::check_unit(&own, &rust, Default::default())?;
+            assert_eq!(checked.exit_code, 1);
+            assert!(
+                checked
+                    .human_message
+                    .as_deref()
+                    .is_some_and(|message| { message.contains("exit status 4294967296 is outside the 32-bit range") }),
+                "{:?}",
+                checked.human_message
+            );
         } else {
             refused(resolve(&own)?, "an unlisted entry")?;
         }

@@ -1,0 +1,12 @@
+# behavior: an out-of-range dynamic integer entry status panics and names its value
+# expect-exit: 101
+# expect-stderr-contains:
+#   program entry exit status 4294967296 is outside the 32-bit range
+
+"""Keep dynamic status validation at the process boundary."""
+
+
+def main() -> int:
+    """Return a computed status that cannot fit the host exit argument."""
+    value = 4294967295
+    return value + 1

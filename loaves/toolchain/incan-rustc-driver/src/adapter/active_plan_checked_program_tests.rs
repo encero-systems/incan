@@ -323,7 +323,12 @@ fn compile_program(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Start a fresh native process with the same authored inputs and an empty native cache at the same path.
-fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+fn compare_fresh_program(
+    directory: &Path,
+    revision: &str,
+    warm: &[u8],
+    expected_status: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let state = directory.join("native");
     let warm_state = directory.join("warm");
     let store = directory.join("link-store");
@@ -345,7 +350,7 @@ fn compare_fresh_program(directory: &Path, revision: &str, warm: &[u8]) -> Resul
         String::from_utf8_lossy(&fresh.stdout),
         String::from_utf8_lossy(&fresh.stderr),
     );
-    assert!(Command::new(&output).status()?.success());
+    assert_eq!(Command::new(&output).status()?.code(), Some(expected_status));
     assert!(
         warm == fs::read(&output)?,
         "warm and independent native program outputs differ after {revision}"
@@ -373,7 +378,7 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
-    assert!(Command::new(&output).status()?.success());
+    assert_eq!(Command::new(&output).status()?.code(), Some(8));
     let mut previous = fs::read(&output)?;
 
     for (revision, source) in [("body-edit", BODY_EDIT), ("signature-edit", SIGNATURE_EDIT)] {
@@ -381,9 +386,11 @@ fn checked_native_program_matches_independent_native_sessions() -> Result<(), Bo
         compile_program(path)?;
         let current = fs::read(&output)?;
         assert!(current != previous, "the native output did not change after {revision}");
-        compare_fresh_program(path, revision, &current)?;
+        assert_eq!(Command::new(&output).status()?.code(), Some(9));
+        compare_fresh_program(path, revision, &current, 9)?;
         previous = current;
     }
+    verify_integer_entries()?;
     verify_checked_program(FROZEN_READS, "frozen-reads")?;
     verify_checked_program(super::role_tests::STATIC_OPERATIONS, "static-operations")?;
     verify_typed_sequences()?;
@@ -518,6 +525,15 @@ fn verify_typed_sequences() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Run a focused probe through two independent checked native program sessions.
 pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(), Box<dyn std::error::Error>> {
+    verify_program_status(source, revision, 0).map(|_| ())
+}
+
+/// Observe a checked program's exact status and streams, then require an independent session's same bytes and status.
+fn verify_program_status(
+    source: &str,
+    revision: &str,
+    expected_status: i32,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let path = directory.path();
     issue_fixture(path, source)?;
@@ -526,8 +542,52 @@ pub(super) fn verify_checked_program(source: &str, revision: &str) -> Result<(),
     fs::create_dir(path.join("native"))?;
     compile_program(path)?;
     let output = path.join(EXECUTABLE);
-    assert!(Command::new(&output).status()?.success());
-    compare_fresh_program(path, revision, &fs::read(output)?)
+    let observed = Command::new(&output).output()?;
+    assert_eq!(observed.status.code(), Some(expected_status), "{observed:?}");
+    compare_fresh_program(path, revision, &fs::read(output)?, expected_status)?;
+    Ok(observed)
+}
+
+/// Exercise integer and Result statuses after synchronous or async completion, including buffered owner cleanup.
+fn verify_integer_entries() -> Result<(), Box<dyn std::error::Error>> {
+    for (signature, value, status, revision) in [
+        ("def main() -> int", "3", 3, "integer"),
+        ("async def main() -> int", "3", 3, "async-integer"),
+        ("def main() -> Result[int, str]", "Ok(3)", 3, "integer-result"),
+        (
+            "async def main() -> Result[int, str]",
+            "Ok(3)",
+            3,
+            "async-integer-result",
+        ),
+        ("def main() -> Result[int, str]", r#"Err("bad")"#, 1, "integer-error"),
+        (
+            "async def main() -> Result[int, str]",
+            r#"Err("bad")"#,
+            1,
+            "async-integer-error",
+        ),
+    ] {
+        let source = format!("{signature}:\n    return {value}\n");
+        let observed = verify_program_status(&source, revision, status)?;
+        if status == 1 {
+            assert!(String::from_utf8_lossy(&observed.stderr).contains("Error: \"bad\""));
+        }
+    }
+    for (keyword, revision) in [("def", "buffered-integer"), ("async def", "buffered-async-integer")] {
+        let source = format!(
+            r#"from rust::std::io import BufWriter, Write, stdout
+
+{keyword} main() -> int:
+    mut writer = BufWriter.new(stdout())
+    _ = writer.write_all(b"buffered output\n")
+    return 3
+"#
+        );
+        let observed = verify_program_status(&source, revision, 3)?;
+        assert_eq!(observed.stdout, b"buffered output\n");
+    }
+    Ok(())
 }
 
 /// Compile a program that must fail, run it once and return its standard error.

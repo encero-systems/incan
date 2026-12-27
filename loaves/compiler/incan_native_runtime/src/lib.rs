@@ -27,6 +27,7 @@ mod generator_callback_values;
 mod generators;
 mod generic_decorators;
 mod initialization_claims;
+mod integer_entries;
 mod integer_helpers;
 mod linked_entries;
 mod list_views;
@@ -67,7 +68,7 @@ pub use static_loans::{
     StaticReadGuard, StaticWriteGuard, static_cell_read, static_cell_write, static_guard_value, static_loop_guard,
 };
 
-pub use async_::{run_async_entry, run_future_entry, run_result_future_entry};
+pub use async_::{run_async_entry, run_future_entry, run_integer_future_entry, run_result_future_entry};
 pub use builtins::{
     boolean_and, boolean_or, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
     minimum_int, minimum_text, power_f32, power_f64, power_i64, read_file_text, truth_bool, truth_float, truth_int,
@@ -124,6 +125,7 @@ pub use incan_std_primitives::authority::{
 pub use incan_std_primitives::frozen::{FrozenBytes as FrozenBytesCarrier, FrozenStr as FrozenCarrier};
 pub use incan_std_primitives::num::Decimal128 as DecimalCarrier;
 pub use incan_std_primitives::validation::ValidationError as ValidationErrorCarrier;
+pub use integer_entries::{IntegerEntryValue, finish_integer_entry};
 pub use integer_helpers::{
     checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, saturating_add_u8, saturating_mul_u8,
     saturating_pow_u8, saturating_sub_u8, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,

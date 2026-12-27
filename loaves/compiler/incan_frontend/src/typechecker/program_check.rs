@@ -212,6 +212,8 @@ impl TypeChecker {
             .entered();
             self.record_program_lowering_facts(program);
         }
+        self.type_info.declarations.invalid_exit_status =
+            super::program_entry_literals::capture(program, &self.type_info);
         let result = {
             let _trace = tracing::trace_span!(
                 target: "incan::invocation",

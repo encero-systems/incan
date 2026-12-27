@@ -462,8 +462,15 @@ pub(crate) fn prepare_frame_declaration(
         && program.collected_tests.contains(file, &body.name);
     validate_entry_signature(module, body, &return_type, intrinsics, program_entry)?;
     let parameters = frame_parameters_at(constructors, module, body, &starts, file, intrinsics, generator)?;
-    let integer_entry = (program_entry && return_type == PlanType::Int)
-        .then(|| IntegerEntry::new(function_name(module, body), selected_name.clone(), span.clone()));
+    let integer_entry =
+        (program_entry && !body.is_async && crate::entry_frames::integer_output(&return_type, intrinsics)).then(|| {
+            IntegerEntry::new(
+                function_name(module, body),
+                selected_name.clone(),
+                return_type.clone(),
+                span.clone(),
+            )
+        });
     let module_identity = body_module_identity(body);
     let module_initializer = if enters_module_initialization(body) {
         module_identity
@@ -626,7 +633,8 @@ fn emit_frame_body(
         function.name = producer.name;
     }
     if let Some(entry) = integer_entry {
-        builder.synthesized.push(entry.lower());
+        builder.externals.push(entry.external().clone());
+        builder.synthesized.push(entry.lower()?);
     }
     let requests = FrameRequests {
         instances: std::mem::take(&mut builder.instances),
@@ -733,7 +741,7 @@ fn validate_entry_signature(
     program_entry: bool,
 ) -> Result<(), String> {
     if program_entry && *return_type != PlanType::Unit {
-        if (body.is_async || *return_type != PlanType::Int) && !entry_result(module, return_type, intrinsics) {
+        if *return_type != PlanType::Int && !entry_result(module, return_type, intrinsics) {
             return Err("unsupported Body IR non-unit native main".into());
         }
         if !body.params.is_empty() {

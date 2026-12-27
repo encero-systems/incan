@@ -907,7 +907,8 @@ fn conflicting_external_signatures(retained: &ExternalFunction, external: &Exter
     )
 }
 
-/// Report whether a native main's result is a `Result` with a unit success, which Rust's entry point reports itself.
+/// Report whether a native main's result is a `Result` with a unit or integer success. The entry wrapper reports
+/// integer statuses.
 ///
 /// The error side must be reportable: Rust's entry point reports an error through its Debug.
 pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
@@ -922,15 +923,16 @@ pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDecl
     }
     let success = &declaration.variants[0].fields;
     let failure = &declaration.variants[1].fields;
-    if failure.len() != 1 || (!success.is_empty() && success.as_slice() != [PlanType::Unit]) {
+    if failure.len() != 1 || (!success.is_empty() && !matches!(success.as_slice(), [PlanType::Unit | PlanType::Int])) {
         return false;
     }
     entry_error(module, &failure[0], intrinsics)
 }
 
 /// Whether an entry result's error has the Debug form its report prints. Text, scalars, an SDK crate's model or enum, a
-/// source model or enum that derives Debug, and the collections, tuples, Options, Results and unions of such errors do;
-/// a union's Debug prints the member it holds. A callable, a generator or a borrowed value has none.
+/// source model or enum that derives Debug, and the owned or frozen collections, tuples, Options, Results and unions of
+/// such errors do; a union's Debug prints the member it holds. Permanent static text and bytes retain Debug;
+/// caller-borrowed values, callables and generators do not.
 fn entry_error(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclaration]) -> bool {
     let leaf = |leaf: &ListLeaf| entry_error(module, &list_leaf_type(leaf), intrinsics);
     match ty {
@@ -953,7 +955,16 @@ fn entry_error(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDeclarati
         | PlanType::Unit
         | PlanType::Decimal
         | PlanType::String
+        | PlanType::FrozenStr
+        | PlanType::FrozenBytes
+        | PlanType::StaticText
+        | PlanType::StaticBytes
         | PlanType::ValidationError => true,
+        // Type tokens retain a checked represented type but their physical SDK marker uses unit, which is Debug.
+        PlanType::TypeToken(elements) => elements.len() == 1,
+        PlanType::FrozenCollection(_, elements) => {
+            elements.iter().all(|element| entry_error(module, element, intrinsics))
+        }
         PlanType::Tuple(elements) => elements
             .iter()
             .all(|element| entry_error(module, &tuple_element_type(element), intrinsics)),

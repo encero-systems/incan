@@ -48,6 +48,8 @@ pub(super) fn verify_mutations(
 #[cfg(test)]
 pub(super) fn verify_mapped_record(source: &str, digest: &str, bytes: &[u8]) -> Result<(), String> {
     let envelope = internal_models_native::encode_graph_namespace_value(&internal_models_native::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: source.to_owned(),
         interface: b"fixture interface".to_vec(),

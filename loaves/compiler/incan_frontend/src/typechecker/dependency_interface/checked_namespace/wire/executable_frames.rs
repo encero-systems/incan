@@ -965,6 +965,8 @@ fn verify_positioned_planning(
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: source.into(),
         interface: vec![1],
@@ -1018,6 +1020,8 @@ fn verify_indexed_embedded_scopes(
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: source.into(),
         interface: vec![1],

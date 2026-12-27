@@ -1,0 +1,9 @@
+# behavior: unsupported entry outputs and out-of-range literal statuses are refused during checking
+# expect-diagnostic: INCAN-T0001
+
+"""Refuse the invalid entry at its source boundary."""
+
+
+def main() -> Result[str, str]:
+    """Keep the invalid result visible to checking."""
+    return Ok("text")

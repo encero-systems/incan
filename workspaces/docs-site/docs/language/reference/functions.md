@@ -174,7 +174,7 @@ f("event", 0, *[1, 2], **{"kind": "demo"})   # accepted
 
 ## Ordinary Call Binding
 
-An ordinary checked call written with a free function’s unqualified name evaluates supplied argument expressions in parameter declaration order when it uses fixed positional or named arguments, preserving the dev.6 behavior. This rule excludes spread and rest arguments, module-qualified calls, calls through local callable values, provider operations, partial preset capture and iterator method arguments; those retain their existing written-order evaluation policies. Positional argument evaluation remains left to right.
+An ordinary checked call written with a free function’s unqualified name evaluates supplied argument expressions in parameter declaration order when it uses fixed positional or named arguments. This rule excludes spread and rest arguments, module-qualified calls, calls through local callable values, provider operations, partial preset capture and iterator method arguments; those retain their existing written-order evaluation policies. Positional argument evaluation remains left to right.
 
 Arguments bind to normal parameters in this order:
 
@@ -191,7 +191,7 @@ Arguments bind to normal parameters in this order:
 def connect(host: str, port: int) -> str:
     return f"{host}:{port}"
 
-def main() -> str:
+def connection_examples() -> str:
     a = connect("localhost", 5432)             # accepted
     b = connect(host="localhost", port=5432)   # accepted
     c = connect("localhost", host="db")        # refused: INCAN-T0001, host is bound twice
@@ -390,7 +390,7 @@ For fixed keyword parameters, the unpacked expression is an inline dictionary li
 def route(path: str, method: str) -> str:
     return f"{method} {path}"
 
-def main() -> str:
+def request() -> str:
     return route(**{"path": "/status", "method": "GET"})
 ```
 
@@ -401,7 +401,7 @@ A value of type `Dict[str, T]` binds only a keyword rest parameter.
 `*expr` inside a list literal inserts the elements of a list:
 
 ```incan
-def main() -> List[int]:
+def numbers() -> List[int]:
     middle = [2, 3]
     return [1, *middle, 4]
 ```
@@ -411,7 +411,7 @@ List spread preserves source order. Direct elements and spread elements must all
 `**expr` inside a dictionary literal inserts the entries of a dictionary:
 
 ```incan
-def main() -> Dict[str, str]:
+def configuration() -> Dict[str, str]:
     defaults = {"trace": "off"}
     return {**defaults, "trace": "enabled"}
 ```
@@ -539,7 +539,9 @@ Statements after a `return` in the same block never run and produce the warning 
 
 ## Program Entry
 
-A program's `main`, and a selected additional program entry, takes no parameters and returns `None` or `Result[None, E]`, where `E` is `str` or an error model or enum of the standard library; it may be `async def`. Any other signature is refused when the program is compiled. When `main` returns `Err(error)`, the error is written to standard error after everything the program printed, and the program exits with status `1`; `None` and `Ok(None)` exit `0`.
+A program's `main`, and a selected additional program entry, takes no parameters or type parameters and returns `None`, `int`, `Result[None, E]` or `Result[int, E]`; it may be `async def`. The error type `E` must support `Debug`, including a union whose members each support `Debug`. Any other signature is refused during checking. A returned integer, directly or in `Ok`, is the program's exit status. `None` and `Ok(None)` exit `0`. When an entry returns `Err(error)`, the error's `Debug` form is written to standard error, prefixed with `Error: `, after everything the program printed, and the program exits with status `1`.
+
+An integer status must fit a signed or unsigned 32-bit value (`-2147483648` through `4294967295`). A returned literal outside that range is refused during checking; a dynamic value outside it ends the program with a panic that names the value. The integer's bits go directly to the host's process-exit operation: Unix reports the low 8 bits, and Windows reports the whole 32-bit value. An entry returning an integer finishes its ordinary owned-value cleanup and async execution and flushes standard output and standard error before exiting. The rule applies to built executables, both run commands, selected additional entries and program processes started by the test hosts.
 
 ## Rust Interop
 

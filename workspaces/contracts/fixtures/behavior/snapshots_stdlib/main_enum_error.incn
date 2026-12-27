@@ -1,0 +1,16 @@
+# behavior: an entry reports a standard enum error through the same unit Result termination contract
+# expect-stdout:
+#   before failure
+# expect-stderr:
+#   Error: Missing
+# expect-exit: 1
+
+"""Check the program entry's output and exit status."""
+
+from std.environ import EnvironErrorKind
+
+
+def main() -> Result[None, EnvironErrorKind]:
+    """Report a standard enum error through the native entry."""
+    println("before failure")
+    return Err(EnvironErrorKind.Missing)

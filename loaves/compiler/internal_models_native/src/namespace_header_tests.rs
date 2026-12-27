@@ -13,6 +13,8 @@ use crate::namespace_headers::{
 /// reads and an identity proof.
 fn namespace() -> GraphNamespaceValue {
     GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: "src/domain.incn".into(),
         interface: b"interface bytes".to_vec(),
@@ -39,6 +41,7 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
     use internal_models_bindings::{complete_view, mapped_bytes, view_bytes};
 
     let mut value = namespace();
+    value.invalid_exit_status = Some(4294967296);
     let record = encode_graph_namespace_value(&value).map_err(|fault| format!("{fault:?}"))?;
     let header = namespace_header_of(&record)?.ok_or("a current namespace record has no header")?;
     let (roots, admission) = namespace_admission_records(&record)?;
@@ -51,6 +54,8 @@ fn a_namespace_header_carries_the_records_admission_facts_without_its_payloads()
         assert!(!header.windows(payload.len()).any(|window| window == payload.as_slice()));
     }
     let expected = NamespaceHeaderValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: value.invalid_exit_status,
         package_paths: Vec::new(),
         module: value.module.clone(),
         identity_proof: value.identity_proof.clone(),

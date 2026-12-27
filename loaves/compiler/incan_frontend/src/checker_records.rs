@@ -57,6 +57,8 @@ pub use internal_models_native::namespace_layout_records::{NamespacePreparationR
 /// Immutable metadata shared by checking and a resident compiler's verified namespace body.
 #[derive(Debug, Clone)]
 pub struct GraphNamespaceHeader {
+    /// Checked invalid integer literal of this module's main, consumed only when that module is selected as an entry.
+    pub invalid_exit_status: Option<i64>,
     /// Project-relative logical source path used by the source-projection record.
     pub source: String,
     /// Settled argument accesses imported by this namespace at publication.

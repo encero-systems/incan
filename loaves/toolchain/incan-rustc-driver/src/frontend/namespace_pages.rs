@@ -1095,6 +1095,11 @@ fn admit_namespace(
         };
         lowering_inputs.push((incan_semantics_core::CompilerNodeId::new(kind, owner), witness));
     }
+    if !record.entry_exit_status_known {
+        return Err(RecordAdapterFault::InvalidField(
+            "namespace record lacks checked entry literal evidence".into(),
+        ));
+    }
     let call_reads = record
         .call_reads
         .into_iter()
@@ -1108,6 +1113,7 @@ fn admit_namespace(
         .map_err(RecordAdapterFault::InvalidField)?;
     tracing::trace!(target: "incan::invocation", module = source, settled, "prepared namespace lowering witnesses");
     let header = Arc::new(GraphNamespaceHeader {
+        invalid_exit_status: record.invalid_exit_status,
         source: record.module,
         call_reads,
         stored_callable_evidence: super::namespace_admission::checked_stored_callables(

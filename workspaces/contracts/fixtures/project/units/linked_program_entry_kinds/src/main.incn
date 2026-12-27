@@ -1,15 +1,22 @@
-# behavior: a program whose entry module is a module of its project library runs an async `main` and an integer `main` from that library, as it runs them when it compiles the entry itself
+# behavior: linked synchronous and async integer and integer-Result entries preserve their returned status
 # cli-commands:
 #   run src/main.incn
 #   run src/count.incn
-# expect-exit: 0
+#   run src/result.incn
+#   run src/async_result.incn
+#   oven run src/main.incn
+#   oven run src/count.incn
+#   oven run src/result.incn
+#   oven run src/async_result.incn
+# expect-exit: 8
 # expect-stdout:
 #   7
 #   8
 from values import answer
 
 
-async def main() -> None:
+async def main() -> int:
     """Print the library's value and the next one from an async entry."""
     println(answer())
     println(answer() + 1)
+    return answer() + 1

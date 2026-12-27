@@ -583,6 +583,8 @@ mod tests {
     /// that admission reads in place.
     pub(super) fn view(bytes: &[u8]) -> Result<super::MappedView, String> {
         let value = internal_models::GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: "domain".into(),
             interface: bytes.to_vec(),

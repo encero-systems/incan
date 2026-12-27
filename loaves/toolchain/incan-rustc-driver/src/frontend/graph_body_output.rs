@@ -83,6 +83,7 @@ pub(super) struct PendingBodyValue {
 
 /// One complete namespace value awaiting its whole-module Body IR row.
 struct PendingNamespaceValue {
+    invalid_exit_status: Option<i64>,
     module: String,
     interface: Vec<u8>,
     semantic_interface: Vec<u8>,
@@ -460,6 +461,7 @@ impl GraphBodyOutput {
             writer.record_all(book);
             self.own_library.get_or_insert_with(|| package_identity.to_owned());
             self.namespaces.push(PendingNamespaceValue {
+                invalid_exit_status: checker.type_info().declarations.invalid_exit_status,
                 package_roots,
                 interface_owner: Some(interface_owner),
                 pending_interface,
@@ -942,6 +944,8 @@ impl PendingNamespaceValue {
             };
             let stored = self.stored_package_fields(book, own_library, &package_roots)?;
             let value = internal_models::GraphNamespaceValue {
+                entry_exit_status_known: true,
+                invalid_exit_status: self.invalid_exit_status,
                 module: self.module.clone(),
                 interface: std::mem::take(&mut self.interface),
                 identity_proof: std::mem::take(&mut self.identity_proof),
@@ -973,6 +977,7 @@ impl PendingNamespaceValue {
                 })
                 .collect();
             let header = Arc::new(GraphNamespaceHeader {
+                invalid_exit_status: self.invalid_exit_status,
                 source: self.module.clone(),
                 interface: self
                     .interface_owner

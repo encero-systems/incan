@@ -1,0 +1,11 @@
+# behavior: an integer program entry returns its exit status
+# expect-exit: 7
+# expect-stdout:
+# expect-stderr:
+
+"""Integer entry success supplies the process status."""
+
+
+def main() -> Result[int, str]:
+    """Return the status through this entry shape."""
+    return Ok(7)

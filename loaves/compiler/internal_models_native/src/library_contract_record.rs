@@ -19,6 +19,17 @@ static API_MODULE: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::
     TypedLibraryProjection::prepare(API_MODULE_ROOT, &schemas, "Loaf contract API module")
 });
 
+/// The same checked entry fields cross both a package manifest and its namespace publication capsule. Sharing
+/// this boundary keeps literal-status evidence present in both dictionaries while their root selectors stay distinct.
+pub(crate) fn program_entry_fields() -> [ModelField; 4] {
+    [
+        ModelField::new(b"\xa5\x30\xf0\x94\x01\x12", "invalid_exit_status", "option<i64>"),
+        ModelField::new(b"\x81\x51\x94\x99\x5b\xb8", "module_path", "list<string>"),
+        ModelField::new(b"\x68\x9f\x6a\x62\x73\x84", "identity", "record@f1bb070a87e5"),
+        ModelField::new(b"\x78\xf9\xac\x01\x8e\x55", "function", "record@e1b4063da2e5"),
+    ]
+}
+
 /// Prepare the exact package dictionary for its selected checked-API representation.
 fn contract_projection(projected_modules: bool) -> Result<TypedLibraryProjection, String> {
     let mut schemas = crate::namespace_schema::namespace_descriptions();
@@ -583,11 +594,7 @@ fn internal_export_descriptions() -> [Description; 4] {
         model_description(
             b"\xc2\xc3\x24\xd3\x92\x87\x00",
             "library_contract.ProgramEntryExport",
-            &[
-                ModelField::new(b"\x81\x51\x94\x99\x5b\xb8", "module_path", "list<string>"),
-                ModelField::new(b"\x68\x9f\x6a\x62\x73\x84", "identity", "record@f1bb070a87e5"),
-                ModelField::new(b"\x78\xf9\xac\x01\x8e\x55", "function", "record@e1b4063da2e5"),
-            ],
+            &program_entry_fields(),
         ),
         model_description(
             b"\xc4\xf1\x0f\xf0\x54\xf9\x00",

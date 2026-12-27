@@ -3,6 +3,7 @@ Whole-stream and substring expectations see the same project paths, and stderr u
 described unit reads the same from its record's text and from a seed's JSON.
 """
 
+from rust::std::env::consts import OS
 from std.fs import Path
 from compare import compare, described_facts, expected_prerequisite_refusal
 from header import parse_header
@@ -42,6 +43,12 @@ def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
         changed = Outcome(stdout=duration, stderr=wrong, code=Some(0))
         failures = compare("library", header, changed, project)
         assert len(failures) == 1 and failures[0].startswith("stderr differs"), wrong
+    host = parse_header("# behavior: host status\n# expect-exit: linux=0 macos=0 windows=256\n")?
+    assert host.declares("expect-exit")
+    assert host.exit_hosts == {"linux": 0, "macos": 0, "windows": 256}
+    assert host.expected_exit() == host.exit_hosts[OS]
+    for invalid in ["linux=0 macos=0", "linux=0 macos=0 windows=256 windows=3", "linux=0 macos=0 windows=4294967296"]:
+        assert parse_header(f"# behavior: invalid status\n# expect-exit: {invalid}\n").is_err()
     return Ok(None)
 
 

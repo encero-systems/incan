@@ -75,6 +75,16 @@ pub fn validate_package_feature_identifier(identifier: &str) -> Result<(), &'sta
     Ok(())
 }
 
+/// Preserve a signed or unsigned 32-bit process status in the host's signed exit argument.
+/// Values outside that domain are refused; the operating system alone decides which exit bits a parent observes.
+pub fn program_exit_status(value: i64) -> Option<i32> {
+    i32::try_from(value).ok().or_else(|| {
+        u32::try_from(value)
+            .ok()
+            .map(|bits| i32::from_ne_bytes(bits.to_ne_bytes()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_package_feature_identifier;

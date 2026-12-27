@@ -326,6 +326,7 @@ model! { PackageInternalExports {
 } }
 
 model! { ProgramEntryExport {
+    invalid_exit_status: 0xa530f0940112,
     module_path: 0x815194995bb8,
     identity: 0x689f6a627384,
     function: 0x78f9ac018e55,

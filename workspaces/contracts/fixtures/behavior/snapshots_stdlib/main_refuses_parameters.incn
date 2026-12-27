@@ -1,0 +1,9 @@
+# behavior: a program entry with an unsupported signature is refused during check before native lowering (#4694)
+# expect-diagnostic: INCAN-T0001
+
+"""Refuse unsupported signatures at the program entry."""
+
+
+def main(value: int) -> None:
+    """Exercise the refused program-entry signature."""
+    pass

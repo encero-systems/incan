@@ -1,0 +1,10 @@
+"""An integer Result entry of the same project."""
+
+from values import answer
+
+
+def main() -> Result[int, str]:
+    """Print the shared values and return the next one as the status."""
+    println(answer())
+    println(answer() + 1)
+    return Ok(answer() + 1)

@@ -73,7 +73,7 @@ The header is the unbroken run of `#` comment lines at the top of the program.
 | `# expect-stderr:` | The whole stderr, one indented line per line, in order. It uses the same line matcher and placeholders as `expect-stdout`. An empty block means nothing is printed. |
 | `# expect-stderr-contains:` | Substrings that must each appear in stderr. |
 | `# expect-stderr-once:` | Substrings that must each appear in stderr exactly once, such as a failure that must be reported once. |
-| `# expect-exit: <n>` | The exit code, `0` to `255`. Default `0`. |
+| `# expect-exit: <n>` | The signed or unsigned 32-bit exit code. Default `0`. A complete host table, for example `linux=0 macos=0 windows=256`, states each host's observed status. |
 | `# expect-diagnostic: <CODE>` | The program is refused at check time with this code. Repeatable. Never with a run expectation. |
 | `# expect-accepted:` | The program checks without errors and is never run. |
 | `# expect-dependencies:` | Exactly these dependencies, one `<key> <package>` per line; an empty block means none. |
