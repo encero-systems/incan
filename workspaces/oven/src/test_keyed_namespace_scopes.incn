@@ -251,7 +251,7 @@ def run_steps(steps: Steps) -> Result[None, str]:
     root = scratch.path().joinpath("cells")
     store = scratch.path().joinpath("bakery")
     observations = scratch.path().joinpath("observations")
-    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    binary = fixture_oven()
     make_directory(root.joinpath("src"))?
     make_directory(root.joinpath("tests"))?
     make_directory(observations)?
@@ -335,7 +335,7 @@ def collect_after_the_project(root: Path, store: Path) -> Result[None, str]:
 
 def collected_scopes(directory: Path, store: Path) -> Result[tuple[int, int], str]:
     """Run `oven bakery gc` on the store and read the keyed scope values it kept and removed."""
-    collector = f"{get_or("INCAN_HOME", "")}/bin/oven"
+    collector = fixture_oven()
     ran = Command.new(collector).args(["bakery", "gc", "--keep-days", "0"]).current_dir(directory.0)
         .env("INCAN_BAKERY", store.0).output().map_err((error) => str(error))?
     stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
@@ -346,3 +346,8 @@ def collected_scopes(directory: Path, store: Path) -> Result[tuple[int, int], st
             words = line.split(" ")
             return Ok((int(words[1]), int(words[len(words) - 1])))
     return Err(f"bakery gc reported no keyed test scope values: {stdout}")
+
+
+def fixture_oven() -> str:
+    """Use one selected build tool for the fixture's producers and private-store collector."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
