@@ -1,15 +1,15 @@
 # RFC 181: `std.compression.brotli` — Brotli streams
 
-- **Status:** Planned
+- **Status:** Implemented
 - **Created:** 2026-12-18
 - **Author(s):** Danny Meijer (@dannymeijer)
 - **Related:**
     - RFC 061 (`std.compression`), whose codec set and conventions this RFC extends
     - RFC 125 (the Loaf registry), which supplies the backend as adopted Loaves
 - **Issue:** [#4618](https://github.com/encero-systems/incan/issues/4618)
-- **RFC PR:** —
+- **RFC PR:** [#4713](https://github.com/encero-systems/incan/pull/4713), [#4762](https://github.com/encero-systems/incan/pull/4762)
 - **Written against:** v0.6
-- **Shipped in:** —
+- **Shipped in:** v0.6
 
 ## Summary
 
@@ -100,7 +100,7 @@ The bytes produced at a given level are not part of the contract. Only their dec
 - input that continues after the stream ends, with `kind == "invalid_data"`;
 - input that ends before the stream does, with `kind == "truncated_input"`.
 
-A stream ends with the meta-block whose `ISLAST` bit is set (IETF RFC 7932, section 9.2). Input that runs out before that meta-block is complete is truncated. Input with a malformed field before that point is invalid, even if it is also short. The kind must follow from the decoder's state when the input runs out, not from the wording of a backend's error message.
+A stream ends with the meta-block whose `ISLAST` bit is set (IETF RFC 7932, section 9.2). Input that runs out before that meta-block is complete is truncated, and so is empty input. Input with a malformed field before that point is invalid, even if it is also short. The kind must follow from the decoder's state when the input runs out, not from the wording of a backend's error message.
 
 ### Streaming
 
@@ -154,6 +154,35 @@ The change is additive for programs that do not match on `Codec` exhaustively. A
 - **Stdlib / Runtime (the `incan_std_<component>` facets)**: the compression component gains the module, the `Codec` variant, the autodetection arms that decline Brotli, and one backend dependency.
 - **LSP / Tooling**: the release's declared registry supply gains the backend and its dependencies; completion picks the module up from the registry.
 - **Documentation**: the `std.compression` reference and how-to list the codec, its levels and its refusals.
+
+## Progress Checklist
+
+### Stdlib / Runtime
+
+- [x] `std.compression.brotli` with `compress`, `decompress`, `compress_stream` and `decompress_stream`, publishing `Codec`, `CompressionError` and `File`.
+- [x] `Codec.Brotli` with the value `"brotli"`, last in `Codec.all()`.
+- [x] Levels `0` through `11`, `None` selecting `11`, and `invalid_level` before any input is read.
+- [x] Decoding refusals follow the decoder's state: `truncated_input` for input that ends before the last meta-block, `invalid_data` for malformed fields and for bytes after the stream.
+- [x] Stream helpers with bounded buffers and `invalid_chunk_size` before either stream is touched.
+- [x] `decompress_auto` and `decompress_auto_stream` never select `Codec.Brotli`.
+
+### Typechecker / Symbol resolution
+
+- [x] The standard-library namespace registry lists `brotli` under `std.compression`.
+
+### Tooling
+
+- [x] The release's declared registry supply carries the backend and its dependencies.
+
+### Tests
+
+- [x] Round trips through both entry forms, level and chunk-size refusals, truncated, malformed and trailing input, autodetection refusal and `Codec.all()` order.
+- [x] Check and behavior cases for the module surface and codec names.
+
+### Docs
+
+- [x] The `std.compression` reference and how-to list the codec, its levels and its refusals.
+- [x] Release notes entry.
 
 ## Design Decisions
 
