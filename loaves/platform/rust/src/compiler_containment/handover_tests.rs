@@ -18,6 +18,8 @@ use super::{contained_compiler, contained_compiler_with_jobs, open_job_pool, own
 const PROBE_VARIABLE: &str = "INCAN_TEST_HANDOVER_PROBE";
 /// The fixture directory a waiting probe signals through.
 const SIGNAL_VARIABLE: &str = "INCAN_TEST_HANDOVER_SIGNALS";
+/// A granted file a reporting probe writes its report to as well, when it is set.
+const WRITTEN_VARIABLE: &str = "INCAN_TEST_HANDOVER_WRITTEN";
 /// The highest descriptor a probe asks about, well above where the test places one.
 const PROBED: RawFd = 1024;
 /// Where the test places a descriptor of its own before a start.
@@ -197,7 +199,8 @@ fn high_descriptor() -> io::Result<OwnedFd> {
 }
 
 /// Inside a probe child: name every open descriptor above 2 by asking for its flags, never by a `/dev/fd` path, count
-/// the tokens in the job pipe by its numbers and put them back, and in `wait` mode hold until the parent signals.
+/// the tokens in the job pipe by its numbers and put them back, write the job flags to the granted file named by
+/// `WRITTEN_VARIABLE` when there is one, and in `wait` mode hold until the parent signals.
 #[test]
 #[ignore = "started by the handover tests inside a contained process"]
 fn handover_probe() -> io::Result<()> {
@@ -214,6 +217,9 @@ fn handover_probe() -> io::Result<()> {
     println!();
     println!("open:{}", open.join(" "));
     println!("flags:{flags}");
+    if let Some(written) = std::env::var_os(WRITTEN_VARIABLE) {
+        fs::write(written, &flags)?;
+    }
     if let [read, write] = numbers(&flags)[..] {
         let mut tokens = [0u8; MOST_EXTRA_JOBS as usize];
         // SAFETY: both numbers are the ends of the job pipe this process created for itself at start, and the buffer
@@ -237,14 +243,20 @@ fn handover_probe() -> io::Result<()> {
     Ok(())
 }
 
+/// A contained compiler holds its job pipe and no other descriptor of its caller, every job returns to the pool, and a
+/// write grant that names a file, rather than a folder, lets it write that file.
 #[test]
 fn a_contained_compiler_keeps_exactly_its_job_pipe_and_returns_every_job() -> io::Result<()> {
     let pool = Pool::holding("only", 4)?;
     let flags_before = pool.flags();
     let _high = high_descriptor()?;
     let (mut command, read, execute) = probe("report", None)?;
+    let written = pool.directory.join("written");
+    fs::write(&written, "")?;
+    command.env(WRITTEN_VARIABLE, &written);
+    let write = vec![written.to_string_lossy().into_owned()];
     let (_, output, _, jobs, lost, _) =
-        contained_compiler_with_jobs(&mut command, read, vec![], vec![], execute, &pool.pipe, 8)?;
+        contained_compiler_with_jobs(&mut command, read, vec![], write, execute, &pool.pipe, 8)?;
     assert_eq!(lost, 0);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report = reported(&output.stdout);
@@ -254,6 +266,7 @@ fn a_contained_compiler_keeps_exactly_its_job_pipe_and_returns_every_job() -> io
     assert_eq!(report.open, named(&report.flags));
     assert!(report.open.iter().all(|fd| *fd > 2 && *fd != HIGH));
     assert_eq!((report.tokens, jobs), (4, 5));
+    assert_eq!(fs::read_to_string(&written)?, report.flags);
     assert_eq!(pool.count()?, 4);
     assert_eq!(pool.flags(), flags_before);
     // The caller's own value is back on its command.

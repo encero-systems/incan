@@ -79,26 +79,70 @@ fn host(group: &str, operation: &str, dimension: &str, kind: ScopeValueKind) -> 
 
 /// A comma inside a ceiling's path or environment key splits the term there, and the word after it is no capability
 /// path: the ceiling is refused, never narrowed to the folder or key before the comma. A term shaped as a capability
-/// path that the executable does not declare is still left out after a scope.
+/// path that the executable does not declare is still left out, after a scope or before one.
 #[test]
 fn a_ceiling_term_split_inside_its_scope_is_refused() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("incan-authority-comma-{}", std::process::id()));
     std::fs::create_dir_all(root.join("a"))?;
-    let mut catalog = GrantCatalog::default();
-    catalog.insert(host("fs", "read", "path", ScopeValueKind::PhysicalPath))?;
-    catalog.insert(host("env", "read", "key", ScopeValueKind::Text))?;
+    let catalog = host_catalog()?;
     let path = catalog.resolve_bound("host.fs.read:path=a,b", &root);
     let key = catalog.resolve_bound("host.env.read:key=A,B", &root);
     let undeclared = catalog.resolve_bound("host.fs.read:path=a,host.clock.read", &root);
     let dotted = catalog.resolve_bound("host.fs.read:path=a,b c.d", &root);
+    let before = catalog.resolve_bound("gpu.use,host.fs.read:path=a", &root);
     std::fs::remove_dir_all(&root)?;
     assert!(matches!(path, Err(GrantPolicyError::UnknownCapability(word)) if word == "b"));
     assert!(matches!(key, Err(GrantPolicyError::UnknownCapability(word)) if word == "B"));
     assert!(matches!(dotted, Err(GrantPolicyError::UnknownCapability(word)) if word == "b c.d"));
-    let undeclared = undeclared?;
-    assert_eq!(undeclared.len(), 1);
-    assert_eq!(undeclared[0].scope.len(), 1);
+    for resolved in [undeclared?, before?] {
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].scope.len(), 1);
+    }
     Ok(())
+}
+
+/// An undeclared term after a path is left out while the path with a comma and the term names nothing, since a path
+/// grant names an existing path; once that longer path exists the line reads two ways, and the ceiling is refused
+/// with both readings and the fix.
+#[test]
+fn a_ceiling_term_that_may_continue_an_existing_path_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("incan-authority-comma-path-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("a"))?;
+    let catalog = host_catalog()?;
+    let value = format!("host.fs.read:path={},b.c", root.join("a").display());
+    let folder = incan_loaf_names::physical(&root.join("a"))?;
+    let single = catalog.resolve_bound(&value, &root);
+    std::fs::create_dir_all(root.join("a,b.c"))?;
+    let double = catalog.resolve_bound(&value, &root);
+    std::fs::remove_dir_all(&root)?;
+    let single = single?;
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].scope[0].matcher, ScopeMatch::PathWithin(folder));
+    let error = double
+        .err()
+        .ok_or("a term that may continue an existing path was left out")?;
+    assert_eq!(
+        error,
+        GrantPolicyError::CommaInPath {
+            capability: "b.c".to_owned(),
+            scoped: "host.fs.read".to_owned()
+        }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("grant the folder above it or rename the path"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// A catalog of the host's file and environment reads, which ceiling tests resolve against.
+fn host_catalog() -> Result<GrantCatalog, GrantPolicyError> {
+    let mut catalog = GrantCatalog::default();
+    catalog.insert(host("fs", "read", "path", ScopeValueKind::PhysicalPath))?;
+    catalog.insert(host("env", "read", "key", ScopeValueKind::Text))?;
+    Ok(catalog)
 }
 
 /// Reject unknown, contradictory, ill-typed and ambiguous requests before returning a grant set.

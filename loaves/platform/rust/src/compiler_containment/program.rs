@@ -33,8 +33,8 @@ pub struct ProgramContainment {
 /// The selected executable is supplied separately from the grant, and the initial start is allowed whatever the
 /// process grants name: a spawn grant never has to name the launched executable. Callers must supply the already
 /// filtered environment and exclude network grants that the host cannot enforce. A launch whose spawn grant names an
-/// executable inside one of its write grants, or that loads a startup file from inside one, is refused before anything
-/// starts. The returned child is retained by the existing Oven launch owner.
+/// executable inside one of its write grants, under its own path or as a hard link, or that loads a startup file from
+/// inside one, is refused before anything starts. The returned child is retained by the existing Oven launch owner.
 pub fn contained_program(
     command: &mut Command,
     program: String,
@@ -109,21 +109,26 @@ pub fn refuse_writable_executable_grants(write: Vec<String>, execute: Vec<String
     refuse_writable_executables(&canonical_paths(execute)?, &canonical_paths(write)?)
 }
 
-/// Refuse a launch whose spawn grant names an executable inside one of its write grants: the program could replace
-/// that file and then start whatever it wrote as the granted executable. Both lists are canonical physical paths. The
-/// launched executable is not in `execute` here, because no grant names it.
+/// Refuse a launch whose spawn grant names an executable inside one of its write grants, under its own path or another
+/// name: the program could change that file and then start whatever it wrote as the granted executable. Both lists are
+/// canonical physical paths. The launched executable is not in `execute` here, because no grant names it.
 fn refuse_writable_executables(execute: &[PathBuf], write: &[PathBuf]) -> io::Result<()> {
     for executable in execute {
-        if let Some(writable) = write.iter().find(|path| executable.starts_with(path)) {
+        if let Some((writable, name)) = writable_name(executable, write)? {
+            let other = if name == *executable {
+                String::new()
+            } else {
+                format!(" as {}", name.display())
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "the launch grants host.process.spawn for {} and host.fs.write for {}, which contains it: \
+                    "the launch grants host.process.spawn for {} and host.fs.write for {}, which contains it{other}: \
                      anything the program writes there could then be run as that executable. Grant an executable \
                      the program cannot write, or narrow the write grant so that it leaves {} out",
                     executable.display(),
                     writable.display(),
-                    executable.display(),
+                    name.display(),
                 ),
             ));
         }
@@ -131,13 +136,100 @@ fn refuse_writable_executables(execute: &[PathBuf], write: &[PathBuf]) -> io::Re
     Ok(())
 }
 
+/// The write grant that contains `executable` and the name it holds it by: the executable's own path, or on Unix a hard
+/// link to the same file that the grant is or holds.
+fn writable_name<'a>(executable: &Path, write: &'a [PathBuf]) -> io::Result<Option<(&'a Path, PathBuf)>> {
+    if let Some(writable) = write.iter().find(|path| executable.starts_with(path)) {
+        return Ok(Some((writable, executable.to_path_buf())));
+    }
+    #[cfg(unix)]
+    {
+        hard_link::writable_link(executable, write)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(None)
+    }
+}
+
+/// The other names a Unix file can have, which a path comparison cannot see.
+#[cfg(unix)]
+mod hard_link {
+    use std::ffi::CString;
+    use std::fs::{self, Metadata};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    /// The write grant that holds another name of `executable`, and that name. Only a file with more than one name that
+    /// this user may write is looked for, since a write through another name is refused for any other file; each grant
+    /// is then walked on the file's own device, where its other names lie, one entry at a time.
+    pub(super) fn writable_link<'a>(
+        executable: &Path,
+        write: &'a [PathBuf],
+    ) -> io::Result<Option<(&'a Path, PathBuf)>> {
+        let file = fs::metadata(executable)?;
+        if file.nlink() < 2 || !writable_by_user(executable)? {
+            return Ok(None);
+        }
+        for writable in write {
+            if let Some(name) = name_within(&file, writable)? {
+                return Ok(Some((writable, name)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether this process's user may write the file at `path`, as the kernel would decide an open for writing.
+    fn writable_by_user(path: &Path) -> io::Result<bool> {
+        let spelled = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: access only reads the live NUL-terminated path.
+        Ok(unsafe { libc::access(spelled.as_ptr(), libc::W_OK) } == 0)
+    }
+
+    /// The first entry at or below `grant` that is the file `file` describes, without following a link. A folder on
+    /// another device cannot hold one of its names and is not entered. An entry removed during the walk holds no name,
+    /// and a folder this user cannot list is passed over, as a contained program could not list it either.
+    fn name_within(file: &Metadata, grant: &Path) -> io::Result<Option<PathBuf>> {
+        let mut pending = vec![grant.to_path_buf()];
+        while let Some(place) = pending.pop() {
+            let found = match fs::symlink_metadata(&place) {
+                Ok(found) => found,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if found.dev() != file.dev() {
+                continue;
+            }
+            if found.ino() == file.ino() {
+                return Ok(Some(place));
+            }
+            if !found.is_dir() {
+                continue;
+            }
+            match fs::read_dir(&place) {
+                Ok(entries) => {
+                    for entry in entries {
+                        pending.push(entry?.path());
+                    }
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+}
+
 /// The most links one startup path may pass through before the launch is refused.
 const STARTUP_LINK_LIMIT: usize = 40;
 
 /// Refuse a launch that loads a file to start from inside one of its write grants: the program could change that file,
 /// and the next program that loads it, one this program starts or a later launch, would run what it wrote. `startup`
-/// is each file as recorded and `write` the canonical physical grants. A recorded path that is relative, passes
-/// through an entry that cannot be read, or through more than [`STARTUP_LINK_LIMIT`] links is refused too.
+/// is each file as recorded and `write` the canonical physical grants. A write grant that holds the resolved file under
+/// another name, a hard link, refuses the launch as well. A recorded path that is relative, passes through an entry
+/// that cannot be read, or through more than [`STARTUP_LINK_LIMIT`] links is refused too.
 fn refuse_writable_startup(startup: &[String], write: &[PathBuf]) -> io::Result<()> {
     for file in startup {
         let refused = |reason: String| {
@@ -146,7 +238,8 @@ fn refuse_writable_startup(startup: &[String], write: &[PathBuf]) -> io::Result<
                 format!("the launch loads {file} to start, and {reason}"),
             )
         };
-        for place in startup_locations(Path::new(file)).map_err(refused)? {
+        let places = startup_locations(Path::new(file)).map_err(refused)?;
+        for place in &places {
             if let Some(writable) = write.iter().find(|path| place.starts_with(path)) {
                 return Err(refused(format!(
                     "reaches it through {}, which its grant of host.fs.write for {} contains: the program could \
@@ -157,6 +250,19 @@ fn refuse_writable_startup(startup: &[String], write: &[PathBuf]) -> io::Result<
                     place.display(),
                 )));
             }
+        }
+        #[cfg(unix)]
+        if let Some(resolved) = places.last()
+            && let Some((writable, name)) = hard_link::writable_link(resolved, write)?
+        {
+            return Err(refused(format!(
+                "{} is another name for that file, which its grant of host.fs.write for {} contains: the program \
+                 could change the file through it, and the next program that loads it would run what the program \
+                 wrote there. Narrow the write grant so that it leaves {} out",
+                name.display(),
+                writable.display(),
+                name.display(),
+            )));
         }
     }
     Ok(())

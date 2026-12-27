@@ -14,6 +14,7 @@ from pub::incan_platform.toolchain_location import (
     TOOLCHAINS, active_generation, executable_generation, generation_name, selected_generation,
 )
 from pub::incan_platform.ipc import folder_identity, made_folder_identity, own_folder_identity
+from pub::incan_platform.path_components import path_below
 from pub::incan_platform.store import FORMAT_GENERATION
 from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
@@ -301,7 +302,7 @@ pub def bakery_location() -> Result[BakeryLocation, str]:
     if PROVISIONED.path != location.path.0:
         # A bakery in the home creates the home as a home first, so it carries the home's mark.
         if let Ok(selected) = selected_home():
-            if location.resolved().0.startswith(selected.0 + "/"):
+            if path_below(location.resolved().0, selected.0):
                 _ = written_home()?
         # The bakery is this user's own from its creation, also when every process of the machine is elevated.
         OWNED_BAKERY.make(location.spelled(), "bakery")?

@@ -15,7 +15,7 @@ pub def test_an_executable_in_a_home_names_that_home_and_a_lookalike_folder_name
     """
     An executable reached through a home's selector, or at its generation's own path, names that home, and so does the
     same layout copied elsewhere. A folder with the same files but no selector link, or a selector into a folder that
-    is not a reserved generation, is not a home.
+    is not a reserved generation, is not a home. Creating the Bakery also marks a new home.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -32,6 +32,7 @@ pub def test_an_executable_in_a_home_names_that_home_and_a_lookalike_folder_name
     unreserved = installed_layout(root.joinpath("unreserved"), "generation-abc123")?
     assert installed_home(unreserved.joinpath("bin/incan"))? is None, "a selector into an unreserved folder"
     assert installed_home(root.joinpath("missing/bin/incan"))? is None, "a missing executable named a home"
+    verify_bakery_first_home(root.joinpath("bakery-first-home"))?
     return Ok(None)
 
 
@@ -61,6 +62,19 @@ pub def test_a_copied_home_run_with_no_environment_writes_nothing_outside_itself
     written = len(io_result(user.iterdir())?)
     assert written == 0, f"the copied home wrote {written} entries into the user's folder"
     assert copy.joinpath("bakery").is_dir(), "the copied home did not use its own Bakery"
+    return Ok(None)
+
+
+def verify_bakery_first_home(home: Path) -> Result[None, str]:
+    """A command that first creates the Bakery marks its new home before any later status inspection."""
+    assert not home.exists(), "the Bakery-first home already exists"
+    mut command = Command.new(installed_oven()?.0)
+    command.args(["bakery", "status"]).current_dir(home.parent().0)
+    command.env("INCAN_HOME", home.0).env_remove("INCAN_BAKERY")
+    result = command.output().map_err((error) => str(error))?
+    assert home.joinpath("bakery").is_dir(), f"Bakery creation failed: {result.status}"
+    assert home.joinpath("HOME").is_file(), f"Bakery creation left its home unmarked: {result.status}"
+    assert io_result(home.joinpath("HOME").read_text("utf-8", "strict"))? == "incan.home/1\n"
     return Ok(None)
 
 

@@ -127,6 +127,10 @@ pub def test_a_windows_place_below_a_root_matches_either_spelling_and_returns_sl
        and a step out are not below.
     """
     windows = "\\"
+    # A default Bakery lies below its home with the native Windows spelling, on every test host.
+    home = "C:\\Users\\me\\.incan"
+    assert place_below_spelled(home + "\\bakery", home, windows) == Some("bakery")
+    assert place_below_spelled(home + "-other\\bakery", home, windows).is_none()
     assert place_below_spelled("C:\\Work\\Src\\a.incn", "\\\\?\\C:\\Work", windows) == Some("Src/a.incn")
     assert place_below_spelled("\\\\?\\C:\\Work\\Src\\a.incn", "C:\\Work", windows) == Some("Src/a.incn")
     assert place_below_spelled("c:/work/src\\a.incn", "C:\\Work\\", windows) == Some("src/a.incn")
