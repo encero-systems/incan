@@ -1,0 +1,163 @@
+"""Revisioned adoption records for crates.io packages and C Loaves derived from them."""
+
+from common import EventHeader
+
+
+pub enum RustKind(str):
+    """Whether an adopted Rust facet is a library or procedural macro."""
+
+    Lib = "lib"
+    ProcMacro = "proc-macro"
+
+
+pub enum FileOrigin(str):
+    """Whether a package document came from the source package or the registry."""
+
+    Package = "package"
+    Registry = "registry"
+
+
+pub enum DocumentRole(str):
+    """The purpose a package document serves in its published metadata."""
+
+    Readme = "readme"
+    License = "license"
+    LicenseNotice = "license-notice"
+    Changelog = "changelog"
+
+
+pub enum DocumentFormat(str):
+    """The text format used to render a package document."""
+
+    Markdown = "markdown"
+    Text = "text"
+    Restructuredtext = "restructuredtext"
+    Asciidoc = "asciidoc"
+
+
+pub model UpstreamPackage:
+    """The crates.io version adopted: `package` in the upstream's exact spelling."""
+
+    pub registry: str
+    pub package: str
+    pub version: str
+    pub checksum: str
+
+
+pub model RustFacet:
+    """The adopted Rust crate's name, kind, edition, entry point and declared inputs."""
+
+    pub name: str
+    pub kind: RustKind
+    pub edition: str
+    pub root: str
+    pub build_script: Option[bool]
+    pub inputs: list[str]
+
+
+pub model Dependency:
+    """One declaration under its extern name; `target` only when conditional."""
+
+    pub name: str
+    pub loaf: str
+    pub req: str
+    pub features: list[str]
+    pub default_features: bool
+    pub optional: bool
+    pub target: Option[str]
+
+
+pub model About:
+    """The upstream authorship, licensing, documentation and repository metadata."""
+
+    pub authors: list[str]
+    pub description: str
+    pub documentation: str
+    pub homepage: str
+    pub license: str
+    pub license_file: str
+    pub readme: str
+    pub repository: str
+    pub rust_version: str
+
+
+pub model FileOrigins:
+    """The origins of the package's license and readme documents."""
+
+    pub license: FileOrigin
+    pub readme: FileOrigin
+
+
+pub model Document:
+    """A package document with its role, path, digest, byte count, format and origin."""
+
+    pub role: DocumentRole
+    pub path: str
+    pub digest: str
+    pub bytes: int
+    pub format: DocumentFormat
+    pub origin: FileOrigin
+
+
+pub model Vcs:
+    """The source control commit and subtree associated with a package version."""
+
+    pub system: str
+    pub commit: str
+    pub path: str
+    pub dirty: Option[bool]
+
+
+pub model Taxonomy:
+    """The upstream keywords and categories used to classify a package."""
+
+    pub keywords: list[str]
+    pub categories: list[str]
+
+
+pub model Correction:
+    """What a revision after the first supersedes, and why."""
+
+    pub supersedes: int
+    pub reason: str
+
+
+pub model AdoptEvent:
+    """One revision of a crates.io package adopted as a Loaf with its source and metadata."""
+
+    pub header: EventHeader
+    pub revision: int
+    pub tool: Option[str]
+    pub correction: Option[Correction]
+    pub upstream: UpstreamPackage
+    pub rust_facet: RustFacet
+    pub features: Dict[str, list[str]]
+    pub deps: list[Dependency]
+    pub manifest: str
+    pub archive: str
+    pub about: Option[About]
+    pub files: Option[FileOrigins]
+    pub documents: list[Document]
+    pub vcs: Option[Vcs]
+    pub taxonomy: Option[Taxonomy]
+
+
+pub model DerivedFrom:
+    """The crate revision a Clove is derived from, and the subtree it takes."""
+
+    pub loaf: str
+    pub version: str
+    pub revision: int
+    pub cksum: str
+    pub subtree: str
+
+
+pub model CloveAdoptEvent:
+    """One C Loaf revision derived from an exact adopted crate revision and subtree."""
+
+    pub header: EventHeader
+    pub archive: str
+    pub manifest: str
+    pub revision: int
+    pub tool: str
+    pub derived_from: DerivedFrom

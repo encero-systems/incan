@@ -1,0 +1,60 @@
+"""One compiler-derived registry root and admitted binary dictionary, held by its consumer."""
+
+from rust::std::rc import Rc
+from std.primitives.crumb import Budget
+from std.primitives.crumb.description_dictionary import Dictionary, admit_dictionary, slot
+from std.primitives.crumb.descriptions import StoredDescription
+from std.primitives.crumb.identity import closed_selector
+from std.primitives.crumb.typed_schema import model_key
+from std.primitives.crumb.typed_value import descriptions
+from std.primitives.crumb.types import TypeNode
+from std.primitives.reflection import ShapeInfo
+from comic_schema import ComicSchema
+
+
+pub class RecordModel:
+    """Share immutable type work; record its allowance cost so every document still pays its own bound."""
+
+    pub node: TypeNode
+    pub key: bytes
+    pub path: str
+    pub schema: ComicSchema
+    pub dictionary: Rc[Dictionary]
+    pub root: StoredDescription
+    pub bytes_charged: int
+    pub elements_charged: int
+
+    @staticmethod
+    pub def create(shape: ShapeInfo, mut work: Budget) -> Result[Self, str]:
+        """Build the complete closed root once, within the caller's construction allowance."""
+        before = work.codec_allowance()
+        declarations = descriptions(shape, work).map_err((error) => error.message())?
+        schema = ComicSchema.create(declarations, work)?
+        key = model_key(shape, work).map_err((error) => error.message())?
+        node = schema.root(key, work)?
+        path = match node:
+            TypeNode.Nominal(_, path, _, _) => path
+            _ => return Err("registry roots must be declared models")
+        dictionary = admit_dictionary(declarations, schema.context.kinds, work).map_err((error) => error.message())?
+        index = slot(dictionary, key, work).map_err((error) => error.message())?
+        root = dictionary.entries[index]
+        after = work.codec_allowance()
+        return Ok(RecordModel(node=node, key=key, path=path, schema=schema,
+            dictionary=Rc.new(dictionary), root=root,
+            bytes_charged=before[0] - after[0], elements_charged=before[1] - after[1]))
+
+    pub def charge(self, mut work: Budget) -> Result[None, str]:
+        """Debit the cached type work to the document without building or admitting that type again."""
+        work.charge_bytes(self.bytes_charged).map_err((error) => error.message())?
+        work.charge_elements(self.elements_charged).map_err((error) => error.message())?
+        return Ok(None)
+
+    pub def check_root(self, node: TypeNode, mut work: Budget) -> Result[None, str]:
+        """Match an input root's complete selector and path against the held nominal binding."""
+        actual = closed_selector(node, work).map_err((error) => error.message())?
+        match node:
+            TypeNode.Nominal(kind, path, _, _) =>
+                if kind == self.root.kind and path == self.path and actual == self.key:
+                    return Ok(None)
+            _ => pass
+        return Err("wrong registry nominal identity")

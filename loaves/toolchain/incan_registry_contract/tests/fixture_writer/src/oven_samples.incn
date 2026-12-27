@@ -1,0 +1,58 @@
+"""Synthetic Oven handoffs generated through the same codec as the publisher's command."""
+
+from fixture_checks import check
+from pub::records import (
+    ClosureCompiler, ClosureDependency, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots, ClosureUnit,
+    OvenResolution, RecordCodec, ResolutionRoots, ResolutionUnit,
+)
+
+
+pub def sample_unit() -> ClosureUnit:
+    """Use distinct complete synthetic digests and nonempty lists to guard every unit field."""
+    return ClosureUnit(
+        entry=digest("a"), unit=digest("a"), payload_digest=digest("b"), loaf="crates-io/fixture",
+        version="1.0.0", registry=digest("c"), revision=2, checksum=digest("d"), domain="host",
+        kind="proc-macro", profile="debug", target="fixture-host", name="fixture", crate_hash="hash",
+        artifact="entries/fixture/artifacts/libfixture.dylib", refusal=None, features=["a", "b"],
+        dependencies=[ClosureDependency(entry=digest("e"))],
+    )
+
+
+pub def verify_oven(regenerate: bool) -> Result[None, str]:
+    """Generate and reconstruct all three roots, including absent and populated optional root collections."""
+    unit = sample_unit()
+    closure = ClosureResult(
+        profile="release", toolchain=ClosureCompiler(rustc="fixture-rustc", target="fixture-target", compiler="id"),
+        locks=[digest("f")], units=[unit],
+        externs=[ClosureExtern(unit=unit.unit, path=unit.artifact, payload_digest=unit.payload_digest)],
+        refused=[ClosureRefusal(loaf="crates-io/refused", version="1.0.0", reason="a | b")],
+        release_roots=Some([ClosureRoots(lock=digest("f"), entries=[unit.unit])]),
+    )
+    resolution = OvenResolution(
+        units=[ResolutionUnit(loaf=unit.loaf, version=unit.version, archive_digest=unit.checksum,
+            domain=unit.domain, features=unit.features, target_predicates=[])],
+        reused_roots=Some([ResolutionRoots(profile="debug", entries=[unit.unit])]),
+    )
+    check[ClosureUnit]("oven_unit", [unit], regenerate)?
+    check[ClosureResult]("oven_closure", [closure], regenerate)?
+    check[OvenResolution]("oven_resolution", [resolution], regenerate)?
+    # The same roots also round trip with absent optional fields and no rows.
+    empty = OvenResolution(units=[], reused_roots=None)
+    empty_bytes = RecordCodec.comic([empty])?
+    decoded = RecordCodec.one[OvenResolution](empty_bytes)?
+    assert len(decoded.units) == 0 and decoded.reused_roots.is_none()
+    mut absent = closure.clone()
+    absent.release_roots = None
+    assert RecordCodec.one[ClosureResult](RecordCodec.comic([absent])?)?.release_roots.is_none()
+    mut refused_unit = unit.clone()
+    refused_unit.refusal = Some("reason")
+    assert RecordCodec.one[ClosureUnit](RecordCodec.comic([refused_unit])?)?.refusal == Some("reason")
+    assert RecordCodec.one[ClosureResult](RecordCodec.comic[ClosureResult]([])?).is_err()
+    assert RecordCodec.one[ClosureUnit](RecordCodec.comic([unit, unit])?).is_err()
+    assert RecordCodec.one[OvenResolution](RecordCodec.comic([resolution, resolution])?).is_err()
+    return Ok(None)
+
+
+def digest(hex: str) -> str:
+    """A complete algorithm-prefixed synthetic digest, never an identity computed from these documents."""
+    return "sha256:" + "".join(list.repeat(hex, 64))

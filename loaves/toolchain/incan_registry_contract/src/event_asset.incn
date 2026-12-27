@@ -1,0 +1,33 @@
+"""Compiled assets admitted for a package version, with their build bindings and provenance."""
+
+from common import AttestedRun, Binding, EventHeader, Location
+
+
+pub enum Builder:
+    """The unit producer, carrying an attested run when its origin requires one."""
+
+    Publisher(AttestedRun)
+    Registry(Option[AttestedRun])
+    Local
+
+
+pub model AssetRecord:
+    """A compiled unit with its source archive, payload, provenance and storage locator."""
+
+    pub archive: str
+    pub unit_identity: str
+    pub entry: str
+    pub payload: str
+    pub builder: Builder
+    pub attestation: str
+    pub location: Location
+    pub toolchain: Option[str]
+    pub revision: Option[int]
+
+
+pub model AssetEvent:
+    """The asset admitted for one build binding of the header's package version."""
+
+    pub header: EventHeader
+    pub binding: Binding
+    pub asset: AssetRecord

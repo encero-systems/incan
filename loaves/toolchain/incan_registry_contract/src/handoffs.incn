@@ -1,0 +1,107 @@
+"""Workflow handoff records hosted here until the registry tool can encode models under its own scoped name.
+
+The tool writes and reads these records; they are not registry publications. They move into the tool, together with
+`pins`, when its toolchain can support that ownership."""
+
+from common import Binding
+from event_fact import Evidence, Fact
+from event_asset import AssetRecord
+from graph import ResolutionGraph
+
+
+pub model ProposalProject:
+    """The package name and version whose build fact is proposed."""
+
+    pub name: str
+    pub version: str
+
+
+pub model ProposalSource:
+    """The source registry and checksum bound to a harvest proposal."""
+
+    pub registry: str
+    pub checksum: str
+
+
+pub model HarvestProposal:
+    """`<name>-<version>-<profile>/proposal.comic`, beside the `out/` files the fact names."""
+
+    pub project: ProposalProject
+    pub source: ProposalSource
+    pub fact: Fact
+    pub evidence: Evidence
+    pub graph: Option[ResolutionGraph]
+    pub notes: str
+
+
+pub model Refusal:
+    """The package version and reason a bake could not produce a usable unit."""
+
+    pub package: str
+    pub version: str
+    pub reason: str
+
+
+pub model BakeRefusals:
+    """The complete refusal list passed between bake workflow jobs."""
+
+    pub refusals: list[Refusal]
+
+
+pub model PackedUnit:
+    """One unit `pack-units` stages for `push-units`."""
+
+    pub scope: str
+    pub name: str
+    pub version: str
+    pub unit: str
+    pub entry: str
+    pub payload: str
+    pub binding: Binding
+    pub archive: str
+
+
+pub model PackedUnits:
+    """The staged units a workflow passes from packing to publication."""
+
+    pub units: list[PackedUnit]
+
+
+pub model AssetProposal:
+    """`<archive hex>.comic`, from `push-units` to `admit-assets`, beside the run's Sigstore bundle."""
+
+    pub scope: str
+    pub name: str
+    pub version: str
+    pub binding: Binding
+    pub asset: AssetRecord
+
+
+pub model NativeTrace:
+    """One compiler or archiver invocation the wrapper recorded for `record-fact`."""
+
+    pub reason: str
+    pub executable: str
+    pub directory: str
+    pub arguments: list[str]
+    pub manifest_dir: str
+    pub out_dir: str
+    pub target: str
+    pub reads: list[str]
+    pub read_set: bool
+
+
+pub enum YankAction(str):
+    """Whether a publisher requests withdrawal or restoration of a version."""
+
+    Yank = "yank"
+    Unyank = "unyank"
+
+
+pub model YankRequest:
+    """What a publisher asks of one of its versions; the subject of its Sigstore attestation."""
+
+    pub action: YankAction
+    pub package: str
+    pub version: str
+    pub reason: str

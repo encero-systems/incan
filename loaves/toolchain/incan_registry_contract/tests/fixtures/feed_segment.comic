@@ -1,0 +1,69 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_10df8e636b5400.Advisory = Record {
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    reason: string
+    subject: n_0bfb15de872000.Subject
+    action: n_b549e3449d1600.AdvisoryAction
+    sequence: i64
+}
+
+n_184ca9251ebf00.FeedSegment = Record {
+    envelopes: list<n_e8c7eaf15f5600.Envelope>
+    registry: string
+    first_sequence: i64
+    previous_head: string
+}
+
+n_3690d1421bb100.Delegation = Record {
+    signature: string
+    key: string
+    key_kind: n_de36a1505a6d00.KeyKind
+    sequence: i64
+}
+
+n_3ee18c361ed400.EventKind = Enum { Adopt, Fact, Yank, Unyank, Asset, Publish, TrustedPublisher, Attest }
+
+n_56f7c82c654f00.KeyRevocation = Record { signature: string, key: string, reason: string, sequence: i64 }
+
+n_939ee7cae26c00.Revocation = Record {
+    kind: n_9640d311b74b00.RevocationKind
+    signature: string
+    key: string
+    target: string
+    reason: string
+    sequence: i64
+}
+
+n_9640d311b74b00.RevocationKind = Enum { Publisher, Artifact }
+
+n_aa1bdd5d447b00.Statement = Record {
+    kind: n_3ee18c361ed400.EventKind
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    sequence: i64
+}
+
+n_b549e3449d1600.AdvisoryAction = Enum { Withdraw, Publish }
+
+n_de36a1505a6d00.KeyKind = Enum { Ed25519 }
+
+n_e8c7eaf15f5600.Envelope = Enum {
+    Statement(item_0: n_aa1bdd5d447b00.Statement)
+    RevokeKey(item_0: n_56f7c82c654f00.KeyRevocation)
+    Delegate(item_0: n_3690d1421bb100.Delegation)
+    Revoke(item_0: n_939ee7cae26c00.Revocation)
+    Advisory(item_0: n_10df8e636b5400.Advisory)
+}
+
+n_184ca9251ebf00.FeedSegment << (
+    envelopes=[Delegate(item_0=(signature="root", key="public", key_kind=Ed25519, sequence=1))],
+    registry="registry",
+    first_sequence=1,
+    previous_head="previous",
+)

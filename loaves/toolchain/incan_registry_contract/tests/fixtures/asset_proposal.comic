@@ -1,0 +1,75 @@
+n_34d67be8ef8b00.AttestedRun = Record { bundle: string, run: n_5819aaeb329300.WorkflowRun }
+
+n_5819aaeb329300.WorkflowRun = Record {
+    ref: string
+    issuer: string
+    identity: string
+    commit: string
+    workflow: string
+    repository: string
+}
+
+n_5bc67f6a795300.AssetRecord = Record {
+    toolchain: string? = None
+    archive: string
+    payload: string
+    revision: i64? = None
+    attestation: string
+    entry: string
+    builder: n_f93646300d3c00.Builder
+    location: n_9035cbd82ba400.Location
+    unit_identity: string
+}
+
+n_6706efd5642600.AssetProposal = Record {
+    version: string
+    scope: string
+    binding: n_d114c8a2433200.Binding
+    name: string
+    asset: n_5bc67f6a795300.AssetRecord
+}
+
+n_78257f06ffdd00.Profile = Enum { Debug, Release }
+
+n_9035cbd82ba400.Location = Record { tag: string, registry: string, repository: string }
+
+n_d114c8a2433200.Binding = Record {
+    toolchain: string
+    profile: n_78257f06ffdd00.Profile
+    target: string
+    features: list<string>
+}
+
+n_f93646300d3c00.Builder = Enum {
+    Registry(item_0: n_34d67be8ef8b00.AttestedRun? = None)
+    Publisher(item_0: n_34d67be8ef8b00.AttestedRun)
+    Local
+}
+
+n_6706efd5642600.AssetProposal << (
+    version="1.0.0",
+    scope="fixture",
+    binding=(toolchain="fixture", profile=Release, target="fixture", features=["fixture"]),
+    name="loaf",
+    asset=(
+        archive="fixture",
+        payload="fixture",
+        attestation="fixture",
+        entry="fixture",
+        builder=Publisher(
+            item_0=(
+                bundle="fixture",
+                run=(
+                    ref="fixture",
+                    issuer="fixture",
+                    identity="fixture",
+                    commit="fixture",
+                    workflow="fixture",
+                    repository="fixture",
+                ),
+            ),
+        ),
+        location=(tag="fixture", registry="fixture", repository="fixture"),
+        unit_identity="fixture",
+    ),
+)

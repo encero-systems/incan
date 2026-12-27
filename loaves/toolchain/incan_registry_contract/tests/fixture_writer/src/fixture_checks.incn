@@ -1,0 +1,101 @@
+"""One typed fixture check used for every root, with explicit deliberate regeneration."""
+
+from std.fs import Path
+from std.primitives.crumb import Budget
+from std.primitives.crumb.typed_value import encode_bytes
+from std.primitives.reflection import Reconstruct, ShapeInfo
+from pub::records import RecordCodec, RecordTypeReader, RecordWriter
+
+
+pub def check[T with Reconstruct](name: str, values: list[T], regenerate: bool) -> Result[None, str]:
+    """
+    1. Compare canonical publication bytes with the checked-in generated fixture.
+    2. Compare each restored typed value's canonical binary encoding with the original.
+    3. Refuse damaged nominal declarations, fields, variants and incomplete records.
+    """
+    # 1. Regeneration is a fixture-writer operation, never production logic.
+    writer = RecordWriter.create[T]()?
+    reader = RecordTypeReader.create([ShapeInfo.of[T]()])?
+    bytes = writer.comic[T](values).map_err((error) => name + ": " + error)?
+    path = Path("../fixtures").joinpath(name + ".comic")
+    if regenerate:
+        _ = path.write_bytes(bytes).map_err((error) => error.message())?
+    else:
+        expected = path.read_bytes().map_err((error) => error.message())?
+        assert expected == bytes, name + ": canonical fixture differs"
+    # 2. This tests complete typed state rather than a few selected fields.
+    assert RecordCodec.comic[T](values)? == bytes, name + ": one-shot bytes differ"
+    decoded = reader.read[T](bytes).map_err((error) => name + ": " + error)?
+    assert len(decoded) == len(values), name
+    for index in range(len(values)):
+        mut work = Budget.create(16777216, 1048576, 64).map_err((error) => error.message())?
+        a = encode_bytes[T](values[index], work).map_err((error) => error.message())?
+        b = encode_bytes[T](decoded[index], work).map_err((error) => error.message())?
+        assert a == b, name + ": typed value differs"
+    # 3. Mutate a single canonical root, independently of the fixture and of the other values.
+    single = RecordCodec.comic[T]([values[0]])?.decode("utf-8").map_err((error) => str(error))?
+    mut mutations = malformed(single)?
+    body = single.split(" << (")[1]
+    for declaration in ShapeInfo.of[T]().declarations:
+        for variant in declaration.variants:
+            variant_name = str(variant.name)
+            if variant_name in body:
+                damaged_body = body.replace(variant_name, "UnknownVariant")
+                mutations.append(single.split(" << (")[0] + " << (" + damaged_body)
+                break
+    for damaged in mutations:
+        assert damaged != single, name + ": ineffective refusal mutation"
+        match reader.read[T](damaged.encode("utf-8")):
+            Ok(_) => return Err(name + ": accepted a malformed publication")
+            Err(_) => pass
+    return Ok(None)
+
+
+pub def malformed(text: str) -> Result[list[str], str]:
+    """Find the first root member by balanced punctuation so even nested event headers can be mutated."""
+    groups = text.split(" << (")
+    if len(groups) != 2:
+        return Err("expected one canonical record root")
+    prefix = groups[0] + " << ("
+    root_path = groups[0].split("\n")[-1]
+    nominal_prefix = root_path.split(".")[0]
+    body = groups[1]
+    mut depth = 0
+    mut quoted = false
+    mut escaped = false
+    mut end = -1
+    for index in range(len(body)):
+        char = body[index]
+        if quoted:
+            if escaped:
+                escaped = false
+            elif char == "\\":
+                escaped = true
+            elif char == '"':
+                quoted = false
+        elif char == '"':
+            quoted = true
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                end = index
+                break
+            depth -= 1
+        elif char == "," and depth == 0:
+            end = index
+            break
+    if end < 0:
+        return Err("canonical root has no complete member")
+    field = body[:end].strip()
+    tail = body[end:]
+    name = field.split("=")[0].strip()
+    value = field[len(name) + 1:]
+    # The fourth mutation selects an undeclared variant at the same member's declared type.
+    return Ok([
+        text.replace(nominal_prefix, "n_00000000000000"),
+        prefix + " unknown=" + value + tail,
+        prefix + field + ", " + field + tail,
+        prefix + " " + name + "=UnknownVariant" + tail,
+        prefix + ")\n",
+    ])

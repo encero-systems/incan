@@ -1,10 +1,10 @@
 """Verify that installed registry declarations constrain both versions and feature supply."""
 
 from std.json import JsonValue
-from declared_supply import RegistryOffer, read_offer
-from registry_offers import index_offers
-from registry_request import RegistryRequest
-from semver_req import lower_bound, parse_requirement, version_text
+from pub::records.declared_supply import RegistryOffer, read_offer
+from pub::records.registry_offers import index_offers
+from pub::records.registry_request import RegistryRequest
+from pub::records.semver_req import lower_bound, parse_requirement, version_text
 
 
 pub def test_registry_offer_selection() -> Result[None, str]:

@@ -26,11 +26,11 @@ from oven_test_program import (
     PROJECT_RESERVATION_BYTES as OVEN_PROJECT_RESERVATION_BYTES,
     Invocation,
     host_memory,
-    loaf_tests,
     release_builder_bakery,
     run_all_failures,
     shared_memory,
 )
+from oven_test_sources import loaf_tests
 from release_git import command_text
 from release_memory import guarded_release_memory
 from release_relocation import audit_relocation, require_pristine_relocation_inputs

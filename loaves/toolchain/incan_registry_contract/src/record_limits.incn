@@ -1,0 +1,14 @@
+"""One operation's allowance covers descriptions, values and intermediate codec envelopes."""
+
+from std.primitives.crumb import Budget
+
+
+pub def budget() -> Result[Budget, str]:
+    """
+    Bound a complete document to 64 MiB charged bytes, 4,194,304 elements and depth 64.
+
+    The byte allowance matches the standard library's allowance for one operation. A document pays for its
+    held type's recorded construction cost as well as input admission, value traversal and intermediate cells.
+    Reusing a description or dictionary never shares mutable document allowances across a batch.
+    """
+    return Budget.create(67108864, 4194304, 64).map_err((error) => error.message())

@@ -3,7 +3,9 @@ Compare `workspaces/contracts/oven-tests.txt` with the Oven tests the committed 
 
 The release gate requires exactly the listed ids to pass, so an id the list names that no source defines fails every
 gate, and a test the list lacks is never required. A test is a top-level `def test_NAME` of a tracked
-`workspaces/oven/src/test_*.incn` or `loaves/*/*/tests/test_*.incn` source, spelled `FILE::NAME`. A test source a test
+`workspaces/oven/src/test_*.incn` or `loaves/*/*/tests/test_*.incn` source, spelled `FILE::NAME`. Nested
+`tests/*/tests/test_*.incn` sources run as consumer projects only when `tests/*/loaf.toml` exists. A listed id that
+the release runner cannot schedule is refused even when its source defines it. A test source a test
 writes at run time sits in a triple-quoted string literal, so lines inside such a literal define nothing.
 
 Scripts cannot reach the compiler's parser, so this reads only what it needs: the triple quotes that open and close a
@@ -14,6 +16,7 @@ it exits 1 and names each id that differs and the side that lacks it.
 from rust::std::env import args
 from rust::std::process import exit
 from std.fs import Path
+from oven_test_sources import listed_tests, loaf_tests
 from check_support import git, read, repository_from_working_directory, source_lines, write_stderr
 
 const LIST: str = "workspaces/contracts/oven-tests.txt"
@@ -46,23 +49,32 @@ def options() -> Result[Path, str]:
 
 
 pub def check(root: Path) -> Result[list[str], str]:
-    """Each differing id, as one line naming the side that lacks it, in id order."""
+    """Compare tracked definitions and listed ids with the sources the release runner actually schedules."""
     mut defined: set[str] = set()
-    for path in source_lines(git(root, ["ls-files", "--", "workspaces/oven/src/test_*.incn", "loaves/*/*/tests/test_*.incn"])?)?:
+    mut scheduled: set[str] = set()
+    sources = listed_tests(root.joinpath("workspaces/oven/src"))? + loaf_tests(root.joinpath("loaves"))?
+    scheduled_paths = set([source.0 for source in sources])
+    tracked = git(root, ["ls-files", "--", "workspaces/oven/src/test_*.incn", "loaves/*/*/tests/test_*.incn"])?
+    for path in source_lines(tracked)?:
         name = Path(path).name()
         for test in defined_tests(read(root.joinpath(path))?)?:
-            defined.add(f"{name}::{test}")
+            id = f"{name}::{test}"
+            defined.add(id)
+            if root.joinpath(path).0 in scheduled_paths:
+                scheduled.add(id)
     listed = set([line for line in source_lines(read(root.joinpath(LIST))?)? if line != ""])
-    return Ok(differences(defined, listed))
+    return Ok(differences(defined, listed, scheduled))
 
 
-pub def differences(defined: set[str], listed: set[str]) -> list[str]:
-    """Name each id that only one side has."""
+pub def differences(defined: set[str], listed: set[str], scheduled: set[str]) -> list[str]:
+    """Name unlisted definitions, absent definitions and listed definitions the runner cannot schedule."""
     mut findings: list[str] = []
     for id in sorted([test for test in defined if test not in listed]):
         findings.append(f"{LIST} lacks {id}, which a test source defines")
     for id in sorted([test for test in listed if test not in defined]):
         findings.append(f"{LIST} names {id}, which no test source defines")
+    for id in sorted([test for test in listed if test in defined and test not in scheduled]):
+        findings.append(f"{LIST} names {id}, which the release runner does not schedule")
     return findings
 
 

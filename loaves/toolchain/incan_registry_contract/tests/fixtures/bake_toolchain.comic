@@ -1,0 +1,3 @@
+n_8f635583b6ad00.BakeToolchain = Record { bundles: map<string, string>, commit: string }
+
+n_8f635583b6ad00.BakeToolchain << (bundles={"target": "digest"}, commit="commit")

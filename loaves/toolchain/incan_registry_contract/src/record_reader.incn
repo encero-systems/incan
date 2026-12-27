@@ -1,0 +1,155 @@
+"""Parse once against the caller's root choices, then reconstruct one exact declared model."""
+
+from std.primitives.crumb import Budget, CrumbError, TextContext, TextDocument, read_comic
+from rust::std::rc import Rc
+from std.primitives.crumb.cells import root as encode_root
+from std.primitives.crumb.typed_schema import model_key
+from std.primitives.crumb.typed_cells import TypedCellSource
+from std.primitives.crumb.types import TypeNode
+from std.primitives.reflection import Reconstruct, ShapeInfo
+from std.primitives.views import MappedFile
+from record_model import RecordModel
+from record_limits import budget
+
+
+class RecordModels:
+    """Share admitted roots and their combined text context across document lifetimes."""
+
+    pub models: list[Rc[RecordModel]]
+    pub context: TextContext
+    pub paths: list[str]
+    pub expected: str
+    pub bytes_charged: int
+    pub elements_charged: int
+
+
+pub class RecordTypeReader:
+    """Hold one bounded set of expected roots; every read admits a new document with a fresh allowance."""
+
+    types: Rc[RecordModels]
+
+    @staticmethod
+    pub def create(shapes: list[ShapeInfo]) -> Result[Self, str]:
+        """Describe the caller's roots once; hold this value for the consumer's batch lifetime."""
+        return RecordTypeReader.with_budget(shapes, budget()?)
+
+    @staticmethod
+    pub def with_budget(shapes: list[ShapeInfo], mut work: Budget) -> Result[Self, str]:
+        """Charge construction to the caller's allowance, independently of all later document allowances."""
+        before = work.codec_allowance()
+        mut models: list[Rc[RecordModel]] = []
+        mut names: list[str] = []
+        mut paths: list[str] = []
+        mut context = TextContext.core(work).map_err((error) => error.message())?
+        for shape in shapes:
+            binding = RecordModel.create(shape, work)?
+            for name in binding.schema.context.admitted_type_names:
+                if name not in context.admitted_type_shapes:
+                    names.append(name)
+                    context.admitted_type_shapes[name] = binding.schema.context.admitted_type_shapes[name]
+                    context.admitted_type_identities[name] = binding.schema.context.admitted_type_identities[name]
+            paths.append(binding.path)
+            models.append(Rc.new(binding))
+        context.admitted_type_names = names
+        after = work.codec_allowance()
+        return Ok(RecordTypeReader(types=Rc.new(RecordModels(models=models, context=context,
+            paths=paths, expected=" or ".join(paths),
+            bytes_charged=before[0] - after[0], elements_charged=before[1] - after[1]))))
+
+    pub def open(self, data: bytes) -> Result[RecordReader, str]:
+        """Parse one input against the held roots; no document or mutable allowance survives this read."""
+        return RecordReader.admit(data, self.types.clone())
+
+    pub def read[T with Reconstruct](self, data: bytes) -> Result[list[T], str]:
+        """Reconstruct all exact roots in one document, retaining only this reader's immutable type work."""
+        mut document = self.open(data)?
+        return document.read[T]()
+
+    pub def one[T with Reconstruct](self, data: bytes) -> Result[T, str]:
+        """Require exactly one declared root while reusing the held description and dictionary."""
+        rows = self.read[T](data)?
+        if len(rows) != 1:
+            return Err("expected exactly one registry record")
+        return Ok(rows[0])
+
+
+pub class RecordReader:
+    """Own one parsed document and allowance; share the held reader's immutable admitted types."""
+
+    work: Budget
+    types: Rc[RecordModels]
+    document: TextDocument
+
+    @staticmethod
+    pub def create(data: bytes, shapes: list[ShapeInfo]) -> Result[Self, str]:
+        """Preserve the one-shot entry point as a thin use of the reusable type reader."""
+        return RecordTypeReader.create(shapes)?.open(data)
+
+    @staticmethod
+    pub def admit(data: bytes, types: Rc[RecordModels]) -> Result[Self, str]:
+        """Keep construction and root checks inside the document owner; callers supply only held admitted types."""
+        mut work = budget()?
+        if len(data) > work.codec_allowance()[0]:
+            return Err("registry COMIC byte allowance exceeded before materialization")
+        work.charge_bytes(types.as_ref().bytes_charged).map_err((error) => error.message())?
+        work.charge_elements(types.as_ref().elements_charged).map_err((error) => error.message())?
+        document = read_comic(data, types.as_ref().context, work).map_err((error) => error.message())?
+        reader = RecordReader(work=work, types=types, document=document)
+        reader.check_roots()?
+        return Ok(reader)
+
+    def check_roots(self) -> Result[None, str]:
+        """Compare full compiler-derived paths before description validation can obscure a wrong-kind error."""
+        for root in self.document.values:
+            match root.storage_type:
+                TypeNode.Nominal(_, path, _, _) =>
+                    if path not in self.types.as_ref().paths:
+                        return Err("expected registry root " + self.types.as_ref().expected + "; found " + path)
+                _ => return Err("expected registry model root " + self.types.as_ref().expected + "; found non-model")
+        return Ok(None)
+
+    pub def single(self) -> Result[None, str]:
+        """An event file has one root; empty and multi-record documents are refused."""
+        if len(self.document.values) != 1:
+            return Err("expected exactly one event root")
+        return Ok(None)
+
+    pub def is_model[T with Reconstruct](mut self) -> Result[bool, str]:
+        """Select an admitted alternative by its exact nominal path, never by structural resemblance."""
+        key = model_key(ShapeInfo.of[T](), self.work).map_err((error) => error.message())?
+        for held in self.types.as_ref().models:
+            candidate = held.as_ref()
+            if candidate.key == key:
+                for root in self.document.values:
+                    match root.storage_type:
+                        TypeNode.Nominal(_, path, _, _) => return Ok(path == candidate.path)
+                        _ => return Ok(false)
+        return Ok(false)
+
+    pub def read[T with Reconstruct](mut self) -> Result[list[T], str]:
+        """Validate complete descriptions and selectors, then reconstruct through the standard typed boundary."""
+        key = model_key(ShapeInfo.of[T](), self.work).map_err((error) => error.message())?
+        for held in self.types.as_ref().models:
+            candidate = held.as_ref()
+            if candidate.key == key:
+                return self.reconstruct[T](candidate)
+        return Err("registry root was not admitted by the caller")
+
+    def reconstruct[T with Reconstruct](mut self, candidate: Borrowed[RecordModel]) -> Result[list[T], str]:
+        """Share the held dictionary; each bounded row backing is released after typed reconstruction."""
+        candidate.schema.check(self.document.descriptions, self.work)?
+        mut result: list[T] = []
+        for root in self.document.values:
+            candidate.check_root(root.storage_type, self.work)?
+            value = candidate.schema.value(root.value, root.storage_type, false, self.work)?
+            encoded = encode_root(candidate.root, value, candidate.dictionary.as_ref(), self.work)
+                .map_err((error) => error.message())?
+            mapping = MappedFile.owned(encoded)?
+            view = match mapping.view(0, mapping.len()):
+                Some(view) => view
+                None => return Err("invalid encoded row range")
+            mut source = TypedCellSource.create_root(candidate.root, view, 0,
+                candidate.dictionary.as_ref(), self.work)
+            result.append(T.__reconstruct__[CrumbError, TypedCellSource](source)
+                .map_err((error) => error.message())?)
+        return Ok(result)

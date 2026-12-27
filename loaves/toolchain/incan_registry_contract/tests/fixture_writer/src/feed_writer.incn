@@ -1,0 +1,28 @@
+"""Write generated feed fixtures through the exact shared production codec."""
+
+from std.fs import Path
+from pub::records import RecordCodec
+from pub::records.audit_feed import FeedHead, FeedSegment
+
+
+pub class FeedWriter:
+    """The fixture producer owns no alternate publication model or hand-authored COMIC schema."""
+
+    @staticmethod
+    pub def head(directory: Path, value: FeedHead) -> Result[bytes, str]:
+        """Write one complete head and return its canonical bytes."""
+        data = RecordCodec.comic([value])?
+        _ = directory.joinpath("audit/v2").mkdir(true, true).map_err((error) => error.message())?
+        _ = directory.joinpath("audit/v2/head.comic").write_bytes(data).map_err((error) => error.message())?
+        return Ok(data)
+
+    @staticmethod
+    pub def segment(directory: Path, number: int, value: FeedSegment) -> Result[bytes, str]:
+        """Write one bounded segment at the publisher's six-digit path."""
+        digits = str(number)
+        name = "".join(list.repeat("0", max([0, 6 - len(digits)]))) + digits + ".comic"
+        folder = directory.joinpath("audit/v2/segments")
+        _ = folder.mkdir(true, true).map_err((error) => error.message())?
+        data = RecordCodec.comic([value])?
+        _ = folder.joinpath(name).write_bytes(data).map_err((error) => error.message())?
+        return Ok(data)

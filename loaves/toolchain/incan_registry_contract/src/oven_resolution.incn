@@ -1,0 +1,26 @@
+"""Oven's source archive demands, `source-resolution.comic`, before a closure is compiled."""
+
+
+pub model ResolutionUnit:
+    """An issued archive demand, preserving lock order and sorted activated features."""
+
+    pub loaf: str
+    pub version: str
+    pub archive_digest: str
+    pub domain: str
+    pub features: list[str]
+    pub target_predicates: list[str]
+
+
+pub model ResolutionRoots:
+    """A profile-keyed set of previously compiled roots, preserving the reuse selector's unit order."""
+
+    pub profile: str
+    pub entries: list[str]
+
+
+pub model OvenResolution:
+    """Source demands and optional reused roots; profile rows are ordered by profile name."""
+
+    pub units: list[ResolutionUnit]
+    pub reused_roots: Option[list[ResolutionRoots]]

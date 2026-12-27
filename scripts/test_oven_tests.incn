@@ -13,6 +13,7 @@ from check_support import (
 )
 from check_test_support import write
 from oven_test_ids import file_lines
+from oven_test_sources import listed_tests
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
@@ -401,6 +402,11 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     root = temporary.path()
     fixture(root)?
     write(root, "workspaces/oven/src/test_own_workspace.incn", "")?
+    consumer = root.joinpath("loaves/group_b/loaf_a/tests/consumer")
+    write(consumer, "loaf.toml", "[project]\nname = \"consumer\"\n")?
+    write(consumer, "tests/test_consumer.incn", "")?
+    # A test-shaped directory without a project manifest is not a consumer project.
+    write(root, "loaves/group_b/loaf_a/tests/ignored/tests/test_unscheduled.incn", "")?
     evidence = root.joinpath("evidence")
     logs = evidence.joinpath("oven-tests")
     planned = invocations(root, evidence, logs, 2)?
@@ -410,6 +416,8 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     lowering = root.joinpath("loaves/compiler/lowering")
     loaf_a = root.joinpath("loaves/group_b/loaf_a")
     loaf_b = root.joinpath("loaves/group_a/loaf_b")
+    entries = [source.name() for source in listed_tests(loaf_a.joinpath("tests"))?]
+    assert entries == ["test_folder.incn", "test_one.incn", "test_two.incn"]
     assert [item.arguments for item in planned] == [
         ["test", "src/test_alpha.incn"],
         ["test", "src/test_beta.incn"],
@@ -418,11 +426,12 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         ["test", models.joinpath("tests/test_record_scope.incn").0, "--profile", "release"],
         ["test", lowering.joinpath("tests/test_three.incn").0, "--profile", "release"],
         ["test", loaf_b.joinpath("tests/test_one.incn").0, "--profile", "release"],
+        ["test", consumer.joinpath("tests/test_consumer.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_one.incn").0, "--profile", "release"],
         ["test", loaf_a.joinpath("tests/test_two.incn").0, "--profile", "release"],
     ]
     assert [item.directory for item in planned] == [
-        "", "", "", root.joinpath("workspaces/oven").0, models.0, lowering.0, loaf_b.0, loaf_a.0, loaf_a.0,
+        "", "", "", root.joinpath("workspaces/oven").0, models.0, lowering.0, loaf_b.0, consumer.0, loaf_a.0, loaf_a.0,
     ]
     assert oven_test_state_root(root, "").0 == root.joinpath(".agents/state/release-oven-tests").0
     assert oven_test_state_root(root, "/outside/oven-tests").0 == "/outside/oven-tests"
@@ -436,10 +445,13 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
         4 * GIB,
         4 * GIB,
         4 * GIB,
+        4 * GIB,
     ]
-    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false, false]
+    assert [item.alone for item in planned] == [false, false, true, false, false, false, false, false, false, false]
     workers = [oven_a.0, oven_b.0]
-    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], [], []]
+    assert [item.workers for item in planned] == [workers, workers, workers, [], [], [], [], [], [], []]
+    assert planned[7].loaf == consumer.0
+    assert planned[7].environment == loaf_test_environment({}, root, consumer)
     assert oven_a.joinpath("src/test_beta.incn").is_file()
     assert oven_b.joinpath("src/test_alpha.incn").is_file()
     assert oven_a.joinpath("tests/fixture.txt").is_file()

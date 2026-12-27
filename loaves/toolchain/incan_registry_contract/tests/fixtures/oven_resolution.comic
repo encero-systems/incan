@@ -1,0 +1,27 @@
+n_911c88cbb04d00.ResolutionUnit = Record {
+    features: list<string>
+    version: string
+    target_predicates: list<string>
+    loaf: string
+    archive_digest: string
+    domain: string
+}
+
+n_d9a527b0649a00.OvenResolution = Record {
+    reused_roots: list<n_f55c525bc9f400.ResolutionRoots>? = None
+    units: list<n_911c88cbb04d00.ResolutionUnit>
+}
+
+n_f55c525bc9f400.ResolutionRoots = Record { profile: string, entries: list<string> }
+
+n_d9a527b0649a00.OvenResolution << (
+    reused_roots=[(profile="debug", entries=["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])],
+    units=[(
+        features=["a", "b"],
+        version="1.0.0",
+        target_predicates=[],
+        loaf="crates-io/fixture",
+        archive_digest="sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        domain="host",
+    )],
+)

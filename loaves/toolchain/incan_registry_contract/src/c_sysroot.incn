@@ -1,0 +1,23 @@
+"""The target, source image and package inventory of a C sysroot archive."""
+
+
+pub model SysrootPackage:
+    """One installed package, as the image's package manager lists it."""
+
+    pub name: str
+    pub version: str
+    pub arch: str
+
+
+pub model CSysroot:
+    """A C sysroot archive's target, glibc, source image, OS description and installed packages."""
+
+    pub target: str
+    pub glibc: str
+    # The image digest, `sha256:<hex>`.
+    pub image: str
+    # The archive digest, `sha256:<hex>`.
+    pub archive: str
+    # The image's `/etc/os-release`, verbatim.
+    pub os: str
+    pub packages: list[SysrootPackage]

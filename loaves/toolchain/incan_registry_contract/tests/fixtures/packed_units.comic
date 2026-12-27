@@ -1,0 +1,34 @@
+n_02d74210c8e900.PackedUnit = Record {
+    archive: string
+    payload: string
+    unit: string
+    version: string
+    scope: string
+    binding: n_d114c8a2433200.Binding
+    name: string
+    entry: string
+}
+
+n_66d8ac453b6500.PackedUnits = Record { units: list<n_02d74210c8e900.PackedUnit> }
+
+n_78257f06ffdd00.Profile = Enum { Debug, Release }
+
+n_d114c8a2433200.Binding = Record {
+    toolchain: string
+    profile: n_78257f06ffdd00.Profile
+    target: string
+    features: list<string>
+}
+
+n_66d8ac453b6500.PackedUnits << (
+    units=[(
+        archive="archive",
+        payload="payload",
+        unit="unit",
+        version="1.0.0",
+        scope="fixture",
+        binding=(toolchain="fixture", profile=Release, target="fixture", features=["fixture"]),
+        name="loaf",
+        entry="entry",
+    )],
+)

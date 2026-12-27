@@ -1,0 +1,30 @@
+"""Version withdrawals and restorations, with optional attested publisher requests."""
+
+from common import AttestedRun, EventHeader
+
+
+pub model PublisherRequest:
+    """The stored request's digest, the run that attested it and GitHub's attestation page."""
+
+    pub request: str
+    pub publisher: AttestedRun
+    pub attestation: str
+
+
+pub model YankEvent:
+    """A version withdrawn from new resolutions."""
+
+    pub header: EventHeader
+    pub reason: str
+    pub request: Option[PublisherRequest]
+
+
+pub model UnyankEvent:
+    """
+    A yank undone. Its own model, not `YankEvent` again, because an event file's root is its kind's model: the bytes
+    themselves say which of the two an event is.
+    """
+
+    pub header: EventHeader
+    pub reason: str
+    pub request: Option[PublisherRequest]

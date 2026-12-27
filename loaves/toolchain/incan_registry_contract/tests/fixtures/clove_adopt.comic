@@ -1,0 +1,30 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_8d6904dab6ad00.CloveAdoptEvent = Record {
+    manifest: string
+    archive: string
+    header: n_d8a94c170c0000.EventHeader
+    revision: i64
+    derived_from: n_f255a7d49f4b00.DerivedFrom
+    tool: string
+}
+
+n_a3787830cca400.RecordedUnder = Enum { IncanPub, LoavesPub }
+
+n_d8a94c170c0000.EventHeader = Record {
+    actor: string
+    subject: n_0bfb15de872000.Subject
+    at: string
+    recorded_under: n_a3787830cca400.RecordedUnder
+}
+
+n_f255a7d49f4b00.DerivedFrom = Record { subtree: string, revision: i64, version: string, cksum: string, loaf: string }
+
+n_8d6904dab6ad00.CloveAdoptEvent << (
+    manifest="fixture",
+    archive="fixture",
+    header=(actor="fixture", subject=(version="fixture", scope="c", name="fixture"), at="fixture", recorded_under=IncanPub),
+    revision=1,
+    derived_from=(subtree="fixture", revision=1, version="fixture", cksum="fixture", loaf="fixture"),
+    tool="fixture",
+)

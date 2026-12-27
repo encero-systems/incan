@@ -1,0 +1,72 @@
+"""
+Shapes every registry record shares.
+
+Digests are `str` in the form `sha256:` and 64 lowercase hex digits unless a field says otherwise; key ids and
+signatures are lowercase hex with no prefix.
+"""
+
+
+pub enum Profile(str):
+    """The build profile selecting debug or release artifacts."""
+
+    Release = "release"
+    Debug = "debug"
+
+
+pub enum RecordedUnder(str):
+    """The registry name under which the event was recorded."""
+
+    IncanPub = "incan.pub"
+    LoavesPub = "loaves.pub"
+
+
+pub model Subject:
+    """What an event is about. A trusted-publisher event names only its scope; `name` and `version` are empty."""
+
+    pub scope: str
+    pub name: str
+    pub version: str
+
+
+pub model Binding:
+    """One build selection: the exact `rustc -vV` identity, the target triple, the profile and the sorted features."""
+
+    pub toolchain: str
+    pub target: str
+    pub profile: Profile
+    pub features: list[str]
+
+
+pub model Location:
+    """Where an archive is stored in an OCI registry."""
+
+    pub registry: str
+    pub repository: str
+    pub tag: str
+
+
+pub model WorkflowRun:
+    """A GitHub Actions run as its Sigstore certificate states it."""
+
+    pub identity: str
+    pub issuer: str
+    pub repository: str
+    pub workflow: str
+    pub ref: str
+    pub commit: str
+
+
+pub model AttestedRun:
+    """A verified run and the digest of its Sigstore bundle, stored under `content/`."""
+
+    pub run: WorkflowRun
+    pub bundle: str
+
+
+pub model EventHeader:
+    """What every event states: when, by whom, about what, and under which registry name."""
+
+    pub at: str
+    pub actor: str
+    pub subject: Subject
+    pub recorded_under: RecordedUnder

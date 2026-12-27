@@ -1,3 +1,32 @@
-"""Registry request semantics shared by Oven and toolchain preparation."""
+"""Published registry records, typed COMIC codecs and shared request semantics."""
 
 pub from registry_request import DEFAULT_FEATURE, RegistryRequest, requests_default_feature
+
+pub from registry_records import (
+    AdoptedProvenance, CloveProvenance, FactStatus, FactSummary, IndexDependency, IndexVersion, PackageIndex,
+    ROOT_FILE, RegistryRoot, RustIndexFacet, ToolchainRequirements, RecordCodec,
+)
+pub from events import Event
+pub from event_files import EventFile, EventReader
+pub from statement import FileStatement, StatementKind
+pub from asset_manifest import AssetManifest, ManifestAsset
+pub from policy import Policy, RegistryBuilder
+pub from catalog import Catalog, CatalogPage
+pub from graph import ResolutionGraph, GraphRoot
+
+# The registry tool's own records, never published. They are hosted here until the tool builds with a toolchain
+# that lets it encode models under its own scoped name; then they move into the tool.
+pub from handoffs import (
+    AssetProposal, BakeRefusals, HarvestProposal, NativeTrace, PackedUnits, YankRequest,
+)
+pub from pins import BakeToolchain, CToolchainRelease, LinuxImages
+pub from audit_feed import Envelope, FeedHead, FeedSegment, REASON_BYTES, SEGMENT_SIZE, SegmentSummary, Transition
+pub from c_sysroot import CSysroot, SysrootPackage
+pub from oven_unit import ClosureDependency, ClosureUnit
+pub from oven_closure import (
+    ClosureCompiler, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots,
+)
+pub from oven_resolution import OvenResolution, ResolutionRoots, ResolutionUnit
+
+pub from record_reader import RecordTypeReader
+pub from record_writer import RecordWriter

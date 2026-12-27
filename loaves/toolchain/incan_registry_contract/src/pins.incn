@@ -1,0 +1,34 @@
+"""Registry workflow pins hosted here until the registry tool can encode models under its own scoped name.
+
+These tool-owned selections identify Incan bundles, C compiler images and Linux sysroot images. They are not
+registry publications and move into the tool together with `handoffs`."""
+
+
+pub model BakeToolchain:
+    """The Incan bundle that bakes units: the commit it was built from, and each target's image digest."""
+
+    pub commit: str
+    pub bundles: Dict[str, str]
+
+
+pub model ImageRef:
+    """An OCI image locator pinned by its digest."""
+
+    pub repository: str
+    pub tag: str
+    pub digest: str
+
+
+pub model CToolchainRelease:
+    """The LLVM source selection and pinned compiler and sysroot images for C builds."""
+
+    pub llvm: str
+    pub llvm_source_sha256: str
+    pub clang: Dict[str, ImageRef]
+    pub sysroots: Dict[str, ImageRef]
+
+
+pub model LinuxImages:
+    """The image each Linux target's sysroot is taken from, by digest."""
+
+    pub images: Dict[str, str]

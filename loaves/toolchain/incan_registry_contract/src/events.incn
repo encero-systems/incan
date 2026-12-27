@@ -1,0 +1,49 @@
+"""
+The event log: `events/NNNNNN-<kind>-<slug>.comic`, one COMIC document per event whose root is its kind's own model,
+so each file describes only that model:
+
+| file kind | root model |
+|---|---|
+| `publish` | `PublishEvent` (scope `crates-io`) or `AuthoredPublishEvent` (an authored scope) |
+| `adopt` | `AdoptEvent` (scope `crates-io`) or `CloveAdoptEvent` (scope `c`) |
+| `fact`, `attest`, `asset` | `FactEvent`, `AttestEvent`, `AssetEvent` |
+| `yank`, `unyank` | `YankEvent`, `UnyankEvent` |
+| `advisory`, `trusted-publisher` | `AdvisoryEvent`, `TrustedPublisherEvent` |
+
+A reader takes the kind from the file name and reads the file as that kind's model; for `publish` and `adopt` the
+subject's scope must match the model read. A file whose root is any other model is refused, and the feed's
+`Statement.kind` must agree with the file name. `Event` is the union a program holds any event in; it is never a
+published root.
+
+The sequence is the file's number, contiguous from 1. An event's id is the SHA-256 of its file's canonical COMIC
+bytes, so the file holds no `id`; its signature is in the audit feed, so it holds no `signature` either.
+
+"""
+
+from event_publish import AuthoredPublishEvent, PublishEvent
+from event_adopt import AdoptEvent, CloveAdoptEvent
+from event_fact import FactEvent
+from event_attest import AttestEvent
+from event_asset import AssetEvent
+from event_yank import UnyankEvent, YankEvent
+from event_advisory import AdvisoryEvent
+from event_trusted_publisher import TrustedPublisherEvent
+
+
+pub enum Event:
+    """
+    One event. The file name's kind is `publish` for both publications and `adopt` for both adoptions; the subject's
+    scope says which (`crates-io`, `c`, or an authored scope).
+    """
+
+    Publish(PublishEvent)
+    AuthoredPublish(AuthoredPublishEvent)
+    Adopt(AdoptEvent)
+    CloveAdopt(CloveAdoptEvent)
+    Fact(FactEvent)
+    Attest(AttestEvent)
+    Asset(AssetEvent)
+    Yank(YankEvent)
+    Unyank(UnyankEvent)
+    Advisory(AdvisoryEvent)
+    TrustedPublisher(TrustedPublisherEvent)

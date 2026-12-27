@@ -1,6 +1,9 @@
 """Verify that the Oven test list check reads top-level tests only and names each side's missing ids."""
 
-from check_oven_test_list import defined_tests, differences
+from check_oven_test_list import check, defined_tests, differences
+from check_support import git, io_result
+from check_test_support import write
+from std.tempfile import TemporaryDirectory
 
 
 def test_a_test_source_written_in_a_string_defines_no_test() -> Result[None, str]:
@@ -29,9 +32,26 @@ def test_each_differing_id_names_the_side_that_lacks_it() -> Result[None, str]:
     """An unlisted test and a listed id no source defines are both named, and agreeing ids are not."""
     defined = set(["a.incn::test_new", "a.incn::test_kept"])
     listed = set(["a.incn::test_kept", "b.incn::test_gone"])
-    findings = differences(defined, listed)
+    findings = differences(defined, listed, defined)
     assert findings == [
         "workspaces/contracts/oven-tests.txt lacks a.incn::test_new, which a test source defines",
         "workspaces/contracts/oven-tests.txt names b.incn::test_gone, which no test source defines",
     ], f"{findings}"
+    # A tracked test without a consumer manifest is defined but the real discovery route cannot schedule it.
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    _ = git(root, ["init", "--quiet"])?
+    write(root, "workspaces/oven/src/test_unit.incn", "def test_unit() -> None:\n    pass\n")?
+    consumer = "loaves/group/records/tests/consumer/"
+    write(root, consumer + "tests/test_records.incn", "def test_records() -> None:\n    pass\n")?
+    ids = "test_records.incn::test_records\ntest_unit.incn::test_unit\n"
+    write(root, "workspaces/contracts/oven-tests.txt", ids)?
+    _ = git(root, ["add", "."])?
+    assert check(root)? == [
+        "workspaces/contracts/oven-tests.txt names test_records.incn::test_records, "
+        + "which the release runner does not schedule",
+    ]
+    write(root, consumer + "loaf.toml", "[project]\nname = \"consumer\"\n")?
+    _ = git(root, ["add", "."])?
+    assert check(root)? == []
     return Ok(None)

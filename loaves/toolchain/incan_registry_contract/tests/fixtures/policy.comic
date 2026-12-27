@@ -1,0 +1,19 @@
+n_4c54c7e5f70b00.RegistryBuilder = Record { ref: string, workflow: string, repository: string }
+
+n_57d4738ce43000.Policy = Record {
+    adoption_scopes: list<string>
+    registry_builder: n_4c54c7e5f70b00.RegistryBuilder
+    reserved_scopes: list<string>
+    release_age_floor_hours: i64
+    authored_scopes: list<string>
+    supported_toolchains: list<string>
+}
+
+n_57d4738ce43000.Policy << (
+    adoption_scopes=["fixture"],
+    registry_builder=(ref="fixture", workflow="fixture", repository="fixture"),
+    reserved_scopes=["fixture"],
+    release_age_floor_hours=1,
+    authored_scopes=["fixture"],
+    supported_toolchains=["fixture"],
+)

@@ -1,0 +1,46 @@
+"""Oven's closure result, `closure.comic`, containing verified products and build-fact refusals."""
+
+from oven_unit import ClosureUnit
+
+
+pub model ClosureCompiler:
+    """The installed compiler's Rust identity, target triple and Incan compiler identity."""
+
+    pub rustc: str
+    pub target: str
+    pub compiler: str
+
+
+pub model ClosureExtern:
+    """A unit-keyed artifact locator; payload_digest retains its `sha256:` prefix."""
+
+    pub unit: str
+    pub path: str
+    pub payload_digest: str
+
+
+pub model ClosureRefusal:
+    """One Loaf version's build-fact refusal, joining its sorted unique reasons with ` | `."""
+
+    pub loaf: str
+    pub version: str
+    pub reason: str
+
+
+pub model ClosureRoots:
+    """A lock-digest key and the sorted unit identities its release roots select."""
+
+    pub lock: str
+    pub entries: list[str]
+
+
+pub model ClosureResult:
+    """One complete result; units/externs are ordered by unit, optional root rows by lock digest."""
+
+    pub profile: str
+    pub toolchain: ClosureCompiler
+    pub locks: list[str]
+    pub units: list[ClosureUnit]
+    pub externs: list[ClosureExtern]
+    pub refused: list[ClosureRefusal]
+    pub release_roots: Option[list[ClosureRoots]]

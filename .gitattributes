@@ -6,3 +6,5 @@
 
 # COMIC text: highlight as Python until GitHub Linguist knows COMIC, without counting it as Python.
 *.comic linguist-language=Python -linguist-detectable
+
+/.claude/skills export-ignore

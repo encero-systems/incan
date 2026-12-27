@@ -1,0 +1,22 @@
+"""Workflow identities authorized to publish under an authored scope."""
+
+from common import EventHeader
+
+
+pub enum PublisherAction(str):
+    """Whether a workflow identity gains or loses publishing authority."""
+
+    Add = "add"
+    Remove = "remove"
+
+
+pub model TrustedPublisherEvent:
+    """A workflow identity added to or removed from the header's authored scope."""
+
+    pub header: EventHeader
+    pub action: PublisherAction
+    pub provider: str
+    pub issuer: str
+    pub repository: str
+    pub workflow: str
+    pub ref: str

@@ -1,0 +1,43 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_34d67be8ef8b00.AttestedRun = Record { bundle: string, run: n_5819aaeb329300.WorkflowRun }
+
+n_5819aaeb329300.WorkflowRun = Record {
+    ref: string
+    issuer: string
+    identity: string
+    commit: string
+    workflow: string
+    repository: string
+}
+
+n_72e59d75ca7500.PublisherRequest = Record {
+    request: string
+    publisher: n_34d67be8ef8b00.AttestedRun
+    attestation: string
+}
+
+n_a3787830cca400.RecordedUnder = Enum { IncanPub, LoavesPub }
+
+n_c378ee50fd6700.YankEvent = Record {
+    header: n_d8a94c170c0000.EventHeader
+    request: n_72e59d75ca7500.PublisherRequest? = None
+    reason: string
+}
+
+n_d8a94c170c0000.EventHeader = Record {
+    actor: string
+    subject: n_0bfb15de872000.Subject
+    at: string
+    recorded_under: n_a3787830cca400.RecordedUnder
+}
+
+n_c378ee50fd6700.YankEvent << (
+    header=(
+        actor="fixture",
+        subject=(version="fixture", scope="fixture", name="fixture"),
+        at="fixture",
+        recorded_under=IncanPub,
+    ),
+    reason="fixture",
+)

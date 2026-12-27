@@ -1,0 +1,9 @@
+"""Public registry root and sparse package document contract."""
+
+pub from registry_models import (
+    AdoptedProvenance, CloveProvenance, FactStatus, FactSummary, IndexDependency, IndexVersion, PackageIndex,
+    RegistryRoot, RustIndexFacet, ToolchainRequirements,
+)
+pub from record_codec import RecordCodec
+
+pub const ROOT_FILE: str = "keys/root"

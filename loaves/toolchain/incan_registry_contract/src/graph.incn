@@ -1,0 +1,21 @@
+"""Resolution roots and compilation domains, published under the digest of their canonical COMIC bytes."""
+
+
+pub model GraphRoot:
+    """One requested root, including its feature selection and optional target condition."""
+
+    pub name: str
+    pub loaf: str
+    pub req: str
+    pub features: list[str]
+    pub default_features: bool
+    pub optional: bool
+    pub target: Option[str]
+
+
+pub model ResolutionGraph:
+    """The host, target and requested roots from which a bound build fact was selected."""
+
+    pub host: str
+    pub target: str
+    pub roots: list[GraphRoot]

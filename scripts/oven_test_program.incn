@@ -8,7 +8,8 @@ the step; with it every planned invocation runs, so one run names every failure.
 invocation so a source can be excluded on its own:
 
 1. `OVEN test` for every `workspaces/oven/src/test_*.incn`, from `workspaces/oven`.
-2. `OVEN test --profile release` for every `loaves/*/*/tests/test_*.incn`, from its Loaf.
+2. `OVEN test --profile release` for every Loaf test, including `tests/*/tests/test_*.incn` consumer projects,
+   from the project that owns the test and its declared test environment.
 
 Each invocation writes its own log under `EVIDENCE/oven-tests/`. `oven-tests.log` joins them in the order above, so
 it does not depend on scheduling. The passing ids must equal those `oven_test_ids.incn` expects on this host: the ids
@@ -72,6 +73,7 @@ from check_support import (
 )
 from repository_workspace import oven_copy_workspace
 from oven_test_ids import expected_on_this_host, list_difference
+from oven_test_sources import listed_tests, loaf_tests
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
@@ -708,43 +710,6 @@ pub def log_name(position: int, source: Borrowed[Path]) -> str:
     while len(number) < 3:
         number = "0" + number
     return f"{number}-{source.stem()}.log"
-
-
-pub def listed_tests(directory: Path) -> Result[list[Path], str]:
-    """The `test_*.incn` entries of `directory` in byte order, as a shell glob lists them."""
-    if not directory.is_dir():
-        return Ok([])
-    mut found: list[Path] = []
-    for entry in io_result(directory.iterdir())?:
-        name = entry.name()
-        if name.startswith("test_") and name.endswith(".incn"):
-            found.append(entry)
-    return Ok(sorted_paths(found))
-
-
-pub def loaf_tests(loaves: Path) -> Result[list[Path], str]:
-    """Every `*/*/tests/test_*.incn` file under `loaves`, in byte order of the whole path."""
-    mut found: list[Path] = []
-    for group in visible_directories(loaves)?:
-        for loaf in visible_directories(group)?:
-            for source in listed_tests(loaf.joinpath("tests"))?:
-                if source.is_file():
-                    found.append(source)
-    return Ok(sorted_paths(found))
-
-
-def visible_directories(directory: Path) -> Result[list[Path], str]:
-    """The directories a shell `*` selects in `directory`: hidden names are skipped."""
-    mut found: list[Path] = []
-    for entry in io_result(directory.iterdir())?:
-        if entry.is_dir() and not entry.name().startswith("."):
-            found.append(entry)
-    return Ok(found)
-
-
-def sorted_paths(paths: list[Path]) -> list[Path]:
-    """Paths in byte order of their spelling."""
-    return [Path(spelling) for spelling in sorted([path.0 for path in paths])]
 
 
 pub def run_all(oven: str, planned: list[Invocation], jobs: int, memory: int) -> Result[bool, str]:
