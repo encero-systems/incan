@@ -9,6 +9,7 @@ n_10df8e636b5400.Advisory = Record {
     subject: n_0bfb15de872000.Subject
     action: n_b549e3449d1600.AdvisoryAction
     sequence: i64
+    withdraws: string? = None
 }
 
 n_184ca9251ebf00.FeedSegment = Record {
@@ -46,6 +47,7 @@ n_aa1bdd5d447b00.Statement = Record {
     key: string
     file: string
     event_id: string
+    subject: n_0bfb15de872000.Subject
     sequence: i64
 }
 
@@ -62,7 +64,45 @@ n_e8c7eaf15f5600.Envelope = Enum {
 }
 
 n_184ca9251ebf00.FeedSegment << (
-    envelopes=[Delegate(item_0=(signature="root", key="public", key_kind=Ed25519, sequence=1))],
+    envelopes=[
+        Delegate(("root", "public", Ed25519, 1)),
+        Statement(
+            (
+                TrustedPublisher,
+                "event",
+                "online",
+                "000001-trusted-publisher-fixture.comic",
+                "sha256:event",
+                ("", "fixture", ""),
+                2,
+            ),
+        ),
+        Advisory(
+            (
+                "published",
+                "online",
+                "000002-advisory-fixture-loaf-1.0.0.comic",
+                "sha256:published",
+                "finding",
+                ("1.0.0", "fixture", "loaf"),
+                Publish,
+                3,
+            ),
+        ),
+        Advisory(
+            (
+                "withdrawn",
+                "online",
+                "000003-advisory-fixture-loaf-1.0.0.comic",
+                "sha256:withdrawn",
+                "fixed",
+                ("1.0.0", "fixture", "loaf"),
+                Withdraw,
+                4,
+                "sha256:published",
+            ),
+        ),
+    ],
     registry="registry",
     first_sequence=1,
     previous_head="previous",

@@ -13,7 +13,15 @@ pub enum StatementKind(str):
 
 
 pub model FileStatement:
-    """A delegated signature binding the exact publication digest to its registry and feed position."""
+    """
+    A delegated signature binding the exact publication digest to its registry, its path and its feed position.
+
+    It is served beside its file as `<path>.statement`. Its signed preimage is UTF-8 lines, each ending in a line
+    break: `incan-registry-statement-v1`, `registry=`, `key=` (the signing key's id), `kind=` (`index`, `manifest` or
+    `policy`), `path=` (the file's path below the served base), `sequence=` and `payload-sha256=`. The record holds no
+    path: a reader verifies it with the path it fetched. `sequence` is the feed's length in envelopes when the file
+    was signed; a file whose bytes do not change keeps its statement.
+    """
 
     pub registry: str
     pub key: str

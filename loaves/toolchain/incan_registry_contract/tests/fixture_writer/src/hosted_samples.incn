@@ -11,8 +11,10 @@ from pub::records.handoffs import (
 )
 from pub::records.pins import BakeToolchain, CToolchainRelease, ImageRef, LinuxImages
 from pub::records.audit_feed import (
-    Checkpoint, Delegation, Envelope, FeedHead, FeedSegment, KeyKind, SegmentSummary, Transition,
+    Advisory, AdvisoryAction, Checkpoint, Delegation, Envelope, EventKind, FeedHead, FeedSegment, KeyKind,
+    SegmentSummary, Statement, Transition,
 )
+from pub::records.common import Subject
 
 
 pub def verify_hosted(regenerate: bool) -> Result[None, str]:
@@ -56,8 +58,19 @@ pub def verify_additional_publications(regenerate: bool) -> Result[None, str]:
         FeedHead(registry="registry", transition=Some(signed), checkpoint=checkpoint, segments=[summary]),
         FeedHead(registry="registry", transition=Some(unsigned), checkpoint=None, segments=[summary])]
     check[FeedHead]("feed_head", heads, regenerate)?
+    subject = Subject(scope="fixture", name="loaf", version="1.0.0")
+    # A publication carries no `withdraws`; a withdrawal names the advisory event it clears.
     segment = FeedSegment(registry="registry", first_sequence=1, previous_head="previous", envelopes=[
-        Envelope.Delegate(Delegation(sequence=1, key="public", key_kind=KeyKind.Ed25519, signature="root"))])
+        Envelope.Delegate(Delegation(sequence=1, key="public", key_kind=KeyKind.Ed25519, signature="root")),
+        Envelope.Statement(Statement(sequence=2, key="online", kind=EventKind.TrustedPublisher,
+            file="000001-trusted-publisher-fixture.comic", event_id="sha256:event",
+            subject=Subject(scope="fixture", name="", version=""), signature="event")),
+        Envelope.Advisory(Advisory(sequence=3, key="online", file="000002-advisory-fixture-loaf-1.0.0.comic",
+            event_id="sha256:published", subject=subject, action=AdvisoryAction.Publish, reason="finding",
+            signature="published")),
+        Envelope.Advisory(Advisory(sequence=4, key="online", file="000003-advisory-fixture-loaf-1.0.0.comic",
+            event_id="sha256:withdrawn", subject=subject, action=AdvisoryAction.Withdraw, reason="fixed",
+            signature="withdrawn", withdraws=Some("sha256:published")))])
     check[FeedSegment]("feed_segment", [segment], regenerate)?
     mut clove = sample_index_version()
     clove.name = "c/fixture"

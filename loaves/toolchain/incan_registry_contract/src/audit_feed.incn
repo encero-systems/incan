@@ -11,7 +11,8 @@ The accumulator commits to every envelope whole. After each envelope it is the S
 each ending in a line break: `incan-registry-log-v2`, `previous=` (the accumulator before it), `envelope=` and the
 variant's name in lower case with hyphens (`delegate`, `revoke-key`, `statement`, `advisory`, `revoke`), then one
 `<field>=<value>` line for every field of the variant's model in declaration order, the field's name with hyphens for
-underscores, a subject as its `scope`, `name` and `version` lines, an enum as its value. Every value is one line;
+underscores, a subject as its `scope`, `name` and `version` lines, an enum as its value, and an optional field only
+when it is present (so an advisory publication's lines do not name `withdraws`). Every value is one line;
 admission refuses a line break in any field. The checkpoint therefore commits to each envelope's kind, file, event id,
 subject and advisory or revocation fields, and to its signature, not only to what the signature covers. A reader
 builds these lines from the decoded segment; it never re-encodes an envelope.
@@ -22,16 +23,19 @@ began at v2, which has no transition, it is 64 zeroes. Signatures:
 - delegation and key revocation: the root (their preimages are unchanged from v1);
 - statement, advisory, revocation, transition and checkpoint: the delegated online key, in the sign job.
 
-A reader holding an observation (a length and an accumulator) fetches the head and checks its checkpoint. It then
-fetches only the segments past its observed length, checks each one's bytes against the head's digest, and checks
-the chain from its observed accumulator up to the checkpoint. A reader with no observation first verifies the
-transition when there is one, then walks every segment one at a time.
+A reader holding a v2 observation (the head, its signed checkpoint and the security envelopes) fetches the head and
+checks its checkpoint. It then fetches only the segments that reach past its observed length, never a sealed segment
+whose summary equals the observed one, checks each fetched segment's bytes against the head's digest, and checks the
+chain from the accumulator before that segment up to the checkpoint, including that the chain at the observed length
+is the observed head. A reader with no observation walks every segment one at a time. In both cases the transition is
+verified after the walk, under the key the walk shows active at v1's final length, and the checkpoint last.
 
 The transition, by what the reader holds:
-- a v1 observation: a head without a transition is refused, and so is a transition whose previous head and length do
-  not continue that observation;
 - a v2 observation: a head whose transition differs from the one observed, present or absent, is refused;
 - no observation: either is accepted, and a present transition is verified.
+
+A reader keeps no v1 observation. An older stored observation is treated as absent: the reader walks the whole feed
+again and its result replaces the older record.
 
 A reader refuses a head whose transition is unsigned or that has no checkpoint. An unsigned transition awaits signing.
 A segment alone tells a consumer what it must act on: an advisory,
@@ -73,13 +77,13 @@ pub model Checkpoint:
 pub model Transition:
     """
     The statement that this feed continues v1, naming v1's final checkpoint, signed by the delegated key that signed
-    that checkpoint. A home holding a v1 observation takes it as its new floor.
+    that checkpoint.
 
     `signature` may be absent while the transition awaits signing; a consumer refuses an unsigned transition.
 
     The delegated key signs it, not the root, because that adds no trust: a holder of the key could already sign
-    checkpoints. A home that has seen v1 already trusts the key. A fresh home first verifies the key's delegation
-    from the root in the v2 segments, then trusts the head.
+    checkpoints. A reader verifies it after walking the v2 segments, under the key their delegations show active at
+    v1's final length, then trusts the head.
 
     Its signed preimage is UTF-8 lines, each ending in a line break:
 
@@ -143,12 +147,19 @@ pub enum EventKind(str):
 
 pub model Statement:
     """
-    A delegated key's statement over one ordinary event (`incan-registry-statement-v1`, kind `event`, its payload the
-    event file's COMIC bytes, so `payload-sha256` is `event_id`'s digits).
+    A delegated key's statement over one ordinary event, its payload the event file's COMIC bytes.
 
     - `file` is the event's file name under `events/`, `<position, six digits>-<kind>-<scope>-<name>-<version>.comic`,
-      as the index names it; admission refuses one whose kind is not `kind`.
+      as the index names it; admission refuses one whose kind is not `kind`. The position is the event's place in
+      the log: the count of `Statement` and `Advisory` envelopes up to and including it, which differs from
+      `sequence` by the key envelopes before it.
     - `event_id` is the SHA-256 of that file's bytes, `sha256:` and 64 hex digits.
+    - `subject` is the event header's subject, so a reader learns which package each event changed from the feed
+      alone. An event that names only a scope (a trusted publisher) has an empty `name` and `version`.
+
+    Its signed preimage is UTF-8 lines, each ending in a line break: `incan-registry-statement-v1`, `registry=`,
+    `key=` (the signing key's id), `kind=event`, `sequence=`, `package=<scope>/<name>` (`<scope>/` for a scope-only
+    event), `version=`, and `payload-sha256=` (`event_id`'s digits). File statements keep their own preimage.
     """
 
     pub sequence: int
@@ -156,6 +167,7 @@ pub model Statement:
     pub kind: EventKind
     pub file: str
     pub event_id: str
+    pub subject: Subject
     pub signature: str
 
 
@@ -170,8 +182,12 @@ pub model Advisory:
     """
     A delegated key's advisory over one exact version. Its signed payload is the line preimage: the lines
     `incan-registry-advisory-v1`, `id=` (`event_id`'s digits), `package=` (`<scope>/<name>`), `version=`, `action=`
-    and `reason=`, each ending in a line break, so a consumer verifies it from the envelope alone. `file` and
-    `event_id` name the advisory's event file, which the site renders; nothing needs to fetch it.
+    and `reason=`, then for a withdrawal only `withdraws=` (`withdraws`' digits), each ending in a line break, so a
+    consumer verifies it from the envelope alone.
+
+    A publication and a withdrawal are each a log event of their own: `file` and `event_id` name this envelope's own
+    event file, which the site renders; nothing needs to fetch it. A withdrawal names the event id of the advisory it
+    withdraws in `withdraws`, and a reader clears that advisory by it; a publication has no `withdraws`.
     """
 
     pub sequence: int
@@ -182,6 +198,7 @@ pub model Advisory:
     pub action: AdvisoryAction
     pub reason: str
     pub signature: str
+    pub withdraws: Option[str] = None
 
 
 pub enum RevocationKind(str):

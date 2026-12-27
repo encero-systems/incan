@@ -34,10 +34,11 @@ def verify_feed_contract() -> Result[None, str]:
         Envelope.Delegate(Delegation(sequence=1, key="public", key_kind=KeyKind.Ed25519, signature="root")),
         Envelope.RevokeKey(KeyRevocation(sequence=2, key="online", reason="rotation", signature="root")),
         Envelope.Statement(Statement(sequence=3, key="online", kind=EventKind.Yank,
-            file="event.comic", event_id="id", signature="event")),
+            file="event.comic", event_id="id", subject=Subject(scope="scope", name="name", version="1.0.0"),
+            signature="event")),
         Envelope.Advisory(Advisory(sequence=4, key="online", file="advisory.comic", event_id="id",
             subject=Subject(scope="scope", name="name", version="1.0.0"), action=AdvisoryAction.Withdraw,
-            reason="fixed", signature="advisory")),
+            reason="fixed", signature="advisory", withdraws=Some("published"))),
         Envelope.Revoke(Revocation(sequence=5, key="online", kind=RevocationKind.Publisher, target="publisher",
             reason="removed", signature="revocation")),
     ]
