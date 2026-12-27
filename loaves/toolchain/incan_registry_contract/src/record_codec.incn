@@ -1,0 +1,24 @@
+"""One-shot compatibility calls over the reusable compiler-described registry codec."""
+
+from std.primitives.reflection import Reconstruct, ShapeInfo, Walk
+from record_reader import RecordTypeReader
+from record_writer import RecordWriter
+
+
+pub class RecordCodec:
+    """Return only exact declared models or canonical bytes, with fresh bounded document allowances."""
+
+    @staticmethod
+    pub def comic[T with Walk](values: list[T]) -> Result[bytes, str]:
+        """Print once; batch consumers hold a RecordWriter instead of rebuilding its type for every document."""
+        return RecordWriter.create[T]()?.comic[T](values)
+
+    @staticmethod
+    pub def read[T with Reconstruct](data: bytes) -> Result[list[T], str]:
+        """Read once; batch consumers hold a RecordTypeReader to reuse the complete expected closure."""
+        return RecordTypeReader.create([ShapeInfo.of[T]()])?.read[T](data)
+
+    @staticmethod
+    pub def one[T with Reconstruct](data: bytes) -> Result[T, str]:
+        """Require exactly one complete declared root for a file that cannot carry multiple records."""
+        return RecordTypeReader.create([ShapeInfo.of[T]()])?.one[T](data)

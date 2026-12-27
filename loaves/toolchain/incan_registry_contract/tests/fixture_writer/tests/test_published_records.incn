@@ -1,0 +1,92 @@
+"""Every published root kind has a generated canonical fixture and strict typed round trip."""
+
+from publications import verify_published, verify_real
+from event_checks import verify_event_files
+from pub::records import RecordCodec, RecordTypeReader, RecordWriter
+from std.primitives.crumb import Budget
+from std.primitives.reflection import ShapeInfo
+from pub::records import RegistryRoot
+from pub::records.audit_feed import (
+    Advisory, AdvisoryAction, Checkpoint, Delegation, Envelope, EventKind, FeedHead, FeedSegment, KeyKind,
+    KeyRevocation, Revocation, RevocationKind, SegmentSummary, Statement, Transition,
+)
+from pub::records.common import Subject
+from fixture_checks import malformed
+
+
+pub def test_every_published_kind_and_payload_variant() -> Result[None, str]:
+    """The shared codec handles all event tags, builder states, fact payloads and remaining published kinds."""
+    verify_event_files()?
+    verify_feed_contract()?
+    verify_held_codec_reuse()?
+    return verify_published(false)
+
+pub def test_real_canonical_publications() -> Result[None, str]:
+    """The actual root, five index versions and signed statement match generated fixtures."""
+    return verify_real(false)
+
+
+def verify_feed_contract() -> Result[None, str]:
+    """Require exact feed models, closed fields and variants, round trips and single-root document cardinality."""
+    transition = Transition(previous_feed="audit/v1.json", previous_head="prior", previous_length=5,
+        previous_timestamp=7, key="online", signature=Some("signature"))
+    envelopes = [
+        Envelope.Delegate(Delegation(sequence=1, key="public", key_kind=KeyKind.Ed25519, signature="root")),
+        Envelope.RevokeKey(KeyRevocation(sequence=2, key="online", reason="rotation", signature="root")),
+        Envelope.Statement(Statement(sequence=3, key="online", kind=EventKind.Yank,
+            file="event.comic", event_id="id", signature="event")),
+        Envelope.Advisory(Advisory(sequence=4, key="online", file="advisory.comic", event_id="id",
+            subject=Subject(scope="scope", name="name", version="1.0.0"), action=AdvisoryAction.Withdraw,
+            reason="fixed", signature="advisory")),
+        Envelope.Revoke(Revocation(sequence=5, key="online", kind=RevocationKind.Publisher, target="publisher",
+            reason="removed", signature="revocation")),
+    ]
+    segment = FeedSegment(registry="registry", first_sequence=1, previous_head="previous", envelopes=envelopes)
+    head = FeedHead(registry="registry", transition=Some(transition),
+        checkpoint=Some(Checkpoint(head="head", length=5, timestamp=8, key="online", signature="checkpoint")),
+        segments=[SegmentSummary(first_sequence=1, count=5, head="head", digest="digest")])
+    segment_bytes = RecordCodec.comic([segment])?
+    assert RecordCodec.comic([RecordCodec.one[FeedSegment](segment_bytes)?])? == segment_bytes
+    assert RecordCodec.comic([RecordCodec.one[FeedHead](RecordCodec.comic([head])?)?])? == RecordCodec.comic([head])?
+    assert RecordCodec.one[FeedHead](RecordCodec.comic[FeedHead]([])?).is_err()
+    assert RecordCodec.one[FeedHead](RecordCodec.comic[FeedHead]([head, head])?).is_err()
+    assert RecordCodec.one[FeedSegment](RecordCodec.comic[FeedSegment]([])?).is_err()
+    assert RecordCodec.one[FeedSegment](RecordCodec.comic[FeedSegment]([segment, segment])?).is_err()
+    head_text = RecordCodec.comic([head])?.decode("utf-8").map_err((error) => str(error))?
+    for text in malformed(head_text)?:
+        assert RecordCodec.one[FeedHead](text.encode("utf-8")).is_err()
+    segment_text = RecordCodec.comic([segment])?.decode("utf-8").map_err((error) => str(error))?
+    for text in malformed(segment_text)?:
+        assert RecordCodec.one[FeedSegment](text.encode("utf-8")).is_err()
+    return Ok(None)
+
+
+def verify_held_codec_reuse() -> Result[None, str]:
+    """A held reader and writer consume their construction allowance once, with fresh document bounds."""
+    mut construction = Budget.create(67108864, 4194304, 64).map_err((error) => error.message())?
+    before = construction.codec_allowance()
+    reader = RecordTypeReader.with_budget([ShapeInfo.of[RegistryRoot]()], construction)?
+    writer = RecordWriter.with_budget[RegistryRoot](construction)?
+    after = construction.codec_allowance()
+    assert after[0] < before[0] and after[1] < before[1], "type admission must consume an allowance"
+    # No second description can fit in the construction allowance; document work has its own bounds.
+    construction.charge_bytes(after[0]).map_err((error) => error.message())?
+    construction.charge_elements(after[1]).map_err((error) => error.message())?
+    assert RecordTypeReader.with_budget([ShapeInfo.of[RegistryRoot]()], construction).is_err()
+    assert RecordWriter.with_budget[RegistryRoot](construction).is_err()
+    for number in range(2000):
+        value = RegistryRoot(root="key-" + str(number), registry="registry-" + str(number))
+        data = writer.comic([value])?
+        restored = reader.one[RegistryRoot](data)?
+        assert restored.root == value.root and restored.registry == value.registry
+    assert construction.codec_allowance() == (0, 0), "reads must not rebuild using the construction allowance"
+    # Repeated documents cannot hide a corrupt description, wrong root or an invalid input.
+    assert reader.one[RegistryRoot](b"not a COMIC document").is_err()
+    assert writer.comic[FeedHead]([]).is_err(), "a held writer must reject a different nominal type"
+    data = writer.comic([RegistryRoot(root="key", registry="registry")])?
+    for damaged in malformed(data.decode("utf-8").map_err((error) => str(error))?)?:
+        assert reader.one[RegistryRoot](damaged.encode("utf-8")).is_err()
+    assert reader.one[RegistryRoot](writer.comic[RegistryRoot]([])?).is_err()
+    assert reader.one[RegistryRoot](writer.comic([RegistryRoot(root="a", registry="a"),
+        RegistryRoot(root="b", registry="b")])?).is_err()
+    return Ok(None)

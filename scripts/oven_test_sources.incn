@@ -1,0 +1,54 @@
+"""Discover the release runner's test sources for both invocation planning and inventory checks."""
+
+from std.fs import Path
+from check_support import io_result
+
+
+pub def listed_tests(directory: Path) -> Result[list[Path], str]:
+    """The `test_*.incn` entries of `directory` in byte order, as a shell glob lists them."""
+    if not directory.is_dir():
+        return Ok([])
+    mut found: list[Path] = []
+    for entry in io_result(directory.iterdir())?:
+        if test_source(entry):
+            found.append(entry)
+    return Ok(sorted_paths(found))
+
+
+pub def loaf_tests(loaves: Path) -> Result[list[Path], str]:
+    """Every direct Loaf test and nested `tests/*` consumer project test, in byte order of the whole path."""
+    mut found: list[Path] = []
+    for group in visible_directories(loaves)?:
+        for loaf in visible_directories(group)?:
+            tests = loaf.joinpath("tests")
+            if not tests.is_dir():
+                continue
+            for entry in io_result(tests.iterdir())?:
+                if test_source(entry) and entry.is_file():
+                    found.append(entry)
+                elif entry.is_dir() and not entry.name().startswith("."):
+                    if entry.joinpath("loaf.toml").is_file():
+                        for source in listed_tests(entry.joinpath("tests"))?:
+                            if source.is_file():
+                                found.append(source)
+    return Ok(sorted_paths(found))
+
+
+def test_source(entry: Path) -> bool:
+    """Whether a directory entry matches the `test_*.incn` name glob."""
+    name = entry.name()
+    return name.startswith("test_") and name.endswith(".incn")
+
+
+def visible_directories(directory: Path) -> Result[list[Path], str]:
+    """The directories a shell `*` selects in `directory`: hidden names are skipped."""
+    mut found: list[Path] = []
+    for entry in io_result(directory.iterdir())?:
+        if entry.is_dir() and not entry.name().startswith("."):
+            found.append(entry)
+    return Ok(found)
+
+
+def sorted_paths(paths: list[Path]) -> list[Path]:
+    """Paths in byte order of their spelling."""
+    return [Path(spelling) for spelling in sorted([path.0 for path in paths])]

@@ -1,0 +1,20 @@
+"""Independent agreement that bakes of one build binding produced the same unit."""
+
+from common import Binding, EventHeader
+
+
+pub model Attestation:
+    """The matching asset and unit identity with the independent reference bake."""
+
+    pub asset: str
+    pub unit_identity: str
+    pub reference: str
+
+
+pub model AttestEvent:
+    """Independent agreement on a build binding and its executable owners."""
+
+    pub header: EventHeader
+    pub binding: Binding
+    pub owners: list[str]
+    pub attestation: Attestation

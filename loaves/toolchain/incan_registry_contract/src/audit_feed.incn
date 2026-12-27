@@ -1,0 +1,237 @@
+"""
+The signed audit feed, version 2: a head and fixed-size segments, so no reader ever holds the whole feed as one value.
+
+Files under the served base:
+- `audit/v2/head.comic`: the head, a `FeedHead`, rewritten whenever the feed grows or is signed again.
+- `audit/v2/segments/<n>.comic`: segment n, a `FeedSegment`, n counted from 1 and written with six digits. Every
+  segment but the last holds exactly `SEGMENT_SIZE` envelopes and never changes once full. The last holds 1 to
+  `SEGMENT_SIZE` envelopes and is rewritten until it is full; the next envelope opens segment n + 1.
+
+The accumulator commits to every envelope whole. After each envelope it is the SHA-256 (hex) of these UTF-8 lines,
+each ending in a line break: `incan-registry-log-v2`, `previous=` (the accumulator before it), `envelope=` and the
+variant's name in lower case with hyphens (`delegate`, `revoke-key`, `statement`, `advisory`, `revoke`), then one
+`<field>=<value>` line for every field of the variant's model in declaration order, the field's name with hyphens for
+underscores, a subject as its `scope`, `name` and `version` lines, an enum as its value. Every value is one line;
+admission refuses a line break in any field. The checkpoint therefore commits to each envelope's kind, file, event id,
+subject and advisory or revocation fields, and to its signature, not only to what the signature covers. A reader
+builds these lines from the decoded segment; it never re-encodes an envelope.
+
+Sequences count from 1 as in v1, since v2 states the whole log again. Before sequence 1 the accumulator is the SHA-256
+(hex) of the transition's signed preimage, so the chain commits to v1's final checkpoint; for a registry whose feed
+began at v2, which has no transition, it is 64 zeroes. Signatures:
+- delegation and key revocation: the root (their preimages are unchanged from v1);
+- statement, advisory, revocation, transition and checkpoint: the delegated online key, in the sign job.
+
+A reader holding an observation (a length and an accumulator) fetches the head and checks its checkpoint. It then
+fetches only the segments past its observed length, checks each one's bytes against the head's digest, and checks
+the chain from its observed accumulator up to the checkpoint. A reader with no observation first verifies the
+transition when there is one, then walks every segment one at a time.
+
+The transition, by what the reader holds:
+- a v1 observation: a head without a transition is refused, and so is a transition whose previous head and length do
+  not continue that observation;
+- a v2 observation: a head whose transition differs from the one observed, present or absent, is refused;
+- no observation: either is accepted, and a present transition is verified.
+
+A reader refuses a head whose transition is unsigned or that has no checkpoint. An unsigned transition awaits signing.
+A segment alone tells a consumer what it must act on: an advisory,
+a publisher or artifact revocation and a key revocation each carry every field their signature covers, so a consumer
+verifies and acts on them without fetching anything else. Every other event is a `Statement` naming its kind, its file
+and its id; a reader that fetches the file checks its bytes against the id and its kind against the envelope, and
+refuses a mismatch.
+
+`SEGMENT_SIZE` is 100 envelopes. Each codec operation has the 64 MiB charged-byte allowance defined in
+`record_limits.incn`, alongside its element and depth bounds. Segment cardinality and reason bounds are admission
+rules for consumers; this module defines the records without performing IO or signature verification.
+"""
+
+
+from common import Subject
+
+
+pub const SEGMENT_SIZE: int = 100
+# The most UTF-8 bytes an advisory's or a revocation's `reason` may hold; admission refuses a longer one.
+pub const REASON_BYTES: int = 1024
+
+
+pub enum KeyKind(str):
+    """The signature algorithm identified by a delegated audit key."""
+
+    Ed25519 = "ed25519"
+
+
+pub model Checkpoint:
+    """The registry key's signature (`incan-registry-checkpoint-v1`) over the accumulator after `length` envelopes."""
+
+    pub head: str
+    pub length: int
+    pub timestamp: int
+    pub key: str
+    pub signature: str
+
+
+pub model Transition:
+    """
+    The statement that this feed continues v1, naming v1's final checkpoint, signed by the delegated key that signed
+    that checkpoint. A home holding a v1 observation takes it as its new floor.
+
+    `signature` may be absent while the transition awaits signing; a consumer refuses an unsigned transition.
+
+    The delegated key signs it, not the root, because that adds no trust: a holder of the key could already sign
+    checkpoints. A home that has seen v1 already trusts the key. A fresh home first verifies the key's delegation
+    from the root in the v2 segments, then trusts the head.
+
+    Its signed preimage is UTF-8 lines, each ending in a line break:
+
+        incan-registry-feed-transition-v1
+        registry=<registry id>
+        key=<the signing key's id>
+        previous-feed=audit/v1.json
+        previous-head=<v1's final head>
+        previous-length=<v1's final length>
+        previous-timestamp=<v1's final checkpoint timestamp>
+    """
+
+    pub previous_feed: str
+    pub previous_head: str
+    pub previous_length: int
+    pub previous_timestamp: int
+    pub key: str
+    pub signature: Option[str]
+
+
+pub model SegmentSummary:
+    """What the head says of one segment: enough to fetch it, check its bytes and join it to the chain."""
+
+    pub first_sequence: int
+    pub count: int
+    pub head: str
+    pub digest: str
+
+
+pub model FeedHead:
+    """The registry feed's optional transition and checkpoint with its ordered segment summaries."""
+
+    pub registry: str
+    # Present when the feed continues a v1 feed; absent for a registry whose feed began at v2.
+    pub transition: Option[Transition]
+    pub checkpoint: Option[Checkpoint]
+    pub segments: list[SegmentSummary]
+
+
+pub model Delegation:
+    """The root delegating a registry key (`incan-registry-delegation-v1`)."""
+
+    pub sequence: int
+    pub key: str
+    pub key_kind: KeyKind
+    pub signature: str
+
+
+pub enum EventKind(str):
+    """The kinds an ordinary `Statement` names; an advisory has its own envelope."""
+
+    Publish = "publish"
+    Adopt = "adopt"
+    Fact = "fact"
+    Attest = "attest"
+    Asset = "asset"
+    Yank = "yank"
+    Unyank = "unyank"
+    TrustedPublisher = "trusted-publisher"
+
+
+pub model Statement:
+    """
+    A delegated key's statement over one ordinary event (`incan-registry-statement-v1`, kind `event`, its payload the
+    event file's COMIC bytes, so `payload-sha256` is `event_id`'s digits).
+
+    - `file` is the event's file name under `events/`, `<position, six digits>-<kind>-<scope>-<name>-<version>.comic`,
+      as the index names it; admission refuses one whose kind is not `kind`.
+    - `event_id` is the SHA-256 of that file's bytes, `sha256:` and 64 hex digits.
+    """
+
+    pub sequence: int
+    pub key: str
+    pub kind: EventKind
+    pub file: str
+    pub event_id: str
+    pub signature: str
+
+
+pub enum AdvisoryAction(str):
+    """Whether an advisory is published or withdrawn."""
+
+    Publish = "publish"
+    Withdraw = "withdraw"
+
+
+pub model Advisory:
+    """
+    A delegated key's advisory over one exact version. Its signed payload is the line preimage: the lines
+    `incan-registry-advisory-v1`, `id=` (`event_id`'s digits), `package=` (`<scope>/<name>`), `version=`, `action=`
+    and `reason=`, each ending in a line break, so a consumer verifies it from the envelope alone. `file` and
+    `event_id` name the advisory's event file, which the site renders; nothing needs to fetch it.
+    """
+
+    pub sequence: int
+    pub key: str
+    pub file: str
+    pub event_id: str
+    pub subject: Subject
+    pub action: AdvisoryAction
+    pub reason: str
+    pub signature: str
+
+
+pub enum RevocationKind(str):
+    """Whether trust is withdrawn from a publisher identity or an artifact."""
+
+    Publisher = "publisher"
+    Artifact = "artifact"
+
+
+pub model Revocation:
+    """
+    A delegated key withdrawing trust from a publisher identity or an artifact. Its signed payload is the line
+    preimage: the lines `incan-registry-revocation-v1`, `kind=`, `target=` and `reason=`, each ending
+    in a line break. No event file stands behind it; the envelope contains the complete revocation.
+    """
+
+    pub sequence: int
+    pub key: str
+    pub kind: RevocationKind
+    pub target: str
+    pub reason: str
+    pub signature: str
+
+
+pub model KeyRevocation:
+    """The root revoking a key from a sequence on (`incan-registry-key-revocation-v1`)."""
+
+    pub sequence: int
+    pub key: str
+    pub reason: str
+    pub signature: str
+
+
+pub enum Envelope:
+    """One closed audit operation, retaining the fields covered by its signature."""
+
+    Delegate(Delegation)
+    RevokeKey(KeyRevocation)
+    Statement(Statement)
+    Advisory(Advisory)
+    Revoke(Revocation)
+
+
+pub model FeedSegment:
+    """
+    One segment. `previous_head` is the accumulator before its first envelope (for segment 1, the seed: the
+    transition's, or 64 zeroes), so a segment's chain can be checked on its own against the head's summary.
+    """
+
+    pub registry: str
+    pub first_sequence: int
+    pub previous_head: str
+    pub envelopes: list[Envelope]

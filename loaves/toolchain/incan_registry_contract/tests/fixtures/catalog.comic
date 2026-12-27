@@ -1,0 +1,35 @@
+n_428e4fa6efc400.Catalog = Record {
+    log: n_7f3a43d613b100.CatalogLog
+    packages: list<n_eafece7d519500.CatalogEntry>
+    counts: n_8e146710f8e200.CatalogCounts
+}
+
+n_66763aaebbd800.LogPosition = Record { id: string, at: string }
+
+n_7f3a43d613b100.CatalogLog = Record { last: n_66763aaebbd800.LogPosition? = None, events: i64 }
+
+n_8e146710f8e200.CatalogCounts = Record { facts: i64, versions: i64, assets: i64, packages: i64 }
+
+n_eafece7d519500.CatalogEntry = Record {
+    page: string
+    versions: i64
+    latest: string
+    name: string
+    build_targets: list<string>
+    description: string
+    license: string
+}
+
+n_428e4fa6efc400.Catalog << (
+    log=(events=1),
+    packages=[(
+        page="fixture",
+        versions=1,
+        latest="fixture",
+        name="fixture",
+        build_targets=["fixture"],
+        description="fixture",
+        license="fixture",
+    )],
+    counts=(facts=1, versions=1, assets=1, packages=1),
+)

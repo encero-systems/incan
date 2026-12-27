@@ -1,0 +1,20 @@
+"""The published registry scope and build policy, covered by a file statement of kind `policy`."""
+
+
+pub model RegistryBuilder:
+    """The one workflow identity whose runs build the units with builder `registry`."""
+
+    pub repository: str
+    pub workflow: str
+    pub ref: str
+
+
+pub model Policy:
+    """The registry's scope rules, supported toolchains and authorized build workflow."""
+
+    pub reserved_scopes: list[str]
+    pub adoption_scopes: list[str]
+    pub authored_scopes: list[str]
+    pub release_age_floor_hours: int
+    pub supported_toolchains: list[str]
+    pub registry_builder: RegistryBuilder

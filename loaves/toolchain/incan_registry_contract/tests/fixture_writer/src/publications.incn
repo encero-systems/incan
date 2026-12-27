@@ -1,0 +1,68 @@
+"""One authoritative fixture inventory for every published root kind."""
+
+from fixture_checks import check
+from oven_samples import verify_oven
+from hosted_samples import verify_hosted, verify_additional_publications
+from real_samples import real_index, real_root, real_statement
+from pub::records.event_publish import PublishEvent
+from samples import sample_publish_event
+from pub::records.event_publish import AuthoredPublishEvent
+from samples import sample_authored_publish_event
+from pub::records.event_adopt import AdoptEvent
+from samples import sample_adopt_event
+from pub::records.event_adopt import CloveAdoptEvent
+from samples import sample_clove_adopt_event
+from pub::records.event_fact import FactEvent
+from samples import sample_fact_event
+from pub::records.event_attest import AttestEvent
+from samples import sample_attest_event
+from pub::records.event_asset import AssetEvent
+from pub::records.event_yank import UnyankEvent, YankEvent
+from samples import sample_yank_event, sample_unyank_event, sample_asset_event
+from pub::records.event_advisory import AdvisoryEvent
+from samples import sample_advisory_event
+from pub::records.event_trusted_publisher import TrustedPublisherEvent
+from samples import sample_trusted_publisher_event
+from pub::records.asset_manifest import AssetManifest
+from samples import sample_asset_manifest
+from pub::records.policy import Policy
+from samples import sample_policy
+from pub::records.catalog import Catalog
+from samples import sample_catalog
+from pub::records.catalog import CatalogPage
+from samples import sample_catalog_page
+from pub::records.graph import ResolutionGraph
+from samples import sample_resolution_graph
+from pub::records import RegistryRoot, IndexVersion, FileStatement
+
+
+pub def verify_real(regenerate: bool) -> Result[None, str]:
+    """The real root, five complete index rows and original statement retain all supplied fields."""
+    check[RegistryRoot]("root", [real_root()], regenerate)?
+    check[IndexVersion]("index", real_index(), regenerate)?
+    check[FileStatement]("statement", [real_statement()], regenerate)?
+    return Ok(None)
+
+
+pub def verify_published(regenerate: bool) -> Result[None, str]:
+    """All remaining root kinds and every event variant use the same check and production codec."""
+    verify_oven(regenerate)?
+    verify_hosted(regenerate)?
+    verify_additional_publications(regenerate)?
+    check[PublishEvent]("publish", [sample_publish_event()], regenerate)?
+    check[AuthoredPublishEvent]("authored_publish", [sample_authored_publish_event()], regenerate)?
+    check[AdoptEvent]("adopt", [sample_adopt_event()], regenerate)?
+    check[CloveAdoptEvent]("clove_adopt", [sample_clove_adopt_event()], regenerate)?
+    check[FactEvent]("fact", [sample_fact_event()], regenerate)?
+    check[AttestEvent]("attest", [sample_attest_event()], regenerate)?
+    check[AssetEvent]("asset", [sample_asset_event()], regenerate)?
+    check[YankEvent]("yank", [sample_yank_event()], regenerate)?
+    check[AdvisoryEvent]("advisory", [sample_advisory_event()], regenerate)?
+    check[TrustedPublisherEvent]("trusted_publisher", [sample_trusted_publisher_event()], regenerate)?
+    check[UnyankEvent]("unyank", [sample_unyank_event()], regenerate)?
+    check[AssetManifest]("asset_manifest", [sample_asset_manifest()], regenerate)?
+    check[Policy]("policy", [sample_policy()], regenerate)?
+    check[Catalog]("catalog", [sample_catalog()], regenerate)?
+    check[CatalogPage]("catalog_page", [sample_catalog_page()], regenerate)?
+    check[ResolutionGraph]("graph", [sample_resolution_graph()], regenerate)?
+    return Ok(None)

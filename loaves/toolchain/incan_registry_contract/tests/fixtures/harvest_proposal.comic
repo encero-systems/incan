@@ -1,0 +1,162 @@
+n_0b259d4f186e00.Library = Record { kind: n_d4f3abb69abd00.LibraryKind, name: string }
+
+n_1243f1951d0800.ToolOutput = Record { kind: n_281f719e622e00.ArtifactKind, name: string, path: string }
+
+n_281f719e622e00.ArtifactKind = Enum { File, Out, Tree }
+
+n_399b5b9d3c1a00.CompiledObject = Record {
+    reads: list<string>
+    name: string
+    language: n_f04a9ea7fc3000.Language
+    arguments: list<n_c64e323a0bc800.Argument>
+}
+
+n_3fca105cdc0000.LinkRecord = Record {
+    target: string
+    name: string
+    sources: list<n_dae6a517238e00.Artifact>
+    executable: n_dbca6b86337300.Executable
+    library: n_0b259d4f186e00.Library
+    environment: list<n_e49738ff8f1e00.RecordEnvironment>
+    objects: list<n_399b5b9d3c1a00.CompiledObject>
+}
+
+n_6df051574f8400.ProposalProject = Record { version: string, name: string }
+
+n_729ab0cc873a00.Domain = Enum { Host, Target }
+
+n_78257f06ffdd00.Profile = Enum { Debug, Release }
+
+n_7c910311971c00.FactEnvironment = Record { name: string, value: n_9060a1e4d64200.FactValue }
+
+n_7e943ccf377600.GraphRoot = Record {
+    target: string? = None
+    features: list<string>
+    name: string
+    default_features: boolean
+    req: string
+    loaf: string
+    optional: boolean
+}
+
+n_7f658e7bbfcc00.ToolRecord = Record {
+    inputs: list<n_dae6a517238e00.Artifact>
+    target: string
+    outputs: list<n_1243f1951d0800.ToolOutput>
+    name: string
+    executable: n_dbca6b86337300.Executable
+    arguments: list<n_c64e323a0bc800.Argument>
+    environment: list<n_e49738ff8f1e00.RecordEnvironment>
+}
+
+n_9060a1e4d64200.FactValue = Enum { Out(item_0: string), Literal(item_0: string) }
+
+n_b453a8f6f41b00.OutFile = Record { digest: string, name: string, path: string }
+
+n_b51453eaf08100.TreeMember = Record { digest: string, path: string }
+
+n_ba5067df383100.HarvestProposal = Record {
+    fact: n_c1cc96a8c5cc00.Fact
+    project: n_6df051574f8400.ProposalProject
+    source: n_c2afce9d3f6e00.ProposalSource
+    notes: string
+    evidence: n_e6614bce2a6900.Evidence
+    graph: n_f64a9c80a45200.ResolutionGraph? = None
+}
+
+n_bedf0b19b0a000.RecordValue = Enum { Input(item_0: string), Literal(item_0: string) }
+
+n_c1cc96a8c5cc00.Fact = Record {
+    out: list<n_b453a8f6f41b00.OutFile>
+    tool: list<n_7f658e7bbfcc00.ToolRecord>
+    binding: n_d114c8a2433200.Binding
+    harvested_from: string? = None
+    link: list<n_3fca105cdc0000.LinkRecord>
+    environment: list<n_7c910311971c00.FactEnvironment>
+    cfg: list<string>
+}
+
+n_c2afce9d3f6e00.ProposalSource = Record { registry: string, checksum: string }
+
+n_c64e323a0bc800.Argument = Enum {
+    Input(item_0: string)
+    Owner(item_0: string)
+    Literal(item_0: string)
+    Output(item_0: string)
+}
+
+n_d114c8a2433200.Binding = Record {
+    toolchain: string
+    profile: n_78257f06ffdd00.Profile
+    target: string
+    features: list<string>
+}
+
+n_d4f3abb69abd00.LibraryKind = Enum { Static, Dynamic }
+
+n_dae6a517238e00.Artifact = Record {
+    kind: n_281f719e622e00.ArtifactKind
+    digest: string
+    members: list<n_b51453eaf08100.TreeMember>
+    name: string
+    path: string
+}
+
+n_dbca6b86337300.Executable = Record { digest: string, owner: string, name: string, path: string }
+
+n_e49738ff8f1e00.RecordEnvironment = Record { name: string, value: n_bedf0b19b0a000.RecordValue }
+
+n_e6614bce2a6900.Evidence = Record {
+    rustc_identity: string? = None
+    cargo_lock_digest: string? = None
+    host: string? = None
+    method: string? = None
+    receipt: string? = None
+    cargo_version: string? = None
+    hazards: list<string>
+    sandbox: string? = None
+    cargo_manifest_digest: string? = None
+    compiler_probes: list<string>
+    graph: string? = None
+    domain: n_729ab0cc873a00.Domain? = None
+}
+
+n_f04a9ea7fc3000.Language = Enum { Assembly, Cpp, C }
+
+n_f64a9c80a45200.ResolutionGraph = Record { target: string, host: string, roots: list<n_7e943ccf377600.GraphRoot> }
+
+n_ba5067df383100.HarvestProposal << (
+    fact=(
+        out=[(digest="fixture", name="fixture", path="fixture")],
+        tool=[(
+            inputs=[(kind=File, digest="fixture", members=[(digest="fixture", path="fixture")], name="fixture", path="fixture")],
+            target="fixture",
+            outputs=[(kind=File, name="fixture", path="fixture")],
+            name="fixture",
+            executable=(digest="fixture", owner="fixture", name="fixture", path="fixture"),
+            arguments=[Literal(item_0="fixture")],
+            environment=[(name="fixture", value=Input(item_0="fixture"))],
+        )],
+        binding=(toolchain="fixture", profile=Release, target="fixture", features=["fixture"]),
+        link=[(
+            target="fixture",
+            name="fixture",
+            sources=[(kind=File, digest="fixture", members=[(digest="fixture", path="fixture")], name="fixture", path="fixture")],
+            executable=(digest="fixture", owner="fixture", name="fixture", path="fixture"),
+            library=(kind=Static, name="fixture"),
+            environment=[(name="fixture", value=Input(item_0="fixture"))],
+            objects=[(reads=["fixture"], name="fixture", language=C, arguments=[Literal(item_0="fixture")])],
+        )],
+        environment=[(name="fixture", value=Literal(item_0="fixture"))],
+        cfg=["fixture"],
+    ),
+    project=(version="1.0.0", name="fixture"),
+    source=(registry="crates-io", checksum="checksum"),
+    notes="fixture",
+    evidence=(hazards=["fixture"], compiler_probes=["fixture"]),
+    graph=(
+        target="fixture",
+        host="fixture",
+        roots=[(features=["fixture"], name="fixture", default_features=false, req="fixture", loaf="fixture", optional=false)],
+    ),
+)

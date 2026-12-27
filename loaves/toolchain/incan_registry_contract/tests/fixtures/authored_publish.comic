@@ -1,0 +1,50 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_2d13b54f3d4b00.AuthoredPublishEvent = Record {
+    manifest: string
+    header: n_d8a94c170c0000.EventHeader
+    source: n_8e7802c1627000.AuthoredSource
+    publisher: n_5819aaeb329300.WorkflowRun
+    facets: list<n_aeb257116a0f00.Facet>
+    attestation: n_92503894afb500.PublishAttestation
+}
+
+n_5819aaeb329300.WorkflowRun = Record {
+    ref: string
+    issuer: string
+    identity: string
+    commit: string
+    workflow: string
+    repository: string
+}
+
+n_8e7802c1627000.AuthoredSource = Record { archive: string, bytes: i64, location: n_9035cbd82ba400.Location }
+
+n_9035cbd82ba400.Location = Record { tag: string, registry: string, repository: string }
+
+n_92503894afb500.PublishAttestation = Record { bundle: string, url: string }
+
+n_a3787830cca400.RecordedUnder = Enum { IncanPub, LoavesPub }
+
+n_aeb257116a0f00.Facet = Enum { C, Incan, Rust }
+
+n_d8a94c170c0000.EventHeader = Record {
+    actor: string
+    subject: n_0bfb15de872000.Subject
+    at: string
+    recorded_under: n_a3787830cca400.RecordedUnder
+}
+
+n_2d13b54f3d4b00.AuthoredPublishEvent << (
+    manifest="fixture",
+    header=(
+        actor="fixture",
+        subject=(version="fixture", scope="fixture", name="fixture"),
+        at="fixture",
+        recorded_under=IncanPub,
+    ),
+    source=(archive="fixture", bytes=1, location=(tag="fixture", registry="fixture", repository="fixture")),
+    publisher=(ref="fixture", issuer="fixture", identity="fixture", commit="fixture", workflow="fixture", repository="fixture"),
+    facets=[Incan],
+    attestation=(bundle="fixture", url="fixture"),
+)

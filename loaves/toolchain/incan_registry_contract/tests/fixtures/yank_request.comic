@@ -1,0 +1,13 @@
+n_8c707b6cb2a800.YankAction = Enum { Yank, Unyank }
+
+n_feefb5c96c1100.YankRequest = Record {
+    version: string
+    reason: string
+    package: string
+    action: n_8c707b6cb2a800.YankAction
+}
+
+n_feefb5c96c1100.YankRequest << [
+    ("1.0.0", "fixture", "fixture/loaf", Yank),
+    ("1.0.0", "resolved", "fixture/loaf", Unyank),
+]

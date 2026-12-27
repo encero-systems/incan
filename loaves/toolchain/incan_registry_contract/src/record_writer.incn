@@ -1,0 +1,54 @@
+"""Reuse a compiler-described registry root and admitted dictionary across COMIC publications."""
+
+from std.primitives.crumb import Budget, CrumbError, TextDocument, TextRootValue, print_comic
+from std.primitives.crumb.cell_read import read_root
+from std.primitives.crumb.typed_cells import TypedCellWriter, match_model_key
+from std.primitives.reflection import ShapeInfo, Walk
+from std.primitives.views import MappedFile
+from record_limits import budget
+from record_model import RecordModel
+
+
+pub class RecordWriter:
+    """Own one type's immutable description work; each publication gets a fresh bounded allowance."""
+
+    binding: RecordModel
+
+    @staticmethod
+    pub def create[T with Walk]() -> Result[Self, str]:
+        """Build the closed root once for all documents this writer will publish."""
+        return RecordWriter.with_budget[T](budget()?)
+
+    @staticmethod
+    pub def with_budget[T with Walk](mut work: Budget) -> Result[Self, str]:
+        """Admit the type within a caller-supplied construction allowance."""
+        return Ok(RecordWriter(binding=RecordModel.create(ShapeInfo.of[T](), work)?))
+
+    pub def comic[T with Walk](self, values: list[T]) -> Result[bytes, str]:
+        """
+        1. Bind the requested type to the held dictionary and debit its cost to a fresh document allowance.
+        2. Transfer each typed root through standard cell encoding and admission with that dictionary.
+        3. Print the complete COMIC document with the unchanged canonical printer.
+        """
+        # 1. Reusing the description does not relax the per-document allowance or nominal identity.
+        mut work = budget()?
+        self.binding.charge(work)?
+        match_model_key(ShapeInfo.of[T](), self.binding.root, work).map_err((error) => error.message())?
+        mut roots: list[TextRootValue] = []
+        # 2. The shared handle retains one dictionary; each cell owns only its document's work and bytes.
+        for value in values:
+            mut row = TypedCellWriter.create_root(self.binding.root, work, self.binding.dictionary.clone())
+            value.__walk__[CrumbError, TypedCellWriter](row).map_err((error) => error.message())?
+            _, encoded = row.finish_root().map_err((error) => error.message())?
+            mapping = MappedFile.owned(encoded)?
+            view = match mapping.view(0, mapping.len()):
+                Some(view) => view
+                None => return Err("invalid encoded row range")
+            decoded = read_root(self.binding.root, view, 0, self.binding.dictionary.as_ref(), work)
+                .map_err((error) => error.message())?
+            node = self.binding.node
+            roots.append(TextRootValue(storage_type=node,
+                value=self.binding.schema.value(decoded.value, node, true, work)?))
+        # 3. Only publication bytes escape; no document state accumulates in the held writer.
+        return print_comic(TextDocument(descriptions=self.binding.schema.text, values=roots),
+            self.binding.schema.context, work).map_err((error) => error.message())

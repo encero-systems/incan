@@ -1,0 +1,14 @@
+"""Deliberately regenerate the complete canonical fixture set from typed values."""
+
+from publications import verify_published, verify_real
+from std.fs import Path
+
+
+def main() -> Result[None, str]:
+    """Generate every fixture and immediately check typed reconstruction and malformed-input refusals."""
+    verify_real(true)?
+    verify_published(true)?
+    obsolete = Path("../fixtures/events.comic")
+    if obsolete.exists():
+        obsolete.unlink().map_err((error) => error.message())?
+    return Ok(None)

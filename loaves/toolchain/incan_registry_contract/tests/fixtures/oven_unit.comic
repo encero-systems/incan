@@ -1,0 +1,42 @@
+n_92c01e138e3c00.ClosureUnit = Record {
+    kind: string
+    profile: string
+    dependencies: list<n_a68b35c4647400.ClosureDependency>
+    revision: i64
+    target: string
+    unit: string
+    payload_digest: string
+    refusal: string? = None
+    features: list<string>
+    version: string
+    name: string
+    registry: string
+    entry: string
+    checksum: string
+    artifact: string
+    crate_hash: string
+    loaf: string
+    domain: string
+}
+
+n_a68b35c4647400.ClosureDependency = Record { entry: string }
+
+n_92c01e138e3c00.ClosureUnit << (
+    kind="proc-macro",
+    profile="debug",
+    dependencies=[(entry="sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")],
+    revision=2,
+    target="fixture-host",
+    unit="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    payload_digest="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    features=["a", "b"],
+    version="1.0.0",
+    name="fixture",
+    registry="sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    entry="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    checksum="sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    artifact="entries/fixture/artifacts/libfixture.dylib",
+    crate_hash="hash",
+    loaf="crates-io/fixture",
+    domain="host",
+)

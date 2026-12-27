@@ -1,0 +1,140 @@
+"""Unsigned package listings and version pages for adopted crates.io packages."""
+
+from common import Binding
+from event_adopt import About, Dependency, Document, FileOrigins, RustKind, UpstreamPackage, Vcs
+from asset_manifest import ManifestAsset
+
+
+pub enum FactStatus(str):
+    """Whether a catalog binding has a harvested fact or independent attestation."""
+
+    Harvested = "harvested"
+    Attested = "attested"
+
+
+pub model LogPosition:
+    """The event identity and timestamp at the catalog observation boundary."""
+
+    pub id: str
+    pub at: str
+
+
+pub model CatalogLog:
+    """The event count and optional latest event represented by a catalog."""
+
+    pub events: int
+    pub last: Option[LogPosition]
+
+
+pub model CatalogCounts:
+    """The package, version, fact and asset totals represented by a catalog."""
+
+    pub packages: int
+    pub versions: int
+    pub facts: int
+    pub assets: int
+
+
+pub model CatalogEntry:
+    """One package summary and the locator of its complete version page."""
+
+    pub name: str
+    pub latest: str
+    pub versions: int
+    pub description: str
+    pub license: str
+    pub build_targets: list[str]
+    pub page: str
+
+
+pub model Catalog:
+    """The unsigned package listing with its feed position and aggregate counts."""
+
+    pub log: CatalogLog
+    pub counts: CatalogCounts
+    pub packages: list[CatalogEntry]
+
+
+pub model UpstreamLink:
+    """The source registry, package name and URL linked from a catalog page."""
+
+    pub registry: str
+    pub package: str
+    pub url: str
+
+
+pub model RevisionSummary:
+    """One adoption revision with its publication digests and correction reason."""
+
+    pub revision: int
+    pub adopted: str
+    pub archive: str
+    pub manifest: str
+    pub reason: str
+
+
+pub model RegistryRoles:
+    """The registries responsible for adopting and publishing a version."""
+
+    pub adopter: str
+    pub publisher: str
+
+
+pub model CatalogDocument:
+    """A version document descriptor and the text the catalog renders."""
+
+    pub document: Document
+    pub content: str
+
+
+pub model CatalogFact:
+    """A build binding, its verification status and its executable owners."""
+
+    pub binding: Binding
+    pub status: FactStatus
+    pub owners: list[str]
+
+
+pub model CatalogRust:
+    """The Rust facet as a page shows it: the adoption's, without `root` and `inputs`."""
+
+    pub name: str
+    pub kind: RustKind
+    pub edition: str
+    pub build_script: Option[bool]
+
+
+pub model CatalogVersion:
+    """One adopted version with revision history, metadata, facts, assets and advisories."""
+
+    pub version: str
+    pub revision: int
+    pub revisions: list[RevisionSummary]
+    pub yanked: bool
+    pub yank_reason: str
+    pub adopted: str
+    pub registry: RegistryRoles
+    pub manifest: str
+    pub archive: str
+    pub upstream: UpstreamPackage
+    pub rust_facet: CatalogRust
+    pub features: Dict[str, list[str]]
+    pub dependencies: list[Dependency]
+    pub about: Option[About]
+    pub keywords: list[str]
+    pub categories: list[str]
+    pub vcs: Option[Vcs]
+    pub files: Option[FileOrigins]
+    pub documents: list[CatalogDocument]
+    pub facts: list[CatalogFact]
+    pub assets: list[ManifestAsset]
+    pub advisories: int
+    pub advisory_notes: list[str]
+
+
+pub model CatalogPage:
+    """The unsigned page for one upstream package, with versions newest first."""
+
+    pub name: str
+    pub upstream: UpstreamLink
+    pub versions: list[CatalogVersion]

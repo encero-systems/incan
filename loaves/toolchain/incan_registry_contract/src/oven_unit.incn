@@ -1,0 +1,30 @@
+"""One Oven-compiled unit, embedded in a closure and written beside its transport artifacts."""
+
+
+pub model ClosureDependency:
+    """The exact compiled unit reached by a dependency, in the producer's selected edge order."""
+
+    pub entry: str
+
+
+pub model ClosureUnit:
+    """Portable product metadata; every digest uses the shared `sha256:` convention, revision is numeric."""
+
+    pub entry: str
+    pub unit: str
+    pub payload_digest: str
+    pub loaf: str
+    pub version: str
+    pub registry: str
+    pub revision: int
+    pub checksum: str
+    pub domain: str
+    pub kind: str
+    pub profile: str
+    pub target: str
+    pub name: str
+    pub crate_hash: str
+    pub artifact: str
+    pub refusal: Option[str]
+    pub features: list[str]
+    pub dependencies: list[ClosureDependency]

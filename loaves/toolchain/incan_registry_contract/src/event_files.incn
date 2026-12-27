@@ -1,0 +1,129 @@
+"""One event-file boundary: the file kind admits only its own root models and subject scopes."""
+
+from std.primitives.reflection import ShapeInfo
+from events import Event
+from event_publish import AuthoredPublishEvent, PublishEvent
+from event_adopt import AdoptEvent, CloveAdoptEvent
+from event_fact import FactEvent
+from event_attest import AttestEvent
+from event_asset import AssetEvent
+from event_yank import UnyankEvent, YankEvent
+from event_advisory import AdvisoryEvent
+from event_trusted_publisher import TrustedPublisherEvent
+from record_codec import RecordCodec
+from record_reader import RecordReader, RecordTypeReader
+
+
+pub class EventFile:
+    """Read and write one kind-rooted event document; the union exists only in memory."""
+
+    @staticmethod
+    pub def read(kind: str, data: bytes) -> Result[Event, str]:
+        """
+        1. Admit only the file kind's roots and require exactly one value.
+        2. Reconstruct the selected root through the shared codec, without reparsing the document.
+        3. Require the subject scope to agree with the publication or adoption model.
+        """
+        mut reader = EventReader.create()
+        return reader.read(kind, data)
+
+    @staticmethod
+    pub def comic(event: Event) -> Result[bytes, str]:
+        """Print exactly one own-model root after checking publication/adoption scope agreement."""
+        check_scope(event)?
+        match event:
+            Event.Publish(value) => return RecordCodec.comic[PublishEvent]([value])
+            Event.AuthoredPublish(value) => return RecordCodec.comic[AuthoredPublishEvent]([value])
+            Event.Adopt(value) => return RecordCodec.comic[AdoptEvent]([value])
+            Event.CloveAdopt(value) => return RecordCodec.comic[CloveAdoptEvent]([value])
+            Event.Fact(value) => return RecordCodec.comic[FactEvent]([value])
+            Event.Attest(value) => return RecordCodec.comic[AttestEvent]([value])
+            Event.Asset(value) => return RecordCodec.comic[AssetEvent]([value])
+            Event.Yank(value) => return RecordCodec.comic[YankEvent]([value])
+            Event.Unyank(value) => return RecordCodec.comic[UnyankEvent]([value])
+            Event.Advisory(value) => return RecordCodec.comic[AdvisoryEvent]([value])
+            Event.TrustedPublisher(value) => return RecordCodec.comic[TrustedPublisherEvent]([value])
+
+
+pub class EventReader:
+    """Hold one reader per encountered file kind for the consumer's event batch lifetime."""
+
+    readers: Dict[str, RecordTypeReader]
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start with no type work; each kind is admitted once when first encountered."""
+        return EventReader(readers={})
+
+    pub def read(mut self, kind: str, data: bytes) -> Result[Event, str]:
+        """
+        1. Reuse only the requested kind's roots, including its publication or adoption alternatives.
+        2. Parse once and reconstruct exactly one model without admitting any other kind.
+        3. Check the typed subject scope before exposing the event.
+        """
+        # 1. This consumer-owned table is bounded by the contract's finite kind set.
+        if kind not in self.readers:
+            self.readers[kind] = RecordTypeReader.create(models(kind)?)?
+        # 2. The parsed document and allowance are local to this call.
+        mut document = self.readers[kind].open(data)?
+        document.single()?
+        event = reconstruct(kind, document)?
+        # 3. Reuse never weakens the publication/adoption scope boundary.
+        check_scope(event)?
+        return Ok(event)
+
+
+def reconstruct(kind: str, mut reader: RecordReader) -> Result[Event, str]:
+    """Select the kind's typed alternative while reusing the parsed document and admitted descriptions."""
+    match kind:
+        "publish" =>
+            if reader.is_model[PublishEvent]()?:
+                return Ok(Event.Publish(reader.read[PublishEvent]()?[0]))
+            return Ok(Event.AuthoredPublish(reader.read[AuthoredPublishEvent]()?[0]))
+        "adopt" =>
+            if reader.is_model[AdoptEvent]()?:
+                return Ok(Event.Adopt(reader.read[AdoptEvent]()?[0]))
+            return Ok(Event.CloveAdopt(reader.read[CloveAdoptEvent]()?[0]))
+        "fact" => return Ok(Event.Fact(reader.read[FactEvent]()?[0]))
+        "attest" => return Ok(Event.Attest(reader.read[AttestEvent]()?[0]))
+        "asset" => return Ok(Event.Asset(reader.read[AssetEvent]()?[0]))
+        "yank" => return Ok(Event.Yank(reader.read[YankEvent]()?[0]))
+        "unyank" => return Ok(Event.Unyank(reader.read[UnyankEvent]()?[0]))
+        "advisory" => return Ok(Event.Advisory(reader.read[AdvisoryEvent]()?[0]))
+        "trusted-publisher" => return Ok(Event.TrustedPublisher(reader.read[TrustedPublisherEvent]()?[0]))
+        _ => return Err("unknown event file kind: " + kind)
+
+
+def models(kind: str) -> Result[list[ShapeInfo], str]:
+    """The kind-to-root table is the contract in events; shapes supply all declaration identities."""
+    match kind:
+        "publish" => return Ok([ShapeInfo.of[PublishEvent](), ShapeInfo.of[AuthoredPublishEvent]()])
+        "adopt" => return Ok([ShapeInfo.of[AdoptEvent](), ShapeInfo.of[CloveAdoptEvent]()])
+        "fact" => return Ok([ShapeInfo.of[FactEvent]()])
+        "attest" => return Ok([ShapeInfo.of[AttestEvent]()])
+        "asset" => return Ok([ShapeInfo.of[AssetEvent]()])
+        "yank" => return Ok([ShapeInfo.of[YankEvent]()])
+        "unyank" => return Ok([ShapeInfo.of[UnyankEvent]()])
+        "advisory" => return Ok([ShapeInfo.of[AdvisoryEvent]()])
+        "trusted-publisher" => return Ok([ShapeInfo.of[TrustedPublisherEvent]()])
+        _ => return Err("unknown event file kind: " + kind)
+
+
+def check_scope(event: Event) -> Result[None, str]:
+    """Reserve crates-io for imported Rust and c for Cloves; other nonempty scopes author publications."""
+    match event:
+        Event.Publish(value) =>
+            if value.header.subject.scope != "crates-io":
+                return Err("PublishEvent requires subject scope crates-io")
+        Event.AuthoredPublish(value) =>
+            scope = value.header.subject.scope
+            if scope == "" or scope == "crates-io" or scope == "c":
+                return Err("AuthoredPublishEvent requires an authored subject scope")
+        Event.Adopt(value) =>
+            if value.header.subject.scope != "crates-io":
+                return Err("AdoptEvent requires subject scope crates-io")
+        Event.CloveAdopt(value) =>
+            if value.header.subject.scope != "c":
+                return Err("CloveAdoptEvent requires subject scope c")
+        _ => pass
+    return Ok(None)

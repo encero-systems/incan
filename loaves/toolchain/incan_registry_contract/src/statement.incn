@@ -1,0 +1,23 @@
+"""A delegated key's signature over the exact bytes of an index, manifest or policy publication.
+
+The statement retains the registry, signing key, publication kind, feed position, payload digest and raw signature.
+Encoding a statement does not sign the publication."""
+
+
+pub enum StatementKind(str):
+    """The index, manifest or policy publication covered by a file statement."""
+
+    Index = "index"
+    Manifest = "manifest"
+    Policy = "policy"
+
+
+pub model FileStatement:
+    """A delegated signature binding the exact publication digest to its registry and feed position."""
+
+    pub registry: str
+    pub key: str
+    pub kind: StatementKind
+    pub sequence: int
+    pub payload_sha256: str
+    pub signature: str
