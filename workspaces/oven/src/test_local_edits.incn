@@ -680,8 +680,12 @@ pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None,
         Ok(_) => return Err("a Rust read outside the selected sources built from the admitted copy")
         Err(refusal) =>
             physical = io_result(root.joinpath("leaf").resolve())?
-            named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
+            named = (
+                "`data/value.txt` is not among the sources the facets of the local Loaf leaf "
+                + f"at {physical.0} select"
+            )
             assert named in refusal, refusal
+            assert 'inputs = ["data/value.txt"] under [rust.source]' in refusal, refusal
     library = root.joinpath("lib_b")
     external = io_result(root.joinpath("leaf/data/value.txt").resolve())?
     chain_rust(library, f"if include_str!(\"{external.0}\").is_empty() {{ 0 }} else {{ 1 }}")?

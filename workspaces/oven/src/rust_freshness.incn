@@ -59,11 +59,12 @@ pub def library_key(
     source_pass: PassReads = PassReads(),
     reader: ManifestReader = ManifestReader(),
     published: Option[PreparedOut] = None,
+    test_source: str = "",
 ) -> Result[Key, str]:
-    """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
+    """Identify declared Rust inputs and a selected harness's observed in-Loaf includes; refuse unproved reuse."""
     match observed_library_key(
         project, directory, dependencies, arguments, environment, linked, toolchain,
-        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published,
+        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published, test_source,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -87,6 +88,7 @@ def observed_library_key(
     source_pass: PassReads,
     reader: ManifestReader,
     published: Option[PreparedOut],
+    test_source: str,
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
@@ -101,7 +103,7 @@ def observed_library_key(
         None => return Err(f"{STALE_SCAN}: none is readable")
     paths, variables = inventory
     selected = source_paths(project, dependencies, arguments, paths)?
-    require_declared_reads(project, selected, reader, published)?
+    require_declared_reads(project, selected, reader, published, test_source)?
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
