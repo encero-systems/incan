@@ -1,13 +1,19 @@
-"""Include supplied description preparation in the finite row reader's resource allowance."""
+"""Bound description preparation and materialization while retaining checked ranges without payload charges."""
 
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb import Budget
-from loaf.primitives.crumb.descriptions import Description, DescriptionMode
+from loaf.primitives.crumb.descriptions import Description, DescriptionMode, admit
 from loaf.primitives.crumb.encoding_errors import BinaryFailure
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor, copied
+from loaf.primitives.crumb.encoding_index import read_index
 from loaf.primitives.crumb.registrations import KindRegistry
 from loaf.primitives.crumb.row_reader import read_rows
-from loaf.primitives.crumb.values import Metadata
+from loaf.primitives.crumb.values import Metadata, MetadataEntry
 from loaf.primitives.views import MappedFile
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.typed_schema import RowCompatibility
+from loaf.primitives.crumb.typed_cells import TypedCellSource
+from loaf.primitives.reflection import FieldInfo, ShapeInfo, Source, VariantInfo
 
 
 def test_supplied_description_preparation_consumes_row_budget() -> Result[None, str]:
@@ -23,7 +29,8 @@ def test_supplied_description_preparation_consumes_row_budget() -> Result[None, 
         Ok(_) => return Err("description preparation bypassed the row admission allowance")
         Err(error) =>
             assert error.kind == BinaryFailure.LimitExceeded
-    return Ok(None)
+    check_retained_range_allowances()?
+    return check_variant_plan_reuse()
 
 
 def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
@@ -31,3 +38,101 @@ def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())
+
+
+def check_retained_range_allowances() -> Result[None, str]:
+    """Retained ranges cost no payload copy; impossible declarations and actual allocations still refuse early."""
+    owner = MappedFile.owned(b"\x04abcd")?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("missing range fixture")
+    mut budget = crumb_result(Budget.create(bytes=1, elements=16, depth=4))?
+    mut cursor = EncodingCursor.create(view).map_err((error) => error.kind.value())?
+    framed = cursor.frame(budget).map_err((error) => error.kind.value())?
+    assert framed.len() == 4
+    assert budget.codec_allowance() == (0, 15)
+    assert copied(framed, 1, budget).is_err()
+
+    for data in [b"\x7f", b"\x05\x01\x05\x01\x05\x01\x00", b"\x05\xff\xff\xff\xff\x0f"]:
+        backing = MappedFile.owned(data)?
+        bounded = match backing.view(0, backing.len()):
+            Some(selected) => selected
+            None => return Err("missing hostile fixture")
+        mut limited = crumb_result(Budget.create(bytes=64, elements=64, depth=2))?
+        mut hostile = EncodingCursor.create(bounded).map_err((error) => error.kind.value())?
+        if data == b"\x7f":
+            assert hostile.frame(limited).is_err()
+        else:
+            assert hostile.metadata(limited).is_err()
+    index_owner = MappedFile.owned(b"\x01\x00")?
+    index_view = match index_owner.view(0, index_owner.len()):
+        Some(selected) => selected
+        None => return Err("missing hostile index fixture")
+    mut count_budget = crumb_result(Budget.create(bytes=64, elements=64, depth=2))?
+    mut count_cursor = EncodingCursor.create(index_view).map_err((error) => error.kind.value())?
+    match read_index(count_cursor, 4000000000, count_budget):
+        Ok(_) => return Err("a huge index count bypassed the element allowance")
+        Err(error) => assert error.kind == BinaryFailure.LimitExceeded
+    return Ok(None)
+
+
+const ENUM_ID: FrozenBytes = b"abcdef"
+const READY_ID: FrozenBytes = b"ready!"
+const OTHER_ID: FrozenBytes = b"other!"
+const EMPTY_NAMES: FrozenList[FrozenStr] = []
+const EMPTY_FIELDS: FrozenList[FieldInfo] = []
+const EMPTY_EXTRA: FrozenDict[FrozenStr, FrozenStr] = {}
+const READY_VARIANTS: FrozenList[VariantInfo] = [VariantInfo(
+    name="Ready", identity=READY_ID, description=None, fields=EMPTY_FIELDS, extra=EMPTY_EXTRA,
+    renamed_from=EMPTY_NAMES, renamed_from_lifecycle=None,
+)]
+const OTHER_VARIANTS: FrozenList[VariantInfo] = [VariantInfo(
+    name="Other", identity=OTHER_ID, description=None, fields=EMPTY_FIELDS, extra=EMPTY_EXTRA,
+    renamed_from=EMPTY_NAMES, renamed_from_lifecycle=None,
+)]
+
+
+def enum_shape(variants: FrozenList[VariantInfo]) -> ShapeInfo:
+    """Keep the nominal selector constant while changing the reader's exact alternative facts."""
+    return ShapeInfo(
+        name="Status", identity=Some(ENUM_ID), selector=Some("enum@616263646566"), spelling=None,
+        renamed_from=EMPTY_NAMES, renamed_from_lifecycle=None, fields=EMPTY_FIELDS, variants=variants,
+    )
+
+
+def check_variant_plan_reuse() -> Result[None, str]:
+    """A repeated empty alternative spends only its tag and index reads, and a different reader cannot reuse it."""
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    written = crumb_result(admit(Description(metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Enum")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(b"abcdef\x00")),
+        MetadataEntry(key="path", value=Metadata.Text("Status")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="variants", value=Metadata.List([Metadata.Map([
+            MetadataEntry(key="id", value=Metadata.Binary(b"ready!")),
+            MetadataEntry(key="name", value=Metadata.Text("Ready")),
+            MetadataEntry(key="properties", value=Metadata.Map([])),
+            MetadataEntry(key="fields", value=Metadata.List([])),
+        ])])),
+    ]), mode=DescriptionMode.Inline), registry, budget))?
+    dictionary = Dictionary(entries=[written], slots={"61626364656600": 0})
+    owner = MappedFile.owned(b"\x00\x01\x00")?
+    view = match owner.view(0, owner.len()):
+        Some(selected) => selected
+        None => return Err("missing enum cell")
+    shared = RowCompatibility.create()
+    mut first = TypedCellSource.create_root(written, view, 0, dictionary, budget, Some(shared))
+    _ = crumb_result(first.begin_variant(enum_shape(READY_VARIANTS)))?
+    crumb_result(first.end_variant())?
+    before_bytes, before_elements = budget.codec_allowance()
+    mut second = TypedCellSource.create_root(written, view, 0, dictionary, budget, Some(shared))
+    selected = crumb_result(second.begin_variant(enum_shape(READY_VARIANTS)))?
+    crumb_result(second.end_variant())?
+    after_bytes, after_elements = budget.codec_allowance()
+    assert selected.identity == READY_ID
+    assert before_bytes - after_bytes == 3
+    assert before_elements - after_elements == 2
+    mut different = TypedCellSource.create_root(written, view, 0, dictionary, budget, Some(shared))
+    assert different.begin_variant(enum_shape(OTHER_VARIANTS)).is_err()
+    return Ok(None)

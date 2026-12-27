@@ -1,11 +1,28 @@
 """Compaction keeps the input path and pending output within one working limit."""
 
 from std.tempfile import TemporaryDirectory
-from loaf.error_text import io_result, store_result
-from loaf.store import begin, commit, delete, get, put, snapshot
-from loaf.store.collection import collect_layouts
+from rust::std::vec import Vec
+from loaf.error_text import io_result, store_io_result, store_result
+from loaf.store import begin, commit, delete, fork, get, put, snapshot, view_snapshot
+from loaf.store.collection import collect_layouts, collect_records
+from loaf.store.collection_page_walk import PageWalk
+from loaf.store.collection_verified import PageVisit, VerifiedPages
+from loaf.store.collection_names import CollectionNames, collection_marks_written
+from loaf.store.index import FANOUT, Entry, Page, entries, page_reads, pages_written
+from loaf.store.files import index_failure, observe_work
+from loaf.store.path import StorePath
+from loaf.store.segment_relocation import SegmentRelocation
+from loaf.store.work_budget import WorkBudget
+from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
 from loaf.store.compaction import COMPACTION_BYTES, compact_bounded
 from loaf.store.disk import root as disk_root
+
+static relocation_packs: int = 0
+static relocation_index_bytes: int = 0
+static ordering_runs: int = 0
+static page_mark_files: int = 0
+static page_mark_error: Option[str] = None
 
 
 pub def test_compaction_accounts_for_live_input_pages() -> Result[None, str]:
@@ -106,4 +123,202 @@ pub def test_collection_moves_the_live_frames_out_of_a_mostly_dead_segment() -> 
 
     second = store_result(collect_layouts(store))?
     assert second.relocated_frames == 0 and second.files == 0, f"the next collection moved {second.relocated_frames}"
+    for allowance in [64 * 1024 * 1024, 8 * 1024 * 1024, 512 * 1024]:
+        relocation_indexes_batches_instead_of_one_file_per_frame(allowance)?
+    relocation_indexes_batches_instead_of_one_file_per_frame(512 * 1024, 2048)?
     return Ok(None)
+
+
+def relocation_indexes_batches_instead_of_one_file_per_frame(
+    allowance: int, live_frames: int = 1024,
+) -> Result[None, str]:
+    """
+    Force the former copied-frame table past its memory allowance. Count collection marker writes and index page
+    writes on the normal collector, without a clock: copied locations must be packed together. A fork that shares
+    frames through different leaves must still copy each original extent once, and both views must read back intact.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0)
+    value = "".join(list.repeat("v", 256)).encode("utf-8")
+    mut writing = begin(store_result(snapshot(store))?)
+    for number in range(4096):
+        writing = put(writing, fixture_frame_key(number), value)
+    _ = store_result(commit(writing))?
+    mut deleting = begin(store_result(snapshot(store))?)
+    for number in range(live_frames, 4096):
+        deleting = delete(deleting, fixture_frame_key(number))
+    _ = store_result(commit(deleting))?
+    _ = store_result(fork(store_result(snapshot(store))?, "reader"))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "frame-1000-added", b"extra")))?
+
+    if allowance == 64 * 1024 * 1024:
+        relocation_lookup_follows_logical_leaves(store, live_frames)?
+
+    written = collection_marks_written()
+    pages = pages_written()
+    relocation_packs = 0
+    relocation_index_bytes = 0
+    ordering_runs = 0
+    page_mark_files = 0
+    page_mark_error = None
+    observe_work(WorkObserver(start=Some(start_relocation_work), finish=Some(count_relocation_work)))
+    collected = collect_records(store, (_key, _value) => Ok([]), false, allowance)
+    observe_work(WorkObserver())
+    report = store_result(collected)?
+    if let Some(error) = page_mark_error:
+        return Err(error)
+    assert page_mark_files == 0, f"page traversal materialized {page_mark_files} individual visited files"
+    marks = collection_marks_written() - written
+    indexed = pages_written() - pages
+    println(
+        f"relocation: allowance={allowance}; copied={report.relocated_frames}; marker writes={marks}; "
+        + f"location packs={relocation_packs}; index bytes={relocation_index_bytes}; page writes={indexed}; "
+        + f"ordering runs={ordering_runs}; page marker files={page_mark_files}",
+    )
+    assert report.relocated_frames == live_frames, "shared frames were copied more than once or never relocated"
+    if allowance == 64 * 1024 * 1024:
+        assert ordering_runs == 1, "a bounded fixture rewrote its ordering input through unnecessary merges"
+        assert marks + relocation_packs < 128, f"relocation wrote {marks} markers and {relocation_packs} packs"
+    assert (
+        relocation_index_bytes > 0 and relocation_index_bytes < live_frames * 512
+    ), "copied-index pages were rewritten"
+    assert relocation_packs > 0, "relocation did not report its packed location writes"
+    selected = store_result(snapshot(store))?
+    for view in [selected, store_result(view_snapshot(selected, "reader"))?]:
+        for number in range(4096):
+            expected = match number < live_frames:
+                true => Some(value)
+                false => None
+            assert (
+                store_result(get(view, fixture_frame_key(number)))? == expected
+            ), "relocation changed a selected value"
+    assert store_result(get(selected, "frame-1000-added"))? == Some(b"extra")
+    assert store_result(get(store_result(view_snapshot(selected, "reader"))?, "frame-1000-added"))? is None
+    if allowance == 512 * 1024 and live_frames == 2048:
+        page_frontiers_reuse_complete_waves(store)?
+    assert len(io_result(scratch.path().joinpath("publication-staging").iterdir())?) == 0
+    return Ok(None)
+
+
+def page_frontiers_reuse_complete_waves(store: StorePath) -> Result[None, str]:
+    """Exercise broad and sparse visited queries and a later payload-role upgrade at a spilling allowance."""
+    work = store_result(WorkBudget.open(512 * 1024))?
+    scratch = store.joinpath("frontier-proof")
+    mut walk = PageWalk.open(store, scratch, work, VerifiedPages(), 5)
+    selected = store_result(snapshot(store))?
+    store_result(walk.enqueue(PageVisit(reference=selected.index), false))?
+    mut leaves: list[str] = []
+    while let Some(mut page) = store_result(walk.next())?:
+        if page.page.level == 0:
+            # The test keeps names past complete to ask the same traversal inputs again in later lease waves.
+            leaves.append(page.reference.clone())
+        store_result(walk.complete(page))?
+    assert len(leaves) > FANOUT, "the fixture did not spill a complete leaf frontier"
+    for reference in leaves:
+        store_result(walk.enqueue(PageVisit(reference=reference), false))?
+    assert store_result(walk.next())? is None, "a broad unchanged wave reopened checked pages"
+    reference = leaves[len(leaves) - 1]
+    store_result(walk.enqueue(PageVisit(reference=reference), false))?
+    assert store_result(walk.next())? is None, "a sparse unchanged root reopened a checked page"
+    store_result(walk.enqueue(PageVisit(reference=reference), true))?
+    mut upgraded = match store_result(walk.next())?:
+        Some(found) => found
+        None => return Err("a layout visit suppressed the later payload role")
+    assert upgraded.payloads and not upgraded.layout, "a role upgrade repeated physical byte accounting"
+    store_result(walk.complete(upgraded))?
+    assert store_result(walk.next())? is None
+    store_result(walk.enqueue(PageVisit(reference=reference), true))?
+    assert store_result(walk.next())? is None, "the visited set forgot a completed payload role"
+    store_result(walk.close())?
+    assert work.peak() <= 512 * 1024
+    store_io_result(scratch.store_remove_tree())?
+    return Ok(None)
+
+
+def start_relocation_work() -> Option[Clock]:
+    """Enable the collector's existing operation observer only during the counted fixture."""
+    return begin_span(true)
+
+
+def count_relocation_work(
+    operation: Operation, key: str, clock: Option[Clock], written_bytes: int, records: int,
+) -> None:
+    """Count ordering cohorts and copied-location packs, excluding ordinary collection output."""
+    if clock is None or (operation != Operation.StoreDirectorySync and operation != Operation.StorePagesStage):
+        return
+    normalized = key.replace("\\", "/")
+    if operation == Operation.StoreDirectorySync and normalized.endswith("/indexes"):
+        match count_page_mark_files(disk_root(key[:-8])):
+            Ok(found) => page_mark_files = max([page_mark_files, found])
+            Err(error) => page_mark_error = Some(error)
+    if operation == Operation.StorePagesStage and "/frame-order/" in normalized:
+        ordering_runs += 1
+    if operation == Operation.StorePagesStage and normalized.endswith("/copies"):
+        relocation_packs += records
+        relocation_index_bytes += written_bytes
+
+
+def count_page_mark_files(root: StorePath) -> Result[int, str]:
+    """Count the old one-file-per-visited-page backing at the existing pre-cleanup sweep barrier."""
+    directory = root.joinpath("publication-staging/mark/marks/collection/pages")
+    if not directory.is_dir():
+        return Ok(0)
+    mut count = 0
+    mut shards = store_io_result(directory.store_open_children())?
+    while let Some(shard) = store_io_result(shards.next())?:
+        if len(shard.name()) != 2 or not shard.is_dir():
+            continue
+        mut files = store_io_result(shard.store_open_children())?
+        while let Some(file) = store_io_result(files.next())?:
+            if file.is_file() and len(file.name()) == 64:
+                count += 1
+    return Ok(count)
+
+
+def relocation_lookup_follows_logical_leaves(store: StorePath, live_frames: int) -> Result[None, str]:
+    """Count mapping paths for logical leaves over hash-ordered physical frames; a cache hit still counts a step."""
+    staged = store.joinpath("lookup-proof")
+    work = store_result(WorkBudget.open(32 * 1024 * 1024))?
+    names = store_result(WorkBudget.open(24 * 1024 * 1024))?
+    mut relocation = SegmentRelocation.open(
+        store, staged, 8 * 1024 * 1024, work,
+        CollectionNames.open(staged.joinpath("usage"), names, 2),
+        CollectionNames.open(staged.joinpath("moved"), names, 2),
+    )
+    wanted = set([fixture_frame_key(number) for number in range(live_frames)])
+    current = store_result(snapshot(store))?
+    selected = [
+        entry for entry in store_result(entries(store, current.index).map_err(index_failure))?
+        if entry.key in wanted
+    ]
+    assert len(selected) == live_frames
+    mut pages: list[Page] = []
+    for start in range(0, len(selected), FANOUT):
+        mut chunk: list[Entry] = []
+        for position in range(start, min([start + FANOUT, len(selected)])):
+            chunk.append(selected[position])
+        pages.append(Page(level=0, entries=chunk))
+    for page in pages:
+        store_result(relocation.count(page))?
+    assert store_result(relocation.choose())?, "the lookup fixture did not choose its mostly dead source segment"
+    for page in pages:
+        store_result(relocation.copy(page))?
+        store_result(relocation.fold())?
+    store_result(relocation.finish())?
+    batches = len(pages)
+    before = page_reads()
+    while len(pages) > 0:
+        mut page = Vec.remove(pages, 0usize)
+        store_result(relocation.retarget(page))?
+    reads = page_reads() - before
+    println(f"relocation lookup: logical leaves={batches}; mapping page steps={reads}")
+    assert reads <= 3 * batches, "logical leaves scattered their lookups across the physical mapping"
+    store_io_result(staged.store_remove_tree())?
+    return Ok(None)
+
+
+def fixture_frame_key(number: int) -> str:
+    """Include a non-ASCII owner containing the private join delimiter among ordinary keys."""
+    if number == 0:
+        return "främé\u{0}\t0"
+    return f"frame-{number}"

@@ -29,7 +29,7 @@ from pub::incan_platform.store import (
     owned, read_frame, stage_delete,
 )
 from pub::incan_platform.store.collection import (
-    PayloadMarking, PayloadWitnesses, Reclaimed, StoredPayload, collect_selected_records, inspect_payloads,
+    PayloadMarking, PayloadWitnesses, StoredPayload, collect_selected_records, inspect_payloads,
     payload_frame,
 )
 from pub::incan_platform.store.disk import root as disk_root
@@ -82,9 +82,9 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
 
     1. Trace live registrations, leases, installed libraries and saved selections, then expire unreachable units and
        the link inputs no retained unit reads.
-    2. Retire editor views whose owners ended, then reclaim storage without a current record or live lease. Settle the
-       evaluation history against the generations that mark expired and publish it once. When the dead frames in
-       retained segments reach half their live frames, rewrite the live frames; after either, collect layouts once.
+    2. Retire editor views whose owners ended, then mark and reclaim storage without a current record or live lease.
+       Settle evaluation history against the generations that mark expired and publish it once. Finally compact
+       layouts once, rewriting retained segments whose dead frames reach half their live frames.
     3. Clear abandoned staging and report the count retained by expiry.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
@@ -105,7 +105,7 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         references=Some((key, value) => payload_references(key, value)),
         profile=payload_codec_profile(),
     )
-    collected = collect_selected_records(store_path(store), marking).map_err(store_failure)?
+    collected = collect_selected_records(store_path(store), marking, repack=false).map_err(store_failure)?
     mut result = Collected(
         kept=expired.kept,
         removed=expired.records,
@@ -123,7 +123,8 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
         keyed_scopes=expired.keyed_scopes,
     )
     settled = publish_expired_history(store)?
-    compact_dead_frames(store, collected, result, settled)?
+    if settled or not collected.census_clean:
+        collect_settled_layouts(store, result)?
     # 3. Staging is cleared only under its producer's free claim.
     staging_cleared, staging_bytes = collect_staging(store)?
     result.staging_cleared = staging_cleared
@@ -131,28 +132,26 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     return Ok(result)
 
 
-def compact_dead_frames(
-    store: Path, collected: Borrowed[Reclaimed], mut result: Collected, settled: bool,
-) -> Result[None, str]:
+def collect_settled_layouts(store: Path, mut result: Collected) -> Result[None, str]:
     """
-    Report the live frames the collection moved out of segments whose dead frames reached half their live ones; its
-    sweep removed those segments. Once `settled` history replaced the marked manifest, collect once more: payloads
-    were swept already, so that collection marks layouts alone.
+    Compact once after all logical expiry, then collect layouts the final roots and live leases no longer select.
+    Payloads were swept before history settled, so this pass marks layouts alone. Report the physical work here rather
+    than copying history rows that the same collection then expires.
     """
-    if collected.relocated_frames > 0:
+    final = collect_selected_records(store_path(store), PayloadMarking()).map_err(store_failure)?
+    result.layouts_removed += final.files
+    result.bytes_reclaimed += final.bytes
+    result.claims_retired += final.claims
+    result.segment_bytes = final.segment_bytes
+    result.live_segment_bytes = final.live_segment_bytes
+    result.compacted_frames = final.relocated_frames
+    result.compacted_segments = final.relocated_segments
+    result.compacted_segment_bytes = final.relocated_segment_bytes
+    if final.relocated_frames > 0:
         trace(
-            f"bakery {store.0}: moved {collected.relocated_frames} live frames into "
-            + f"{collected.relocated_segments} segments",
+            f"bakery {store.0}: moved {final.relocated_frames} live frames into "
+            + f"{final.relocated_segments} segments",
         )
-    result.compacted_frames = collected.relocated_frames
-    result.compacted_segments = collected.relocated_segments
-    result.compacted_segment_bytes = collected.relocated_segment_bytes
-    if not settled:
-        return Ok(None)
-    again = collect_selected_records(store_path(store), PayloadMarking()).map_err(store_failure)?
-    result.layouts_removed += again.files
-    result.bytes_reclaimed += again.bytes
-    result.claims_retired += again.claims
     return Ok(None)
 
 

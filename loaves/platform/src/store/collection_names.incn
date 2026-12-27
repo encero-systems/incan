@@ -4,7 +4,8 @@ operation's allowance, and on scratch storage, with only one live-segment counte
 """
 
 from rust::std::cell import RefCell
-from rust::std::mem import drop
+from rust::std::collections import HashMap
+from rust::std::mem import drop, take
 from rust::std::rc import Rc
 from std.primitives.crumb.values import IntegerValue, Value
 from std.primitives.hash import sha256
@@ -101,14 +102,14 @@ pub class CollectionNames:
             return Ok(false)
         if self.keep(name, 0)?:
             return Ok(true)
-        self.write(name, 0)?
         prior = self.memo.replace(NameMemo())
         prior_bytes = prior.bytes.clone()
+        drop(prior)
+        self.work.release(prior_bytes)?
+        self.write(name, 0)?
         charge = inventory_bytes(name)
         self.work.reserve(charge, "collection physical mark receipt")?
         _ = self.memo.replace(NameMemo(name=name, bytes=charge, present=true))
-        drop(prior)
-        self.work.release(prior_bytes)?
         return Ok(true)
 
     pub def increment(mut self, name: str, amount: int) -> Result[None, StoreError]:
@@ -126,15 +127,18 @@ pub class CollectionNames:
         if name != self.recent or self.recent_bytes == 0:
             if self.dirty:
                 self.write(self.recent, self.amount)?
-            # Own the eight-byte charge before replacing the cached key and its reservation.
-            prior_bytes = self.recent_bytes.clone()
+            # The flushed name has no further reader; release it before decoding and owning its replacement.
+            prior = take(self.recent)
+            drop(prior)
+            self.work.release(self.recent_bytes)?
+            self.recent_bytes = 0
+            self.dirty = false
+            stored = self.stored_amount(name)?
             charge = inventory_bytes(name)
             self.work.reserve(charge, "collection live-segment counter")?
-            self.amount = self.stored_amount(name)?
+            self.amount = stored
             self.recent = name
             self.recent_bytes = charge
-            self.dirty = false
-            self.work.release(prior_bytes)?
         self.amount += amount
         self.dirty = true
         return Ok(None)
@@ -145,6 +149,36 @@ pub class CollectionNames:
             return Err(failure(StoreFailure.Integrity, name, "collection bound a name twice; report this store"))
         if self.keep(name, 0, target)?:
             return Ok(None)
+        return self.write(name, 0, target)
+
+    pub def rebind(mut self, name: str, target: str) -> Result[None, StoreError]:
+        """
+        Replace a planned selection without rereading its row; an empty target clears it. The caller owns a namespace
+        of zero-count memberships and has already established this name's presence. Counter namespaces use increment.
+        """
+        mut table = self.table.replace(MarkTable())
+        if not table.spilled:
+            if name not in table.names:
+                _ = self.table.replace(table)
+                return Err(failure(StoreFailure.Integrity, name, "collection binding was not planned"))
+            previous = binding_bytes(table.bound.get(name).unwrap_or(""))
+            charge = binding_bytes(target)
+            if table.bytes + charge - previous <= self.allowance:
+                match self.work.reserve(max([charge - previous, 0]), "collection bound name"):
+                    Err(error) =>
+                        _ = self.table.replace(table)
+                        return Err(error)
+                    Ok(_) => pass
+                if target == "":
+                    _ = HashMap.remove(table.bound, name)
+                else:
+                    table.bound[name] = target
+                table.bytes += charge - previous
+                _ = self.table.replace(table)
+                return self.work.release(max([previous - charge, 0]))
+            self.spill(table)?
+            return self.write(name, 0, target)
+        _ = self.table.replace(table)
         return self.write(name, 0, target)
 
     pub def bound(self, name: str) -> Result[Option[str], StoreError]:
@@ -160,7 +194,10 @@ pub class CollectionNames:
         cells = self.read_row(path, "collection bound name")?
         if text(path.value, cells[0])? != name:
             return Err(failure(StoreFailure.Integrity, path.value, "collection binding names another page"))
-        return Ok(Some(text(path.value, cells[2])?))
+        target = text(path.value, cells[2])?
+        if target == "":
+            return Ok(None)
+        return Ok(Some(target))
 
     pub def value(self, name: str) -> Result[int, StoreError]:
         """Read the exact total, including the one scalar still owned by the active counter cache."""
@@ -171,7 +208,7 @@ pub class CollectionNames:
         return self.stored_amount(name)
 
     pub def cursor(mut self) -> Result[CollectionNameCursor, StoreError]:
-        """Flush the sole pending counter and stream this namespace without materializing its names."""
+        """Flush the pending counter and return a charged listing or shard stream; filtering borrows this namespace."""
         if not self.spilled():
             table = self.table.replace(MarkTable())
             listed = [name for name in table.names.keys()]
@@ -179,9 +216,8 @@ pub class CollectionNames:
             _ = self.table.replace(table)
             # The listing holds the same names the table already charges, so it reserves their bytes once more.
             self.work.reserve(listing, "collection mark listing")?
-            return Ok(CollectionNameCursor(
-                prefixes=None, work=self.work, shape=self.shape, listed=listed, listing=listing,
-            ))
+            # Share the existing table only for selection filtering; no marker payload is copied.
+            return Ok(CollectionNameCursor.in_memory(self.work, self.shape, listed, listing, self.table.clone()))
         self.flush()?
         mut prefixes: Option[StoreDirectory] = None
         if self.directory.is_dir():
@@ -210,9 +246,7 @@ pub class CollectionNames:
         if table.spilled:
             _ = self.table.replace(table)
             return Ok(false)
-        mut charge = inventory_bytes(name) + 16
-        if target != "":
-            charge += inventory_bytes(target)
+        charge = inventory_bytes(name) + 16 + binding_bytes(target)
         if table.bytes + charge <= self.allowance:
             match self.work.reserve(charge, "collection mark table"):
                 Err(error) =>
@@ -225,12 +259,16 @@ pub class CollectionNames:
             table.bytes += charge
             _ = self.table.replace(table)
             return Ok(true)
+        self.spill(table)?
+        return Ok(false)
+
+    def spill(self, table: MarkTable) -> Result[None, StoreError]:
+        """Transfer one complete bounded table to its existing row files, then release its in-memory reservation."""
         released = table.bytes.clone()
         _ = self.table.replace(MarkTable(spilled=true))
         for held in table.names.keys():
             self.write(held, table.names[held], table.bound.get(held).unwrap_or(""))?
-        self.work.release(released)?
-        return Ok(false)
+        return self.work.release(released)
 
     def flush(mut self) -> Result[None, StoreError]:
         """Publish the one dirty scalar before replacing its key or opening a complete membership cursor."""
@@ -276,27 +314,60 @@ pub class CollectionNames:
 
 
 pub class CollectionNameCursor:
-    """Own one shard stream and one bounded decoded marker, never the complete mark inventory."""
+    """Own a charged listing or shard stream and one active row; filtering borrows the namespace until completion."""
 
     pub prefixes: Option[StoreDirectory]
     pub work: WorkBudget
     pub shape: StoreRow
     pub listed: list[str] = []
     pub listing: int = 0
+    memory: Option[Rc[RefCell[MarkTable]]] = None
     position: int = 0
     files: Option[StoreDirectory] = None
     charge: int = 0
 
+    @staticmethod
+    pub def in_memory(
+        work: WorkBudget, shape: StoreRow, listed: list[str], listing: int, table: Rc[RefCell[MarkTable]],
+    ) -> Self:
+        """Own an already-charged listing and one shared namespace handle without exposing mutable cursor state."""
+        return CollectionNameCursor(
+            prefixes=None, work=work, shape=shape, listed=listed, listing=listing, memory=Some(table),
+        )
+
     pub def next(mut self) -> Result[Option[str], StoreError]:
-        """Release the previous marker before admitting the next one from the next nonempty shard."""
+        """Stream one membership, releasing the previous marker before admitting another."""
+        return self.advance(false)
+
+    pub def next_unbound(mut self) -> Result[Option[str], StoreError]:
+        """Stream pending selections from an unchanged namespace, using each already-decoded marker's binding."""
+        return self.advance(true)
+
+    def advance(mut self, pending_only: bool) -> Result[Option[str], StoreError]:
+        """Share one bounded inventory walk; ordinary membership readers do not inspect or copy binding values."""
         self.work.release(self.charge)?
         self.charge = 0
-        if self.position < len(self.listed):
+        while self.position < len(self.listed):
+            name = self.listed[self.position]
             self.position += 1
-            return Ok(Some(self.listed[self.position - 1]))
+            if pending_only:
+                memory = match self.memory:
+                    Some(found) => found
+                    None => return Err(failure(StoreFailure.Integrity, name, "selection iterator lost its owner"))
+                table = memory.replace(MarkTable())
+                selected = name in table.bound
+                _ = memory.replace(table)
+                if selected:
+                    continue
+            return Ok(Some(name))
         if self.listing > 0:
+            listed = take(self.listed)
+            drop(listed)
+            self.memory = None
             self.work.release(self.listing)?
             self.listing = 0
+            self.position = 0
+        self.memory = None
         loop:
             if let Some(files) = self.files.as_mut():
                 if let Some(path) = files.next().map_err((error) => io_failure(files.directory, error))?:
@@ -304,6 +375,12 @@ pub class CollectionNameCursor:
                     self.charge = reserve_decode(self.work, size, "collection physical mark iterator")?
                     data = path.store_read_bytes().map_err((error) => io_failure(path, error))?
                     cells = self.shape.decode(path.value, data)?
+                    if pending_only and text(path.value, cells[2])? != "":
+                        drop(cells)
+                        drop(data)
+                        self.work.release(self.charge)?
+                        self.charge = 0
+                        continue
                     return Ok(Some(text(path.value, cells[0])?))
             self.files = None
             if let Some(prefixes) = self.prefixes.as_mut():
@@ -311,6 +388,13 @@ pub class CollectionNameCursor:
                     self.files = Some(path.store_open_children().map_err((error) => io_failure(path, error))?)
                     continue
             return Ok(None)
+
+
+def binding_bytes(target: str) -> int:
+    """An absent binding retains no separate target; a selected target owns its charged name."""
+    if target == "":
+        return 0
+    return inventory_bytes(target)
 
 
 def name_shape() -> StoreRow:
@@ -339,3 +423,10 @@ def text(key: str, cell: Value) -> Result[str, StoreError]:
     if let Value.Text(value) = cell:
         return Ok(value)
     return Err(failure(StoreFailure.Integrity, key, "invalid collection mark name"))
+
+
+pub def membership_bytes() -> Result[bytes, StoreError]:
+    """The existing empty membership row, shared by private ordered sets without a new record kind."""
+    return name_shape().encode("collection membership", [
+        Value.Text(""), Value.Integer(IntegerValue.Signed(0)), Value.Text(""),
+    ])

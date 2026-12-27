@@ -241,7 +241,6 @@ fn scalar(
         "string" => Value::Text(read_text(&mut cursor, budget)?),
         "binary" => {
             let raw = cursor.frame(budget)?;
-            budget.bytes(raw.len()).place(origin)?;
             let bytes = match mapped {
                 Some(backing) => {
                     let start = cursor.absolute() - raw.len();
@@ -250,7 +249,10 @@ fn scalar(
                         .ok_or_else(|| at("invalid_offsets", start))?;
                     hash::Binary::Mapped(view)
                 }
-                None => hash::Binary::Owned(raw.to_vec()),
+                None => {
+                    budget.bytes(raw.len()).place(origin)?;
+                    hash::Binary::Owned(raw.to_vec())
+                }
             };
             Value::Binary(bytes)
         }

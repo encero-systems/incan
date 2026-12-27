@@ -61,12 +61,15 @@ def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[in
     return Ok(reference)
 
 
-pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str, IndexError]:
+pub def install_pack(
+    root: Path, writer: PageWriter, staged: Path, ordered: bool = true,
+) -> Result[str, IndexError]:
     """
     Install the pages `writer` gathered as one pack in the index directory, named by its content digest: written in
     `staged`, its bytes synchronized before the name appears, so an installed pack always holds its complete content.
     An installed pack of that name already holds these bytes and is kept. Returns the pack's name, or an empty name
-    when no page was written. The index directory must exist.
+    when no page was written. The index directory must exist. Only operation-private indexes that never enter a
+    published root may set `ordered=false`: their complete writes need no crash durability and are discarded on exit.
     """
     held = writer.state.as_ref().borrow()
     data = pack_bytes(held.deref())
@@ -79,7 +82,8 @@ pub def install_pack(root: Path, writer: PageWriter, staged: Path) -> Result[str
     staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
     written = staged.joinpath(f"{name}.pack")
     written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
-    written.store_sync_ordered().map_err((error) => not_installed(written, error))?
+    if ordered:
+        written.store_sync_ordered().map_err((error) => not_installed(written, error))?
     written.store_replace(target).map_err((error) => not_installed(target, error))?
     return Ok(name)
 

@@ -30,14 +30,16 @@ from std.primitives.hex import hexlify
 from std.primitives.views import MappedFile, MappedView
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.path import StoreIoError, StorePath as Path
-from loaf.store.page_request import PageRequest, page_request
+from loaf.store.page_request import PageRequest, page_request, private_page_request
 from loaf.store.page_proofs import PageProof, RequestPages, Span
 from loaf.store.index_packs import PageWriter, install_pack
 from loaf.store.index_page_encoding import encode_page, page_version
 from loaf.store.segment_data import COORDINATE_BYTES, INLINE_VALUE_DIGEST_KIND
 
-const FANOUT: int = 32
-const NAME_BYTES: int = 64
+# The page fan-out shared by ordinary insertion and ordered streaming construction.
+pub const FANOUT: int = 32
+# The encoded width of a content-named index pack or record segment.
+pub const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
 pub const CHECKED_PAGE_BYTES: int = 8388608
 # Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
@@ -326,6 +328,84 @@ pub def find(root: Path, top: str, key: str) -> Result[Option[Location], IndexEr
     return find_location(root, top, key, false, pages)
 
 
+model LookupPage:
+    """One pending key range; it owns a reference and scalars, never an ancestor layout."""
+
+    reference: str
+    lower: int
+    upper: int
+    parent_level: int = 64
+
+
+pub def find_many(
+    root: Path, top: str, keys: Borrowed[list[str]], page_allowance: Option[int] = None,
+) -> Result[dict[str, Location], IndexError]:
+    """Return present locations through one union of search paths; missing keys are omitted and repeats coalesce."""
+    mut request = page_request()
+    return find_many_in(request, root, top, keys, page_allowance)
+
+
+pub def find_many_in(
+    mut request: BorrowedMut[PageRequest], root: Path, top: str, keys: Borrowed[list[str]],
+    page_allowance: Option[int] = None,
+) -> Result[dict[str, Location], IndexError]:
+    """
+    Borrow an existing request and checked-page policy. Each needed page opens once per batch; its layout closes
+    before queued children open. The caller owns query, frontier and result metadata and the request's admissions;
+    `page_allowance` bounds the single active page and its spans. Keys need not be sorted or unique.
+    """
+    mut found: dict[str, Location] = {}
+    if top == "" or len(keys) == 0:
+        return Ok(found)
+    ordered = sorted([key.clone() for key in keys])
+    mut pending = [LookupPage(reference=top, lower=0, upper=len(ordered))]
+    while len(pending) > 0:
+        job = pending.pop()
+        lookup_page(request, root, job, ordered, pending, found, page_allowance)?
+    return Ok(found)
+
+
+def lookup_page(
+    mut request: BorrowedMut[PageRequest], root: Path, job: LookupPage, keys: Borrowed[list[str]],
+    mut pending: BorrowedMut[list[LookupPage]], mut found: BorrowedMut[dict[str, Location]], allowance: Option[int],
+) -> Result[None, IndexError]:
+    """Read one page, resolve its leaf requests or queue disjoint child ranges, then release its layout on return."""
+    page = mapped_page_at(request, located_page(root, job.reference)?, true, allowance)?
+    if page.level > 63 or (job.parent_level < 64 and page.level + 1 != job.parent_level):
+        return Err(malformed_at(job.reference, "a child has the wrong index level"))
+    if page.level == 0:
+        for position in range(job.lower, job.upper):
+            if let Some(span) = select_span(page, keys[position], false).map_err(
+                (detail) => malformed_at(job.reference, detail),
+            )?:
+                location = location_at(page, span).map_err((detail) => malformed_at(job.reference, detail))?
+                # The answer owns this bounded key after the sorted request vector leaves.
+                _ = HashMap.insert(found, keys[position].clone(), location)
+        return Ok(None)
+    # Copy this scalar counter rather than borrowing the read-only job descriptor.
+    mut start = job.lower.clone()
+    while start < job.upper:
+        span = match select_span(page, keys[start], true).map_err((detail) => malformed_at(job.reference, detail))?:
+            Some(found) => found
+            None =>
+                start += 1
+                continue
+        mut end = start + 1
+        while end < job.upper:
+            same = match select_span(page, keys[end], true).map_err((detail) => malformed_at(job.reference, detail))?:
+                Some(candidate) => candidate.key == span.key
+                None => false
+            if not same:
+                break
+            end += 1
+        pending.append(LookupPage(
+            reference=child_at(page, span).map_err((detail) => malformed_at(job.reference, detail))?,
+            lower=start, upper=end, parent_level=page.level,
+        ))
+        start = end
+    return Ok(None)
+
+
 pub def search(root: Path, top: str, key: str) -> Result[SearchResult, IndexError]:
     """Find one location and bind the answer to every authenticated page examined on its search path."""
     mut pages: list[str] = []
@@ -426,6 +506,7 @@ pub class IndexCursor:
     request: PageRequest
     stack: list[CursorPage] = []
     allowance: Option[int] = None
+    detached: bool = false
     pub working_bytes: int = 0
     pub peak_working_bytes: int = 0
 
@@ -438,6 +519,14 @@ pub class IndexCursor:
     pub def seek(root: Path, top: str, prefix: str, lower: str) -> Self:
         """Start the prefix walk at a checked inclusive lower key in that prefix."""
         return IndexCursor(root=root, prefix=prefix, lower=lower, top=top, request=page_request())
+
+    @staticmethod
+    pub def open_private(root: Path, top: str, allowance: int, prefix: str = "") -> Self:
+        """Read private pages into bounded owned extents, releasing each pack before its descendants open."""
+        return IndexCursor(
+            root=root, prefix=prefix, lower=prefix, top=top, request=private_page_request(), allowance=Some(allowance),
+            detached=true,
+        )
 
     pub def limit_next(mut self, allowance: int) -> None:
         """Share the caller's remaining capacity and measure the peak of the next advance."""
@@ -478,7 +567,13 @@ pub class IndexCursor:
         capacity = match self.allowance:
             Some(ceiling) => Some(ceiling - self.working_bytes)
             None => None
-        page = mapped_page_at(self.request, location, keep=false, cursor_capacity=capacity)?
+        mut page = mapped_page_at(self.request, location, keep=false, cursor_capacity=capacity)?
+        if self.detached:
+            # Keep only this page's bytes, not its whole pack once per ancestor. No retained cache or file admission.
+            page = Layout(
+                view=checked_copy(location.file, page.view)?, level=page.level, spans=page.spans,
+                version=page.version, pack=page.pack,
+            )
         mut reserved = 0
         if capacity is not None:
             reserved = cursor_page_bytes(page.view.len(), len(page.spans.as_ref()))
@@ -824,7 +919,7 @@ def stamped_page_at(
             return Ok((CHECKED.keep(binding, decoded, usage)?, stamp))
 
 
-def cursor_page_bytes(length: int, count: int) -> int:
+pub def cursor_page_bytes(length: int, count: int) -> int:
     """Charge the resident extent, span allocation with growth room, and the cursor's page descriptor."""
     return length + count * 48 + 256
 
@@ -1163,7 +1258,7 @@ pub def write_index(root: Path, staged: Path, leaves: list[Entry]) -> Result[str
     return Ok(installed_reference(top, pack))
 
 
-def sorted_entries(additions: list[Entry]) -> list[Entry]:
+pub def sorted_entries(additions: list[Entry]) -> list[Entry]:
     """Additions in key order, the last one per key kept."""
     mut by_key: Dict[str, Entry] = {}
     for entry in additions:

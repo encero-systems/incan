@@ -5,7 +5,7 @@ from loaf.store import begin, commit, get, snapshot, stage_put
 from loaf.store.files import index_failure
 from loaf.store.index import (
     Entry, Location, REFERENCE_DIGEST_PART, entries, insert, installed_reference, page_directory,
-    pages_written, read_page, write_index,
+    find, find_many, page_reads, pages_written, read_page, write_index,
 )
 from loaf.store.index_page_encoding import encode_page
 from loaf.store.index_packs import PageWriter, install_pack
@@ -20,6 +20,7 @@ pub def test_batched_replacements_write_each_affected_page_once() -> Result[None
     1. Sixteen replacements in one leaf write that leaf and its root, once each.
     2. Replacements in all three leaves write three leaves and one root, once each.
     3. A leaf built in a batch has the same final bytes and digest as entry-by-entry replacement.
+    4. A lookup batch reads the union of its paths once and agrees with independent point answers.
     """
     # 1. Ninety-six keys fill three leaves under one root; none of these replacements splits a page.
     store = root()
@@ -52,6 +53,32 @@ pub def test_batched_replacements_write_each_affected_page_once() -> Result[None
 
     # 3. Fixed frame locations separate page content from the segments and generations different commits create.
     leaf_digest_equivalence()?
+    # 4. Repeated, absent and out-of-order requests still open only the root and its three selected leaves.
+    batched_lookup_matches_point_paths(store, third.views.as_ref()[0].root)?
+    return Ok(None)
+
+
+def batched_lookup_matches_point_paths(store: StorePath, top: str) -> Result[None, str]:
+    """Count mapped-page steps rather than a clock; requests sharing a root must not repeat its search path."""
+    mut wanted = [entry_key(number) for number in range(95, -1, -1)]
+    wanted.extend([entry_key(9), "before", "missing"])
+    before = page_reads()
+    found = store_result(find_many(store, top, wanted).map_err(index_failure))?
+    batched = page_reads() - before
+    assert len(found) == 96
+    before_points = page_reads()
+    for key in wanted:
+        expected = store_result(find(store, top, key).map_err(index_failure))?
+        match expected:
+            Some(location) =>
+                actual = found[key]
+                assert actual.segment == location.segment and actual.offset == location.offset
+                assert actual.length == location.length and actual.digest == location.digest
+                assert actual.tombstone == location.tombstone and actual.inline_value == location.inline_value
+            None => assert key not in found
+    points = page_reads() - before_points
+    println(f"batched lookup: requests={len(wanted)}; page steps={batched}; point steps={points}")
+    assert batched == 4 and batched < points, "a lookup batch repeated a shared mapping path"
     return Ok(None)
 
 

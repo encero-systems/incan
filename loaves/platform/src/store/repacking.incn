@@ -10,20 +10,17 @@ from loaf.store.files import (
     remove_tree, stat_failure, sync_directory,
 )
 from loaf.store.index import (
-    Entry, Page, installed_reference, pack_path, packed_page, page_directory, page_working_bytes,
+    Entry, Page, pack_path, packed_page, page_directory, page_working_bytes,
 )
-from loaf.store.index_page_encoding import encode_page
-from loaf.store.index_packs import PageWriter, install_pack
+from loaf.store.packed_index import PackedPages
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_relocation import SegmentRelocation
+from rust::std::mem import drop
 from loaf.store.work_budget import WorkBudget
 
-# The name tables a repacking keeps open together: seen, usage, moving, moved, batches, dying, the segment census and
-# its relocations, and the plan's states, parents and members.
-const TABLES: int = 11
-# A planned page's state: the rewrite leaves it as it is, or replaces it.
-const UNCHANGED: int = 1
-const CHANGED: int = 2
+# The name tables a repacking keeps open together: seen, usage, moving, moved, dying, the segment census and
+# its relocations, and the plan's parents and members. The replacement table also owns planned selections.
+const TABLES: int = 9
 # Name prefixes in the plan's lists: the length of a name's list, and a chosen pack whose members were changed.
 const COUNT: str = "count\t"
 const SPREAD: str = "spread\t"
@@ -31,11 +28,10 @@ const SPREAD: str = "spread\t"
 
 model Plan:
     """
-    One settlement's tables: each planned page's state, the parents of each unchanged page, and the unchanged pages
-    of each pack not yet chosen, as numbered lists.
+    One settlement's reverse edges: the parents of each unchanged page and the unchanged pages of each pack not yet
+    chosen, as numbered lists. Repacking.moved owns each page's selected or pending replacement.
     """
 
-    states: CollectionNames
     parents: CollectionNames
     members: CollectionNames
 
@@ -44,24 +40,22 @@ pub class Repacking:
     """
     One collection's page census and replacements, with a pack buffer shared across view roots. The census keeps
     each page's level and each pack's live bytes in collection names, in memory while they fit the names'
-    own allowance and on scratch storage beyond it. The rewrite binds each visited page to its replacement and each
-    closed batch to its installed pack the same way; only the pack being installed is written as a file.
+    own allowance and on scratch storage beyond it. Planning selects each unchanged page as its own replacement and
+    leaves changed selections pending; rewriting fills only those pending results. PackedPages owns bounded output
+    and charged pack aliases until the roots are resolved.
     """
 
     root: Path
     scratch: Path
     walk: WorkBudget
-    limit: int
     seen: CollectionNames
     usage: CollectionNames
     moving: CollectionNames
     moved: CollectionNames
-    batches: CollectionNames
     dying: CollectionNames
     names: WorkBudget
     pub relocation: SegmentRelocation
-    writer: PageWriter = PageWriter()
-    batch: int = 0
+    output: PackedPages
     pages: VerifiedPages = VerifiedPages()
 
     @staticmethod
@@ -72,26 +66,30 @@ pub class Repacking:
         Give the open page path half the allowance, the pack being installed an eighth, and the name tables the rest.
         The path never shares its half, so tables filled to their allowance never stop an index page from opening.
         The segment copies a relocation writes during planning use the pack's eighth, which no pack holds until the
-        rewrite.
+        rewrite. Sorting shares the path's half after recursive planning releases its ancestors.
         `pages` names what the previous collection checked and gathers the file stamps this census sees.
         """
         limit = working_bytes // 8
         walk = WorkBudget.open(working_bytes // 2)?
         names = WorkBudget.open(working_bytes - working_bytes // 2 - limit)?
         return Ok(Repacking(
-            root=root, scratch=scratch, walk=walk, limit=limit, writer=PageWriter(byte_limit=Some(limit)), pages=pages,
+            root=root, scratch=scratch, walk=walk,
+            output=PackedPages.open(root, scratch.joinpath("pages"), limit, names)?, pages=pages,
             seen=CollectionNames.open(scratch.joinpath("seen"), names, TABLES),
             usage=CollectionNames.open(scratch.joinpath("usage"), names, TABLES),
             moving=CollectionNames.open(scratch.joinpath("moving"), names, TABLES),
             moved=CollectionNames.open(scratch.joinpath("moved"), names, TABLES),
-            batches=CollectionNames.open(scratch.joinpath("batches"), names, TABLES),
             dying=CollectionNames.open(scratch.joinpath("dying"), names, TABLES),
             relocation=SegmentRelocation.open(
-                root, scratch, limit, CollectionNames.open(scratch.joinpath("segments"), names, TABLES),
+                root, scratch, limit, walk, CollectionNames.open(scratch.joinpath("segments"), names, TABLES),
                 CollectionNames.open(scratch.joinpath("relocated"), names, TABLES),
             ),
             names=names,
         ))
+
+    pub def close(mut self) -> Result[None, StoreError]:
+        """Release output aliases after every rewritten root has been resolved."""
+        return self.output.release_names()
 
     pub def count(mut self, visit: PageVisit, parent_level: int = 64) -> Result[None, StoreError]:
         """
@@ -146,13 +144,13 @@ pub class Repacking:
         of the packs just chosen and the unchanged pages above them.
         """
         mut plan = Plan(
-            states=CollectionNames.open(self.scratch.joinpath("plan"), self.names, TABLES),
             parents=CollectionNames.open(self.scratch.joinpath("parents"), self.names, TABLES),
             members=CollectionNames.open(self.scratch.joinpath("members"), self.names, TABLES),
         )
         for root in roots:
             _ = self.plan(plan, root)?
-        # Every leaf that selects a frame of a chosen segment was planned, so each copy is installed now.
+        # Sort after the recursive plan releases its ancestor path, using its existing physical page inventory.
+        self.schedule_frames()?
         self.relocation.finish()?
         while self.choose()?:
             mut packs = self.moving.cursor()?
@@ -167,23 +165,21 @@ pub class Repacking:
     def plan(mut self, mut plan: Plan, reference: str, parent_level: int = 64) -> Result[bool, StoreError]:
         """
         Whether the rewrite changes this page: it lies in a chosen pack, it is a leaf that selects a frame of a chosen
-        segment, whose frames it copies, or a page below it changes. A changed page's bytes in a pack not chosen are
+        segment chosen for relocation, or a page below it changes. A changed page's bytes in a pack not chosen are
         counted as dying. Each page is opened once, without a hash while its file keeps the stamp the census saw. An
         unchanged page has only unchanged children, so it records itself as a parent of each and as a member of its
         pack, which a later round may choose.
         """
         if reference == "":
             return Ok(false)
-        known = plan.states.value(reference)?
-        if known > 0:
-            return Ok(known == CHANGED)
+        if self.moved.contains(reference):
+            return Ok(self.moved.bound(reference)? is None)
         charge = self.reserve_page(reference)?
         page = self.pages.read(self.root, reference, self.pages.observed_stamp(self.root, reference)?, self.walk)?
         require_level(reference, page.level, parent_level)?
         pack, length = packed_page(self.root, reference).map_err(index_failure)?
         mut changed = pack != "" and self.moving.contains(pack)
         if self.relocation.moves(page):
-            self.relocation.copy(page)?
             changed = true
         if page.level > 0:
             for entry in page.entries:
@@ -192,25 +188,41 @@ pub class Repacking:
         if changed:
             if pack != "" and not self.moving.contains(pack):
                 self.dying.increment(pack, length)?
-            plan.states.increment(reference, CHANGED)?
+            self.moved.add(reference)?
         else:
             if page.level > 0:
                 for entry in page.entries:
                     append_bound(plan.parents, entry.child, reference)?
             if pack != "":
                 append_bound(plan.members, pack, reference)?
-            plan.states.increment(reference, UNCHANGED)?
+            self.moved.bind(reference, reference)?
         self.walk.release(charge)?
         return Ok(changed)
+
+    def schedule_frames(mut self) -> Result[None, StoreError]:
+        """Schedule each changed physical leaf once after planning, keeping no ancestor page beside the sort buffer."""
+        if not self.relocation.has_selected_segments():
+            return Ok(None)
+        mut pages = self.moved.cursor()?
+        while let Some(reference) = pages.next_unbound()?:
+            if self.seen.value(reference)? != 1:
+                continue
+            charge = self.reserve_page(reference)?
+            page = self.pages.read(self.root, reference, self.pages.observed_stamp(self.root, reference)?, self.walk)?
+            self.relocation.copy(page)?
+            drop(page)
+            self.walk.release(charge)?
+            self.relocation.fold()?
+        return Ok(None)
 
     def spread(mut self, mut plan: Plan, reference: str) -> Result[None, StoreError]:
         """
         Change one page the walk found unchanged, counting its bytes as dying when its pack is not chosen, and every
         unchanged page above it; a page already changed ends the climb.
         """
-        if plan.states.value(reference)? != UNCHANGED:
+        if self.moved.bound(reference)? is None:
             return Ok(None)
-        plan.states.increment(reference, CHANGED - UNCHANGED)?
+        self.moved.rebind(reference, "")?
         pack, length = packed_page(self.root, reference).map_err(index_failure)?
         if pack != "" and not self.moving.contains(pack):
             self.dying.increment(pack, length)?
@@ -221,49 +233,42 @@ pub class Repacking:
 
     pub def replace(mut self, reference: str, parent_level: int = 64) -> Result[str, StoreError]:
         """
-        Place changed descendants before their parent and bind each old page to its replacement once. The census
-        opened every page these roots reach under the same publication lock, so a page whose file still has the stamp
-        the census saw is not hashed again here.
+        After settle, return a selected result immediately or fill a pending replacement bottom-up once. Unchanged
+        subtrees need no second walk: the census and plan validated them under the same publication lock. A changed
+        page still requires the stamp observed by the census before its bytes can be rewritten.
         """
         if reference == "":
             return Ok("")
         if let Some(selected) = self.moved.bound(reference)?:
             return Ok(selected)
+        if not self.moved.contains(reference):
+            return Err(failure(StoreFailure.Integrity, reference, "page replacement was not planned"))
         charge = self.reserve_page(reference)?
         mut page = self.pages.read(self.root, reference, self.pages.observed_stamp(self.root, reference)?, self.walk)?
         require_level(reference, page.level, parent_level)?
-        pack, _length = packed_page(self.root, reference).map_err(index_failure)?
-        mut changed = pack != "" and self.moving.contains(pack)
-        if self.relocation.moves(page):
-            page = self.relocation.relocated(page)?
-            changed = true
+        if page.level == 0:
+            self.relocation.retarget(page)?
         mut children: list[str] = []
         if page.level > 0:
             for entry in page.entries:
-                next = self.replace(entry.child, page.level)?
-                if next != entry.child:
-                    changed = true
-                children.append(next)
-        mut replacement = reference.clone()
-        if changed:
-            replacement = self.place(page, children)?
+                children.append(self.replace(entry.child, page.level)?)
+        replacement = self.place(page, children)?
         self.walk.release(charge)?
-        self.moved.bind(reference, replacement)?
+        self.moved.rebind(reference, replacement)?
         return Ok(replacement)
 
     pub def finish(mut self) -> Result[None, StoreError]:
         """Install the final partial pack before any manifest can name the replacements."""
-        if self.writer.bytes() > 0:
-            self.flush()?
-        return Ok(None)
+        return self.output.flush()
 
     pub def installed(self, reference: str) -> Result[str, StoreError]:
-        """Resolve a replacement from any closed batch to its installed pack locator."""
-        return self.resolve(reference, false)
+        """Resolve a replacement from any closed output batch to its installed pack locator."""
+        return self.output.resolve(reference)
 
-    def reserve_page(self, reference: str) -> Result[int, StoreError]:
+    def reserve_page(mut self, reference: str) -> Result[int, StoreError]:
         """Reserve one page's decode on the open path until its branch finishes."""
         charge = page_working_bytes(self.root, reference).map_err(index_failure)?
+        self.relocation.prepare_page(charge)?
         self.walk.reserve(charge, reference).map_err(
             (_) => failure(
                 StoreFailure.Resource, reference,
@@ -274,52 +279,8 @@ pub class Repacking:
         return Ok(charge)
 
     def place(mut self, page: Page, children: list[str]) -> Result[str, StoreError]:
-        """Write one replacement, rotating the pack before it grows beyond the buffer."""
-        mut encoded = self.page_bytes(page, children)?
-        if len(encoded) > self.limit - self.writer.bytes() and self.writer.bytes() > 0:
-            self.flush()?
-            # Children in the just-installed pack now need absolute locators.
-            encoded = self.page_bytes(page, children)?
-        if len(encoded) > self.limit:
-            return Err(failure(
-                StoreFailure.Resource, self.root.value,
-                "collection cannot fit one rewritten index page in its pack buffer"
-                + ". Retain the Bakery and report its index",
-            ))
-        relative = self.writer.place(encoded).map_err(index_failure)?
-        return Ok(f"~{self.batch}{relative}")
-
-    def page_bytes(self, page: Page, children: list[str]) -> Result[bytes, StoreError]:
-        """Encode with local links only for children in the batch receiving this page."""
-        if page.level == 0:
-            return pack_page(page)
-        mut entries: list[Entry] = []
-        for index in range(len(children)):
-            mut entry = page.entries[index].clone()
-            entry.child = self.resolve(children[index], true)?
-            entries.append(entry)
-        return pack_page(Page(level=page.level, entries=entries))
-
-    def resolve(self, reference: str, local: bool) -> Result[str, StoreError]:
-        """Resolve a staged batch number without retaining a table of completed packs."""
-        if not reference.startswith("~"):
-            return Ok(reference)
-        batch = reference.split(":")[0][1:]
-        suffix = reference[len(batch) + 1:]
-        if local and batch == str(self.batch):
-            return Ok(suffix)
-        pack = match self.batches.bound(batch)?:
-            Some(installed) => installed
-            None => return Err(failure(StoreFailure.Integrity, reference, "collection names an uninstalled batch"))
-        return Ok(installed_reference(suffix, pack))
-
-    def flush(mut self) -> Result[None, StoreError]:
-        """Install one complete immutable pack and release its buffer before making another."""
-        pack = install_pack(self.root, self.writer, self.scratch.joinpath("pages")).map_err(index_failure)?
-        self.batches.bind(str(self.batch), pack)?
-        self.writer = PageWriter(byte_limit=Some(self.limit))
-        self.batch += 1
-        return Ok(None)
+        """Share the bounded page emitter with ordered construction; only the rewritten child references differ."""
+        return self.output.place(page, children)
 
 
 pub model Relocated:
@@ -387,6 +348,7 @@ def repack_views(
     for index in range(len(built)):
         built[index].root = traversal.installed(built[index].root)?
     published = switch(root, latest, built, f"pack-compaction-{id()}")?
+    traversal.close()?
     moved = Relocated(
         frames=traversal.relocation.frames, segments=traversal.relocation.segments,
         segment_bytes=traversal.relocation.segment_bytes,
@@ -406,8 +368,3 @@ def append_bound(mut names: CollectionNames, name: str, target: str) -> Result[N
     position = names.value(COUNT + name)?
     names.bind(f"{position}\t{name}", target)?
     return names.increment(COUNT + name, 1)
-
-
-def pack_page(page: Page) -> Result[bytes, StoreError]:
-    """Qualify encoding errors as store format failures."""
-    return encode_page(page).map_err((detail) => failure(StoreFailure.Format, "index page", detail))

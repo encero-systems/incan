@@ -52,17 +52,8 @@ const LEGACY_HEAD: bytes = b"bldhea\x00"
 const META: str = "tuple<i64,i64,i64,i64,i64,i64>"
 const META_VOLUME: str = "tuple<i64,i64,i64,i64,i64,i64,string>"
 const META_ID: str = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
+const CURRENT_EPOCH_VERSION: int = 9
 const DECLARATIONS: str = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
-# Where each field of an epoch row sits once decoded: Crumb orders a record's fields by identity.
-const EPOCH_ABSENT_FIELD: int = 0
-const EPOCH_ADMITTED_FIELD: int = 1
-const EPOCH_DECLARATIONS_FIELD: int = 2
-const EPOCH_INPUTS_FIELD: int = 3
-const EPOCH_LISTINGS_FIELD: int = 4
-const EPOCH_ROOTS_FIELD: int = 5
-const EPOCH_SELECTION_FIELD: int = 6
-const EPOCH_ENVIRONMENT_FIELD: int = 7
-const EPOCH_ENVIRONMENT_OBSERVED_FIELD: int = 8
 # Where each part of what a manifest declares sits in its encoded tuple.
 const DECLARED_MANIFEST_PART: int = 0
 const DECLARED_FILES_PART: int = 1
@@ -73,7 +64,7 @@ const DECLARED_SCRIPTS_PART: int = 5
 
 
 def epoch_description(version: int) -> Description:
-    """Describe retained epochs: the volume identity from version seven, the whole Windows file id from eight."""
+    """Describe retained epochs, including separate input and listing creation-time inventories from version nine."""
     mut profile = "incan.engine.build-epoch/3"
     stamp = stamp_storage(version)
     mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
@@ -99,6 +90,11 @@ def epoch_description(version: int) -> Description:
         fields.append(
             ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"),
         )
+    if version >= 9:
+        fields.extend([
+            ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+            ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
+        ])
     return model_description(EPOCH, profile, fields)
 
 
@@ -112,12 +108,14 @@ def stamp_storage(version: int) -> str:
 
 
 def epoch_page_description(version: int) -> Description:
-    """Describe the independently numbered inventories of a retained capture; version eight pages carry the whole id."""
+    """Describe paged inventories; version nine retains creation times in their complete inventory order."""
     stamp = stamp_storage(version)
     mut profile = "incan.engine.build-epoch.page/1"
-    if version >= 8:
+    if version >= 9:
+        profile = "incan.engine.build-epoch.page/3"
+    elif version >= 8:
         profile = "incan.engine.build-epoch.page/2"
-    return model_description(EPOCH_PAGE, profile, [
+    mut fields = [
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
         ModelField(identity=b"declar", name="declarations", storage=DECLARATIONS),
@@ -132,7 +130,13 @@ def epoch_page_description(version: int) -> Description:
         ModelField(identity=b"number", name="page_number", storage="i64"),
         ModelField(identity=b"roots_", name="roots", storage="list<string>"),
         ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"),
-    ])
+    ]
+    if version >= 9:
+        fields.extend([
+            ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+            ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
+        ])
+    return model_description(EPOCH_PAGE, profile, fields)
 
 
 def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-head/3") -> Description:
@@ -226,7 +230,7 @@ def read_paths(value: Value) -> Result[list[InputPath], str]:
 
 
 pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
-    """Store roots, absences, editable inputs and manifest declarations without parsing source files again."""
+    """Store source inventories and their creation times in matching order without parsing source files again."""
     selection = Value.Tuple(
         [
             Value.Text(epoch.selection.command),
@@ -234,8 +238,10 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
             Value.List([]),
         ],
     )
+    mut input_births: list[Value] = []
     mut inputs: list[Value] = []
     for item in epoch.inputs:
+        input_births.append(signed(item.metadata.created))
         inputs.append(
             Value.Tuple(
                 [
@@ -247,8 +253,10 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
                 ],
             ),
         )
+    mut listing_births: list[Value] = []
     mut listings: list[Value] = []
     for listing in epoch.listings:
+        listing_births.append(signed(listing.metadata.created))
         count = max([len(listing.files), len(listing.directories), 1])
         for offset in range(0, count, PAGE_ROWS):
             end = offset + PAGE_ROWS
@@ -279,8 +287,14 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
     witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
     fields.append(required_value(b"witenv", Value.List([])))
     fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
-    header = encode_graph_row(EPOCH, epoch_description(8), fields)?
+    fields.extend([
+        required_value(b"birthi", Value.List([])),
+        required_value(b"birthl", Value.List([])),
+    ])
+    header = encode_graph_row(EPOCH, epoch_description(CURRENT_EPOCH_VERSION), fields)?
     lanes = [
+        PageLane(identity=b"birthi", rows=input_births),
+        PageLane(identity=b"birthl", rows=listing_births),
         PageLane(identity=b"absent", rows=items(paths(epoch.absent))?),
         PageLane(identity=b"admitt", rows=[Value.Text(item) for item in epoch.admitted]),
         PageLane(identity=b"declar", rows=declarations),
@@ -290,7 +304,8 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
         PageLane(identity=b"roots_", rows=[Value.Text(item) for item in epoch.roots]),
         PageLane(identity=b"witenv", rows=witnesses),
     ]
-    return write_paged_record(header, encode_pages("build epoch", EPOCH_PAGE, epoch_page_description(8), lanes)?)
+    pages = encode_pages("build epoch", EPOCH_PAGE, epoch_page_description(CURRENT_EPOCH_VERSION), lanes)?
+    return write_paged_record(header, pages)
 
 
 pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
@@ -298,11 +313,12 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     if data[:4] != b"CRMB":
         return decoded_epoch(str(from_utf8(data).map_err((error) => str(error))?))
     f, version, paged = paged_epoch_fields(data)?
+    fields = {field.identity: field.value for field in f}
     declaration_fields = match version:
         3 => 5
         _ => 6
     mut declarations: list[Declarations] = []
-    for item in items(f[EPOCH_DECLARATIONS_FIELD].value)?:
+    for item in items(fields[b"declar"])?:
         p = tuple_items(item, declaration_fields)?
         mut scripts: list[str] = []
         if declaration_fields == 6:
@@ -317,7 +333,7 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         )
         append_declaration(declarations, declaration, paged)?
     mut inputs: list[CapturedInput] = []
-    for item in items(f[EPOCH_INPUTS_FIELD].value)?:
+    for item in items(fields[b"inputs"])?:
         p = tuple_items(item, 5)?
         inputs.append(
             CapturedInput(
@@ -329,7 +345,7 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             ),
         )
     mut listings: list[CapturedListing] = []
-    for item in items(f[EPOCH_LISTINGS_FIELD].value)?:
+    for item in items(fields[b"listin"])?:
         p = tuple_items(item, 5)?
         listing = CapturedListing(
             path=text(p[LISTING_PATH_PART])?,
@@ -339,7 +355,16 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
         )
         append_listing(listings, listing, paged)?
-    selected = tuple_items(f[EPOCH_SELECTION_FIELD].value, 3)?
+    if version >= 9:
+        input_births = items(fields[b"birthi"])?
+        listing_births = items(fields[b"birthl"])?
+        if len(input_births) != len(inputs) or len(listing_births) != len(listings):
+            return Err("build epoch creation-time inventories do not match their source inventories")
+        for index in range(len(inputs)):
+            inputs[index].metadata.created = number(input_births[index])?
+        for index in range(len(listings)):
+            listings[index].metadata.created = number(listing_births[index])?
+    selected = tuple_items(fields[b"select"], 3)?
     selection = InputSelection(
         command=text(selected[SELECTION_COMMAND_PART])?,
         profile=text(selected[SELECTION_PROFILE_PART])?,
@@ -347,18 +372,18 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     )
     mut environment: Option[list[tuple[str, str]]] = None
     if version >= 5:
-        entries = read_environment(f[EPOCH_ENVIRONMENT_FIELD].value)?
-        if version == 5 or flag(f[EPOCH_ENVIRONMENT_OBSERVED_FIELD].value)?:
+        entries = read_environment(fields[b"witenv"])?
+        if version == 5 or flag(fields[b"witset"])?:
             environment = Some(entries)
     return Ok(
         BuildEpoch(
-            roots=read_texts(f[EPOCH_ROOTS_FIELD].value)?,
+            roots=read_texts(fields[b"roots_"])?,
             selection=selection,
             inputs=inputs,
-            absent=read_paths(f[EPOCH_ABSENT_FIELD].value)?,
+            absent=read_paths(fields[b"absent"])?,
             listings=listings,
             declarations=declarations,
-            admitted=read_texts(f[EPOCH_ADMITTED_FIELD].value)?,
+            admitted=read_texts(fields[b"admitt"])?,
             compiler_environment=environment,
         ),
     )
@@ -403,9 +428,11 @@ def paged_epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int, bool]
     mut fields, version = epoch_fields(data[envelope.start:envelope.end])?
     if envelope.count is None:
         return Ok((fields, version, false))
-    if version != 7 and version != 8:
+    if version not in [7, 8, 9]:
         return Err("unsupported paged epoch header")
-    identities = [b"absent", b"admitt", b"declar", b"featur", b"inputs", b"listin", b"roots_", b"witenv"]
+    mut identities = [b"absent", b"admitt", b"declar", b"featur", b"inputs", b"listin", b"roots_", b"witenv"]
+    if version >= 9:
+        identities.extend([b"birthi", b"birthl"])
     lanes = read_page_lanes(data, envelope, EPOCH_PAGE, epoch_page_description(version), identities)?
     for index in range(len(fields)):
         identity = fields[index].identity
@@ -413,17 +440,20 @@ def paged_epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int, bool]
             if len(items(fields[index].value)?) != 0:
                 return Err("paged epoch header already holds inventory rows")
             fields[index] = required_value(identity, Value.List(lanes[lane_name(identity)?]))
-    selected = tuple_items(fields[EPOCH_SELECTION_FIELD].value, 3)?
-    if len(items(selected[SELECTION_FEATURES_PART])?) != 0:
-        return Err("paged epoch header already holds selected features")
-    fields[EPOCH_SELECTION_FIELD] = required_value(b"select", Value.Tuple([
-        selected[SELECTION_COMMAND_PART], selected[SELECTION_PROFILE_PART], Value.List(lanes["featur"]),
-    ]))
+        elif identity == b"select":
+            selected = tuple_items(fields[index].value, 3)?
+            if len(items(selected[SELECTION_FEATURES_PART])?) != 0:
+                return Err("paged epoch header already holds selected features")
+            fields[index] = required_value(b"select", Value.Tuple([
+                selected[SELECTION_COMMAND_PART], selected[SELECTION_PROFILE_PART], Value.List(lanes["featur"]),
+            ]))
     return Ok((fields, version, true))
 
 
 def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
-    """Admit an exact epoch schema. Versions seven and eight carry the volume of a Darwin proof; eight the whole id."""
+    """Admit an exact schema; version nine retains creation times beside the earlier physical status tuples."""
+    if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(CURRENT_EPOCH_VERSION), 11):
+        return Ok((current, CURRENT_EPOCH_VERSION))
     if let Ok(current) = decode_graph_row(data, EPOCH, epoch_description(8), 9):
         return Ok((current, 8))
     if let Ok(volume) = decode_graph_row(data, EPOCH, epoch_description(7), 9):

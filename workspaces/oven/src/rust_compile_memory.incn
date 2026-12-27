@@ -1,0 +1,250 @@
+"""Retain one successful compile's memory beside its unit records and reserve its next compile with a margin."""
+
+from rust::std::time import Duration, Instant
+from rust::std::process import id
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
+from rust::std::sync::mpsc import Receiver, Sender, RecvTimeoutError, channel
+from rust::std::thread import JoinHandle, available_parallelism, spawn
+from rust::std::sync import Arc, Mutex
+from rust::std::ops import Deref
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::internal_models.graph_crumb_fields import integer as memory_integer, number, text
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::incan_platform.probes import TreeUsage, process_tree_usage
+from engine_resources import USAGE_SAMPLE_MS
+from native_jobs import WorkerJobs
+from files import make_directory
+from codegen import rust_arguments
+from request_environment import get_or
+from home_paths import written_home
+from loaf_local_graph import LocalFacet
+from intake import ManifestReader
+from rust_manifest import rust_facet
+from observation import trace
+from publication import publish_binary
+from rust_build import RustBuild, facet_slot, rust_output
+from target_selection import build_host, cross_target
+from unit_freshness import fingerprint
+
+# The recorded peak receives a quarter of its size again, rounded upward.
+const MARGIN_DIVISOR: int = 4
+# Unknown units must cover the largest previously observed toolchain unit, including its graph and LLVM workers.
+pub const UNKNOWN_RELEASE_BYTES: int = 12884901888
+pub const UNKNOWN_DEBUG_BYTES: int = 8589934592
+const RELEASE_BYTES_PER_SOURCE_BYTE: int = 4096
+const DEBUG_BYTES_PER_SOURCE_BYTE: int = 2048
+const MEMORY_SHAPE: str = "incan.rust-unit-compile-memory/1"
+
+
+@derive(Eq)
+pub model CompileMemory:
+    """The last successful non-reused compile, not a discovery, scan, or artifact replay."""
+
+    pub peak_bytes: int
+    pub elapsed_ms: int
+
+    pub def reservation(self) -> int:
+        """Reserve the measured process tree plus a stated 25 percent margin, rounded upward."""
+        return self.peak_bytes + (self.peak_bytes + MARGIN_DIVISOR - 1) // MARGIN_DIVISOR
+
+
+pub model UnitMemoryStore:
+    """One build's local measurement directory and the complete context in which a peak may be reused."""
+
+    pub output: Path
+    pub profile: str
+    pub compiler: str
+    pub target: str
+    pub machine: str
+    pub workers: int = 0
+
+    @staticmethod
+    pub def for_request(request: RustBuild) -> Result[UnitMemoryStore, str]:
+        """Share the selected compiler, host/home and target context across all units of one request."""
+        cpus = match available_parallelism():
+            Ok(count) => str(count.get())
+            Err(reason) => f"unavailable: {reason}"
+        compilation = [
+            request.compiler, request.native_compiler, cpus,
+            get_or("INCAN_JOBS", ""), get_or("INCAN_WORKING_MEMORY_BYTES", ""),
+        ] + rust_arguments(request.profile)
+        return Ok(UnitMemoryStore(
+            output=rust_output(Path(request.project), request.profile), profile=request.profile,
+            compiler=fingerprint(compilation)?,
+            target=f"{build_host()}\n{cross_target()}", machine=written_home()?.0,
+            workers=WorkerJobs.for_request().held_tokens(),
+        ))
+
+    pub def for_width(self, workers: int) -> UnitMemoryStore:
+        """Scope a worker's peak to its fixed LLVM width; a later wider admission must use the conservative default."""
+        # Only the small context strings are copied; the output records and compiler payload stay in place.
+        mut selected = self.clone()
+        selected.workers = workers
+        return selected
+
+    pub def path(self, facet: LocalFacet) -> Path:
+        """Keep one row per existing profile/facet slot, replaced rather than retained as history."""
+        return self.output.joinpath(f"compile-memory-{facet_slot(facet, self.profile)}.crumb")
+
+    def context(self, facet: LocalFacet) -> Result[str, str]:
+        """A different compiler, machine, target or source owner cannot lend this unit a smaller reservation."""
+        return fingerprint([
+            str(MEMORY_SHAPE), self.profile, self.compiler, self.target, self.machine,
+            facet.project, facet_slot(facet, self.profile), str(self.workers),
+        ])
+
+    pub def read(self, facet: LocalFacet) -> Result[Option[CompileMemory], str]:
+        """Read exactly one typed row; absent or differently scoped measurements are misses, malformed rows fail."""
+        path = self.path(facet)
+        data = match path.read_bytes():
+            Ok(found) => found
+            Err(error) =>
+                if error.kind == "not_found" and not path.is_symlink():
+                    return Ok(None)
+                return Err(f"cannot read compile memory {path.0}: {error.message()}")
+        cells = store_result(memory_row().decode(path.name(), data))?
+        context = text(cells[0])?
+        peak = number(cells[1])?
+        elapsed = number(cells[2])?
+        if peak <= 0 or elapsed < 0:
+            return Err(f"invalid compile memory in {path.0}")
+        if context != self.context(facet)?:
+            return Ok(None)
+        return Ok(Some(CompileMemory(peak_bytes=peak, elapsed_ms=elapsed)))
+
+    pub def reservation(self, facet: LocalFacet) -> Result[int, str]:
+        """Use the last matching compile with its margin; otherwise size the conservative profile default."""
+        if let Some(previous) = self.read(facet)?:
+            return Ok(previous.reservation())
+        return Ok(default_reservation(self.profile, source_bytes(Path(facet.project))?))
+
+    pub def record(self, facet: LocalFacet, memory: CompileMemory) -> Result[None, str]:
+        """Atomically replace this slot only after an observed real compile succeeds."""
+        if memory.peak_bytes <= 0 or memory.elapsed_ms < 0:
+            return Err("a successful compile needs a positive measured peak and a nonnegative elapsed time")
+        path = self.path(facet)
+        cells = [Value.Text(self.context(facet)?), memory_integer(memory.peak_bytes), memory_integer(memory.elapsed_ms)]
+        data = store_result(memory_row().encode(path.name(), cells))?
+        make_directory(self.output)?
+        return publish_binary(path, data)
+
+
+pub model CompileObservation:
+    """The live worker's peak and elapsed time, held only until its completion is integrated."""
+
+    pub started: Instant = Instant.now()
+    pub peak_bytes: int = 0
+    unread: bool = false
+
+    pub def observe(mut self, reading: Result[TreeUsage, str]) -> None:
+        """Use the same process-tree probe as engine resources; report an unavailable probe once per worker."""
+        match reading:
+            Ok(usage) => self.peak_bytes = max([self.peak_bytes, usage.footprint])
+            Err(reason) =>
+                if not self.unread:
+                    trace(f"Rust unit memory sample unavailable: {reason}")
+                    self.unread = true
+
+    pub def completed(self) -> Option[CompileMemory]:
+        """A replay or a process too short to observe never invents a measurement."""
+        if self.peak_bytes <= 0 or self.unread:
+            return None
+        return Some(CompileMemory(peak_bytes=self.peak_bytes, elapsed_ms=int(self.started.elapsed().as_millis())))
+
+
+pub model SerialSampler:
+    """One calling-thread compile's stop sender and join slot; every copy shares the same resource owner."""
+
+    stop: Sender[bool]
+    worker: Arc[Mutex[Option[JoinHandle[CompileObservation]]]]
+
+    @staticmethod
+    pub def start() -> SerialSampler:
+        """Start one observer with two small shared allocations, never copying a receiver or a thread owner."""
+        sending, receiving = channel[bool]()
+        process = int(id())
+        # Native closure environments require Clone; this handle shares one receiver allocation with the observer.
+        shared = Arc.new(Mutex.new(receiving))
+        # The join slot keeps the affine handle out of the model's automatic Clone, and is consumed exactly once.
+        worker = Arc.new(Mutex.new(Some(spawn(() => observe_serial_compile(process, shared)))))
+        return SerialSampler(stop=sending, worker=worker)
+
+    pub def finish(self) -> Result[Option[CompileMemory], str]:
+        """Stop and join before propagating the compile result; a copied sampler cannot join its thread twice."""
+        _ = self.stop.send(true)
+        mut held = self.worker.lock().map_err((_) => "the Rust unit sampler's join slot lock is poisoned")?
+        match held.take():
+            Some(worker) =>
+                match worker.join():
+                    Ok(observed) => return Ok(observed.completed())
+                    Err(_) => return Err("the Rust unit memory sampler ended unexpectedly")
+            None => return Err("the Rust unit memory sampler was already joined")
+
+
+def observe_serial_compile(process: int, stopping: Arc[Mutex[Receiver[bool]]]) -> CompileObservation:
+    """Read only this serial unit's tree until its owning caller sends completion or closes the channel."""
+    mut observation = CompileObservation()
+    held = match stopping.lock():
+        Ok(guard) => guard
+        Err(_) =>
+            observation.observe(Err("the Rust unit sampler's receiver lock is poisoned"))
+            return observation
+    receiving = held.deref()
+    while true:
+        observation.observe(process_tree_usage(process))
+        match receiving.recv_timeout(Duration.from_millis(USAGE_SAMPLE_MS.saturating_resize[u64]())):
+            Ok(_) => break
+            Err(RecvTimeoutError.Disconnected) => break
+            Err(RecvTimeoutError.Timeout) => pass
+    return observation
+
+
+pub def directly_compiled(facet: LocalFacet, reader: ManifestReader) -> Result[bool, str]:
+    """Only a native Rust library's whole compile is guaranteed to belong to the calling process tree."""
+    declared = rust_facet(facet.project, true, reader)?
+    return Ok(declared.library.endswith(".rs") and not declared.mixed)
+
+
+pub def default_reservation(profile: str, sources: int) -> int:
+    """Estimate unknown source work by profile and byte size, with floors above the largest known unit peaks."""
+    if profile == "release":
+        return max([UNKNOWN_RELEASE_BYTES, sources * RELEASE_BYTES_PER_SOURCE_BYTE])
+    return max([UNKNOWN_DEBUG_BYTES, sources * DEBUG_BYTES_PER_SOURCE_BYTE])
+
+
+def source_bytes(project: Path) -> Result[int, str]:
+    """
+    Count authored Rust and Incan source bytes once for an unmeasured unit; never enter outputs, metadata or links.
+
+    1. Visit each owned source directory once, excluding regenerable output and external dependency directories.
+    2. Read each authored source's size once, without reading or copying its contents.
+    """
+    mut pending = [project]
+    mut total = 0
+    while len(pending) > 0:
+        directory = pending.pop()
+        # 1. Directory enumeration is bounded by the current project's live sources, not Bakery history.
+        for entry in io_result(directory.iterdir())?:
+            if entry.name() in ["target", ".git", ".agents", "node_modules"]:
+                continue
+            status = FileStatus.of_path(RustPath.new(entry.0), false).map_err(
+                (error) => f"cannot measure source entry {entry.0}: {error}",
+            )?
+            if status.link:
+                continue
+            if status.directory:
+                pending.append(entry)
+            # 2. Type and size come from the same observation; no source payload is read.
+            elif status.regular and (entry.name().endswith(".rs") or entry.name().endswith(".incn")):
+                total += status.size
+    return Ok(total)
+
+
+def memory_row() -> StoreRow:
+    """Describe context, peak bytes and elapsed milliseconds as typed Crumb fields, matched by field identity."""
+    return StoreRow.define(b"rumem1\x00", MEMORY_SHAPE, [
+        ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
+    ])

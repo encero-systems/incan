@@ -1,10 +1,12 @@
 """Checked field descriptions and compatibility plans for typed Crumb readers."""
 
+from std.derives.copying import Clone
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
+from loaf.primitives.crumb.typed_dictionary import RowDescriptions
 from loaf.primitives.crumb.admission import AdmissionError, FieldPlan, RecordShape, allows_absence, plan_adaptation
 from loaf.primitives.crumb.budget import Budget
-from loaf.primitives.crumb.descriptions import Description, StoredDescription, StoredField, StoredVariant
+from loaf.primitives.crumb.descriptions import StoredDescription, StoredField, StoredVariant
 from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
 from loaf.primitives.crumb.identity import closed_selector
 from loaf.primitives.crumb.metadata_values import charge_copy
@@ -21,72 +23,203 @@ const MAX_PLANNED_BYTES: int = 67108864
 const MAX_PLANNED_ELEMENTS: int = 1048576
 
 
-model PlannedShape:
-    """One exact descriptor pair and its immutable mapping for the unsealed row profile."""
+pub model PlannedShape:
+    """One exact descriptor pair and its immutable mapping for the unsealed row profile.
 
-    pub written: Description
+    A record uses variant -1; an enum uses the written alternative index. Keys follow checked declaration positions,
+    and alternatives map exact stored identities. Shared handles retain one descriptor and its lookup data per model.
+    """
+
+    pub written: Rc[StoredDescription]
     pub requested: ShapeInfo
     pub fields: FieldPlans
+    pub keys: Rc[dict[int, str]]
+    pub alternatives: Rc[dict[str, VariantInfo]]
+    pub variant: int = -1
+    pub alternative: Option[VariantInfo] = None
 
 
 model CompatibilityState:
-    """The exact admitted pairs and their accumulated retention charges."""
+    """Selected-alternative buckets and one shared representative per exact writer/reader pair.
 
-    pub entries: dict[str, list[PlannedShape]] = {}
+    Both indexes retain shared handles to the same immutable plan payloads; retention charges apply once per plan.
+    """
+
+    pub entries: dict[str, dict[int, list[Rc[PlannedShape]]]] = {}
+    pub shared: dict[str, list[Rc[PlannedShape]]] = {}
     pub bytes: int = 0
     pub elements: int = 0
 
 
 pub class RowCompatibility:
-    """Keep row compatibility evidence for the lifetime of an encoded reader or snapshot."""
+    """Own description admission and model compatibility for one reader, snapshot or repeated-document read."""
 
     plans: Rc[RefCell[CompatibilityState]]
+    pub descriptions: RowDescriptions
 
     @staticmethod
     pub def create() -> Self:
         """Start without any admitted descriptor pairs."""
-        return RowCompatibility(plans=Rc.new(RefCell.new(CompatibilityState())))
+        return RowCompatibility(
+            plans=Rc.new(RefCell.new(CompatibilityState())), descriptions=RowDescriptions.create(),
+        )
 
     pub def prepare(
         self, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], mut budget: Budget,
     ) -> Result[FieldPlans, CrumbError]:
         """Resolve one pair by digest and verify exact metadata before reusing its field map."""
+        plan = self.source_plan(written, shape, -1, budget)?
+        return Ok(plan.as_ref().fields.clone())
+
+    pub def source_plan(
+        self, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], variant: int, mut budget: Budget,
+    ) -> Result[Rc[PlannedShape], CrumbError]:
+        """Share field conversions and position keys for this exact pair; -1 selects a record, other indexes an enum."""
+        if variant < -1:
+            return Err(CrumbError.invalid_input("typed plan variant index"))
         mut known = self.plans.replace(CompatibilityState())
-        result = prepare_known(known, written, shape, budget)
+        result = prepare_known(known, written, shape, variant, budget)
         _ = self.plans.replace(known)
         return result
 
 
 def prepare_known(
     mut known: CompatibilityState, written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
-    mut budget: Budget,
-) -> Result[FieldPlans, CrumbError]:
+    variant: int, mut budget: Budget,
+) -> Result[Rc[PlannedShape], CrumbError]:
     """Reuse a verified mapping or keep one newly admitted pair in the caller's cache."""
     digest = hexlify(written.digest)
+    mut descriptor: Option[Rc[StoredDescription]] = None
+    mut variants: Option[Rc[dict[str, VariantInfo]]] = None
     if digest in known.entries:
-        for entry in known.entries[digest]:
-            if entry.written.metadata == written.source.metadata and same_reader(entry.requested, shape):
-                return Ok(entry.fields.clone())
+        if let Some(entry) = cached_variant(known.entries[digest], variant, written, shape):
+            return Ok(entry)
+    if digest in known.shared:
+        for entry in known.shared[digest]:
+            retained = entry.as_ref()
+            if matches_pair(retained, written, shape):
+                descriptor = Some(retained.written.clone())
+                variants = Some(retained.alternatives.clone())
+                break
+    new_pair = descriptor.is_none()
     bytes_before, elements_before = budget.codec_allowance()
-    charge_copy(written.source.metadata, budget)?
-    fields = prepare_fields(written, shape, budget)?
+    if descriptor.is_none():
+        charge_description(written, budget)?
+    shared = match descriptor:
+        Some(retained) => retained
+        None => Rc.new(written.clone())
+    alternatives = match variants:
+        Some(retained) => retained
+        None => variant_lookup(shape, budget)?
+    planned: tuple[FieldPlans, Option[VariantInfo]] = match variant < 0:
+        true => (prepare_fields(written, shape, budget)?, None)
+        false => plan_variant(written, shape, variant, alternatives.as_ref(), budget)?
+    fields, alternative = planned
+    requested = match alternative:
+        Some(selected) => selected.fields
+        None => shape.fields
+    keys = position_keys(requested, budget)?
     bytes_left, elements_left = budget.codec_allowance()
     bytes = bytes_before - bytes_left
     elements = elements_before - elements_left
     if bytes > MAX_PLANNED_BYTES - known.bytes or elements > MAX_PLANNED_ELEMENTS - known.elements:
         return Err(CrumbError.limit("row compatibility cache"))
-    entry = PlannedShape(written=written.source, requested=shape, fields=fields.clone())
+    entry = Rc.new(PlannedShape(
+        written=shared, requested=shape, fields=fields, keys=keys, alternatives=alternatives,
+        variant=variant, alternative=alternative,
+    ))
     if digest not in known.entries:
-        known.entries[digest] = []
-    known.entries[digest].append(entry)
+        known.entries[digest] = {}
+    if variant not in known.entries[digest]:
+        known.entries[digest][variant] = []
+    known.entries[digest][variant].append(entry.clone())
+    if new_pair:
+        if digest not in known.shared:
+            known.shared[digest] = []
+        known.shared[digest].append(entry.clone())
     known.bytes += bytes
     known.elements += elements
-    return Ok(fields)
+    return Ok(entry)
+
+
+def cached_variant(
+    variants: Borrowed[dict[int, list[Rc[PlannedShape]]]], variant: int,
+    written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
+) -> Option[Rc[PlannedShape]]:
+    """Examine only reader contracts for this selected alternative, never plans for every growing enum tag."""
+    if variant in variants:
+        for entry in variants[variant]:
+            if matches_pair(entry.as_ref(), written, shape):
+                return Some(entry.clone())
+    return None
+
+
+def matches_pair(
+    retained: Borrowed[PlannedShape], written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo],
+) -> bool:
+    """Bind cached conversions to exact admitted metadata and all requested compatibility facts."""
+    return retained.written.as_ref().source.metadata == written.source.metadata and same_reader(retained.requested, shape)
+
+
+def charge_description(written: Borrowed[StoredDescription], mut budget: Budget) -> Result[None, CrumbError]:
+    """Reserve one reader-owned descriptor copy, including its materialized field and variant metadata."""
+    charge_copy(written.source.metadata, budget)?
+    for field in written.fields:
+        charge_copy(field.metadata, budget)?
+    for variant in written.variants:
+        charge_copy(variant.metadata, budget)?
+        for field in variant.fields:
+            charge_copy(field.metadata, budget)?
+    return Ok(None)
+
+
+def position_keys(fields: FrozenList[FieldInfo], mut budget: Budget) -> Result[Rc[dict[int, str]], CrumbError]:
+    """Build identity lookup strings once per model or alternative, retaining gaps left by private declaration slots."""
+    budget.charge_elements(len(fields))?
+    mut keys: dict[int, str] = {}
+    for field in fields:
+        if field.position < 0 or field.position in keys:
+            return Err(CrumbError.invalid_input("typed field declaration position"))
+        budget.charge_bytes(12)?
+        keys[field.position] = hexlify(copy_frozen_bytes(field.identity))
+    return Ok(Rc.new(keys))
+
+
+def variant_lookup(shape: Borrowed[ShapeInfo], mut budget: Budget) -> Result[Rc[dict[str, VariantInfo]], CrumbError]:
+    """Index requested alternatives once per model instead of scanning a growing enum table for each tag."""
+    mut result: dict[str, VariantInfo] = {}
+    budget.charge_elements(len(shape.variants))?
+    for variant in shape.variants:
+        if len(variant.identity) != 6:
+            return Err(CrumbError.invalid_input("typed variant identity width"))
+        budget.charge_bytes(12)?
+        result[hexlify(copy_frozen_bytes(variant.identity))] = variant
+    return Ok(Rc.new(result))
+
+
+def plan_variant(
+    written: Borrowed[StoredDescription], shape: Borrowed[ShapeInfo], variant: int,
+    alternatives: Borrowed[dict[str, VariantInfo]], mut budget: Budget,
+) -> Result[tuple[FieldPlans, Option[VariantInfo]], CrumbError]:
+    """Validate one closed enum binding and prepare only its selected payload alternative."""
+    if variant < 0 or variant >= len(written.variants):
+        return Err(CrumbError.invalid_input("typed enum tag"))
+    kind, key = nominal_key(shape, budget)?
+    if kind != NominalKind.Enum or written.kind != NominalKind.Enum or key != written.key:
+        return Err(CrumbError(kind=CrumbFailure.ModelIdentityMismatch, detail="enum selector differs"))
+    selected = written.variants[variant]
+    identity = hexlify(selected.identity)
+    if identity not in alternatives:
+        return Err(CrumbError.invalid_input("typed enum variant is absent from the requested shape"))
+    requested = alternatives[identity]
+    return Ok((prepare_variant(selected, requested, budget)?, Some(requested)))
 
 
 def same_reader(left: Borrowed[ShapeInfo], right: Borrowed[ShapeInfo]) -> bool:
     """Compare all requested facts used in stored field compatibility."""
-    return left.identity == right.identity and left.selector == right.selector and left.fields == right.fields
+    return left.identity == right.identity and left.selector == right.selector and left.fields == right.fields and (
+        left.variants == right.variants
+    )
 
 
 pub def prepare_fields(

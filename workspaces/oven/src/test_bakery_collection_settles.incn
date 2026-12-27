@@ -6,7 +6,7 @@ from bakery_roots import Collected, collect
 from compiler_evaluation_history import RETAINED_PREFIX, SupersededOutput, stage_superseded
 from compiler_graph_record_fixtures import key
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import begin, commit, keys_with_prefix, put
+from pub::incan_platform.store import begin, commit, delete, keys_with_prefix, put
 from pub::internal_models.records import encode_record_key
 from scratch import scratch_directory
 from store_path_conversion import snapshot
@@ -48,12 +48,23 @@ pub def test_history_naming_a_generation_the_mark_expires_leaves_in_the_same_col
     superseded = [
         SupersededOutput(output=output, profile="profile", evaluation_key="evaluation", receipt_key="receipt"),
     ]
+    # Put discardable values beside the retained row, so moving it before expiry is observable work.
+    large = "".join(list.repeat("x", 4096)).encode("utf-8")
+    for number in range(64):
+        moving = put(moving, f"discard-history-{number}", large)
     stage_superseded(seeded, moving, superseded)?
     moved = store_result(commit(moving))?
     assert len(store_result(keys_with_prefix(moved, RETAINED_PREFIX))?) == 1, "no retained row names the generation"
+    mut clearing = begin(moved)
+    for number in range(64):
+        clearing = delete(clearing, f"discard-history-{number}")
+    cleared = store_result(commit(clearing))?
+    drop(cleared)
     drop(moved)
     drop(seeded)
-    _ = collect(store, 0)?
+    first = collect(store, 0)?
+    println(f"history expiry compacted frames={first.compacted_frames}")
+    assert first.compacted_frames <= 1, "collection copied a retained row before expiring it"
     left = store_result(keys_with_prefix(store_result(snapshot(store))?, RETAINED_PREFIX))?
     assert len(left) == 0, f"the collection that expired the generation kept {len(left)} rows naming it"
     second = collect(store, 0)?
