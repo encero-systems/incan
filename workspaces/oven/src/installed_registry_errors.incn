@@ -1,0 +1,32 @@
+"""Explain a selected standard Loaf's incompatible installed registry supply without exposing storage details."""
+
+from home_paths import TOOLCHAIN
+from registry_units import RegistrySelection, RegistryUnit
+
+
+pub def binding_refusal(
+    package: str,
+    request: RegistrySelection,
+    units: Borrowed[list[RegistryUnit]],
+    internal: str,
+) -> str:
+    """
+    Translate a standard producer's failed binding into matching-toolchain guidance.
+    Other support producers retain their detailed integrity error. Only a refusal inventories available versions;
+    successful binding does no extra work.
+    """
+    if not package.startswith("std/"):
+        return internal
+    standard = package.replace("/", ".")
+    versions = sorted(set([unit.version for unit in units if unit.loaf == request.loaf]))
+    required = f"the selected {standard} sources require {request.loaf} {request.requirement}"
+    mut lines: list[str] = []
+    if len(versions) == 0:
+        lines.append(f"{required}, which the installed toolchain {TOOLCHAIN} does not supply")
+    else:
+        lines.append(f"{required}, which the installed toolchain {TOOLCHAIN} cannot supply for these sources")
+        lines.append(f"  = note: installed {request.loaf} versions: {', '.join(versions)}")
+    lines.append("  = note: the installed standard library has no matching compiled dependency for these sources")
+    lines.append("  = hint: install a toolchain built from these standard-library sources")
+    lines.append("  = hint: to use the installed standard library, unset INCAN_STDLIB")
+    return "\n".join(lines)

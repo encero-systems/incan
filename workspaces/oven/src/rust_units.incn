@@ -9,7 +9,6 @@ Each Rust library also records its graph-selected externs and search directories
 uses those bindings instead of inferring a dependency's identity from an artifact directory.
 """
 
-from bakery_views import read_view
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::cell import RefCell
 from rust::std::process import Child, Command, Stdio, id
@@ -70,7 +69,7 @@ from compiler_worker import collect_console
 from installed_sources import differing_crates, mismatch
 from source_security import NativeSourceScanner, validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
-from bakery import bakery, bind_library_fact, fact_member, rebind_refreshed_file, select_stored
+from bakery import bakery, bind_library_fact, fact_member, select_stored
 from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
@@ -1107,13 +1106,6 @@ def refresh_baked_rust_graph(
         linked,
         private_test_view,
     )?
-    # A refresh writes the graph beside a bound library's payload links: bind it again and describe that generation.
-    if not private_test_view and read_view(directory)? is not None:
-        for member in graph_members(graph):
-            _ = rebind_refreshed_file(store, member)?
-        record(directory.joinpath("library.oven-inputs"), native, outputs)?
-        stamp = directory.joinpath("library.graph-inputs")
-        record_graph_observation(stamp, rust_library_graph_key(native, toolchain.driver)?, graph)?
     trace(
         f"unit {declared.crate_name} rust: reused native identity={native.digest}; refreshed graph identity={identity}",
     )

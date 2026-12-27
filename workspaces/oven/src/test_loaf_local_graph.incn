@@ -1,13 +1,14 @@
 """The production local facet graph preserves features, host domains and inactive targets."""
 
 from pub::incan_platform.names import folder_name
+from rust::incan_loaf_names import artifact_stem
 
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fail
-from files import json_text, make_directory, write
-from home import standard_library_dir
-from home_paths import qualify_generation
+from files import json_text, make_directory, remove, write
+from home import standard_artifact_dir, standard_library_dir
+from home_paths import TOOLCHAIN, qualify_generation
 from intake import ManifestReader, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, catalog, local_facets, local_facet_session
 from native_closure_input import NativeClosureInput
@@ -259,7 +260,8 @@ def registry_fixture(name: str, entry: str, dependencies: list[str], features: l
 pub def test_installed_registry_binding_follows_the_entry_and_payload() -> Result[None, str]:
     """
     A relocated registry entry keeps its binding. Another entry at the old path or new bytes refuse (#4137). A
-    toolchain reached through a directory link binds the same resolved standard sources.
+    toolchain reached through a directory link binds the same resolved standard sources. Standard-source failures
+    share matching-toolchain guidance for every installed binding refusal (#4620).
     """
     scratch = scratch_directory()?
     direct = scratch.path().joinpath("direct")
@@ -313,6 +315,83 @@ def check_installed_registry_binding(home: Path, root: Path) -> Result[None, str
             recorded_digest = file_digest(Path(original.artifact))?
             selected_digest = file_digest(Path(changed.artifact))?
             assert entry in reason and recorded_digest in reason and selected_digest in reason, reason
+    check_standard_registry_refusals(stdlib, original, carried, changed)?
+    return Ok(None)
+
+
+def check_standard_registry_refusals(
+    stdlib: Path, original: RegistryUnit, carried: RegistryUnit, changed: RegistryUnit,
+) -> Result[None, str]:
+    """The standard-source boundary gives recovery guidance for every installed binding integrity refusal."""
+    declaration = JsonValue.object(
+        {"loaf": JsonValue.string("crates-io/serde"), "req": JsonValue.string("1"), "features": JsonValue.array([])},
+    )
+    facet = LocalFacet(
+        project=stdlib.joinpath("compression").0, package="std/compression", domain=DependencyDomain.Target,
+        features=[], local=[], registry=[declaration], registry_aliases=["serde"],
+    )
+    directory = standard_artifact_dir(facet.package, "release")?
+    make_directory(directory)?
+    closure = directory.joinpath(f"{artifact_stem(facet.package)}.native.json")
+    pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + original.artifact)])
+    malformed = JsonValue.array([JsonValue.string("serde")])
+    local = JsonValue.array(
+        [JsonValue.string("serde"), JsonValue.string("absolute:" + directory.joinpath("local.rlib").0)],
+    )
+    invalid = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:relative")])
+    # Missing, duplicate, malformed and unresolvable aliases all stay on the standard-source diagnostic route.
+    for pairs in [[], [pair, pair], [malformed], [local], [invalid]]:
+        write(closure, json_text(JsonValue.object({"externs": JsonValue.array(pairs)}))?)?
+        mut available = RegistryUnits(units=[carried.clone()], search=[])
+        result = bind_standard_registry_facets(available, stdlib, [facet], NativeClosureInput(), ManifestReader())
+        require_standard_registry_refusal(result)?
+    write(closure, json_text(JsonValue.object({"externs": JsonValue.array([pair])}))?)?
+    # A missing entry, a replaced payload and an already-bound conflicting producer still refuse.
+    mut replacement = carried.clone()
+    replacement.entry = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    for units in [[replacement], [changed]]:
+        mut available = RegistryUnits(units=units, search=[])
+        result = bind_standard_registry_facets(available, stdlib, [facet], NativeClosureInput(), ManifestReader())
+        require_standard_registry_refusal(result)?
+    selection = RegistrySelection(loaf="crates-io/serde", requirement="1", features=[])
+    key = RegistryDemand(selection=selection, domain="target").key()
+    mut matching = RegistryUnits(units=[carried.clone()], search=[])
+    bind_standard_registry_facets(matching, stdlib, [facet], NativeClosureInput(), ManifestReader())?
+    assert matching.bindings[key] == carried.entry, "matching standard sources left their installed entry"
+    mut conflicting = RegistryUnits(units=[carried.clone()], search=[], bindings={key: "another producer"})
+    require_standard_registry_refusal(
+        bind_standard_registry_facets(conflicting, stdlib, [facet], NativeClosureInput(), ManifestReader()),
+    )?
+    # Declared supply can refuse before the compiled entry itself is tested.
+    offered = RegistrySelection(loaf="crates-io/serde", requirement="2", features=[])
+    offer = RegistryOffer(request=offered, version="2.0.0", defines_default=true)
+    mut restricted = RegistryUnits(units=[carried.clone()], search=[], offers=Some(index_offers([offer])?))
+    require_standard_registry_refusal(
+        bind_standard_registry_facets(restricted, stdlib, [facet], NativeClosureInput(), ManifestReader()),
+    )?
+    # A first bake has no standard provider yet; a declared installed support provider must exist.
+    remove(closure)?
+    mut absent = RegistryUnits(units=[carried], search=[])
+    bind_standard_registry_facets(absent, stdlib, [facet], NativeClosureInput(), ManifestReader())?
+    require_standard_registry_refusal(
+        bind_support_registry_facets(
+            absent, [facet], {facet.key(): directory}, NativeClosureInput(), ManifestReader(),
+        ),
+    )?
+    return Ok(None)
+
+
+def require_standard_registry_refusal(result: Result[None, str]) -> Result[None, str]:
+    """Every standard binding failure names the declared requirement and the matching-toolchain action."""
+    match result:
+        Ok(_) => return Err("a mismatched installed standard dependency was accepted")
+        Err(reason) =>
+            assert "std.compression" in reason and "crates-io/serde 1" in reason, reason
+            assert f"installed toolchain {TOOLCHAIN}" in reason, reason
+            assert "install a toolchain built from these standard-library sources" in reason, reason
+            assert "unset INCAN_STDLIB" in reason, reason
+            assert ".native.json" not in reason and "registry binding" not in reason, reason
+            assert "sha256:" not in reason and "receipt" not in reason, reason
     return Ok(None)
 
 

@@ -1,0 +1,206 @@
+"""Conformance of the local Rust facet envelope and its explicit exclusions."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.testing import fail
+from rust::std::process import Command, Output, id
+from files import make_directory, write as write_file
+from request_environment import get_or
+from manifest_intent import parse_intent
+from rust_target import decoded
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+const PROJECT: str = "[project]\nname='envelope'\nversion='1.0.0'\n"
+const BINARY: str = "[[rust.bin]]\nname='envelope'\npath='src/main.rs'\n"
+const LIBRARY: str = """/// Return the value selected by the Loaf's features.
+pub fn value() -> u32 { if cfg!(feature = "chosen") { 42 } else { 7 } }
+"""
+const PROGRAM: str = """/// Report the selected library's feature-dependent value.
+fn main() { println!("{}", envelope::value()); }
+"""
+
+
+pub def test_rust_facet_exclusions_name_the_value_and_alternative() -> Result[None, str]:
+    """
+    1. Refuse an rlib alias and Rust's unstable dynamic-library format with their alternatives.
+    2. Name the currently unsupported standalone carrier products and an unknown type.
+    3. Admit the two library kinds and the explicit binary role that the reference defines.
+    4. Require the selected Oven's public build command to emit the same rlib replacement.
+    """
+    # 1. These exclusions are distinct: a spelling alias and an unsupported compiler ABI.
+    refused("[rust]\ntype='rlib'\n", ["rust", "type"], ["rlib", "write rust.type = 'lib'"])
+    refused("[rust]\ntype='dylib'\n", ["rust", "type"], ["dylib", "no stable interface", "lib"])
+    # 2. Carrier products are not Rust dependency libraries in the current envelope.
+    for kind in ["cdylib", "staticlib", "unknown"]:
+        refused(f"[rust]\ntype='{kind}'\n", ["rust", "type"], [kind, "lib", "proc-macro", "rust.bin"])
+    # 3. Binaries are declared separately, rather than as the library's type.
+    for kind in ["lib", "proc-macro"]:
+        assert parse_intent(PROJECT + f"[rust]\ntype='{kind}'\n", "loaf.toml").is_ok()
+    assert parse_intent(PROJECT + BINARY, "loaf.toml").is_ok()
+    refused("[rust.lib]\npath='elsewhere.rs'\n", ["rust", "lib", "path"], ["outside local intake"])
+    refused("[rust]\nlib='elsewhere.rs'\n", ["rust", "lib"], [])
+
+    # 4. This verifies the actual Oven executable, not just the parser linked into this test harness.
+    sample = fixture()?
+    sample.write("loaf.toml", PROJECT + "[rust]\ntype='rlib'\n" + BINARY)?
+    failed = sample.invoke([])?
+    diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
+    assert not failed.status.success(), diagnostic
+    assert "write rust.type = 'lib'" in diagnostic, diagnostic
+    return Ok(None)
+
+
+pub def test_rust_facet_build_dependency_role() -> None:
+    """
+    1. Refuse build dependencies under either spelling because Oven never executes build scripts.
+    2. Keep the existing test overlay as the development role and refuse local script execution.
+    """
+    # 1. A dependency is never silently linked into the target as a substitute for a host build-script role.
+    entry = "helper={loaf='helper',path='../helper'}\n"
+    for key in ["build-dependencies", "rust.build-dependencies"]:
+        refused(f"[{key}]\n" + entry, key.split(".") + ["helper"], ["helper", "inert", "recorded build facts"])
+        refused(f"[{key}]\n", key.split("."), [key, "inert", "recorded build facts"])
+    # 2. Test requirements remain available without introducing another dependency grammar.
+    assert parse_intent(PROJECT + "[envs.test.dependencies]\n" + entry, "loaf.toml").is_ok()
+    refused("[rust]\nbuild-script=true\n", ["rust", "build-script"], ["true", "recorded build fact", "registry"])
+
+
+pub def test_rust_facet_local_native_linkage_names_the_supported_boundary() -> None:
+    """A local native-link declaration is refused with its link name, kind and authenticated alternative."""
+    for kind in ["static", "dynamic", "framework"]:
+        refused(
+            f"[[rust.link]]\nname='helper'\nkind='{kind}'\n",
+            ["rust", "link"],
+            ["helper", kind, "registry", "recorded link fact"],
+        )
+    refused("[rust]\nlink=[]\n", ["rust", "link"], ["registry", "recorded link fact"])
+
+
+pub def test_rust_facet_core_host_and_feature_selection() -> Result[None, str]:
+    """
+    1. Build and run the Loaf for the selected host with its declared default feature.
+    2. Disable defaults and explicitly select the feature, requiring the corresponding program results.
+    """
+    mut sample = fixture()?
+    # 1. The default feature reaches rustc through the ordinary build command.
+    sample.build([])?
+    sample.require_value("42")?
+    # 2. Both command-line feature selections use the same source and manifest.
+    sample.build(["--no-default-features"])?
+    sample.require_value("7")?
+    sample.build(["--no-default-features", "--features", "chosen"])?
+    sample.require_value("42")?
+    return Ok(None)
+
+
+pub def test_rust_facet_core_cache_reuse() -> Result[None, str]:
+    """A second ordinary build of the same Loaf compiles no Rust unit and keeps a runnable product."""
+    mut sample = fixture()?
+    cold = sample.build([])?
+    assert "compiled envelope" in cold, cold
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    return Ok(None)
+
+
+pub def test_rust_facet_core_relocation() -> Result[None, str]:
+    """
+    1. Build the Loaf and move its complete source and view to a different directory.
+    2. Rebuild through the public entry point and require reuse and the same runnable result.
+    """
+    mut sample = fixture()?
+    # 1. Rename the whole owner, including its view, without changing its authored inputs.
+    sample.build([])?
+    moved = sample.scratch.path().joinpath("moved")
+    io_result(sample.project.rename(moved))?
+    sample.project = moved
+    # 2. The physical checkout path is not a compilation input.
+    sample.require_reuse([])?
+    sample.require_value("42")?
+    return Ok(None)
+
+
+pub def test_rust_facet_core_failure_reports_file_and_line() -> Result[None, str]:
+    """A failed Rust compile reports the authored file, line and diagnostic through the normal build command."""
+    mut sample = fixture()?
+    sample.write("src/main.rs", "fn main() {\n    missing_function();\n}\n")?
+    failed = sample.invoke([])?
+    diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
+    assert not failed.status.success(), diagnostic
+    assert "main.rs:2:" in diagnostic and "E0425" in diagnostic, diagnostic
+    return Ok(None)
+
+
+model RustExample:
+    """Own one temporary Loaf and the product reported by its ordinary build command."""
+
+    scratch: TemporaryDirectory
+    project: Path
+    product: Option[str] = None
+
+    def invoke(self, arguments: list[str]) -> Result[Output, str]:
+        """Run the selected Oven with the fixture's owner and inherit its clone-only home and tools."""
+        oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
+        return Command.new(oven)
+            .args(["build", self.project.0] + arguments)
+            .current_dir(self.project.0)
+            .env("OVEN_OWNER", "off")
+            .output()
+            .map_err((error) => f"cannot build Rust envelope fixture: {error}")
+
+    def build(mut self, arguments: list[str]) -> Result[str, str]:
+        """Build successfully and retain the one reported product rather than guessing a platform file name."""
+        output = self.invoke(arguments)?
+        text = decoded(output.stdout)
+        assert output.status.success(), text + decoded(output.stderr)
+        products = [line[8:] for line in text.split("\n") if line.startswith("binary: ")]
+        assert len(products) == 1, text
+        self.product = Some(products[0])
+        return Ok(text)
+
+    def require_reuse(mut self, arguments: list[str]) -> Result[None, str]:
+        """Require the command's unit outcomes to contain reuse and no compilation."""
+        text = self.build(arguments)?
+        assert "reused envelope" in text and "compiled " not in text, text
+        return Ok(None)
+
+    def write(self, relative: str, source: str) -> Result[None, str]:
+        """Write one fixture input below this Loaf, creating its parent directory."""
+        path = self.project.joinpath(relative)
+        make_directory(path.parent())?
+        return write_file(path, source)
+
+    def require_value(self, expected: str) -> Result[None, str]:
+        """Execute the exact product Oven returned and check its feature-dependent result."""
+        product = match self.product:
+            Some(path) => path
+            None => return Err("the Rust fixture has no built product")
+        output = Command.new(product).output().map_err((error) => f"cannot run Rust fixture: {error}")?
+        assert output.status.success(), decoded(output.stderr)
+        assert decoded(output.stdout).strip() == expected, decoded(output.stdout)
+        return Ok(None)
+
+
+def fixture() -> Result[RustExample, str]:
+    """Create a fresh library and binary Loaf with one default feature and no external dependency or network input."""
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("original")
+    features = "[project.features]\ndefault=['chosen']\nchosen=[]\n"
+    example = RustExample(scratch=scratch, project=project)
+    example.write("loaf.toml", PROJECT + features + BINARY)?
+    # Each test process supplies new source bytes, so an earlier test cannot stand in for its cold build.
+    example.write("src/lib.rs", f"// fixture instance {id()}\n" + LIBRARY)?
+    example.write("src/main.rs", PROGRAM)?
+    return Ok(example)
+
+
+def refused(declaration: str, field: list[str], fragments: list[str]) -> None:
+    """Check a located intake refusal and every promised value or replacement in its message."""
+    match parse_intent(PROJECT + declaration, "loaf.toml"):
+        Ok(_) => fail(f"accepted outside the Rust envelope: {declaration}")
+        Err(error) =>
+            assert error.field == field, error.message()
+            assert error.location is not None, error.message()
+            for fragment in fragments:
+                assert fragment in error.detail, error.message()

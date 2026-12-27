@@ -128,7 +128,7 @@ def defines_twice(library: Path) -> Result[bool, str]:
     return Ok(" T _incan_twice" in symbols or " T incan_twice" in symbols)
 
 
-pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_compiler() -> Result[None, str]:
+pub def test_rust_facet_links_declared_native_library() -> Result[None, str]:
     """
     1. Compile the issued Loaf with the owner present: its library carries the C object, and a warm run reuses it.
     2. Refuse an absent owner and a compiler whose bytes differ from the record, publishing nothing.

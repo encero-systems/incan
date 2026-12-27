@@ -11,6 +11,7 @@ from interop_lock import LockInterop, LockInteropArtifact, interop_fact
 from loaf_identity import refuse_capitals
 from publication import publish
 from registry_units import RegistryUnit
+from git_sources import GIT_ARCHIVE_PROFILE
 
 pub const LOCK_FORMAT: int = 1
 pub from project_files import LOCK_NAME
@@ -56,7 +57,8 @@ pub model LockLoaf:
     """
     One exact root, path, registry, toolchain or Git Loaf in the resolved graph. A Git Loaf records its repository as
     `source`, its place in the repository as `path`, its tree's digest as `checksum`, the revision its entry names as
-    one of `rev`, `tag` or `branch`, and the commit that revision resolved to.
+    one of `rev`, `tag` or `branch`, and the commit that revision resolved to. `git_archive` distinguishes selected
+    archives from legacy whole-repository checksums; `git_loaf` identifies the selecting root even on path descendants.
     """
 
     pub name: str
@@ -75,6 +77,10 @@ pub model LockLoaf:
     pub tag: str = ""
     pub branch: str = ""
     pub commit: str = ""
+    # Zero is the legacy whole-repository selection; current archives pin the explicit selection profile.
+    pub git_archive: int = 0
+    # The named Loaf whose path closure selected this archive, empty for an unnamed single-Loaf request.
+    pub git_loaf: str = ""
     pub dependencies: list[LockDependency] = []
     pub features: list[LockFeatures] = []
 
@@ -216,6 +222,8 @@ def read_loaf(value: TomlValue, source: str) -> Result[LockLoaf, str]:
             "protocol",
             "revision",
             "checksum",
+            "git-archive",
+            "git-loaf",
             "source",
             "trust",
             "adopted",
@@ -255,6 +263,8 @@ def read_loaf(value: TomlValue, source: str) -> Result[LockLoaf, str]:
         protocol=optional_text(table, "protocol", source)?,
         revision=optional_int(table, "revision", source)?,
         checksum=optional_text(table, "checksum", source)?,
+        git_archive=optional_int(table, "git-archive", source)?,
+        git_loaf=optional_text(table, "git-loaf", source)?,
         source=optional_text(table, "source", source)?,
         trust=optional_text(table, "trust", source)?,
         adopted=optional_bool(table, "adopted", source)?,
@@ -280,9 +290,13 @@ def check_git_fields(entry: LockLoaf, source: str) -> Result[None, str]:
         if value != "" and name != "commit":
             written += 1
     if entry.origin != "git":
-        if written > 0 or entry.commit != "":
+        if written > 0 or entry.commit != "" or entry.git_archive != 0 or entry.git_loaf != "":
             return Err(f"{source}: {entry.origin}-origin Loaf {entry.name} records a Git revision")
         return Ok(None)
+    if entry.git_archive != 0 and entry.git_archive != GIT_ARCHIVE_PROFILE:
+        return Err(f"{source}: unsupported Git archive selection profile {entry.git_archive}")
+    if entry.git_archive == 0 and entry.git_loaf != "":
+        return Err(f"{source}: a named Git archive selection requires git-archive")
     if entry.source == "" or entry.commit == "" or entry.checksum == "" or written != 1:
         detail = "a repository `source`, a `commit`, a `checksum` and one of `rev`, `tag` or `branch`"
         return Err(f"{source}: git-origin Loaf {entry.name} needs {detail}")
@@ -385,11 +399,21 @@ def optional_texts(table: Dict[str, TomlValue], key: str, source: str) -> Result
 
 
 pub def published_lock(lock: OvenLock, name: str, version: str) -> Result[OvenLock, str]:
-    """
-    Slice a workspace lock to the exact closure reached by one published member.
+    """Select a published member's closure and enforce the registry's refusal of Git dependencies (RFC 117)."""
+    return source_lock_closure(lock, name, version, publishing=true)
 
+
+pub def source_lock_closure(
+    lock: OvenLock, name: str, version: str, publishing: bool = false,
+) -> Result[OvenLock, str]:
+    """
+    Slice a workspace lock to the exact closure reached by one archived member.
+
+    Admission preserves Git provenance. Publication checks original origins before root normalization, including the
+    selected member itself, so normalization cannot erase a registry refusal.
     The selected member becomes the slice's sole root. Its former workspace-relative location is not published, while
-    dependency identities, versions, digests, feature selections and exact edges remain unchanged.
+    dependency identities, versions, digests, feature selections and exact edges remain unchanged. C interop pins
+    follow their reached package; the selected member's package becomes the root's empty package.
     """
     mut matches: list[int] = []
     for index in range(len(lock.loaves)):
@@ -398,36 +422,58 @@ pub def published_lock(lock: OvenLock, name: str, version: str) -> Result[OvenLo
     if len(matches) != 1:
         return Err(f"oven.lock names published Loaf {name} {version} {len(matches)} times")
     reached = reachable_entries(matches[0], lock, set())?
+    source_package = match lock.loaves[matches[0]].origin == "root":
+        true => ""
+        false => name
+    mut owners: set[str] = set()
     mut loaves: list[LockLoaf] = []
     for entry in lock.loaves:
         if entry_identity(entry) not in reached:
             continue
-        mut selected = entry.clone()
-        # A published Loaf's dependencies resolve from registries, so a Git source cannot be among them (RFC 117).
-        if selected.origin == "git":
-            source = f"{selected.name} from Git ({selected.source})"
+        owners.add(entry.name)
+        if publishing and entry.origin == "git":
+            source = f"{entry.name} from Git ({entry.source})"
             return Err(f"{name} {version} depends on {source}; it cannot be published")
-        if selected.name == name and selected.version == version:
-            selected.origin = "root"
-            selected.path = ""
-            selected.registry = ""
-            selected.protocol = ""
-            selected.revision = 0
-            selected.checksum = ""
-            selected.source = ""
-            selected.trust = ""
-            selected.adopted = false
-            selected.entry = ""
-        loaves.append(selected)
+        if entry.name == name and entry.version == version:
+            loaves.append(source_lock_root(entry))
+        else:
+            loaves.append(entry)
     mut sliced = OvenLock(
         format=lock.format,
         mode=lock.mode,
         graph="",
         toolchain=lock.toolchain,
         loaves=loaves,
+        interop=source_lock_interop(lock.interop, owners, source_package),
     )
     sliced.graph = graph_identity(sliced)?
     return Ok(sliced)
+
+
+def source_lock_interop(
+    entries: list[LockInterop], owners: set[str], source_package: str,
+) -> list[LockInterop]:
+    """Retain reached packages' C pins, promoting the selected member's pins to root without copying payloads."""
+    mut selected: list[LockInterop] = []
+    for entry in entries:
+        if entry.package == source_package:
+            if source_package == "":
+                selected.append(entry)
+            else:
+                selected.append(LockInterop(
+                    target=entry.target, requirements=entry.requirements,
+                    headers=entry.headers, artifacts=entry.artifacts,
+                ))
+        elif entry.package != "" and entry.package in owners:
+            selected.append(entry)
+    return selected
+
+
+def source_lock_root(entry: LockLoaf) -> LockLoaf:
+    """Give the archived member root identity while keeping its exact edges and features, with no origin residue."""
+    return LockLoaf(
+        name=entry.name, version=entry.version, origin="root", dependencies=entry.dependencies, features=entry.features,
+    )
 
 
 pub def graph_identity(lock: OvenLock) -> Result[str, str]:
@@ -508,6 +554,9 @@ def entry_fields(entry: LockLoaf, toolchain: LockToolchain) -> list[str]:
     if entry.origin == "git":
         for _, value in entry.git_fields():
             fields.append(value)
+        # Legacy graph seals remain verifiable without reading their old whole-repository stored trees.
+        if entry.git_archive != 0:
+            fields.extend([str(entry.git_archive), entry.git_loaf])
     mut selected: list[str] = []
     for features in entry.features:
         selected.append(
@@ -623,6 +672,10 @@ def render_loaf(entry: LockLoaf) -> str:
             text += f"{name} = {quoted(value)}\n"
     if entry.revision != 0:
         text += f"revision = {entry.revision}\n"
+    if entry.git_archive != 0:
+        text += f"git-archive = {entry.git_archive}\n"
+    if entry.git_loaf != "":
+        text += f"git-loaf = {quoted(entry.git_loaf)}\n"
     for name, value in [
         ("checksum", entry.checksum),
         ("source", entry.source),

@@ -1,0 +1,82 @@
+# Rust in a Loaf
+
+A Rust facet is a Rust compilation unit declared by `loaf.toml`. Oven selects the pinned Rust compiler and the Loaf dependency graph. `Cargo.toml`, `Cargo.lock` and a neighboring `build.rs` supply no build instructions. Oven never invokes Cargo.
+
+## Library and binary declarations
+
+| Key | Type and default | Contract |
+| --- | --- | --- |
+| `rust.name` | String; the project identity's final component with hyphens replaced by underscores | Rust crate name. |
+| `rust.type` | String; `lib` | `lib` or `proc-macro`. A procedural macro compiles for the build host. |
+| `rust.edition` | String; `build.rust-edition`, otherwise `2024` | `2015`, `2018`, `2021` or `2024`. |
+| `rust.source.root` | String; the project directory | Project-relative root containing the library at `src/lib.rs`. Explicit Rust and Incan roots must neither overlap nor contain one another. An explicit Rust root confines all compiler reads. |
+| `rust.source.inputs` | Array of distinct file paths; empty | Files the Rust compiler or its procedural macros may read, relative to `loaf.toml`. A file outside the selected `.rs` tree, including an `include_str!`, `include_bytes!` or `#[path]` module input, must be listed here. Publication and copy admission archive every listed file. Missing files, symbolic links, duplicate paths and files outside the project are refused. Files rustc reads enter the unit's input identity; all declared inputs enter a governed procedural-macro compiler's input identity. |
+| `rust.lib.unstable_features` | Array of distinct Rust identifiers; empty | Unstable compiler features enabled for this library and its unit-test harness. Part of the library's compilation identity. `rust.lib` does not replace library source discovery. |
+| `rust.build-script` | Boolean; `false` | Upstream build-script inventory. A local `true` is refused; an adopted Loaf requires an exact recorded build fact for its selected binding. This key never authorizes script execution. |
+| `rust.bin` | Array of tables; empty | Additional binary roles, with the fields below. |
+| `rust.lints` | Table; empty | Per-Loaf Rust and Clippy lint levels, with the fields below. |
+
+Each `[[rust.bin]]` requires `name` and `path` strings. `path` is relative to the project. Its optional arrays `unstable_features`, `toolchain_components` and `sysroot_dependencies` default to empty and have the same value constraints as the corresponding hyphenated [`[build]` fields](project_configuration.md#build). They grant access to that binary only. Other binary fields are refused.
+
+```toml
+[project]
+name = "counter"
+version = "1.0.0"
+
+[rust]
+type = "lib"
+edition = "2024"
+
+[[rust.bin]]
+name = "counter"
+path = "src/main.rs"
+```
+
+A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are outside this local facet envelope. `rlib` is spelled `lib` in the manifest. `dylib` is excluded because Rust's own dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
+
+## Dependency roles and features
+
+Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host.
+
+Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. There is no separate build-script dependency role. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
+
+## Native linkage and generated inputs
+
+Native link work is carried by an adopted Loaf's recorded build facts, selected for its exact toolchain, target, profile and feature set. An authenticated publisher may compile the fact's declared C/C++/assembly sources with its identified tool owner and produce the named static archive. The selected archive's publication and digest are inputs to the Rust unit. Consumers use admitted products; they do not execute publisher link work or an upstream build script. See the [publisher command contract](cli_reference.md#oven-compile-closure).
+
+Local `[[rust.link]]` tables, native search folders and arbitrary linker flags are outside the local manifest envelope. A system library is not declared as an absolute machine path in `loaf.toml`. A local manifest cannot authorize publisher work by copying `[[rust.facts]]` from a registry manifest.
+
+## Lint declarations
+
+`[rust.lints]` accepts only `rust` and `clippy` subtables. Each entry is a lint or group name without a tool prefix and maps to `allow`, `warn`, `deny` or `forbid`, or to a table containing required `level` and optional integer `priority` (default `0`). Unknown tools, levels and entry fields are refused. `expect` is a source attribute and has no command-line form.
+
+`oven lint` passes levels after the unit's own arguments as `-A`, `-W`, `-D` and `-F`, lowest priority first and then by lint name. A crate's own lint attributes still apply. A Loaf's table applies to its units only.
+
+```toml
+[rust.lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[rust.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+needless_return = "allow"
+```
+
+## Refusals
+
+Manifest diagnostics include the manifest location and field. The following table gives their detail text; `VALUE`, `NAME`, `KIND` and `KEY` stand for the authored value or key.
+
+| Declaration | Detail |
+| --- | --- |
+| `rust.type = 'rlib'` | `rust.type = 'rlib' is refused; write rust.type = 'lib'` |
+| `rust.type = 'dylib'` | `rust.type = 'dylib' is refused: Rust's dynamic library format has no stable interface between compiler versions; write rust.type = 'lib'` |
+| Another library type, including `cdylib`, `staticlib` or `bin` | `unsupported rust.type = 'VALUE'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
+| `[rust.build-dependencies] KEY = ...` | `rust.build-dependencies dependency 'KEY' is refused: build scripts are inert; consume a registry-adopted Loaf with recorded build facts; declare test-only requirements under [envs.test.dependencies]` |
+| `[build-dependencies] KEY = ...` | The same detail with `build-dependencies` as the field. An empty table names the table without a dependency key. |
+| `[[rust.link]] name='NAME', kind='KIND'` | `rust.link library 'NAME' with kind 'KIND' is refused; consume a registry-adopted Loaf with a recorded link fact` |
+| An empty `rust.link` array | `rust.link is refused; consume a registry-adopted Loaf with a recorded link fact` |
+| Local `rust.build-script = true` | `rust.build-script = true: NAME requires a recorded build fact for this exact binding; consume a registry-adopted Loaf with that fact; local build scripts are inert` |
+| An unsupported Rust edition | `unsupported Rust edition` |
+| Another unsupported field | `intent is outside local intake` |
+
+Malformed declarations are refused at the field requiring a different type, a required value or a nonempty string, before the corresponding semantic refusal. Retired development-dependency spellings name the replacement `[envs.test.dependencies]` entry. Source, dependency and toolchain access constraints also apply as specified in [project configuration](project_configuration.md).

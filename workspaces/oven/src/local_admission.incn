@@ -15,15 +15,19 @@ name a copied file by its place in that directory, the file a user opens and edi
 """
 
 from std.fs import Path
+pub from loaf_source_manifest import archive_manifest
+from loaf_source_manifest import selection_of
+from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources
+from manifest_intent import ManifestSnapshot, decoded_manifest
 from git_pins import GitPins, LocalPin
 from git_store import GitStore
-from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
-from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
 from observation import ObservationClock, trace
 from source_archive_codec import TarEntry, archive_digest
 from error_text import intake_result
+from rust_source_reads import unselected_input_remedy
+from toml_fields import read_manifest, required_string
 from pub::incan_platform.path_components import path_below
-from pub::incan_platform.path_places import folded_path
+from pub::incan_platform.path_places import folded_path, relative_place
 
 
 pub def admit_local(
@@ -56,7 +60,9 @@ pub def admit_local(
             pins.pin_local(pin, "")
             return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
-        entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+        manifest = archive_manifest(snapshot, selection.intent.version)?
+        sources = loaf_sources(selection)?
+        entries = loaf_archive_entries(directory, sources.files, manifest, sources.lock)?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
@@ -66,7 +72,9 @@ pub def admit_local(
     # 3. A first admission, or one `oven update` asked for.
     if pins.runs_locked():
         return Err(not_pinned(name, directory))
-    entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
+    manifest = archive_manifest(snapshot, selection.intent.version)?
+    sources = loaf_sources(selection)?
+    entries = loaf_archive_entries(directory, sources.files, manifest, sources.lock)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
     digest = store.admit(directory, name, entries, clock)?
     line = admission_line(name, directory, entries, digest)
@@ -89,26 +97,18 @@ pub def loaf_entries(directory: Path) -> Result[list[TarEntry], str]:
 
 pub def loaf_entries_from_snapshot(directory: Path, snapshot: ManifestSnapshot) -> Result[list[TarEntry], str]:
     """Use the authenticated manifest already read during selection to produce the admission archive."""
-    selection = selection_of(directory, snapshot)?
-    return loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)
+    return loaf_entries_from_selection(selection_of(directory, snapshot)?, snapshot)
 
 
-def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
-    """What the Loaf's manifest says its sources are: its intent, source roots and named documents."""
-    intent = intake_result(intent_from_snapshot(snapshot))?
-    mut rust_root = ""
-    match snapshot.parsed.get_optional[str]("rust.source.root"):
-        Ok(Some(found)) => rust_root = found
-        _ => pass
-    return Ok(
-        LoafSelection(
-            root=directory,
-            intent=intent,
-            source_root=source_root_for(directory, intent),
-            rust_root=rust_root,
-            documents=named_documents(snapshot.parsed),
-        ),
-    )
+pub def loaf_entries_from_selection(
+    selection: LoafSelection, snapshot: ManifestSnapshot,
+) -> Result[list[TarEntry], str]:
+    """Pack the shared selection with its authoritative lock, including a Git view's already sliced member lock."""
+    manifest = archive_manifest(snapshot, selection.intent.version)?
+    sources = loaf_sources(selection)?
+    return loaf_archive_entries(selection.root, sources.files, manifest, sources.lock)
+
+
 
 
 def admission_line(name: str, directory: Path, entries: list[TarEntry], digest: str) -> str:
@@ -134,17 +134,31 @@ def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
 pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
     """
     One line for each file a failed compile could not read inside an admitted copy: the file, relative to its Loaf,
-    is not among the sources the Loaf's facets select, so the copy does not hold it. Only a compile names such a read.
+    is not among the sources the Loaf's facets select, so the copy does not hold it. Only a compile names such a read;
+    the author can explicitly select an owner-relative Rust input in the manifest and admit that change with update.
     """
     mut lines: list[str] = []
     store = match GitStore.existing()?:
         Some(found) => found
         None => return Ok(lines)
+    mut names: Dict[str, str] = {}
+    mut origins: Dict[str, str] = {}
     for part in diagnostics.split("couldn't read `")[1:]:
-        if let Some(found) = store.copy_member(part.split("`")[0])?:
-            relative, origin = found
-            selected = f"is not among the sources the facets of the local Loaf at {origin} select"
-            lines.append(f"`{relative}` {selected}, so its admitted copy does not hold it")
+        path = part.split("`")[0]
+        root, _record = match store.pinned_root(path):
+            Some(found) => found
+            None => continue
+        if root not in origins:
+            origins[root] = store.copy_origin(root)?.unwrap_or("")
+            if origins[root] != "":
+                names[root] = required_string(read_manifest(Path(root))?, "project.name")?
+        origin = origins[root]
+        if origin == "":
+            continue
+        relative = relative_place(root, path)?
+        selected = f"is not among the sources the facets of the local Loaf {names[root]} at {origin} select"
+        remedy = unselected_input_remedy(relative, origin)
+        lines.append(f"`{relative}` {selected}, so its admitted copy does not hold it; {remedy}")
     return Ok(lines)
 
 
@@ -161,6 +175,6 @@ pub def require_admitted_reads(project: Path, paths: list[str]) -> Result[None, 
             return Ok(None)
         return Err(
             f"`{path}` is outside the admitted copy of the local Loaf at {origin}. "
-            + "Use a relative path to a file selected by the Loaf's facets.",
+            + unselected_input_remedy(path, origin),
         )
     return Ok(None)

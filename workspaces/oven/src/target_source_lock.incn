@@ -104,10 +104,10 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
     configuration = target_configuration(rust_compiler(toolchain))?
     work = io_result(TemporaryDirectory.try_new())?
     scratch = io_result(work.path().resolve())?
-    manifests = stage_issued_manifests(plan.candidates, plan.index, scratch)?
     mut previous: Option[OvenLock] = None
     if existing:
         previous = Some(read_lock(path)?)
+    manifests = stage_issued_manifests(plan.candidates, plan.index, scratch, previous)?
     mode = selected_mode(previous, command.mode)
     selected = activate_target_sources(root, configuration, mode, manifests)?
     # 2. A changed lock is published with the archive demands it makes.

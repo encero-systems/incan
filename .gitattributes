@@ -7,4 +7,5 @@
 # COMIC text: highlight as Python until GitHub Linguist knows COMIC, without counting it as Python.
 *.comic linguist-language=Python -linguist-detectable
 
+# The agent skills link is not part of a source archive: an archive of this repository holds only files and directories.
 /.claude/skills export-ignore

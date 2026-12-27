@@ -1,0 +1,39 @@
+"""Keep selected source stores readable until the command or resident process releases its interest."""
+
+from std.fs import Path
+from std.fs.locking import FileLock
+from pub::incan_platform.error_text import io_result
+
+
+class SourceReaders:
+    """One shared hold per physical source store selected by this process; never one hold per source file."""
+
+    held: Dict[str, FileLock] = {}
+
+    pub def select(mut self, store: Path) -> Result[None, str]:
+        """Enroll before placement or reading; the hold outlives paths handed to later compiler stages."""
+        if store.0 not in self.held:
+            self.held[store.0] = io_result(source_gate(store).lock_shared())?
+        return Ok(None)
+
+    pub def close(mut self) -> None:
+        """Release all selected stores at the CLI exit boundary, before explicit process exit skips destruction."""
+        self.held = {}
+
+
+static READERS: SourceReaders = SourceReaders()
+
+
+pub def retain_sources(store: Path) -> Result[None, str]:
+    """Retain this physical store for placement and every later read in this command or resident process."""
+    return READERS.select(store)
+
+
+pub def close_source_scope() -> None:
+    """End the process's source interest; resident readers otherwise retain it until their process exits."""
+    READERS.close()
+
+
+pub def source_gate(store: Path) -> Path:
+    """The stable logical lock beside the Git store, shared by source consumers and exclusive for discard."""
+    return store.joinpath("source-readers")

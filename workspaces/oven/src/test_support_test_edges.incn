@@ -23,6 +23,7 @@ pub def test_a_test_only_edge_of_a_support_built_facet_is_selected_beside_its_pr
        producer never linked.
     2. The test activation binds serde to the producer's entry and selects axum, as the Loaf's Rust tests link it.
     3. An edge the producer's own declaration names but its record lacks still refuses in the test activation.
+    4. An activation whose registry edges are all test-only reads no production bindings.
     """
     scratch = scratch_directory()?
     home = scratch.path().joinpath("home")
@@ -61,6 +62,23 @@ def check_test_only_edge(home: Path, root: Path) -> Result[None, str]:
     match installed_source_registry(available, [declared], NativeClosureInput(), {declared.key(): producer}, reader):
         Ok(_) => return Err("a production edge the producer did not record was bound")
         Err(reason) => assert "expected one installed registry binding for `axum`" in reason, reason
+    # A test activation with no production registry edges has no installed bindings to read at all.
+    only = root.joinpath("test-only")
+    make_directory(only)?
+    write(
+        only.joinpath("loaf.toml"),
+        "[project]\nname = \"test-only\"\nversion = \"0.1.0\"\n"
+        + "[envs.test.dependencies]\naxum = { loaf = \"crates-io/axum\", version = \"0.8\" }\n",
+    )?
+    test_only = LocalFacet(
+        project=only.0, package="test-only", domain=DependencyDomain.Target, features=[], local=[],
+        registry=[declaration("crates-io/axum", "0.8", [], true)], registry_aliases=["axum"],
+        purpose=ActivationPurpose.Test,
+    )
+    no_production = installed_source_registry(
+        available, [test_only], NativeClosureInput(), {test_only.key(): only.joinpath("unpublished")}, reader,
+    )?
+    assert resolve_registry(no_production, [test_only], "debug")?.artifact_for(web, "target")? == axum.artifact
     return Ok(None)
 
 

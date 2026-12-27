@@ -15,6 +15,10 @@ const SCHEMES: FrozenList[str] = ["https://", "ssh://"]
 const REFUSED_IN_REFERENCES: str = " ~^:?*[\\\t\n\r"
 
 
+# Source archive membership is part of the lock's Git identity, independent of the revision's spelling.
+pub const GIT_ARCHIVE_PROFILE: int = 1
+
+
 pub enum GitRevisionKind(str):
     """How an entry names its revision: a full commit id, a tag or a branch."""
 
@@ -47,17 +51,19 @@ pub model GitRequest:
     pub version: Option[str] = None
 
     pub def key(self) -> str:
-        """The revision this request names, as the pins a lock records are keyed: one repository and one revision."""
-        return revision_key(self.repository, self.kind, self.revision)
+        """The repository revision and named Loaf this request selects, keyed as a lock's pins are keyed."""
+        return revision_key(self.repository, self.kind, self.revision, self.loaf)
 
     pub def spelled(self) -> str:
         """The request as a diagnostic names it, such as `https://github.com/acme/helper tag v1.2.0`."""
         return f"{self.repository} {self.kind.value()} {self.revision}"
 
 
-pub def revision_key(repository: str, kind: GitRevisionKind, revision: str) -> str:
-    """Key one repository revision as written; a tag and the commit it points at are two keys."""
-    return f"{repository}\t{kind.value()}\t{revision}"
+pub def revision_key(
+    repository: str, kind: GitRevisionKind, revision: str, loaf: Option[str] = None,
+) -> str:
+    """Key one repository revision and source selection; a tag and the commit it points at are two keys."""
+    return f"{repository}\t{kind.value()}\t{revision}\t{loaf.unwrap_or('')}"
 
 
 pub def repository_url(text: str) -> Result[str, str]:

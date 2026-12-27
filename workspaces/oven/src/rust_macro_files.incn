@@ -63,15 +63,24 @@ pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str
     if len(names) == 0:
         return Ok([])
     owner = io_result(project.resolve())?
+    paths = declared_macro_inputs(owner, names)?
+    for path in paths:
+        physical = io_result(Path(path).resolve())?
+        if not Path(path).is_file() or physical.0 != path:
+            return Err(f"{path}: procedural macro input must be an owner-relative regular file without symlinks")
+    return Ok(paths)
+
+
+pub def declared_macro_inputs(owner: Path, names: list[str]) -> Result[list[str], str]:
+    """Validate declaration paths and uniqueness without reading content or requiring a filesystem view."""
     mut paths: list[str] = []
+    mut seen: set[str] = set()
     for name in names:
-        path = macro_input_path(owner, name)?
-        physical = io_result(path.resolve())?
-        if not path.is_file() or physical.0 != path.0:
-            return Err(f"{path.0}: procedural macro input must be an owner-relative regular file without symlinks")
-        if physical.0 in paths:
-            return Err(f"{path.0}: procedural macro input is declared more than once")
-        paths.append(physical.0)
+        path = macro_input_path(owner, name)?.0
+        if path in seen:
+            return Err(f"{path}: procedural macro input is declared more than once")
+        seen.add(path)
+        paths.append(path)
     return Ok(sorted(paths))
 
 

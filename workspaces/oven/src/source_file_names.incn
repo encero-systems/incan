@@ -1,0 +1,185 @@
+"""Select source paths from directory names without opening source contents.
+
+A filesystem view lists only directories the selection reaches. A Git view supplies the commit's name inventory;
+its file kinds remain evidence for the later archive boundary, so an unselected link is never followed or decoded.
+Both views use the compiler's source-membership and directory-exclusion rules.
+"""
+
+from rust::std::fs import symlink_metadata
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from rust::std::ops import Deref, DerefMut
+from std.fs import Path
+from std.fs.glob import matches
+from observation import INCAN_SOURCE_MEMBERSHIP, matches_source_membership, skipped_directory
+from pub::incan_platform.path_places import folded_path
+from pub::incan_platform.path_components import path_below, portable_path_problem, same_place
+
+
+pub model SourceName:
+    """One direct child: its name and whether it is a directory; other kinds remain selectable for refusal."""
+
+    pub name: str
+    pub directory: bool
+
+
+pub class SourceFileNames:
+    """Own one selection's lazy directory listings, or its complete content-free Git name inventory."""
+
+    pub virtual: bool = false
+    state: Rc[RefCell[SourceDirectories]] = Rc.new(RefCell.new(SourceDirectories()))
+
+    pub def add(self, parent: str, child: SourceName) -> None:
+        """Index one direct child once while constructing a virtual tree; no source payload is retained."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().add(parent, child)
+
+    pub def ensure_directory(self, directory: str) -> None:
+        """Record an empty directory in a virtual inventory, including its root."""
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().ensure_directory(directory)
+
+    pub def children(self, directory: str) -> Result[list[SourceName], str]:
+        """List a directory at most once through the operation's shared name memo."""
+        mut held = self.state.as_ref().borrow_mut()
+        if self.virtual:
+            return held.deref_mut().children(folded_path("", directory), true)
+        return held.deref_mut().children(directory, false)
+
+    pub def has_file(self, path: str) -> bool:
+        """Check virtual membership in constant time, including non-directory entries for later kind refusal."""
+        if not self.virtual:
+            return Path(path).is_file() or Path(path).is_symlink()
+        held = self.state.as_ref().borrow()
+        return held.deref().has_file(folded_path("", path))
+
+    pub def is_dir(self, path: str) -> bool:
+        """Recognize a directory without probing an ambient filesystem for a virtual path."""
+        if not self.virtual:
+            return Path(path).is_dir()
+        held = self.state.as_ref().borrow()
+        return held.deref().is_dir(folded_path("", path))
+
+    pub def sources(
+        self, root: str, recursive: bool, extension: str = INCAN_SOURCE_MEMBERSHIP,
+    ) -> Result[list[str], str]:
+        """Walk selected source directories with the same suffix and project boundaries as membership capture."""
+        mut found: list[str] = []
+        mut pending = [root]
+        mut index = 0
+        while index < len(pending):
+            directory = pending[index].clone()
+            index += 1
+            if index > 1 and (skipped_directory(Path(directory).name())
+                or self.has_file(Path(directory).joinpath("loaf.toml").0)):
+                continue
+            for child in self.children(directory)?:
+                path = Path(directory).joinpath(child.name).0
+                if child.directory:
+                    if recursive and not skipped_directory(child.name):
+                        pending.append(path)
+                elif matches_source_membership(child.name, extension):
+                    found.append(path)
+        return Ok(sorted(found))
+
+    pub def expanded(self, name: str, root: Path, pattern: str) -> Result[list[str], str]:
+        """Expand a Clove's one-directory source pattern from names, with the ordinary portable-path refusal."""
+        parts = pattern.split("/")
+        leaf = parts[-1]
+        if "*" not in leaf and "?" not in leaf and "[" not in leaf:
+            if not self.has_file(root.joinpath(pattern).0):
+                return Err(f"Clove `{name}`: source `{pattern}` does not exist")
+            return Ok([pattern])
+        directory = "/".join(parts[:-1])
+        mut found: list[str] = []
+        for child in self.children(root.joinpath(directory).0)?:
+            if not child.directory and matches(child.name, leaf):
+                path = relative_child(directory, child.name)
+                if let Some(reason) = portable_path_problem(path):
+                    return Err(f"Clove `{name}`: `{pattern}` matches `{path}`, which {reason}")
+                found.append(path)
+        if len(found) == 0:
+            return Err(f"Clove `{name}`: `{pattern}` matches no source file")
+        return Ok(sorted(found))
+
+    pub def headers(self, root: Path, directories: list[str]) -> Result[list[str], str]:
+        """Take complete declared C include trees, including hidden names and nested project manifests."""
+        mut pending = [folded_path(root.0, path) for path in directories]
+        mut visited: set[str] = set()
+        mut found: list[str] = []
+        mut index = 0
+        while index < len(pending):
+            directory = pending[index].clone()
+            index += 1
+            if directory in visited:
+                continue
+            visited.add(directory)
+            if not same_place(directory, root.0) and not path_below(directory, root.0):
+                return Err(f"{directory}: C include directory lies outside the Loaf at {root.0}")
+            if not self.is_dir(directory):
+                return Err(f"{directory}: C include selection requires a directory without symlinks")
+            if not self.virtual:
+                info = symlink_metadata(directory).map_err((error) => f"{directory}: {error}")?
+                physical = Path(directory).resolve().map_err((error) => f"{directory}: {error.message()}")?
+                if info.file_type().is_symlink() or not same_place(physical.0, directory):
+                    return Err(f"{directory}: C include selection crosses a directory symlink")
+            for child in self.children(directory)?:
+                path = Path(directory).joinpath(child.name).0
+                if child.directory:
+                    pending.append(path)
+                else:
+                    found.append(path)
+        return Ok(found)
+
+
+model SourceDirectories:
+    """One operation's name payload, shared by handle so nested selectors never deep-copy an inventory."""
+
+    directories: Dict[str, list[SourceName]] = {}
+    paths: Dict[str, bool] = {}
+    listed: set[str] = set()
+
+    pub def has_file(self, path: str) -> bool:
+        """Look up a non-directory name without traversing unrelated directory entries."""
+        return path in self.paths and not self.paths[path]
+
+    pub def is_dir(self, path: str) -> bool:
+        """Look up an indexed directory without probing its descendants."""
+        return path in self.paths and self.paths[path]
+
+    pub def ensure_directory(mut self, directory: str) -> None:
+        """Register a directory even when the tree names no file directly beneath it."""
+        if directory not in self.directories:
+            self.directories[directory] = []
+        self.paths[directory] = true
+
+    pub def add(mut self, parent: str, child: SourceName) -> None:
+        """Keep one directory edge and kind per path, regardless of how many descendants name their parent."""
+        self.ensure_directory(parent)
+        path = Path(parent).joinpath(child.name).0
+        if path not in self.paths:
+            self.directories[parent].append(child)
+            self.paths[path] = child.directory
+        if child.directory:
+            self.ensure_directory(path)
+
+    pub def children(mut self, directory: str, virtual: bool) -> Result[list[SourceName], str]:
+        """Read and retain each reached physical directory once; virtual membership is already complete."""
+        if virtual:
+            if directory not in self.directories:
+                return Err(f"{directory}: selected source directory is missing or is not a directory")
+            return Ok(self.directories[directory])
+        if directory not in self.listed:
+            children = Path(directory).iterdir().map_err((error) => f"{directory}: {error.message()}")?
+            self.ensure_directory(directory)
+            for path in children:
+                self.add(directory, SourceName(name=path.name(), directory=path.is_dir()))
+            self.listed.add(directory)
+        return Ok(self.directories[directory])
+
+
+def relative_child(directory: str, name: str) -> str:
+    """Keep a glob's root-level matches relative rather than adding a leading slash."""
+    if directory == "":
+        return name
+    return f"{directory}/{name}"

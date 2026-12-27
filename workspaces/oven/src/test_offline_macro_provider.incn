@@ -29,11 +29,11 @@ pub fn offline(tokens: TokenStream) -> TokenStream { tokens }
 
 
 @skipif(platform() != "macos", "uses the macOS per-process network denial")
-pub def test_a_local_macro_provider_bakes_and_reuses_without_network() -> Result[None, str]:
+pub def test_rust_facet_core_offline_and_inert_script() -> Result[None, str]:
     """
     Run the provider's complete installed Oven command under the macOS network denial.
 
-    1. Start a local host macro Loaf in a new directory with an absent Bakery.
+    1. Start a local host macro Loaf with an inert build.rs in a new directory with an absent Bakery.
     2. Require one compiled host provider on the first bake.
     3. Require the exact provider to be reused in a warm bake under the same network denial.
     """
@@ -44,6 +44,7 @@ pub def test_a_local_macro_provider_bakes_and_reuses_without_network() -> Result
     make_directory(project.joinpath("src"))?
     write(project.joinpath("loaf.toml"), PROVIDER)?
     write(project.joinpath("src/lib.rs"), SOURCE)?
+    write(project.joinpath("build.rs"), "compile_error!(\"an inert script was compiled\");\n")?
     assert not store.exists(), "the cold bake requires a new Bakery"
     # 2. The network restriction applies before Oven and rustc start.
     cold = offline_bake(project, store)?

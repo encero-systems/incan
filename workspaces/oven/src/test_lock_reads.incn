@@ -6,9 +6,10 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
-from closure_sources import SourceIndex
+from closure_sources import LockedSource, SourceIndex, locked_source, stage_sources
+from closure_fixture import LOAVES_PUB, archived, rooted
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
-from files import make_directory, read, write
+from files import make_directory, read, read_bytes, write
 from git_fixtures import GitFixture, route
 from incan_units import make_unit
 from intake import ManifestReader, read_project, resolved_lock
@@ -31,6 +32,7 @@ from scratch import scratch_directory
 from target_source_lock import TargetSources, lock_target_sources
 from toolchain import load_toolchain
 from unit import describe
+from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
 
 
@@ -438,4 +440,101 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
         Err(reason) =>
             assert "helper from" in reason and "required at two commits" in reason, reason
             assert f"rev {first}" in reason and "branch main" in reason, reason
+    return Ok(None)
+
+
+def revision_fixture(root: Path) -> Result[TargetSources, str]:
+    """Issue two immutable revisions with separate archives and explicit sparse manifest locators."""
+    index = root.joinpath("index")
+    rooted(index)?
+    mut candidates: list[LockedSource] = []
+    mut rows: list[str] = []
+    for revision in [1, 2]:
+        relative = f"crates-io/tiny-a/1.0.0/r{revision}/loaf.toml"
+        manifest = index.joinpath(relative)
+        make_directory(manifest.parent())?
+        mut text = f"# revision {revision}\n[project]\nname = \"crates-io/tiny-a\"\nversion = \"1.0.0\"\n"
+        text += "\n[project.features]\ndefault = []\n\n[rust]\nname = \"tiny_a\"\ntype = \"lib\"\nedition = \"2021\"\n"
+        write(manifest, text)?
+        checksum = archived(manifest.parent(), root.joinpath("sources"))?
+        candidates.append(LockedSource(
+            loaf="crates-io/tiny-a", version="1.0.0", issuer=LOAVES_PUB, revision=revision, checksum=checksum,
+        ))
+        rows.append(
+            '{"name":"crates-io/tiny-a","vers":"1.0.0","adopted":{"revision":' + str(revision)
+            + '},"cksum":"' + checksum + '","manifest":"' + relative + '","yanked":false}\n',
+        )
+    sparse = index.joinpath("index/crates-io/tiny-a")
+    make_directory(sparse.parent())?
+    write(sparse, "".join(rows))?
+    return Ok(TargetSources(index=SourceIndex(root=index, issuer=LOAVES_PUB), candidates=candidates))
+
+
+def add_revision_dependency(root: Path) -> Result[None, str]:
+    """Add the fixture's single registry edge through its ordinary version requirement."""
+    path = root.joinpath("loaf.toml")
+    return write(
+        path, read(path)? + '\n[dependencies]\ntiny = { loaf = "crates-io/tiny-a", version = "1.0.0" }\n',
+    )
+
+
+def selected_revision(root: Path) -> Result[LockedSource, str]:
+    """Read the exact issued source tuple of the fixture lock's registry dependency."""
+    for entry in read_lock(lock_path(root))?.loaves:
+        if entry.name == "crates-io/tiny-a":
+            return locked_source(entry)
+    return Err("the fixture lock has no tiny-a registry entry")
+
+
+pub def test_issued_revisions_preserve_an_existing_exact_lock() -> Result[None, str]:
+    """A second revision preserves every old lock byte and replays its exact manifest and archive."""
+    scratch = scratch_directory()?
+    fixture = scratch.path()
+    plan = revision_fixture(fixture)?
+    root = fixture.joinpath("app")
+    app(root, "0.1.0")?
+    add_revision_dependency(root)?
+    first = TargetSources(index=plan.index, candidates=[plan.candidates[0]])
+    _ = lock_target_sources(LockCommand(path=root.0), first)?
+    original = read_bytes(lock_path(root))?
+    assert selected_revision(root)? == plan.candidates[0]
+    assert not lock_target_sources(LockCommand(path=root.0, check=true), plan)?.changed
+    assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
+    assert read_bytes(lock_path(root))? == original, "the second revision rewrote the exact lock"
+    source = selected_revision(root)?
+    staged = stage_sources(
+        {source.key(): source}, fixture.joinpath("sources"), plan.index, fixture, set_unix_source_mode,
+    )?
+    replay = staged[source.key()]
+    expected = plan.index.root.joinpath("crates-io/tiny-a/1.0.0/r1/loaf.toml")
+    assert read_bytes(replay.root.joinpath("loaf.toml"))? == read_bytes(expected)?
+    return Ok(None)
+
+
+pub def test_issued_revisions_choose_the_highest_for_a_missing_lock() -> Result[None, str]:
+    """A fresh lock takes the highest admitted revision independently of candidate order and version mode."""
+    scratch = scratch_directory()?
+    plan = revision_fixture(scratch.path())?
+    reversed = TargetSources(index=plan.index, candidates=[plan.candidates[1], plan.candidates[0]])
+    for mode in ["lowest", "lowest-direct", "newest"]:
+        for order, offered in enumerate([plan, reversed]):
+            root = scratch.path().joinpath(f"{mode}-{order}")
+            app(root, "0.1.0")?
+            add_revision_dependency(root)?
+            _ = lock_target_sources(LockCommand(path=root.0, mode=mode), offered)?
+            assert selected_revision(root)? == plan.candidates[1]
+    return Ok(None)
+
+
+pub def test_issued_revisions_choose_the_highest_for_an_added_dependency() -> Result[None, str]:
+    """An existing root lock gives a newly added dependency no old revision pin to inherit."""
+    scratch = scratch_directory()?
+    plan = revision_fixture(scratch.path())?
+    root = scratch.path().joinpath("app")
+    app(root, "0.1.0")?
+    empty = TargetSources(index=plan.index, candidates=[])
+    _ = lock_target_sources(LockCommand(path=root.0), empty)?
+    add_revision_dependency(root)?
+    _ = lock_target_sources(LockCommand(path=root.0), plan)?
+    assert selected_revision(root)? == plan.candidates[1]
     return Ok(None)

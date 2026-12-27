@@ -18,6 +18,8 @@ from native_jobs import close_request_jobs, join_request_jobs
 from native_macro_handoff import retire_native_macro_worker
 from bakery import bakery, parse_bakery, repair_payload_command
 from bakery_gc import gc_command
+from source_discard import discard_source_command
+from source_store_scope import close_source_scope
 from generation_folders import announce
 from storage_admission import take_decision
 from store_status import parse_status, status_command
@@ -143,6 +145,7 @@ def finish_command() -> None:
     retire_native_macro_worker()
     close_request_jobs()
     close_installation_scope()
+    close_source_scope()
     finish_trace()
 
 
@@ -485,6 +488,9 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             match parse_status(rest[1:]):
                 Err(reason) => argument_error("bakery", reason)
                 Ok(format) => finish("bakery", status_command(format), format)
+            return true
+        if len(rest) > 0 and rest[0] == "discard-source":
+            finish("bakery", discard_source_command(rest))
             return true
         if len(rest) > 0 and rest[0] == "repair-payload":
             finish("bakery", repair_payload_command(rest))

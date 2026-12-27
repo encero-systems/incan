@@ -1,0 +1,106 @@
+"""A graph-only refresh of a baked Rust library leaves the project's view outside the Bakery a complete view."""
+
+from rust::incan_std_testing import TestEnv
+from pub::incan_platform.error_text import io_result
+from bakery_views import read_view
+from files import make_directory, read
+from freshness_fixtures import counted_rust_compilers, write
+from home_paths import BAKERY_OVERRIDE, bakery
+from intake import ManifestReader
+from loaf_local_graph import LocalFacet
+from registry_units import RegistryUnits
+from rust_activation import DependencyDomain
+from rust_build import RustBuild, facet_slot
+from rust_manifest import RustFacet
+from rust_units import compile_rust_library
+from scratch import scratch_directory
+from toolchain import Toolchain
+from unit_freshness import fingerprint
+
+
+pub def test_a_graph_refresh_keeps_the_project_view_of_its_library(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project view lives in the project's build folder, outside the Bakery, and holds copies of the unit's members.
+
+    1. Bake a synthetic Rust library with counted native and graph compilers, in a Bakery of the test's own.
+    2. Change only the graph observer: a new build folder receives the prior view and refreshes its graph without a
+       native compilation. Its graph stays a member of a complete view of the refreshed unit, not a binding into the
+       Bakery.
+    3. The same request again reuses the refreshed unit and runs neither compiler.
+    """
+    # 1. The Bakery and the build folders are siblings, as a home's Bakery and a checkout's target folder are.
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set(BAKERY_OVERRIDE, root.joinpath("bakery").0)
+    store = bakery()?
+    make_directory(store)?
+    source = root.joinpath("shared/src/lib.rs")
+    write(source, "pub fn value() -> u32 { 1 }\n")?
+    compilers = counted_rust_compilers(root)?
+
+    crate_name = "viewed_" + fingerprint([root.0])?[:12]
+    facet = LocalFacet(
+        project=root.joinpath("shared").0,
+        domain=DependencyDomain.Target,
+        features=[],
+        local=[],
+        registry=[],
+        registry_aliases=[],
+    )
+    declared = RustFacet(
+        crate_name=crate_name,
+        kind="lib",
+        edition="2024",
+        library=source.0,
+        binaries=[],
+        package=crate_name,
+        version="0.1.0",
+    )
+    toolchain = Toolchain(
+        driver=compilers.driver.0,
+        sysroot=root.joinpath("sysroot").0,
+        rust_abi=[],
+        externs=[],
+        search=[],
+        registry_units="",
+        target="aarch64-apple-darwin",
+    )
+    mut request = RustBuild(
+        project=root.joinpath("first-consumer").0,
+        profile="release",
+        rustc=compilers.rustc.0,
+        registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+        manifests=ManifestReader(),
+        native_compiler="pinned native compiler",
+    )
+    slot = f"{crate_name}-{facet_slot(facet, "release")}"
+    first = compile_rust_library(facet, declared, root.joinpath("first-output"), request, {}, [])?
+    assert not first.reused
+    first_view = match read_view(root.joinpath("first-output").joinpath(slot))?:
+        Some(selection) => selection.identity
+        None => return Err("the compiled library left no view")
+
+    # 2. Only the graph observer changes; the new build folder starts from the prior unit's view.
+    write(compilers.driver, compilers.graph_script + "# changed graph observer\n")?
+    request.project = root.joinpath("second-consumer").0
+    output = root.joinpath("second-output")
+    second = compile_rust_library(facet, declared, output, request, {}, [])?
+    assert second.reused
+    assert read(compilers.native_attempts)? == "x"
+    assert read(compilers.graph_attempts)? == "xx"
+    directory = output.joinpath(slot)
+    assert not directory.0.startswith(store.0 + "/"), directory.0
+    match read_view(directory)?:
+        Some(selection) => assert selection.identity != first_view, "the view still names the unit before the refresh"
+        None => return Err(f"{directory.0}: the refreshed library left no view")
+    graph = directory.joinpath(f"{crate_name}.incngraph")
+    assert graph.is_file() and not graph.is_symlink(), f"{graph.0}: the refreshed graph is not a member of the view"
+    assert read(graph)? == "graph"
+
+    # 3. The refreshed unit is baked under the current observer: nothing is compiled or analyzed again.
+    again = compile_rust_library(facet, declared, output, request, {}, [])?
+    assert again.reused and again.artifact == second.artifact
+    assert read(compilers.native_attempts)? == "x"
+    assert read(compilers.graph_attempts)? == "xx"
+    return Ok(None)

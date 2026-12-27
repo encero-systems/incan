@@ -142,23 +142,60 @@ pub def stage_sources(
 
 
 pub def stage_issued_manifests(
-    selected: list[LockedSource], index: SourceIndex, scratch: Path,
+    selected: list[LockedSource], index: SourceIndex, scratch: Path, previous: Option[OvenLock] = None,
 ) -> Result[Dict[str, IssuedManifest], str]:
-    """Prepare ordinary manifest activation from the verified index without opening any source archive."""
+    """
+    Prepare one revision per admitted version for ordinary manifest activation without opening source archives.
+
+    1. Keep exact existing source pins; otherwise choose the highest admitted revision of each version.
+    2. Verify and stage only those manifests, permitting a yanked revision only through its existing pin.
+    """
+    # 1. Revision selection precedes semantic-version policy and cannot replace an existing pin's checksum.
+    pins = issued_source_pins(previous)?
+    sources = issued_source_revisions(selected, pins)?
+    # 2. The index remains authoritative for every selected manifest and archive digest.
     mut staged: Dict[str, IssuedManifest] = {}
-    mut versions: set[str] = set()
-    for position in range(len(selected)):
-        source = selected[position]
-        if source.key() in versions:
-            return Err(f"{source.loaf} {source.version}: the lock binds more than one source revision")
-        versions.add(source.key())
-        manifest = selected_manifest(index, source, fresh=true)?
+    for position in range(len(sources)):
+        source = sources[position]
+        manifest = selected_manifest(index, source, fresh=source.key() not in pins)?
         raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
         root = scratch.joinpath(str(position))
         root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
         write_manifest(root, raw)?
         staged[root.0] = IssuedManifest(source=source, root=root, manifest_digest=hexlify(sha256.digest(raw)))
     return Ok(staged)
+
+
+def issued_source_pins(previous: Option[OvenLock]) -> Result[Dict[str, LockedSource], str]:
+    """Index exact issued tuples from the existing lock, refusing conflicting pins across native domains."""
+    mut pins: Dict[str, LockedSource] = {}
+    if let Some(lock) = previous:
+        for entry in lock.loaves:
+            if not source_entry(entry) or entry.revision < 1:
+                continue
+            source = locked_source(entry)?
+            key = source.key()
+            if key in pins and pins[key] != source:
+                return Err(f"{source.loaf} {source.version}: the lock binds more than one source revision")
+            pins[key] = source
+    return Ok(pins)
+
+
+def issued_source_revisions(
+    candidates: list[LockedSource], pins: Dict[str, LockedSource],
+) -> Result[list[LockedSource], str]:
+    """Choose revisions in one pass over admitted candidates; pinned tuples are verified by the index afterward."""
+    mut newest: Dict[str, LockedSource] = {}
+    mut revisions: set[str] = set()
+    for source in candidates:
+        key = source.key()
+        revision = coordinates([key, str(source.revision)])
+        if revision in revisions:
+            return Err(f"{source.loaf} {source.version}: more than one source at revision {source.revision}")
+        revisions.add(revision)
+        if key not in newest or source.revision > newest[key].revision:
+            newest[key] = source
+    return Ok([pins.get(key).unwrap_or(newest[key]) for key in sorted([key for key in newest.keys()])])
 
 
 def stage_source(

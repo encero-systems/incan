@@ -1,0 +1,108 @@
+"""Check rustc's observed reads against the same static source selection admission archives."""
+
+from std.fs import Path
+from git_store import GitStore
+from intake import ManifestReader
+from loaf_sources import rust_source_trees
+from manifest_fields import RUST_MACRO_INPUTS
+from observation import entered
+from rust_macro_files import checked_macro_inputs
+from rust_fact_out import PreparedOut
+from rust_manifest import read_binaries
+from error_text import toml_result
+from toml_fields import optional_string, optional_strings, read_manifest, required_string
+from pub::incan_platform.path_components import path_below, place_below, same_place
+from pub::incan_platform.path_places import folded_path, is_absolute_path
+
+
+model RustReadSelection:
+    """One operation's static selection, with each reached source-directory boundary checked at most once."""
+
+    trees: list[Path]
+    explicit: set[str]
+    directories: Dict[str, bool] = {}
+
+    def contains(mut self, path: str) -> bool:
+        """Share admission's directory boundary rule without listing unrelated files or traversing the whole tree."""
+        if path in self.explicit:
+            return true
+        if not path.endswith(".rs"):
+            return false
+        for index in range(len(self.trees)):
+            root = Path(folded_path("", self.trees[index].0))
+            if path_below(path, root.0) and self.within_tree(path, root):
+                return true
+        return false
+
+    def within_tree(mut self, path: str, root: Path) -> bool:
+        """Check only ancestors beneath this selected tree, sharing each directory's boundary observation."""
+        mut parent = Path(path).parent()
+        while not same_place(parent.0, root.0):
+            if parent.0 not in self.directories:
+                self.directories[parent.0] = entered(parent)
+            if not self.directories[parent.0]:
+                return false
+            parent = parent.parent()
+        return true
+
+
+pub def require_declared_reads(
+    project: Path, paths: list[str], reader: ManifestReader = ManifestReader(),
+    published: Option[PreparedOut] = None,
+) -> Result[None, str]:
+    """
+    Refuse compiler reads an immutable source archive cannot supply, at the producer's own first build.
+
+    1. Read the owner's static Rust trees and explicit input declaration once, using the preparation's manifest memo.
+    2. Compare the already captured compiler dependency paths without rereading their payloads.
+    3. Name the authored Loaf and exact declaration for a missing selection, including in an admitted copy.
+    """
+    # 1. Raw compiler probes without a Loaf manifest do not publish or admit a source archive.
+    if not project.joinpath("loaf.toml").is_file():
+        return Ok(None)
+    document = read_manifest(project, reader)?
+    binaries = [binary.source for binary in read_binaries(document, project)?]
+    trees = rust_source_trees(project, optional_string(document, "rust.source.root")?.unwrap_or(""), binaries)
+    # Low-level native identity callers may describe an Incan-only Loaf, without declaring any Rust facet.
+    fields = toml_result(document.as_table())?
+    if len(trees) == 0 and "rust" not in fields:
+        return Ok(None)
+    names = optional_strings(document, "rust.source." + RUST_MACRO_INPUTS)?.unwrap_or([])
+    mut explicit = set(checked_macro_inputs(project, names)?)
+    # Issued outputs come only from the publisher's already verified exact fact, never a project path exemption.
+    if let Some(out) = published:
+        for name in out.files.keys():
+            explicit.add(out.root.joinpath(name).0)
+    mut selection = RustReadSelection(trees=trees, explicit=explicit)
+    # 2. The manifest itself participates in dependency identity, without being a Rust source.
+    mut missing: list[str] = []
+    for path in paths:
+        selected = folded_path(project.0, path)
+        if same_place(selected, project.joinpath("loaf.toml").0) or selection.contains(selected):
+            continue
+        missing.append(place_below(selected, project.0).unwrap_or(path))
+    if len(missing) == 0:
+        return Ok(None)
+    # 3. A copied Loaf's diagnostic sends its author to the original manifest, never the immutable copy.
+    origin = GitStore.authored_path(project.0)?
+    name = required_string(document, "project.name")?
+    mut refusals: list[str] = []
+    for relative in missing:
+        refusals.append(
+            f"`{relative}` is not among the declared Rust sources of Loaf {name} at {origin}; "
+            + unselected_input_remedy(relative, origin),
+        )
+    return Err("\n".join(refusals))
+
+
+pub def unselected_input_remedy(relative: str, origin: str) -> str:
+    """Name the existing input declaration; an escaping read must first move inside the authored Loaf."""
+    if is_absolute_path(relative) or relative == ".." or relative.startswith("../"):
+        return (
+            f"move this file inside the Loaf at {origin}, list its relative name in [rust.source] inputs "
+            + "in loaf.toml, then run `oven update NAME` from the consumer"
+        )
+    return (
+        f'write inputs = ["{relative}"] under [rust.source] in {origin}/loaf.toml, '
+        + "keeping any other inputs, then run `oven update NAME` from the consumer"
+    )

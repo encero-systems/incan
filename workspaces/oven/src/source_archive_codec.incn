@@ -15,7 +15,7 @@ same bytes, which is what makes the archive digest a source Loaf's identity.
 """
 
 from std.encoding.hex import hexlify
-from std.hash import sha256
+from std.hash import Sha256Hasher, sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
 from pub::incan_platform.archive_entries import ArchiveNames
 from pub::incan_platform.path_components import portable_path_problem
@@ -92,15 +92,11 @@ pub def read_archive(data: bytes) -> Result[list[TarEntry], str]:
 
 pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
     """The deterministic archive of `entries`; refuses two entries with one path."""
-    mut by_path: Dict[str, TarEntry] = {}
-    for entry in entries:
-        if entry.path in by_path:
-            return Err(f"{entry.path}: two entries with one path")
-        by_path[entry.path] = entry
+    by_path = archive_members(entries)?
     out = BytesIO()
     # `str` ordering compares Unicode scalars, which is the order of their UTF-8 bytes.
     for path in sorted(list(by_path.keys())):
-        entry = by_path[path]
+        let entry: Borrowed[TarEntry] = entries[by_path[path]]
         write_member_header(out, path, file_mode(entry.executable), len(entry.data), "0", "")?
         write_data(out, entry.data)?
     write_zeros(out, 2 * BLOCK)?
@@ -109,7 +105,60 @@ pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
 
 pub def archive_digest(entries: list[TarEntry]) -> Result[str, str]:
     """A source tree's identity: `sha256:` and the digest of its deterministic archive, as a pin records it."""
-    return Ok("sha256:" + hexlify(sha256.digest(write_archive(entries)?)))
+    by_path = archive_members(entries)?
+    mut archive = ArchiveDigest()
+    for path in sorted(list(by_path.keys())):
+        let entry: Borrowed[TarEntry] = entries[by_path[path]]
+        archive.start_file(path, entry.executable, len(entry.data))?
+        archive.write(entry.data)
+        archive.end_file(len(entry.data))
+    return Ok(archive.finish())
+
+
+pub def encoded_archive_digest(archive: bytes) -> str:
+    """Hash already encoded archive bytes before reading them, or after the canonical writer serialized them once."""
+    return "sha256:" + hexlify(sha256.digest(archive))
+
+
+def archive_members(entries: list[TarEntry]) -> Result[Dict[str, int], str]:
+    """Index member positions without copying payloads; writing and digesting share duplicate-path refusal."""
+    mut by_path: Dict[str, int] = {}
+    for index, entry in enumerate(entries):
+        if entry.path in by_path:
+            return Err(f"{entry.path}: two entries with one path")
+        by_path[entry.path] = index
+    return Ok(by_path)
+
+
+pub class ArchiveDigest:
+    """
+    Incremental identity of the codec's canonical archive, shared by placement and placed-source verification.
+
+    Callers supply files in path-byte order, write exactly their stated size, and finish each file before the next.
+    Only the hash state and one canonical header or padding block are retained here; content stays with the caller.
+    """
+
+    hasher: Sha256Hasher = sha256.new()
+    # One shared terminal block also supplies every file's shorter padding.
+    zeros: bytes = "".join(list.repeat(nul(), 2 * BLOCK)).encode()
+
+    pub def start_file(mut self, path: str, executable: bool, size: int) -> Result[None, str]:
+        """Hash the codec's existing canonical header, including any long-path pax member."""
+        self.hasher.update(member_header(path, file_mode(executable), size, "0")?)
+        return Ok(None)
+
+    pub def write(mut self, data: bytes) -> None:
+        """Hash one bounded piece of file content without retaining it."""
+        self.hasher.update(data)
+
+    pub def end_file(mut self, size: int) -> None:
+        """Complete a file with the same block padding the archive writer uses."""
+        self.hasher.update(self.zeros[0:padding(size)])
+
+    pub def finish(mut self) -> str:
+        """Hash the two terminal blocks and return the pin's prefixed digest; consumes this archive's state."""
+        self.hasher.update(self.zeros)
+        return "sha256:" + hexlify(self.hasher.finalize_bytes())
 
 
 def file_mode(executable: bool) -> str:

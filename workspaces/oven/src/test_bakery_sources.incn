@@ -1,0 +1,251 @@
+"""Placed Git and admitted source bytes are audited without changing the store or trusting their pins."""
+
+from rust::incan_std_testing import TestEnv
+from rust::std::process import Command
+from std.fs import Path
+from std.environ import get_or
+from bakery import VERIFY, bakery_command, verify_all
+from files import read, write
+from git_fixtures import GitFixture, route
+from git_sources import GitRequest, GitRevisionKind
+from git_store import GitStore
+from home_paths import bakery
+from observation import ObservationClock
+from scratch import scratch_directory
+from unix_source_mode import set_unix_source_mode
+from source_archive_codec import TarEntry, archive_digest, write_archive
+from source_discard import discard_source_command
+from source_store_scope import close_source_scope, source_gate
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_placed_sources_are_read_and_recovered_without_changing_their_pins(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Place Git and local sources, including executable, empty, long-path and multi-chunk members.
+    2. Verify clean bytes, then changed modes and changed bytes without repairing them.
+    3. Run each reported discard command and reconstruct the same pinned source.
+    """
+    # 1. A quoted store path also exercises the report's literal shell arguments.
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery 'one").0)
+    write(scratch.path().joinpath("loaf.toml"), (
+        "[workspace]\nmembers = [\"bakery 'one/git/stages/*\"]\n"
+    ))?
+    write(scratch.path().joinpath("oven.lock"), "an ambient lock must never be opened by a Git selection")?
+    repository = GitFixture.init(scratch.path().joinpath("repository"))?
+    repository.loaf("", "git-source", "", "original Git source\n")?
+    commit = repository.commit("source")?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(
+        GitRequest(repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit), clock,
+    )?
+    tree = store.tree(pin, clock)?
+    entries = [
+        TarEntry(path="bin/tool", executable=true, data=b"#!/bin/sh\nexit 0\n"),
+        TarEntry(path="src/" + "".join(list.repeat("long_", 40)) + ".incn", executable=false, data=b"long path\n"),
+        TarEntry(path="src/large.incn", executable=false, data="".join(list.repeat("many bytes\n", 20000)).encode()),
+        TarEntry(path="empty", executable=false, data=b""),
+    ]
+    local_digest = store.admit(scratch.path(), "leaf", entries, clock)?
+    assert local_digest == "sha256:" + hexlify(sha256.digest(write_archive(entries)?)), "canonical digest drift"
+    assert archive_digest([])? == "sha256:" + hexlify(sha256.digest(write_archive([])?)), "empty digest drift"
+    copy = match store.admitted(scratch.path().0, local_digest)?:
+        Some(found) => found
+        None => return Err("admission placed no source")
+    # 2. Re-reading the same pins must notice mode and content edits.
+    assert verify_all(bakery()?)? == [], "a clean store reported damage"
+    assert bakery_command(VERIFY)? == 0, "clean command exit"
+    write(tree.joinpath("src/lib.incn"), "changed Git source\n")?
+    write(copy.joinpath("bin/tool"), "changed local source\n")?
+    rows = verify_all(bakery()?)?
+    assert len(rows) == 2, f"expected Git and local damage: {rows}"
+    assert bakery_command(VERIFY)? == 1, "damaged command exit"
+    assert read(tree.joinpath("src/lib.incn"))? == "changed Git source\n", "verification repaired Git bytes"
+    assert read(copy.joinpath("bin/tool"))? == "changed local source\n", "verification repaired local bytes"
+    # 3. A reader refuses recovery until it has ended its command's source interest.
+    held = discard_source_command(["discard-source", tree.0])
+    match held:
+        Ok(_) => return Err("live source reader was ignored")
+        Err(reason) => assert "held by a build or reader" in reason, reason
+    assert tree.is_dir(), "contended discard removed the source"
+    close_source_scope()
+    # Recovery is an explicit action after verification has returned.
+    recover_row(rows, tree, pin.digest)?
+    recover_row(rows, copy, local_digest)?
+    restored = GitStore.selected()?
+    assert restored.tree(pin, clock)?.0 == tree.0, "Git recovery changed its placement"
+    assert restored.admit(scratch.path(), "leaf", entries, clock)? == local_digest, "local recovery moved the pin"
+    assert read(tree.joinpath("src/lib.incn"))? == "original Git source\n", "Git recovery kept damaged bytes"
+    assert verify_all(bakery()?)? == [], "recovery left source damage"
+    assert bakery_command(VERIFY)? == 0, "recovered command exit"
+    set_unix_source_mode(copy.joinpath("bin/tool"), false)?
+    mode_rows = verify_all(bakery()?)?
+    assert len(mode_rows) == 1 and local_digest in mode_rows[0] and copy.0 in mode_rows[0], f"{mode_rows}"
+    set_unix_source_mode(copy.joinpath("bin/tool"), true)?
+    # Good placements and a record whose tree is missing are both explicitly discardable.
+    io_result(tree.remove_tree())?
+    absent_rows = verify_all(bakery()?)?
+    assert len(absent_rows) == 1 and pin.digest in absent_rows[0] and tree.0 in absent_rows[0], f"{absent_rows}"
+    record = tree.parent().joinpath(tree.name() + ".json")
+    close_source_scope()
+    assert discard_source_command(["discard-source", tree.0])? == 0, "orphan record discard"
+    assert not record.exists(), "orphan record survived discard"
+    assert discard_source_command(["discard-source", copy.0])? == 0, "good copy discard"
+    assert verify_all(bakery()?)? == [], "discard left a placement row"
+    close_source_scope()
+    return Ok(None)
+
+
+pub def test_missing_records_and_links_are_independent_source_damage_rows(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Remove and corrupt a source record, checking its independent damage row.
+    2. Add an escaping link and check the report while the record and outside bytes stay unchanged.
+    3. Replace the store directory with a file and require one row naming that existing object.
+    """
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    entries = [TarEntry(path="source.incn", executable=false, data=b"original\n")]
+    digest = store.admit(scratch.path(), "leaf", entries, clock)?
+    copy = match store.admitted(scratch.path().0, digest)?:
+        Some(found) => found
+        None => return Err("admission placed no source")
+    record = copy.parent().joinpath("record.json")
+    before = io_result(record.read_bytes())?
+    saved = scratch.path().joinpath("saved-record")
+    # 1. A record fault names the placement even when its recorded identity is unavailable.
+    _ = io_result(record.rename(saved))?
+    missing_rows = verify_all(bakery()?)?
+    assert len(missing_rows) == 1, f"missing record was skipped: {missing_rows}"
+    assert copy.0 in missing_rows[0] and "recorded digest unavailable" in missing_rows[0], missing_rows[0]
+    assert "`oven bakery discard-source " in missing_rows[0] and "missing" in missing_rows[0], missing_rows[0]
+    assert not record.exists(), "verification replaced the missing record"
+    _ = io_result(saved.rename(record))?
+    write(record, "unreadable record")?
+    unreadable_rows = verify_all(bakery()?)?
+    assert len(unreadable_rows) == 1, f"{unreadable_rows}"
+    assert "recorded digest unavailable" in unreadable_rows[0] and copy.0 in unreadable_rows[0], unreadable_rows[0]
+    assert "`oven bakery discard-source " in unreadable_rows[0], unreadable_rows[0]
+    _ = io_result(record.write_bytes(before))?
+    # 2. A directory link is rejected before descent, so outside files are not source members.
+    outside = scratch.path().joinpath("outside")
+    io_result(outside.mkdir(true, true))?
+    write(outside.joinpath("secret"), "outside source\n")?
+    io_result(copy.joinpath("escape").symlink_to(outside))?
+    rows = verify_all(bakery()?)?
+    assert len(rows) == 1 and "link" in rows[0] and digest in rows[0] and copy.0 in rows[0], f"{rows}"
+    assert "`oven bakery discard-source " in rows[0] and "escape" in rows[0], rows[0]
+    assert read(outside.joinpath("secret"))? == "outside source\n", "verification touched outside bytes"
+    assert copy.joinpath("escape").is_symlink(), "verification repaired the link"
+    assert io_result(record.read_bytes())? == before, "verification changed the record"
+    # 3. A damaged layout root must name the object that exists, not two nonexistent children.
+    git_root = bakery()?.joinpath("git")
+    saved_root = scratch.path().joinpath("saved-store")
+    _ = io_result(git_root.rename(saved_root))?
+    write(git_root, "a file replaced the source store\n")?
+    root_rows = verify_all(bakery()?)?
+    assert len(root_rows) == 1, f"one replaced store root: {root_rows}"
+    assert git_root.0 in root_rows[0] and "recorded digest unavailable" in root_rows[0], root_rows[0]
+    assert "not a directory" in root_rows[0], root_rows[0]
+    io_result(git_root.unlink())?
+    _ = io_result(saved_root.rename(git_root))?
+    # A missing record does not prevent explicit recovery of its physical source.
+    io_result(record.unlink())?
+    close_source_scope()
+    assert discard_source_command(["discard-source", copy.0])? == 0, "recordless copy discard"
+    assert not copy.exists() and not record.exists(), "recordless placement survived"
+    assert read(outside.joinpath("secret"))? == "outside source\n", "discard followed an interior link"
+    return Ok(None)
+
+
+def recover_row(rows: list[str], tree: Path, digest: str) -> Result[None, str]:
+    """Check a row's directory, recorded digest and executable recovery command, then explicitly evict it."""
+    for row in rows:
+        if tree.0 not in row:
+            continue
+        assert digest in row and "`oven bakery discard-source " in row, row
+        assert tree.is_dir(), "verification evicted the damaged source"
+        close_source_scope()
+        mut command = Command.new("sh")
+        binary = get_or("OVEN_ENGINE_BINARY", get_or("INCAN_HOME", "") + "/bin/oven")
+        command.env("PATH", Path(binary).parent().0 + ":" + get_or("PATH", ""))
+        output = command.arg("-c").arg(row.split("`")[1]).output().map_err((error) => str(error))?
+        assert output.status.success(), f"recovery command failed: {row}"
+        assert not tree.exists(), "the reported recovery command did not evict the damaged source"
+        return Ok(None)
+    return Err(f"no damage row for {tree.0}: {rows}")
+
+
+pub def test_discard_source_refuses_outside_paths_links_and_nonroots(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Place an admitted source and a separate outside file.
+    2. Refuse paths outside the store, nested paths and links without removing any of them.
+    3. Refuse a held exclusion without changing the source or its record.
+    """
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    entries = [TarEntry(path="source.incn", data=b"source", executable=false)]
+    digest = store.admit(scratch.path(), "leaf", entries, clock)?
+    copy = match store.admitted(scratch.path().0, digest)?:
+        Some(found) => found
+        None => return Err("admission placed no source")
+    outside = scratch.path().joinpath("outside")
+    write(outside, "keep this file")?
+    close_source_scope()
+    # 1. The selected Bakery never authorizes an outside path or a descendant of a placement.
+    for path in [outside, copy.joinpath("source.incn"), copy.parent(), bakery()?.joinpath("git")]:
+        assert discard_source_command(["discard-source", path.0]).is_err(), f"discard accepted {path.0}"
+        assert path.exists(), f"discard removed refused {path.0}"
+    # 2. Both a linked root and a linked ancestor are refused before their targets are inspected.
+    saved = scratch.path().joinpath("saved-source")
+    _ = io_result(copy.rename(saved))?
+    io_result(copy.symlink_to(saved))?
+    refused_discard(copy, "link")?
+    assert saved.joinpath("source.incn").is_file() and copy.is_symlink(), "linked source or target changed"
+    io_result(copy.unlink())?
+    _ = io_result(saved.rename(copy))?
+    generation = copy.parent()
+    saved_generation = scratch.path().joinpath("saved-generation")
+    _ = io_result(generation.rename(saved_generation))?
+    io_result(generation.symlink_to(saved_generation))?
+    refused_discard(copy, "link")?
+    assert saved_generation.joinpath("source/source.incn").is_file(), "linked ancestor target changed"
+    io_result(generation.unlink())?
+    _ = io_result(saved_generation.rename(generation))?
+    record = generation.joinpath("record.json")
+    saved_record = scratch.path().joinpath("saved-record")
+    _ = io_result(record.rename(saved_record))?
+    io_result(record.symlink_to(outside))?
+    refused_discard(copy, "link")?
+    assert record.is_symlink() and read(outside)? == "keep this file", "linked record or target changed"
+    io_result(record.unlink())?
+    _ = io_result(saved_record.rename(record))?
+    extra = generation.joinpath("outside-placement")
+    write(extra, "keep this entry")?
+    refused_discard(copy, "outside its source placement")?
+    assert read(extra)? == "keep this entry", "discard removed data beside its placement"
+    io_result(extra.unlink())?
+    # 3. An independent shared holder also excludes discard, with no waiting or partial removal.
+    held = io_result(source_gate(bakery()?).lock_shared())?
+    refused_discard(copy, "held by a build or reader")?
+    assert copy.is_dir() and copy.parent().joinpath("record.json").is_file(), "contended discard changed placement"
+    assert read(outside)? == "keep this file", "outside bytes changed"
+    return Ok(None)
+
+
+def refused_discard(path: Path, explanation: str) -> Result[None, str]:
+    """Require a refusal that identifies its cause, rather than accepting an unrelated failure."""
+    match discard_source_command(["discard-source", path.0]):
+        Ok(_) => return Err(f"discard accepted {path.0}")
+        Err(reason) => assert explanation in reason, reason
+    return Ok(None)
