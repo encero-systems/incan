@@ -1,6 +1,6 @@
 //! Closed result shapes that source-call projection can classify without retained dependencies.
 
-use crate::ast::{CallArg, Expr, ParamKind, Receiver, Spanned};
+use crate::ast::{CallArg, Expr, ParamKind, Receiver, Span, Spanned};
 use crate::symbols::ResolvedType;
 use crate::typechecker::{ResolvedMethodDispatch, TypeCheckInfo};
 use incan_lang::lang::builtins::BuiltinMethodId;
@@ -12,6 +12,34 @@ use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
 use super::super::{InputCallKind, flow};
+
+/// A selected by-value payload extraction carries existing reader loans into its result instead of ending them
+/// with the invocation. Independent payloads retain the ordinary builtin result contract.
+pub(in crate::typechecker::ownership_contracts) fn retained_carrier_payload(facts: &TypeCheckInfo, span: Span) -> bool {
+    facts
+        .resolved_builtin_method_call(span)
+        .is_some_and(super::super::builtins::extracts_carrier_payload)
+        && facts
+            .expr_type(span)
+            .is_some_and(super::retained_results::holds_lazy_reader)
+}
+
+/// A checked builtin index into computed storage yields a lazy value with the base's source dependencies. Stored
+/// places and selected indexing calls keep their existing place and invocation routes.
+pub(in crate::typechecker::ownership_contracts) fn retained_computed_index(
+    facts: &TypeCheckInfo,
+    expression: &Spanned<Expr>,
+) -> bool {
+    let Expr::Index(base, _) = &expression.node else {
+        return false;
+    };
+    facts.resolved_operator_call(expression.span).is_none()
+        && facts.selected_index_input_call(expression.span).is_none()
+        && facts
+            .expr_type(expression.span)
+            .is_some_and(super::retained_results::holds_lazy_reader)
+        && super::super::checked_graph_place(base, facts).is_none()
+}
 
 /// One checked projection rooted in a call that produces its own storage.
 pub(in crate::typechecker::ownership_contracts) struct CallResultProjection<'a> {

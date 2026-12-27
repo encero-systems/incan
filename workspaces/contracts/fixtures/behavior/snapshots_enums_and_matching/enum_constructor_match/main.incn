@@ -1,4 +1,4 @@
-# behavior: 15 former snapshots enums and matching cases run in order, each program from its own module: enum_constructor_match, enum_methods_and_traits, enums, for_in_list_enum_equality, if_let_while_let, match_statements, pattern_alternation, patterns, trailing_match_expression, tuple_pattern_bindings, imported_enum_loop_ownership, unqualified_and_aliased_variant_patterns, isinstance_explicit_builtin_and_aliases, newtype_union_isinstance, option_union_payloads
+# behavior: checked union field and method views match type patterns across installed and project modules, and 15 former snapshots enums and matching cases run in order, each program from its own module: enum_constructor_match, enum_methods_and_traits, enums, for_in_list_enum_equality, if_let_while_let, match_statements, pattern_alternation, patterns, trailing_match_expression, tuple_pattern_bindings, imported_enum_loop_ownership, unqualified_and_aliased_variant_patterns, isinstance_explicit_builtin_and_aliases, newtype_union_isinstance, option_union_payloads
 # expect-stdout:
 #  FilterRel
 #  ReadRel
@@ -94,8 +94,10 @@
 #  missing
 #  frozen text
 #  number
+#  expected an http URL
+#  failure
 
-"""Run the program of each former case in order."""
+"""Run the matching programs and their union payload regressions."""
 
 import enum_constructor_match
 import enum_methods_and_traits
@@ -112,10 +114,11 @@ import unqualified_and_aliased_variant_patterns
 import isinstance_explicit_builtin_and_aliases
 import newtype_union_isinstance
 import option_union_payloads
+import union_payload_views
 
 
 def main() -> None:
-    """Run each former case's program in turn."""
+    """Run the matching programs and their union payload regressions."""
     enum_constructor_match.main()
     enum_methods_and_traits.main()
     enums.main()
@@ -131,3 +134,4 @@ def main() -> None:
     isinstance_explicit_builtin_and_aliases.main()
     newtype_union_isinstance.main()
     option_union_payloads.main()
+    union_payload_views.main()

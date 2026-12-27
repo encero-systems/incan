@@ -74,8 +74,10 @@ impl TypeChecker {
         }
         let reassignment_ty = (!introduces_binding)
             .then(|| {
-                self.lookup_variable_info_in_scope_chain(&assign.name)
-                    .map(|var_info| var_info.ty.clone())
+                self.empty_local_write_type(target_span, &assign.name).or_else(|| {
+                    self.lookup_variable_info_in_scope_chain(&assign.name)
+                        .map(|var_info| var_info.ty.clone())
+                })
             })
             .flatten();
         let (value_ty, collection) = self.check_stored_collection_value(
@@ -374,15 +376,24 @@ impl TypeChecker {
             return true;
         }
 
+        let empty_destination = (!introduces_binding)
+            .then(|| self.constrain_empty_local_write(target_span, &assign.name, value_ty))
+            .flatten();
+
         // Check if it's a re-assignment
         if let Some(var_info) = (!introduces_binding)
             .then(|| self.lookup_variable_info_in_scope_chain(&assign.name))
             .flatten()
         {
+            let is_mutable = var_info.is_mutable;
+            let declared = var_info.ty.clone();
+            if let Some(destination) = empty_destination {
+                self.record_value_destination_if_compatible(assign.value.span, value_ty, &destination);
+            }
             self.check_local_reassignment(
                 &assign.name,
-                var_info.is_mutable,
-                &var_info.ty.clone(),
+                is_mutable,
+                &declared,
                 value_ty,
                 target_span,
                 assign.value.span,

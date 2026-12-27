@@ -607,6 +607,7 @@ mod rust_calls;
 mod rust_values;
 mod signature_reflection;
 mod source_comparison;
+mod text_path_arguments;
 mod type_metadata;
 
 mod operators;

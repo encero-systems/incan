@@ -58,7 +58,9 @@ pub(crate) use fixtures::{
     fixture_record, produce_closed_declaration, produce_final_record, produce_local_record, verify_fixture,
 };
 #[cfg(test)]
-pub(crate) use fixtures::{selected_declaration_survives_local_projection, verify_fixture_with_loaves};
+pub(crate) use fixtures::{
+    selected_declaration_survives_local_projection, verify_fixture_with_loaves, verify_input_fixture_with_loaves,
+};
 use projections::{
     encode_final, final_type_values, project_calls, project_expressions, project_references, project_reflections,
     span_of,

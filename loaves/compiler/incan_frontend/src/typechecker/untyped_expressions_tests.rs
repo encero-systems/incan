@@ -5,6 +5,7 @@ use crate::ast::{Program, Span};
 use crate::diagnostics::CompileError;
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
+use crate::typechecker::helpers::{dict_ty, list_ty, option_ty, set_ty};
 use incan_lang::lang::surface::constructors::{self, ConstructorId};
 
 /// Parse a fixture without losing lexer or parser errors.
@@ -132,9 +133,9 @@ fn an_untyped_binding_is_refused_at_the_parameter() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// Two writes in an OR-pattern introduce one binding and share its refusal.
+/// An undetermined empty subject refuses once even when an OR-pattern binds its payload twice.
 #[test]
-fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::error::Error>> {
+fn an_undetermined_match_subject_is_refused_once() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def main() -> None:\n    value = None\n    match value:\n        case Some(item) | Some(item):\n            println(item)\n        case None:\n            pass\n";
     let errors = TypeChecker::new()
         .check_test_program_with_imports(&parse(source)?, &[])
@@ -142,12 +143,12 @@ fn an_untyped_or_pattern_binding_is_refused_once() -> Result<(), Box<dyn std::er
         .unwrap_or_default();
     assert_eq!(errors.len(), 1, "{errors:?}");
     let error = &errors[0];
-    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
-    assert_eq!(source.find("item"), Some(error.span.start));
+    assert_eq!(error.stable_code(), Some("INCAN-T0156"));
+    assert_eq!(source.find("value"), Some(error.span.start));
     Ok(())
 }
 
-/// A match arm takes its nested Option carrier from the join in either source order.
+/// Match arms and empty local initializers retain the concrete carrier determined by their body.
 #[test]
 fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn std::error::Error>> {
     let absent = constructors::as_str(ConstructorId::None);
@@ -167,10 +168,114 @@ fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn st
             Some(&ResolvedType::Int)
         );
     }
+    check_empty_local_returns()?;
+    check_empty_local_uses()?;
     Ok(())
 }
 
-/// A checked match with no evidence for its carrier is refused at the match expression.
+/// Empty locals take their payload from a declared return, including a return preceded by a later assignment.
+fn check_empty_local_returns() -> Result<(), Box<dyn std::error::Error>> {
+    // Empty local constructors take their payload from the rest of the same body.
+    for (initializer, body, returned, expected) in [
+        (
+            "None",
+            "    if flag:\n        found = Some(\"x\")\n",
+            "Option[str]",
+            option_ty(ResolvedType::Str),
+        ),
+        ("None", "", "Option[str]", option_ty(ResolvedType::Str)),
+        ("[]", "", "list[str]", list_ty(ResolvedType::Str)),
+        (
+            "{}",
+            "",
+            "dict[str, int]",
+            dict_ty(ResolvedType::Str, ResolvedType::Int),
+        ),
+        ("set()", "", "set[str]", set_ty(ResolvedType::Str)),
+        ("(None)", "", "Option[str]", option_ty(ResolvedType::Str)),
+        ("([])", "", "list[str]", list_ty(ResolvedType::Str)),
+        (
+            "({})",
+            "",
+            "dict[str, int]",
+            dict_ty(ResolvedType::Str, ResolvedType::Int),
+        ),
+        ("(set())", "", "set[str]", set_ty(ResolvedType::Str)),
+    ] {
+        let source =
+            format!("def pick(flag: bool) -> {returned}:\n    mut found = {initializer}\n{body}    return found\n");
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source.find(&format!("= {initializer}")).ok_or("missing initializer")? + 2;
+        let ty = checker
+            .body_ir_checked_value_type(Span::new(start, start + initializer.len()))
+            .ok_or("missing initializer type")?;
+        assert_eq!(ty, &expected, "{source}");
+    }
+    Ok(())
+}
+
+/// Typed arguments and determining writes settle the initializer and declaration to the same executable storage.
+fn check_empty_local_uses() -> Result<(), Box<dyn std::error::Error>> {
+    for (initializer, annotation, body) in [
+        ("None", "Option[str]", "    found = Some(\"x\")\n    println(found)\n"),
+        ("None", "Option[str]", "    found = \"x\"\n    println(found)\n"),
+        (
+            "None",
+            "Option[str]",
+            "    found = Some(\"x\")\n    if found is not None:\n        consume(Some(found))\n",
+        ),
+        (
+            "None",
+            "Option[str]",
+            "    if found is not None:\n        text: str = found\n        println(text)\n    found = Some(\"x\")\n",
+        ),
+        ("[]", "list[str]", "    found = [\"x\"]\n    println(found)\n"),
+        ("{}", "dict[str, int]", "    found = {\"x\": 1}\n    println(found)\n"),
+        ("set()", "set[str]", "    found = {\"x\"}\n    println(found)\n"),
+        ("None", "Option[str]", "    consume(found)\n"),
+        ("[]", "list[str]", "    consume(found)\n"),
+        ("{}", "dict[str, int]", "    consume(found)\n"),
+        ("set()", "set[str]", "    consume(found)\n"),
+        ("list()", "list[str]", "    consume(found)\n"),
+        ("dict()", "dict[str, int]", "    consume(found)\n"),
+        (
+            "[]",
+            "list[str]",
+            "    found.clear()\n    found.append(\"x\")\n    println(found)\n",
+        ),
+        ("set()", "set[str]", "    found.add(\"x\")\n    println(found)\n"),
+        ("{}", "dict[str, int]", "    found[\"x\"] = 1\n    println(found)\n"),
+        (
+            "[]",
+            "list[str]",
+            "    found.append(\"x\")\n    found = []\n    println(found)\n",
+        ),
+    ] {
+        let source = format!(
+            "def consume(value: {annotation}) -> None:\n    println(value)\n\ndef main() -> None:\n    mut found = {initializer}\n{body}"
+        );
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+        let start = source.find(&format!("= {initializer}")).ok_or("missing initializer")? + 2;
+        let ty = checker
+            .body_ir_checked_value_type(Span::new(start, start + initializer.len()))
+            .ok_or("missing settled local initializer")?;
+        assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+        for (identity, binding) in &checker.type_info.expressions.body_ir_binding_types {
+            if identity.declaration_name == "found" {
+                assert_eq!(binding, ty, "the declaration and initializer share storage");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An undetermined match is refused at the expression; an empty local asks for an annotation at its declaration.
 #[test]
 fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def main() -> None:\n    value = match True:\n        True => None\n        False => None\n    println(value)\n";
@@ -182,6 +287,33 @@ fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn
     let error = &errors[0];
     assert_eq!(error.stable_code(), Some("INCAN-T0139"));
     assert_eq!(Some(error.span.start), source.find("match True"));
+    for (initializer, annotation) in [
+        ("None", "Option[T]"),
+        ("[]", "list[T]"),
+        ("{}", "dict[K, V]"),
+        ("set()", "set[T]"),
+        ("list()", "list[T]"),
+        ("dict()", "dict[K, V]"),
+    ] {
+        let source = format!("def main() -> None:\n    mut found = {initializer}\n");
+        let errors = TypeChecker::new()
+            .check_test_program(&parse(&source)?)
+            .err()
+            .ok_or("the checker accepted an undetermined local")?;
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        let error = &errors[0];
+        assert_eq!(error.stable_code(), Some("INCAN-T0156"));
+        assert!(crate::diagnostics::explain("INCAN-T0156").is_some());
+        assert_eq!(Some(error.span.start), source.find("found"));
+        assert_eq!(error.message, "cannot infer the type of local `found`");
+        assert!(
+            error
+                .hints()
+                .iter()
+                .any(|hint| hint.contains(&format!("mut found: {annotation} = {initializer}"))),
+            "{error:?}"
+        );
+    }
     Ok(())
 }
 

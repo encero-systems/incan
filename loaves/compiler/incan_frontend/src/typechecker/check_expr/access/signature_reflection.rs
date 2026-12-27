@@ -134,7 +134,7 @@ impl TypeChecker {
             .iter()
             .map(|slot| ReflectedParameter {
                 name: slot.name.clone(),
-                ty: self.reflected_type(&slot.ty, erased),
+                ty: self.reflected_type(&slot.ty, erased, slot.surface_type_name.as_deref()),
                 kind: parameter_kind(slot.kind).into(),
                 required: slot.kind.is_fixed() && !slot.has_default,
                 mutable: slot.is_mut,
@@ -149,7 +149,7 @@ impl TypeChecker {
         }
         Some(CheckedSignatureReflection {
             parameters,
-            returns: self.reflected_type(result, erased),
+            returns: self.reflected_type(result, erased, None),
             receiver,
             name: identity.map(|identity| identity.declaration_name),
             identity: canonical,
@@ -285,3 +285,6 @@ fn parameter_kind(kind: ParamKind) -> &'static str {
         ParamKind::RestKeyword => "variadic_keyword",
     }
 }
+
+#[cfg(test)]
+mod tests;

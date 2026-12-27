@@ -344,6 +344,15 @@ impl TypeCheckInfo {
         self.rust.arg_coercions.get(&span)
     }
 
+    /// Whether this argument constructs an independent native path owner from borrowed source text. The checker
+    /// already selected the adapter; flow analysis uses its owned result instead of moving the source expression.
+    pub(crate) fn text_path_argument_owns(&self, span: Span) -> bool {
+        self.rust_arg_coercion(span).is_some_and(|coercion| {
+            coercion.kind == super::RustArgCoercionKind::TextPath
+                && !matches!(coercion.target_type, crate::symbols::ResolvedType::Ref(_))
+        })
+    }
+
     /// Return the validated-newtype coercion recorded for the expression at `span`, if any.
     pub fn validated_newtype_coercion(&self, span: Span) -> Option<&ValidatedNewtypeCoercionInfo> {
         self.expressions.validated_newtype_coercions.get(&span)

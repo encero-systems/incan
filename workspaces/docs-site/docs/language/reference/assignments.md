@@ -22,6 +22,7 @@ This page specifies binding and assignment statements.
 
 - A `let` or `mut` declaration introduces a binding in the current scope after its initializer resolves. An existing local or parameter of the same callable that the new declaration hides produces warning `INCAN-T0145`. The warning points to both declarations. A qualified field such as `self.items` is independent of the local name `items`.
 - `let name = place` and a first `name = place` declare a read-only alias. `mut name = place` declares a writable alias and requires a writable source. Explicit clones and constructed values initialize owned locals. See [Local bindings from a place](explicit_ownership.md#local-bindings-from-a-place).
+- An unannotated local initialized with `None`, an empty list, dict or set, or an argument-free `list()`, `dict()` or `set()` constructor takes its payload types from compatible uses in the same body: a later assignment, a declared return type or a typed argument position. An undetermined payload requires an annotation, such as `mut found: Option[str] = None` or `mut items: list[int] = []`.
 - A reassigned local binding is `mut`. A `static` of the module is reassigned without `mut` (see [Static storage](static_storage.md)).
 - In `a, b = value` and `a = b = value`, each name target follows `name = value`: an existing binding is reassigned, and any other name is declared.
 - An assignment to an existing writable local alias writes to its borrowed place. The same place is used for plain assignment, compound assignment, chained assignment, and tuple unpacking.
@@ -39,6 +40,7 @@ This page specifies binding and assignment statements.
 
 | Statement | Refused when | Code |
 | --- | --- | --- |
+| Empty local initializer | The body leaves its payload types undetermined; the diagnostic points at the declaration and shows an annotation | `INCAN-T0156` |
 | Any | A reassigned local binding is not `mut` | `INCAN-T0001` |
 | Any | A reassigned name is a marked `mut` parameter (see [`mut` parameters](functions.md#mut-parameters)) | `INCAN-T0001` |
 | Any | A reassigned name is a `const`, or a `static` imported from another module | `INCAN-T0001` |

@@ -160,6 +160,36 @@ fn an_isinstance_chain_that_covers_the_union_ends() -> Result<(), Box<dyn std::e
     )
 }
 
+/// Separate `if` statements whose `isinstance` tests each return cover the union as an `elif` chain does, a newtype
+/// member included: lowering knows the value is the one member left. Any other statement between them, or a member no
+/// test covers, leaves a path to the end.
+#[test]
+fn separate_isinstance_tests_that_cover_the_union_end() -> Result<(), Box<dyn std::error::Error>> {
+    assert_ends(
+        "def text(value: Union[str, int]) -> str:\n    if isinstance(value, str):\n        return value\n    \
+         if isinstance(value, int):\n        return str(value)\n",
+    )?;
+    assert_ends(
+        "type LocalPath = newtype str\n\ndef normalize(value: LocalPath | str) -> LocalPath:\n    \
+         if isinstance(value, str):\n        return LocalPath(value)\n    if isinstance(value, LocalPath):\n        \
+         return value\n",
+    )?;
+    assert_falls_through(
+        "def text(value: Union[str, int, bool]) -> str:\n    if isinstance(value, str):\n        return value\n    \
+         if isinstance(value, int):\n        return str(value)\n",
+        "text",
+        "Str",
+        "if isinstance(value, int)",
+    )?;
+    assert_falls_through(
+        "def text(value: Union[str, int]) -> str:\n    if isinstance(value, str):\n        return value\n    \
+         println(\"between\")\n    if isinstance(value, int):\n        return str(value)\n",
+        "text",
+        "Str",
+        "if isinstance(value, int)",
+    )
+}
+
 /// A block that ends in `assert false` never continues, so a match arm or a branch ending in it leaves no path to the
 /// end; an assertion on any other condition continues.
 #[test]

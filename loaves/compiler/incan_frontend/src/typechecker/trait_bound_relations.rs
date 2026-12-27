@@ -22,7 +22,6 @@ use incan_lang::lang::traits::{self as builtin_traits, TraitId};
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics;
 use incan_lang::lang::types::ownership::OwnershipMode;
-use incan_semantics_core::canonical_module_identity;
 
 mod explicit_bounds;
 mod stored_protocol;

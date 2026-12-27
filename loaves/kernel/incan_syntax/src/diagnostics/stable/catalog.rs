@@ -1,5 +1,9 @@
 //! The stable diagnostic catalog entries and their lookup.
 
+mod local_inference;
+use local_inference::LOCAL_TYPE_NOT_INFERRED;
+pub use local_inference::LOCAL_TYPE_NOT_INFERRED_CODE;
+
 use super::DiagnosticCatalogEntry;
 
 pub(super) const PARSER_SYNTAX: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
@@ -1202,6 +1206,7 @@ const VALUE_BODY_FALLS_THROUGH: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
 };
 
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    LOCAL_TYPE_NOT_INFERRED,
     VALUE_BODY_FALLS_THROUGH,
     MAP_ENTRY,
     ENTRY_ERROR_NOT_REPORTABLE,

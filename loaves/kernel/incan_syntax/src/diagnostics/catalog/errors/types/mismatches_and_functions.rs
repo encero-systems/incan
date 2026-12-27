@@ -444,6 +444,15 @@ pub fn binding_without_type(name: &str, span: Span) -> CompileError {
         )
 }
 
+/// Refuse an empty local whose payload types remain undetermined after checking its body. The declaration span
+/// identifies the binding to annotate, and the caller supplies an example preserving its initializer and mutability.
+pub fn local_type_not_inferred(name: &str, example: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("cannot infer the type of local `{name}`"), span)
+        .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+        .with_primary_label("this empty initializer needs a payload type")
+        .with_hint(format!("Add a type annotation, for example: `{example}`"))
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

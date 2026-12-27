@@ -31,6 +31,7 @@ mod crate_discovery;
 #[cfg(test)]
 mod declaration_tests;
 mod declarations;
+mod definition_paths;
 #[cfg(test)]
 mod extension_trait_tests;
 mod headers;
@@ -63,11 +64,13 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
     let _source_crate = crate_discovery::SourceCrate::enter(local.as_def_id());
     let name = tcx.crate_name(local).to_string();
     let mut entries = public_items(tcx, local.as_def_id(), &name);
-    entries.retain(|(_, def)| {
-        !def.as_local()
+    entries.retain(|entry| {
+        !entry
+            .definition
+            .as_local()
             .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
     });
-    let paths = public_paths::LocalExportPaths::enter(tcx, &entries);
+    let paths = public_paths::LocalExportPaths::enter_public(tcx, &entries);
     let _templates = item_descriptions::ImplTemplateScope::enter();
     let mut definitions = BTreeMap::new();
     let mut layouts = HashMap::new();
@@ -88,13 +91,24 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
     };
     let mut graph_bindings = HashMap::new();
     for (path, &def) in &definitions {
-        if !path.starts_with('\0')
-            && incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none()
+        if incan_lang::interop::metadata::rust_thread_safety_owner(path).is_none()
             && def.is_local()
+            && !def
+                .as_local()
+                .is_some_and(|id| crate::adapter::mixed_incan_definition(tcx, id))
             && crate::rust_graph_records::represented_declaration(tcx.def_kind(def))
-            && declarations::definition_key(tcx, def).is_some()
+            && declarations::definition_kind(tcx, def).is_some()
         {
-            graph_bindings.entry(def).or_insert_with(|| path.clone());
+            // Reuse complete API descriptions for the graph, including compiler-only bindings. Prefer a public route
+            // when one exists; the graph never grants source access through an unspellable selector.
+            graph_bindings
+                .entry(def)
+                .and_modify(|binding: &mut String| {
+                    if binding.starts_with('\0') && !path.starts_with('\0') {
+                        binding.clone_from(path);
+                    }
+                })
+                .or_insert_with(|| path.clone());
         }
     }
 
@@ -107,10 +121,10 @@ fn describe_local_crate(tcx: TyCtxt<'_>) -> (NativeFacts, HashMap<DefId, String>
         if !crate::rust_graph_records::represented_declaration(tcx.def_kind(def)) || graph_bindings.contains_key(&def) {
             continue;
         }
-        let Some(key) = declarations::definition_key(tcx, def) else {
+        if declarations::definition_kind(tcx, def).is_none() {
             continue;
-        };
-        let path = format!("\0source:{}", key.identity);
+        }
+        let path = definition_paths::private_binding(tcx, def);
         let mut item = describe(tcx, def, &path, &mut HashSet::new());
         item.visibility = RustVisibility::Restricted;
         facts.items.insert(path.clone(), item);

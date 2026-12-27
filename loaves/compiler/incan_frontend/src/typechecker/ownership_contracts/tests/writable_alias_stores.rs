@@ -69,6 +69,7 @@ fn the_exclusive_borrow_itself_is_never_copied_into_a_store() -> Result<(), Box<
             );
         }
     }
+    indexed_borrowed_collection_writes_keep_access_and_slot_contracts()?;
     Ok(())
 }
 
@@ -105,5 +106,60 @@ fn a_value_read_through_a_borrow_or_writable_alias_is_stored_as_a_copy() -> Resu
     }
     let alias = "def gather(mut spans: dict[str, int]) -> Holder:\n    mut modules = spans\n    modules[\"a\"] = 1\n    return Holder(table=modules)\n";
     assert_eq!(refusals(alias, false)?, Vec::<String>::new(), "{alias}");
+    Ok(())
+}
+
+/// Indexed writes through exclusive collection inputs preserve slot typing and refuse live readers or shared inputs.
+fn indexed_borrowed_collection_writes_keep_access_and_slot_contracts() -> Result<(), Box<dyn std::error::Error>> {
+    for (container, initializer, key) in [("dict[str, int]", "{}", "\"key\""), ("list[int]", "[0]", "0")] {
+        let source = format!(
+            "def fill(mut values: BorrowedMut[{container}]) -> None:\n    values[{key}] = 1\ndef main() -> None:\n    mut values: {container} = {initializer}\n    fill(values)\n    assert values[{key}] == 1\n"
+        );
+        let checker = checked(&source)?;
+        assert!(checker.errors.is_empty(), "{source}\n{:?}", checker.errors);
+        for (mode, body) in [
+            ("Borrowed", format!("    values[{key}] = 1\n")),
+            (
+                "BorrowedMut",
+                format!("    reader: Borrowed[int] = values[{key}]\n    values[{key}] = 1\n    println(reader)\n"),
+            ),
+        ] {
+            let source = format!("def fill(mut values: {mode}[{container}]) -> None:\n{body}");
+            let checker = checked(&source)?;
+            assert!(
+                checker
+                    .errors
+                    .iter()
+                    .any(|error| error.stable_code() == Some("INCAN-T0126")),
+                "{source}\n{:?}",
+                checker.errors
+            );
+        }
+        let source =
+            format!("def fill(mut values: BorrowedMut[Borrowed[{container}]]) -> None:\n    values[{key}] = 1\n");
+        let checker = checked(&source)?;
+        assert!(
+            checker
+                .errors
+                .iter()
+                .any(|error| error.stable_code() == Some("INCAN-T0126")),
+            "shared storage inside an exclusive borrow became writable: {source}\n{:?}",
+            checker.errors
+        );
+        let wrong_key = if container.starts_with("dict") {
+            "0"
+        } else {
+            "\"wrong\""
+        };
+        let source = format!("def fill(mut values: BorrowedMut[{container}]) -> None:\n    values[{wrong_key}] = 1\n");
+        let checker = checked(&source)?;
+        assert!(!checker.errors.is_empty(), "{source}");
+        for value in ["\"wrong\"", "true"] {
+            let source =
+                format!("def fill(mut values: BorrowedMut[{container}]) -> None:\n    values[{key}] = {value}\n");
+            let checker = checked(&source)?;
+            assert!(!checker.errors.is_empty(), "{source}");
+        }
+    }
     Ok(())
 }

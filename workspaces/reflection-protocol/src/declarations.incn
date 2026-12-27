@@ -1,0 +1,34 @@
+"""Authored declarations whose checked names and documentation cross a public facade."""
+
+pub type Count = int
+
+pub type Positive = int[gt=0]
+
+
+pub def class_name[T]() -> str:
+    """Return the canonical source name of a supported primitive or model type argument."""
+    return T.__class_name__()
+
+
+pub def counted(value: Count, target: Type[Count]) -> int:
+    """
+    Return the authored count.
+
+    The alias shares this declaration's documentation.
+
+    Args:
+        value: The requested count.
+        target: The checked count token.
+
+    Returns:
+        int: The supplied value.
+    """
+    return value
+
+
+pub recount = alias counted
+
+
+pub def positive(value: Positive) -> Positive:
+    """Return the constrained value without erasing its identity."""
+    return value

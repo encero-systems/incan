@@ -317,26 +317,26 @@ impl TypeChecker {
     /// Compare exact checked union alternatives for both narrowing and exhaustiveness.
     ///
     /// Public nominal aliases share their selected artifact and canonical declaration. Assignment conversions do
-    /// not prove coverage: even mutually compatible numeric types remain separate union alternatives.
+    /// not prove coverage: even mutually compatible numeric types remain separate union alternatives. A source
+    /// import and its retained nominal carrier compare through the same declaration proof used by ordinary typing.
     pub(super) fn match_union_member_matches(&self, member: &ResolvedType, target: &ResolvedType) -> bool {
-        match (
+        if let (Some((left, left_args)), Some((right, right_args))) = (
             self.public_library_type_identity_for_type(member),
             self.public_library_type_identity_for_type(target),
         ) {
-            (Some((left, left_args)), Some((right, right_args))) => {
-                return left == right
-                    && left_args.len() == right_args.len()
-                    && left_args
-                        .iter()
-                        .zip(right_args)
-                        .all(|(left, right)| self.match_union_member_matches(left, right));
-            }
-            (Some(_), None) | (None, Some(_)) => return false,
-            (None, None) => {}
+            return left == right
+                && left_args.len() == right_args.len()
+                && left_args
+                    .iter()
+                    .zip(right_args)
+                    .all(|(left, right)| self.match_union_member_matches(left, right));
         }
         match (member, target) {
+            (ResolvedType::Named(left), ResolvedType::Named(right)) => {
+                self.source_type_names_same_declaration(left, right)
+            }
             (ResolvedType::Generic(left, left_args), ResolvedType::Generic(right, right_args)) => {
-                left == right
+                self.source_type_names_same_declaration(left, right)
                     && left_args.len() == right_args.len()
                     && left_args
                         .iter()

@@ -67,6 +67,10 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
                 PlanType::StrRef => return Ok(read_place(place, false, span)),
                 PlanType::StaticText => return static_text_slice(builder, read_place(place, false, span), span),
                 PlanType::FrozenStr => return frozen_text_slice(builder, place, span),
+                PlanType::ScalarRef(ref referents) if referents.as_slice() == [PlanType::FrozenStr] => {
+                    let referent = dereferenced_place(&place, PlanType::FrozenStr, span)?;
+                    return frozen_text_slice(builder, referent, span);
+                }
                 _ => {}
             }
         }
@@ -74,47 +78,6 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
     }
     let reference = borrow_text_operand(builder, value, span)?;
     string_reference_slice(builder, reference, span)
-}
-
-/// Whether a native nominal carrier is one of the Rust types `str` implements `AsRef` of, such as `Path`.
-pub(crate) fn is_text_view_referent(carrier: &str) -> bool {
-    incan_lang::interop::TEXT_VIEW_REFERENTS
-        .iter()
-        .any(|path| crate::symbols::model_symbol(path) == carrier)
-}
-
-/// Whether a checked carrier holds text that [`borrow_str_operand`] views as a string slice.
-pub(crate) fn is_text(ty: &PlanType) -> bool {
-    matches!(
-        ty,
-        PlanType::String | PlanType::StringRef | PlanType::StrRef | PlanType::StaticText | PlanType::FrozenStr
-    )
-}
-
-/// Borrow text as a shared reference to a Rust type `str` implements `AsRef` of, such as `&Path` for a text argument
-/// the checker admitted for a Rust `&Path` parameter. The text is viewed in place and never copied.
-pub(crate) fn text_view_argument(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    referent: &PlanType,
-    span: &SourceSpan,
-) -> Result<Operand, String> {
-    let PlanType::ModelRef(owner, carrier) = referent else {
-        return Err("invalid text view of a non-nominal referent".into());
-    };
-    let slice = borrow_str_operand(builder, value, span)?;
-    let declaration = ExternalFunction {
-        path: "core::convert::AsRef::as_ref".into(),
-        type_arguments: vec![PlanType::NativeStr, PlanType::Model(*owner, carrier.clone())],
-        parameters: vec![PlanType::StrRef],
-        return_type: referent.clone(),
-        span: span.clone(),
-    };
-    let output = temporary(builder, referent.clone(), span);
-    builder
-        .claim_declared(declaration, span)?
-        .emit(builder, vec![slice], output.clone(), span)?;
-    Ok(read_place(output, false, span))
 }
 
 /// Narrow a checked shared String to its native string slice without copying its text.

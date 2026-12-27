@@ -43,6 +43,9 @@ impl Builder<'_> {
         value: &Spanned<Expr>,
         mut result: RetainedResult,
     ) -> Result<Vec<usize>, Unavailable> {
+        if !self.reader_return_sources(value, &result.loans, None) {
+            return Ok(result.incoming);
+        }
         let holders = self.leaving_holders(value);
         result.incoming = self.record_leaving(value, result.incoming, false);
         let judged: Vec<LoanId> = holders
@@ -110,6 +113,41 @@ impl Builder<'_> {
     pub(super) fn retains_lazy_value(&self, expression: &Spanned<Expr>) -> bool {
         match &expression.node {
             Expr::Paren(inner) => self.retains_lazy_value(inner),
+            Expr::Call(..) | Expr::MethodCall(..)
+                if super::super::selected_reader_result_retains_source(expression.span, &self.checker.type_info) =>
+            {
+                true
+            }
+            Expr::Tuple(items) => items.iter().any(|item| self.retains_lazy_value(item)),
+            Expr::List(items) => items.iter().any(|item| match item {
+                crate::ast::ListEntry::Element(item) | crate::ast::ListEntry::Spread(item) => {
+                    self.retains_lazy_value(item)
+                }
+            }),
+            Expr::Call(_, _, arguments) => {
+                self.checker
+                    .type_info
+                    .expr_type(expression.span)
+                    .is_some_and(holds_lazy_reader)
+                    && arguments.iter().any(|argument| match argument {
+                        CallArg::Positional(value) | CallArg::Named(_, value) => self.retains_lazy_value(value),
+                        _ => false,
+                    })
+            }
+            Expr::Ident(_) => {
+                super::super::checked_graph_place(expression, &self.checker.type_info).is_some_and(|place| {
+                    (matches!(&place.root, Root::Binding(root)
+                        if root.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+                        && self
+                            .checker
+                            .type_info
+                            .expr_type(expression.span)
+                            .is_some_and(|ty| ty.iterator_item_type().is_some()))
+                        || self.graph.stored_dependencies(&place).iter().any(|&loan| {
+                            super::super::builtins::lazy_result_loan(&self.graph, &self.checker.type_info, loan)
+                        })
+                })
+            }
             Expr::Generator(_) => true,
             Expr::MethodCall(..) => {
                 self.retained_iterator_method(expression.span).is_some()
@@ -129,34 +167,67 @@ impl Builder<'_> {
     ) -> Result<Option<RetainedResult>, Unavailable> {
         let result = match &expression.node {
             Expr::Paren(inner) => self.retained_result(inner, incoming, escaping),
-            Expr::Call(_, _, arguments)
-                if self.static_effects.is_some()
-                    && matches!(
-                        self.checker.type_info.resolved_builtin_call(expression.span),
-                        Some(
-                            incan_lang::lang::builtins::BuiltinFnId::Enumerate
-                                | incan_lang::lang::builtins::BuiltinFnId::Zip
-                                | incan_lang::lang::builtins::BuiltinFnId::Sorted
-                        )
-                    ) =>
+            Expr::Ident(_)
+                if self.static_effects.is_none()
+                    && self
+                        .checker
+                        .type_info
+                        .expr_type(expression.span)
+                        .is_some_and(|ty| ty.iterator_item_type().is_some())
+                    && super::super::checked_graph_place(expression, &self.checker.type_info).is_some_and(
+                        |place| {
+                            matches!(place.root, Root::Binding(root)
+                        if root.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+                        },
+                    )
+                    && !self.checker.registered_iterator_source_body(&self.owner) =>
             {
-                let mut incoming = incoming;
-                let mut loans = Vec::new();
-                for argument in arguments {
-                    let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
-                        return Err(Unavailable {
-                            span: expression.span,
-                            reason: "static generator source needs fixed iterator arguments".into(),
-                        });
-                    };
-                    let retained = self.retained_source(value, incoming, expression.span, escaping)?;
-                    incoming = retained.incoming;
-                    loans.extend(retained.loans);
-                }
-                Ok(Some(RetainedResult { incoming, loans }))
+                self.borrow_stored_result(expression, expression.span, incoming)
+                    .map(Some)
+            }
+            Expr::Tuple(items)
+                if self
+                    .checker
+                    .type_info
+                    .expr_type(expression.span)
+                    .is_some_and(holds_lazy_reader) =>
+            {
+                let result = self.retained_components(items.iter(), incoming, escaping)?;
+                self.carry_result(result.loans, expression.span, result.incoming)
+                    .map(Some)
+            }
+            Expr::List(items)
+                if self
+                    .checker
+                    .type_info
+                    .expr_type(expression.span)
+                    .is_some_and(holds_lazy_reader) =>
+            {
+                let values = items.iter().map(|item| match item {
+                    crate::ast::ListEntry::Element(value) | crate::ast::ListEntry::Spread(value) => value,
+                });
+                self.retained_components(values, incoming, escaping).map(Some)
+            }
+            Expr::Call(_, _, arguments)
+                if self.checker.type_info.resolved_builtin_call(expression.span)
+                    == Some(incan_lang::lang::builtins::BuiltinFnId::Zip)
+                    || (self.static_effects.is_some()
+                        && matches!(
+                            self.checker.type_info.resolved_builtin_call(expression.span),
+                            Some(
+                                incan_lang::lang::builtins::BuiltinFnId::Enumerate
+                                    | incan_lang::lang::builtins::BuiltinFnId::Zip
+                                    | incan_lang::lang::builtins::BuiltinFnId::Sorted
+                            )
+                        )) =>
+            {
+                self.retained_arguments(arguments, expression.span, incoming, escaping)
+                    .map(Some)
             }
             Expr::Call(callee, _, arguments) => {
                 if let Some(result) = self.retained_carrier(expression, incoming.clone(), escaping)? {
+                    Ok(Some(result))
+                } else if let Some(result) = self.stored_callable_constructor(expression, incoming.clone())? {
                     Ok(Some(result))
                 } else if self
                     .static_deferred
@@ -175,6 +246,13 @@ impl Builder<'_> {
             Expr::Generator(generator) => self
                 .generator_result(generator, expression.span, incoming, escaping)
                 .map(Some),
+            Expr::MethodCall(receiver, _, _, arguments)
+                if super::call_results::retained_carrier_payload(&self.checker.type_info, expression.span) =>
+            {
+                let result = self.builtin_carrier_value(receiver, arguments, expression.span, incoming)?;
+                self.carry_result(result.loans, expression.span, result.incoming)
+                    .map(Some)
+            }
             Expr::MethodCall(receiver, _, _, arguments) if self.retained_dictionary_iterator(expression.span) => {
                 if !arguments.is_empty() {
                     return Err(Unavailable {
@@ -203,6 +281,37 @@ impl Builder<'_> {
             self.retain_static_environment(expression.span, &mut result);
             result
         }))
+    }
+
+    /// Evaluate fixed lazy-source operands once in written order and reborrow their retained loans at this result.
+    /// This does not turn a list parameter into an owned source or create a snapshot.
+    fn retained_arguments(
+        &mut self,
+        arguments: &[CallArg],
+        span: Span,
+        incoming: Vec<usize>,
+        escaping: bool,
+    ) -> Result<RetainedResult, Unavailable> {
+        let mut result = RetainedResult {
+            incoming,
+            loans: Vec::new(),
+        };
+        for argument in arguments {
+            let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
+                return Err(Unavailable {
+                    span,
+                    reason: "a retained iterator call needs fixed arguments".into(),
+                });
+            };
+            let argument = self.retained_source(value, result.incoming, span, escaping, false)?;
+            result.incoming = argument.incoming;
+            result.loans.extend(argument.loans);
+        }
+        if result.loans.is_empty() {
+            Ok(result)
+        } else {
+            self.carry_result(result.loans, span, result.incoming)
+        }
     }
 
     /// Select dictionary cursors by the checked builtin dispatch and native result type.
@@ -263,18 +372,25 @@ impl Builder<'_> {
         let Some(loans) = self.graph.dependent_locals.get(root).cloned() else {
             return Ok(None);
         };
-        if !loans.iter().any(|loan| {
-            super::super::builtins::lazy_result_loan(&self.graph, &self.checker.type_info, *loan)
-                || self.graph.closures.contains_key(&self.graph.loans[loan.0].span)
-        }) {
+        let callable = self
+            .checker
+            .type_info
+            .expr_type(expression.span)
+            .is_some_and(|ty| matches!(ty, ResolvedType::Function(..)));
+        if !callable
+            && !loans.iter().any(|loan| {
+                super::super::builtins::lazy_result_loan(&self.graph, &self.checker.type_info, *loan)
+                    || self.graph.closures.contains_key(&self.graph.loans[loan.0].span)
+            })
+        {
             return Ok(None);
         }
         let incoming = self.expression(expression, incoming, false)?;
         Ok(Some(RetainedResult { incoming, loans }))
     }
 
-    /// Evaluate a builtin `Some`, `Ok` or `Err` whose payload retains a lazy dependency. The carrier owns its payload
-    /// without erasing that payload's source loans; an owned payload with no loans remains independent.
+    /// Evaluate a builtin carrier through the shared checked component relation. Payload storage stays owned while
+    /// its existing source dependencies survive; an independent payload keeps its ordinary storage contract.
     pub(super) fn retained_carrier(
         &mut self,
         expression: &Spanned<Expr>,
@@ -307,18 +423,39 @@ impl Builder<'_> {
             }
             return self.borrow_stored_result(payload, expression.span, incoming).map(Some);
         }
-        let result = match self.retained_result(payload, incoming.clone(), escaping)? {
-            Some(result) => result,
-            None => match self.stored_result(payload, incoming)? {
-                Some(result) => result,
-                None => return Ok(None),
-            },
+        let Some(result) = self.retained_component(payload, incoming, escaping)? else {
+            return Ok(None);
         };
         if result.loans.is_empty() {
             return Ok(Some(result));
         }
         self.carry_result(result.loans, expression.span, result.incoming)
             .map(Some)
+    }
+
+    /// Select a component's existing loans from its checked result relation or stored place. A computed reader uses
+    /// the ordinary value-input evaluator; unrelated independent values stay on their original storage route.
+    pub(super) fn retained_component(
+        &mut self,
+        expression: &Spanned<Expr>,
+        incoming: Vec<usize>,
+        escaping: bool,
+    ) -> Result<Option<RetainedResult>, Unavailable> {
+        if let Some(result) = self.retained_result(expression, incoming.clone(), escaping)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.stored_result(expression, incoming.clone())? {
+            return Ok(Some(result));
+        }
+        if self
+            .checker
+            .type_info
+            .expr_type(expression.span)
+            .is_some_and(holds_lazy_reader)
+        {
+            return self.evaluate_input_value(expression, incoming, true).map(Some);
+        }
+        Ok(None)
     }
 
     /// A result containing a shared view preserves its selected storage and any dependencies already held there.
@@ -346,13 +483,14 @@ impl Builder<'_> {
         incoming: Vec<usize>,
         result_span: Span,
         escaping: bool,
+        owns_parameter: bool,
     ) -> Result<RetainedResult, Unavailable> {
         self.require_static_source_shape(expression)?;
         if self.static_effects.is_some()
             && super::super::builtins::dictionary_source(&self.checker.type_info, expression.span)
             && let Expr::MethodCall(receiver, _, _, _) = &expression.node
         {
-            return self.retained_source(receiver, incoming, result_span, escaping);
+            return self.retained_source(receiver, incoming, result_span, escaping, owns_parameter);
         }
         if self.static_effects.is_some()
             && let Expr::Slice(base, slice) = &expression.node
@@ -378,9 +516,18 @@ impl Builder<'_> {
         if let Some(result) = self.stored_result(expression, incoming.clone())? {
             return Ok(result);
         }
-        let list = matches!(self.checker.type_info.expr_type(expression.span),
-            Some(ResolvedType::Generic(name, arguments))
-                if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1);
+        if let Some(result) = self.retained_projection(expression, incoming.clone())? {
+            return Ok(result);
+        }
+        if self.owned_relation(expression)?.is_some() || self.generic_result_slot(expression).is_some() {
+            return self.evaluate_input_value(expression, incoming, true);
+        }
+        let mut source_type = self.checker.type_info.expr_type(expression.span);
+        while let Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) = source_type {
+            source_type = Some(inner);
+        }
+        let list = matches!(source_type, Some(ResolvedType::Generic(name, arguments))
+            if collections::from_str(name) == Some(CollectionTypeId::List) && arguments.len() == 1);
         let static_source = self.static_effects.is_some()
             && super::super::checked_graph_place(expression, &self.checker.type_info).is_some_and(|place| {
                 matches!(place.root, Root::Binding(root)
@@ -400,13 +547,7 @@ impl Builder<'_> {
                 });
             }
             let incoming = self.evaluate_place(expression, incoming)?;
-            let transferable = path.place.projection.is_empty()
-                && self
-                    .graph
-                    .permissions
-                    .get(&path.place.root)
-                    .is_some_and(|permission| permission.transferable)
-                && path.through.is_none();
+            let transferable = self.reader_can_take(&path.place, path.through, owns_parameter);
             if escaping && transferable {
                 let incoming = self.event(
                     incoming,
@@ -540,7 +681,14 @@ impl Builder<'_> {
                 reason: "generator expression has no first source".into(),
             });
         };
-        let mut result = self.retained_source(iter, incoming, span, escaping)?;
+        let mut result = if self.generator_parameter_snapshot(iter) {
+            RetainedResult {
+                incoming: self.expression(iter, incoming, false)?,
+                loans: Vec::new(),
+            }
+        } else {
+            self.retained_source(iter, incoming, span, escaping, true)?
+        };
         for clause in generator.clauses.iter().skip(1) {
             if self.static_effects.is_some()
                 && let crate::ast::ComprehensionClause::For { iter, .. } = clause
@@ -618,6 +766,9 @@ impl Builder<'_> {
                 SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter
             )
         {
+            return Ok(None);
+        }
+        if self.generator_parameter_snapshot(iter) {
             return Ok(None);
         }
         let Some(path) = self.optional_place(iter)? else {
@@ -718,9 +869,9 @@ impl Builder<'_> {
         escaping: bool,
     ) -> Result<RetainedResult, Unavailable> {
         if method == IteratorMethodId::Iter {
-            return self.retained_source(receiver, incoming, span, escaping);
+            return self.retained_source(receiver, incoming, span, escaping, false);
         }
-        let mut result = self.retained_source(receiver, incoming, span, escaping)?;
+        let mut result = self.retained_source(receiver, incoming, span, escaping, false)?;
         let mut dependencies = result.loans;
         for (index, argument) in arguments.iter().enumerate() {
             let value = match argument {
@@ -734,7 +885,7 @@ impl Builder<'_> {
             };
             let carries_iterable = index == 0 && matches!(method, IteratorMethodId::Zip | IteratorMethodId::Chain);
             if carries_iterable {
-                let carried = self.retained_source(value, result.incoming, span, false)?;
+                let carried = self.retained_source(value, result.incoming, span, false, false)?;
                 result.incoming = carried.incoming;
                 dependencies.extend(carried.loans);
             } else if matches!(
@@ -834,7 +985,7 @@ impl Builder<'_> {
 }
 
 /// Whether a type is, or holds at any depth, a generator or an iterator.
-fn holds_lazy_reader(ty: &ResolvedType) -> bool {
+pub(in crate::typechecker::ownership_contracts) fn holds_lazy_reader(ty: &ResolvedType) -> bool {
     match ty {
         ResolvedType::Generic(name, arguments) => {
             collections::from_str(name) == Some(CollectionTypeId::Generator)
@@ -843,6 +994,7 @@ fn holds_lazy_reader(ty: &ResolvedType) -> bool {
                 || arguments.iter().any(holds_lazy_reader)
         }
         ResolvedType::Tuple(elements) => elements.iter().any(holds_lazy_reader),
+        ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => holds_lazy_reader(inner),
         _ => false,
     }
 }

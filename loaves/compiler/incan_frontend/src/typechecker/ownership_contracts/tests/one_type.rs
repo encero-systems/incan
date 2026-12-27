@@ -558,9 +558,9 @@ fn assert_joinpath_temporary(route: &str, checker: &TypeChecker) -> Result<(), B
 /// A fresh imported `Result` call may feed the compiler-selected `Result.map_err` combinator. The inner Package
 /// function keeps its ordinary call fact; the builtin combinator publishes a call fact authenticated by its typed
 /// operation, Member identity, callback signature and result. Same-spelled source methods and returned-view receivers
-/// remain on their existing refusal routes.
+/// retain their separate ownership checks.
 #[test]
-fn builtin_result_map_err_requires_fresh_selected_package_result() -> Result<(), Box<dyn std::error::Error>> {
+fn builtin_result_map_err_keeps_fresh_and_stored_result_contracts() -> Result<(), Box<dyn std::error::Error>> {
     let provider = "pub def encode(value: int) -> Result[int, str]:\n    return Ok(value)\n";
     let consumer = "from views import encode\n\ndef use(value: Borrowed[int], proof: Owned[int] = 0) -> Result[int, int]:\n    return encode(value).map_err((_) => 1)\n";
     for (route, checker) in package_consumer_checkers(provider, consumer)? {
@@ -580,9 +580,11 @@ fn builtin_result_map_err_requires_fresh_selected_package_result() -> Result<(),
             .find(|(owner, _)| owner.declaration_name == "use_method")
             .map(|(_, state)| state)
             .ok_or_else(|| format!("{route}: missing stored method Result flow"))?;
-        if matches!(state, InputFlow::Checked { .. }) {
-            return Err(format!("{route}: stored method Result acquired direct map_err admission").into());
-        }
+        assert!(checker.errors.is_empty(), "{route}: {:?}", checker.errors);
+        assert!(
+            matches!(state, InputFlow::Checked { .. }),
+            "{route}: stored Result read was refused"
+        );
     }
 
     assert_user_map_err_is_refused()?;
@@ -825,25 +827,25 @@ fn assert_returned_view_map_err_is_refused() -> Result<(), Box<dyn std::error::E
         .find(|(owner, _)| owner.declaration_name == "mapped_view")
         .map(|(_, state)| state)
         .ok_or("missing returned-view Result receiver flow")?;
-    let InputFlow::Unavailable(view_unavailable) = view_state else {
-        return Err(format!("returned-view Result receiver acquired builtin admission: {view_state:?}").into());
+    let InputFlow::Unavailable(unavailable) = view_state else {
+        return Err(format!("returned-view mapping has no executable dependency refusal: {view_state:?}").into());
     };
     assert_eq!(
-        view_unavailable.reason,
+        unavailable.reason,
         "selected Result.map_err receiver needs checked retained dependency facts"
     );
     assert_eq!(
-        view_source.get(view_unavailable.span.start..view_unavailable.span.end),
+        view_source.get(unavailable.span.start..unavailable.span.end),
         Some("result_view(value).map_err((_) => 1)")
     );
-    assert!(!view.errors.is_empty());
     assert!(
         view.errors
             .iter()
-            .all(|error| error.stable_code() == Some("INCAN-T0123"))
+            .any(|error| error.message == "This error-mapping call cannot preserve the value it borrows")
     );
     Ok(())
 }
+
 /// A function with a `Borrowed[str]` input, called from another module, takes an owned local with no `&`, as a call
 /// in its own module does (shape B1).
 #[test]

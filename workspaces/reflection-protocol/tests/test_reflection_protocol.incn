@@ -15,6 +15,7 @@ from std.primitives.reflection import (
     text_view,
 )
 from std.reflection import DecimalValue as PublicDecimalValue, ShapeInfo as PublicShapeInfo
+from observations import observe_names
 from protocol_test_support import (
     NestedReferences,
     ReferenceCollector,
@@ -96,7 +97,8 @@ def test_manual_reconstruction_and_errors() -> Result[None, str]:
 
 
 def test_shape_aliases_and_no_value_construction() -> Result[None, str]:
-    """Both imports select one carrier and the shape comes from the adopter's static member."""
+    """Public imports and callable facades retain source metadata without constructing the reflected value."""
+    observe_names()
     shape: PublicShapeInfo = ShapeInfo.of[TextValue]()
     assert shape.spelling == Some("string")
     assert shape.identity is None

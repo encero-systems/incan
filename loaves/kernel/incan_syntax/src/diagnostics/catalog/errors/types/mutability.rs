@@ -9,6 +9,17 @@ pub fn mutation_without_mut(name: &str, span: Span) -> CompileError {
     change_through_immutable_binding(name, ImmutableBinding::Local, None, span)
 }
 
+/// Refuse an indexed list or dictionary write through a shared access layer, including one inside an exclusive borrow.
+/// A mutable outer binding can replace a reference but cannot upgrade the storage its shared referent exposes.
+pub fn shared_collection_index_assignment(span: Span) -> CompileError {
+    CompileError::type_error(
+        "Cannot assign a collection element through a shared borrow".into(),
+        span,
+    )
+    .with_stable_code("INCAN-T0126")
+    .with_hint("Write through exclusive access to mutable collection storage")
+}
+
 /// The binding a refused change goes through, which decides how the hint spells `mut`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImmutableBinding {

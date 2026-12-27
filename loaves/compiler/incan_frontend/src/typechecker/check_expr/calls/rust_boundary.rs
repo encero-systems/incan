@@ -18,6 +18,7 @@ mod boundary_matching;
 mod call_binding;
 mod native_types;
 mod signature_inference;
+mod text_paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RustArgBoundaryMatch {

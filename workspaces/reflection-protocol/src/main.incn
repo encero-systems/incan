@@ -1,0 +1,9 @@
+"""Run the authored reflection provider through the ordinary Release entry point."""
+
+from observations import observe_names
+
+
+def main() -> None:
+    """Require compiler-owned names, alias provenance and documentation to match the provider."""
+    observe_names()
+    println("reflection names and documentation match")

@@ -211,7 +211,7 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
     let input = directory.join("lib.rs");
     let output = directory.join("provider_native.incngraph");
     let source = format!(
-        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub trait LocalEvidence {{ type Output; }}\nimpl<T: Copy> LocalEvidence for T {{ type Output = Carrier; }}\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}"
+        "{OWN}\npub struct Constants;\nimpl Constants {{ pub const COUNT: i64 = 3; pub const fn value() -> i64 {{ Self::COUNT }} }}\npub const fn count() -> i64 {{ Constants::value() }}\nmod values {{ pub struct Carrier; }}\npub use values::Carrier;\npub trait LocalEvidence {{ type Output; }}\nimpl<T: Copy> LocalEvidence for T {{ type Output = Carrier; }}\npub fn carrier() -> Carrier {{ Carrier }}\npub fn foreign(value: producer_bridge::Value) -> producer_bridge::Value {{ value }}\npub fn waiting() -> impl std::future::Future<Output = i64> + Send {{ async {{ 7 }} }}\npub async fn asynchronous() -> i64 {{ 7 }}\npub fn items() -> impl Iterator<Item = i64> {{ [7].into_iter() }}"
     );
     fs::write(&input, source)?;
     crate::rust_codegraph::export(&[
@@ -230,6 +230,18 @@ fn rust_graph_declarations_share_published_signatures() -> TestResult {
         &output.with_extension("incngraph"),
     ))?;
     verify_graph_declaration_lookup(&cache, directory, &sysroot, &owner, &output)?;
+    for name in ["waiting", "asynchronous", "items"] {
+        let selected = cache
+            .get_with_origin(&format!("provider_native::{name}"), &NoAdmittedSets)?
+            .ok_or("missing opaque-return signature")?;
+        let RustItemKind::Function(signature) = &selected.item.kind else {
+            return Err("opaque-return item was not a function".into());
+        };
+        assert_eq!(signature.is_async, name != "items");
+        if signature.is_async {
+            assert_eq!(signature.return_type, "i64");
+        }
+    }
     let selected = cache
         .get_with_origin(PATH, &NoAdmittedSets)?
         .ok_or("missing published Rust item")?;
@@ -559,9 +571,9 @@ fn indexed_loaf(
     )])?)
 }
 
-/// An implementation-only edit to a non-inlined function has no consumer-observable body or signature change.
+/// Native declarations reproduce across ordinary body edits and independent extractions of macro-local types.
 #[test]
-fn rust_extraction_ignores_a_non_inlined_body_edit() -> TestResult {
+fn rust_extraction_preserves_reproducible_declaration_bytes() -> TestResult {
     let root = tempfile::tempdir()?;
     let sysroot = crate::identity::loaded_test_sysroot()?;
     let first = compile(&sysroot, root.path(), "provider_native", OWN, &[])?;
@@ -574,6 +586,7 @@ fn rust_extraction_ignores_a_non_inlined_body_edit() -> TestResult {
         &[],
     )?;
     assert_eq!(first, extract_provider(&sysroot, second, None)?);
+    macro_local_definitions_have_independent_reproducible_facts()?;
     Ok(())
 }
 
@@ -677,6 +690,270 @@ fn rust_extraction_follows_only_consumer_observable_private_bodies() -> TestResu
             selected.declaration.is_none(),
             "visibility fence {path} grants declaration access"
         );
+    }
+    Ok(())
+}
+
+/// Two scoped siblings may both enter the API, both remain source-only, or split those reachability routes.
+const MACRO_LOCAL: &str = r#"
+unsafe extern "C" { pub fn foreign(); }
+pub struct Root;
+pub trait Bridge<T> {}
+pub trait Evidence<T> {}
+pub trait PartialEvidence<T> {}
+macro_rules! partial {
+    (first, $ty:ident) => { impl Root { pub const SCOPED: u8 = 1; pub fn partial() -> $ty { $ty } } };
+    (second, $ty:ident) => {};
+}
+pub struct Dual { pub value: u8 }
+pub fn Dual() -> u8 { 1 }
+pub mod left { pub struct Shared; }
+pub mod right { pub struct Shared; }
+pub use left::*;
+pub use right::*;
+macro_rules! hidden {
+    ($carrier:ty, $method:ident) => {
+        const _: () = {
+            pub struct Twin;
+            impl Root { pub fn $method() -> Twin { Twin } }
+            impl Bridge<Twin> for Root {}
+            impl Evidence<$carrier> for Twin {}
+            pub trait Local {}
+            impl Local for Twin {}
+            impl dyn Local { pub fn native_value(&self) -> $carrier { 0 } }
+            pub struct Partial;
+            impl PartialEvidence<$carrier> for Partial {}
+            partial!($method, Partial);
+            pub struct Unreached;
+            pub trait OnlySource<T> {}
+            impl OnlySource<$carrier> for Unreached {}
+        };
+    };
+}
+hidden!(u8, first);
+hidden!(u16, second);
+"#;
+
+/// Macro-local definitions with one printed path retain both implementation lists and reproduce every stored byte.
+fn macro_local_definitions_have_independent_reproducible_facts() -> TestResult {
+    // ---- Compiled Rust declarations ----
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let artifact = compile(&sysroot, root.path(), "provider_native", MACRO_LOCAL, &[])?;
+    let first = provider_facts(&sysroot, artifact.clone(), None)?;
+    let reader = super::RustcFacts {
+        sysroot: sysroot.clone(),
+        target: None,
+        externs: vec![("provider_native".into(), artifact.clone())],
+        search: Vec::new(),
+    };
+    let paths = BTreeSet::from([
+        "provider_native::foreign".to_owned(),
+        "provider_native::Root::SCOPED".to_owned(),
+    ]);
+    let index = LoafIndex::new([])?;
+    let bounded = reader.extract_paths(&paths, &paths, routes_without_names(&index))?;
+    assert!(matches!(
+        bounded.items.get("provider_native::foreign").map(|item| &item.kind),
+        Some(RustItemKind::Function(_))
+    ));
+    assert!(
+        !bounded
+            .declarations
+            .get("provider_native::foreign")
+            .ok_or("missing foreign function declaration")?
+            .definition
+            .identity
+            .contains("|native:")
+    );
+    assert!(matches!(
+        bounded
+            .items
+            .get("provider_native::Root::SCOPED")
+            .map(|item| &item.kind),
+        Some(RustItemKind::Constant { .. })
+    ));
+    let second = provider_facts(&sysroot, artifact, None)?;
+
+    // ---- Declaration identities and lookup authority ----
+    for facts in [&first, &second] {
+        assert!(!facts.items.contains_key("provider_native::Shared"));
+        assert!(matches!(
+            facts.items.get("provider_native::Dual").map(|item| &item.kind),
+            Some(RustItemKind::Type(_))
+        ));
+        assert!(!facts.items.contains_key("provider_native::_::Twin"));
+        assert!(!facts.items.contains_key("provider_native::_::Partial"));
+        assert!(!facts.items.contains_key("provider_native::_::Local"));
+        assert!(!facts.items.contains_key("dyn provider_native::_::Local"));
+        assert!(facts.declarations.values().any(|declaration| {
+            declaration.definition.kind == LibraryDeclarationKind::Function
+                && declaration.definition.identity.starts_with("provider_native::Dual|")
+        }));
+        let twins = facts
+            .declarations
+            .iter()
+            .filter(|(path, declaration)| {
+                declaration.definition.kind == LibraryDeclarationKind::Class
+                    && declaration.definition.identity.contains("::Twin")
+                    && matches!(
+                        facts.items.get(*path).map(|item| &item.kind),
+                        Some(RustItemKind::Type(_))
+                    )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(twins.len(), 2, "both macro-local definitions must survive");
+        assert_ne!(twins[0].1.definition, twins[1].1.definition);
+        for (path, _) in &twins {
+            assert!(facts.items.contains_key(&rust_thread_safety_key(path)));
+        }
+        let object_returns = facts
+            .items
+            .values()
+            .filter_map(|item| {
+                let RustItemKind::Type(info) = &item.kind else {
+                    return None;
+                };
+                info.methods
+                    .iter()
+                    .find(|method| method.name == "native_value")
+                    .map(|method| method.signature.return_type.as_str())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(object_returns, BTreeSet::from(["u8", "u16"]));
+        let carriers = twins
+            .iter()
+            .filter_map(|(path, _)| {
+                let RustItemKind::Type(info) = &facts.items.get(*path)?.kind else {
+                    return None;
+                };
+                info.implemented_traits
+                    .iter()
+                    .find(|implementation| implementation.path.ends_with("::Evidence"))
+                    .map(|implementation| implementation.type_arguments.clone())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            carriers,
+            BTreeSet::from([vec!["u8".to_owned()], vec!["u16".to_owned()]])
+        );
+    }
+
+    // ---- Reproducible publication bytes ----
+    assert!(
+        prepare_rust_fact_set("provider_native", &first)? == prepare_rust_fact_set("provider_native", &second)?,
+        "repeated extraction must reproduce every publication byte",
+    );
+    macro_compile_and_analysis_bytes(root.path(), &sysroot)?;
+    Ok(())
+}
+
+/// The ordinary compile observer and analysis-only observer publish identical bytes from the same source invocation.
+fn macro_compile_and_analysis_bytes(root: &Path, sysroot: &Path) -> TestResult {
+    let mut expected: Option<Vec<Vec<u8>>> = None;
+    for (index, compile) in [true, true, false].into_iter().enumerate() {
+        let graph = root.join(format!("macro-{index}.incngraph"));
+
+        // ---- Matched source invocation ----
+        let arguments = [
+            graph.display().to_string(),
+            root.display().to_string(),
+            "--sysroot".into(),
+            sysroot.display().to_string(),
+            "--crate-name=provider_native".into(),
+            "--crate-type=rlib".into(),
+            "--edition=2024".into(),
+            "--out-dir".into(),
+            root.display().to_string(),
+            root.join("lib.rs").display().to_string(),
+        ];
+        if compile {
+            crate::rust_codegraph::compile(&arguments)?;
+        } else {
+            crate::rust_codegraph::export(&arguments)?;
+        }
+
+        // ---- Lookup authority and retained implementations ----
+        let marker = incan_frontend::rust_abi_cache::graph_fact_set(&graph);
+        let cache = RustAbiCache::open(&marker)?;
+        for path in [
+            "provider_native::Shared",
+            "provider_native::_::Twin",
+            "provider_native::_::Partial",
+            "provider_native::_::Local",
+            "dyn provider_native::_::Local",
+        ] {
+            assert!(cache.get(path, &NoAdmittedSets)?.is_none(), "ambiguous lookup: {path}");
+        }
+        let items = cache.into_items(&NoAdmittedSets)?;
+        let full_descriptors = items
+            .values()
+            .filter(|item| {
+                let RustItemKind::Type(info) = &item.kind else {
+                    return false;
+                };
+                info.implemented_traits
+                    .iter()
+                    .any(|implementation| implementation.path.ends_with("::Evidence"))
+            })
+            .count();
+        assert_eq!(full_descriptors, 2, "one full descriptor per native definition");
+        let source_only = items
+            .values()
+            .filter_map(|item| {
+                let RustItemKind::Type(info) = &item.kind else {
+                    return None;
+                };
+                info.implemented_traits
+                    .iter()
+                    .find(|implementation| implementation.path.ends_with("::OnlySource"))
+                    .map(|implementation| implementation.type_arguments.clone())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            source_only,
+            BTreeSet::from([vec!["u8".to_owned()], vec!["u16".to_owned()]])
+        );
+        let partial = items
+            .values()
+            .filter_map(|item| {
+                let RustItemKind::Type(info) = &item.kind else {
+                    return None;
+                };
+                info.implemented_traits
+                    .iter()
+                    .find(|implementation| implementation.path.ends_with("::PartialEvidence"))
+                    .map(|implementation| implementation.type_arguments.clone())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(partial, BTreeSet::from([vec!["u8".to_owned()], vec!["u16".to_owned()]]));
+        let carriers = items
+            .values()
+            .filter_map(|item| {
+                let RustItemKind::Type(info) = &item.kind else {
+                    return None;
+                };
+                info.implemented_traits
+                    .iter()
+                    .find(|implementation| implementation.path.ends_with("::Evidence"))
+                    .map(|implementation| implementation.type_arguments.clone())
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            carriers,
+            BTreeSet::from([vec!["u8".to_owned()], vec!["u16".to_owned()]])
+        );
+
+        // ---- Publication bytes ----
+        let bytes = RustFactSetFiles::paths(&marker)
+            .iter()
+            .map(fs::read)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(expected) = &expected {
+            assert!(*expected == bytes, "compile and analysis must publish the same bytes");
+        } else {
+            expected = Some(bytes);
+        }
     }
     Ok(())
 }

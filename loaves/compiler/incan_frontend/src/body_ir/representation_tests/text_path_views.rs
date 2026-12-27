@@ -51,6 +51,35 @@ fn path_loaves() -> LoafIndex {
             ),
         ]),
     );
+    for (name, target) in [
+        ("view_os", "&std::ffi::OsStr"),
+        ("own_path", "std::path::PathBuf"),
+        ("own_os", "std::ffi::OsString"),
+    ] {
+        loaves.add_rust_facts(
+            &Default::default(),
+            BTreeMap::from([(
+                format!("demo::{name}"),
+                RustItemMetadata {
+                    canonical_path: format!("demo::{name}"),
+                    definition_path: None,
+                    visibility: RustVisibility::Public,
+                    kind: RustItemKind::Function(RustFunctionSig {
+                        params: vec![RustParam {
+                            name: Some("path".into()),
+                            type_display: target.into(),
+                        }],
+                        return_type: "()".into(),
+                        receiver_contract: None,
+                        type_params: Vec::new(),
+                        bounds: Vec::new(),
+                        is_async: false,
+                        is_unsafe: false,
+                    }),
+                },
+            )]),
+        );
+    }
     loaves
 }
 
@@ -130,13 +159,107 @@ set_mode(\"held\", 493)\n";
     Ok(())
 }
 
-/// An int is not text and not a Rust path: the checker refuses it, naming the parameter and both types.
+/// Refusals name every path parameter and preserve its complete message, notes and remedy at the bad argument.
 #[test]
 fn an_int_for_a_rust_path_is_refused_naming_the_parameter() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::demo import set_mode\n\ndef lock() -> None:\n    set_mode(5, 448)\n";
-    let errors = check(source)?.err().ok_or("an int was admitted for a Rust path")?;
-    assert!(errors.contains("Type mismatch"), "{errors}");
-    assert!(errors.contains("The Rust parameter `path` takes"), "{errors}");
-    assert!(errors.contains("Pass the path as text"), "{errors}");
+    for (name, target, suffix) in [
+        ("set_mode", "&std::path::Path", ", 448"),
+        ("view_os", "&std::ffi::OsStr", ""),
+        ("own_path", "std::path::PathBuf", ""),
+        ("own_os", "std::ffi::OsString", ""),
+    ] {
+        let source = format!("from rust::demo import {name}\n\ndef lock() -> None:\n    {name}(5{suffix})\n");
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::new(path_loaves()));
+        let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let errors = checker
+            .check_test_program(&program)
+            .err()
+            .ok_or("an int was admitted for a path")?;
+        let [error] = errors.as_slice() else {
+            return Err(format!("unexpected errors: {errors:?}").into());
+        };
+        assert_eq!(
+            error.message,
+            format!("Type mismatch: expected '{target}', found 'int'")
+        );
+        assert_eq!(
+            error.notes(),
+            [format!(
+                "The Rust parameter `path` takes `{target}`, and `int` is not one"
+            )]
+        );
+        assert_eq!(
+            error.hints(),
+            ["Pass text or a text-backed path value; use `str(...)` to make text of another value"]
+        );
+        assert_eq!(source.get(error.span.start..error.span.end), Some("5"));
+    }
+    for declaration in [
+        "type Number = newtype int\n",
+        "model Number:\n    value: int\n",
+        "class Number:\n    value: int\n",
+        "enum Number:\n    One\n",
+    ] {
+        for (name, suffix) in [("set_mode", ", 448"), ("view_os", ""), ("own_path", ""), ("own_os", "")] {
+            let source = format!(
+                "from rust::demo import {name}\n{declaration}\ndef send(value: Number) -> None:\n    {name}(value{suffix})\n"
+            );
+            assert!(check(&source)?.is_err(), "non-text nominal value admitted: {source}");
+        }
+    }
+    Ok(())
+}
+
+/// Text-backed newtypes use their stored text directly at both path views and owned path boundaries.
+#[test]
+fn text_newtypes_and_owned_paths_have_one_selected_conversion() -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = Vec::new();
+    for (name, target) in [
+        ("set_mode", "view"),
+        ("view_os", "view"),
+        ("own_path", "owned"),
+        ("own_os", "owned"),
+    ] {
+        for (declaration, ty) in [
+            ("", "str"),
+            ("", "FrozenStr"),
+            ("type Label[T] = newtype T\n", "Label[str]"),
+            ("type Label[T] = newtype T\n", "Label[Label[str]]"),
+            ("type Folder = newtype str\n", "Folder"),
+            ("type Inner = newtype str\ntype Folder = newtype Inner\n", "Folder"),
+        ] {
+            for annotation in [ty.to_owned(), format!("Borrowed[{ty}]"), format!("Owned[{ty}]")] {
+                let arguments = if name == "set_mode" { "folder, 448" } else { "folder" };
+                let source = format!(
+                    "from rust::demo import {name}\n{declaration}\ndef send(folder: {annotation}) -> None:\n    {name}({arguments})\n"
+                );
+                match lowered(&source, "send") {
+                    Ok(blocks) => {
+                        let adapter = if target == "view" {
+                            "core::convert::AsRef::as_ref"
+                        } else {
+                            "core::convert::From::from"
+                        };
+                        if blocks.matches(adapter).count() != 1 || blocks.contains("clone") {
+                            failures.push(format!("{name}({annotation}): unexpected conversion plan {blocks}"));
+                        }
+                    }
+                    Err(error) => failures.push(format!("{name}({annotation}): {error}")),
+                }
+            }
+        }
+    }
+    for name in ["set_mode", "view_os", "own_path", "own_os"] {
+        let arguments = if name == "set_mode" { "folder, 448" } else { "folder" };
+        let source = format!(
+            "from rust::demo import {name}\n\ndef keep(folder: Owned[str]) -> str:\n    {name}({arguments})\n    return folder\n"
+        );
+        if let Err(error) = check(&source)? {
+            failures.push(format!("{name} moved its source text: {error}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

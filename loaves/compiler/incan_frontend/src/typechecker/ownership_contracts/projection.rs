@@ -220,20 +220,26 @@ impl TypeCheckInfo {
             .then_some(call)
     }
 
+    /// Identify a selected binary hook through its canonical callable and exact receiver-first input frame.
+    /// Arithmetic and comparisons share named calls' invocation proof; an operator spelling grants no access.
+    pub(super) fn selected_binary_input_call(&self, span: crate::ast::Span) -> Option<&InputCall> {
+        let call = self.protocols.explicit_input_calls.get(&span)?;
+        let dispatch = self.resolved_operator_call(span)?;
+        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
+            && self.resolved_identity(span) == Some(&call.callee)
+            && call.receiver.is_some()
+            && call.parameters.len() == 1)
+            .then_some(call)
+    }
+
     /// Retain a selected Boolean comparison's exact canonical method and its single receiver-first slot.
     pub(super) fn selected_comparison_input_call(
         &self,
         span: crate::ast::Span,
     ) -> Option<(ComparisonDunderId, &InputCall)> {
-        let call = self.protocols.explicit_input_calls.get(&span)?;
-        let dispatch = self.resolved_operator_call(span)?;
-        let comparison = magic_methods::comparison_from_str(&dispatch.method)?;
-        (dispatch.kind == crate::typechecker::ResolvedOperatorKind::Binary
-            && self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)
-            && self.resolved_identity(span) == Some(&call.callee)
-            && call.receiver.is_some()
-            && call.parameters.len() == 1)
-            .then_some((comparison, call))
+        let call = self.selected_binary_input_call(span)?;
+        let comparison = magic_methods::comparison_from_str(&self.resolved_operator_call(span)?.method)?;
+        (self.expr_type(span) == Some(&crate::symbols::ResolvedType::Bool)).then_some((comparison, call))
     }
 
     /// Match the exact subject of the existing executable equality proof.

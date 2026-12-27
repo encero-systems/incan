@@ -330,7 +330,7 @@ impl TypeChecker {
 
     /// The module segments of the standard package module that declares the builtin trait `name`, or `None` for a name
     /// that is no builtin trait.
-    fn standard_trait_module(name: &str) -> Option<Vec<String>> {
+    pub(in crate::typechecker) fn standard_trait_module(name: &str) -> Option<Vec<String>> {
         // The derive-method table names a derivable trait's module; every other builtin trait (`TryFrom`, `Error`)
         // names its declaring module itself.
         stdlib::trait_method_module_segments(name).or_else(|| {

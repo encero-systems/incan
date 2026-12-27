@@ -123,7 +123,11 @@ fn callback_signature(ty: &PlanType) -> Option<&[PlanType]> {
     match ty {
         PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, ..)
-        | PlanType::BorrowingClosure(signature) => Some(signature),
+        | PlanType::BorrowingClosure(signature)
+        | PlanType::ExclusiveClosure(signature)
+        | PlanType::LendingClosure(signature)
+        | PlanType::ClosureOnce(signature)
+        | PlanType::BorrowingClosureOnce(signature) => Some(signature),
         _ => None,
     }
 }
@@ -193,6 +197,28 @@ mod tests {
                 refined(input, generic),
                 Ok((vec![PlanType::Int, held.clone()], vec![held.clone()]))
             );
+        }
+        // A consuming or mutable environment retains its own invocation carrier, never a pointer or shared view.
+        for signature in [
+            vec![PlanType::Unit],
+            vec![PlanType::Int],
+            vec![PlanType::Enum(0, "Result".into())],
+        ] {
+            for held in [
+                PlanType::Closure(signature.clone()),
+                PlanType::NativeClosure(signature.clone(), false, false),
+                PlanType::BorrowingClosure(signature.clone()),
+                PlanType::ExclusiveClosure(signature.clone()),
+                PlanType::LendingClosure(signature.clone()),
+                PlanType::ClosureOnce(signature.clone()),
+                PlanType::BorrowingClosureOnce(signature.clone()),
+            ] {
+                let mut inputs = vec![PlanType::Int, PlanType::FunctionPointer(signature.clone())];
+                let mut generics = vec![PlanType::FunctionPointer(signature.clone())];
+                assert_eq!(refine_callback(&positions, &held, &mut inputs, &mut generics), Ok(()));
+                assert_eq!(inputs[1], held);
+                assert_eq!(generics[0], held);
+            }
         }
         let other = PlanType::FunctionPointer(vec![PlanType::Int, PlanType::String]);
         assert!(refined(other.clone(), other).is_err());

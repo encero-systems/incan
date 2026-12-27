@@ -184,6 +184,7 @@ impl TypeChecker {
         value_ty: &ResolvedType,
         destination: &ResolvedType,
     ) {
+        self.constrain_empty_local_read(value_span, destination);
         let expanded = self.expand_type_aliases(destination.clone());
         if self.types_compatible(value_ty, &expanded)
             && self.refuse_borrowed_value_without_clone(value_ty, &expanded, value_span)

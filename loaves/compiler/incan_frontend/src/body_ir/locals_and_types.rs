@@ -131,8 +131,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// nodes come first (see [`Self::type_overrides`]), then the settled type of a `Result` constructor whose open
     /// side its destination fixes (see [`Self::settled_types`]).
     /// A checked lexical read whose contextual type remains caller-open takes its active local's retained type by
-    /// full canonical binding identity. This carries a concrete matched payload through the arm without changing
-    /// legacy expression facts or resolving a variable by spelling.
+    /// full canonical binding identity. A concrete checked member read keeps its branch refinement: the matched
+    /// local's union storage must not replace it before place lowering retains the payload projection.
     pub(super) fn resolve_ty(&self, span: ast::Span) -> IncanType {
         if let Some(ty) = checked_bridge::constructor_storage(span, self.type_info) {
             return ty;
@@ -155,13 +155,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .or_else(|| self.type_info.expr_type(span))
             .map(|ty| self.checked_type(ty))
             .unwrap_or(IncanType::Unknown);
-        if let Some(identity) = self.type_info.resolved_identity(span)
+        if self.leaves_type_open(&checked)
             && let Some(local) = self
-                .bindings
-                .values()
+                .type_info
+                .resolved_identity(span)
+                .and_then(|identity| self.identity_bindings.get(identity))
                 .filter(|id| self.native_enum_payload_bindings.contains(id))
-                .filter_map(|id| self.locals.get(id.index()))
-                .find(|local| local.identity.as_deref() == Some(identity))
+                .and_then(|id| self.locals.get(id.index()))
         {
             return local.ty.clone();
         }

@@ -14,7 +14,7 @@ pub(in crate::typechecker) struct ClosureCaptures {
     pub captures: Vec<CanonicalSymbolId>,
     /// The declaration and loan for each borrowed capture.
     pub loans: Vec<(CanonicalSymbolId, LoanId)>,
-    /// The declaration and read event for each captured Copy value.
+    /// The declaration and construction access for each captured owned value, including transfers.
     pub reads: Vec<(CanonicalSymbolId, usize)>,
     /// Direct read-only loans whose owners can be captured by value if a later change overlaps the loan.
     pub snapshot_candidates: Vec<LoanId>,

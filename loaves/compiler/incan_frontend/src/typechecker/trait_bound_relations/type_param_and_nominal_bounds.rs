@@ -569,7 +569,9 @@ impl TypeChecker {
         if ambiguous { None } else { selected }
     }
 
-    /// Visit each authenticated direct or inherited instantiation of a bound until its consumer accepts one.
+    /// Visit each authenticated direct or inherited instantiation of a bound until its consumer accepts one. Checked
+    /// nullary applications are complete without reloading the trait signature in the consumer; generic argument
+    /// inference and supertrait expansion still read it when needed.
     fn visit_nominal_trait_arguments(
         &self,
         owner_type_params: &[String],
@@ -580,6 +582,14 @@ impl TypeChecker {
     ) -> bool {
         let owner_subst = crate::resolved_type_subst::type_param_subst_map(owner_type_params, concrete_type_args);
         for adoption in adoptions {
+            let names_match = self.type_bound_names_match(adoption, bound);
+            if names_match && adoption.type_args.is_empty() && bound.type_args.is_empty() {
+                if accept(&[]) {
+                    return true;
+                }
+                // A nullary trait has no other instantiation to discover through its supertraits.
+                continue;
+            }
             // An applied adoption already carries all of its arguments and its declaring trait. A consumer that only
             // imports the adopter needs the trait's parameter list for implicit arguments or supertrait substitution.
             let mut direct_args = adoption
@@ -596,7 +606,7 @@ impl TypeChecker {
                     continue;
                 }
             }
-            if self.type_bound_names_match(adoption, bound) && accept(&direct_args) {
+            if names_match && accept(&direct_args) {
                 return true;
             }
             let Some(adopted_info) = adopted_info.or_else(|| self.lookup_trait_adoption_info(adoption)) else {

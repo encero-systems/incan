@@ -297,7 +297,15 @@ impl BodyBuilder<'_, '_> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Result<bir::Operand, String> {
-        let mut value = self.lower_expr_to_operand(expr, scope, out);
+        let mut value = if self
+            .type_info
+            .rust_arg_coercion(expr.span)
+            .is_some_and(|coercion| coercion.kind == crate::typechecker::RustArgCoercionKind::TextPath)
+        {
+            self.lower_text_path_source(expr, scope, out)?
+        } else {
+            self.lower_expr_to_operand(expr, scope, out)
+        };
         for step in steps {
             if let bir::Operand::Place(read) = &mut value
                 && let Some(parameter) = step.parameters.first()

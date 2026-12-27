@@ -108,20 +108,20 @@ pub struct DerivationArtifacts {
     pub trait_rust_derive_paths: HashMap<String, Vec<String>>,
 }
 
-/// Transient requirements for one exact empty collection initializer, closed by successful checked writes.
+/// Transient requirements for one exact empty local initializer, closed by checked body constraints.
 #[derive(Debug, Clone)]
 pub(crate) struct BodyIrEmptyCollectionRequirement {
     /// Source span of the syntactically empty initializer whose type arguments are still unknown.
     pub(crate) initializer: crate::ast::Span,
-    /// The declaration's only authorized write; any additional write prevents publication for this initializer.
+    /// The declaration write that introduced this candidate's canonical identity.
     pub(crate) declaration_write: crate::ast::Span,
-    /// The checked builtin collection name whose representation takes these arguments.
+    /// The checked builtin collection or Option name whose representation takes these arguments.
     pub(crate) collection_name: String,
-    /// Closed type arguments supplied by the collection's validated writes, in storage order.
+    /// Closed type arguments supplied by validated writes or expected destinations, in storage order.
     pub(crate) arguments: Option<Vec<ResolvedType>>,
-    /// A conflict, reassignment or unproven method prevents later appends from reinstating a grant.
+    /// Conflicting element evidence prevents later writes from reinstating a storage type.
     pub(crate) invalidated: bool,
-    /// Exact receiver and length-argument reads whose checked contracts do not escape the candidate binding.
+    /// Unresolved reads and initializer wrappers to settle, preserving narrowed payload views.
     pub(crate) permitted_reads: HashSet<crate::ast::Span>,
 }
 
@@ -138,7 +138,7 @@ pub struct ExpressionArtifacts {
     pub(crate) body_ir_open_values: HashMap<crate::ast::Span, BodyIrOpenValue>,
     /// Lexical aliases of a symbolic result; spelling never joins independent factory calls.
     pub(crate) body_ir_open_bindings: HashMap<CanonicalSymbolId, BodyIrOpenValue>,
-    /// Candidate empty collection constraints collected during checking and consumed at body settlement.
+    /// Candidate empty local constraints collected during checking and consumed at body settlement.
     /// Legacy never reads this state; overload transactions preserve it with the rest of TypeCheckInfo.
     pub(crate) body_ir_empty_collection_requirements: HashMap<CanonicalSymbolId, BodyIrEmptyCollectionRequirement>,
     /// Body IR-only callable-name reads selected by checking the receiver, keyed by the full field expression span.

@@ -51,6 +51,50 @@ pub(crate) fn verify_fixture_with_loaves(
     verify_checked_fixture(source, &mut fields, program, checker, owner)
 }
 
+/// Round-trip only the ownership protocol rows and recompute their conflicts from the restored graph. Other
+/// body families keep their own fixture checks; no unrelated native fact can mask a lost transfer or loan.
+#[cfg(test)]
+pub(crate) fn verify_input_fixture_with_loaves(
+    source: &str,
+    name: &str,
+    loaves: Arc<crate::loaf_index::LoafIndex>,
+) -> Result<(), NodeBindingError> {
+    use crate::typechecker::ownership_contracts::InputFlow;
+
+    let (program, checker, owner) = fixture_with_context(source, name, Some((loaves, Vec::new())))?;
+    let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
+    let positions = Positions::for_local(&checker, &program, owner, &view.local)?;
+    let mut rows = Vec::new();
+    inputs::project(&positions, &view.local, &mut rows)?;
+    let mut restored = BodyLocal {
+        owner,
+        ..BodyLocal::default()
+    };
+    for row in &rows {
+        admitted_row(row)
+            .map_err(|error| NodeBindingError::InvalidField(format!("ownership row admission: {error}")))?;
+        inputs::restore(&positions, &mut restored, row, &[])?;
+    }
+    for (identity, expected) in &view.local.protocols.explicit_input_flow {
+        let InputFlow::Checked { analysis: expected, .. } = expected else {
+            return Err(NodeBindingError::Unsupported("ownership fixture has no checked graph"));
+        };
+        let Some(InputFlow::Checked { analysis: actual, .. }) = restored.protocols.explicit_input_flow.get(identity)
+        else {
+            return Err(NodeBindingError::MissingOwner);
+        };
+        if actual.conflicts != expected.conflicts {
+            return Err(NodeBindingError::BaselineDifference("ownership conflict replay".into()));
+        }
+    }
+    let mut replayed = Vec::new();
+    inputs::project(&positions, &restored, &mut replayed)?;
+    if replayed != rows {
+        return Err(NodeBindingError::BaselineDifference("ownership record replay".into()));
+    }
+    Ok(())
+}
+
 /// Admit one projected row as the record schema does when a build publishes it.
 #[cfg(test)]
 pub(super) fn admitted_row(row: &[String]) -> Result<(), Box<dyn std::error::Error>> {

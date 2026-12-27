@@ -1,7 +1,11 @@
-# behavior: A string field is read before its owner transfers to an explicitly owned argument (#4158).
+# behavior: Field reads precede owner transfers (#4158), and selected operators preserve unrelated live readers.
 # expect-stdout:
 #   before
 #   before
+#   a x 7 true true 4
+
+from std.fs import Path
+
 
 model Item:
     name: str
@@ -10,6 +14,43 @@ def inspect_then_take(observed: str, owner: Owned[Item]) -> None:
     println(observed)
     println(owner.name)
 
+model Number:
+    """A value with authored arithmetic, comparison and indexing hooks."""
+
+    value: int
+
+    def __add__(self, other: int) -> int:
+        """Add the argument to this value."""
+        return self.value + other
+
+    def __eq__(self, other: int) -> bool:
+        """Compare this value with an integer."""
+        return self.value == other
+
+    def __lt__(self, other: int) -> bool:
+        """Order this value before an integer."""
+        return self.value < other
+
+    def __getitem__(self, index: int) -> int:
+        """Return this value shifted by an index."""
+        return self.value + index
+
+
+def selected_operators() -> None:
+    """Keep a list reader alive across independent selected operator calls."""
+    names = ["a", "b"]
+    first = names[0]
+    child = Path("/tmp") / "x"
+    number = Number(value=3)
+    added = number + 4
+    equal = number == 3
+    ordered = number < 4
+    indexed = number[1]
+    println(f"{first} {child.name()} {added} {equal} {ordered} {indexed}")
+
+
 def main() -> None:
+    """Print the ordered transfer and independent operator results."""
     owner = Item(name="before")
     inspect_then_take(owner.name, owner)
+    selected_operators()

@@ -303,8 +303,16 @@ impl<'tcx> DeclarationSet<'tcx> {
 
 /// Classify a checked Rust definition in the shared declaration model, using the same key in every observer.
 pub(crate) fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKey> {
+    Some(LibraryDeclarationKey {
+        kind: definition_kind(tcx, def)?,
+        identity: definition_identity(tcx, def),
+    })
+}
+
+/// Classify publishable native definitions without allocating their declaration identities.
+pub(super) fn definition_kind(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDeclarationKind> {
     use LibraryDeclarationKind::{Class, Const, Enum, Function, Static, Trait, TypeAlias};
-    let kind = match super::crate_discovery::native_item_kind(tcx, def) {
+    Some(match super::crate_discovery::native_item_kind(tcx, def) {
         DefKind::Struct | DefKind::Union => Class,
         DefKind::Enum => Enum,
         DefKind::Fn | DefKind::AssocFn => Function,
@@ -316,9 +324,50 @@ pub(crate) fn definition_key(tcx: TyCtxt<'_>, def: DefId) -> Option<LibraryDecla
         DefKind::Trait => Trait,
         DefKind::TyAlias => TypeAlias,
         _ => return None,
-    };
+    })
+}
+
+/// Preserve semantic module-level keys while distinguishing declarations in lexical value scopes. Rustc's local
+/// definition-path hash includes anonymous-scope disambiguators, is independent of session-local IDs, and agrees
+/// between source analysis and loaded metadata. Its crate-local portion does not rename a declaration on every build.
+pub(super) fn definition_identity(tcx: TyCtxt<'_>, def: DefId) -> String {
     let identity = crate::rust_graph_records::definition_identity(tcx, def);
-    Some(LibraryDeclarationKey { kind, identity })
+    if has_lexical_scope(tcx, def) {
+        format!(
+            "{identity}|native:{:016x}",
+            tcx.def_path_hash(def).local_hash().as_u64()
+        )
+    } else {
+        identity
+    }
+}
+
+/// Module, foreign-block and impl ownership already has a semantic path. Anonymous constants and declarations nested in
+/// values need rustc's disambiguator even for the first expansion, before another same-spelled definition is
+/// encountered.
+pub(super) fn has_lexical_scope(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    if tcx.opt_item_name(def) == Some(rustc_span::kw::Underscore)
+        || matches!(tcx.def_kind(def), DefKind::AnonConst | DefKind::Closure)
+    {
+        return true;
+    }
+    let mut parent = tcx.opt_parent(def);
+    while let Some(owner) = parent {
+        if !matches!(
+            tcx.def_kind(owner),
+            DefKind::Mod
+                | DefKind::ForeignMod
+                | DefKind::Impl { .. }
+                | DefKind::Trait
+                | DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Union
+        ) {
+            return true;
+        }
+        parent = tcx.opt_parent(owner);
+    }
+    false
 }
 
 /// Follow the nominal dependencies of callable and value signatures before examining any body.

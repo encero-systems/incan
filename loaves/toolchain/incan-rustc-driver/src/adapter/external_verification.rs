@@ -192,6 +192,8 @@ fn expected_types<'tcx>(
 }
 
 /// Prove a foreign call's bounds and exact native signature in the environment that owns its type arguments.
+/// The checked lent-list constructor is the one unsafe scalar boundary: its raw carrier is admitted only for the
+/// compiler's retained source loan. Other unsafe functions remain refused.
 pub(crate) fn verify_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
@@ -200,11 +202,7 @@ pub(crate) fn verify_signature<'tcx>(
     expected: Option<(Vec<Ty<'tcx>>, Ty<'tcx>)>,
     environment: ty::TypingEnv<'tcx>,
 ) -> Result<(), PlanError> {
-    if external
-        .type_arguments
-        .iter()
-        .any(|ty| matches!(ty, crate::plan::PlanType::BorrowingClosure(_)))
-    {
+    if external.type_arguments.iter().any(callback_contains_loan) {
         verify_borrowed_callback(tcx, def, external)?;
     }
     callees::verify_bounds_in(tcx, def, args, environment)?;
@@ -233,26 +231,47 @@ pub(crate) fn verify_signature<'tcx>(
         Some(types) => types,
         None => expected_types(tcx, external)?,
     };
+    // The policy belongs to the resolved definition, so re-export spellings share the same cached proof. Lowering's
+    // retained list loan proves this constructor's source lifetime; plan validation restricts its raw carrier to that
+    // boundary and generated steps.
+    let unproven_unsafe =
+        signature.safety().is_unsafe() && tcx.def_path_str(def) != incan_mir_plan_native::plan::LENT_LIST_PATH;
     if signature.inputs() != parameters
         || signature.output() != tcx.erase_and_anonymize_regions(output)
         || signature.c_variadic()
-        || signature.safety().is_unsafe()
+        || unproven_unsafe
     {
         return Err(PlanError::Invalid {
             function: external.path.clone(),
             reason: format!(
-                "external metadata differs from the admitted safe scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
+                "external metadata differs from the admitted scalar signature: native {signature:?}, admitted {parameters:?} -> {output:?}"
             ),
         });
     }
     Ok(())
 }
 
-/// Bind a borrowed callback only where the Rust declaration proves it cannot leave the call. A single
-/// callable type parameter is passed as the only input and the result is independent owned storage.
-/// The generic predicate check below retains outlives restrictions that the native MIR storage erases.
-fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunction) -> Result<(), PlanError> {
+/// Recognize callback carriers whose erased native regions may cover caller-owned storage.
+fn callback_contains_loan(ty: &crate::plan::PlanType) -> bool {
     use crate::plan::PlanType;
+
+    matches!(
+        ty,
+        PlanType::BorrowingClosure(_)
+            | PlanType::BorrowingClosureOnce(_)
+            | PlanType::BorrowingClosureRef(_)
+            | PlanType::ClosureRef(_)
+            | PlanType::ExclusiveClosure(_)
+            | PlanType::ExclusiveClosureRef(_)
+            | PlanType::LendingClosure(_)
+            | PlanType::LendingClosureRef(_)
+    )
+}
+
+/// Bind borrowed callbacks only where the Rust declaration proves they cannot leave the call. Each callback
+/// binder occurs once as a whole input; other inputs cannot store it. Closed structural results cannot retain the
+/// erased callback loan, and the predicate check preserves outlives restrictions erased by native MIR storage.
+fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunction) -> Result<(), PlanError> {
     use rustc_hir::LangItem;
 
     let signature = tcx
@@ -260,13 +279,52 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         .instantiate_identity()
         .skip_normalization()
         .skip_binder();
-    let takes_callback = matches!(external.parameters.as_slice(), [PlanType::BorrowingClosure(_)])
-        && matches!(external.type_arguments.as_slice(), [PlanType::BorrowingClosure(_)])
-        && matches!(&signature.inputs()[..], [input] if matches!(input.kind(), ty::Param(_)));
-    let result_is_owned = matches!(
-        external.return_type,
-        PlanType::Unit | PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::String
-    );
+    // ---- Callback input positions ----
+    let generics = tcx.generics_of(def);
+    let callbacks: Vec<_> = generics
+        .own_params
+        .iter()
+        .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Type { .. }))
+        .zip(&external.type_arguments)
+        .filter_map(|(parameter, argument)| callback_contains_loan(argument).then_some(parameter.index))
+        .collect();
+    let takes_callbacks = !callbacks.is_empty()
+        && callbacks.iter().all(|index| {
+            signature
+                .inputs()
+                .iter()
+                .filter(|input| matches!(input.kind(), ty::Param(parameter) if parameter.index == *index))
+                .count()
+                == 1
+                && signature.inputs().iter().all(|input| {
+                    matches!(input.kind(), ty::Param(parameter) if parameter.index == *index)
+                        || !input.walk().any(|argument| {
+                            argument.as_type().is_some_and(
+                                |ty| matches!(ty.kind(), ty::Param(parameter) if parameter.index == *index),
+                            )
+                        })
+                })
+        });
+
+    // ---- Independent owned output ----
+    let result_is_owned = native_type(tcx, &external.return_type)?.walk().all(|argument| {
+        argument.as_type().is_some_and(|ty| {
+            matches!(
+                ty.kind(),
+                ty::Adt(..)
+                    | ty::Bool
+                    | ty::Char
+                    | ty::Int(_)
+                    | ty::Uint(_)
+                    | ty::Float(_)
+                    | ty::Never
+                    | ty::Tuple(_)
+                    | ty::Array(..)
+            )
+        }) || argument.as_const().is_some_and(|value| !value.has_param())
+    });
+
+    // ---- Preserved Rust lifetime constraints ----
     let allowed_traits = [
         LangItem::Sized,
         LangItem::MetaSized,
@@ -276,7 +334,8 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         LangItem::FnOnce,
     ];
     let declarations = tcx.predicates_of(def);
-    let predicates_are_call_scoped = declarations.parent.is_none()
+    let predicates_are_call_scoped = generics.parent.is_none()
+        && declarations.parent.is_none()
         && declarations
             .predicates
             .iter()
@@ -287,12 +346,16 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
                 ty::ClauseKind::Projection(projection) => tcx.is_lang_item(projection.def_id(), LangItem::FnOnceOutput),
                 _ => false,
             });
-    if takes_callback && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
+    if takes_callbacks && result_is_owned && !signature.safety().is_unsafe() && predicates_are_call_scoped {
         return Ok(());
     }
     Err(PlanError::Unsupported {
         function: external.path.clone(),
-        reason: "a borrowed callback requires a single call-scoped Rust callable input and an independent owned result"
+        reason: "a borrowed callback requires one direct call-scoped input per callback binder and an independent owned result"
             .into(),
     })
 }
+
+#[cfg(test)]
+#[path = "external_verification_tests.rs"]
+mod tests;

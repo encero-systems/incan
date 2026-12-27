@@ -1,0 +1,57 @@
+"""Compare compiler-owned reflection through direct and facade bindings."""
+
+from declarations import counted
+from facade import class_name, positive, public_count
+from std.reflection import SignatureInfo
+
+
+pub def observe_names() -> None:
+    """
+    Require one source contract through each spelling.
+
+    1. Check the supported primitive type-argument names.
+    2. Compare canonical callable names, identities and documentation across the facade.
+    3. Check authored parameter aliases against their normalized semantic types.
+    """
+    # 1. Generic metadata names each primitive declaration.
+    assert class_name[int]() == "int"
+    assert class_name[float]() == "float"
+    assert class_name[str]() == "str"
+    assert class_name[bool]() == "bool"
+    # 2. A public alias keeps its target's identity and parsed documentation.
+    direct = counted.__signature__()
+    projected = public_count.__signature__()
+    assert counted.__name__ == "counted"
+    assert public_count.__name__ == "counted"
+    assert direct.name == Some("counted")
+    assert projected.name == direct.name
+    assert direct.identity.is_some()
+    assert projected.identity == direct.identity
+    assert_documentation(direct)
+    assert_documentation(projected)
+    # 3. Presentation retains the annotation while calls still accept the underlying primitive.
+    assert direct.parameters[0].value_type.name == "Count"
+    assert direct.parameters[1].value_type.name == "Type[Count]"
+    assert projected.parameters[0].value_type.name == "Count"
+    assert projected.parameters[1].value_type.name == "Type[Count]"
+    constrained = positive.__signature__()
+    assert constrained.parameters[0].value_type.name == "Positive"
+    assert constrained.returns.name == "Positive"
+    assert public_count(7, int) == 7
+
+
+def assert_documentation(signature: SignatureInfo) -> None:
+    """Read the selected declaration's parsed docstring without scanning provider source text."""
+    if let Some(doc) = signature.doc:
+        assert doc.summary == Some("Return the authored count.")
+        assert doc.description == Some("The alias shares this declaration's documentation.")
+        assert len(doc.parameters) == 2
+        assert doc.parameters[0].name == "value"
+        assert doc.parameters[0].description == "The requested count."
+        if let Some(result) = doc.returns:
+            assert result.type_name == Some("int")
+            assert result.description == "The supplied value."
+        else:
+            assert false, "the authored returns section is missing"
+    else:
+        assert false, "the authored docstring is missing"
