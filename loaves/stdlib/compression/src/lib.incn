@@ -2,6 +2,7 @@
 
 import compression._auto
 import compression._core
+import compression.brotli
 import compression.bz2
 import compression.deflate
 import compression.gzip
