@@ -7,9 +7,11 @@ from std.compression import Codec, CompressionError, decompress_auto, gzip, zstd
 from std.io import BytesIO
 ```
 
-Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, or Snappy. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
+Compression is not archive handling. Use `std.compression` for byte streams such as gzip, zstd, bzip2, XZ/LZMA, Snappy, or Brotli. Archive containers such as ZIP and TAR have entry names, permissions, directory traversal risks, and extraction rules that belong in archive-specific APIs.
 
 ## Choose the Codec at the Boundary
+
+Use explicit codec modules when the data format is known. Use autodetection only when the input may be one of several framed formats and the caller is willing to handle a no-match error.
 
 Prefer an explicit codec whenever the format is known from a protocol, file extension, header, configuration value, or caller contract.
 
@@ -23,6 +25,7 @@ Prefer an explicit codec whenever the format is known from a protocol, file exte
 | existing `.xz` / LZMA-family files                                      | `lzma`       |
 | framed Snappy streams                                                   | `snappy`     |
 | raw Snappy blocks required by a storage format                          | `snappy.raw` |
+| `br` HTTP payloads and WOFF2 compressed data                            | `brotli`     |
 
 Do not silently try codecs in a loop. If the format is ambiguous, use the explicit autodetection helpers so the policy is visible at the call site.
 
@@ -50,6 +53,24 @@ def archive_payload(payload: bytes) -> Result[bytes, CompressionError]:
 ```
 
 Keep the compressed value typed as `bytes`. If it needs to cross a text-only boundary, encode it afterwards with `std.encoding`.
+
+## Read and Write Brotli
+
+For an HTTP `br` body or the Brotli portion of a WOFF2 file, select Brotli explicitly. It has no signature for autodetection. The default level is `11`; pass a lower level for a response that needs faster compression.
+
+```incan
+from std.compression import CompressionError, brotli
+
+def write_body(plain: bytes) -> Result[bytes, CompressionError]:
+    """Write one Brotli stream for a br-encoded response."""
+    return brotli.compress(plain, Some(4))
+
+def read_body(encoded: bytes) -> Result[bytes, CompressionError]:
+    """Read one complete Brotli stream from a br-encoded body."""
+    return brotli.decompress(encoded)
+```
+
+A value outside `0` through `11` returns `invalid_level`. An unfinished stream returns `truncated_input`; malformed fields or bytes after the stream return `invalid_data`.
 
 ## Stream Files Instead of Loading Them
 
@@ -122,7 +143,7 @@ target.flush()?
 println(codec)
 ```
 
-Autodetection uses signatures and framing bytes. It does not inspect file extensions, paths, or MIME types. Raw deflate and raw Snappy are not guessed because they do not have reliable frame signatures.
+Autodetection uses signatures and framing bytes. It does not inspect file extensions, paths, or MIME types. Raw deflate, raw Snappy and Brotli are not guessed because they do not have reliable frame signatures.
 
 ## Handle Compression Errors at the Same Boundary
 
@@ -138,13 +159,15 @@ match gzip.decompress(payload):
 
 Common categories include `invalid_data`, `truncated_input`, `unsupported_codec`, `unsupported_option`, `invalid_level`, `invalid_chunk_size`, `io`, and `backend`.
 
+On `truncated_input`, the input ended before the stream did: a caller reading from a network or a partial file can wait for more bytes or retry the transfer. On `invalid_data`, reject the bytes. Brotli distinguishes an unfinished last meta-block from a malformed field, even when the malformed input is also short.
+
 ## Keep Compression Separate from Related Work
 
 - Use `std.encoding` after compression when bytes need a text-safe representation.
 - Use hashing after compression only when the digest must cover the compressed bytes. Hash before compression when the digest must cover the original payload.
 - Keep password hashing and encryption separate from compression. They have different security contracts.
 - Use a separate API for archive containers such as ZIP or TAR, for dictionary training and for checksums: their compatibility contracts differ from byte compression, which `std.compression` alone provides.
-- Do not use raw Snappy unless another format specifically requires block-level Snappy behavior.
+- Do not use raw Snappy unless another format specifically requires block-level Snappy behavior; its helpers are intended for advanced interop.
 
 ## See Also
 

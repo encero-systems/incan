@@ -1,0 +1,73 @@
+"""Check single-stream Brotli encoding, bounded decoding, validation and codec identity."""
+
+from std.compression import Codec, CompressionError, brotli, decompress_auto, decompress_auto_stream
+from std.io import BytesIO
+
+
+def test_brotli_stream_contract() -> Result[None, CompressionError]:
+    """
+    1. Round-trip empty, exact-block and partial-block payloads through both entry forms.
+    2. Reject invalid levels and chunk sizes before either stream changes.
+    3. Distinguish incomplete, malformed and trailing input and decline autodetection.
+    """
+    # 1. A two-byte output step is smaller than the decoder buffer and the payload.
+    data: bytes = [((index * 7919 + index * index % 251) % 256).wrapping_resize[u8]() for index in range(16384)]
+    for payload in [data, data[:4096], data[:4097], b""]:
+        packed = brotli.compress(payload)?
+        assert len(packed) > 0
+        assert brotli.decompress(packed)? == payload
+        encoded = BytesIO()
+        brotli.compress_stream(BytesIO(payload), encoded, Some(0), 3)?
+        if len(payload) == len(data):
+            assert len(encoded.getvalue()) > 4096, "exercise more than one buffered source read"
+        assert brotli.decompress(encoded.getvalue())? == payload
+        for chunk_size in [2, 4096, 4097, 65536]:
+            decoded = BytesIO()
+            brotli.decompress_stream(BytesIO(encoded.getvalue()), decoded, chunk_size)?
+            assert decoded.getvalue() == payload
+
+    # 2. Invalid requests preserve both cursors and the target's existing bytes.
+    source = BytesIO(data)
+    target = BytesIO(b"kept")
+    for level in [-1, 12]:
+        assert_refusal(brotli.compress(data, Some(level)), "invalid_level")
+        assert_refusal(brotli.compress_stream(source, target, Some(level)), "invalid_level")
+        assert source.tell() == 0
+        assert target.tell() == 0
+        assert target.getvalue() == b"kept"
+    for chunk_size in [0, -1]:
+        assert_refusal(brotli.compress_stream(source, target, None, chunk_size), "invalid_chunk_size")
+        assert_refusal(brotli.decompress_stream(source, target, chunk_size), "invalid_chunk_size")
+        assert source.tell() == 0
+        assert target.tell() == 0
+        assert target.getvalue() == b"kept"
+
+    # 3. EOF and malformed fields are different decoder states, even for short input.
+    packed = brotli.compress(data)?
+    for incomplete in [b"", packed[:len(packed) - 1], packed[:len(packed) // 2]]:
+        assert_refusal(brotli.decompress(incomplete), "truncated_input")
+        assert_refusal(brotli.decompress_stream(BytesIO(incomplete), BytesIO(), 2), "truncated_input")
+    # RFC 7932 reserves the window-size code beginning with 0x91.
+    for invalid in [b"\x91", packed + b"tail", packed + brotli.compress(b"second")?]:
+        assert_refusal(brotli.decompress(invalid), "invalid_data")
+        assert_refusal(brotli.decompress_stream(BytesIO(invalid), BytesIO(), 2), "invalid_data")
+    assert_refusal(decompress_auto(packed, [Codec.Brotli]), "unsupported_codec", None)
+    assert_refusal(
+        decompress_auto_stream(BytesIO(packed), BytesIO(), [Codec.Brotli]), "unsupported_codec", None,
+    )
+    assert Codec.all() == [
+        Codec.Gzip, Codec.Zlib, Codec.Deflate, Codec.Zstd, Codec.Bz2, Codec.Lzma, Codec.Snappy, Codec.Brotli,
+    ]
+    return Ok(None)
+
+
+def assert_refusal[T](
+    result: Result[T, CompressionError], kind: str, codec: Option[Codec] = Some(Codec.Brotli),
+) -> None:
+    """Require the shared error type to name its stable category and the codec that rejected the request."""
+    match result:
+        Ok(_) => assert false, "expected a compression refusal"
+        Err(error) =>
+            assert error.kind == kind
+            assert error.codec == codec
+            assert len(error.detail) > 0
