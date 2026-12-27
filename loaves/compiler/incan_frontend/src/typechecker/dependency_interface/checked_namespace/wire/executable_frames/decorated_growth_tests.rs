@@ -174,6 +174,8 @@ fn verify_indexed_rows(module: &BodyIrModule, records: &Records) -> Result<(), S
     use internal_models_native::checker_records::{decode_owned_namespace_view, encode_graph_namespace_value};
 
     let record = encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: SOURCE.into(),
         interface: vec![1],
@@ -378,6 +380,8 @@ fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error
     // the rows; finishing the placement reads every row.
     let record =
         internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],

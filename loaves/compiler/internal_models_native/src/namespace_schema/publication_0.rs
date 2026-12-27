@@ -48,11 +48,7 @@ pub(super) fn descriptions() -> Vec<Description> {
         publication_description(
             b"\x53\xf0\x59\x06\x63\xa0\x00",
             "incan.checked-publication.ProgramEntryExport",
-            &[
-                ModelField::new(b"\x81\x51\x94\x99\x5b\xb8", "module_path", "list<string>"),
-                ModelField::new(b"\x68\x9f\x6a\x62\x73\x84", "identity", "record@f1bb070a87e5"),
-                ModelField::new(b"\x78\xf9\xac\x01\x8e\x55", "function", "record@e1b4063da2e5"),
-            ],
+            &crate::library_contract_record::program_entry_fields(),
         ),
         publication_description(
             b"\x5b\xf9\x2d\x2f\x8f\x9d\x00",

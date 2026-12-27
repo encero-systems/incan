@@ -20,7 +20,7 @@ fn publication_capsule_keeps_checked_package_facts() -> Result<(), Box<dyn std::
     )?;
     fs::write(
         sources.join("provider.incn"),
-        "pub model Item:\n    pub size: int = 1\n\npub def value(item: Item = Item(), scale: float = 1.5) -> int:\n    return item.size\n\ndef main() -> None:\n    println(value())\n",
+        "pub model Item:\n    pub size: int = 1\n\npub def value(item: Item = Item(), scale: float = 1.5) -> int:\n    return item.size\n\ndef main() -> int:\n    return 4294967296\n",
     )?;
     fs::write(sources.join("empty.incn"), "\"\"\"An empty library module.\"\"\"\n")?;
     fs::write(
@@ -84,6 +84,12 @@ fn publication_capsule_keeps_checked_package_facts() -> Result<(), Box<dyn std::
             .collect::<Vec<_>>()
     });
     assert_eq!(entries, Some(vec![("provider".to_owned(), "main".to_owned())]));
+    let entry = expected
+        .package_internal
+        .as_ref()
+        .and_then(|section| section.program_entries.first())
+        .ok_or("missing checked library entry")?;
+    assert_eq!(entry.invalid_exit_status, Some(4294967296));
     assert!(
         !expected
             .exports

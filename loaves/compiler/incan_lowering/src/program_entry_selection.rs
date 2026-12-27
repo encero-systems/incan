@@ -43,7 +43,7 @@ fn linked_program_entries(context: &BodyIrModule) -> Result<Option<Vec<String>>,
         };
         if !callable.parameters.is_empty() || !program_entry_result(&callable.return_type) {
             return Err(
-                "selected program entry must take no parameters and return unit, an integer or a unit Result".into(),
+                "selected program entry must take no parameters and return None, int, Result[None, E] or Result[int, E]".into(),
             );
         }
         entries.push(
@@ -67,18 +67,24 @@ pub(crate) fn linked_program_entry<'a>(
 }
 
 /// Whether a linked entry's result is one a process entry reports, as for an entry the program compiles: unit, an
-/// integer, or a `Result` with a unit success; an async entry's awaitable of unit or of such a `Result`. The runtime's
+/// integer, or a `Result` with a unit or integer success; an async entry's awaitable of any of these. The runtime's
 /// linked-entry finish runs the awaitable and reports its value.
 fn program_entry_result(ty: &IncanType) -> bool {
     match ty {
         IncanType::Generic { base, args } if traits::from_str(base) == Some(TraitId::Awaitable) => {
-            matches!(args.as_slice(), [output] if !is_integer(output) && program_entry_result(output))
+            matches!(args.as_slice(), [output] if program_entry_result(output))
         }
         IncanType::Primitive(IncanPrimitiveType::Unit) => true,
         output if is_integer(output) => true,
         IncanType::Generic { base, args } => {
             collections::from_str(base) == Some(CollectionTypeId::Result)
-                && matches!(args.as_slice(), [IncanType::Primitive(IncanPrimitiveType::Unit), _])
+                && matches!(
+                    args.as_slice(),
+                    [
+                        IncanType::Primitive(IncanPrimitiveType::Unit | IncanPrimitiveType::Int),
+                        _
+                    ]
+                )
         }
         _ => false,
     }
@@ -381,7 +387,7 @@ mod tests {
     }
 
     /// A linked entry returns what an entry the program compiles may return: unit, an integer or a unit `Result`, and
-    /// an async entry's awaitable of unit or of a unit `Result`. An async integer entry is refused, as when compiled.
+    /// an async entry's awaitable of each accepted output.
     #[test]
     fn a_linked_entry_admits_every_compiled_entry_result() {
         let entry = CanonicalSymbolId::module_declaration(
@@ -396,6 +402,10 @@ mod tests {
             base: collections::as_str(CollectionTypeId::Result).into(),
             args: vec![unit.clone(), IncanType::Primitive(IncanPrimitiveType::Str)],
         };
+        let integer_result = IncanType::Generic {
+            base: collections::as_str(CollectionTypeId::Result).into(),
+            args: vec![integer.clone(), IncanType::Primitive(IncanPrimitiveType::Str)],
+        };
         let awaitable = |output: &IncanType| IncanType::Generic {
             base: traits::as_str(TraitId::Awaitable).into(),
             args: vec![output.clone()],
@@ -406,7 +416,9 @@ mod tests {
             (result.clone(), true),
             (awaitable(&unit), true),
             (awaitable(&result), true),
-            (awaitable(&integer), false),
+            (awaitable(&integer), true),
+            (integer_result.clone(), true),
+            (awaitable(&integer_result), true),
             (IncanType::Primitive(IncanPrimitiveType::Str), false),
         ] {
             let selected =

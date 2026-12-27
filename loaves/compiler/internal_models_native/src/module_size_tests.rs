@@ -103,6 +103,8 @@ fn a_published_namespace_of_any_size_crosses_the_driver_to_oven_transport() -> R
 fn a_checked_namespace_record_and_its_header_hold_every_lowering_witness() -> Result<(), String> {
     for count in COUNTS {
         let value = GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: "src/main.incn".into(),
             interface: b"interface bytes".to_vec(),

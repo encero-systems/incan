@@ -21,12 +21,11 @@ use crate::ast::{Declaration, MethodPartialDecl, Program, Spanned};
 use crate::library_exports::{CheckedExportKind, CheckedMethod, CheckedNamedExport};
 use crate::numeric_conversions::table_position;
 
-/// Stable schema version of the package-internal section. Version 2 adds the program entries; a version 1 section
-/// lists none.
-pub const PACKAGE_INTERNAL_SCHEMA_VERSION: u32 = 2;
+/// Stable package-internal section schema. Version 3 retains literal exit-status refusals for linked entries.
+pub const PACKAGE_INTERNAL_SCHEMA_VERSION: u32 = 3;
 
-/// The first section version that lists program entries; an earlier section's library predates them.
-pub const PROGRAM_ENTRIES_SCHEMA_VERSION: u32 = 2;
+/// The first section version whose program entries certify literal exit-status validation. Older libraries rebuild.
+pub const PROGRAM_ENTRIES_SCHEMA_VERSION: u32 = 3;
 
 /// What a project's shared library publishes for the units of its own package alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +50,9 @@ pub struct ProgramEntryExport {
     pub module_path: Vec<String>,
     pub identity: CanonicalIdentityExport,
     pub function: ApiFunction,
+    /// An out-of-range literal status in this entry; selection refuses it without reading its executable body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid_exit_status: Option<i64>,
 }
 
 /// One member partial, `capped = partial add(n=COUNT)` inside a class: the owner it belongs to, its name and identity,
@@ -378,6 +380,8 @@ mod tests {
             (entry.function.name.as_str(), entry.identity.declaration_name.as_str()),
             ("main", "main")
         );
+        let mut entry = entry;
+        entry.invalid_exit_status = Some(4294967296);
         let section = PackageInternalExports::new().with_program_entries([&entry]);
         assert!(section.program_entry(&["app".to_owned()]).is_some());
         assert!(section.program_entry(&["other".to_owned()]).is_none());

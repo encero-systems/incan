@@ -51,6 +51,8 @@ pub(crate) mod capturing_callables;
 mod check_decl;
 mod check_work;
 mod partial_uses;
+pub mod program_entry;
+mod program_entry_literals;
 mod stored_callable_contracts;
 mod stored_callable_threads;
 mod stored_callables;

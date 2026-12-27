@@ -51,6 +51,7 @@ const PROOF_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam4\x00";
 const GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam5\x00";
 const STORED_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam6\x00";
 /// A namespace whose package identities name rows of its package path table in place of their spans.
+const ENTRY_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam8\x00";
 const PATHS_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam7\x00";
 const MAX_STORED_EVIDENCE_BYTES: usize = 1_048_576;
 const MAX_PROOF_BYTES: usize = 65_536;
@@ -361,13 +362,24 @@ fn graph_namespace_description(version: i64) -> Description {
         ModelField::new(b"module", "module", "string"),
         ModelField::new(b"roots_", "package_roots", "list<string>"),
     ]);
-    if version == 7 {
+    if version >= 7 {
         fields.insert(5, ModelField::new(b"paths_", "package_paths", "list<binary>"));
         fields.extend([
             ModelField::new(b"stores", "stored_callable_evidence", "binary"),
             ModelField::new(b"warn__", "warnings", "binary"),
             ModelField::new(b"zproof", "identity_proof", "binary"),
         ]);
+        if version == 8 {
+            fields.insert(
+                fields.len() - 1,
+                ModelField::new(b"xexit_", "invalid_exit_status", "option<i64>"),
+            );
+            return model_description(
+                ENTRY_GRAPH_NAMESPACE_SELECTOR,
+                "incan.checker-graph-namespace/8",
+                &fields,
+            );
+        }
         return model_description(
             PATHS_GRAPH_NAMESPACE_SELECTOR,
             "incan.checker-graph-namespace/7",
@@ -884,11 +896,23 @@ pub fn encode_graph_namespace_with_warnings(
         return Err(Limit);
     }
     validate_package_paths(&value.package_paths)?;
-    if !value.package_paths.is_empty() {
-        // A record whose identities name rows is read only by a reader of its table, which a proof binds.
-        if value.identity_proof.is_empty() {
-            return Err(Malformed);
-        }
+    if !value.package_paths.is_empty() && value.identity_proof.is_empty() {
+        return Err(Malformed);
+    }
+    if value.entry_exit_status_known {
+        let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
+        fields.insert(5, required_value(b"paths_", Value::List(paths)));
+        fields.extend([
+            required_value(b"stores", Value::Binary(value.stored_callable_evidence.clone())),
+            required_value(b"warn__", Value::Binary(warnings.to_vec())),
+            required_value(
+                b"xexit_",
+                crate::namespace_headers::encode_exit_status(value.invalid_exit_status),
+            ),
+            required_value(b"zproof", Value::Binary(value.identity_proof.clone())),
+        ]);
+        (version, key) = (8, ENTRY_GRAPH_NAMESPACE_SELECTOR);
+    } else if !value.package_paths.is_empty() {
         let paths = value.package_paths.iter().cloned().map(Value::Binary).collect();
         fields.insert(5, required_value(b"paths_", Value::List(paths)));
         fields.extend([
@@ -933,6 +957,8 @@ pub fn encode_graph_namespace_with_warnings(
 pub fn decode_graph_namespace_value(encoded: &[u8]) -> Result<GraphNamespaceValue, CodecFault> {
     let value = decode_owned_namespace_view(encoded)?;
     Ok(GraphNamespaceValue {
+        entry_exit_status_known: value.entry_exit_status_known,
+        invalid_exit_status: value.invalid_exit_status,
         module: value.module,
         interface: view_bytes(&value.interface),
         identity_proof: value.identity_proof,
@@ -957,6 +983,7 @@ pub fn decode_owned_namespace_view(encoded: &[u8]) -> Result<GraphNamespaceView,
 pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(8),
         graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
@@ -965,6 +992,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
     ];
     let rows = admit_rows_view(view, descriptions, MAX_CHECKER_ROW_BYTES, &mut budget).map_err(|_| Malformed)?;
     let width = match row_key(&rows, 0).as_slice() {
+        ENTRY_GRAPH_NAMESPACE_SELECTOR => 11,
         PATHS_GRAPH_NAMESPACE_SELECTOR => 10,
         STORED_GRAPH_NAMESPACE_SELECTOR => 9,
         GRAPH_NAMESPACE_SELECTOR => 8,
@@ -982,6 +1010,7 @@ pub fn published_namespace_body(view: &MappedView) -> Result<MappedView, CodecFa
 pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceView, CodecFault> {
     let mut budget = operation_budget(MAX_CHECKER_ROW_BYTES * 4).map_err(|_| Malformed)?;
     let descriptions = vec![
+        graph_namespace_description(8),
         graph_namespace_description(7),
         graph_namespace_description(6),
         graph_namespace_description(5),
@@ -994,7 +1023,8 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         return Err(Malformed);
     }
     let key = row_key(&rows, 0);
-    let has_paths = key == PATHS_GRAPH_NAMESPACE_SELECTOR;
+    let entry_exit_status_known = key == ENTRY_GRAPH_NAMESPACE_SELECTOR;
+    let has_paths = key == PATHS_GRAPH_NAMESPACE_SELECTOR || entry_exit_status_known;
     let has_storage = has_paths || key == STORED_GRAPH_NAMESPACE_SELECTOR;
     let has_warnings = has_storage || key == GRAPH_NAMESPACE_SELECTOR;
     let has_proof = has_warnings || key == PROOF_GRAPH_NAMESPACE_SELECTOR;
@@ -1007,7 +1037,8 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         + i64::from(has_proof)
         + i64::from(has_warnings)
         + i64::from(has_storage)
-        + i64::from(has_paths);
+        + i64::from(has_paths)
+        + i64::from(entry_exit_status_known);
     if row_field_count(&rows, 0) != width {
         return Err(Malformed);
     }
@@ -1025,7 +1056,9 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let mut proof = Vec::new();
     if has_proof {
         let proof_view = binary(&mut budget, b"zproof").map_err(|_| Malformed)?;
-        if view_len(&proof_view) == 0 || view_len(&proof_view) > record_length(MAX_PROOF_BYTES) {
+        if (!entry_exit_status_known && view_len(&proof_view) == 0)
+            || view_len(&proof_view) > record_length(MAX_PROOF_BYTES)
+        {
             return Err(Malformed);
         }
         proof = view_bytes(&proof_view);
@@ -1052,7 +1085,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     validate_package_roots(&roots)?;
     let package_paths = if has_paths {
         let paths = binary_values(&field(&mut budget, b"paths_").map_err(|_| Malformed)?)?;
-        if paths.is_empty() {
+        if paths.is_empty() && !entry_exit_status_known {
             return Err(Malformed);
         }
         validate_package_paths(&paths)?;
@@ -1073,7 +1106,19 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
         lowering_inputs.push(vec![identity.clone(), witness.clone()]);
         previous = identity;
     }
+    // A row identity is meaningful only under the proof that binds this namespace's path table.
+    if !package_paths.is_empty() && proof.is_empty() {
+        return Err(Malformed);
+    }
+    let invalid_exit_status = if entry_exit_status_known {
+        crate::namespace_headers::decode_exit_status(&field(&mut budget, b"xexit_").map_err(|_| Malformed)?)
+            .map_err(|_| Malformed)?
+    } else {
+        None
+    };
     Ok(GraphNamespaceView {
+        entry_exit_status_known,
+        invalid_exit_status,
         module,
         interface,
         identity_proof: proof,

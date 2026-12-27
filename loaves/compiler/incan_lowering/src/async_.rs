@@ -68,8 +68,16 @@ pub(crate) fn evaluator_name_for(module: &BodyIrModule, body: &Body, name: Strin
         }
         return format!("__incan_async_body_{name}");
     }
-    if is_named_program_entry(module, body, &name) && body.return_type == IncanType::Primitive(IncanPrimitiveType::Int)
-    {
+    let integer = match &body.return_type {
+        IncanType::Primitive(IncanPrimitiveType::Int) => true,
+        IncanType::Generic { base, args } => {
+            incan_lang::lang::types::collections::from_str(base)
+                == Some(incan_lang::lang::types::collections::CollectionTypeId::Result)
+                && matches!(args.as_slice(), [IncanType::Primitive(IncanPrimitiveType::Int), _])
+        }
+        _ => false,
+    };
+    if integer && is_named_program_entry(module, body, &name) {
         return format!("__incan_integer_{name}");
     }
     name
@@ -420,9 +428,13 @@ pub(crate) fn declare_async_entry(
         evaluator.output.clone(),
         span.clone(),
     );
+    let integer = crate::entry_frames::integer_output(evaluator.output, intrinsics);
     let mut path = "incan_native_runtime::run_future_entry";
     let mut arguments = vec![future.clone()];
-    if *evaluator.output != PlanType::Unit {
+    if integer {
+        arguments = vec![evaluator.output.clone(), future.clone()];
+        path = "incan_native_runtime::run_integer_future_entry";
+    } else if *evaluator.output != PlanType::Unit {
         let PlanType::Enum(owner, _) = evaluator.output else {
             return Err("unsupported Body IR async main output".into());
         };
@@ -444,7 +456,11 @@ pub(crate) fn declare_async_entry(
         path: path.into(),
         type_arguments: arguments,
         parameters: vec![future],
-        return_type: evaluator.output.clone(),
+        return_type: if integer {
+            PlanType::Unit
+        } else {
+            evaluator.output.clone()
+        },
         span: span.clone(),
     };
     Ok((

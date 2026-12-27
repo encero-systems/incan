@@ -1,0 +1,17 @@
+# behavior: an entry reports this error member with the same message and status alone or in a union (#4694)
+# expect-stdout:
+#   before failure
+# expect-stderr:
+#   Error: EnvironError(_kind=InvalidKey, key="", detail="environment variable key must not be empty or contain `=` or NUL")
+# expect-exit: 1
+
+"""Check the program entry's output and exit status."""
+
+from std.environ import EnvironError
+from std.runtime import CapabilityDenied
+
+
+async def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
+    """Report one deterministic error through the native entry."""
+    println("before failure")
+    return Err(EnvironError.invalid_key(""))

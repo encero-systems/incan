@@ -1,0 +1,14 @@
+# behavior: async main reports a successful unit Result whose error is a union (#4694)
+# expect-stdout:
+#   completed
+
+"""Check the program entry's output and exit status."""
+
+from std.environ import EnvironError
+from std.runtime import CapabilityDenied
+
+
+async def main() -> Result[None, Union[EnvironError, CapabilityDenied]]:
+    """Complete an async entry with the environment error union."""
+    println("completed")
+    return Ok(None)

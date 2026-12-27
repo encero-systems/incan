@@ -70,6 +70,8 @@ fn graph_fixture_body_view(
         .map(|item| (hex::encode(Sha256::digest(&item)), item.into()))
         .collect();
     let graph = internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: file.into(),
         interface: vec![1],
@@ -183,6 +185,8 @@ fn checked_graph_reads_only_the_selected_static_initializer() -> Result<(), Box<
     assert_eq!(declarations.static_declarations.len(), 2);
     let static_scopes = static_initializer_scope_range(&declarations, scopes.slots.len())?;
     let transport = internal_models::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+        entry_exit_status_known: true,
+        invalid_exit_status: None,
         package_paths: Vec::new(),
         module: file.into(),
         interface: vec![1],

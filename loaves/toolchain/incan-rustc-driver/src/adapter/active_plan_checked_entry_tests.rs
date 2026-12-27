@@ -2,7 +2,7 @@
 
 use super::{NativeBodySource, eager_fixture_plan, issue_fixture, prepare_frames};
 
-/// Declare the native executor and future wrapper with either variant of the checked async main.
+/// Validate and declare the native executor and future wrapper for unit and reportable Result entries.
 #[test]
 fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(), Box<dyn std::error::Error>> {
     for (source, executor) in [
@@ -14,12 +14,31 @@ fn async_entry_declares_its_executor_and_constructor_without_mir() -> Result<(),
             "async def main() -> Result[None, str]:\n    return Ok(None)\n",
             "incan_native_runtime::run_result_future_entry",
         ),
+        (
+            "async def main() -> Result[None, FrozenStr]:\n    return Ok(None)\n",
+            "incan_native_runtime::run_result_future_entry",
+        ),
+        (
+            "async def main() -> Result[None, FrozenList[int]]:\n    return Ok(None)\n",
+            "incan_native_runtime::run_result_future_entry",
+        ),
+        (
+            "async def main() -> Result[None, Union[FrozenStr, FrozenBytes]]:\n    return Ok(None)\n",
+            "incan_native_runtime::run_result_future_entry",
+        ),
+        (
+            "async def main() -> Result[None, Type[int]]:\n    return Ok(None)\n",
+            "incan_native_runtime::run_result_future_entry",
+        ),
     ] {
         let directory = tempfile::tempdir()?;
         let directory = directory.path();
         issue_fixture(directory, source)?;
         let (tables, headers, checked) = prepare_frames(directory, "program", &[])?;
         let eager = eager_fixture_plan(directory, source, "program", &[])?;
+        let indexes = crate::native_declarations::DeclarationIndexes::new(&eager.functions, &eager.externals);
+        let declarations = crate::native_declarations::DeclarationInputs::from_plan(&eager, &indexes);
+        crate::validation::validate(&declarations, &eager.functions, false)?;
         assert_eq!(tables.programs, eager.programs);
         assert_eq!(tables.externals, eager.externals);
         assert!(headers.iter().map(|frame| frame.name.as_str()).eq([

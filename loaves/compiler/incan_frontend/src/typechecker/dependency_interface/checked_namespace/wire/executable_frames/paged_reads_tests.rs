@@ -17,6 +17,8 @@ fn a_paged_directory_reads_its_items_through_its_pages() -> Result<(), Box<dyn s
     let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None)?;
     let record =
         internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],

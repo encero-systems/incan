@@ -26,6 +26,13 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let largest_item = |count: usize| -> Result<(super::EncodedPlanRoster, usize), Box<dyn std::error::Error>> {
         let mut module = repeated(count, 1)?;
+        let entry = module.bodies.last_mut().ok_or("missing entry")?;
+        entry.name = "main".into();
+        entry
+            .canonical
+            .as_mut()
+            .ok_or("missing entry identity")?
+            .declaration_name = "main".into();
         let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
         let encoded = encode_namespace_plan_roster(SOURCE, &mut module, &scopes, &[], None)?;
         let declarations = encoded.items.len().min(count + 1);
@@ -50,6 +57,8 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     let items = counted(encoded.supplier(), Arc::clone(&demands));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],
@@ -72,13 +81,21 @@ fn a_roster_of_twenty_thousand_functions_is_stored_as_items() -> Result<(), Box<
     // One demand for the scope directory's pages, one for the item lists' pages, one for the items.
     assert_eq!(demands.load(Ordering::Relaxed), 3);
 
-    let last = whole.bodies[count - 1]
-        .canonical
-        .clone()
-        .ok_or("missing last identity")?;
+    let last = whole.bodies[count].canonical.clone().ok_or("missing last identity")?;
     let mut positioned = roster.positioned()?.ok_or("missing positioned declarations")?;
     // The read declaration is released before the placement finishes, as a receiver check releases it.
-    assert!(positioned.read(NamespaceReceiverDemand::Method(&last))?.is_some());
+    let incan_semantics_core::SymbolOrigin::Module(module_path) = &last.origin else {
+        return Err("entry has no source module".into());
+    };
+    let demand = NamespaceReceiverDemand::ProgramEntry {
+        module_path,
+        declaration: last.declaration_span,
+    };
+    {
+        let first = positioned.read(demand)?.ok_or("entry was not found")?;
+        let again = positioned.read(demand)?.ok_or("entry was not retained")?;
+        assert!(Arc::ptr_eq(&first, &again));
+    }
     assert_eq!(demands.load(Ordering::Relaxed), 4);
     let finished = roster.finish_positioned(positioned, plan_only, none)?;
     assert_eq!(finished, whole);
@@ -139,6 +156,8 @@ fn a_roster_names_a_moved_library_callable_by_its_path() -> Result<(), Box<dyn s
     let resolver = PackagePathResolver::new(move |_| Ok(declared(400)));
     let view = internal_models_native::checker_records::decode_owned_namespace_view(
         &internal_models_native::checker_records::encode_graph_namespace_value(&internal_models::GraphNamespaceValue {
+            entry_exit_status_known: true,
+            invalid_exit_status: None,
             package_paths: Vec::new(),
             module: SOURCE.into(),
             interface: vec![1],

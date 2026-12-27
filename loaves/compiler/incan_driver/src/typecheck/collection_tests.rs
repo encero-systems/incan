@@ -101,6 +101,57 @@ fn an_import_cycle_is_collected_once() -> TestResult {
     Ok(())
 }
 
+/// Only selected program entries are subject to the native entry ABI; imported `main` functions remain ordinary.
+#[test]
+fn selected_entry_signatures_match_the_native_abi() -> TestResult {
+    for (signature, body) in [
+        ("def main() -> str", "return \"text\""),
+        ("def main() -> bool", "return True"),
+        ("def main() -> Result[str, str]", "return Ok(\"text\")"),
+        ("async def main() -> bool", "return True"),
+        ("def main(value: int) -> None", "pass"),
+        ("def main[T]() -> None", "pass"),
+    ] {
+        let source = format!("{signature}:\n    {body}\n");
+        let (errors, _) = check(&[("main.incn", &source)])?;
+        assert_eq!(errors.len(), 1, "{signature}: {errors:?}");
+        assert!(
+            errors[0].contains("return None, int, Result[None, E] or Result[int, E]"),
+            "{errors:?}"
+        );
+    }
+    for (signature, body) in [
+        ("def main() -> int", "return 3"),
+        ("def main() -> Result[int, str]", "return Ok(3)"),
+        ("async def main() -> int", "return 3"),
+        ("async def main() -> Result[int, str]", "return Ok(3)"),
+    ] {
+        let source = format!("{signature}:\n    {body}\n");
+        let (errors, _) = check(&[("main.incn", &source)])?;
+        assert!(errors.is_empty(), "{signature}: {errors:?}");
+    }
+    for (signature, body) in [
+        ("def main() -> int", "return 4294967296"),
+        ("async def main() -> Result[int, str]", "return Ok(-2147483649)"),
+    ] {
+        let source = format!("{signature}:\n    {body}\n");
+        let (errors, _) = check(&[("main.incn", &source)])?;
+        assert!(errors.iter().any(|error| error.contains("32-bit")), "{errors:?}");
+    }
+    let (errors, _) = check(&[
+        (
+            "main.incn",
+            "from helper import main as text\n\ndef main() -> None:\n    println(text())\n",
+        ),
+        (
+            "helper.incn",
+            "pub def main() -> str:\n    return \"ordinary function\"\n",
+        ),
+    ])?;
+    assert!(errors.is_empty(), "{errors:?}");
+    Ok(())
+}
+
 /// A module with an error is collected once for all its readers, and only its own error is reported.
 #[test]
 fn a_module_with_an_error_is_collected_once() -> TestResult {

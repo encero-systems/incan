@@ -1,0 +1,11 @@
+# behavior: a unit Result entry admits the erased SDK marker's Debug form (#4694)
+# expect-stdout:
+#   completed
+
+"""Check a type token error at the program entry."""
+
+
+def main() -> Result[None, Type[int]]:
+    """Complete an entry whose error is an erased type token."""
+    println("completed")
+    return Ok(None)

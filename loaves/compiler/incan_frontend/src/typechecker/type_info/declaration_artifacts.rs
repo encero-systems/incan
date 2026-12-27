@@ -80,6 +80,10 @@ impl AdoptedDefaults {
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]
 pub struct DeclarationArtifacts {
+    /// Invalid literal status of the module-level main, captured once from settled constructor identities.
+    /// It remains legal as an ordinary callable; only a selected process entry consumes this refusal.
+    pub invalid_exit_status: Option<i64>,
+
     /// Declaration-owned callable result proofs, keyed by the exact source function header.
     pub(crate) callable_result_dependencies:
         HashMap<crate::ast::Span, incan_semantics_core::body_ir::CallableResultDependency>,

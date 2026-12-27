@@ -35,6 +35,7 @@ mod loaf_interfaces;
 mod namespace_restore;
 #[cfg(test)]
 mod namespace_restore_tests;
+mod program_entries;
 pub(crate) mod receiver_inheritance;
 use receiver_inheritance::SourceReceivers;
 
@@ -110,6 +111,7 @@ pub(crate) fn typecheck_modules(
     // A stored value names package declarations by path, resolved against these Loaves, before any namespace is read.
     let package_paths = graph_body_records.bind_loaves(loaves);
     let mut context = CheckContext {
+        program_entries: program_entries::selected_sources(unit),
         package_paths,
         modules,
         unit,
@@ -197,6 +199,15 @@ pub(crate) fn typecheck_modules(
         if let Some(admitted) = namespace
             && restored[idx]
         {
+            if context.program_entries.contains(module.file_path.as_path()) {
+                let errors =
+                    program_entries::retained_signature_errors(module, &admitted).map_err(typecheck_failure)?;
+                products.diagnostics.extend(
+                    errors
+                        .into_iter()
+                        .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+                );
+            }
             let publication_info = if package.is_some() {
                 admitted
                     .interface()
@@ -213,6 +224,20 @@ pub(crate) fn typecheck_modules(
             products.reuse_retained(idx, module, entry);
         } else {
             context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
+        }
+        if !restored[idx] && context.program_entries.contains(module.file_path.as_path()) {
+            products.diagnostics.extend(
+                program_entries::signature_errors(module, &products.type_infos[idx])
+                    .into_iter()
+                    .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+            );
+        }
+        if context.program_entries.contains(module.file_path.as_path()) {
+            products.diagnostics.extend(
+                program_entries::linked_signature_errors(module, unit, loaves)
+                    .into_iter()
+                    .map(|error| CliDiagnostic::in_module(module, error, diagnostics::DiagnosticPhase::Typecheck)),
+            );
         }
         let retired = release_checked_interfaces(
             &interfaces_to_release[idx],
@@ -332,6 +357,8 @@ fn restored_components(namespace_records: &[Option<NamespaceAdmission>], cycle_p
 
 /// The inputs one typecheck pass reads, and the checkers it configures from them.
 struct CheckContext<'a> {
+    /// Borrowed source paths that selected this request's process entries during collection.
+    program_entries: std::collections::HashSet<&'a Path>,
     modules: &'a [ParsedModule],
     unit: &'a UnitDescription,
     loaves: &'a Arc<LoafIndex>,

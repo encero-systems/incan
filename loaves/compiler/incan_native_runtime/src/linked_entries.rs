@@ -2,8 +2,8 @@
 //!
 //! A program whose entry module is a module of its project's library calls the library's compiled `main` and hands its
 //! value to the process report. An entry the program compiles itself gets a planned wrapper for its kind instead; this
-//! trait gives a linked entry the same outcomes: an integer result is ignored as an integer `main`'s wrapper ignores
-//! it, a unit `Result` reports its error, and an async entry runs under the executor its compiled wrapper uses.
+//! trait gives a linked entry the same outcomes: an integer result selects the host exit status after normal cleanup, a
+//! unit `Result` reports its error, and an async entry runs under the executor its compiled wrapper uses.
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -17,25 +17,57 @@ pub trait LinkedEntry {
     /// The result the process entry reports.
     type Report: Termination;
 
-    /// Finish the entry and produce its report.
+    /// Complete the already evaluated entry under its checked result contract and produce its report.
     fn finish(self) -> Self::Report;
 }
 
 impl LinkedEntry for () {
     type Report = ();
 
+    /// Complete the already evaluated entry under its checked result contract.
     fn finish(self) {}
 }
 
 impl LinkedEntry for i64 {
     type Report = ();
 
-    fn finish(self) {}
+    /// Select the integer status only after its compiled evaluator has returned.
+    fn finish(self) {
+        crate::finish_integer_entry(self);
+    }
+}
+
+impl<E: Debug> LinkedEntry for Result<i64, E> {
+    type Report = ();
+
+    /// Consume the result and its owners at the same status boundary as a compiled entry.
+    fn finish(self) {
+        crate::finish_integer_entry(self);
+    }
+}
+
+impl LinkedEntry for Pin<Box<dyn Future<Output = i64> + Send>> {
+    type Report = ();
+
+    /// Drive the entry before selecting its integer status.
+    fn finish(self) {
+        crate::run_integer_future_entry(self);
+    }
+}
+
+impl<E: Debug + 'static> LinkedEntry for Pin<Box<dyn Future<Output = Result<i64, E>> + Send>> {
+    type Report = ();
+
+    /// Drive the fallible entry before consuming its result and selecting the status.
+    fn finish(self) {
+        crate::run_integer_future_entry(self);
+    }
 }
 
 impl<E: Debug> LinkedEntry for Result<(), E> {
     type Report = Self;
 
+    /// Complete the already evaluated entry under its checked result contract.
     fn finish(self) -> Self {
         self
     }
@@ -44,6 +76,7 @@ impl<E: Debug> LinkedEntry for Result<(), E> {
 impl LinkedEntry for Pin<Box<dyn Future<Output = ()> + Send>> {
     type Report = ();
 
+    /// Complete the already evaluated entry under its checked result contract.
     fn finish(self) {
         run_future_entry(self);
     }
@@ -52,6 +85,7 @@ impl LinkedEntry for Pin<Box<dyn Future<Output = ()> + Send>> {
 impl<E: Debug + 'static> LinkedEntry for Pin<Box<dyn Future<Output = Result<(), E>> + Send>> {
     type Report = Result<(), E>;
 
+    /// Complete the already evaluated entry under its checked result contract.
     fn finish(self) -> Result<(), E> {
         run_result_future_entry(self)
     }
@@ -69,11 +103,18 @@ mod tests {
 
     use super::finish_linked_entry;
 
-    /// A unit, integer or unit-`Result` entry reports its own value; an async entry's future runs to its result.
+    /// Integer values retain host status bits and refuse overflow; unit Results and futures preserve their reports.
     #[test]
     fn a_linked_entry_finishes_by_its_result_kind() {
         finish_linked_entry(());
-        finish_linked_entry(7_i64);
+        use crate::IntegerEntryValue;
+        for (value, status) in [(0, 0), (3, 3), (256, 256), (-1, -1), (4294967295, -1)] {
+            assert_eq!(value.status(), status);
+            assert_eq!(Ok::<i64, String>(value).status(), status);
+        }
+        assert_eq!(Err::<i64, _>("failed").status(), 1);
+        assert!(std::panic::catch_unwind(|| 4294967296_i64.status()).is_err());
+        assert!(std::panic::catch_unwind(|| (-2147483649_i64).status()).is_err());
         assert_eq!(
             finish_linked_entry(Err::<(), _>(String::from("bad"))),
             Err(String::from("bad"))

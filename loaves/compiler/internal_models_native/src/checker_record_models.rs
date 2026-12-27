@@ -196,9 +196,13 @@ crate::incan_debug::incan_debug!(SettledCallRead { reader, target, digest });
 /// One graph-selected editable namespace with its interface, Body IR and authenticated lowering witnesses.
 ///
 /// Defaults: `lowering_inputs`, `package_roots` and `call_reads` empty, `call_reads_known` true, `identity_proof`
-/// empty.
+/// empty; `entry_exit_status_known` false and `invalid_exit_status` None.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GraphNamespaceValue {
+    /// Whether this producer checked the entry's literal status under resolved constructor identities.
+    pub entry_exit_status_known: bool,
+    /// Invalid literal status of the module-level main; ordinary callable uses remain legal.
+    pub invalid_exit_status: Option<i64>,
     pub module: String,
     pub interface: Vec<u8>,
     pub body_ir: Vec<u8>,
@@ -214,6 +218,8 @@ pub struct GraphNamespaceValue {
     pub package_paths: Vec<Vec<u8>>,
 }
 crate::incan_debug::incan_debug!(GraphNamespaceValue {
+    entry_exit_status_known,
+    invalid_exit_status,
     module,
     interface,
     body_ir,
@@ -228,6 +234,10 @@ crate::incan_debug::incan_debug!(GraphNamespaceValue {
 
 /// A checked namespace whose large interface and executable payloads retain the admitted envelope.
 pub struct GraphNamespaceView {
+    /// Whether this producer checked the entry's literal status under resolved constructor identities.
+    pub entry_exit_status_known: bool,
+    /// Invalid literal status of the module-level main; ordinary callable uses remain legal.
+    pub invalid_exit_status: Option<i64>,
     pub module: String,
     pub interface: MappedView,
     pub body_ir: MappedView,

@@ -42,6 +42,7 @@ impl TypeCheckInfo {
     /// and overlapping call targets. Dependency refusals can still point at an exact checked source reference.
     pub fn release_body_ir_facts(&mut self) {
         let facts = std::mem::take(self);
+        self.declarations.invalid_exit_status = facts.declarations.invalid_exit_status;
         self.protocols.explicit_input_flow = facts.protocols.explicit_input_flow;
         self.protocols.call_input_overlaps = facts.protocols.call_input_overlaps;
         self.references.resolved_identities = facts.references.resolved_identities;

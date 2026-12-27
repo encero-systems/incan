@@ -107,6 +107,22 @@ impl PositionedDeclarations {
         demand: NamespaceReceiverDemand<'_>,
     ) -> Result<Option<(DeclarationPosition, Option<CanonicalSymbolId>)>, String> {
         match demand {
+            NamespaceReceiverDemand::ProgramEntry {
+                module_path,
+                declaration,
+            } => {
+                // This is a lookup key, never a new declaration authority. `read` verifies the returned row's
+                // checker-owned identity against the exact admitted module and authored declaration.
+                let expected = CanonicalSymbolId::module_declaration(
+                    module_path.to_vec(),
+                    incan_lang::lang::conventions::ENTRYPOINT_NAME,
+                    incan_semantics_core::SemanticSourceTargetKind::Function,
+                    declaration,
+                );
+                Ok(typed
+                    .find(Lookup::Bodies, &encode_checked_declaration_bytes(&expected))?
+                    .map(|(position, _)| (DeclarationPosition::Body(position), Some(expected))))
+            }
             NamespaceReceiverDemand::Extension { clause, declaration }
                 if declaration.start <= clause.start && clause.end <= declaration.end =>
             {

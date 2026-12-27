@@ -139,6 +139,7 @@ pub fn checked_program_entry(
     let identity =
         crate::library_manifest::CanonicalIdentityExport::from_canonical(package, entry.identity.canonical.as_ref()?)?;
     let (export, signature) = checked_source_function(std::slice::from_ref(&entry), checker, span)?;
+    let invalid_exit_status = checker.type_info().declarations.invalid_exit_status;
     let declaration = api_function(
         function,
         span,
@@ -162,6 +163,7 @@ pub fn checked_program_entry(
             module_path,
             identity,
             function,
+            invalid_exit_status,
         }),
         _ => None,
     }
