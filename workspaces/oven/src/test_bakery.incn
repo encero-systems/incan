@@ -673,7 +673,8 @@ def retain_removed_selection(store: Path, project: Path, identity: str) -> Resul
 pub def test_selections_publish_their_owner_and_standalone_indexes_stay_bounded() -> Result[None, str]:
     """
     A selection written with its project owner is retired once that directory is gone, though its view holds no capture
-    history. Writing a standalone index removes the indexes beyond the Bakery's bound in the same request.
+    history. A retired capture cannot establish that an unknown owner is gone. Writing a standalone index removes the
+    indexes beyond the Bakery's bound in the same request.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -690,6 +691,12 @@ pub def test_selections_publish_their_owner_and_standalone_indexes_stay_bounded(
     assert view not in missing_project_views(store_result(snapshot(store))?)?, "a live owner's selection was retired"
     remove_dir_all(project.0).map_err((error) => str(error))?
     assert view in missing_project_views(store_result(snapshot(store))?)?, "the removed owner's selection was kept"
+    unknown = "project-" + digest_of("0f")
+    mut selected = begin(store_result(snapshot(store, unknown))?)
+    selected = put(selected, SELECTION_KEY, encode_selection(unknown, f"program:{identity}:{unknown}")?)
+    selected = put(selected, "incan.engine.capture-head\tfixture", identity.encode())
+    _ = store_result(commit(selected))?
+    assert unknown not in missing_project_views(store_result(snapshot(store))?)?, "an unknown owner was retired"
     for position in range(STANDALONE_CACHE_LIMIT + 2):
         key = STANDALONE_PROGRAM_PREFIX + digest_of(f"{position + 100}")
         match index_program(store, Some(key), unit, None, false)?:

@@ -10,6 +10,7 @@ from rust::std::time import Duration, SystemTime
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import make_directory, read_bytes, write
+from source_graph_records import encode_imports
 from observation import (
     FileMetadata, FilesystemTime, Observation, ObservationClock, PassReads, file_metadata, load_ledger,
     observed_metadata, source_reading,
@@ -136,10 +137,11 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     verify_upgraded_source_membership(scratch.path().joinpath("suffixes"))?
     mut foreign = load_ledger(named, ".rs")
     assert len(foreign.sources(root, true)?) == 0 and foreign.listed == 1
-    io_result(named.write_bytes(encoded[:12]))?
-    mut damaged = load_ledger(named)
-    assert damaged.digest(source)? == digest and damaged.hashed == 1
-    damaged.save()?
+    for unreadable in [encoded[:12], encode_imports("other record", [])?]:
+        io_result(named.write_bytes(unreadable))?
+        mut damaged = load_ledger(named)
+        assert damaged.digest(source)? == digest and damaged.hashed == 1
+        damaged.save()?
     write(source, "def value() -> int:\n    return 15\n")?
     mut edited = load_ledger(named)
     assert edited.digest(source)? != digest and edited.hashed == 1

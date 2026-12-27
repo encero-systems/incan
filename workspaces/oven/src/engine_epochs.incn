@@ -529,21 +529,29 @@ def stage_epoch(mut captured: BorrowedMut[CapturedRequest]) -> Result[None, str]
 
 
 def previous_epoch(view: Snapshot, head: str) -> Result[tuple[str, str, Option[BuildEpoch]], str]:
-    """Read the selected revision and semantic identity; a revision-only head is upgraded once after capture."""
+    """Reuse a current capture only; a retired head or epoch restarts capture without retaining its old identity."""
     match record_bytes(view, head)?:
         None => return Ok(("", "", None))
         Some(data) =>
-            revision, identity = read_head(data)?
+            revision, identity = match read_head(data)?:
+                Some(current) => current
+                None => return Ok(("", "", None))
             match record_bytes(view, epoch_key(revision))?:
                 None => return Err("capture head names a missing epoch record")
-                Some(encoded) => return Ok((revision, identity, Some(read_epoch(encoded)?)))
+                Some(encoded) =>
+                    match read_epoch(encoded)?:
+                        Some(epoch) => return Ok((revision, identity, Some(epoch)))
+                        None => return Ok(("", "", None))
 
 
 pub def load_epoch(store: Path, revision: str, view: str) -> Result[BuildEpoch, str]:
-    """Activate one exact persisted capture revision for a producer; callers drop it when that activation ends."""
+    """Activate a mandatory current capture after preparation has replaced any obsolete selected epoch."""
     match record_bytes(store_result(snapshot(store, view))?, epoch_key(revision))?:
         None => return Err("captured epoch record is missing")
-        Some(data) => return read_epoch(data)
+        Some(data) =>
+            match read_epoch(data)?:
+                Some(epoch) => return Ok(epoch)
+                None => return Err("captured epoch record is missing")
 
 
 def record_bytes(view: Snapshot, key: str) -> Result[Option[bytes], str]:

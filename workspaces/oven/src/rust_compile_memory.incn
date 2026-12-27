@@ -17,6 +17,7 @@ from pub::incan_platform.probes import TreeUsage, process_tree_usage
 from engine_resources import USAGE_SAMPLE_MS
 from native_jobs import WorkerJobs
 from files import make_directory
+from build_state import read_build_state
 from codegen import rust_arguments
 from request_environment import get_or
 from home_paths import written_home
@@ -97,15 +98,12 @@ pub model UnitMemoryStore:
         ])
 
     pub def read(self, facet: LocalFacet) -> Result[Option[CompileMemory], str]:
-        """Read exactly one typed row; absent or differently scoped measurements are misses, malformed rows fail."""
+        """Reuse a decoded, valid peak for this context; unreadable forms use the conservative default."""
         path = self.path(facet)
-        data = match path.read_bytes():
-            Ok(found) => found
-            Err(error) =>
-                if error.kind == "not_found" and not path.is_symlink():
-                    return Ok(None)
-                return Err(f"cannot read compile memory {path.0}: {error.message()}")
-        cells = store_result(memory_row().decode(path.name(), data))?
+        restored = read_build_state(path, (data) => store_result(memory_row().decode(path.name(), data)))?
+        cells = match restored:
+            Some(found) => found
+            None => return Ok(None)
         context = text(cells[0])?
         peak = number(cells[1])?
         elapsed = number(cells[2])?

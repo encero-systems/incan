@@ -48,6 +48,7 @@ from jec import begin, record
 from trace_adapter import reason, relay as relay_observations
 from error_text import encoding_result
 from files import read_bytes
+from build_state import decoded_build_state
 from native_source_admissions import NativeSourceAdmission
 
 # How old a file's last change must be before its metadata can vouch for its bytes.
@@ -1212,9 +1213,9 @@ pub def load_ledger(location: Path, extension: str = INCAN_SOURCE_MEMBERSHIP, ra
     if not location.is_file():
         return empty
     mut loaded = empty.clone()
-    match loaded.read():
-        Ok(_) => return loaded
-        Err(_) => return empty
+    if decoded_build_state(loaded.read()).is_some():
+        return loaded
+    return empty
 
 
 pub def trace_boundary(boundary: str) -> None:

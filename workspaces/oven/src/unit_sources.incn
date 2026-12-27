@@ -19,7 +19,8 @@ from std.hash import sha256
 from std.json import JsonValue
 from compiler_worker import captured_resident
 from driver_command import driver_command
-from files import make_directory, parse_json, read_json
+from files import make_directory, parse_json
+from build_state import decoded_build_state
 from json_fields import required_items, required_text
 from loaf_local_graph import unique
 from pub::incan_platform.native_source_evidence import fingerprint as source_fingerprint
@@ -33,7 +34,6 @@ from unit import UnitDescription, manifest_candidates
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 
-const GRAPH_SCHEMA: str = "incan.oven.source-graph/2"
 const SOURCE_PROGRAM: str = "source-program"
 # The scopes one record keeps: a unit is asked for under its description before and after preparation.
 const RECORDED_SCOPES: int = 4
@@ -221,20 +221,12 @@ def recorded_graph(location: Path, scope: str, mut project: Ledger) -> Result[Op
 
 
 def recorded_entries(location: Path, include_imports: bool = true) -> list[JsonValue]:
-    """The graphs a record holds, newest first; a missing, malformed or older record holds none."""
+    """The graphs a current record holds, newest first; an absent or unreadable form holds none."""
     if location.is_file():
         match location.read_bytes():
-            Ok(encoded) => return decode_scopes(encoded, include_imports).unwrap_or([])
+            Ok(encoded) => return decoded_build_state(decode_scopes(encoded, include_imports)).unwrap_or([])
             Err(_) => return []
-    legacy = location.parent().joinpath(location.stem() + ".json")
-    if not legacy.is_file():
-        return []
-    match read_json(legacy):
-        Err(_) => return []
-        Ok(document) =>
-            if required_text(document, "schema").unwrap_or("") != GRAPH_SCHEMA:
-                return []
-            return required_items(document, "graphs").unwrap_or([])
+    return []
 
 
 def current_graph(entry: JsonValue, mut project: Ledger) -> Result[Option[SourceGraph], str]:

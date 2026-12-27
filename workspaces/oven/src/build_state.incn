@@ -1,0 +1,43 @@
+"""Admit disposable project memo records without making their stored form a toolchain requirement."""
+
+from std.fs import Path
+from pub::incan_platform.trace import Operation
+from jec import begin, record
+
+
+pub def read_build_state[T](
+    path: Path, decode: Callable[(bytes) -> Result[T, str]],
+) -> Result[Option[T], str]:
+    """
+    Read one optional memo once; a form the decoder cannot read supplies no reusable state.
+
+    Decoder errors describe only unreadable representation. Checks on decoded content, such as a selected
+    artifact's digest, retain their refusal after admission. A decoder that also checks content returns those
+    refusals in its decoded report rather than its error channel. This route never removes files, reads older
+    layouts or changes general Crumb and database admission; a producer replaces its memo after missing work.
+    Filesystem failures other than a missing regular filename remain errors.
+    """
+    clock = begin()
+    match path.read_bytes():
+        Ok(data) =>
+            if clock is not None:
+                record(Operation.FileRead, path.0, clock, len(data))
+            return Ok(decoded_build_state(decode(data)))
+        Err(error) =>
+            if clock is not None:
+                record(Operation.FileRead, path.0, clock)
+            if error.kind == "not_found" and not path.is_symlink():
+                return Ok(None)
+            return Err(f"cannot read build state {path.0}: {error.message()}")
+
+
+pub def decoded_build_state[T](decoded: Result[T, str]) -> Option[T]:
+    """
+    Admit the current representation or request its producer again, without trying a previous stored layout.
+
+    This is only the disposable memo boundary. Decoded content must still pass its owning validation before reuse.
+    Callers that already own the bytes or stage a ledger use this same rule without another file read.
+    """
+    match decoded:
+        Ok(value) => return Some(value)
+        Err(_) => return None
