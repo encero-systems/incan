@@ -35,19 +35,30 @@ pub struct ProductInputs<'a> {
 }
 
 impl<'a> ProductInputs<'a> {
-    /// Assemble a records key from a checked meaning and an independently placed frame.
+    /// Assemble a records key from checked meaning and the existing witness's node count, independently of newly
+    /// placed geometry. A restored declaration can carry less body data than that witness, so its count stays fixed.
+    #[allow(clippy::too_many_arguments)]
     fn recorded(
         meaning: &str,
         name: &str,
         span: SourceSpan,
         positions: Cow<'a, [(i64, i64)]>,
+        nodes: usize,
         overflow_checks: bool,
         witness: &str,
         generation: &str,
     ) -> Self {
-        let mut key = record_scalar_inputs(meaning, name, &span, overflow_checks, witness, positions.len());
+        let mut key = record_scalar_inputs(meaning, name, &span, overflow_checks, witness, nodes);
         key.push(generation.to_owned());
         Self { key, span, positions }
+    }
+
+    /// Place the authenticated producer's coordinates only after the existing key inputs have been fixed.
+    fn placed(mut self, span: Option<SourceSpan>) -> Self {
+        if let Some(span) = span {
+            self.span = span;
+        }
+        self
     }
 }
 
@@ -173,6 +184,48 @@ pub fn ordinary_product_inputs<'a>(
     unchecked: Option<&str>,
     recorded: &'a RecordedLayouts,
 ) -> Result<Option<ProductInputs<'a>>, String> {
+    ordinary_product_inputs_with_published_source(
+        context,
+        body,
+        source,
+        file,
+        overflow_checks,
+        products,
+        admitted,
+        records,
+        generation,
+        unchecked,
+        recorded,
+        None,
+    )
+}
+
+/// The producer index used by a frozen generic, independently of the canonical file in its existing product key.
+#[derive(Clone, Copy)]
+pub(crate) struct PublishedProductSource<'a> {
+    /// Authenticated producer coordinates, borrowed until an eligible product needs placement.
+    pub source: &'a incan_semantics_core::executable_representation::PublishedSource,
+    /// The canonical producer library whose registry supplies the native filename.
+    pub library: &'a str,
+}
+
+/// Bind published geometry while preparing the product, so the cold path never builds a discarded position map.
+/// The key retains the canonical file and the recorded witness's node count; only placement uses producer geometry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ordinary_product_inputs_with_published_source<'a>(
+    context: &BodyIrModule,
+    body: &Body,
+    source: &str,
+    file: &str,
+    overflow_checks: bool,
+    products: Option<&str>,
+    admitted: &BTreeMap<CompilerNodeId, String>,
+    records: bool,
+    generation: Option<&str>,
+    unchecked: Option<&str>,
+    recorded: &'a RecordedLayouts,
+    published: Option<PublishedProductSource<'_>>,
+) -> Result<Option<ProductInputs<'a>>, String> {
     if products.is_none() {
         return Ok(None);
     }
@@ -192,15 +245,21 @@ pub fn ordinary_product_inputs<'a>(
         };
         if let Some(frame) = positioned_frame(recorded, body)? {
             let meaning = recorded_meaning(frame, body)?;
-            return Ok(Some(ProductInputs::recorded(
-                &meaning,
-                &name,
-                source_span(file, frame.line, frame.column),
-                Cow::Borrowed(&frame.positions),
-                overflow_checks,
-                witness,
-                profile,
-            )));
+            let span = source_span(file, frame.line, frame.column);
+            let (placed, positions) = product_position_map(body, source, file, &span, Some(frame), published);
+            return Ok(Some(
+                ProductInputs::recorded(
+                    &meaning,
+                    &name,
+                    span,
+                    positions,
+                    frame.positions.len(),
+                    overflow_checks,
+                    witness,
+                    profile,
+                )
+                .placed(placed),
+            ));
         }
         if recorded.is_deferred(body)? {
             return Ok(None);
@@ -209,16 +268,21 @@ pub fn ordinary_product_inputs<'a>(
             return Ok(None);
         };
         let span = location(&body.span, source, file);
-        let positions = body_position_map(body, source, file, &span);
-        return Ok(Some(ProductInputs::recorded(
-            &meaning,
-            &name,
-            span,
-            Cow::Owned(positions),
-            overflow_checks,
-            witness,
-            profile,
-        )));
+        let (placed, positions) = product_position_map(body, source, file, &span, None, published);
+        let nodes = positions.len();
+        return Ok(Some(
+            ProductInputs::recorded(
+                &meaning,
+                &name,
+                span,
+                positions,
+                nodes,
+                overflow_checks,
+                witness,
+                profile,
+            )
+            .placed(placed),
+        ));
     }
     if recorded.is_deferred(body)? {
         return Ok(None);
@@ -229,11 +293,36 @@ pub fn ordinary_product_inputs<'a>(
     };
     let span = location(&body.span, source, file);
     let exact = format!("sha256:{}", hex::encode(Sha256::digest(&encoded)));
-    Ok(Some(ProductInputs {
-        key: scalar_inputs(&exact, &name, &span, overflow_checks, witness),
-        span,
-        positions: Cow::Borrowed(&[]),
-    }))
+    let key = scalar_inputs(&exact, &name, &span, overflow_checks, witness);
+    let (placed, positions) = match published {
+        Some(_) => product_position_map(body, source, file, &span, None, published),
+        None => (None, Cow::Borrowed(&[][..])),
+    };
+    Ok(Some(ProductInputs { key, span, positions }.placed(placed)))
+}
+
+/// Build a fresh position map once from the selected producer index, or borrow the existing authored witness.
+/// A cold authored body indexes its own text; a published body never reads that text or creates a throwaway map.
+fn product_position_map<'a>(
+    body: &Body,
+    source: &str,
+    file: &str,
+    owner: &SourceSpan,
+    frame: Option<&'a PlanFrameWitness>,
+    published: Option<PublishedProductSource<'_>>,
+) -> (Option<SourceSpan>, Cow<'a, [(i64, i64)]>) {
+    if let Some(published) = published {
+        let file = published.source.native_file(published.library);
+        let starts = &published.source.index.starts;
+        let span = indexed_location(starts, &body.span, &file);
+        let positions = indexed_body_positions(body, starts, &file, &span);
+        return (Some(span), Cow::Owned(positions));
+    }
+    let positions = match frame {
+        Some(frame) => Cow::Borrowed(frame.positions.as_slice()),
+        None => Cow::Owned(body_position_map(body, source, file, owner)),
+    };
+    (None, positions)
 }
 
 /// Select the admitted checked position and meaning, which must describe this exact source frame.

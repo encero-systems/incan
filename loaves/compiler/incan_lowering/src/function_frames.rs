@@ -403,7 +403,8 @@ impl FrameDeclaration {
 }
 
 /// Determine an ordinary or instantiated frame's ABI from the checked callable facts and shared layouts.
-/// A generator producer's executable return slot is unit, independently of the declared generator type.
+/// A generator producer's executable return slot is unit, independently of the declared generator type. Frozen
+/// declarations bind their producer's admitted file index here; the consumer's text never supplies their coordinates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_frame_declaration(
     module: &BodyIrModule,
@@ -417,6 +418,19 @@ pub(crate) fn prepare_frame_declaration(
     role: DecoratorFrame,
     generator: bool,
 ) -> Result<FrameDeclaration, crate::method_refusals::FrameRefusal> {
+    // A frozen declaration's offsets belong to its producer, including when a consumer closes its type parameters.
+    // Lifted frames inherit this same file and shared index from the builder.
+    let published = body.canonical.as_ref().and_then(|identity| {
+        program.dependency_diagnostics.sources.get(identity).and_then(|source| {
+            let incan_semantics_core::SymbolOrigin::Package { library, .. } = &identity.origin else {
+                return None;
+            };
+            Some((source, source.native_file(library)))
+        })
+    });
+    let (starts, file) = published.as_ref().map_or((starts, file), |(source, file)| {
+        (Arc::clone(&source.index.starts), file.as_str())
+    });
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
     let enums = &module.enum_declarations;
@@ -551,7 +565,7 @@ fn lower_frame_body(
         emit("lowering", LOWERING_TRACE, &line);
     }
     let declared = intrinsics.len();
-    let mut builder = body_builder(module, program, body, unions, file, intrinsics, type_arguments, &abi)?;
+    let mut builder = body_builder(module, program, body, unions, intrinsics, type_arguments, &abi)?;
     let lowered = emit_frame_body(module, body, file, callable_defaults, abi, &mut builder);
     *intrinsics = builder.intrinsics;
     if lowered.is_err() {
@@ -796,11 +810,11 @@ fn body_builder(
     program: &ProgramContext,
     body: &Body,
     unions: &[IncanType],
-    file: &str,
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     abi: &FrameDeclaration,
 ) -> Result<Builder, String> {
+    let file = abi.span.file.as_str();
     let (names, bindings) = frame_type_bindings(module, program, body, type_arguments, &abi.parameters)?;
     let mut selected_unions = unions.to_vec();
     retain_body_unions(&mut selected_unions, &program.union_types, body);

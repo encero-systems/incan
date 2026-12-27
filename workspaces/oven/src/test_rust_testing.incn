@@ -24,7 +24,7 @@ from graph_rust import inspect_rust
 from intake import ManifestReader
 from features import FeatureRequest
 from request_environment import EnvironmentEntry, begin_environment, end_environment
-from lowering_record_fixtures import stop_example_engine
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from rust_testing import build_rust_tests
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
@@ -315,14 +315,12 @@ def debug_selection_builds(project: Path, script: Path, store: Path, binary: str
 def debug_information_builds(
     root: Path, store: Path, binary: str, arguments: list[str], name: str,
 ) -> Result[list[str], str]:
-    """Each build's selected executable in `root`; the last build must be answered without a compile."""
+    """Each build's executable; producer counters prove the final default selection performs no compile work."""
     mut selected: list[str] = []
     for index, setting in enumerate(["", "full", ""]):
-        trace = root.joinpath(f"trace-{index}")
-        make_directory(trace)?
         mut command = Command.new(binary)
-        command.args(arguments).current_dir(root.0)
-        command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+        command.args(arguments).arg("--engine-report").current_dir(root.0)
+        command.env("INCAN_BAKERY", store.0)
         if setting == "":
             command.env_remove("INCAN_DEBUG_INFO")
         else:
@@ -332,11 +330,13 @@ def debug_information_builds(
             return Err(f"debug information build {index} in {root.0} failed with {built.status.code()}")
         executable = io_result(root.joinpath(f"target/incan/debug/bin/{name}").resolve())?
         selected.append(executable.0)
-    mut warm = false
-    for record in io_result(root.joinpath("trace-2").iterdir())?:
-        if "engine local:" in read(record)?:
-            warm = true
-    assert warm, f"the default build in {root.0} after a full debug build compiled instead of selecting its executable"
+        if index == 2:
+            proof = command_proof(built.stdout)?
+            for counter in [
+                "unit_evaluations", "whole_unit_compiles", "body_evaluations", "native_bakes", "rust_unit_builds",
+            ]:
+                count = proof_count(proof, counter)?
+                assert count == 0, f"the warm default build in {root.0} performed {counter}={count}"
     return Ok(selected)
 
 

@@ -37,6 +37,7 @@ pub(super) struct PreparedCheckedNative {
     pub(super) publication: Option<StagedLoafPublication>,
     pub(super) captured_texts: std::collections::BTreeMap<String, String>,
     pub(super) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    pub(super) published_sources: Arc<crate::spans::PublishedSources>,
     pub(super) staging: tempfile::TempDir,
     tests: Option<serde_json::Value>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
@@ -183,6 +184,7 @@ impl CheckedUnit<'_> {
         let TrialDeclarations {
             native,
             published_unions,
+            published_sources,
         } = self.prepare_trial_declarations(recorded, publication_surface.as_mut(), stores)?;
         self.timing.mark("native_declarations_prepared");
         let program = &mut self.program;
@@ -262,6 +264,7 @@ impl CheckedUnit<'_> {
             publication,
             captured_texts,
             native_documentation,
+            published_sources,
             staging,
             tests,
             capabilities,
@@ -371,9 +374,17 @@ impl CheckedUnit<'_> {
         } else {
             Vec::new()
         };
+        let published_sources = Arc::new(
+            program
+                .dependencies
+                .diagnostics
+                .native_sources()
+                .map_err(|error| error.to_string())?,
+        );
+        let positions = crate::spans::native_positions(&program.native_documentation, &published_sources);
         let library = (self.kind == UnitKind::Library).then(|| LibraryProjection {
             root: &self.project_root,
-            positions: &program.native_documentation,
+            positions: &positions,
         });
         let native = CheckedNativeInputs::prepare(frames, tables, library.as_ref(), source_span(&file, 1, 1))?
             .ok_or_else(|| self.receipt.missing_entrypoint(&self.source_path))?
@@ -381,6 +392,7 @@ impl CheckedUnit<'_> {
         Ok(TrialDeclarations {
             native,
             published_unions,
+            published_sources,
         })
     }
 
@@ -429,6 +441,7 @@ impl CheckedUnit<'_> {
                     directory: self.captured_sources.clone(),
                     texts: std::mem::take(&mut prepared.captured_texts),
                     documentation: Arc::clone(&prepared.native_documentation),
+                    published: Arc::clone(&prepared.published_sources),
                     ..Default::default()
                 },
                 project_root: &self.project_root,
@@ -507,6 +520,7 @@ impl DeferredTrial<'_> {
             installed_native,
             publication,
             native_documentation,
+            published_sources,
             staging,
             tests,
             capabilities,
@@ -561,6 +575,8 @@ impl DeferredTrial<'_> {
             capture: self.capture.map(std::path::Path::to_path_buf),
             native_documentation: Arc::try_unwrap(native_documentation)
                 .map_err(|_| "native source documentation still has a live reader")?,
+            published_sources: Arc::try_unwrap(published_sources)
+                .map_err(|_| "published source positions still have a live reader")?,
             project_root: self.project.to_path_buf(),
             staging: staging.path().to_owned(),
             governed,
@@ -593,6 +609,7 @@ impl DeferredTrial<'_> {
 struct TrialDeclarations {
     native: CheckedNativeCompilation,
     published_unions: Vec<incan_semantics_core::body_ir::NativeUnionDeclaration>,
+    published_sources: Arc<crate::spans::PublishedSources>,
 }
 
 /// The trace span of one lowering attempt over the checked modules, named as the plan route names its attempts.
@@ -620,7 +637,13 @@ fn stage_trial_publication(
                 bodies.restore(modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut))?;
             }
             let keys = publication_keys(&program.files[authored.clone()], project);
-            let sources = publication_sources(&modules, &keys, &program.sources[authored.clone()]);
+            let sources = publication_sources(
+                &modules,
+                &keys,
+                &program.sources[authored.clone()],
+                &program.files[authored.clone()],
+                &program.native_documentation,
+            )?;
             let native_exports: std::collections::BTreeMap<_, _> = declarations
                 .exports
                 .iter()

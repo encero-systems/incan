@@ -139,19 +139,19 @@ fn translate(point: (i64, i64), from: (i64, i64), to: (i64, i64)) -> (i64, i64) 
 
 /// One source elision and the anchors on either side of it in both views.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Elision {
-    bytes: Range<usize>,
-    authored_start: AnchorPoint,
-    authored_end: AnchorPoint,
-    native_start: AnchorPoint,
-    native_end: AnchorPoint,
+pub(crate) struct Elision {
+    pub(crate) bytes: Range<usize>,
+    pub(crate) authored_start: AnchorPoint,
+    pub(crate) authored_end: AnchorPoint,
+    pub(crate) native_start: AnchorPoint,
+    pub(crate) native_end: AnchorPoint,
 }
 
 /// A source-file position map. Coordinates in retained code are reversible. The elided text maps to its
 /// single native anchor, which represents the start of the authored documentation when read back.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePositionMap {
-    elisions: Vec<Elision>,
+    pub(crate) elisions: Vec<Elision>,
 }
 
 impl NativePositionMap {

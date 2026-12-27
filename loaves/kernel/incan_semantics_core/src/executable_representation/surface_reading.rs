@@ -2,8 +2,8 @@
 
 use super::{
     AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
-    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, PublishedSource, SurfaceIndex,
-    SurfaceReader, TraitFieldBindings,
+    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, SurfaceIndex, SurfaceReader,
+    TraitFieldBindings,
     crumb_projection::{self, Kind},
     linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
 };
@@ -177,15 +177,15 @@ pub(super) fn decode_selected_declaration(
 ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
     let (mut declaration, source, layout, fields): (
         ExecutableDeclaration,
-        Option<PublishedSource>,
+        Option<super::source_records::EncodedSource>,
         Option<(String, String)>,
         Vec<TraitFieldBindings>,
     ) = crumb_projection::read(Kind::Declaration, bytes)?;
-    if let Some(source) = &source {
-        source.validate()?;
-        if declaration.portable_body().is_none() {
-            return Err(malformed("source coordinates have no executable body"));
-        }
+    let source = source
+        .map(|source| super::source_records::decode(&source.0))
+        .transpose()?;
+    if source.is_some() && declaration.portable_body().is_none() {
+        return Err(malformed("source coordinates have no executable body"));
     }
     linked_layout_codec::restore(&mut declaration, layout, admitted)?;
     match declaration.nominal_mut() {

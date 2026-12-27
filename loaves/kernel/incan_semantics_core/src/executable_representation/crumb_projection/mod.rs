@@ -47,7 +47,7 @@ impl Kind {
     fn model(self) -> (&'static [u8], &'static str) {
         match self {
             Self::Index => (b"exindx\0", "compiler.library.executable-index/1"),
-            Self::Declaration => (b"exdecl\0", "compiler.library.executable-declaration/2"),
+            Self::Declaration => (b"exdecl\0", "compiler.library.executable-declaration/3"),
             Self::CheckedBody => (b"exbody\0", "compiler.library.checked-body/3"),
             Self::BodyCatalog => (b"excat_\0", "compiler.library.checked-body-catalog/2"),
             Self::Module => (b"exmodu\0", "compiler.library.checked-module/1"),

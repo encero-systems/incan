@@ -884,20 +884,31 @@ fn publication_sources<'a>(
     authored: &'a [BodyIrModule],
     keys: &'a [Option<String>],
     sources: &'a [String],
-) -> BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>> {
+    files: &'a [String],
+    positions: &'a crate::spans::NativeDocumentation,
+) -> Result<BTreeMap<&'a str, incan_semantics_core::executable_representation::PublicationSource<'a>>, String> {
     use incan_semantics_core::executable_representation::PublicationSource;
 
     authored
         .iter()
-        .zip(keys.iter().zip(sources))
-        .filter_map(|(module, (key, text))| {
-            Some((
-                module.module_id.path(),
-                PublicationSource {
-                    file: key.as_deref()?,
-                    text,
-                },
-            ))
+        .zip(keys.iter().zip(sources).zip(files))
+        .filter_map(|(module, ((key, text), file))| {
+            let key = key.as_deref()?;
+            Some(
+                positions
+                    .get(file)
+                    .ok_or_else(|| format!("published source has no native position map: {file}"))
+                    .map(|positions| {
+                        (
+                            module.module_id.path(),
+                            PublicationSource {
+                                file: key,
+                                text,
+                                positions,
+                            },
+                        )
+                    }),
+            )
         })
         .collect()
 }

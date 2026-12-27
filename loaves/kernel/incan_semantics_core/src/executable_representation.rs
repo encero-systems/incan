@@ -24,6 +24,7 @@ mod module_codec;
 mod namespace_codec;
 mod publication;
 mod source_locations;
+mod source_records;
 mod surface_build;
 mod surface_reading;
 
@@ -38,7 +39,9 @@ pub use module_codec::{
 pub const MAX_OWNER_COORDINATES: usize = 128;
 use module_codec::{restore_trait_fields, trait_fields};
 pub use namespace_codec::{executable_owner_scopes, executable_scope_directory, visit_executable_namespace_scopes};
-pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
+pub use source_locations::{
+    ExecutableDiagnosticFacts, PublicationSource, PublishedCharacter, PublishedFile, PublishedSource,
+};
 use surface_build::malformed;
 pub use surface_build::{
     ExecutableDeclarationFacts, LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments,
@@ -136,7 +139,8 @@ use crate::body_ir::{
 /// and records on each list input whether the body views it as a native vector.
 /// Version 76 records on each local whether the shared-read settlement inferred its loan, so that an instance lends the
 /// loop items and match payloads of a generic frame that its body only reads.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 76;
+/// Version 77 publishes complete file indexes, Unicode widths and native projection maps beside callable fragments.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 77;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

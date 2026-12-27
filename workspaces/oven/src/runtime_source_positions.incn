@@ -16,7 +16,8 @@ from loaf.darwin_debug_positions import retire_link_debug_map, write_authored_de
 from loaf.dwarf_line_program import line_positions
 from loaf.native_caller_positions import bind_caller_positions
 from loaf.elf_debug_positions import write_authored_elf_positions
-from loaf.files import make_directory
+from loaf.files import make_directory, read_bytes
+from loaf.linked_source_positions import linked_position_rows
 from loaf.observation import trace
 from loaf.publication import place
 from loaf.target_selection import targets_apple, targets_linux
@@ -64,11 +65,11 @@ pub def positioned_image_key(code: str, rows: str, debug: bool) -> Result[str, s
     if rows == "":
         return Ok(code)
     if debug and targets_linux():
-        return fingerprint(["incan.positioned-executable.elf-debug/1", code, rows])
+        return fingerprint(["incan.positioned-executable.elf-debug/2", code, rows])
     if debug and targets_apple():
-        # 3: every Darwin debug view carries its authored debug bundle, so no earlier view is kept without one.
-        return fingerprint(["incan.positioned-executable.darwin-debug/3", code, rows])
-    return fingerprint(["incan.positioned-executable/1", code, rows])
+        # 4: the runtime footer carries only filenames retained in the linked image, as in the other profiles.
+        return fingerprint(["incan.positioned-executable.darwin-debug/4", code, rows])
+    return fingerprint(["incan.positioned-executable/2", code, rows])
 
 
 pub def debug_executable(output: Path) -> bool:
@@ -109,7 +110,8 @@ pub def view_positioned_image(
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-positions-", "", Some(destination.parent())))?
     staged = scratch.path().joinpath(destination.name())
     clone(payload_path(store, code.digest), staged, true)?
-    footer = position_payload(rows)?
+    # Only the runtime table uses caller-name reach; debug rewriting still needs every published file map.
+    footer = position_payload(linked_position_rows(read_bytes(staged)?, rows))?
     positions = line_positions(rows)?
     staged_debug = bundle_path(staged)
     target_debug = bundle_path(destination)

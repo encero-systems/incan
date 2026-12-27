@@ -373,6 +373,7 @@ impl<'a> UnitIntake<'a> {
                 staging: Some(prepared.staging),
                 source_texts: prepared.captured_texts,
                 native_documentation: prepared.native_documentation,
+                published_sources: prepared.published_sources,
                 archive,
             })
         })?;

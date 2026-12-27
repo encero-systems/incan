@@ -60,6 +60,7 @@ pub(crate) struct MixedBodies {
     pub(crate) staging: Option<tempfile::TempDir>,
     pub(crate) source_texts: std::collections::BTreeMap<String, String>,
     pub(crate) native_documentation: Arc<crate::spans::NativeDocumentation>,
+    pub(crate) published_sources: Arc<crate::spans::PublishedSources>,
     pub(crate) archive: Option<MixedArchive>,
 }
 
@@ -354,12 +355,11 @@ where
                 .checked
                 .into_mixed_reader(self.kind, bodies.report.as_deref(), bodies.products.as_deref())?;
         compare_declarations(&self.declarations.written.plan, &plan)?;
+        let positions = crate::spans::native_positions(&bodies.native_documentation, &bodies.published_sources);
         if let Some(mut archive) = bodies.archive {
             let metadata =
                 crate::native_plan_report::library_metadata(&archive.target, &mut archive.arguments, || {
-                    incan_mir_plan_native::with_native_positions(&bodies.native_documentation, || {
-                        plan.library_digest(&self.project)
-                    })
+                    incan_mir_plan_native::with_native_positions(&positions, || plan.library_digest(&self.project))
                 })?;
             if let Some(metadata) = metadata {
                 let receipt = archive.request.prepare(
@@ -381,6 +381,8 @@ where
             crate::spans::CapturedSourceInput {
                 texts: bodies.source_texts,
                 documentation: bodies.native_documentation,
+                published: bodies.published_sources,
+                native_positions: std::sync::OnceLock::from(positions),
                 registered: std::mem::take(&mut self.debug_sources),
                 ..Default::default()
             },

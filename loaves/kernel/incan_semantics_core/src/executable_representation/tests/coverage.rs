@@ -944,12 +944,14 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
     let public_id = identity("exported", 1);
     let module = module(vec![body("exported", 1)]);
     let owner = crate::canonical_module_identity(&public_id).ok_or("missing source owner")?;
-    let text = format!("{}\n{}\n    bad_form", " ".repeat(99), " ".repeat(9));
+    let text = format!("{}\n{}\né  bad_form", " ".repeat(99), " ".repeat(9));
+    let positions = crate::native_positions::NativePositionMap::default();
     let sources = BTreeMap::from([(
         owner.as_str(),
         PublicationSource {
             file: "src/lib.incn",
             text: &text,
+            positions: &positions,
         },
     )]);
     let public = BTreeSet::from([public_id.clone()]);
@@ -976,6 +978,33 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
     let source = selected.source.ok_or("missing producer positions")?;
     assert_eq!(source.file, "src/lib.incn");
     assert_eq!(source.location(114), Some((3, 5)));
+    assert_eq!(
+        source
+            .index
+            .characters
+            .last()
+            .map(|character| (character.offset, character.width)),
+        Some((110, 2))
+    );
+    assert_eq!(source.index.native_starts, [0, 100, 110]);
+    assert_eq!(source.index.native_end, text.len());
+    let encoded = super::super::source_records::encode(&source)?;
+    assert!(encoded.starts_with(b"CRMB"));
+    assert_eq!(super::super::source_records::decode(&encoded)?, source);
+    // The former source payload was a generic declaration projection; this reader admits only the typed model.
+    let legacy = crumb_projection::write(Kind::Declaration, &source)?;
+    assert!(super::super::source_records::decode(&legacy).is_err());
+    let positions = crate::native_positions::NativePositionMap::from_checked_source(&text, [], [0..100])?;
+    let projected = super::super::PublishedSource {
+        file: source.file.clone(),
+        index: Arc::new(super::super::PublishedFile::from_source(&PublicationSource {
+            file: &source.file,
+            text: &text,
+            positions: &positions,
+        })?),
+    };
+    let encoded = super::super::source_records::encode(&projected)?;
+    assert_eq!(super::super::source_records::decode(&encoded)?, projected);
     assert_eq!(selected.declaration.identity(), Some(&public_id));
     Ok(())
 }
