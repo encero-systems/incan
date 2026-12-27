@@ -1,37 +1,36 @@
 """
-Move the live frames out of a segment whose dead frames reach half its live ones, so the collection that repacks the
-index also removes the segment.
+Move live frames only when their original segment meets the shared collection debt threshold and no retained old
+layout needs it. A mostly live segment stays in place. Chosen extents stream in existing key order and are copied once;
+rewritten current leaves point at their copies. Files held by histories, retaining edges or existing readers stay
+where they are because retargeting current leaves cannot free them.
 
-A commit writes all of its frames in one segment, and later commits replace or remove most of them, so one live frame
-used to keep a whole segment. The repack census counts the bytes the current views' leaves select in each segment;
-a segment whose remaining bytes reach half of those is chosen. Planning schedules selected extents in bounded runs.
-Their ordered merge copies each chosen frame
-once into new bounded segments, whatever number of leaves select it, and the rewrite points those leaves at the copies.
-A copy is the same frame under the same digest, so every lookup answers as before. Copying writes at most two bytes
-per byte the removed segment frees, and the dead bytes the current views leave stay under a third of the segments.
-
-The copies are installed before the rewritten pages and the manifest switch that names them: a process stopped
-earlier leaves the previous generation, whose segments are all present, and the next collection removes the copies no
-index names. A store with managed layouts keeps its own per-frame evacuation and chooses no segment here.
+Copies are installed before rewritten pages and the manifest switch. A process stopped earlier leaves the previous
+generation complete; the next collection removes copies no index names. Managed layouts keep their per-frame
+release mechanism and choose no segment here.
 """
 
 from rust::std::rc import Rc
+from rust::std::sync import Arc
+from std.primitives.views import MappedFile
 from rust::std::collections import HashMap
 from rust::std::mem import drop, take
-from loaf.store import EXPECT_ANY, install_segment, owned
+from loaf.store import EXPECT_ANY, install_segment
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
 from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_debt import worth_rewriting
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, begin_work, failure, index_failure, io_failure, record_work, stat_failure
+from loaf.store.files import (
+    StoreError, begin_work, failure, index_failure, record_work, stat_failure, work_observed,
+)
 from loaf.store.frame_proofs import read_frame
 from loaf.store.index import Entry, FANOUT, Location, NAME_BYTES, Page, cursor_page_bytes, find_many_in
-from loaf.store.frame_order import FrameOrder, FrameRun
 from loaf.store.packed_index import OrderedIndex
 from loaf.store.work_budget import WorkBudget
 from loaf.trace.schema import Operation
 from loaf.store.path import StorePath as Path
 from loaf.store.page_request import PageRequest, private_page_request
-from loaf.store.relocated_frames import frame_key, segment_path
+from loaf.store.relocated_frames import segment_path
+from loaf.store.relocation_selections import selection_key
 from loaf.store.request_reads import Lookup
 from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
@@ -55,6 +54,8 @@ model PendingCopy:
     pub selection: str
     pub identity: str
     pub write: Rc[Write]
+    # Keep the cache identity as well as the native backing retained by the write's bounded view.
+    pub source: Option[Arc[MappedFile]]
 
 
 pub class SegmentRelocation:
@@ -67,10 +68,11 @@ pub class SegmentRelocation:
     staged: Path
     limit: int
     work: WorkBudget
-    order: FrameOrder
+    prior: str = ""
     enabled: bool
     usage: CollectionNames
     moved: CollectionNames
+    protected: Option[CollectionNames] = None
     lookup_request: PageRequest
     lookup_bytes: int = 0
     mapping: Option[OrderedIndex] = None
@@ -79,6 +81,7 @@ pub class SegmentRelocation:
     buffered: int = 0
     reading: bool = false
     chose: bool = false
+    pub deferred: bool = false
     pub frames: int = 0
     pub segments: int = 0
     pub segment_bytes: int = 0
@@ -86,12 +89,13 @@ pub class SegmentRelocation:
     @staticmethod
     pub def open(
         root: Path, staged: Path, limit: int, work: WorkBudget, usage: CollectionNames, moved: CollectionNames,
+        protected: Option[CollectionNames] = None,
     ) -> Self:
-        """Relocate within `limit` bytes per batch; a store with managed layouts relocates nothing."""
+        """Relocate within `limit` bytes per batch, preserving files the caller's old-root mark protects."""
         return SegmentRelocation(
             root=root, staged=staged, limit=limit, work=work, enabled=not root.managed_layouts,
-            order=FrameOrder.open(staged.joinpath("frame-order"), limit, work), usage=usage, moved=moved,
-            lookup_request=private_page_request(),
+            usage=usage, moved=moved,
+            lookup_request=private_page_request(), protected=protected,
         )
 
     pub def count(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
@@ -111,7 +115,7 @@ pub class SegmentRelocation:
         return Ok(None)
 
     pub def choose(mut self) -> Result[bool, StoreError]:
-        """Choose each counted segment whose dead bytes reach half its live ones."""
+        """Choose worthwhile segment debt only when no retained old selection still needs the file."""
         if not self.enabled:
             return Ok(false)
         mut segments = self.usage.cursor()?
@@ -121,8 +125,17 @@ pub class SegmentRelocation:
             used = self.usage.value(segment)?
             path = segment_path(self.root, segment)
             size = path.store_stat().map_err((error) => stat_failure(path, error))?.length
-            dead = size - used
-            if dead > 0 and 2 * dead >= used:
+            mut selected = worth_rewriting(size, used)
+            if let Some(protected) = self.protected:
+                if selected and protected.contains(path.value):
+                    self.deferred = true
+                    selected = false
+            if work_observed():
+                record_work(
+                    Operation.Reason,
+                    f"collection segment {segment}: total={size} live={used} selected={selected}", begin_work(),
+                )
+            if selected:
                 self.moved.add(CHOSEN + segment)?
                 self.chose = true
         return Ok(self.chose)
@@ -141,47 +154,38 @@ pub class SegmentRelocation:
         """Whether the settled plan needs a selected-leaf scheduling pass at all."""
         return self.chose
 
-    pub def prepare_page(mut self, bytes: int) -> Result[None, StoreError]:
-        """Release an ordering cohort before its next source page owns the same working allowance."""
-        return self.order.prepare_page(bytes)
-
-    pub def copy(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
-        """Schedule owner/extent keys, coalescing shared frames and aligning mapping leaves with logical sources."""
-        if not self.chose or page.level != 0:
-            return Ok(None)
-        for entry in page.entries:
-            if let Some(location) = entry.location:
-                if self.chosen(location):
-                    self.order.append(Entry(
-                        key=selection_key(entry.key, location), location=Some(location), child="",
-                    ))?
+    pub def begin(mut self) -> Result[None, StoreError]:
+        """Open the mapping writer; the caller lends its otherwise unused output eighth to the bounded payload batch."""
+        if self.chose:
+            # Four mapping buffers now coexist with a streamed frontier, rather than a finished ordering run.
+            self.mapping = Some(OrderedIndex.open(self.staged.joinpath("copies"), self.limit // 16, self.work)?)
         return Ok(None)
 
-    pub def fold(mut self) -> Result[None, StoreError]:
-        """Merge completed input cohorts only after the caller has released the source leaf."""
-        return self.order.fold()
+    pub def copy(mut self, entry: Entry) -> Result[None, StoreError]:
+        """Consume existing full-key/extent order; shared selections coalesce before any payload read or write."""
+        if let Some(location) = entry.location:
+            if self.chosen(location):
+                selection = selection_key(entry.key, location)
+                if selection == self.prior:
+                    return Ok(None)
+                if selection < self.prior:
+                    return Err(failure(StoreFailure.Integrity, entry.key, "relocation selections are not ordered"))
+                self.admit(entry.key, location, selection)?
+                self.prior = selection
+        return Ok(None)
 
-    pub def finish(mut self) -> Result[None, StoreError]:
-        """
-        Sort selected extents, copy each unique frame once, then close the write-once location index. All copies and
-        index pages are installed before the caller rewrites the current roots. The observation counts mapping packs.
-        """
-        if not self.chose:
-            return Ok(None)
-        run = match self.order.finish()?:
-            Some(found) => found
-            None => return Ok(None)
-        self.mapping = Some(OrderedIndex.open(self.staged.joinpath("copies"), self.limit // 8, self.work)?)
-        charge = run.cursor_bytes()
-        self.work.reserve(charge, "selected frame copying reader")?
-        clock = begin_work()
-        copied = self.copy_run(run)
+    pub def end_reads(mut self) -> None:
+        """Close the mapping scope on both successful streaming and an interrupted or refused frame read."""
         if self.reading:
             end_segment_reads()
             self.reading = false
-        self.work.release(charge)?
-        copied?
+
+    pub def finish(mut self) -> Result[None, StoreError]:
+        """Install the last payload batch and close the single write-once location index before root rewriting."""
+        if not self.chose:
+            return Ok(None)
         self.flush()?
+        clock = begin_work()
         if let Some(mapping) = self.mapping.as_mut():
             self.copies = mapping.finish()?
             self.lookup_bytes = mapping.largest_pack() + cursor_page_bytes(mapping.largest_page(), FANOUT)
@@ -190,25 +194,7 @@ pub class SegmentRelocation:
                 bytes=mapping.bytes(), records=mapping.files(),
             )
         self.mapping = None
-        run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
-        return self.order.release()
-
-    def copy_run(mut self, run: FrameRun) -> Result[None, StoreError]:
-        """Read owner/extent order; frame authentication still refuses an extent attributed to another key."""
-        mut cursor = run.cursor()
-        mut prior = ""
-        while let Some(entry) = cursor.next().map_err(index_failure)?:
-            location = match entry.location:
-                Some(found) => found
-                None => return Err(failure(StoreFailure.Integrity, entry.key, "selected frame has no location"))
-            extent = copy_key(location)
-            if not entry.key.endswith("\u{0}\u{0}" + extent):
-                return Err(failure(StoreFailure.Integrity, entry.key, "selection does not name its original extent"))
-            key = entry.key[:len(entry.key) - len(extent) - 2].replace("\u{0}\u{1}", "\u{0}")
-            if entry.key == prior:
-                continue
-            self.admit(key, location, entry.key)?
-            prior = entry.key
+        self.prior = ""
         return Ok(None)
 
     pub def retarget(mut self, mut page: BorrowedMut[Page]) -> Result[None, StoreError]:
@@ -311,23 +297,21 @@ pub class SegmentRelocation:
         if not self.reading:
             begin_segment_reads()
             self.reading = true
-        write = match read_frame(self.root, key, location)?:
-            Lookup.Found(value) => Write.create(
-                key=key, kind=KIND_VALUE, value=owned(value), expect=EXPECT_ANY,
+        write, source = match read_frame(self.root, key, location)?:
+            Lookup.Found(value) => (Write.create(
+                key=key, kind=KIND_VALUE, value=b"", mapped=Some(value.view), expect=EXPECT_ANY,
                 legacy_digest=not location.inline_value,
-            )
-            Lookup.Deleted => Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)
+            ), Some(value.mapping()))
+            Lookup.Deleted => (Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY), None)
             Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "a frame chosen for relocation is gone"))
         identity = frame_identity(key, location.digest, location.tombstone, location.inline_value)
-        self.pending.append(PendingCopy(selection=selection, identity=identity, write=Rc.new(write)))
+        self.pending.append(PendingCopy(selection=selection, identity=identity, write=Rc.new(write), source=source))
         self.buffered += cost
         return Ok(None)
 
     def flush(mut self) -> Result[None, StoreError]:
         """Install one segment and append its bindings in logical-selection order, then release its payload batch."""
-        if self.reading:
-            end_segment_reads()
-            self.reading = false
+        self.end_reads()
         if len(self.pending) == 0:
             return Ok(None)
         frames = [pending.write.clone() for pending in self.pending]
@@ -355,16 +339,6 @@ pub class SegmentRelocation:
         self.buffered = 0
         return Ok(None)
 
-
-
-def selection_key(key: str, location: Location) -> str:
-    """Order by logical owner then extent; escaped NULs and a two-NUL terminator preserve full-key prefix order."""
-    return key.replace("\u{0}", "\u{0}\u{1}") + "\u{0}\u{0}" + copy_key(location)
-
-
-def copy_key(location: Location) -> str:
-    """Identify the complete original extent and digest kind within this one store's collection."""
-    return f"{frame_key(location)}:{location.tombstone}:{location.inline_value}"
 
 
 def copy_cost(key: str, location: Location) -> int:

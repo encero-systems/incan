@@ -1000,6 +1000,7 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
         f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "
         + f"({collected.live_segment_bytes} live), compacted {collected.compacted_frames} frames into "
         + f"{collected.compacted_segments} segments ({collected.compacted_segment_bytes} bytes), "
+        + f"at least {collected.deferred_segment_bytes} unselected segment bytes reclaimable later, "
         + f"kept {inputs.kept} link inputs and removed {inputs.removed} ({inputs.bytes} bytes)",
     )
     if inputs.deferred != "":

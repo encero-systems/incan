@@ -167,7 +167,7 @@ def place_ordered(target: Path, data: bytes, order: FileOrder) -> Result[None, S
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
     temporary.store_write_bytes(data).map_err((error) => io_failure(temporary, error))?
-    record_work(Operation.StoreFileWrite, target.value, writing)
+    record_work(Operation.StoreFileWrite, target.value, writing, bytes=len(data))
     return replace_synced(temporary, target, order)
 
 
@@ -177,7 +177,7 @@ pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
     name = temporary.store_write_segment(data).map_err((error) => io_failure(temporary, error))?
-    record_work(Operation.StoreFileWrite, target.value, writing)
+    record_work(Operation.StoreFileWrite, target.value, writing, bytes=data.length)
     replace_synced(temporary, target, FileOrder.Contents)?
     return Ok(name)
 
@@ -220,7 +220,7 @@ pub def place_selection(
     pending = root.joinpath("PENDING")
     writing = begin_work()
     pending.store_write_bytes(selection).map_err((error) => io_failure(pending, error))?
-    record_work(Operation.StoreFileWrite, current.value, writing)
+    record_work(Operation.StoreFileWrite, current.value, writing, bytes=len(selection))
     publication_boundary("current-written")
     if not marker[0]:
         place_barriered(root.joinpath("FORMAT"), marker[1])?

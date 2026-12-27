@@ -42,11 +42,17 @@ model NameMemo:
 const TABLES_PART_DIVISOR: int = 2
 
 static marks_written: int = 0
+static mark_bytes_written: int = 0
 
 
 pub def collection_marks_written() -> int:
     """How many mark files collection namespaces in this process have written to scratch storage."""
     return marks_written
+
+
+pub def collection_mark_bytes_written() -> int:
+    """The encoded bytes written to private marker files, aggregated without tracing every individual file."""
+    return mark_bytes_written
 
 
 pub class CollectionNames:
@@ -124,6 +130,20 @@ pub class CollectionNames:
                 return Ok(None)
             if self.keep(name, amount)?:
                 return Ok(None)
+        self.select_counter(name)?
+        self.amount += amount
+        self.dirty = true
+        return Ok(None)
+
+    pub def counter(mut self, name: str) -> Result[int, StoreError]:
+        """Select an existing counter for a following update, reading its spilled row only once."""
+        if not self.spilled():
+            return Ok(self.held(name).unwrap_or(0))
+        self.select_counter(name)?
+        return Ok(self.amount)
+
+    def select_counter(mut self, name: str) -> Result[None, StoreError]:
+        """Flush the preceding scalar before transferring ownership to the next spilled counter."""
         if name != self.recent or self.recent_bytes == 0:
             if self.dirty:
                 self.write(self.recent, self.amount)?
@@ -139,8 +159,6 @@ pub class CollectionNames:
             self.amount = stored
             self.recent = name
             self.recent_bytes = charge
-        self.amount += amount
-        self.dirty = true
         return Ok(None)
 
     pub def bind(self, name: str, target: str) -> Result[None, StoreError]:
@@ -291,6 +309,7 @@ pub class CollectionNames:
         data = self.shape.encode(name, [Value.Text(name), integer(amount), Value.Text(target)])?
         path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
         marks_written += 1
+        mark_bytes_written += len(data)
         return self.work.release(charge)
 
     def stored_amount(self, name: str) -> Result[int, StoreError]:

@@ -1,0 +1,53 @@
+"""Payload ownership policy and authenticated witnesses shared by collection passes."""
+
+from rust::std::sync import Arc
+from loaf.store.codec import frame_identity
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure
+from loaf.store.index import Location
+from loaf.store.work_budget import COLLECTION_WORK_BYTES, inventory_bytes
+
+
+pub model PayloadMarking:
+    """The owning record families and payload witnesses admitted during this collection."""
+
+    pub prefixes: list[str] = []
+    pub known: PayloadWitnesses = PayloadWitnesses()
+    pub references: Option[Callable[(str, bytes) -> Result[list[str], StoreError]]] = None
+    # Names the owners' codec: two collections with the same profile and prefixes find the same payloads in the same
+    # records. Empty, a payload collection marks in full every time; set, it may use the payloads the last one recorded.
+    pub profile: str = ""
+
+
+pub class PayloadWitnesses:
+    """Keep the caller's checked payload projections within the collector's working allowance."""
+
+    entries: dict[str, Arc[list[str]]] = {}
+    pub bytes: int = 0
+
+    pub def remember(mut self, frame: str, digests: list[str]) -> Result[None, StoreError]:
+        """Charge a frame's compact ownership once, before retaining it through collection."""
+        if frame in self.entries:
+            return Ok(None)
+        mut total = inventory_bytes(frame)
+        for digest in digests:
+            total += inventory_bytes(digest)
+        if total > COLLECTION_WORK_BYTES - self.bytes:
+            return Err(failure(
+                StoreFailure.Resource, "collection payload witnesses",
+                f"checked ownership for {frame} exceeds the {COLLECTION_WORK_BYTES} byte allowance"
+                + "; retain the store and report this phase and its object to the maintainer",
+            ))
+        self.bytes += total
+        self.entries[frame] = Arc.new(digests)
+        return Ok(None)
+
+    pub def find(self, frame: str) -> Option[Arc[list[str]]]:
+        """Share the exact checked witness without copying the digests."""
+        return self.entries.get(frame)
+
+
+pub def payload_frame(key: str, location: Location) -> str:
+    """Bind the owner key and digest kind to the immutable extent that authenticated the ownership."""
+    binding = frame_identity(key, location.digest, location.tombstone, location.inline_value)
+    return f"{binding}:{location.segment}:{location.offset}:{location.length}"

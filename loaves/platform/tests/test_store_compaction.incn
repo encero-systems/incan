@@ -2,9 +2,11 @@
 
 from std.tempfile import TemporaryDirectory
 from rust::std::vec import Vec
+from rust::std::mem import drop
 from loaf.error_text import io_result, store_io_result, store_result
-from loaf.store import begin, commit, delete, fork, get, put, snapshot, view_snapshot
+from loaf.store import begin, commit, delete, fork, get, lease, locate_value, put, snapshot, view_snapshot
 from loaf.store.collection import collect_layouts, collect_records
+from loaf.store.collection_debt import deferred_frame_bytes, worth_rewriting
 from loaf.store.collection_page_walk import PageWalk
 from loaf.store.collection_verified import PageVisit, VerifiedPages
 from loaf.store.collection_names import CollectionNames, collection_marks_written
@@ -12,6 +14,8 @@ from loaf.store.index import FANOUT, Entry, Page, entries, page_reads, pages_wri
 from loaf.store.files import index_failure, observe_work
 from loaf.store.path import StorePath
 from loaf.store.segment_relocation import SegmentRelocation
+from loaf.store.segment_reads import segment_maps
+from loaf.store.relocated_frames import segment_path
 from loaf.store.work_budget import WorkBudget
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
@@ -65,8 +69,13 @@ pub def test_compaction_cuts_segments_by_working_bytes() -> Result[None, str]:
 pub def test_collection_measures_the_live_bytes_of_retained_segments() -> Result[None, str]:
     """
     Collection reports each retained segment's file bytes and the frame bytes current views still reach in it, and
-    leaves a segment in place while its dead frames stay under half its live ones.
+    leaves a segment in place below the shared debt threshold, accounting for its deferred dead frame bytes.
     """
+    assert deferred_frame_bytes(0, 9223372036854775807) == 0
+    assert worth_rewriting(7, 3) and not worth_rewriting(7, 4)
+    assert not worth_rewriting(100, 50)
+    assert worth_rewriting(9223372036854775807, 3952873730080618203)
+    assert not worth_rewriting(9223372036854775807, 3952873730080618204)
     scratch = io_result(TemporaryDirectory.try_new())?
     store = disk_root(scratch.path().0)
     large = "".join(list.repeat("x", 4096)).encode("utf-8")
@@ -75,7 +84,15 @@ pub def test_collection_measures_the_live_bytes_of_retained_segments() -> Result
         writing = put(writing, key, large)
     _ = store_result(commit(writing))?
     _ = store_result(commit(put(begin(store_result(snapshot(store))?), "c", b"z")))?
+    original = fixture_segment(store, "a")?
+    stamp = store_io_result(original.store_file_generation())?
+    dead_file = store.joinpath("segments").joinpath("".join(list.repeat("f", 64)) + ".seg")
+    store_io_result(dead_file.store_write_bytes(b"unreachable; no frame directory"))?
+    mapped = segment_maps()
     first = store_result(collect_layouts(store))?
+    assert not dead_file.exists(), "a fully dead segment was retained"
+    assert first.relocated_frames == 0 and segment_maps() == mapped, "collection read dead or fully live frames"
+    assert store_io_result(original.store_file_generation())? == stamp, "an all-live segment changed"
     _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "a")))?
     second = store_result(collect_layouts(store))?
     # Only each segment's fixed header is outside its frames and their directory rows.
@@ -84,29 +101,49 @@ pub def test_collection_measures_the_live_bytes_of_retained_segments() -> Result
     dead = second.segment_bytes - second.live_segment_bytes
     assert dead >= 4096 and second.live_segment_bytes > 12288, "the deleted frame was not counted as dead"
     assert second.relocated_frames == 0, f"a segment a quarter dead had {second.relocated_frames} frames moved"
+    assert second.deferred_segment_bytes >= 4096, "deferred dead frame space was not reported"
+    _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "b")))?
+    half = store_result(collect_layouts(store))?
+    assert half.relocated_frames == 0 and half.deferred_segment_bytes >= 8192
+    assert store_io_result(original.store_file_generation())? == stamp, "a mostly live segment changed"
+    steady = store_result(collect_layouts(store))?
+    assert steady.files == 0 and steady.deferred_segment_bytes == half.deferred_segment_bytes
     return Ok(None)
 
 
 pub def test_collection_moves_the_live_frames_out_of_a_mostly_dead_segment() -> Result[None, str]:
     """
-    A segment whose dead frames reach half its live ones has its live frames moved to a new segment by the
-    collection's repack, and that collection's sweep removes it; a fully live segment keeps its place, every value
-    reads back as written, and the next collection of the unchanged store moves nothing.
+    An old reader keeps its complete segment in place. Once it ends, four-fifths dead space causes the remaining
+    frame to move and the original segment to leave. A separate fully live segment stays untouched, both readers
+    retain their values, and the next collection of the unchanged store moves nothing.
     """
     scratch = io_result(TemporaryDirectory.try_new())?
     store = disk_root(scratch.path().0)
     large = "".join(list.repeat("x", 4096)).encode("utf-8")
     mut writing = begin(store_result(snapshot(store))?)
-    for key in ["a", "b", "c", "d"]:
+    for key in ["a", "b", "c", "d", "e"]:
         writing = put(writing, key, large)
     _ = store_result(commit(writing))?
-    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "e", large)))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "f", large)))?
+    original = fixture_segment(store, "a")?
+    untouched = fixture_segment(store, "f")?
+    stamp = store_io_result(untouched.store_file_generation())?
+    older = store_result(snapshot(store))?
+    held = store_result(lease(older))?
     mut deleting = begin(store_result(snapshot(store))?)
-    for key in ["a", "b", "c"]:
+    for key in ["a", "b", "c", "d"]:
         deleting = delete(deleting, key)
     _ = store_result(commit(deleting))?
 
+    pinned = store_result(collect_layouts(store))?
+    assert pinned.relocated_frames == 0 and original.exists(), "a retained old segment was copied"
+    for key in ["a", "b", "c", "d", "e"]:
+        assert store_result(get(older, key))? == Some(large), "the old reader lost an unopened value"
+    drop(held)
+    drop(older)
     first = store_result(collect_layouts(store))?
+    assert not original.exists(), "the released old segment was not reclaimed"
+    assert store_io_result(untouched.store_file_generation())? == stamp, "an all-live segment was rewritten"
     observed = (
         f"moved {first.relocated_frames} frames into {first.relocated_segments} segments; segments hold "
         + f"{first.segment_bytes} bytes, {first.live_segment_bytes} live"
@@ -116,9 +153,9 @@ pub def test_collection_moves_the_live_frames_out_of_a_mostly_dead_segment() -> 
     # Only each segment's fixed header is outside its frames and their directory rows.
     assert first.segment_bytes - first.live_segment_bytes < 64, observed
     current = store_result(snapshot(store))?
-    for key in ["a", "b", "c"]:
+    for key in ["a", "b", "c", "d"]:
         assert store_result(get(current, key))? == None, f"{key} came back after its removal"
-    for key in ["d", "e"]:
+    for key in ["e", "f"]:
         assert store_result(get(current, key))? == Some(large), f"{key} was lost when its segment was relocated"
 
     second = store_result(collect_layouts(store))?
@@ -127,6 +164,13 @@ pub def test_collection_moves_the_live_frames_out_of_a_mostly_dead_segment() -> 
         relocation_indexes_batches_instead_of_one_file_per_frame(allowance)?
     relocation_indexes_batches_instead_of_one_file_per_frame(512 * 1024, 2048)?
     return Ok(None)
+
+
+def fixture_segment(store: StorePath, key: str) -> Result[StorePath, str]:
+    """Find the immutable backing whose identity the collection fixture checks across maintenance."""
+    match store_result(locate_value(store_result(snapshot(store))?, key))?:
+        Some(location) => return Ok(segment_path(store, location.segment))
+        None => return Err("the fixture has no selected segment")
 
 
 def relocation_indexes_batches_instead_of_one_file_per_frame(
@@ -140,9 +184,13 @@ def relocation_indexes_batches_instead_of_one_file_per_frame(
     scratch = io_result(TemporaryDirectory.try_new())?
     store = disk_root(scratch.path().0)
     value = "".join(list.repeat("v", 256)).encode("utf-8")
+    discarded = "".join(list.repeat("d", 2048)).encode("utf-8")
     mut writing = begin(store_result(snapshot(store))?)
     for number in range(4096):
-        writing = put(writing, fixture_frame_key(number), value)
+        payload = match number < live_frames:
+            true => value
+            false => discarded
+        writing = put(writing, fixture_frame_key(number), payload)
     _ = store_result(commit(writing))?
     mut deleting = begin(store_result(snapshot(store))?)
     for number in range(live_frames, 4096):
@@ -150,6 +198,10 @@ def relocation_indexes_batches_instead_of_one_file_per_frame(
     _ = store_result(commit(deleting))?
     _ = store_result(fork(store_result(snapshot(store))?, "reader"))?
     _ = store_result(commit(put(begin(store_result(snapshot(store))?), "frame-1000-added", b"extra")))?
+    # Two selected extents of the same logical owner must retain their distinct values across the fork.
+    revision = put(begin(store_result(snapshot(store))?), fixture_frame_key(0), b"new revision")
+    _ = store_result(commit(put(revision, "discarded-revision", discarded)))?
+    _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "discarded-revision")))?
 
     if allowance == 64 * 1024 * 1024:
         relocation_lookup_follows_logical_leaves(store, live_frames)?
@@ -175,9 +227,9 @@ def relocation_indexes_batches_instead_of_one_file_per_frame(
         + f"location packs={relocation_packs}; index bytes={relocation_index_bytes}; page writes={indexed}; "
         + f"ordering runs={ordering_runs}; page marker files={page_mark_files}",
     )
-    assert report.relocated_frames == live_frames, "shared frames were copied more than once or never relocated"
+    assert report.relocated_frames == live_frames + 1, "shared or distinct-revision frames were copied incorrectly"
+    assert ordering_runs == 0, "relocation materialized an order the current indexes already supply"
     if allowance == 64 * 1024 * 1024:
-        assert ordering_runs == 1, "a bounded fixture rewrote its ordering input through unnecessary merges"
         assert marks + relocation_packs < 128, f"relocation wrote {marks} markers and {relocation_packs} packs"
     assert (
         relocation_index_bytes > 0 and relocation_index_bytes < live_frames * 512
@@ -186,9 +238,11 @@ def relocation_indexes_batches_instead_of_one_file_per_frame(
     selected = store_result(snapshot(store))?
     for view in [selected, store_result(view_snapshot(selected, "reader"))?]:
         for number in range(4096):
-            expected = match number < live_frames:
+            mut expected = match number < live_frames:
                 true => Some(value)
                 false => None
+            if number == 0 and view.view == selected.view:
+                expected = Some(b"new revision")
             assert (
                 store_result(get(view, fixture_frame_key(number)))? == expected
             ), "relocation changed a selected value"
@@ -301,10 +355,18 @@ def relocation_lookup_follows_logical_leaves(store: StorePath, live_frames: int)
     for page in pages:
         store_result(relocation.count(page))?
     assert store_result(relocation.choose())?, "the lookup fixture did not choose its mostly dead source segment"
+    store_result(relocation.begin())?
+    mut source_segments: set[str] = set()
+    for entry in selected:
+        if let Some(location) = entry.location:
+            source_segments.add(location.segment)
+    maps_before = segment_maps()
     for page in pages:
-        store_result(relocation.copy(page))?
-        store_result(relocation.fold())?
+        for entry in page.entries:
+            store_result(relocation.copy(entry))?
     store_result(relocation.finish())?
+    opened = segment_maps() - maps_before
+    assert opened <= len(source_segments), "a pending batch reopened its live source mapping"
     batches = len(pages)
     before = page_reads()
     while len(pages) > 0:

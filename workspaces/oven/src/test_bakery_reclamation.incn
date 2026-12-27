@@ -28,24 +28,24 @@ from pub::incan_platform.error_text import io_result, store_result
 static store_work: dict[str, int] = {}
 
 
-pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> Result[None, str]:
+pub def test_collection_compacts_only_files_with_worthwhile_dead_bytes() -> Result[None, str]:
     """
-    Collection leaves a segment whose dead frames are under half its live ones, and moves the live frames out of one
-    whose dead frames reach that, removing the segment they leave.
+    Collection keeps a mostly live segment and reports its dead frame space; at four-fifths dead, it moves the live
+    frames and removes their original segment.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     large = "".join(list.repeat("x", 4096)).encode("utf-8")
     mut writing = begin(store_result(snapshot(store))?)
-    for index in range(6):
+    for index in range(10):
         writing = put(writing, f"frame-{index}", large)
     _ = store_result(commit(writing))?
     _ = store_result(commit(delete(begin(store_result(snapshot(store))?), "frame-0")))?
     light = collect(store, 0)?
     held = f"held {light.segment_bytes} bytes, {light.live_segment_bytes} live"
-    assert light.compacted_frames == 0 and light.segment_bytes - light.live_segment_bytes >= 4096, held
+    assert light.compacted_frames == 0 and light.deferred_segment_bytes >= 4096, held
     mut deleting = begin(store_result(snapshot(store))?)
-    for index in range(1, 4):
+    for index in range(1, 8):
         deleting = delete(deleting, f"frame-{index}")
     _ = store_result(commit(deleting))?
     heavy = collect(store, 0)?
@@ -56,7 +56,7 @@ pub def test_collection_compacts_once_dead_frames_reach_half_the_live_ones() -> 
     assert heavy.compacted_frames > 0 and heavy.compacted_segments > 0, observed
     assert heavy.compacted_segment_bytes < heavy.live_segment_bytes + 4096, observed
     current = store_result(snapshot(store))?
-    for index in range(4, 6):
+    for index in range(8, 10):
         assert store_result(get(current, f"frame-{index}"))? == Some(large), "compaction lost a live frame"
     return Ok(None)
 
