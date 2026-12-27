@@ -10,8 +10,10 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.store.bytes import append_bytes
 from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import begin_work, record_work
 from loaf.store.index import IndexError, pack_path, record_written_page
 from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.trace.schema import Operation
 
 
 pub model PageWriter:
@@ -81,7 +83,9 @@ pub def install_pack(
         return Ok(name)
     staged.store_mkdir(true, true).map_err((error) => not_installed(staged, error))?
     written = staged.joinpath(f"{name}.pack")
+    writing = begin_work()
     written.store_write_bytes(data).map_err((error) => not_installed(written, error))?
+    record_work(Operation.StoreFileWrite, target.value, writing, bytes=len(data))
     if ordered:
         written.store_sync_ordered().map_err((error) => not_installed(written, error))?
     written.store_replace(target).map_err((error) => not_installed(target, error))?

@@ -1,10 +1,12 @@
 """Checked cursors over independently retained immutable views, with no implicit byte materialization."""
 
+from rust::std::str import from_utf8
+from rust::std::string import String as RustString
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
 from loaf.primitives.crumb.framing import decode_native_signed
 from loaf.primitives.crumb.values import Metadata, MetadataEntry
-from loaf.primitives.text import decode_utf8, encode_utf8
+from loaf.primitives.text import encode_utf8
 from loaf.primitives.views import MappedView
 
 
@@ -105,15 +107,14 @@ pub class EncodingCursor:
                 return Ok(result)
 
     pub def text(mut self, mut budget: Budget) -> Result[str, BinaryError]:
-        """Read a framed exact UTF-8 string without replacement or Unicode normalization."""
+        """Reserve one text buffer, validate framed UTF-8 in its retained view, and copy only the valid text."""
         offset = self.absolute()
         view = self.frame(budget)?
-        raw = copied(view, offset, budget)?
-        budget.charge_bytes(len(raw)).map_err((e) => primitive(e, offset))?
-        valid, text = decode_utf8(raw, false)
-        if not valid:
-            return Err(failure(BinaryFailure.InvalidUtf8, offset))
-        return Ok(text)
+        budget.charge_bytes(view.len()).map_err((e) => primitive(e, offset))?
+        # The view keeps its bytes alive while validation borrows them; only the returned text is copied.
+        match from_utf8(view.0.as_bytes()):
+            Ok(text) => return Ok(RustString.from(text))
+            Err(_) => return Err(failure(BinaryFailure.InvalidUtf8, offset))
 
     pub def bounded_count(mut self, mut budget: Budget) -> Result[int, BinaryError]:
         """Each metadata child needs at least one byte; reject impossible counts before reserving a list."""

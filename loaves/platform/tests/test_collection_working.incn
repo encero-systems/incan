@@ -25,6 +25,8 @@ from loaf.store.work_budget import COLLECTION_WORK_BYTES, WorkBudget, inventory_
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
 
 static manifests: dict[str, int] = {}
+# A one-entry last leaf makes its path pack mostly dead when the neighboring old leaves move.
+const UNSETTLED_KEYS: int = 2017
 
 
 pub def test_collection_bounds_retained_manifests_in_one_mark_page() -> Result[None, str]:
@@ -197,13 +199,13 @@ def repacking_releases_the_collectors_starting_pin(store: StorePath) -> Result[N
     return Ok(None)
 
 def repacking_fixture(store: StorePath) -> Result[tuple[int, str], str]:
-    """Replace half the leaves of a multi-leaf pack, then end every fixture reader before collection."""
+    """Replace seven of eight leaves, then end every fixture reader before collection."""
     mut writes = begin(store_result(snapshot(store))?)
     for number in range(256):
         writes = put(writes, f"key-{100000 + number}", b"before")
     _ = store_result(commit(writes))?
     mut edits = begin(store_result(snapshot(store))?)
-    for number in range(0, 256, 64):
+    for number in range(0, 224, 32):
         edits = put(edits, f"key-{100000 + number}", b"after")
     selected = store_result(commit(edits))?
     return Ok((selected.generation, selected.digest))
@@ -406,7 +408,7 @@ pub def test_one_collection_settles_the_repack() -> Result[None, str]:
     assert second.files == 0, f"the second collection repacked again and removed {second.files} files"
     assert store_result(snapshot(store))?.generation == generation, "the second collection published a repack"
     current = store_result(snapshot(store))?
-    for item in range(2048):
+    for item in range(UNSETTLED_KEYS):
         assert store_result(get(current, f"key-{100000 + item}"))? is not None, f"key-{100000 + item} was lost"
     return Ok(None)
 
@@ -486,18 +488,18 @@ pub def test_a_collection_releases_what_it_knows_of_the_previous_one() -> Result
 
 def unsettled_index(store: StorePath) -> Result[None, str]:
     """
-    Write 2,048 keys, then change half the first pack's leaves, so it is mostly dead, and one more key, whose small
+    Write 63 full leaves and a one-entry tail, replace 52 leaves, then change the tail, whose small
     pack is mostly the path above one leaf, which the rewrite of the first pack's live leaves replaces.
     """
     mut writes = begin(store_result(snapshot(store))?)
-    for item in range(2048):
+    for item in range(UNSETTLED_KEYS):
         writes = put(writes, f"key-{100000 + item}", b"initial")
     _ = store_result(commit(writes))?
-    mut half = begin(store_result(snapshot(store))?)
-    for leaf in range(32):
-        half = put(half, f"key-{100000 + 32 * leaf}", b"half")
-    _ = store_result(commit(half))?
-    _ = store_result(commit(put(begin(store_result(snapshot(store))?), "key-101300", b"last")))?
+    mut changing = begin(store_result(snapshot(store))?)
+    for leaf in range(52):
+        changing = put(changing, f"key-{100000 + 32 * leaf}", b"changed")
+    _ = store_result(commit(changing))?
+    _ = store_result(commit(put(begin(store_result(snapshot(store))?), f"key-{100000 + UNSETTLED_KEYS - 1}", b"last")))?
     return Ok(None)
 
 

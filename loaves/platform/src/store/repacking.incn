@@ -3,10 +3,11 @@
 from rust::std::process import id
 from loaf.store import Snapshot, ViewRoot, select_manifest_root, switch
 from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_debt import worth_rewriting
 from loaf.store.collection_verified import PageVisit, VerifiedPages, open_visit
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import (
-    StoreError, ensure_directory, failure, index_failure, io_failure, publication_boundary, publication_staging,
+    StoreError, ensure_directory, failure, index_failure, publication_boundary, publication_staging,
     remove_tree, stat_failure, sync_directory,
 )
 from loaf.store.index import (
@@ -15,7 +16,7 @@ from loaf.store.index import (
 from loaf.store.packed_index import PackedPages
 from loaf.store.path import StorePath as Path
 from loaf.store.segment_relocation import SegmentRelocation
-from rust::std::mem import drop
+from loaf.store.relocation_selections import RelocationSelections, STREAMED
 from loaf.store.work_budget import WorkBudget
 
 # The name tables a repacking keeps open together: seen, usage, moving, moved, dying, the segment census and
@@ -57,24 +58,27 @@ pub class Repacking:
     pub relocation: SegmentRelocation
     output: PackedPages
     pages: VerifiedPages = VerifiedPages()
+    protected: Option[CollectionNames] = None
+    deferred: bool = false
 
     @staticmethod
     pub def open(
         root: Path, scratch: Path, working_bytes: int, pages: VerifiedPages = VerifiedPages(),
+        protected: Option[CollectionNames] = None,
     ) -> Result[Self, StoreError]:
         """
         Give the open page path half the allowance, the pack being installed an eighth, and the name tables the rest.
         The path never shares its half, so tables filled to their allowance never stop an index page from opening.
         The segment copies a relocation writes during planning use the pack's eighth, which no pack holds until the
-        rewrite. Sorting shares the path's half after recursive planning releases its ancestors.
-        `pages` names what the previous collection checked and gathers the file stamps this census sees.
+        rewrite. The selection frontier shares the path's half after planning releases its ancestors.
+        `pages` shares page proofs. The caller's protected file membership stays unchanged through this repack.
         """
         limit = working_bytes // 8
         walk = WorkBudget.open(working_bytes // 2)?
         names = WorkBudget.open(working_bytes - working_bytes // 2 - limit)?
         return Ok(Repacking(
             root=root, scratch=scratch, walk=walk,
-            output=PackedPages.open(root, scratch.joinpath("pages"), limit, names)?, pages=pages,
+            output=PackedPages.open(root, scratch.joinpath("pages"), limit, names)?, pages=pages, protected=protected,
             seen=CollectionNames.open(scratch.joinpath("seen"), names, TABLES),
             usage=CollectionNames.open(scratch.joinpath("usage"), names, TABLES),
             moving=CollectionNames.open(scratch.joinpath("moving"), names, TABLES),
@@ -82,7 +86,7 @@ pub class Repacking:
             dying=CollectionNames.open(scratch.joinpath("dying"), names, TABLES),
             relocation=SegmentRelocation.open(
                 root, scratch, limit, walk, CollectionNames.open(scratch.joinpath("segments"), names, TABLES),
-                CollectionNames.open(scratch.joinpath("relocated"), names, TABLES),
+                CollectionNames.open(scratch.joinpath("relocated"), names, TABLES), protected,
             ),
             names=names,
         ))
@@ -101,7 +105,7 @@ pub class Repacking:
             return Ok(None)
         if self.seen.contains(reference):
             # The census stores each level one higher, so that level zero is still a recorded count.
-            return require_level(reference, self.seen.value(reference)? - 1, parent_level)
+            return require_level(reference, (self.seen.value(reference)? - 1) % STREAMED, parent_level)
         charge = self.reserve_page(reference)?
         page, children = open_visit(self.root, visit, self.walk, self.pages)?
         require_level(reference, page.level, parent_level)?
@@ -117,7 +121,7 @@ pub class Repacking:
 
     pub def choose(mut self) -> Result[bool, StoreError]:
         """
-        Choose each reached pack less than half of whose bytes stay live, without collecting the pack directory into
+        Choose each reached pack with worthwhile debt and no protected old page, without collecting the directory into
         memory. Bytes `settle` found will die in the rewrite do not count as live.
         """
         mut changed = false
@@ -128,10 +132,19 @@ pub class Repacking:
             used = self.usage.value(pack)? - self.dying.value(pack)?
             path = pack_path(self.root, pack)
             size = path.store_stat().map_err((error) => stat_failure(path, error))?.length
-            if used < size - used:
-                self.moving.add(pack)?
-                changed = true
+            if not worth_rewriting(size, used):
+                continue
+            if let Some(protected) = self.protected:
+                if protected.contains(path.value):
+                    self.deferred = true
+                    continue
+            self.moving.add(pack)?
+            changed = true
         return Ok(changed)
+
+    pub def census_clean(self) -> bool:
+        """Whether no worthwhile rewrite was deferred by old-root protection."""
+        return not self.deferred and not self.relocation.deferred
 
     pub def settle(mut self, roots: list[str]) -> Result[None, StoreError]:
         """
@@ -149,8 +162,8 @@ pub class Repacking:
         )
         for root in roots:
             _ = self.plan(plan, root)?
-        # Sort after the recursive plan releases its ancestor path, using its existing physical page inventory.
-        self.schedule_frames()?
+        # Merge existing logical orders after planning releases its ancestor path.
+        self.schedule_frames(roots)?
         self.relocation.finish()?
         while self.choose()?:
             mut packs = self.moving.cursor()?
@@ -199,20 +212,21 @@ pub class Repacking:
         self.walk.release(charge)?
         return Ok(changed)
 
-    def schedule_frames(mut self) -> Result[None, StoreError]:
-        """Schedule each changed physical leaf once after planning, keeping no ancestor page beside the sort buffer."""
+    def schedule_frames(mut self, roots: list[str]) -> Result[None, StoreError]:
+        """Copy the merged current-index stream directly, with no materialized ordering records."""
         if not self.relocation.has_selected_segments():
             return Ok(None)
-        mut pages = self.moved.cursor()?
-        while let Some(reference) = pages.next_unbound()?:
-            if self.seen.value(reference)? != 1:
-                continue
-            charge = self.reserve_page(reference)?
-            page = self.pages.read(self.root, reference, self.pages.observed_stamp(self.root, reference)?, self.walk)?
-            self.relocation.copy(page)?
-            drop(page)
-            self.walk.release(charge)?
-            self.relocation.fold()?
+        self.relocation.begin()?
+        mut stream = RelocationSelections.open(self.root, roots, self.walk, self.pages, self.moved)?
+        result = self.copy_selections(stream)
+        self.relocation.end_reads()
+        stream.close()?
+        return result
+
+    def copy_selections(mut self, mut stream: RelocationSelections) -> Result[None, StoreError]:
+        """Keep the fallible stream body separate so its owner always closes the source mapping scope."""
+        while let Some(entry) = stream.next(self.seen)?:
+            self.relocation.copy(entry)?
         return Ok(None)
 
     def spread(mut self, mut plan: Plan, reference: str) -> Result[None, StoreError]:
@@ -268,7 +282,6 @@ pub class Repacking:
     def reserve_page(mut self, reference: str) -> Result[int, StoreError]:
         """Reserve one page's decode on the open path until its branch finishes."""
         charge = page_working_bytes(self.root, reference).map_err(index_failure)?
-        self.relocation.prepare_page(charge)?
         self.walk.reserve(charge, reference).map_err(
             (_) => failure(
                 StoreFailure.Resource, reference,
@@ -296,41 +309,45 @@ pub model Repacked:
 
     pub snapshot: Snapshot
     pub relocated: Relocated = Relocated()
+    # Protected files can become eligible when readers end without moving the logical generation.
+    pub census_clean: bool = true
 
 
 pub def compacted_packs(
-    root: Path, latest: Snapshot, working_bytes: int, verified: VerifiedPages,
+    root: Path, latest: Snapshot, working_bytes: int, verified: VerifiedPages, protected: CollectionNames,
 ) -> Result[Repacked, StoreError]:
     """
     Rewrite the live pages of mostly-dead index packs into bounded packs and switch every view to the roots that name
-    it, so the sweep that follows drops the old packs; `latest` itself when no pack is mostly dead and no segment is
-    chosen for relocation (see `segment_relocation`).
+    it, so the sweep drops old unprotected packs. Return `latest` when no file has worthwhile debt. Files a retained
+    old selection still needs stay in place; their debt leaves the census unproven until protection ends.
 
     A commit's pack holds every page it wrote and later commits replace most of them, so one live page used to keep a
-    whole pack. A pack is mostly dead when less than half its bytes are pages the current views reach. The rewritten
-    pages hold the same entries, so every lookup answers as before. The new packs are installed and their names ordered
+    whole pack. The shared debt threshold decides whether a pack is worth rewriting. Protected files stay put. The
+    rewritten pages hold the same entries, so every lookup answers as before. The new packs and their names are ordered
     before the switch, the store's one visibility boundary: a process stopped before `CURRENT` names the compacted
     generation leaves the previous one, whose packs are all still present. The caller holds publication's lock.
     """
     staged = publication_staging(root).joinpath(f"repack-{id()}")
     remove_tree(staged)
     ensure_directory(staged)?
-    result = repack_views(root, latest, staged, working_bytes, verified)
+    result = repack_views(root, latest, staged, working_bytes, verified, protected)
     remove_tree(staged)
     return result
 
 
 def repack_views(
-    root: Path, latest: Snapshot, staged: Path, working_bytes: int, verified: VerifiedPages,
+    root: Path, latest: Snapshot, staged: Path, working_bytes: int, verified: VerifiedPages, protected: CollectionNames,
 ) -> Result[Repacked, StoreError]:
     """1. Count pages once across views. 2. Rewrite in bounded packs. 3. Switch all roots after installation."""
     # 1. Count shared physical pages once, hashing only those the previous collection did not check.
-    mut traversal = Repacking.open(root, staged, working_bytes, verified)?
+    mut traversal = Repacking.open(root, staged, working_bytes, verified, Some(protected))?
     for entry in latest.views.as_ref():
         traversal.count(verified.visit(select_manifest_root(latest, entry.view, entry.root), entry.root, false))?
     packs = traversal.choose()?
     if not traversal.relocation.choose()? and not packs:
-        return Ok(Repacked(snapshot=latest))
+        return Ok(Repacked(
+            snapshot=latest, census_clean=traversal.census_clean(),
+        ))
     traversal.settle([entry.root for entry in latest.views.as_ref()])?
 
     # 2. Rewrite each changed branch once, keeping the previous snapshot readable.
@@ -353,10 +370,12 @@ def repack_views(
         frames=traversal.relocation.frames, segments=traversal.relocation.segments,
         segment_bytes=traversal.relocation.segment_bytes,
     )
-    return Ok(Repacked(snapshot=published, relocated=moved))
+    return Ok(Repacked(
+        snapshot=published, relocated=moved, census_clean=traversal.census_clean(),
+    ))
 
 
-def require_level(reference: str, level: int, parent_level: int) -> Result[None, StoreError]:
+pub def require_level(reference: str, level: int, parent_level: int) -> Result[None, StoreError]:
     """Reject cycles or links to a non-adjacent level before descending or reusing a checked page."""
     if level < 0 or level >= parent_level or (parent_level < 64 and level + 1 != parent_level):
         return Err(failure(StoreFailure.Format, reference, "index child has the wrong level"))

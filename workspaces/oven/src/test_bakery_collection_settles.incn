@@ -11,6 +11,11 @@ from pub::internal_models.records import encode_record_key
 from scratch import scratch_directory
 from store_path_conversion import snapshot
 
+from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+static written_bytes: int = 0
+
 
 pub def test_a_second_collection_of_a_settled_bakery_reclaims_no_layout() -> Result[None, str]:
     """The claims a collection takes and retires itself are no layouts, so a collection with no work counts none."""
@@ -67,9 +72,25 @@ pub def test_history_naming_a_generation_the_mark_expires_leaves_in_the_same_col
     assert first.compacted_frames <= 1, "collection copied a retained row before expiring it"
     left = store_result(keys_with_prefix(store_result(snapshot(store))?, RETAINED_PREFIX))?
     assert len(left) == 0, f"the collection that expired the generation kept {len(left)} rows naming it"
-    second = collect(store, 0)?
+    written_bytes = 0
+    observe_work(WorkObserver(start=Some(start_writes), finish=Some(count_writes)))
+    collected = collect(store, 0)
+    observe_work(WorkObserver())
+    second = collected?
     assert_reclaimed_nothing(second)
+    assert written_bytes == 0, f"the immediate second collection wrote {written_bytes} bytes"
     return Ok(None)
+
+
+def start_writes() -> Option[Clock]:
+    """Enable the ordinary work observer only around the immediate second collection."""
+    return begin_span(true)
+
+
+def count_writes(operation: Operation, key: str, clock: Option[Clock], size: int, records: int) -> None:
+    """Count actual file writes, including the collector's aggregated private marker writes."""
+    if clock is not None and operation == Operation.StoreFileWrite:
+        written_bytes += size
 
 
 def assert_reclaimed_nothing(second: Collected) -> None:

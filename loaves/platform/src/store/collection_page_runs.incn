@@ -5,7 +5,10 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.store.collection_names import membership_bytes
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, ensure_directory, failure, index_failure, io_failure, natural
+from loaf.store.files import (
+    StoreError, begin_work, ensure_directory, failure, index_failure, io_failure, natural, record_work,
+)
+from loaf.trace.schema import Operation
 from loaf.store.frame_order import FrameOrder, FrameRun
 from loaf.store.index import Entry, IndexCursor, Location
 from loaf.store.path import StorePath as Path
@@ -124,7 +127,9 @@ pub class VisitLedger:
             directory = self.root.joinpath("segments")
             ensure_directory(directory)?
             path = directory.joinpath(name + ".seg")
+            writing = begin_work()
             path.store_write_bytes(data).map_err((error) => io_failure(path, error))?
+            record_work(Operation.StoreFileWrite, path.value, writing, bytes=len(data))
             self.location = Some(Location.shared_value(name, len(data), digest))
             drop(data)
             self.work.release(2048)?

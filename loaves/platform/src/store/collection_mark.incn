@@ -29,6 +29,7 @@ from std.primitives.hex import hexlify
 from loaf.path_components import place_below
 from loaf.store import Snapshot
 from loaf.store.collection_names import CollectionNames
+from loaf.store.collection_debt import deferred_frame_bytes
 from loaf.store.files import StoreError, begin_work, failure, io_failure, place_barriered, read_text, record_work
 from loaf.store.failure_kind import StoreFailure
 from loaf.trace.schema import Operation
@@ -48,10 +49,11 @@ const SWEPT: FrozenList[tuple[str, str]] = [
 
 
 pub model SteadyLayouts:
-    """What a collection that used the recorded mark reports of the segments it kept."""
+    """Retained segment bytes, counted live bytes and known deferred frame debt from a reusable mark."""
 
     pub segment_bytes: int = 0
     pub live_segment_bytes: int = 0
+    pub deferred_segment_bytes: int = 0
 
 
 pub model RecordedMark:
@@ -195,6 +197,7 @@ pub model RecordedMark:
                     live = found
                 result.segment_bytes += size
                 result.live_segment_bytes += min([live, size])
+                result.deferred_segment_bytes += deferred_frame_bytes(size, live)
             return Ok(Some(true))
         if path.is_symlink():
             return Ok(Some(false))
