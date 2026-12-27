@@ -1,5 +1,6 @@
 //! Select the installed standard providers for native Rust fixtures.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use incan_driver::unit::UnitDescription;
@@ -35,14 +36,21 @@ pub(crate) fn selected_debug() -> Result<Arc<LoafIndex>, String> {
 
 /// Describe one fixture with its actual profile and admit the exact standard and native providers Oven selected.
 fn load(profile: &str) -> Result<Arc<LoafIndex>, String> {
-    let prelude = incan_lang::lang::stdlib::find_namespace(incan_lang::lang::stdlib::STDLIB_PRELUDE_SEGMENT)
-        .and_then(|namespace| namespace.package)
-        .ok_or("the standard prelude has no owning Loaf")?;
     let directory = tempfile::tempdir().map_err(|why| why.to_string())?;
     let source = directory.path().join("prelude_probe.incn");
     std::fs::write(&source, "def main() -> None:\n    pass\n").map_err(|why| why.to_string())?;
     let descriptor = super::tests::describe_native_fixture(&source, profile).map_err(|why| why.to_string())?;
     let unit = UnitDescription::parse(&descriptor, &source).map_err(|why| why.message)?;
+    from_unit(&unit)
+}
+
+/// Admit the fixture's standard providers, frozen native headers and graph-selected Rust facts from its own unit.
+/// A trivial prelude probe has no demand for Rust items that only the fixture imports, so executable fixtures pass
+/// the same unit they compile. The returned shared index lives through checking and Body IR construction.
+pub(super) fn from_unit(unit: &UnitDescription) -> Result<Arc<LoafIndex>, String> {
+    let prelude = incan_lang::lang::stdlib::find_namespace(incan_lang::lang::stdlib::STDLIB_PRELUDE_SEGMENT)
+        .and_then(|namespace| namespace.package)
+        .ok_or("the standard prelude has no owning Loaf")?;
     if !unit.loaves.iter().any(|loaf| loaf.standard && loaf.name == prelude) {
         return Err("Oven's unit descriptor has no standard prelude".into());
     }
@@ -62,6 +70,10 @@ fn load(profile: &str) -> Result<Arc<LoafIndex>, String> {
             .iter()
             .map(|native| (native.name.as_str(), native.path.as_path())),
     );
+    if let Some(path) = &unit.graph_rust_demand {
+        let facts = LoafIndex::read_rust_abi_cache(path).map_err(|why| why.to_string())?;
+        index.add_rust_fact_cache(&BTreeSet::new(), facts);
+    }
     Ok(Arc::new(index))
 }
 

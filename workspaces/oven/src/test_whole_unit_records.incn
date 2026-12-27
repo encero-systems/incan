@@ -3,6 +3,7 @@ Units the records producer cannot give per-declaration records are compiled whol
 inputs: one canonical spelling of a request's unit options names one engine unit, and an unchanged rerun does no work.
 """
 
+from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -191,9 +192,11 @@ def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> 
     trace = project.joinpath(label).joinpath("trace")
     store = project.joinpath(label).joinpath("bakery")
     make_directory(trace)?
+    # `tools` is a language command: the engine binary answers it as `incan`, whatever its file is named.
     outcome = Command
         .new(binary)
         .current_dir(project.0)
+        .arg0("incan")
         .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
         .env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0)

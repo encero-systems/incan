@@ -96,6 +96,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | Namespace | Runtime facet | Submodules | Activates soft keywords |
 |---|---|---|---|
 | `std.web` | `incan_std_web` | `std.web.app`, `std.web.routing`, `std.web.request`, `std.web.response`, `std.web.macros`, `std.web.prelude` | - |
+| `std.http` | `incan_std_web` | - | - |
 | `std.data` | `incan_std_data` | - | - |
 | `std.db` | - | - | - |
 | `std.testing` | `incan_std_testing` | - | - |
@@ -103,6 +104,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.registry` | - | - | - |
 | `std.telemetry` | - | `std.telemetry.core` | - |
 | `std.environ` | - | - | - |
+| `std.process` | - | - | - |
 | `std.async` | `incan_std_async` | `std.async.time`, `std.async.task`, `std.async.channel`, `std.async.race`, `std.async.sync`, `std.async.prelude` | - |
 | `std.interop` | - | - | - |
 | `std.serde` | `incan_std_data` | `std.serde.json` | - |
@@ -116,7 +118,7 @@ Soft keywords are only reserved when one of their activating `std.*` namespaces 
 | `std.math` | - | - | - |
 | `std.fs` | - | `std.fs.path`, `std.fs.file`, `std.fs.locking`, `std.fs.metadata`, `std.fs.glob`, `std.fs.prelude` | - |
 | `std.datetime` | - | `std.datetime.runtime`, `std.datetime.civil`, `std.datetime.civil.intervals`, `std.datetime.civil.naive`, `std.datetime.civil.offset`, `std.datetime.error`, `std.datetime.prelude` | - |
-| `std.runtime` | - | `std.runtime.prelude`, `std.runtime.host`, `std.runtime.host.clock`, `std.runtime.host.env`, `std.runtime.host.fs`, `std.runtime.host.http`, `std.runtime.host.model`, `std.runtime.host.process`, `std.runtime.host.tool` | - |
+| `std.runtime` | - | `std.runtime.prelude`, `std.runtime.capabilities`, `std.runtime.providers`, `std.runtime.host`, `std.runtime.host.clock`, `std.runtime.host.env`, `std.runtime.host.fs`, `std.runtime.host.http`, `std.runtime.host.model`, `std.runtime.host.process`, `std.runtime.host.tool` | - |
 | `std.graph` | - | - | - |
 | `std.uuid` | - | - | - |
 | `std.regex` | - | `std.regex._core`, `std.regex._replacement`, `std.regex.types`, `std.regex.prelude` | - |
@@ -314,7 +316,7 @@ User-defined decorators are accepted on top-level `def` and `async def` declarat
 def parse(value: int) -> int:
     return value
 
-def as_int(func: Callable[(int) -> str]) -> Callable[(int) -> int]:
+def as_int(func: (int) -> str) -> (int) -> int:
     return parse
 
 @as_int
@@ -336,7 +338,7 @@ def main() -> None:
 | Refusals | `INCAN-T0001`: a decorator that is not callable, a factory call that does not return a callable, a decorator result that is not callable, a decorated callable of a type the decorator does not accept, a type-valued factory argument such as `@name(int)`, and a user-defined decorator on a class, model, trait, enum, newtype, field, alias or module declaration. |
 
 ```incan
-def registered[F](function_ref: str) -> Callable[(F) -> F]:
+def registered[F](function_ref: str) -> ((F) -> F):
     return (func) => func
 
 @registered("incql.functions.col")
@@ -686,7 +688,7 @@ Class, model, trait, enum, newtype, field, alias and module declarations accept 
 | ContainsKey | `contains_key` |  | Return true if the dict contains a key. | RFC 009 | 0.6 | Stable |
 | Clear | `clear` |  | Remove all elements from the dict in place. | RFC 129 | 0.6 | Stable |
 | Pop | `pop` |  | `pop(key)` removes the entry for `key` and returns `Some(value)`, or `None` when the key is absent; `pop(key, default)` returns the removed value, or `default` when the key is absent. The stored value moves out of the dict; nothing is copied. | RFC 009 | 0.6 | Stable |
-| SetDefault | `setdefault` |  | `setdefault(key, default)` inserts `default` for `key` when the key is absent, and returns the value stored for `key`. The result is a writable view of the stored value: `counts.setdefault(word, []).append(line)` changes the list in the dict. The default is evaluated before the call, whether or not it is inserted, and the key is copied only when it is inserted. While the view lives it is the only access to the dict; another access to the dict in that time is refused with `INCAN-T0126`. Bound to a new local, the result stays that view while the local lives: after `mut count = counts.setdefault(word, 0)`, `count += 1` changes the stored count. A local not marked `mut` cannot change a value that is copied by assignment, such as an `int`, so `first = counts.setdefault(word, 0)` holds a copy and the dict is free again after the call. | RFC 009 | 0.6 | Stable |
+| SetDefault | `setdefault` |  | `setdefault(key, default)` inserts `default` for `key` when the key is absent, and returns the value stored for `key`. The result is a writable view of the stored value: `counts.setdefault(word, []).append(line)` changes the list in the dict. The default is evaluated before the call, whether or not it is inserted, and the key is copied only when it is inserted. While the view lives it is the only access to the dict; another access to the dict in that time is refused with `INCAN-T0126`. Bound to a new local, the result stays that view while the local lives: after `mut count = counts.setdefault(word, 0)`, `count += 1` changes the stored count. | RFC 009 | 0.6 | Stable |
 | Items | `items` |  | Return the key and value of every entry as pairs, in the dict's iteration order, as `keys()` and `values()` give them. A `for key, value in table.items():` loop reads each entry where it is stored, without copying the key or the value, and a body that changes `value` changes the value stored in the dict, as a loop over `values()` does. Any other use of the result is a list of copied pairs. | RFC 009 | 0.6 | Stable |
 
 #### Kept and in-place dict lookups
@@ -708,7 +710,7 @@ Any other lookup of such a value is refused with `INCAN-T0118`: a named result (
 
 | Id | Canonical | Aliases | Description | RFC | Since | Stability |
 |---|---|---|---|---|---|---|
-| Add | `add` |  | Add a value to the set. | RFC 009 | 0.1 | Stable |
+| Add | `add` |  | Add a value to the set, and return `true` when it was not there before. | RFC 009 | 0.1 | Stable |
 | Contains | `contains` |  | Return true if the set contains a value. | RFC 009 | 0.1 | Stable |
 | Clear | `clear` |  | Remove all elements from the set in place. | RFC 129 | 0.6 | Stable |
 
