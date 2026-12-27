@@ -8,7 +8,7 @@ from c_interop import parse_c_targets
 from cli_help import refused_option
 from features import FeatureRequest
 from git_pins import GitSource
-from git_sources import GitRevisionKind
+from git_sources import GIT_ARCHIVE_PROFILE, GitRevisionKind
 from home_paths import TOOLCHAIN
 from intake import (
     ManifestReader,
@@ -736,6 +736,8 @@ def git_entry(local: LockLoaf, source: GitSource) -> LockLoaf:
     entry.path = source.location
     entry.source = pin.repository
     entry.checksum = pin.digest
+    entry.git_archive = GIT_ARCHIVE_PROFILE
+    entry.git_loaf = pin.loaf.unwrap_or("")
     entry.commit = pin.commit
     if pin.kind == GitRevisionKind.Rev:
         entry.rev = pin.revision

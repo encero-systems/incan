@@ -1,0 +1,295 @@
+"""Resolve opt-in workspace versions before any consumer sees a project's identity."""
+
+from std import toml
+from std.fs import Path
+from std.toml import TomlValue
+from rust::std::str import from_utf8
+from files import read
+from manifest_errors import IntakeError, IntakeErrorKind
+from manifest_fields import refusal, required, table
+from semver_req import parse_version
+from workspace_inheritance import WorkspaceMembers, project_placement, workspace_members
+
+
+pub model VersionDocument:
+    """One parsed manifest generation lent by the operation that owns its source evidence."""
+
+    pub parsed: TomlValue
+
+
+pub trait VersionLookup:
+    """Lend one parsed manifest generation to identity resolution without a stored callback adapter."""
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]: ...
+
+    def permits_directory(self, directory: Path) -> bool: ...
+
+
+pub model FilesystemVersions with VersionLookup:
+    """A standalone operation's ordinary filesystem lookup."""
+
+    def version_document(self, directory: Path) -> Result[VersionDocument, IntakeError]:
+        """Read one generation when no preparation memo is available."""
+        return read_document(directory)
+
+    def permits_directory(self, directory: Path) -> bool:
+        """Ordinary filesystem workspace discovery may walk through every ancestor."""
+        return true
+
+
+pub model ResolvedVersion:
+    """The concrete identity and, only for an inheritor, the root manifest that owns its value."""
+
+    pub value: str
+    pub workspace_manifest: Option[str] = None
+    pub inputs: list[str] = []
+    # Reuse the membership already validated with this value when intake adopts its root workspace.
+    pub membership: Option[WorkspaceMembers] = None
+
+
+pub def inherits_version(document: TomlValue, manifest: str) -> Result[bool, IntakeError]:
+    """Validate the entire opt-in; a version is inherited whole, with no member-local overrides."""
+    root = table(document, manifest, [])?
+    if "project" not in root:
+        return Ok(false)
+    project = table(root["project"], manifest, ["project"])?
+    if "version" not in project:
+        return Ok(false)
+    if let Ok(_) = project["version"].as_str():
+        return Ok(false)
+    field = ["project", "version"]
+    remedy = 'write version = { workspace = true } to inherit, or version = "1.2.3" for a member-local version'
+    entry = project["version"].as_table().map_err(
+        (error) => refusal(manifest, field, IntakeErrorKind.Invalid, f"{error.message()}; {remedy}"),
+    )?
+    for key in sorted([key for key in entry.keys()]):
+        if key != "workspace":
+            detail = f"unsupported key `{key}`; inherit the whole version with version = {{ workspace = true }}"
+            return Err(refusal(manifest, field + [key], IntakeErrorKind.Unsupported, detail))
+    if "workspace" not in entry:
+        return Err(refusal(manifest, field, IntakeErrorKind.Missing, remedy))
+    enabled = entry["workspace"].as_bool().map_err(
+        (error) => refusal(manifest, field + ["workspace"], IntakeErrorKind.Invalid, f"{error.message()}; {remedy}"),
+    )?
+    if not enabled:
+        return Err(refusal(manifest, field, IntakeErrorKind.Invalid, remedy))
+    return Ok(true)
+
+
+pub def shared_version(value: TomlValue, manifest: str) -> Result[Option[str], IntakeError]:
+    """Validate the root's sole inheritable identity field once, naming the root for every malformed declaration."""
+    workspace = table(value, manifest, ["workspace"])?
+    if "project" not in workspace:
+        return Ok(None)
+    field = ["workspace", "project"]
+    project = table(workspace["project"], manifest, field)?
+    for key in sorted([key for key in project.keys()]):
+        if key != "version":
+            detail = (
+                f"unsupported shared identity `{key}`; declare it per member in [project]; "
+                + "only version is inherited"
+            )
+            return Err(refusal(manifest, field + [key], IntakeErrorKind.Unsupported, detail))
+    if "version" not in project:
+        return Ok(None)
+    version = project["version"].as_str().map_err((error) => refusal(
+        manifest, field + ["version"], IntakeErrorKind.Invalid,
+        f'{error.message()}; write a SemVer string such as version = "1.2.3"',
+    ))?
+    parse_version(version).map_err((reason) => refusal(
+        manifest, field + ["version"], IntakeErrorKind.Invalid,
+        f'workspace version `{version}` is invalid: {reason}; write a SemVer string such as version = "1.2.3"',
+    ))?
+    return Ok(Some(version))
+
+
+pub def resolve_version(
+    document: VersionDocument, manifest: str,
+) -> Result[ResolvedVersion, IntakeError]:
+    """Resolve identity for a standalone intake operation without a caller-owned manifest memo."""
+    return resolve_version_with(document, manifest, FilesystemVersions())
+
+
+pub def resolve_version_with[Lookup with VersionLookup](
+    document: VersionDocument, manifest: str, lookup: Lookup,
+) -> Result[ResolvedVersion, IntakeError]:
+    """
+    Resolve a literal without filesystem work, or an opt-in against its nearest workspace and actual membership.
+
+    1. Return a member-local string without ancestor lookup.
+    2. Require the shared value from the nearest owning workspace, retaining every lookup input for capture.
+
+    The caller owns `lookup` and its lifetime. Intake supplies its existing snapshot memo, sharing authenticated
+    root reads with every member and retaining those root digests for lock reconciliation.
+    """
+    # 1. A literal keeps its independent identity and adds no ancestor evidence.
+    root = table(document.parsed, manifest, [])?
+    if "project" not in root:
+        if "workspace" in root:
+            detail = "a virtual workspace is not a project: select its members with --workspace or --member"
+            return Err(refusal(manifest, ["project"], IntakeErrorKind.Missing, detail))
+        return Err(refusal(manifest, ["project"], IntakeErrorKind.Missing, "project identity is required"))
+    project = table(root["project"], manifest, ["project"])?
+    if not inherits_version(document.parsed, manifest)?:
+        return Ok(ResolvedVersion(value=required(project, "version", manifest, ["project", "version"])?))
+    # 2. Workspace ownership and the required value use the same lookup route as root mutation planning.
+    inherited = inherited_version_with(document, manifest, lookup)?
+    return inherited.require_value(manifest)
+
+
+pub model InheritedVersion:
+    """Validated workspace ownership, retaining an absent scalar so `--set` can introduce it before members inherit."""
+
+    pub workspace_manifest: str
+    pub value: Option[str]
+    pub membership: WorkspaceMembers
+    pub inputs: list[str] = []
+
+    pub def require_value(self, manifest: str) -> Result[ResolvedVersion, IntakeError]:
+        """Require the shared scalar for intake, naming both the member and owning root on a missing value."""
+        match self.value:
+            Some(value) => return Ok(ResolvedVersion(
+                value=value, workspace_manifest=Some(self.workspace_manifest), inputs=self.inputs,
+                membership=Some(self.membership),
+            ))
+            None =>
+                detail = (
+                    f'{self.workspace_manifest} declares no [workspace.project] version; '
+                    + 'add it there or write version = "1.2.3" in this member'
+                )
+                return Err(refusal(
+                    manifest, ["project", "version"], IntakeErrorKind.Missing, detail,
+                ).with_inputs(self.inputs))
+
+
+pub def inherited_version_with[Lookup with VersionLookup](
+    document: VersionDocument, manifest: str, lookup: Lookup,
+) -> Result[InheritedVersion, IntakeError]:
+    """
+    Find the nearest owning workspace for an already validated opt-in, without requiring its optional shared value.
+
+    The command may introduce that value; intake calls `require_value`. Both use this one membership and ancestor
+    route, retaining absent candidates and refusals as capture inputs through the caller's existing lookup.
+    """
+    # An admitted or editor source inherits from its original workspace placement.
+    absolute = Path(manifest).absolute().map_err(
+        (error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message()),
+    )?
+    member, _ = project_placement(absolute.parent())?
+    mut directory = member.clone()
+    mut inputs: list[str] = []
+    # Keep absent candidates too, so a newly created nearer root invalidates this lookup.
+    while true:
+        if not lookup.permits_directory(directory):
+            break
+        if directory.0 != member.0:
+            inputs.append(directory.joinpath("loaf.toml").0)
+        if directory.0 == member.0 or directory.joinpath("loaf.toml").is_file():
+            candidate = ancestor_document(document, member, directory, lookup)
+                .map_err((error) => error.with_inputs(inputs))?
+            candidate_root = table(candidate.parsed, directory.joinpath("loaf.toml").0, [])
+                .map_err((error) => error.with_inputs(inputs))?
+            if "workspace" in candidate_root:
+                resolved = resolve_in_workspace(
+                    member, manifest, directory, candidate_root["workspace"],
+                )
+                    .map_err((error) => error.with_inputs(inputs))?
+                return Ok(InheritedVersion(
+                    value=resolved.value, workspace_manifest=resolved.workspace_manifest, inputs=inputs,
+                    membership=resolved.membership,
+                ))
+        parent = directory.parent()
+        if parent.0 == directory.0 or parent.0 == "":
+            break
+        directory = parent
+    detail = (
+        'project is not a workspace member; write version = "1.2.3" '
+        + 'or add it to a workspace with a shared version'
+    )
+    return Err(refusal(manifest, ["project", "version"], IntakeErrorKind.Missing, detail).with_inputs(inputs))
+
+
+def ancestor_document[Lookup with VersionLookup](
+    document: VersionDocument, member: Path, directory: Path, lookup: Lookup,
+) -> Result[VersionDocument, IntakeError]:
+    """Use the already parsed member or request exactly one ancestor generation."""
+    if directory.0 == member.0:
+        return Ok(document)
+    return lookup.version_document(directory)
+
+
+def resolve_in_workspace(
+    member: Path, manifest: str, directory: Path, declaration: TomlValue,
+) -> Result[InheritedVersion, IntakeError]:
+    """Validate shared identity and glob/exclusion membership before granting the root's version to one project."""
+    root_manifest = directory.joinpath("loaf.toml").0
+    workspace = table(declaration, root_manifest, ["workspace"])?
+    membership = workspace_members(directory, workspace, root_manifest)?
+    if not membership.holds(member):
+        detail = (
+            f'project is not a member of {root_manifest}; list it in members without an exclude, '
+            + 'or write version = "1.2.3"'
+        )
+        return Err(refusal(manifest, ["project", "version"], IntakeErrorKind.Invalid, detail))
+    version = shared_version(declaration, root_manifest)?
+    return Ok(InheritedVersion(value=version, workspace_manifest=root_manifest, membership=membership))
+
+
+pub def read_document(directory: Path) -> Result[VersionDocument, IntakeError]:
+    """Read one manifest for callers without a preparation memo; a caller with a snapshot passes its own lookup."""
+    manifest = directory.joinpath("loaf.toml").0
+    source = read(Path(manifest)).map_err((reason) => refusal(manifest, [], IntakeErrorKind.Missing, reason))?
+    parsed = toml.parse(source).map_err((error) => refusal(manifest, [], IntakeErrorKind.Invalid, error.message()))?
+    return Ok(VersionDocument(parsed=parsed))
+
+
+pub def replace_version(source: str, document: TomlValue, field: str, version: str) -> Result[str, str]:
+    """Replace only an authored TOML value span, preserving comments, Unicode and all bytes outside that value."""
+    value = document.get_value(field).map_err((error) => error.message())?
+    match value.location():
+        None => return Err(f"{field}: the version has no source span")
+        Some(span) =>
+            raw = source.encode()
+            token = str(from_utf8(raw[span.byte_start:span.byte_end]).map_err((error) => str(error))?)
+            mut replacement = f'"{version}"'.encode()
+            if token.startswith("'"):
+                replacement = f"'{version}'".encode()
+            changed = raw[:span.byte_start] + replacement + raw[span.byte_end:]
+            return from_utf8(changed).map((text) => str(text)).map_err((error) => str(error))
+
+
+pub def introduce_shared_version(source: str, document: TomlValue, version: str) -> Result[str, str]:
+    """Insert the absent shared scalar into an existing table or inline table, preserving all authored bytes."""
+    root = document.as_table().map_err((error) => error.message())?
+    workspace = root["workspace"].as_table().map_err((error) => error.message())?
+    raw = source.encode()
+    if "project" in workspace:
+        project = workspace["project"]
+        span = match project.location():
+            Some(found) => found
+            None => return Err("workspace.project has no source span")
+        token = raw[span.byte_start:span.byte_start + 1]
+        if token == b"{":
+            return inserted(raw, span.byte_start + 1, f' version = "{version}" ')
+        # A normal empty table can have a trailing header comment and need not end in a newline.
+        newline = b"\n"[0]
+        for end in range(span.byte_start, len(raw)):
+            if raw[end] == newline:
+                return inserted(raw, end + 1, f'version = "{version}"\n')
+        return inserted(raw, len(raw), f'\nversion = "{version}"\n')
+    if let Some(span) = root["workspace"].location():
+        if raw[span.byte_start:span.byte_start + 1] == b"{":
+            mut separator = " "
+            if len(workspace) > 0:
+                separator = ", "
+            return inserted(raw, span.byte_start + 1, f' project = {{ version = "{version}" }}' + separator)
+    mut separator = ""
+    if not source.endswith("\n"):
+        separator = "\n"
+    return Ok(source + separator + f'[workspace.project]\nversion = "{version}"\n')
+
+
+def inserted(source: bytes, offset: int, text: str) -> Result[str, str]:
+    """Insert new TOML text at a source byte boundary without reserializing any existing content."""
+    changed = source[:offset] + text.encode() + source[offset:]
+    return from_utf8(changed).map((text) => str(text)).map_err((error) => str(error))

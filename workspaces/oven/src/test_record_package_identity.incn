@@ -101,7 +101,8 @@ pub def test_incomplete_package_identities_have_no_stored_selector() -> Result[N
     temporary = scratch_directory()?
     root = temporary.path()
     for package_case in [
-        ("bare", "crm", Some(REGISTRY), "the manifest does not declare a scoped package name"),
+        ("bare", "crm", Some(REGISTRY),
+            "loaf.toml [project].name must be scoped, such as name = \"example/catalog\""),
         ("default_registry", "example/crm", None,
             "the manifest does not declare registry-id and the toolchain has no default"),
     ]:

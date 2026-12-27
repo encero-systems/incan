@@ -15,6 +15,9 @@ from unit_freshness import Key, compiler_fingerprint, fingerprint
 from unit_publication import publication, source_origins
 from invocation_identity import invocation_facts
 from local_admission import require_admitted_reads
+from intake import ManifestReader
+from rust_source_reads import require_declared_reads
+from rust_fact_out import PreparedOut
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
 from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
@@ -52,11 +55,13 @@ pub def library_key(
     source_root: str = "",
     state: Option[Path] = None,
     source_pass: PassReads = PassReads(),
+    reader: ManifestReader = ManifestReader(),
+    published: Option[PreparedOut] = None,
 ) -> Result[Key, str]:
     """Identify admitted Rust inputs, or explicitly refuse portable identity while allowing an uncached local bake."""
     match observed_library_key(
         project, directory, dependencies, arguments, environment, linked, toolchain,
-        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass,
+        compiler, content_symbols, source_root, state.unwrap_or(directory), source_pass, reader, published,
     ):
         Ok(key) => return Ok(key)
         Err(reason) =>
@@ -78,11 +83,13 @@ def observed_library_key(
     source_root: str,
     state: Path,
     source_pass: PassReads,
+    reader: ManifestReader,
+    published: Option[PreparedOut],
 ) -> Result[Key, str]:
     """
     Key the actual compiler inputs; unavailable dependency evidence prevents reuse.
 
-    1. Read the files and environment keys rustc recorded; a unit without a current scan names no identity.
+    1. Read rustc's inventory and enforce its Loaf's source selection; a missing scan names no identity.
     2. Reconcile their current contents, read in this checkout, and the exact linked libraries.
     3. Bind them to the compiler, arguments and package environment, spelling the project's own paths from it.
     """
@@ -92,6 +99,7 @@ def observed_library_key(
     text = read(dependencies)?
     paths, variables = dependency_inputs(text)?
     selected = source_paths(project, dependencies, arguments, paths)?
+    require_declared_reads(project, selected, reader, published)?
     if source_root != "":
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)

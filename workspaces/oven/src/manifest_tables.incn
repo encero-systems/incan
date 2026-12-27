@@ -11,9 +11,12 @@ from manifest_fields import (
 )
 from manifest_dependencies import dependency_replacement, moved_dependencies
 from manifest_environments import validate_environment
+from workspace_version import shared_version
 
 
-pub def validate_workspace(root: Dict[str, TomlValue], manifest: str) -> Result[None, IntakeError]:
+pub def validate_workspace(
+    root: Dict[str, TomlValue], manifest: str,
+) -> Result[None, IntakeError]:
     """
     A `[workspace]` table, with the tables 0.5.1 accepted in it:
 
@@ -33,8 +36,9 @@ pub def validate_workspace(root: Dict[str, TomlValue], manifest: str) -> Result[
         return moved_dependencies(workspace["rust-dependencies"], field, "[workspace.dependencies]", manifest)
     if "rust-dev-dependencies" in workspace:
         return moved_test_dependencies(workspace["rust-dev-dependencies"], manifest)
-    keys = ["members", "default-members", "exclude", "dependencies", "envs", "policy", "sources"]
+    keys = ["members", "default-members", "exclude", "dependencies", "envs", "policy", "sources", "project"]
     allowed(workspace, keys, manifest, ["workspace"])?
+    _ = shared_version(root["workspace"], manifest)?
     # 1. Member directories.
     for key in ["members", "default-members", "exclude"]:
         if key in workspace:
@@ -89,6 +93,8 @@ pub def refuse_moved_tables(root: Dict[str, TomlValue], manifest: str) -> Result
     3. `[tool.incan.envs.NAME]` is `[envs.NAME]`.
     """
     # 1. Rust dependency tables.
+    if "build-dependencies" in root:
+        return build_dependency_refusal(root["build-dependencies"], ["build-dependencies"], manifest)
     if "rust-dev-dependencies" in root:
         return moved_dependencies(
             root["rust-dev-dependencies"],
@@ -98,6 +104,8 @@ pub def refuse_moved_tables(root: Dict[str, TomlValue], manifest: str) -> Result
         )
     if "rust" in root:
         facet = table(root["rust"], manifest, ["rust"])?
+        if "build-dependencies" in facet:
+            return build_dependency_refusal(facet["build-dependencies"], ["rust", "build-dependencies"], manifest)
         if "dependencies" in facet:
             return moved_dependencies(facet["dependencies"], ["rust", "dependencies"], "[dependencies]", manifest)
         if "dev-dependencies" in facet:
@@ -172,12 +180,13 @@ pub def validate_facets(
         mut keys = ["name", "type", "edition", "source", "bin", "lib", "build-script", "lints"]
         if issued:
             keys.append("facts")
+        refuse_native_link(rust_facet, manifest)?
         allowed(rust_facet, keys, manifest, ["rust"])?
         for key in ["name", "type", "edition"]:
             if key in rust_facet:
                 value = required(rust_facet, key, manifest, ["rust", key])?
-                if key == "type" and value not in ["lib", "proc-macro"]:
-                    return Err(refusal(manifest, ["rust", key], IntakeErrorKind.Invalid, "unsupported Rust type"))
+                if key == "type":
+                    validate_library_type(value, manifest)?
                 if key == "edition" and value not in ["2015", "2018", "2021", "2024"]:
                     return Err(refusal(manifest, ["rust", key], IntakeErrorKind.Invalid, "unsupported Rust edition"))
         if "source" in rust_facet:
@@ -188,17 +197,19 @@ pub def validate_facets(
         if "bin" in rust_facet:
             validate_binaries(rust_facet["bin"], manifest)?
         if "lib" in rust_facet:
-            if let Ok(library) = rust_facet["lib"].as_table():
-                if "unstable_features" in library:
-                    features = {"unstable_features": library["unstable_features"]}
-                    read_access(features, BINARY_SEPARATOR, manifest, ["rust", "lib"])?
+            library = table(rust_facet["lib"], manifest, ["rust", "lib"])?
+            allowed(library, ["unstable_features"], manifest, ["rust", "lib"])?
+            if "unstable_features" in library:
+                features = {"unstable_features": library["unstable_features"]}
+                read_access(features, BINARY_SEPARATOR, manifest, ["rust", "lib"])?
         if flag(rust_facet, "build-script", false, manifest, ["rust"])? and not issued:
             return Err(
                 refusal(
                     manifest,
                     ["rust", "build-script"],
                     IntakeErrorKind.Unsupported,
-                    f"{project_name} requires a recorded build fact for this exact binding",
+                    f"rust.build-script = true: {project_name} requires a recorded build fact for this exact binding; "
+                    + "consume a registry-adopted Loaf with that fact; local build scripts are inert",
                 ),
             )
     if "vocab" in root:
@@ -215,6 +226,57 @@ pub def validate_facets(
         allowed(vocab, ["entry"], manifest, ["vocab"])?
         required(vocab, "entry", manifest, ["vocab", "entry"])?
     return Ok(None)
+
+
+def validate_library_type(value: str, manifest: str) -> Result[None, IntakeError]:
+    """Refuse unsupported library types with their authored value and the supported replacement."""
+    if value in ["lib", "proc-macro"]:
+        return Ok(None)
+    mut detail = f"unsupported rust.type = '{value}'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary"
+    if value == "rlib":
+        detail = "rust.type = 'rlib' is refused; write rust.type = 'lib'"
+    elif value == "dylib":
+        detail = "rust.type = 'dylib' is refused: Rust's dynamic library format has no stable interface "
+        detail += "between compiler versions; write rust.type = 'lib'"
+    return Err(refusal(manifest, ["rust", "type"], IntakeErrorKind.Invalid, detail))
+
+
+def build_dependency_refusal(
+    value: TomlValue, field: list[str], manifest: str,
+) -> Result[None, IntakeError]:
+    """Locate the first declared build requirement, or the empty unsupported table itself."""
+    dependencies = table(value, manifest, field)?
+    mut located = field.clone()
+    mut named = ".".join(field)
+    if len(dependencies) > 0:
+        alias = first_key(dependencies)
+        located.append(alias)
+        named += f" dependency '{alias}'"
+    mut detail = (
+        f"{named} is refused: build scripts are inert; "
+        + "consume a registry-adopted Loaf with recorded build facts"
+    )
+    detail += "; declare test-only requirements under [envs.test.dependencies]"
+    return Err(refusal(manifest, located, IntakeErrorKind.Unsupported, detail))
+
+
+def refuse_native_link(facet: Dict[str, TomlValue], manifest: str) -> Result[None, IntakeError]:
+    """Keep raw local linker flags outside the authenticated publisher-link boundary."""
+    if "link" not in facet:
+        return Ok(None)
+    field = ["rust", "link"]
+    entries = facet["link"].as_array().map_err(
+        (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
+    )?
+    mut named = "rust.link"
+    if len(entries) > 0:
+        # Source locations accept table keys, so the array declaration is the diagnostic boundary.
+        entry = table(entries[0], manifest, field)?
+        name = required(entry, "name", manifest, field)?
+        kind = required(entry, "kind", manifest, field)?
+        named += f" library '{name}' with kind '{kind}'"
+    detail = f"{named} is refused; consume a registry-adopted Loaf with a recorded link fact"
+    return Err(refusal(manifest, field, IntakeErrorKind.Unsupported, detail))
 
 
 def validate_binaries(value: TomlValue, manifest: str) -> Result[None, IntakeError]:

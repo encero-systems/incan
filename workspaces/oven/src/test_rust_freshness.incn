@@ -12,7 +12,7 @@ from std.fs import Path
 from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
-from home_paths import installed_native_state
+from home_paths import TOOLCHAIN, installed_native_state
 from intake import ManifestReader
 from invocation_identity import invocation_facts
 from observation import file_digest, load_ledger
@@ -45,6 +45,7 @@ from rust_build import (
 from rust_binaries import refuse_absolute_runtime_path
 from rust_manifest import RustFacet, package_environment
 from registry_units import RegistryUnits
+from rust_registry import read_registry_units
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
@@ -52,7 +53,7 @@ from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from trace_adapter import count_work, finish_counting
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
-from freshness_fixtures import Pass, fixture, make_executable, write
+from freshness_fixtures import Pass, counted_rust_compilers, fixture, make_executable, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
 
@@ -519,28 +520,13 @@ def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
     """
     # 1. Count native and graph invocations separately.
     source = scratch.joinpath("shared/src/lib.rs")
-    rustc = scratch.joinpath("rustc")
-    driver = scratch.joinpath("driver")
-    native_attempts = scratch.joinpath("native-attempts")
-    graph_attempts = scratch.joinpath("graph-attempts")
+    compilers = counted_rust_compilers(scratch)?
+    rustc = compilers.rustc
+    driver = compilers.driver
+    native_attempts = compilers.native_attempts
+    graph_attempts = compilers.graph_attempts
+    graph_script = compilers.graph_script
     write(source, "pub fn value() -> u32 { 1 }\n")?
-
-    mut rustc_script = "#!/bin/sh\nset -eu\n" + f"printf x >> '{native_attempts.0}'\n"
-    rustc_script += "output=''\ncrate=''\nsource=''\ndependencies=''\nsuffix=''\nprevious=''\n"
-    rustc_script += "for argument in \"$@\"; do\n"
-    rustc_script += "  case \"$previous\" in --out-dir) output=\"$argument\";; --crate-name) crate=\"$argument\";; esac\n"
-    rustc_script += "  case \"$argument\" in dep-info=*) dependencies=${argument#dep-info=};; extra-filename=*) suffix=${argument#extra-filename=};; *.rs) source=\"$argument\";; esac\n"
-    rustc_script += "  previous=\"$argument\"\ndone\nmkdir -p \"$output\"\n"
-    rustc_script += "printf native > \"$output/lib${crate}${suffix}.rlib\"\n"
-    rustc_script += "printf '%s: %s\\n\\n%s:\\n' \"$dependencies\" \"$source\" \"$source\" > \"$dependencies\"\n"
-    write(rustc, rustc_script)?
-    make_executable(rustc)?
-
-    mut graph_script = "#!/bin/sh\nset -eu\n"
-    graph_script += "[ \"$1\" = --rust-compile-codegraph ] || [ \"$1\" = --rust-codegraph ] || exit 2\n"
-    graph_script += f"printf x >> '{graph_attempts.0}'\nprintf graph > \"$2\"\n"
-    write(driver, graph_script)?
-    make_executable(driver)?
 
     crate_name = "shared_" + fingerprint([scratch.0])?[:12]
     facet = LocalFacet(
@@ -1063,9 +1049,11 @@ pub def test_other_sources_than_the_installed_generation_are_refused_up_front() 
     """
     A build reaching an installed native crate whose selected sources differ from the ones it was built from is
     refused once, before any unit compiles, naming the crate and both ways forward (#2451). The same sources,
-    elsewhere, are the installed crate.
+    elsewhere, are the installed crate. Standard registry mismatches name the standard import, required and installed
+    versions, and matching-toolchain guidance on check, build, run and test (#4620).
     """
     scratch = scratch_directory()?
+    verify_standard_registry_refusals(scratch.path())?
     runtime = scratch.path().joinpath("kernel/incan_lang")
     copy_runtime_source(Path("../../loaves/kernel/incan_lang"), runtime)?
     write(runtime.joinpath("src/lib.rs"), read(runtime.joinpath("src/lib.rs"))? + "\n// a local edit\n")?
@@ -1112,6 +1100,59 @@ def verify_standard_package_refusal(root: Path) -> Result[None, str]:
     assert "set INCAN_STDLIB to the installed standard library" in text, text
     assert ": compiled" not in text, text
     return Ok(None)
+
+
+def verify_standard_registry_refusals(root: Path) -> Result[None, str]:
+    """Missing and incompatible registry crates refuse on all four source commands before any compiler reads source."""
+    stdlib = root.joinpath("registry-checkout/loaves/stdlib")
+    compression = stdlib.joinpath("compression")
+    copy_runtime_source(Path("../../loaves/stdlib/compression"), compression)?
+    manifest = compression.joinpath("loaf.toml")
+    original = read(manifest)?
+    registry = read_registry_units(Path(load_toolchain()?.registry_units))?
+    versions = sorted(set([unit.version for unit in registry.units if unit.loaf == "crates-io/flate2"]))
+    assert len(versions) > 0, "the fixture needs the installed compression provider's flate2"
+    # A program and test entry keep all four command forms valid; their unknown call must never reach checking.
+    write(
+        compression.joinpath("src/test_registry_probe.incn"),
+        "pub def test_registry_probe() -> None:\n    missing_registry_guard()\n\n"
+        + "def main() -> None:\n    missing_registry_guard()\n",
+    )?
+    missing = "std4_absent = { loaf = \"crates-io/std4_absent\", version = \"9\" }\n"
+    incompatible = original.replace(
+        "flate2 = { loaf = \"crates-io/flate2\", version = \"1\"",
+        "flate2 = { loaf = \"crates-io/flate2\", version = \"999\"",
+    )
+    assert incompatible != original, "the fixture did not change flate2's requirement"
+    for contents, package, requirement in [
+        (original.replace("[dependencies]\n", "[dependencies]\n" + missing), "crates-io/std4_absent", "9"),
+        (incompatible, "crates-io/flate2", "999"),
+    ]:
+        write(manifest, contents)?
+        for action in ["check", "build", "run", "test"]:
+            output = standard_registry_command(action, compression, stdlib)?
+            text = decoded(output.stdout) + decoded(output.stderr)
+            assert output.status.code() == Some(1i32), text
+            assert f"{action}: the selected std.compression sources require" in text, text
+            assert "std.compression" in text and f"{package} {requirement}" in text, text
+            assert f"installed toolchain {TOOLCHAIN}" in text, text
+            assert "install a toolchain built from these standard-library sources" in text, text
+            assert "unset INCAN_STDLIB" in text, text
+            assert ".native.json" not in text and "registry binding" not in text, text
+            assert ": compiled" not in text and "missing_registry_guard" not in text, text
+            if package == "crates-io/flate2":
+                for version in versions:
+                    assert version in text, text
+    return Ok(None)
+
+
+def standard_registry_command(action: str, project: Path, stdlib: Path) -> Result[Output, str]:
+    """Use a standard Loaf's source-file command form, sharing the installed binary with the other CLI tests."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.arg(action).arg(project.joinpath("src/test_registry_probe.incn").0).current_dir(project.0)
+    command.env("INCAN_STDLIB", stdlib.0).env("OVEN_TRACE", "-").stdin(Stdio.null())
+    return command.output().map_err((error) => f"cannot run {binary}: {error}")
 
 
 def probe_manifest() -> str:

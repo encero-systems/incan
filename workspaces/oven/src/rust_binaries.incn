@@ -454,6 +454,7 @@ def binary_key(
         compiler,
         source_root=source_root,
         source_pass=request.source_pass,
+        reader=request.manifests,
     )?
     if link.refusal != "":
         return Ok(refuse_binary_reuse(key, link.refusal))

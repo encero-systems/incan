@@ -12,12 +12,23 @@ from rust::std::fs import symlink_metadata
 from rust::std::os::unix::fs import MetadataExt
 from std.fs import Path
 from std.toml import TomlValue
-from clove_units import expanded
 from manifest_models import ProjectIntent
+from loaf_source_lock import SourceLock, source_lock_entry
 from observation import Ledger, load_ledger
-from rust_macro_files import checked_macro_inputs
+from rust_macro_files import checked_macro_inputs, declared_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
-from pub::incan_platform.path_components import path_below, place_below
+from source_file_names import SourceFileNames
+from workspace_inheritance import WorkspaceMembers
+from pub::incan_platform.path_components import path_below, place_below, same_place
+from pub::incan_platform.path_places import folded_path
+
+
+pub enum SourceArchiveKind(str):
+    """The authority that selects a source archive's closure: local copy, publication, or lock-free adoption."""
+
+    Local = "local"
+    Published = "published"
+    Adopted = "adopted"
 
 
 pub model LoafSelection:
@@ -29,8 +40,23 @@ pub model LoafSelection:
     pub source_root: str
     # The Rust source root `[rust] source.root` declares, empty when it declares none.
     pub rust_root: str = ""
+    # Binary crate entries selected by the same manifest reader as the ordinary Rust build.
+    pub rust_binaries: list[str] = []
     # The license file and README the manifest names, project-relative.
     pub documents: list[str] = []
+    # Already resolved for an inherited version; never rediscover its workspace while selecting the lock.
+    pub membership: Option[WorkspaceMembers] = None
+    pub workspace_root: bool = false
+    # Publication supplies its resolved graph; a verified Git view supplies its sliced member lock. Adoption has none.
+    pub lock_source: Option[Path] = None
+    pub kind: SourceArchiveKind = SourceArchiveKind.Local
+
+
+pub model LoafSources:
+    """The selected physical files and the authoritative closure lock's archive bytes, read once for packing."""
+
+    pub files: list[str]
+    pub lock: Option[SourceLock] = None
 
 
 pub def unit_source_files(
@@ -40,6 +66,7 @@ pub def unit_source_files(
     declared: list[str],
     mut ledger: Ledger,
     entry_neighbors: bool = true,
+    names: Option[SourceFileNames] = None,
 ) -> Result[list[str], str]:
     """
     The source files and metadata inputs one unit's compilation reads; manifest facts already reach its invocation.
@@ -51,31 +78,67 @@ pub def unit_source_files(
     """
     root = Path(project_root)
     mut paths = [source]
-    paths = paths + ledger.sources(Path(source_root), true)?
+    paths = paths + selected_sources(Path(source_root), true, ledger, names)?
     entry_directory = Path(source).parent()
     if entry_neighbors and not path_below(source, source_root):
-        paths = paths + ledger.sources(entry_directory, entry_directory.0 != project_root)?
+        paths = paths + selected_sources(entry_directory, entry_directory.0 != project_root, ledger, names)?
     for extra in declared:
         paths.append(root.joinpath(extra).0)
     return Ok(sorted(distinct(paths)))
 
 
+def selected_sources(
+    root: Path, recursive: bool, mut ledger: Ledger, names: Option[SourceFileNames],
+) -> Result[list[str], str]:
+    """Use a supplied content-free inventory or the build's authenticated membership ledger."""
+    match names:
+        Some(inventory) => return inventory.sources(root.0, recursive)
+        None => return ledger.sources(root, recursive)
+
+
 pub def source_root_for(root: Path, intent: ProjectIntent) -> str:
+    """Select the source root from local directory names through the shared membership rule."""
+    return source_root_from_names(root, intent, SourceFileNames())
+
+
+pub def source_root_from_names(root: Path, intent: ProjectIntent, names: SourceFileNames) -> str:
     """Select the declared Incan root, then the conventional `src` directory or the Loaf's own directory."""
     if let Some(declared) = intent.source_root:
         return root.joinpath(declared).0
-    if root.joinpath("src").is_dir():
+    if names.is_dir(root.joinpath("src").0):
         return root.joinpath("src").0
     return root.0
 
 
 pub def rust_source_tree(root: Path, declared: str) -> Option[Path]:
+    """Select the local Rust library tree through the same name-only rule as source archives."""
+    return rust_source_tree_from_names(root, declared, SourceFileNames())
+
+
+pub def rust_source_tree_from_names(root: Path, declared: str, names: SourceFileNames) -> Option[Path]:
     """A Loaf's Rust source tree: the root `[rust] source.root` declares, else `src` when `src/lib.rs` exists."""
     if declared != "":
         return Some(root.joinpath(declared))
-    if root.joinpath("src/lib.rs").is_file():
+    if names.has_file(root.joinpath("src/lib.rs").0):
         return Some(root.joinpath("src"))
     return None
+
+
+pub def rust_source_trees(root: Path, declared: str, binaries: list[str]) -> list[Path]:
+    """Select local Rust library and binary trees through the shared name-only rule."""
+    return rust_source_trees_from_names(root, declared, binaries, SourceFileNames())
+
+
+pub def rust_source_trees_from_names(
+    root: Path, declared: str, binaries: list[str], names: SourceFileNames,
+) -> list[Path]:
+    """The library's Rust tree and each binary entry's module directory, as the compiler's source reach names them."""
+    mut trees: list[str] = []
+    if let Some(tree) = rust_source_tree_from_names(root, declared, names):
+        trees.append(tree.0)
+    for source in binaries:
+        trees.append(Path(source).parent().0)
+    return [Path(path) for path in sorted(distinct(trees))]
 
 
 pub def named_documents(parsed: TomlValue) -> list[str]:
@@ -88,26 +151,43 @@ pub def named_documents(parsed: TomlValue) -> list[str]:
     return named
 
 
-pub def loaf_sources(selection: LoafSelection) -> Result[list[str], str]:
-    """
-    The files of a Loaf its source archive holds, absolute, sorted and each once.
+pub def loaf_sources(selection: LoafSelection) -> Result[LoafSources, str]:
+    """Select source paths and generate the authoritative closure lock through the same archive contract."""
+    files = loaf_source_paths(selection)?
+    mut lock: Option[SourceLock] = None
+    if selection.kind != SourceArchiveKind.Adopted:
+        lock = source_lock_entry(
+            selection.root, selection.intent.name, selection.intent.version, selection.workspace_root,
+            selection.membership, selection.lock_source, publishing=selection.kind == SourceArchiveKind.Published,
+        )?
+    return Ok(LoafSources(files=files, lock=lock))
 
-    1. Its manifest and lock, and its license and README when present.
+
+pub def loaf_source_paths(selection: LoafSelection) -> Result[list[str], str]:
+    """Select local archive paths with one operation-owned directory-name view."""
+    return loaf_source_paths_with(selection, SourceFileNames())
+
+
+pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames) -> Result[list[str], str]:
+    """
+    Select a Loaf's source paths from names alone; the archive's lock is generated separately.
+
+    1. Its manifest, and its license and README when present.
     2. Each Incan unit's files: the library, every script and the vocabulary entry.
     3. Its Rust source tree.
     4. Its C facet's and C interop's declared files, with every header under their include directories.
     """
     root = selection.root
     intent = selection.intent
-    # 1. The manifest is always there; the lock, license and README travel when the Loaf has them.
+    # 1. The manifest is always there; license and README travel when the Loaf has them.
     mut files = [root.joinpath("loaf.toml").0]
-    for document in ["oven.lock"] + selection.documents + root_documents(root)?:
-        if root.joinpath(document).is_file():
+    for document in selection.documents + root_documents(root, names)?:
+        if names.has_file(root.joinpath(document).0):
             files.append(root.joinpath(document).0)
     # 2. A unit's files are what its freshness reads, under the same walk with the same skips.
     mut entries: list[str] = []
     library = Path(selection.source_root).joinpath("lib.incn")
-    if library.is_file():
+    if names.has_file(library.0):
         entries.append(library.0)
     for script in sorted([value for value in intent.scripts.values()]):
         entries.append(root.joinpath(script).0)
@@ -116,18 +196,30 @@ pub def loaf_sources(selection: LoafSelection) -> Result[list[str], str]:
     mut incan = load_ledger(Path(""))
     for entry in entries:
         declared = intent.contract_models + intent.c_headers
-        files.extend(unit_source_files(entry, selection.source_root, root.0, declared, incan)?)
+        files.extend(unit_source_files(
+            entry, selection.source_root, root.0, declared, incan, names=Some(names),
+        )?)
     # 3. Rust's source inventory and every explicit macro input travel with the producer's manifest.
-    files.extend(checked_macro_inputs(root, intent.rust_macro_inputs)?)
-    if let Some(tree) = rust_source_tree(root, selection.rust_root):
-        mut crate_ledger = load_ledger(Path(""), ".rs")
-        files.extend(crate_ledger.sources(tree, true)?)
+    if names.virtual:
+        for path in declared_macro_inputs(root, intent.rust_macro_inputs)?:
+            if not names.has_file(path):
+                return Err(f"{root.0}: {path}: declared Rust input is missing")
+            files.append(path)
+    else:
+        files.extend(checked_macro_inputs(root, intent.rust_macro_inputs)?)
+    files.extend(selection.rust_binaries)
+    for tree in rust_source_trees_from_names(root, selection.rust_root, selection.rust_binaries, names):
+        files.extend(names.sources(tree.0, true, ".rs")?)
     # 4. C sources as the Clove expands them, for every target and configuration.
-    files.extend(c_sources(selection)?)
+    files.extend(c_sources(selection, names)?)
+    if root.joinpath("oven.lock").0 in files:
+        return Err(
+            f"{intent.name}: oven.lock is generated from the Loaf's closure; remove it from facet source selections",
+        )
     return Ok(sorted(distinct(files)))
 
 
-def c_sources(selection: LoafSelection) -> Result[list[str], str]:
+def c_sources(selection: LoafSelection, names: SourceFileNames) -> Result[list[str], str]:
     """A C facet's and C interop's declared files, absolute, with every header under their include directories."""
     root = selection.root
     intent = selection.intent
@@ -139,31 +231,29 @@ def c_sources(selection: LoafSelection) -> Result[list[str], str]:
         for compile in facet.compiles:
             include.extend(compile.include)
             for pattern in compile.sources:
-                relative.extend(expanded(intent.name, root.0, pattern)?)
+                relative.extend(names.expanded(intent.name, root, pattern)?)
         for name in sorted([key for key in facet.configurations.keys()]):
             for pattern in facet.configurations[name].sources:
-                relative.extend(expanded(intent.name, root.0, pattern)?)
+                relative.extend(names.expanded(intent.name, root, pattern)?)
     for target in intent.c_targets:
         relative.extend(target.headers)
         for artifact in target.artifacts:
             if artifact.path != "":
                 relative.append(artifact.path)
     mut files = [root.joinpath(path).0 for path in relative]
-    mut headers = load_ledger(Path(""), "")
-    for directory in distinct(include):
-        if root.joinpath(directory).is_dir():
-            for file in headers.sources(root.joinpath(directory), true)?:
-                if header_file(file):
-                    files.append(file)
+    files.extend(names.headers(root, include)?)
     return Ok(files)
 
 
-pub def loaf_archive_entries(root: Path, files: list[str], manifest: bytes) -> Result[list[TarEntry], str]:
+pub def loaf_archive_entries(
+    root: Path, files: list[str], manifest: bytes, lock: Option[SourceLock] = None,
+) -> Result[list[TarEntry], str]:
     """
     The selected files as archive entries, each relative to the Loaf's directory. A file outside that directory, a
     link and any entry that is not a regular file are refused by name, and so is a name a case-folding file system
     takes for another (`checked_paths`), as the archive reader refuses them. The manifest uses the byte snapshot
-    whose declarations selected the entries.
+    whose declarations selected the entries. `lock` carries the authoritative closure selection, which may have
+    been sliced from a workspace lock outside this Loaf; no other outside file crosses this boundary.
     """
     mut entries: list[TarEntry] = []
     for file in files:
@@ -182,28 +272,22 @@ pub def loaf_archive_entries(root: Path, files: list[str], manifest: bytes) -> R
             "loaf.toml" => manifest
             _ => Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
         entries.append(TarEntry(path=relative, executable=(int(info.mode()) & 73) != 0, data=data))
+    if let Some(selected) = lock:
+        entries.append(selected.entry)
     return checked_paths(entries).map_err((reason) => f"{root.0}: {reason}")
 
 
-def root_documents(root: Path) -> Result[list[str], str]:
+def root_documents(root: Path, names: SourceFileNames) -> Result[list[str], str]:
     """The license and README files at a Loaf's root, matched by name prefix without regard to case (RFC 125)."""
     mut found: list[str] = []
-    for entry in root.iterdir().map_err((error) => f"cannot list {root.0}: {error.message()}")?:
-        name = entry.name()
+    for entry in names.children(root.0)?:
+        name = entry.name
         lowered = name.lower()
         for prefix in ["license", "licence", "copying", "unlicense", "readme"]:
-            if lowered.startswith(prefix) and entry.is_file():
+            if lowered.startswith(prefix) and not entry.directory:
                 found.append(name)
                 break
     return Ok(sorted(found))
-
-
-def header_file(path: str) -> bool:
-    """Whether a file is a C or C++ header."""
-    for suffix in [".h", ".hh", ".hpp", ".hxx"]:
-        if path.endswith(suffix):
-            return true
-    return false
 
 
 def distinct(values: list[str]) -> list[str]:

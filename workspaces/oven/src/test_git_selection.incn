@@ -1,0 +1,255 @@
+"""Git source archives select the same files as copy admission before reading source blobs."""
+
+from rust::incan_std_testing import TestEnv
+from std.fs import Path
+from files import make_directory, read, write
+from git_sources import GIT_ARCHIVE_PROFILE
+from features import FeatureRequest
+from intake import ManifestReader
+from lock_format import graph_identity, lock_path, read_lock, write_lock
+from project_lock import LockCommand, ensure_project_lock, lock_project
+from source_archive_codec import TarEntry, archive_digest
+from git_fixtures import GitFixture, route
+from git_sources import GitRequest, GitRevisionKind
+from git_store import GitStore
+from intake import intake
+from local_admission import loaf_entries
+from observation import ObservationClock
+from scratch import scratch_directory
+from source_tree_digest import tree_digest
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_git_selection_keeps_only_the_reached_loaves(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Resolve a named member, its path dependency and inherited workspace version despite an unrelated link.
+    2. Compare the stored files with copy admission and reuse the exact placement with Git unavailable.
+    3. Fetch a workspace-root project's payload rather than treating its inherited manifest as a complete Loaf.
+    4. Refuse selected file and source-directory links by their path and Loaf.
+    """
+    # 1. Resolve the named source closure from the local fixture.
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    repository = repository_fixture(scratch.path())?
+    io_result(repository.root.joinpath("outside-link").symlink_to(Path("unselected.dat")))?
+    commit = repository.commit("three Loaves and an unrelated link")?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    request = GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit, loaf=Some("scope/first"),
+    )
+    app = scratch.path().joinpath("consumer")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?
+    write(app.joinpath("loaf.toml"), (
+        "[project]\nname = 'consumer'\nversion = '0.1.0'\n[dependencies]\n"
+        + f"first = {{ loaf = 'scope/first', git = '{repository.url()}', rev = '{commit}' }}\n"
+        + f"second = {{ loaf = 'scope/second', git = '{repository.url()}', rev = '{commit}' }}\n"
+    ))?
+    packet = intake(app).map_err((error) => error.message())?
+    assert sorted([project.intent.name for project in packet.projects]) == ["consumer", "scope/first", "scope/second"]
+    assert_revision_aliases(scratch.path(), repository.url(), commit)?
+    _ = lock_project(LockCommand(path=app.0))?
+    _ = ensure_project_lock(app, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(request, clock)?
+    tree = store.tree(pin, clock)?
+    assert not tree.joinpath("third").exists() and not tree.joinpath("outside-link").exists(), tree.0
+    assert not tree.joinpath("unselected.dat").exists(), tree.0
+    assert read(tree.joinpath("loaf.toml"))? == read(repository.root.joinpath("loaf.toml"))?
+    assert tree_digest(tree)? == pin.digest
+    for name in ["first", "second"]:
+        expected = [entry.path for entry in loaf_entries(repository.root.joinpath(name))?]
+        actual = [entry.path for entry in loaf_entries(tree.joinpath(name))?]
+        assert expected == actual, f"{name}: {actual} != {expected}"
+    # 2. No Git operation can extract this commit again once its mirror and origin are renamed away.
+    io_result(repository.root.rename(scratch.path().joinpath("away")))?
+    mirrors = tree.parent().parent().parent().joinpath("mirrors")
+    io_result(mirrors.rename(scratch.path().joinpath("away-mirrors")))?
+    assert store.resolved(request, clock)? == pin
+    assert store.tree(pin, clock)?.0 == tree.0
+    io_result(scratch.path().joinpath("away").rename(repository.root))?
+    io_result(scratch.path().joinpath("away-mirrors").rename(mirrors))?
+    # 3. A required workspace manifest does not prove that its root project's sources were selected.
+    repository.write("loaf.toml", read(repository.root.joinpath("loaf.toml"))? + (
+        "\n[project]\nname = 'scope/root'\nversion = '0.1.0'\n[build]\nsource-root = 'root-src'\n"
+    ))?
+    repository.write("root-src/lib.incn", "pub def value() -> int:\n    return 17\n")?
+    root_commit = repository.commit("workspace root is also a Loaf")?
+    all_roots = scratch.path().joinpath("root-consumer")
+    make_directory(all_roots.joinpath("src"))?
+    write(all_roots.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?
+    write(all_roots.joinpath("loaf.toml"), (
+        "[project]\nname = 'root-consumer'\nversion = '0.1.0'\n[dependencies]\n"
+        + f"first = {{ loaf = 'scope/first', git = '{repository.url()}', rev = '{root_commit}' }}\n"
+        + f"root = {{ loaf = 'scope/root', git = '{repository.url()}', rev = '{root_commit}' }}\n"
+    ))?
+    complete = intake(all_roots).map_err((error) => error.message())?
+    roots = [project.root for project in complete.projects if project.intent.name == "scope/root"]
+    assert len(roots) == 1 and Path(roots[0]).joinpath("root-src/lib.incn").is_file(), f"{roots}"
+    # 4. Selected source-directory and source-file links must each name their path and Loaf.
+    first_manifest = read(repository.root.joinpath("first/loaf.toml"))?
+    repository.write("first/loaf.toml", first_manifest + (
+        "\n[build]\nsource-root = 'src'\n[rust]\nname = 'first'\ntype = 'lib'\n"
+        + "[rust.source]\nroot = 'native-link'\n"
+    ))?
+    io_result(repository.root.joinpath("first/native-link").symlink_to(Path("src")))?
+    directory_link = repository.commit("selected source directory link")?
+    match store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=directory_link, loaf=Some("scope/first"),
+    ), clock):
+        Ok(_) => return Err("a selected source directory link was accepted")
+        Err(reason) => assert "first/native-link" in reason and "scope/first" in reason, reason
+    repository.write("first/loaf.toml", first_manifest)?
+    io_result(repository.root.joinpath("first/native-link").unlink())?
+    io_result(repository.root.joinpath("first/src/linked.incn").symlink_to(Path("lib.incn")))?
+    repository.write(".gitattributes", "first/src/linked.incn export-ignore\n")?
+    linked = repository.commit("selected source link")?
+    match store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=linked, loaf=Some("scope/first"),
+    ), clock):
+        Ok(_) => return Err("a selected source link was accepted")
+        Err(reason) => assert "first/src/linked.incn" in reason and "scope/first" in reason, reason
+    return Ok(None)
+
+
+pub def test_git_archive_counts_and_legacy_locks_keep_the_pinned_commit(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Count the files and bytes of the actual stored selection.
+    2. Construct the legacy whole-repository lock identity.
+    3. Refresh at the pinned commit after its branch moves, then keep the refreshed lock unchanged.
+    4. Refuse an unknown source selection profile.
+    """
+    # 1. Count this fixture's stored tree, not the repository or tar padding.
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    repository = repository_fixture(scratch.path())?
+    commit = repository.commit("regular source inventory")?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Branch, revision="main", loaf=Some("scope/first"),
+    ), clock)?
+    tree = store.tree(pin, clock)?
+    files, size = stored_size(tree)?
+    println(f"Git selection stored files={files} bytes={size}")
+    selected = ["first/loaf.toml", "first/src/lib.incn", "loaf.toml", "second/loaf.toml", "second/src/lib.incn"]
+    mut expected_bytes = 0
+    for path in selected:
+        expected_bytes += len(io_result(repository.root.joinpath(path).read_bytes())?)
+    assert files == len(selected) and size == expected_bytes, f"stored {files} files, {size} bytes"
+    # 2. The old source digest included the unrelated member and payload.
+    entire = selected + ["third/loaf.toml", "third/src/lib.incn", "unselected.dat"]
+    legacy_digest = archive_digest([
+        TarEntry(path=path, executable=false, data=io_result(repository.root.joinpath(path).read_bytes())?)
+        for path in entire
+    ])?
+    app = scratch.path().joinpath("consumer")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?
+    write(app.joinpath("loaf.toml"), (
+        "[project]\nname = 'consumer'\nversion = '0.1.0'\n[dependencies]\n"
+        + f"first = {{ loaf = 'scope/first', git = '{repository.url()}', branch = 'main' }}\n"
+    ))?
+    _ = lock_project(LockCommand(path=app.0))?
+    mut legacy = read_lock(lock_path(app))?
+    for index in range(len(legacy.loaves)):
+        if legacy.loaves[index].origin == "git":
+            legacy.loaves[index].git_archive = 0
+            legacy.loaves[index].git_loaf = ""
+            legacy.loaves[index].checksum = legacy_digest
+    legacy.graph = graph_identity(legacy)?
+    write_lock(lock_path(app), legacy)?
+    # 3. A legacy checksum changes representation without following the advanced branch.
+    repository.write("unselected.dat", "branch advanced\n")?
+    moved = repository.commit("advance branch")?
+    assert moved != commit
+    match ensure_project_lock(app, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("a locked command accepted a legacy source selection without refresh")
+        Err(reason) => assert "legacy Git source selection needs refresh" in reason, reason
+    _ = lock_project(LockCommand(path=app.0))?
+    mut refreshed = read_lock(lock_path(app))?
+    for entry in refreshed.loaves:
+        if entry.origin == "git":
+            assert entry.commit == commit and entry.git_archive == GIT_ARCHIVE_PROFILE
+            assert entry.git_loaf == "scope/first" and entry.checksum == pin.digest
+    before = read(lock_path(app))?
+    _ = lock_project(LockCommand(path=app.0))?
+    assert read(lock_path(app))? == before, "a selected-source lock changed on a second resolve"
+    # 4. Unknown profiles do not become silently accepted selections.
+    for index in range(len(refreshed.loaves)):
+        if refreshed.loaves[index].origin == "git":
+            refreshed.loaves[index].git_archive = GIT_ARCHIVE_PROFILE + 1
+    refreshed.graph = graph_identity(refreshed)?
+    write_lock(lock_path(app), refreshed)?
+    match read_lock(lock_path(app)):
+        Ok(_) => return Err("an unknown Git archive profile was accepted")
+        Err(reason) => assert "unsupported Git archive selection profile" in reason, reason
+    return Ok(None)
+
+
+def assert_revision_aliases(parent: Path, repository: str, commit: str) -> Result[None, str]:
+    """Keep one member across dependency orders and revision spellings, including a reversed locked order."""
+    cases = [
+        ("aliases-forward", "first", "second", "branch = 'main'", false),
+        ("aliases-reverse", "later", "ahead", "branch = 'main'", false),
+        ("aliases-locked", "later", "ahead", f"rev = '{commit}'", true),
+    ]
+    for name, first, second, revision, locked in cases:
+        app = parent.joinpath(name)
+        make_directory(app.joinpath("src"))?
+        write(app.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?
+        write(app.joinpath("loaf.toml"), (
+            f"[project]\nname = '{name}'\nversion = '0.1.0'\n[dependencies]\n"
+            + f"{first} = {{ loaf = 'scope/first', git = '{repository}', {revision} }}\n"
+            + f"{second} = {{ loaf = 'scope/second', git = '{repository}', rev = '{commit}' }}\n"
+        ))?
+        packet = intake(app).map_err((error) => error.message())?
+        found = sorted([project.intent.name for project in packet.projects])
+        assert found == [name, "scope/first", "scope/second"], f"{name}: {found}"
+        if locked:
+            _ = lock_project(LockCommand(path=app.0))?
+            _ = ensure_project_lock(app, "debug", FeatureRequest(), {}, ManifestReader(), true)?
+    return Ok(None)
+
+
+def repository_fixture(root: Path) -> Result[GitFixture, str]:
+    """Three workspace members, one path edge and one unrelated payload, with an inherited member version."""
+    repository = GitFixture.init(root.joinpath("repository"))?
+    repository.write("loaf.toml", (
+        "[workspace]\nmembers = ['first', 'second', 'third']\n[workspace.project]\nversion = '0.1.0'\n"
+    ))?
+    repository.write("first/loaf.toml", (
+        "[project]\nname = 'scope/first'\nversion = { workspace = true }\n"
+        + "[dependencies]\nsecond = { path = '../second' }\n"
+    ))?
+    repository.write("first/src/lib.incn", "pub def value() -> int:\n    return 1\n")?
+    repository.loaf("second", "scope/second", "", "pub def value() -> int:\n    return 2\n")?
+    repository.loaf("third", "scope/third", "", "pub def value() -> int:\n    return 3\n")?
+    repository.write("unselected.dat", "".join(list.repeat("unselected\n", 100)))?
+    return Ok(repository)
+
+
+def stored_size(root: Path) -> Result[tuple[int, int], str]:
+    """Count files and source bytes from this test's own stored tree, independent of archive padding."""
+    mut pending = [root]
+    mut index = 0
+    mut files = 0
+    mut size = 0
+    while index < len(pending):
+        directory = pending[index].clone()
+        index += 1
+        for path in io_result(directory.iterdir())?:
+            if path.is_dir():
+                pending.append(path)
+            else:
+                files += 1
+                size += len(io_result(path.read_bytes())?)
+    return Ok((files, size))

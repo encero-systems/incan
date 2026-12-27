@@ -682,7 +682,9 @@ pub def test_loaf_selects_one_loaf_of_a_repository_that_holds_several(mut env: T
     assert intent.dependencies[0].rust_facet, "a Git Loaf whose library is its Rust crate was linked as Incan"
     crates = [request for request in intent.rust_inputs if request.alias == "native"]
     assert len(crates) == 1 and crates[0].loaf == Some("native") and crates[0].features == ["extra"]
-    assert crates[0].path == Some(Path(roots[0]).parent().joinpath("native").0), "the Rust crate is not the tree's"
+    native_root = crates[0].path.unwrap_or("")
+    assert native_root.endswith(f"/{commit}/native"), "the Rust crate is not in its selected commit"
+    assert not Path(native_root).parent().joinpath("printer").exists(), "an unrelated Loaf rode with the Rust crate"
     for extra, expected in [
         ("", "holds 3 Loaves (native, parser, printer); name one with `loaf`"),
         (", loaf = \"other\"", "no Loaf named `other`"),
@@ -703,4 +705,12 @@ pub def test_loaf_selects_one_loaf_of_a_repository_that_holds_several(mut env: T
         Err(error) =>
             assert "holds a Rust crate, not a Loaf" in error.detail, error.message()
             assert "crates-io/NAME" in error.detail, error.message()
+    tools.loaf("printer", "native", "", "pub def value() -> int:\n    return 0\n")?
+    duplicate = tools.commit("duplicate selected name")?
+    write(app.joinpath("loaf.toml"), project_manifest(
+        f"[dependencies]\nshown = {{ git = '{tools.url()}', rev = '{duplicate}', loaf = 'native' }}\n",
+    ))?
+    match intake(app):
+        Ok(_) => fail("two Loaves with the requested name were accepted")
+        Err(error) => assert "holds 2 Loaves named `native`" in error.detail, error.message()
     return Ok(None)

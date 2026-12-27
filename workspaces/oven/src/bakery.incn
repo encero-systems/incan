@@ -19,7 +19,7 @@ Explicit collection reclaims superseded layouts and unreachable payloads under l
 the store has no size ceiling.
 """
 
-from pub::incan_platform.names import immutable_file_name, name_leads_to, remove_file_name
+from pub::incan_platform.names import immutable_file_name, name_leads_to
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt
 from rust::std::process import id
@@ -28,6 +28,7 @@ from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.hash import file_digest
 from graph_read_demands import note_graph_demand
+from git_store import GitStore
 from std.fs import Path
 from std.primitives.locking import LockGuard
 from files import make_directory, read_json
@@ -873,24 +874,6 @@ def link_payload(store: Path, source: Path, target: Path) -> Result[None, str]:
     return immutable_file_name(text, target.0)
 
 
-pub def rebind_refreshed_file(store: Path, target: Path) -> Result[bool, str]:
-    """
-    Bind a file that a producer rewrote inside a bound library to its sealed payload, so the library holds payload
-    names only, and say whether it did. An existing payload binding or absent file is left as it is.
-    """
-    if target.is_symlink() or not target.is_file():
-        return Ok(false)
-    digest = hexlify(file_digest(target, "sha256").map_err((error) => f"cannot hash file {error.message()}")?)
-    source = payload_path(store, digest)
-    if not source.is_file():
-        return Err(f"{target.0}: refreshed file has no sealed payload")
-    if name_leads_to(target.0, source.0)?:
-        return Ok(false)
-    remove_file_name(target.0)?
-    link_payload(store, source, target)?
-    return Ok(true)
-
-
 pub def forget_verified() -> None:
     """Forget which payloads this process verified, as a new process would; the next find reads them again."""
     verified = {}
@@ -906,9 +889,9 @@ pub def verification_entries() -> int:
 
 pub def verify_all(store: Path) -> Result[list[str], str]:
     """
-    Read every byte of every unit's payloads and compare them with their digests; return what was damaged.
+    Read every unit payload and placed Git/local source tree against its recorded digest; return damage rows.
 
-    Verification only reports. A damaged payload remains untouched until explicit verified re-admission.
+    Verification only reports. Damaged payloads and placed sources remain untouched until explicit recovery.
     """
     current = snapshot(store).map_err(store_failure)?
     mut damaged: list[str] = []
@@ -927,6 +910,7 @@ pub def verify_all(store: Path) -> Result[list[str], str]:
             Ok(found) =>
                 if let Some(value) = found:
                     damaged.extend(verify_record(store, key, value))
+    damaged.extend(GitStore.verify_bakery(store))
     return Ok(damaged)
 
 def verify_record(store: Path, key: str, value: bytes) -> list[str]:
@@ -981,7 +965,7 @@ pub def parse_bakery(arguments: list[str]) -> Result[int, str]:
 
 pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, str]:
     """
-    Verify every unit's bytes, or collect the bakery, keeping what the `installed` libraries need, and say what was
+    Verify unit payloads and placed source bytes, or collect what the `installed` libraries no longer need; say what was
     found or done.
     """
     store = bakery()?

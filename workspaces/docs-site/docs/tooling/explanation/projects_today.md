@@ -20,4 +20,8 @@ Executables belong under the project's `target/incan/<profile>/bin/`. Active pat
 
 This separates source ownership from reusable native outputs. Editing an artifact is not an edit to its source. Source and manifests remain the inputs to subsequent compilation.
 
+## Source names across hosts
+
+The [source-name rules](../reference/project_configuration.md#names-of-a-sources-files) keep source archives portable across file systems. Windows and macOS can read two such names as one file: a second entry would replace the first or merge into its folder, and the tree on disk would differ from the tree whose digest was checked.
+
 For a task-oriented walkthrough, see [Getting started](../tutorials/getting_started.md). For accepted manifest fields and CLI behavior, see [Project configuration](../reference/project_configuration.md) and [CLI reference](../reference/cli_reference.md).

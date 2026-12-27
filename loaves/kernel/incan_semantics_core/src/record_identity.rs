@@ -27,7 +27,7 @@ impl RecordIdentityAbsence {
     pub fn detail(self) -> &'static str {
         match self {
             Self::Script => "a standalone script has no package manifest",
-            Self::UnscopedPackage => "the manifest does not declare a scoped package name",
+            Self::UnscopedPackage => "loaf.toml [project].name must be scoped, such as name = \"example/catalog\"",
             Self::MissingRegistryId => "the manifest does not declare registry-id and the toolchain has no default",
         }
     }

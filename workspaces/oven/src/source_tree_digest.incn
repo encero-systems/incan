@@ -1,0 +1,86 @@
+"""Read a placed source tree once through the canonical archive digest, refusing links before opening them."""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from std.io import BinaryReader
+from source_archive_codec import ArchiveDigest
+from pub::incan_platform.error_text import io_result
+
+const CHUNK_BYTES: int = 65536
+
+
+pub def tree_digest(root: Path) -> Result[str, str]:
+    """
+    Recompute a placed tree's canonical archive identity without buffering files or following links.
+
+    1. Inventory regular files and their modes, refusing links and other file kinds before reading content.
+    2. Stream each file once in path order through placement's canonical digest computation.
+    """
+    # 1. A replaced root is subject to the same link refusal as a descendant.
+    info = symlink_metadata(root.0).map_err((error) => f"{root.0}: {error}")?
+    if info.file_type().is_symlink() or not info.is_dir():
+        return Err(f"{root.0}: source root is missing, a link, or not a directory")
+    mut tree = SourceTree()
+    tree.collect(root)?
+    # 2. Only names and metadata outlive a file's content chunk.
+    return tree.digest()
+
+
+model SourceMember:
+    """Metadata captured once for a regular file before its one streamed content read."""
+
+    path: Path
+    size: int
+    executable: bool
+
+
+class SourceTree:
+    """Own one tree's metadata inventory until its sorted, bounded content read finishes."""
+
+    members: Dict[str, SourceMember] = {}
+
+    pub def collect(mut self, directory: Path, prefix: str = "") -> Result[None, str]:
+        """Visit each directory once and retain only file metadata; never descend through a symbolic link."""
+        for path in io_result(directory.iterdir())?:
+            relative = prefix + path.name()
+            info = symlink_metadata(path.0).map_err((error) => f"{path.0}: {error}")?
+            if info.file_type().is_symlink():
+                return Err(f"{path.0}: source link is refused and was not followed")
+            if info.is_dir():
+                self.collect(path, relative + "/")?
+            elif info.is_file():
+                self.members[relative] = SourceMember(
+                    path=path, size=int(info.len()), executable=(int(info.mode()) & 73) != 0,
+                )
+            else:
+                return Err(f"{path.0}: source member is not a regular file or directory")
+        return Ok(None)
+
+    pub def digest(self) -> Result[str, str]:
+        """Read every file once in canonical order, retaining at most one content chunk at a time."""
+        mut archive = ArchiveDigest()
+        for relative in sorted(list(self.members.keys())):
+            let member: Borrowed[SourceMember] = self.members[relative]
+            archive.start_file(relative, member.executable, member.size)?
+            hash_member(archive, member)?
+            archive.end_file(member.size)
+        return Ok(archive.finish())
+
+
+
+def hash_member(mut archive: BorrowedMut[ArchiveDigest], member: Borrowed[SourceMember]) -> Result[None, str]:
+    """Open once and stream a regular file, refusing a size change during the read instead of hashing a false header."""
+    file = io_result(member.path.open("rb"))?
+    mut read = 0
+    loop:
+        chunk = io_result(file.read_bytes(CHUNK_BYTES))?
+        if len(chunk) == 0:
+            break
+        read += len(chunk)
+        if read > member.size:
+            return Err(f"{member.path.0}: source file grew while verification read it")
+        archive.write(chunk)
+    if read != member.size:
+        return Err(f"{member.path.0}: source file shrank while verification read it")
+    return Ok(None)

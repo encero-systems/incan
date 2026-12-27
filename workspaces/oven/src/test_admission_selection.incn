@@ -1,0 +1,210 @@
+"""Static source closure and author/consumer refusals for Rust includes and C include directories."""
+
+from std.fs import Path
+from rust::incan_std_testing import TestEnv
+from files import make_directory, read, write
+from git_store import GitStore
+from local_admission import loaf_entries
+from loaf_source_manifest import selection_of
+from loaf_sources import loaf_source_paths, loaf_source_paths_with
+from manifest_intent import decoded_manifest
+from error_text import intake_result
+from source_file_names import SourceFileNames, SourceName
+from rust_macro_files import declared_macro_inputs
+from loaf_local_graph import LocalFacet
+from observation import ObservationClock, file_digest
+from registry_units import RegistryUnits
+from rust_activation import DependencyDomain
+from rust_build import RustBuild, rust_output
+from rust_manifest import rust_facet
+from rust_fact_out import PreparedOut
+from rust_source_reads import require_declared_reads
+from rust_units import compile_rust_library
+from scratch import scratch_directory
+from source_archive_codec import archive_digest
+from source_tree_digest import tree_digest
+from toolchain import load_toolchain, rust_compiler
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
+    """Explicit text, binary and path-module inputs travel in the archive; unread neighboring files stay out."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    rust_project(root, true)?
+    write(root.joinpath("data/unread.txt"), "not selected")?
+    make_directory(root.joinpath("cmd"))?
+    write(root.joinpath("cmd/main.rs"), "fn main() {}\n")?
+    write(root.joinpath("cmd/helper.rs"), "pub const VALUE: u8 = 1;\n")?
+    write(root.joinpath("loaf.toml"), read(root.joinpath("loaf.toml"))? + (
+        "[[rust.bin]]\nname = 'late_command'\npath = 'cmd/main.rs'\n"
+    ))?
+    selected = [entry.path for entry in loaf_entries(root)?]
+    assert selected == [
+        "cmd/helper.rs", "cmd/main.rs", "data/bytes.bin", "data/message.txt", "extra.rs", "loaf.toml", "src/lib.rs",
+    ], str(selected)
+    assert_name_selection(root)?
+    match declared_macro_inputs(root, ["extra.rs", "extra.rs"]):
+        Ok(_) => return Err("a duplicate Rust source input was accepted")
+        Err(reason) => assert "declared more than once" in reason, reason
+    names = SourceFileNames()
+    late = root.joinpath("late")
+    match names.sources(late.0, true):
+        Ok(_) => return Err("an absent source directory was accepted")
+        Err(reason) => assert late.0 in reason, reason
+    make_directory(late)?
+    write(late.joinpath("lib.incn"), "pub def value() -> int:\n    return 1\n")?
+    assert names.sources(late.0, true)? == [late.joinpath("lib.incn").0], "a failed listing was cached as empty"
+    virtual = SourceFileNames(virtual=true)
+    virtual.ensure_directory(root.0)
+    virtual.add(root.0, SourceName(name="not-a-directory", directory=false))
+    for leaf in ["absent", "not-a-directory"]:
+        match virtual.sources(root.joinpath(leaf).0, true):
+            Ok(_) => return Err("a virtual source directory was accepted without directory evidence")
+            Err(reason) => assert leaf in reason, reason
+    # An adopted fact supplies only its exact verified output files, not a whole reserved directory.
+    out = root.joinpath(".oven-issued-out/binding")
+    make_directory(out)?
+    generated = out.joinpath("value.rs")
+    write(generated, "pub const VALUE: u8 = 1;\n")?
+    match require_declared_reads(root, [generated.0]):
+        Ok(_) => return Err("a generated path without a selected publisher fact was accepted")
+        Err(reason) => assert "value.rs" in reason, reason
+    prepared = PreparedOut(root=out, files={"value.rs": "sha256:" + file_digest(generated)?})
+    require_declared_reads(root, [generated.0], published=Some(prepared))?
+    return Ok(None)
+
+
+pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None, str]:
+    """Issue case 2: every header under a declared include directory travels, including unread nested headers."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    make_directory(root.joinpath("include/nested"))?
+    make_directory(root.joinpath("include/.detail"))?
+    write(root.joinpath("loaf.toml"), (
+        "[project]\nname = 'headers'\nversion = '0.1.0'\n"
+        + "[c]\nlibrary = 'headers'\npublic-headers = []\ninclude = ['include']\n"
+        + "[[c.compile]]\nsources = ['main.c']\n"
+    ))?
+    write(root.joinpath("main.c"), "#include <used.h>\nint value(void) { return VALUE; }\n")?
+    write(root.joinpath("include/used.h"), "#define VALUE 1\n")?
+    write(root.joinpath("include/nested/unread.hpp"), "#define UNREAD 2\n")?
+    write(root.joinpath("include/nested/loaf.toml"), "[project]\nname = 'nested'\nversion = '0.1.0'\n")?
+    write(root.joinpath("include/.detail/private.h"), "#define PRIVATE 3\n")?
+    write(root.joinpath("include/unread.txt"), "not a header\n")?
+    write(root.joinpath("include/config"), "#define CONFIG 4\n")?
+    selected = [entry.path for entry in loaf_entries(root)?]
+    assert selected == [
+        "include/.detail/private.h", "include/config", "include/nested/loaf.toml", "include/nested/unread.hpp",
+        "include/unread.txt", "include/used.h", "loaf.toml", "main.c",
+    ], str(selected)
+    assert_name_selection(root)?
+    return Ok(None)
+
+
+pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. The author's ordinary Rust build refuses an undeclared include by file, Loaf and manifest declaration.
+    2. A consumer of a never-built Loaf gets the same remedy, pointing at its author's manifest.
+    3. Declaring the files closes one archive; its copy builds with the author's directory gone.
+    """
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    root = scratch.path().joinpath("author")
+    rust_project(root, false)?
+    origin = io_result(root.resolve())?
+    # 1. rustc can read the original file, but the Loaf cannot claim an undeclared source closure.
+    assert_refused_build(origin, origin, scratch.path())?
+    # 2. Admission is closed without compiling; the never-built producer omitted the include.
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    missing = store.admit(origin, "late", loaf_entries(origin)?, clock)?
+    copy = match store.admitted(origin.0, missing)?:
+        Some(found) => found
+        None => return Err("the first admitted copy is missing")
+    assert_refused_build(copy, origin, scratch.path(), "extra.rs")?
+    # 3. All explicit files travel under the ordinary archive digest; builds cannot extend it.
+    rust_project(origin, true)?
+    _ = build_rust(origin, scratch.path())?
+    assert build_rust(origin, scratch.path())?, "an unchanged declared producer did not reuse its stored unit"
+    entries = loaf_entries(origin)?
+    digest = store.admit(origin, "late", entries, clock)?
+    assert digest == archive_digest(entries)? and digest != missing
+    complete = match store.admitted(origin.0, digest)?:
+        Some(found) => found
+        None => return Err("the declared admitted copy is missing")
+    saved = scratch.path().joinpath("saved-author")
+    io_result(origin.rename(saved))?
+    _ = build_rust(complete, scratch.path())?
+    assert tree_digest(complete)? == digest, "the consumer changed its immutable source archive"
+    return Ok(None)
+
+
+def rust_project(root: Path, declared: bool) -> Result[None, str]:
+    """Write the saved external-include probe, declaring the existing static inputs only when requested."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("data"))?
+    inputs = match declared:
+        true => "[rust.source]\ninputs = ['data/message.txt', 'data/bytes.bin', 'extra.rs']\n"
+        false => ""
+    write(root.joinpath("loaf.toml"), (
+        "[project]\nname = 'late'\nversion = '0.1.0'\n[rust]\nname = 'late'\ntype = 'lib'\n" + inputs
+    ))?
+    write(root.joinpath("src/lib.rs"), (
+        "pub const TEXT: &str = include_str!(\"../data/message.txt\");\n"
+        + "pub const BYTES: &[u8] = include_bytes!(\"../data/bytes.bin\");\n"
+        + "#[path = \"../extra.rs\"] mod extra;\npub fn value() -> u8 { extra::value() }\n"
+    ))?
+    write(root.joinpath("data/message.txt"), "selected text")?
+    write(root.joinpath("data/bytes.bin"), "selected bytes")?
+    write(root.joinpath("extra.rs"), "pub fn value() -> u8 { 1 }\n")?
+    return Ok(None)
+
+
+def build_rust(root: Path, consumer: Path) -> Result[bool, str]:
+    """Build through the ordinary scheduler's Rust-facet entry point and report whether it reused its stored unit."""
+    toolchain = load_toolchain()?
+    facet = LocalFacet(
+        project=root.0, domain=DependencyDomain.Target, features=[], local=[], registry=[], registry_aliases=[],
+        package="late", version="0.1.0",
+    )
+    request = RustBuild(
+        project=consumer.0, rustc=rust_compiler(toolchain), registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+    )
+    built = compile_rust_library(facet, rust_facet(root.0)?, rust_output(consumer, "debug"), request, {}, [])?
+    return Ok(built.reused)
+
+
+def assert_refused_build(
+    root: Path, origin: Path, consumer: Path, expected: str = "data/message.txt",
+) -> Result[None, str]:
+    """The author and consumer both receive an actionable declaration at the original manifest."""
+    match build_rust(root, consumer):
+        Ok(_) => return Err("a Rust build accepted an undeclared external include")
+        Err(reason) =>
+            assert expected in reason and "Loaf late" in reason and origin.0 in reason, reason
+            assert f'inputs = ["{expected}"] under [rust.source]' in reason, reason
+            assert "loaf.toml" in reason, reason
+    return Ok(None)
+
+
+def assert_name_selection(root: Path) -> Result[None, str]:
+    """The same facet declarations select the same paths from a filesystem and a content-free name view."""
+    names = SourceFileNames(virtual=true)
+    names.ensure_directory(root.0)
+    mut pending = [root]
+    mut index = 0
+    while index < len(pending):
+        directory = pending[index].clone()
+        index += 1
+        for path in io_result(directory.iterdir())?:
+            names.add(directory.0, SourceName(name=path.name(), directory=path.is_dir()))
+            if path.is_dir():
+                pending.append(path)
+    manifest = root.joinpath("loaf.toml")
+    snapshot = intake_result(decoded_manifest(io_result(manifest.read_bytes())?, manifest.0))?
+    selection = selection_of(root, snapshot)?
+    actual = loaf_source_paths_with(selection, names)?
+    assert actual == loaf_source_paths(selection)?, "source archive policies diverged"
+    return Ok(None)

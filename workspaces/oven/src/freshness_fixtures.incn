@@ -149,3 +149,46 @@ pub def reconcile(scratch: Path, setup: Fixture) -> Result[Pass, str]:
     keyed = unit_key_with(setup.unit, compiler_fingerprint(setup.toolchain)?, description_digest(setup.unit)?, project)?
     project.save()?
     return Ok(Pass(key=keyed.digest, hashed=project.hashed, listed=project.listed, replay=keyed.replayed()))
+
+
+pub model CountedRustCompilers:
+    """A synthetic native compiler and graph observer that each count their invocations in a file of their own."""
+
+    pub rustc: Path
+    pub driver: Path
+    pub native_attempts: Path
+    pub graph_attempts: Path
+    # The observer's text; appending to it makes another observer generation.
+    pub graph_script: str
+
+
+pub def counted_rust_compilers(root: Path) -> Result[CountedRustCompilers, str]:
+    """Write the counted compiler and observer under `root`."""
+    native_attempts = root.joinpath("native-attempts")
+    graph_attempts = root.joinpath("graph-attempts")
+    mut rustc_script = "#!/bin/sh\nset -eu\n" + f"printf x >> '{native_attempts.0}'\n"
+    rustc_script += "output=''\ncrate=''\nsource=''\ndependencies=''\nsuffix=''\nprevious=''\n"
+    rustc_script += "for argument in \"$@\"; do\n"
+    rustc_script += "  case \"$previous\" in --out-dir) output=\"$argument\";;"
+    rustc_script += " --crate-name) crate=\"$argument\";; esac\n"
+    rustc_script += "  case \"$argument\" in dep-info=*) dependencies=${argument#dep-info=};;"
+    rustc_script += " extra-filename=*) suffix=${argument#extra-filename=};; *.rs) source=\"$argument\";; esac\n"
+    rustc_script += "  previous=\"$argument\"\ndone\nmkdir -p \"$output\"\n"
+    rustc_script += "printf native > \"$output/lib${crate}${suffix}.rlib\"\n"
+    rustc_script += "printf '%s: %s\\n\\n%s:\\n' \"$dependencies\" \"$source\" \"$source\" > \"$dependencies\"\n"
+    rustc = root.joinpath("rustc")
+    write(rustc, rustc_script)?
+    make_executable(rustc)?
+    mut graph_script = "#!/bin/sh\nset -eu\n"
+    graph_script += "[ \"$1\" = --rust-compile-codegraph ] || [ \"$1\" = --rust-codegraph ] || exit 2\n"
+    graph_script += f"printf x >> '{graph_attempts.0}'\nprintf graph > \"$2\"\n"
+    driver = root.joinpath("driver")
+    write(driver, graph_script)?
+    make_executable(driver)?
+    return Ok(CountedRustCompilers(
+        rustc=rustc,
+        driver=driver,
+        native_attempts=native_attempts,
+        graph_attempts=graph_attempts,
+        graph_script=graph_script,
+    ))

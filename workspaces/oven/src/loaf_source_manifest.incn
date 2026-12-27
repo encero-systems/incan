@@ -1,0 +1,56 @@
+"""Project one parsed manifest into the shared admission and publication source selection."""
+
+from std.fs import Path
+from rust::std::string import String as RustString
+from rust::toml import Value as TomlDocumentValue, to_string as manifest_text
+from rust::toml::map import Map as TomlMap
+from error_text import intake_result, toml_result
+from source_file_names import SourceFileNames
+from loaf_sources import LoafSelection, named_documents, source_root_from_names
+from manifest_intent import ManifestSnapshot, document_from_snapshot_with
+from workspace_version import FilesystemVersions, VersionLookup, inherits_version
+from rust_manifest import read_binaries
+
+
+pub def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
+    """What the Loaf's manifest says its sources are: its intent, source roots and named documents."""
+    return selection_with(directory, snapshot, FilesystemVersions(), SourceFileNames())
+
+
+pub def selection_with[Lookup with VersionLookup](
+    directory: Path, snapshot: ManifestSnapshot, lookup: Lookup, names: SourceFileNames,
+) -> Result[LoafSelection, str]:
+    """Share the caller's parsed workspace manifests when selecting an immutable Git archive's source paths."""
+    document = intake_result(document_from_snapshot_with(snapshot, lookup))?
+    intent = document.intent
+    fields = toml_result(snapshot.parsed.as_table())?
+    rust_root = document.rust_source_root.unwrap_or("")
+    return Ok(
+        LoafSelection(
+            root=directory,
+            intent=intent,
+            source_root=source_root_from_names(directory, intent, names),
+            rust_root=rust_root,
+            rust_binaries=[binary.source for binary in read_binaries(snapshot.parsed, directory)?],
+            documents=named_documents(snapshot.parsed),
+            membership=document.membership,
+            workspace_root="workspace" in fields,
+        ),
+    )
+
+
+pub def archive_manifest(snapshot: ManifestSnapshot, version: str) -> Result[bytes, str]:
+    """Materialize an inherited identity before admission; a source archive must stand alone outside its workspace."""
+    if not intake_result(inherits_version(snapshot.parsed, snapshot.evidence.path))?:
+        return Ok(snapshot.evidence.raw_bytes)
+    # Publication owns this one editable value tree; decode from the existing parse rather than parsing the text again.
+    mut document: TomlMap[RustString, TomlDocumentValue] = TomlMap.new()
+    root = toml_result(snapshot.parsed.as_table())?
+    for key in root.keys():
+        value = toml_result(snapshot.parsed.get_key[TomlDocumentValue](key))?
+        _ = document.insert(RustString.from(key), value)
+    project = document.get_mut("project").ok_or("archive manifest has no project")?
+    fields = project.as_table_mut().ok_or("archive manifest project is not a table")?
+    _ = fields.insert(RustString.from("version"), TomlDocumentValue.String(version))
+    source = manifest_text(document).map_err((error) => str(error))?
+    return Ok(source.encode())

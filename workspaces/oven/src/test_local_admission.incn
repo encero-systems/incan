@@ -282,8 +282,10 @@ pub def test_links_and_case_collisions_are_refused_by_name() -> Result[None, str
     scratch = scratch_directory()?
     root = scratch.path().joinpath("leaf")
     leaf(root, "7")?
-    folder_name(root.joinpath("docs").0, root.joinpath("src/linked.incn").0)?
-    match loaf_entries(root):
+    linked = root.joinpath("src/linked.incn")
+    folder_name(root.joinpath("docs").0, linked.0)?
+    assert "src/linked.incn" not in names(loaf_entries(root)?), "the facet selected a directory link"
+    match loaf_archive_entries(root, [linked.0], b""):
         Ok(_) => return Err("a link was archived")
         Err(reason) => assert "src/linked.incn is a link" in reason, reason
     upper = TarEntry(path="src/A.incn", executable=false, data=b"")
