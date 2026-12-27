@@ -110,13 +110,12 @@ impl<'a> Span<'a> {
         Ok(value)
     }
 
-    /// Retain `size` bytes; a range past the frame is `truncated` at the frame's end.
+    /// Retain a bounded slice without reading or allocating its payload; report truncation at the frame's end.
     pub fn take(&mut self, size: usize, budget: &mut Budget) -> Positioned<&'a [u8]> {
-        let offset = self.absolute();
+        let _ = budget;
         if size > self.remaining() {
             return Err(at("truncated", self.end()));
         }
-        budget.bytes(size).place(offset)?;
         let taken = &self.data[self.position..self.position + size];
         self.position += size;
         Ok(taken)
@@ -201,8 +200,8 @@ pub(super) fn bounded_count(cursor: &mut Span, budget: &mut Budget) -> Positione
 pub(super) fn read_text(cursor: &mut Span, budget: &mut Budget) -> Positioned<String> {
     let offset = cursor.absolute();
     let raw = cursor.frame(budget)?;
-    // One charge copies the frame and one decodes it.
-    (0..2).try_for_each(|_| budget.bytes(raw.len())).place(offset)?;
+    // UTF-8 validation consumes the copied vector without allocating a second text buffer.
+    budget.bytes(raw.len()).place(offset)?;
     String::from_utf8(raw.to_vec()).map_err(|_| at("invalid_utf8", offset))
 }
 

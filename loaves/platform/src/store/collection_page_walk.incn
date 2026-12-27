@@ -1,0 +1,214 @@
+"""Traverse complete B+tree levels once, coalescing shared pages before opening their immutable bytes."""
+
+from rust::std::mem import drop, take
+from rust::std::vec import Vec
+from loaf.store.collection_page_runs import VisitLedger, VisitStream
+from loaf.store.collection_verified import PageVisit, VerifiedPages, open_visit
+from loaf.store.failure_kind import StoreFailure
+from loaf.store.files import StoreError, failure, index_failure
+from loaf.store.frame_order import FrameOrder
+from loaf.store.index import Page, page_working_bytes
+from loaf.store.path import StorePath as Path
+from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes
+
+
+model PageJob:
+    """One decoded work key; lookahead keeps these facts so a frontier row is decoded once."""
+
+    visit: PageVisit
+    payloads: bool
+
+
+model LevelQueue:
+    """One lazy pending level; root selections use the unknown level 64 before descendants are processed."""
+
+    level: int
+    order: FrameOrder
+
+
+pub model OpenedPage:
+    """One caller-owned page and its exact traversal role; complete releases its metadata before the next page."""
+
+    pub page: Page
+    pub reference: str
+    pub payloads: bool
+    pub bytes: int
+    pub layout: bool = true
+
+
+pub class PageWalk:
+    """
+    Own pending frontiers, exact visited membership and one page at a time through the collection's lease waves.
+
+    The caller keeps source layouts stable and owns scratch on every exit. The walk removes consumed frontier runs;
+    the enclosing collection removes remaining scratch after all readers close.
+    """
+
+    root: Path
+    scratch: Path
+    work: WorkBudget
+    verified: VerifiedPages
+    ledger: VisitLedger
+    limit: int
+    queues: list[LevelQueue] = []
+    serial: int = 0
+    queue_bytes: int = 0
+    active: Option[VisitStream] = None
+    head: Option[PageJob] = None
+    level: int = 64
+
+    @staticmethod
+    pub def open(root: Path, scratch: Path, work: WorkBudget, verified: VerifiedPages, tables: int) -> Self:
+        """Allocate no frontier until a root arrives, and share the existing page-name allowance and budget."""
+        limit = min([MARK_MEMORY_BYTES, max([8192, work.remaining() // 16])])
+        return PageWalk(
+            root=root, scratch=scratch, work=work, verified=verified, limit=limit,
+            ledger=VisitLedger.open(scratch.joinpath("visited"), work, limit, tables),
+        )
+
+    pub def enqueue(mut self, visit: PageVisit, payloads: bool, level: int = 64) -> Result[None, StoreError]:
+        """Queue existing visit facts as an ordinary index key; canonical page references contain no NUL."""
+        if visit.reference == "":
+            return Ok(None)
+        verified = match visit.verified:
+            true => "1"
+            false => "0"
+        role = match payloads:
+            true => "1"
+            false => "0"
+        entry = self.ledger.entry(visit.reference + "\u{0}" + role + "\u{0}" + verified + "\u{0}" + visit.counterpart)?
+        for position in range(len(self.queues)):
+            if self.queues[position].level == level:
+                return self.queues[position].order.append(entry)
+        self.work.reserve(1024, "page frontier owner")?
+        self.queue_bytes += 1024
+        self.serial += 1
+        mut order = FrameOrder.open(self.scratch.joinpath(f"frontier-{self.serial}"), self.limit, self.work)
+        order.append(entry)?
+        self.queues.append(LevelQueue(level=level, order=order))
+        return Ok(None)
+
+    pub def next(mut self) -> Result[Option[OpenedPage], StoreError]:
+        """
+        Return one checked page and its traversal role.
+
+        1. Coalesce the highest complete frontier and reuse already visited page roles.
+        2. Open one page with its existing verification evidence and validate the parent-level boundary.
+        3. Queue strictly lower children and record this visit before lending the page to its consumer.
+        """
+        while true:
+            if self.active is None:
+                if not self.start()?:
+                    return Ok(None)
+            if let Some((visit, payloads)) = self.job()?:
+                seen = self.ledger.seen(visit.reference, self.level)?
+                if seen.present and (seen.payloads or not payloads):
+                    continue
+                scratch = page_working_bytes(self.root, visit.reference).map_err(index_failure)?
+                self.ledger.prepare_page(scratch)?
+                for position in range(len(self.queues)):
+                    self.queues[position].order.prepare_page(scratch)?
+                self.work.reserve(scratch, "collection mark page")?
+                page, children = open_visit(self.root, visit, self.work, self.verified)?
+                if page.level < 0 or page.level >= 64 or (self.level != 64 and page.level != self.level):
+                    return Err(failure(
+                        StoreFailure.Integrity, visit.reference, "index page level disagrees with parent",
+                    ))
+                owned = owned_bytes(page, children, visit.reference)
+                self.work.reserve(max([owned - scratch, 0]), "collection owned page")?
+                self.work.release(max([scratch - owned, 0]))?
+                if page.level > 0:
+                    for child in children:
+                        self.enqueue(child, payloads, page.level - 1)?
+                self.ledger.record(visit.reference, page.level, payloads)?
+                drop(children)
+                return Ok(Some(OpenedPage(
+                    page=page, reference=visit.reference, payloads=payloads, bytes=owned, layout=not seen.present,
+                )))
+            if let Some(mut stream) = take(self.active):
+                stream.close()?
+            self.ledger.end()?
+        return Ok(None)
+
+    def start(mut self) -> Result[bool, StoreError]:
+        """Move the highest pending level into its stream; no same-level children may arrive while it is active."""
+        if len(self.queues) == 0:
+            return Ok(false)
+        mut selected = 0
+        for position in range(len(self.queues)):
+            if self.queues[position].level > self.queues[selected].level:
+                selected = position
+        # Removing the owner transfers its sort buffer and reservations without cloning that buffer.
+        mut queue = Vec.remove(self.queues, selected.saturating_resize[usize]())
+        mut order = queue.order
+        self.level = queue.level
+        stream = VisitStream.open(order, self.work)?
+        self.work.release(1024)?
+        self.queue_bytes -= 1024
+        self.ledger.begin(stream.count)?
+        self.active = Some(stream)
+        return Ok(true)
+
+    def advance(mut self) -> Result[Option[PageJob], StoreError]:
+        """Advance the active stream without copying its entire charged row buffer."""
+        if let Some(mut stream) = take(self.active):
+            found = stream.next()?
+            self.active = Some(stream)
+            if let Some(entry) = found:
+                visit, payloads = decode_job(entry.key)?
+                return Ok(Some(PageJob(visit=visit, payloads=payloads)))
+            return Ok(None)
+        return Ok(None)
+
+    def job(mut self) -> Result[Option[tuple[PageVisit, bool]], StoreError]:
+        """Coalesce adjacent facts for the same reference; payload and verified roles combine monotonically."""
+        if self.head is None:
+            self.head = self.advance()?
+        mut first = match take(self.head):
+            Some(found) => found
+            None => return Ok(None)
+        mut selected = first.visit
+        mut needs_payloads = first.payloads.clone()
+        while let Some(job) = self.advance()?:
+            if job.visit.reference != selected.reference:
+                self.head = Some(job)
+                break
+            selected.verified = selected.verified or job.visit.verified
+            if selected.counterpart == "":
+                selected.counterpart = job.visit.counterpart
+            needs_payloads = needs_payloads or job.payloads
+        return Ok(Some((selected, needs_payloads)))
+
+    pub def complete(self, mut opened: OpenedPage) -> Result[None, StoreError]:
+        """Drop the caller's page before releasing its owned metadata reservation."""
+        page = take(opened.page.entries)
+        reference = take(opened.reference)
+        drop(page)
+        drop(reference)
+        return self.work.release(opened.bytes)
+
+    pub def close(mut self) -> Result[None, StoreError]:
+        """After all queued pages and lease waves settle, release exact membership before the optional mark record."""
+        if self.active is not None or len(self.queues) > 0:
+            return Err(failure(StoreFailure.Integrity, self.root.value, "collection closed a pending page frontier"))
+        return self.ledger.close()
+
+
+def decode_job(key: str) -> Result[tuple[PageVisit, bool], StoreError]:
+    """Decode only traversal inputs from the private key, leaving the existing shared membership value untouched."""
+    parts = key.split("\u{0}")
+    if len(parts) != 4 or (parts[1] != "0" and parts[1] != "1") or (parts[2] != "0" and parts[2] != "1"):
+        return Err(failure(StoreFailure.Integrity, key, "invalid collection page visit"))
+    return Ok((PageVisit(reference=parts[0], verified=parts[2] == "1", counterpart=parts[3]), parts[1] == "1"))
+
+
+def owned_bytes(page: Page, children: list[PageVisit], reference: str) -> int:
+    """Account for decoded entries, traversal facts and the returned reference until the caller completes the page."""
+    mut bytes = inventory_bytes(reference) + 256
+    for entry in page.entries:
+        bytes += inventory_bytes(entry.key) + inventory_bytes(entry.child) + 256
+        if let Some(location) = entry.location:
+            bytes += inventory_bytes(location.segment) + len(location.digest) + 128
+    for child in children:
+        bytes += inventory_bytes(child.reference) + inventory_bytes(child.counterpart) + 16
+    return bytes

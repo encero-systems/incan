@@ -7,7 +7,9 @@ from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
     admit_manifest, begin, commit, commit_group, get, lease, manifest_path, put, snapshot, view_snapshot,
 )
-from loaf.store.collection import collect_layouts, collect_records, inspect_payloads, registered_readers
+from loaf.store.collection import (
+    PayloadMarking, collect_layouts, collect_records, collect_selected_records, inspect_payloads, registered_readers,
+)
 from loaf.store.collection_manifests import CollectionManifests
 from loaf.store.collection_names import CollectionNames, collection_marks_written
 from loaf.store.collection_verified import PageVisit, VerifiedPages
@@ -137,8 +139,21 @@ def physical_mark_probe(directory: StorePath, work: WorkBudget) -> Result[None, 
     mut names = CollectionNames.open(directory.joinpath("names"), work, 2)
     suffix = "".join(list.repeat("n", 128))
     assert inventory_bytes(suffix) * 512 > 65536
+    selected = f"0-{suffix}"
+    names.add(selected)?
+    held = work.remaining()
+    names.rebind(selected, "before")?
+    assert names.bound(selected)? == Some("before")
+    mut pending = names.cursor()?
+    assert pending.next_unbound()?.is_none(), "an in-memory selected name was scheduled again"
+    names.rebind(selected, "")?
+    assert names.bound(selected)? is None and work.remaining() == held
     for number in range(512):
         names.add(f"{number}-{suffix}")?
+    names.rebind(selected, "after")?
+    assert names.bound(selected)? == Some("after")
+    names.rebind(selected, "")?
+    assert names.bound(selected)? is None, "a spilled membership became an empty bound name"
     for number in range(512):
         assert names.contains(f"{number}-{suffix}")
     assert not names.contains("missing")
@@ -147,6 +162,13 @@ def physical_mark_probe(directory: StorePath, work: WorkBudget) -> Result[None, 
     while let Some(_name) = cursor.next()?:
         count += 1
     assert count == 512
+    names.rebind(selected, "selected")?
+    mut unresolved = names.cursor()?
+    mut pending_count = 0
+    while let Some(_name) = unresolved.next_unbound()?:
+        pending_count += 1
+    assert pending_count == 511, "a spilled selected name was scheduled again"
+    names.rebind(selected, "")?
     mut amounts = CollectionNames.open(directory.joinpath("amounts"), work, 2)
     amounts.increment("first", 10)?
     amounts.increment("second", 20)?
@@ -318,6 +340,7 @@ def repack_rewrite_keeps_no_file_per_page(store: StorePath) -> Result[None, str]
     for entry in views:
         store_result(repack.count(PageVisit(reference=entry.root)))?
     assert store_result(repack.choose())?, "the fixture did not leave a mostly dead pack"
+    store_result(repack.settle([entry.root for entry in views]))?
     for entry in views:
         _ = store_result(repack.replace(entry.root))?
     store_result(repack.finish())?
@@ -356,10 +379,14 @@ pub def test_full_repacking_tables_never_stop_an_index_page_from_opening() -> Re
     for entry in views:
         store_result(repack.count(PageVisit(reference=entry.root)))?
     assert store_result(repack.choose())?, "the aged store has no mostly dead pack"
+    store_result(repack.settle([entry.root for entry in views]))?
     for entry in views:
         _ = store_result(repack.replace(entry.root))?
     store_result(repack.finish())?
     assert collection_marks_written() > written, "the name tables never reached their allowance"
+    planned_files = scratch_files(Path(scratch.joinpath("plan").value))?
+    println(f"separate plan-state files={planned_files}")
+    assert planned_files == 0, "planning duplicated every replacement in a second marker namespace"
     return Ok(None)
 
 
@@ -392,7 +419,12 @@ pub def test_the_collection_after_a_repack_reads_no_index_page() -> Result[None,
     temporary = io_result(TemporaryDirectory.try_new())?
     store = disk_root(temporary.path().0).managed()
     aged_index(store)?
+    written = pages_written()
+    deferred = store_result(collect_selected_records(store, PayloadMarking(), repack=false))?
+    assert pages_written() == written and deferred.relocated_frames == 0, "deferred marking rewrote layouts"
+    assert not deferred.census_clean, "deferred marking authorized an unperformed census"
     first = store_result(collect_layouts(store))?
+    assert first.census_clean, "completed repacking left its census unproven"
     reads = page_reads()
     second = store_result(collect_layouts(store))?
     read = page_reads() - reads

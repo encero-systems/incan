@@ -48,13 +48,12 @@ pub class EncodingCursor:
                 return Ok(int(value))
 
     pub def take(mut self, size: int, mut budget: Budget) -> Result[MappedView, BinaryError]:
-        """Retain a checked range. This does not copy its bytes; processing still consumes the request budget."""
+        """Retain a bounds-checked range without charging bytes that this operation neither reads nor copies."""
         offset = self.absolute()
         if size < 0:
             return Err(failure(BinaryFailure.LimitExceeded, offset))
         if size > self.remaining():
             return Err(failure(BinaryFailure.Truncated, self.origin + self.view.len()))
-        budget.charge_bytes(size).map_err((e) => primitive(e, offset))?
         bounded = self.view.slice(self.position, size)
         match bounded:
             None => return Err(failure(BinaryFailure.Truncated, offset))

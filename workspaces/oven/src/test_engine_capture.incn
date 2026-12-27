@@ -19,6 +19,7 @@ from engine_capture import (
     CaptureCounters,
     CaptureRequest,
     CaptureResult,
+    CapturedInput,
     CapturedListing,
     InputClass,
     InputRole,
@@ -46,7 +47,7 @@ from pub::incan_platform.store.memory import root as memory_store
 from pub::incan_platform.store import snapshot as platform_snapshot
 from std.datetime.runtime import Duration as HistoryDuration
 from record_pages import PAGE_ROWS
-from observation import file_metadata, observe
+from observation import FileMetadata, file_metadata, observe
 from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting, worker_retired, worker_waited
 from unit_sources import SourceGraph
 from error_text import json_result
@@ -754,6 +755,8 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     again = capture(request, Some(epoch), admitted)?
     assert again.counters.in_reach.reads == first.counters.in_reach.reads
     assert epoch_of(again)?.identity()? == epoch.identity()?
+    # A synthetic birth time keeps this round trip meaningful on filesystems that report no creation time.
+    epoch.inputs[0].metadata.created = 41
     encoded = encode_epoch(epoch)?
     assert encoded[:4] == b"CRMB"
     mut decoded = read_epoch(encoded)?
@@ -770,6 +773,7 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     witnessed_bytes = encode_epoch(witnessed)?
     assert read_epoch(witnessed_bytes)? == witnessed
     assert encode_epoch(read_epoch(witnessed_bytes)?)? == witnessed_bytes
+    prove_creation_time_pages(witnessed)?
     legacy = b'["incan.engine.build-epoch/2",["/app"],["check","release",[]],[],[],[],[],[]]'
     previous = read_epoch(legacy)?
     assert previous.roots == ["/app"] and previous.selection.command == "check"
@@ -852,3 +856,39 @@ model VersionReadCounts:
         """Read a real file and count its source lookup for the current capture."""
         self.counts[path.0] = self.counts.get(path.0).unwrap_or(0) + 1
         return read_file(path)
+
+
+def prove_creation_time_pages(epoch: BuildEpoch) -> Result[None, str]:
+    """Creation-time inventories cross page boundaries and remain aligned with files and fragmented listings."""
+    mut paged = epoch.clone()
+    stamp = FileMetadata(
+        device=2, inode=7, inode_high=3, created=41, size=1, mode=33188, modified_ns=9, changed_ns=10,
+    )
+    mut directory = stamp.clone()
+    directory.mode = 16877
+    directory.created = 1041
+    paths = sorted([f"/app/source-{index}.incn" for index in range(PAGE_ROWS * 2 + 1)])
+    paged.inputs = [
+        CapturedInput(
+            path=path, role=InputRole.Member, metadata=creation_metadata(stamp, index), digest="digest", settled=true,
+        )
+        for index, path in enumerate(paths)
+    ]
+    paged.listings = [
+        CapturedListing(
+            path=path + "-folder", metadata=creation_metadata(directory, index), settled=true, files=[], directories=[],
+        )
+        for index, path in enumerate(paths)
+    ]
+    paged.listings[0].files = paths
+    encoded = encode_epoch(paged)?
+    assert read_epoch(encoded)? == paged
+    assert encode_epoch(read_epoch(encoded)?)? == encoded
+    return Ok(None)
+
+
+def creation_metadata(stamp: FileMetadata, index: int) -> FileMetadata:
+    """Give each small fixture stamp its own creation time so reordered pages cannot pass the round trip."""
+    mut selected = stamp.clone()
+    selected.created += index
+    return selected

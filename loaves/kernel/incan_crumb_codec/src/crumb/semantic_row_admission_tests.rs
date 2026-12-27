@@ -92,5 +92,69 @@ fn reference_admission_remains_bounded_and_preserves_refusal_order() -> Result<(
         admit_written(duplicate, &[], &mut budget).err(),
         Some("duplicate_selector")
     );
+    borrowed_ranges_do_not_spend_materialization_allowance()?;
+    Ok(())
+}
+
+/// Retaining nested ranges is free, while hostile lengths, counts, depth and materialization still fail early.
+fn borrowed_ranges_do_not_spend_materialization_allowance() -> Result<(), &'static str> {
+    // ---- Retained ranges share their backing ----
+    let encoded = [4, 1, 2, 3, 4];
+    let mut budget = Budget::new(1, 16, 8);
+    let mut cursor = Span::new(&encoded, 0);
+    assert_eq!(
+        cursor.frame(&mut budget).map_err(|error| error.category)?,
+        &[1, 2, 3, 4]
+    );
+    assert_eq!(budget.left(), (0, 15));
+    let mut nested = Span::new(&encoded[1..], 1);
+    assert_eq!(
+        nested.take(4, &mut budget).map_err(|error| error.category)?,
+        &[1, 2, 3, 4]
+    );
+    assert_eq!(budget.left(), (0, 15));
+
+    // ---- Hostile declarations refuse before allocation ----
+    let mut budget = Budget::new(64, 64, 8);
+    let mut hostile = Span::new(&[127], 0);
+    assert_eq!(hostile.frame(&mut budget).err(), Some(at("truncated", 1)));
+    let mut hostile = Span::new(&[1, 0], 0);
+    assert_eq!(
+        crate::crumb::row_cursor::read_index(&mut hostile, 4_000_000_000, &mut budget).err(),
+        Some(at("limit_exceeded", 0)),
+    );
+    let nested = [5, 1, 5, 1, 5, 1, 0];
+    let mut budget = Budget::new(64, 64, 2);
+    assert_eq!(
+        super::read_node(&mut Span::new(&nested, 0), &mut budget).err(),
+        Some(at("limit_exceeded", 4))
+    );
+
+    // ---- Materialized text and mapped binary have distinct ownership ----
+    let mut budget = Budget::new(4, 16, 8);
+    assert_eq!(
+        crate::crumb::row_cursor::read_text(&mut Span::new(&[3, 65, 66, 67], 0), &mut budget)
+            .map_err(|error| error.category)?,
+        "ABC"
+    );
+    assert_eq!(budget.left(), (0, 15));
+    let backing = hash::RowView::new(vec![3, 65, 66, 67]);
+    let mut budget = Budget::new(1, 16, 8);
+    let value = crate::crumb::row_cells::cell(
+        &hash::Node::Scalar("binary".into()),
+        backing.as_bytes(),
+        0,
+        &[],
+        Some(&backing),
+        &mut budget,
+    )
+    .map_err(|error| error.category)?;
+    assert!(matches!(value, hash::Value::Binary(hash::Binary::Mapped(_))));
+    assert_eq!(budget.left(), (0, 14));
+    let mut budget = Budget::new(2, 16, 8);
+    assert_eq!(
+        crate::crumb::row_cursor::read_text(&mut Span::new(&[3, 65, 66, 67], 0), &mut budget).err(),
+        Some(at("limit_exceeded", 0))
+    );
     Ok(())
 }

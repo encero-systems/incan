@@ -4,7 +4,8 @@ index also removes the segment.
 
 A commit writes all of its frames in one segment, and later commits replace or remove most of them, so one live frame
 used to keep a whole segment. The repack census counts the bytes the current views' leaves select in each segment;
-a segment whose remaining bytes reach half of those is chosen. Planning copies each selected frame of a chosen segment
+a segment whose remaining bytes reach half of those is chosen. Planning schedules selected extents in bounded runs.
+Their ordered merge copies each chosen frame
 once into new bounded segments, whatever number of leaves select it, and the rewrite points those leaves at the copies.
 A copy is the same frame under the same digest, so every lookup answers as before. Copying writes at most two bytes
 per byte the removed segment frees, and the dead bytes the current views leave stay under a third of the segments.
@@ -15,49 +16,66 @@ index names. A store with managed layouts keeps its own per-frame evacuation and
 """
 
 from rust::std::rc import Rc
+from rust::std::collections import HashMap
+from rust::std::mem import drop, take
 from loaf.store import EXPECT_ANY, install_segment, owned
 from loaf.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, frame_identity, leaf_entries
 from loaf.store.collection_names import CollectionNames
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.files import StoreError, failure, natural, stat_failure
+from loaf.store.files import StoreError, begin_work, failure, index_failure, io_failure, record_work, stat_failure
 from loaf.store.frame_proofs import read_frame
-from loaf.store.index import Entry, Location, Page
+from loaf.store.index import Entry, FANOUT, Location, NAME_BYTES, Page, cursor_page_bytes, find_many_in
+from loaf.store.frame_order import FrameOrder, FrameRun
+from loaf.store.packed_index import OrderedIndex
+from loaf.store.work_budget import WorkBudget
+from loaf.trace.schema import Operation
 from loaf.store.path import StorePath as Path
+from loaf.store.page_request import PageRequest, private_page_request
 from loaf.store.relocated_frames import frame_key, segment_path
 from loaf.store.request_reads import Lookup
 from loaf.store.segment_data import DIRECTORY_ROW_BYTES
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 
-# Name prefixes in the relocation table: a chosen segment, a segment one of whose frames no batch can hold, and the
-# copy of one frame extent.
+# Name prefixes for chosen segments and segments holding a frame no batch can hold.
 const CHOSEN: str = "chosen\t"
 const PINNED: str = "pinned\t"
-const COPY: str = "copy\t"
 const MAX_IO_BUFFER: int = 1048576
+# Bound input mapping lifetimes even when logical order crosses physical segments.
+const SOURCE_READ_FRAMES: int = 256
+# Three key owners during sorting/results, one frontier reference and fixed location/queue metadata per request.
+# Framed keys have two content names, two signed-width coordinates and two Boolean flags; page references omit flags.
+const LOOKUP_METADATA_BYTES: int = (
+    3 * (256 + 8 * (2 * NAME_BYTES + 57)) + (256 + 8 * (2 * NAME_BYTES + 43)) + 1024
+)
 
 
 model PendingCopy:
     """One frame read for the segment being written, and the extent it was read from."""
 
-    pub extent: str
+    pub selection: str
     pub identity: str
     pub write: Rc[Write]
 
 
 pub class SegmentRelocation:
     """
-    One repack's segment census, its chosen segments and the copy of each moved frame, in collection names. Only the
-    batch being written is held in memory, within `limit` bytes, before its segment is installed.
+    One repack's segment census, its chosen segments in collection names, and a write-once index of copied locations.
+    Only the payload batch being written is held in memory, within `limit` bytes, before its segment is installed.
     """
 
     root: Path
     staged: Path
     limit: int
+    work: WorkBudget
+    order: FrameOrder
     enabled: bool
     usage: CollectionNames
     moved: CollectionNames
+    lookup_request: PageRequest
+    lookup_bytes: int = 0
+    mapping: Option[OrderedIndex] = None
+    copies: str = ""
     pending: list[PendingCopy] = []
-    extents: set[str] = set()
     buffered: int = 0
     reading: bool = false
     chose: bool = false
@@ -66,10 +84,14 @@ pub class SegmentRelocation:
     pub segment_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, staged: Path, limit: int, usage: CollectionNames, moved: CollectionNames) -> Self:
+    pub def open(
+        root: Path, staged: Path, limit: int, work: WorkBudget, usage: CollectionNames, moved: CollectionNames,
+    ) -> Self:
         """Relocate within `limit` bytes per batch; a store with managed layouts relocates nothing."""
         return SegmentRelocation(
-            root=root, staged=staged, limit=limit, enabled=not root.managed_layouts, usage=usage, moved=moved,
+            root=root, staged=staged, limit=limit, work=work, enabled=not root.managed_layouts,
+            order=FrameOrder.open(staged.joinpath("frame-order"), limit, work), usage=usage, moved=moved,
+            lookup_request=private_page_request(),
         )
 
     pub def count(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
@@ -115,30 +137,160 @@ pub class SegmentRelocation:
                     return true
         return false
 
+    pub def has_selected_segments(self) -> bool:
+        """Whether the settled plan needs a selected-leaf scheduling pass at all."""
+        return self.chose
+
+    pub def prepare_page(mut self, bytes: int) -> Result[None, StoreError]:
+        """Release an ordering cohort before its next source page owns the same working allowance."""
+        return self.order.prepare_page(bytes)
+
     pub def copy(mut self, page: Borrowed[Page]) -> Result[None, StoreError]:
-        """Copy each frame of a chosen segment that this leaf selects and no earlier leaf copied."""
+        """Schedule owner/extent keys, coalescing shared frames and aligning mapping leaves with logical sources."""
         if not self.chose or page.level != 0:
             return Ok(None)
         for entry in page.entries:
             if let Some(location) = entry.location:
                 if self.chosen(location):
-                    self.admit(entry.key, location)?
+                    self.order.append(Entry(
+                        key=selection_key(entry.key, location), location=Some(location), child="",
+                    ))?
         return Ok(None)
 
-    pub def finish(mut self) -> Result[None, StoreError]:
-        """Install the final batch before any page can name its copies."""
-        return self.flush()
+    pub def fold(mut self) -> Result[None, StoreError]:
+        """Merge completed input cohorts only after the caller has released the source leaf."""
+        return self.order.fold()
 
-    pub def relocated(self, page: Page) -> Result[Page, StoreError]:
-        """The leaf with each frame of a chosen segment located at its installed copy."""
-        mut entries: list[Entry] = []
-        for entry in page.entries:
-            mut next = entry.clone()
-            if let Some(location) = entry.location:
+    pub def finish(mut self) -> Result[None, StoreError]:
+        """
+        Sort selected extents, copy each unique frame once, then close the write-once location index. All copies and
+        index pages are installed before the caller rewrites the current roots. The observation counts mapping packs.
+        """
+        if not self.chose:
+            return Ok(None)
+        run = match self.order.finish()?:
+            Some(found) => found
+            None => return Ok(None)
+        self.mapping = Some(OrderedIndex.open(self.staged.joinpath("copies"), self.limit // 8, self.work)?)
+        charge = run.cursor_bytes()
+        self.work.reserve(charge, "selected frame copying reader")?
+        clock = begin_work()
+        copied = self.copy_run(run)
+        if self.reading:
+            end_segment_reads()
+            self.reading = false
+        self.work.release(charge)?
+        copied?
+        self.flush()?
+        if let Some(mapping) = self.mapping.as_mut():
+            self.copies = mapping.finish()?
+            self.lookup_bytes = mapping.largest_pack() + cursor_page_bytes(mapping.largest_page(), FANOUT)
+            record_work(
+                Operation.StorePagesStage, self.staged.joinpath("copies").value, clock,
+                bytes=mapping.bytes(), records=mapping.files(),
+            )
+        self.mapping = None
+        run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+        return self.order.release()
+
+    def copy_run(mut self, run: FrameRun) -> Result[None, StoreError]:
+        """Read owner/extent order; frame authentication still refuses an extent attributed to another key."""
+        mut cursor = run.cursor()
+        mut prior = ""
+        while let Some(entry) = cursor.next().map_err(index_failure)?:
+            location = match entry.location:
+                Some(found) => found
+                None => return Err(failure(StoreFailure.Integrity, entry.key, "selected frame has no location"))
+            extent = copy_key(location)
+            if not entry.key.endswith("\u{0}\u{0}" + extent):
+                return Err(failure(StoreFailure.Integrity, entry.key, "selection does not name its original extent"))
+            key = entry.key[:len(entry.key) - len(extent) - 2].replace("\u{0}\u{1}", "\u{0}")
+            if entry.key == prior:
+                continue
+            self.admit(key, location, entry.key)?
+            prior = entry.key
+        return Ok(None)
+
+    pub def retarget(mut self, mut page: BorrowedMut[Page]) -> Result[None, StoreError]:
+        """Update the caller-owned leaf in place, batching shared mapping paths within its remaining allowance."""
+        if not self.chose or page.level != 0:
+            return Ok(None)
+        position_bytes = 256 + len(page.entries) * 16
+        self.work.reserve(position_bytes, "relocation lookup positions")?
+        mut positions: list[int] = []
+        mut largest_key = 0
+        for position in range(len(page.entries)):
+            if let Some(location) = page.entries[position].location:
                 if self.chosen(location):
-                    next.location = Some(self.copy_of(entry.key, location)?)
-            entries.append(next)
-        return Ok(Page(level=page.level, entries=entries))
+                    positions.append(position)
+                    largest_key = max([largest_key, len(page.entries[position].key)])
+        if len(positions) == 0:
+            drop(positions)
+            return self.work.release(position_bytes)
+        if self.copies == "" or self.lookup_bytes == 0:
+            drop(positions)
+            self.work.release(position_bytes)?
+            return Err(failure(StoreFailure.Integrity, self.root.value, "copied locations were not finalized"))
+        # Three query-key owners include an escaped logical prefix of at most twice its original character count.
+        query_bytes = LOOKUP_METADATA_BYTES + 3 * 8 * (2 * largest_key + 2)
+        capacity = min([len(positions), max([0, (self.work.remaining() - self.lookup_bytes) // query_bytes])])
+        if capacity == 0:
+            drop(positions)
+            self.work.release(position_bytes)?
+            return Err(failure(StoreFailure.Resource, self.root.value, "one relocation lookup exceeds its allowance"))
+        charged = self.lookup_bytes + capacity * query_bytes
+        match self.work.reserve(charged, "relocation lookup batch"):
+            Err(error) =>
+                drop(positions)
+                self.work.release(position_bytes)?
+                return Err(error)
+            Ok(_) => pass
+        result = self.retarget_selected(page, positions, capacity)
+        drop(positions)
+        self.work.release(position_bytes + charged)?
+        return result
+
+    def retarget_selected(
+        mut self, mut page: BorrowedMut[Page], positions: Borrowed[list[int]], capacity: int,
+    ) -> Result[None, StoreError]:
+        """Own one bounded query/result batch; move checked locations into the leaf without cloning its entries."""
+        for start in range(0, len(positions), capacity):
+            end = min([start + capacity, len(positions)])
+            mut keys: list[str] = []
+            for position in range(start, end):
+                original = match page.entries[positions[position]].location:
+                    Some(found) => found
+                    None => return Err(failure(
+                        StoreFailure.Integrity, self.root.value, "selected frame has no location",
+                    ))
+                keys.append(selection_key(page.entries[positions[position]].key, original))
+            mut found = find_many_in(
+                self.lookup_request, self.staged.joinpath("copies"), self.copies, keys, Some(self.lookup_bytes),
+            ).map_err(index_failure)?
+            for position in range(start, end):
+                slot = positions[position]
+                copied = match HashMap.remove(found, keys[position - start]):
+                    Some(value) => value
+                    None => return Err(failure(
+                        StoreFailure.Integrity, page.entries[slot].key, "a selected frame was not copied",
+                    ))
+                original = match take(page.entries[slot].location):
+                    Some(value) => value
+                    None => return Err(failure(
+                        StoreFailure.Integrity, self.root.value, "selected frame has no location",
+                    ))
+                if (
+                    copied.length != original.length or copied.digest != original.digest
+                    or copied.tombstone != original.tombstone or copied.inline_value != original.inline_value
+                ):
+                    return Err(failure(
+                        StoreFailure.Integrity, page.entries[slot].key, "relocation changed an authenticated frame",
+                    ))
+                drop(original)
+                page.entries[slot].location = Some(copied)
+            drop(found)
+            drop(keys)
+        return Ok(None)
 
     def chosen(self, location: Location) -> bool:
         """Whether the location is a framed extent of a chosen segment."""
@@ -148,14 +300,14 @@ pub class SegmentRelocation:
         """The bytes one batch may hold beside the segment writer's buffer."""
         return self.limit - io_buffer(self.limit)
 
-    def admit(mut self, key: str, location: Location) -> Result[None, StoreError]:
+    def admit(mut self, key: str, location: Location, selection: str) -> Result[None, StoreError]:
         """Read one frame into the batch, installing the batch first when the frame would not fit beside it."""
-        extent = frame_key(location)
-        if extent in self.extents or self.moved.contains(COPY + extent):
-            return Ok(None)
         cost = copy_cost(key, location)
         if cost > self.batch_limit() - self.buffered:
             self.flush()?
+        if self.reading and len(self.pending) % SOURCE_READ_FRAMES == 0:
+            end_segment_reads()
+            self.reading = false
         if not self.reading:
             begin_segment_reads()
             self.reading = true
@@ -167,13 +319,12 @@ pub class SegmentRelocation:
             Lookup.Deleted => Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)
             Lookup.Absent => return Err(failure(StoreFailure.Integrity, key, "a frame chosen for relocation is gone"))
         identity = frame_identity(key, location.digest, location.tombstone, location.inline_value)
-        self.pending.append(PendingCopy(extent=extent, identity=identity, write=Rc.new(write)))
-        self.extents.add(extent)
+        self.pending.append(PendingCopy(selection=selection, identity=identity, write=Rc.new(write)))
         self.buffered += cost
         return Ok(None)
 
     def flush(mut self) -> Result[None, StoreError]:
-        """Install one segment of copies and bind each copied extent to its new place, then release the batch."""
+        """Install one segment and append its bindings in logical-selection order, then release its payload batch."""
         if self.reading:
             end_segment_reads()
             self.reading = false
@@ -183,45 +334,42 @@ pub class SegmentRelocation:
         mut data, encoded = encoded_frames(frames)?
         data.buffer_bytes = io_buffer(self.limit).saturating_resize[usize]()
         name = install_segment(self.root, self.staged.joinpath("relocated.seg"), data)?
-        mut placed: dict[str, str] = {}
+        mut placed: dict[str, Location] = {}
         for entry in leaf_entries(encoded, name):
             if let Some(location) = entry.location:
                 identity = frame_identity(entry.key, location.digest, location.tombstone, location.inline_value)
-                placed[identity] = f"{location.offset}:{location.length}"
+                placed[identity] = location
+        mut mapping = match self.mapping.as_mut():
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Integrity, name, "frame locations have no ordered writer"))
         for pending in self.pending:
             match placed.get(pending.identity):
-                Some(coordinates) => self.moved.bind(COPY + pending.extent, f"{name}:{coordinates}")?
+                Some(location) => mapping.append(Entry(key=pending.selection, location=Some(location), child=""))?
                 None => return Err(failure(
-                    StoreFailure.Integrity, pending.extent, "relocation changed an authenticated frame",
+                    StoreFailure.Integrity, pending.selection, "relocation changed an authenticated frame",
                 ))
         self.frames += len(self.pending)
         self.segments += 1
         self.segment_bytes += data.length
         self.pending = []
-        self.extents = set()
         self.buffered = 0
         return Ok(None)
 
-    def copy_of(self, key: str, location: Location) -> Result[Location, StoreError]:
-        """The installed copy of one chosen extent, under the same digest and length."""
-        extent = frame_key(location)
-        bound = match self.moved.bound(COPY + extent)?:
-            Some(found) => found
-            None => return Err(failure(StoreFailure.Integrity, key, "a frame chosen for relocation was not copied"))
-        parts = bound.split(":")
-        if len(parts) == 3:
-            if let Some(offset) = natural(parts[1]):
-                if natural(parts[2]) == Some(location.length):
-                    mut copied = location.clone()
-                    copied.segment = parts[0]
-                    copied.offset = offset
-                    return Ok(copied)
-        return Err(failure(StoreFailure.Integrity, key, "a relocated frame names a malformed copy"))
+
+
+def selection_key(key: str, location: Location) -> str:
+    """Order by logical owner then extent; escaped NULs and a two-NUL terminator preserve full-key prefix order."""
+    return key.replace("\u{0}", "\u{0}\u{1}") + "\u{0}\u{0}" + copy_key(location)
+
+
+def copy_key(location: Location) -> str:
+    """Identify the complete original extent and digest kind within this one store's collection."""
+    return f"{frame_key(location)}:{location.tombstone}:{location.inline_value}"
 
 
 def copy_cost(key: str, location: Location) -> int:
-    """The batch bytes one copied frame holds: its value, its encoded frame and its directory row, with headroom."""
-    return 4096 + len(key) * 8 + location.length * 4
+    """Charge the frame/key batch and its owned logical prefix, whose NUL escaping can double its length."""
+    return 4096 + len(key) * 24 + location.length * 4
 
 
 def io_buffer(limit: int) -> int:

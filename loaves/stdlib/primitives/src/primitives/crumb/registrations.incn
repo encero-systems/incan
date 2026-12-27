@@ -75,7 +75,7 @@ pub class KindRegistry:
     at their owning admission boundary. No profile code is loaded by this registry.
     """
 
-    entries: dict[str, KindRegistration]
+    entries: Rc[dict[str, KindRegistration]]
     admission: Rc[RefCell[Option[CachedAdmission]]]
 
     @staticmethod
@@ -98,14 +98,18 @@ pub class KindRegistry:
                 groups.add(group.name)
                 check_order(group.order)?
             entries[registration.kind] = registration
-        return Ok(KindRegistry(entries=entries, admission=Rc.new(RefCell.new(None))))
+        return Ok(KindRegistry(entries=Rc.new(entries), admission=Rc.new(RefCell.new(None))))
 
     pub def registered(self) -> list[KindRegistration]:
         """The explicitly registered profile kinds, for a native codec that resolves kinds itself."""
         mut result: list[KindRegistration] = []
-        for kind in self.entries:
-            result.append(self.entries[kind])
+        for kind in self.entries.as_ref():
+            result.append(self.entries.as_ref()[kind])
         return result
+
+    pub def shared_registrations(self) -> Rc[dict[str, KindRegistration]]:
+        """Share immutable registrations with reader admission, excluding the mutable per-description cache."""
+        return self.entries.clone()
 
     pub def take_admission(self) -> Option[CachedAdmission]:
         """Move the private core-admission cache out for one checked access."""
@@ -120,9 +124,9 @@ pub class KindRegistry:
         charge_name(kind, budget)?
         if let Some(shape) = core_shape(kind):
             return Ok(shape)
-        if kind not in self.entries:
+        if kind not in self.entries.as_ref():
             return Err(CrumbError.invalid_input("unregistered profile kind"))
-        return Ok(self.entries[kind].shape)
+        return Ok(self.entries.as_ref()[kind].shape)
 
     pub def registration(self, kind: str, mut budget: Budget) -> Result[Option[KindRegistration], CrumbError]:
         """
@@ -135,8 +139,8 @@ pub class KindRegistry:
         self.shape(kind, budget)?
         if core_shape(kind).is_some():
             return Ok(None)
-        charge_registration(self.entries[kind], budget)?
-        return Ok(Some(self.entries[kind]))
+        charge_registration(self.entries.as_ref()[kind], budget)?
+        return Ok(Some(self.entries.as_ref()[kind]))
 
 
 def core_shape(kind: str) -> Option[NominalKind]:

@@ -1,0 +1,126 @@
+"""Reuse one reader's last admitted description prefix under its exact supplied and kind context."""
+
+from rust::std::cell import RefCell
+from rust::std::rc import Rc
+from rust::std::primitive import str as NativeText
+from std.derives.copying import Clone
+from loaf.primitives.crumb.budget import Budget
+from loaf.primitives.crumb.description_dictionary import Dictionary
+from loaf.primitives.crumb.description_read import read_dictionary
+from loaf.primitives.crumb.descriptions import Description
+from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.encoding_cursor import EncodingCursor
+from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive
+from loaf.primitives.crumb.metadata_values import charge_copy, same_metadata
+from loaf.primitives.crumb.registrations import KindRegistration, KindRegistry
+from loaf.primitives.views import MappedView
+
+
+model AdmittedDescriptions:
+    """Immutable dictionary and exact input facts retained until the reader admits a different prefix."""
+
+    encoded: MappedView
+    dictionary: Rc[Dictionary]
+    supplied: Rc[list[Description]]
+    kinds: Rc[dict[str, KindRegistration]]
+    depth: int
+
+
+pub class RowDescriptions:
+    """Keep only the previous admission, shared by a reader's row sources and subsequent documents."""
+
+    last: Rc[RefCell[Option[AdmittedDescriptions]]]
+
+    @staticmethod
+    pub def create() -> Self:
+        """Start without any description evidence; nothing is shared globally."""
+        return RowDescriptions(last=Rc.new(RefCell.new(None)))
+
+    pub def read(
+        self, view: MappedView, origin: int, supplied: Borrowed[list[Description]],
+        registry: KindRegistry, mut budget: Budget,
+    ) -> Result[tuple[Rc[Dictionary], EncodingCursor], BinaryError]:
+        """
+        1. Compare the previous admitted prefix and its complete admission context.
+        2. Otherwise admit the new descriptions through the ordinary bounded reader.
+        3. Restore the reader-owned state even when a read or budget check fails.
+        """
+        # 1-2. Move the state out without copying its immutable dictionary or retaining a mutable cell borrow.
+        mut previous = self.last.replace(None)
+        result = read_descriptions(previous, view, origin, supplied, registry, budget)
+        # 3. An unsuccessful new read preserves the previous independently valid admission.
+        _ = self.last.replace(previous)
+        return result
+
+
+def read_descriptions(
+    mut previous: Option[AdmittedDescriptions], view: MappedView, origin: int,
+    supplied: Borrowed[list[Description]], registry: KindRegistry, mut budget: Budget,
+) -> Result[tuple[Rc[Dictionary], EncodingCursor], BinaryError]:
+    """Return the admitted dictionary and the same input's cursor advanced past exactly its description prefix."""
+    mut cursor = EncodingCursor.create(view, origin)?
+    kinds = registry.shared_registrations()
+    if let Some(known) = previous:
+        if reusable(known, view, supplied, kinds.as_ref(), budget).map_err((error) => primitive(error, origin))?:
+            _ = cursor.take(known.encoded.len(), budget)?
+            return Ok((known.dictionary.clone(), cursor))
+    depth = budget.depth_allowance()
+    dictionary = Rc.new(read_dictionary(cursor, supplied, registry, budget)?)
+    encoded = match view.slice(0, cursor.consumed()):
+        Some(selected) => selected
+        None => return Err(failure(BinaryFailure.InvalidOffsets, origin))
+    # Retaining supplied metadata owns an additional copy; views and dictionary handles retain their existing payloads.
+    for description in supplied:
+        charge_copy(description.metadata, budget).map_err((error) => primitive(error, origin))?
+    previous = Some(AdmittedDescriptions(
+        encoded=encoded, dictionary=dictionary.clone(), supplied=Rc.new(supplied.clone()), kinds=kinds, depth=depth,
+    ))
+    return Ok((dictionary, cursor))
+
+
+def reusable(
+    known: Borrowed[AdmittedDescriptions], view: MappedView, supplied: Borrowed[list[Description]],
+    kinds: Borrowed[dict[str, KindRegistration]], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Require exact description bytes and every fact admission reads, without making copied payloads free."""
+    if budget.depth_allowance() < known.depth or len(supplied) != len(known.supplied.as_ref()):
+        return Ok(false)
+    candidate = match view.slice(0, known.encoded.len()):
+        Some(selected) => selected
+        None => return Ok(false)
+    # Reserve both examined ranges before the comparison; neither range is materialized.
+    budget.charge_bytes(candidate.len())?
+    budget.charge_bytes(known.encoded.len())?
+    if candidate.0.as_bytes() != known.encoded.0.as_bytes():
+        return Ok(false)
+    if not same_supplied(known.supplied.as_ref(), supplied, budget)?:
+        return Ok(false)
+    return same_kinds(known.kinds.as_ref(), kinds, budget)
+
+
+def same_supplied(
+    left: Borrowed[list[Description]], right: Borrowed[list[Description]], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Compare only matching supplied contexts, bounding tree equality as carefully as fresh admission."""
+    for position in range(len(left)):
+        budget.charge_elements(1)?
+        if left[position].mode != right[position].mode:
+            return Ok(false)
+        if not same_metadata(left[position].metadata, right[position].metadata, budget)?:
+            return Ok(false)
+    return Ok(true)
+
+
+def same_kinds(
+    left: Borrowed[dict[str, KindRegistration]], right: Borrowed[dict[str, KindRegistration]], mut budget: Budget,
+) -> Result[bool, CrumbError]:
+    """Admission observes only kind names and their core shapes; printing orders do not authorize a description."""
+    if len(left) != len(right):
+        return Ok(false)
+    for name in left:
+        budget.charge_elements(1)?
+        budget.charge_bytes(int(NativeText.len(name)))?
+        budget.charge_bytes(int(NativeText.len(name)))?
+        if name not in right or left[name].shape != right[name].shape:
+            return Ok(false)
+    return Ok(true)

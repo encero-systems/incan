@@ -1,6 +1,11 @@
 """Bounded COMIC tokenization with Unicode-scalar source positions."""
 
 from std.derives.copying import Clone
+from rust::std::ops import Range
+from rust::std::rc import Rc
+from rust::std::primitive import str as NativeText
+from rust::std::str import from_utf8
+from rust::std::string import String as NativeString
 from rust::incan_std_primitives::crumb import (
     Buffer as NativeBuffer,
     TextScalar as NativeTextScalar,
@@ -12,7 +17,7 @@ from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.text_types import TextError, TextFailure, TextPosition
 from loaf.primitives.crumb.text_names import require_path
 from loaf.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
-from loaf.primitives.text import decode_utf8, encode_utf8
+from loaf.primitives.text import encode_utf8
 
 
 const LAYOUT_CHARACTERS: FrozenSet[str] = {" ", "\t", "\r", "\n"}
@@ -39,8 +44,6 @@ const TOKEN_DELIMITERS: FrozenSet[str] = {
     "\"",
 }
 const UPPERCASE_HEX: FrozenSet[str] = {"A", "B", "C", "D", "E", "F"}
-const SPECIAL_NUMBERS: FrozenSet[str] = {"inf", "-inf", "nan"}
-const NUMBER_SIGNS: FrozenSet[str] = {"+", "-"}
 
 
 pub enum TextTokenKind:
@@ -80,6 +83,20 @@ pub model TextToken:
         """Construct a binary span with its validated escape result."""
         return TextToken(kind=TextTokenKind.Binary, start=start, end=end, position=position, decoded_data=value)
 
+    pub def payload_size(self) -> int:
+        """Return owned payload bytes before a token copy, without encoding another temporary buffer."""
+        return int(NativeText.len(self.decoded_text)) + len(self.decoded_data)
+
+    pub def matches_text(self, spelling: Borrowed[str]) -> bool:
+        """Compare a decoded string in place; grammar lookahead does not need another owned string."""
+        return self.decoded_text == spelling
+
+    pub def native_range(self) -> Result[Range[usize], TextError]:
+        """Convert ordered nonnegative source offsets for a bounded borrowed native slice."""
+        match native_range(self.start, self.end):
+            Some(selected) => return Ok(selected)
+            None => return Err(TextError(kind=TextFailure.InvalidToken, position=self.position))
+
     pub def text_value(self) -> str:
         """Return a string span's already validated decoded payload."""
         return self.decoded_text
@@ -92,7 +109,7 @@ pub model TextToken:
 pub class TextTokens:
     """A bounded-lookahead cursor that pulls source spans from its tokenizer on demand."""
 
-    source: bytes
+    source: Rc[bytes]
     tokenizer: Tokenizer
     items: list[TextToken]
     index: int = 0
@@ -100,12 +117,14 @@ pub class TextTokens:
 
     @staticmethod
     pub def create(source: bytes, scalars: list[NativeTextScalar], budget: Budget) -> Self:
-        """Start a streaming cursor over one charged source buffer."""
-        return TextTokens(source=source, tokenizer=Tokenizer.create(source, scalars, budget), items=[])
+        """Share one charged immutable source buffer with the scanner; cursor lookahead never duplicates it."""
+        shared = Rc.new(source)
+        return TextTokens(source=shared.clone(), tokenizer=Tokenizer.create(shared, scalars, budget), items=[])
 
     pub def peek(mut self) -> Result[TextToken, TextError]:
-        """Return the next lazily scanned span, including the stable terminal token."""
+        """Return the next lazily scanned span, reserving any owned decoded payload copy."""
         self.ensure(0)?
+        self.tokenizer.charge_payload(self.items[self.index])?
         return Ok(self.items[self.index])
 
     pub def peek_at(mut self, distance: int) -> Result[TextToken, TextError]:
@@ -115,50 +134,77 @@ pub class TextTokens:
         if selected < 0:
             selected = 0
         if selected >= len(self.items):
-            return Ok(self.items[len(self.items) - 1])
+            selected = len(self.items) - 1
+        self.tokenizer.charge_payload(self.items[selected])?
         return Ok(self.items[selected])
 
     pub def take(mut self) -> Result[TextToken, TextError]:
-        """Consume and return the next span without passing the terminal span."""
+        """Consume and return one owned token without passing the terminal span."""
         self.ensure(0)?
+        return self.take_ready()
+
+    def take_ready(mut self) -> Result[TextToken, TextError]:
+        """Copy only the requested token after reserving its payload; the cursor already has its lookahead."""
+        self.tokenizer.charge_payload(self.items[self.index])?
         token = self.items[self.index].clone()
-        if token.kind != TextTokenKind.End:
-            self.index += 1
-        self.compact()
+        self.consume_span()?
         return Ok(token)
 
+    def consume_span(mut self) -> Result[None, TextError]:
+        """Advance a checked span without copying payloads that punctuation lookahead will discard."""
+        if self.items[self.index].kind != TextTokenKind.End:
+            self.index += 1
+        return self.compact()
+
     pub def accepts(mut self, spelling: str) -> Result[bool, TextError]:
-        """Consume one exact punctuation or word spelling when present."""
-        token = self.peek()?
-        if self.text(token)? != spelling:
+        """Compare retained bytes or decoded string contents, then consume without materializing another token."""
+        self.ensure(0)?
+        if not self.matches(self.items[self.index], spelling)?:
             return Ok(false)
-        self.take()?
+        self.consume_span()?
         return Ok(true)
 
     pub def require(mut self, spelling: str) -> Result[TextToken, TextError]:
-        """Consume an exact spelling or report the next token as invalid."""
-        token = self.peek()?
-        if self.text(token)? != spelling:
-            if token.kind == TextTokenKind.End:
-                return Err(TextError(kind=TextFailure.UnexpectedEnd, position=token.position))
-            return Err(TextError(kind=TextFailure.InvalidToken, position=token.position))
-        return self.take()
+        """Consume an exact spelling or report the next span without cloning its untrusted payload."""
+        self.ensure(0)?
+        if not self.matches(self.items[self.index], spelling)?:
+            position = self.items[self.index].position
+            if self.items[self.index].kind == TextTokenKind.End:
+                return Err(TextError(kind=TextFailure.UnexpectedEnd, position=position))
+            return Err(TextError(kind=TextFailure.InvalidToken, position=position))
+        return self.take_ready()
 
-    pub def text(self, token: TextToken) -> Result[str, TextError]:
-        """Materialize one token's text only when grammar or semantic admission requests it."""
+    def matches(self, token: Borrowed[TextToken], spelling: Borrowed[str]) -> Result[bool, TextError]:
+        """Compare an already charged token span in place, preserving decoded-string and binary spelling rules."""
         if token.kind == TextTokenKind.String:
+            return Ok(token.matches_text(spelling))
+        if token.kind == TextTokenKind.Binary:
+            return Ok(spelling == "")
+        match self.source.as_ref().as_slice().get(token.native_range()?):
+            Some(raw) => return Ok(raw == NativeText.as_bytes(spelling))
+            None => return Err(TextError(kind=TextFailure.InvalidToken, position=token.position))
+
+    pub def text(self, token: Borrowed[TextToken]) -> Result[str, TextError]:
+        """Materialize requested text once from a borrowed range, reserving the one owned UTF-8 result."""
+        if token.kind == TextTokenKind.String:
+            self.tokenizer.charge_payload(token)?
             return Ok(token.text_value())
         if token.kind == TextTokenKind.Binary:
             return Ok("")
-        valid, value = decode_utf8(self.source[token.start:token.end], false)
-        if not valid:
-            return Err(TextError(kind=TextFailure.InvalidUtf8, position=token.position))
-        return Ok(value)
+        raw = match self.source.as_ref().as_slice().get(token.native_range()?):
+            Some(selected) => selected
+            None => return Err(TextError(kind=TextFailure.InvalidToken, position=token.position))
+        match from_utf8(raw):
+            Ok(value) =>
+                self.tokenizer.reserve(token.end - token.start, token.position)?
+                return Ok(NativeString.from(value))
+            Err(_) => return Err(TextError(kind=TextFailure.InvalidUtf8, position=token.position))
 
-    pub def data(self, token: TextToken) -> Result[bytes, TextError]:
+    pub def data(self, token: Borrowed[TextToken]) -> Result[bytes, TextError]:
         """Return the decoded payload of one binary span."""
         if token.kind != TextTokenKind.Binary:
             return Err(TextError(kind=TextFailure.InvalidBinary, position=token.position))
+        self.tokenizer.charge_payload(token)?
         return Ok(token.data_value())
 
     pub def parse_type(mut self, mut budget: Budget) -> Result[TypeNode, TextError]:
@@ -258,29 +304,56 @@ pub class TextTokens:
             self.items.append(token)
         return Ok(None)
 
-    def compact(mut self) -> None:
-        """Discard consumed spans in bounded batches so source size does not determine cursor memory."""
+    def compact(mut self) -> Result[None, TextError]:
+        """Discard consumed spans in bounded batches, reserving copies of any retained lookahead payloads."""
         if self.index >= 64:
+            for position in range(self.index, len(self.items)):
+                self.tokenizer.charge_payload(self.items[position])?
             self.items = self.items[self.index:]
             self.index = 0
+        return Ok(None)
+
+
+def native_range(start: int, end: int) -> Option[Range[usize]]:
+    """Convert ordered host offsets without truncating them on a native slice boundary."""
+    first: Option[usize] = start.try_resize()
+    last: Option[usize] = end.try_resize()
+    match (first, last):
+        (Some(left), Some(right)) =>
+            if left <= right:
+                return Some(Range[usize](start=left, end=right))
+        _ => pass
+    return None
 
 
 class Tokenizer:
-    """Scalar-indexed scanner and budget; line and column always name the next character."""
+    """Scalar-indexed scanner sharing the cursor's source buffer; line and column name the next character."""
 
-    data: bytes
+    data: Rc[bytes]
     scalars: list[NativeTextScalar]
     budget: Budget
     index: int = 0
     scalar_index: int = 0
     line: int = 1
     column: int = 1
-    previous: Option[TextToken] = None
+    previous: Option[tuple[int, int]] = None
 
     @staticmethod
-    pub def create(data: bytes, scalars: list[NativeTextScalar], budget: Budget) -> Self:
+    pub def create(data: Rc[bytes], scalars: list[NativeTextScalar], budget: Budget) -> Self:
         """Own one source scanner and the allowance charged by its emitted spans."""
         return Tokenizer(data=data, scalars=scalars, budget=budget)
+
+    pub def charge_payload(self, token: Borrowed[TextToken]) -> Result[None, TextError]:
+        """Reserve decoded payload bytes before a token API returns an independent owned copy."""
+        size = token.payload_size()
+        if size > 0:
+            return self.reserve(size, token.position)
+        return Ok(None)
+
+    pub def reserve(self, size: int, position: TextPosition) -> Result[None, TextError]:
+        """Charge the shared request allowance while preserving the scanner's independent cursor state."""
+        mut work = self.budget.clone()
+        return work.charge_bytes(size).map_err((_) => limit_error(position))
 
     pub def position(self) -> TextPosition:
         """Return the next character's one-based source position."""
@@ -322,7 +395,7 @@ class Tokenizer:
             self.budget.charge_elements(1).map_err((_) => limit_error(position))?
             return Ok(TextToken.span(TextTokenKind.End, self.index, self.index, self.position()))
         token = self.token()?
-        self.previous = Some(token)
+        self.previous = Some((token.start, token.end))
         return Ok(token)
 
     def skip_layout(mut self) -> Result[None, TextError]:
@@ -367,9 +440,16 @@ class Tokenizer:
         previous = match self.previous:
             Some(value) => value
             None => return Ok(false)
-        valid, name = decode_utf8(self.data[previous.start:previous.end], false)
-        if not valid:
-            return Err(TextError(kind=TextFailure.InvalidUtf8, position=previous.position))
+        first, last = previous
+        selected = match native_range(first, last):
+            Some(value) => value
+            None => return Err(TextError(kind=TextFailure.InvalidToken, position=self.position()))
+        raw = match self.data.as_ref().as_slice().get(selected):
+            Some(selected) => selected
+            None => return Err(TextError(kind=TextFailure.InvalidToken, position=self.position()))
+        name = match from_utf8(raw):
+            Ok(value) => value
+            Err(_) => return Err(TextError(kind=TextFailure.InvalidUtf8, position=self.position()))
         if TypeConstructorKind.from_value(name).is_some():
             return Ok(true)
         match ContainerKind.from_value(name):
@@ -424,19 +504,23 @@ class Tokenizer:
         """Decode one lowercase hexadecimal Unicode scalar without leading zeros."""
         if self.at_end() or self.advance()? != "{":
             return Err(TextError(kind=TextFailure.InvalidEscape, position=position))
-        mut digits = ""
+        mut count = 0
+        mut scalar = 0
+        mut leading_zero = false
         while not self.at_end() and self.current()? != "}":
             digit = self.advance()?
-            if hex_value(digit) < 0 or digit in UPPERCASE_HEX:
+            value = hex_value(digit)
+            if value < 0 or digit in UPPERCASE_HEX or count >= 6 or (count > 0 and leading_zero):
                 return Err(TextError(kind=TextFailure.InvalidEscape, position=position))
-            digits += digit
-        if self.at_end() or digits == "" or (len(digits) > 1 and digits.startswith("0")):
+            if count == 0:
+                leading_zero = value == 0
+            scalar = scalar * 16 + value
+            count += 1
+        if self.at_end() or count == 0:
             return Err(TextError(kind=TextFailure.InvalidEscape, position=position))
         self.advance()?
-        mut scalar = 0
-        for digit in digits:
-            scalar = scalar * 16 + hex_value(digit)
         return scalar_text(scalar, position)
+
 
     def binary_token(mut self, position: TextPosition, start: int) -> Result[TextToken, TextError]:
         """Decode printable ASCII and exact two-digit lowercase hexadecimal byte escapes."""
@@ -494,11 +578,8 @@ class Tokenizer:
             self.advance()?
         if self.index == start:
             self.advance()?
-        valid, value = decode_utf8(self.data[start:self.index], false)
-        if not valid:
-            return Err(TextError(kind=TextFailure.InvalidUtf8, position=position))
         mut kind = TextTokenKind.Word
-        if numeric_lead(value):
+        if numeric_lead(self.data.as_ref(), start, self.index):
             kind = TextTokenKind.Number
         return self.retain(kind, start, position)
 
@@ -516,7 +597,7 @@ class Tokenizer:
     ) -> Result[TextToken, TextError]:
         """Charge one decoded string payload while retaining its original source span."""
         self.budget.charge_elements(1).map_err((_) => limit_error(position))?
-        self.budget.charge_bytes(len(encode_utf8(value))).map_err((_) => limit_error(position))?
+        self.budget.charge_bytes(int(NativeText.len(value))).map_err((_) => limit_error(position))?
         return Ok(TextToken.text_span(kind, start, self.index, position, value))
 
     def retain_data(mut self, start: int, position: TextPosition, data: bytes) -> Result[TextToken, TextError]:
@@ -546,12 +627,19 @@ def delimiter(character: str) -> bool:
     return character in TOKEN_DELIMITERS
 
 
-def numeric_lead(value: str) -> bool:
-    """Recognize numeric-looking spellings, including forms semantic admission must refuse."""
-    if value in SPECIAL_NUMBERS:
+def numeric_lead(value: Borrowed[bytes], start: int, end: int) -> bool:
+    """Classify a validated source span without allocating a temporary word or first-character string."""
+    if start < 0 or start >= end or end > len(value):
+        return false
+    first = value[start]
+    if (first >= 48u8 and first <= 57u8) or first == 43u8 or first == 45u8:
         return true
-    first = value[0:1]
-    return first >= "0" and first <= "9" or first in NUMBER_SIGNS
+    selected = match native_range(start, end):
+        Some(selected) => selected
+        None => return false
+    match value.as_slice().get(selected):
+        Some(raw) => return raw == NativeText.as_bytes("inf") or raw == NativeText.as_bytes("nan")
+        None => return false
 
 
 def ascii_byte(character: str, position: TextPosition) -> Result[u8, TextError]:

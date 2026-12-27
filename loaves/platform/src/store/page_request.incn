@@ -63,6 +63,11 @@ pub model PageRequest:
     pub serial: int
     local: PageBackings = PageBackings()
 
+    @staticmethod
+    pub def private(serial: int) -> Self:
+        """Keep temporary mappings only in the cursor path, so its scratch files close with that cursor."""
+        return PageRequest(shared=false, serial=serial, local=PageBackings(limit=Some(0)))
+
     pub def admit(mut self, path: StorePath, key: str) -> Result[StoreBacking, StoreIoError]:
         """Reuse only an observation made in this request, without probing on repeated hits."""
         self.retain_owner()
@@ -137,3 +142,9 @@ pub def page_request() -> PageRequest:
 pub def observed_page_backings() -> int:
     """Count first backing observations independently of page layout hits and misses."""
     return backings_observed
+
+
+pub def private_page_request() -> PageRequest:
+    """Own temporary cursor admissions independently, retaining no file mapping beyond its active page path."""
+    next_request += 1
+    return PageRequest.private(next_request)
