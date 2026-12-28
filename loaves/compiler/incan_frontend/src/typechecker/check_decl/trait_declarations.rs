@@ -214,7 +214,9 @@ impl TypeChecker {
         });
     }
 
-    /// Return Rust trait metadata for a direct `rust::...` import used in a `with` clause.
+    /// Resolve a Rust trait used in a `with` clause through its selected import and admitted facts. A forwarded
+    /// binding can retain its checked identity without an attached metadata projection; read that projection from
+    /// the current unit's admitted index. An attached projection remains the selected import's authority.
     pub(super) fn imported_rust_trait_candidate(
         &self,
         trait_name: &str,
@@ -223,11 +225,11 @@ impl TypeChecker {
         let SymbolKind::RustItem(info) = &sym.kind else {
             return None;
         };
-        let metadata = match &info.metadata {
-            Some(metadata) if matches!(metadata.kind, RustItemKind::Trait(_)) => Some(metadata.clone()),
-            Some(_) => None,
-            None => None,
-        };
+        let metadata = info
+            .metadata
+            .clone()
+            .or_else(|| self.rust_item_metadata_for_path(&info.path))
+            .filter(|metadata| matches!(metadata.kind, RustItemKind::Trait(_)));
         Some((info.path.clone(), metadata))
     }
 

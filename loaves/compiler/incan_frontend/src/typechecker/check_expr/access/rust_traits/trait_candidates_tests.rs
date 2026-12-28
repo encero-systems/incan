@@ -76,7 +76,7 @@ fn trait_candidate_preserves_source_payload() -> Result<(), Box<dyn std::error::
         .insert("pub::journal::store::Write".into(), Vec::new());
     let owner = ResolvedType::Generic("std::rc::Rc".into(), vec![payload.clone()]);
     let expression = Spanned::new(Expr::Literal(Literal::String(String::new())), Span::new(1, 2));
-    let call = RustPathMethodCall {
+    let mut call = RustPathMethodCall {
         rust_path: "std::rc::Rc",
         method: "as_ref",
         receiver_metadata: None,
@@ -98,12 +98,26 @@ fn trait_candidate_preserves_source_payload() -> Result<(), Box<dyn std::error::
         .ok_or("source payload did not select its AsRef implementation")?;
     assert_eq!(
         checker.native_rust_signature_type(&selected.signature.return_type, path),
-        ResolvedType::Ref(Box::new(payload))
+        ResolvedType::Ref(Box::new(payload.clone()))
     );
     let receiver = checker.native_rust_signature_type(&selected.signature.params[0].type_display, path);
     assert_eq!(
         checker.rust_storage_resolved(&receiver, &[]),
-        ResolvedType::Ref(Box::new(owner))
+        ResolvedType::Ref(Box::new(owner.clone()))
+    );
+    let expected = ResolvedType::Ref(Box::new(payload));
+    call.expected_return_ty = Some(&expected);
+    assert!(
+        checker
+            .retained_trait_candidate(&implementation, &call, &owner, &info)
+            .is_some()
+    );
+    let unbound = ResolvedType::Ref(Box::new(ResolvedType::TypeVar("ForeignPayload".into())));
+    call.expected_return_ty = Some(&unbound);
+    assert!(
+        checker
+            .retained_trait_candidate(&implementation, &call, &owner, &info)
+            .is_none()
     );
     qualified_impl_bound_subject_selects_its_concrete_owner()?;
     Ok(())
