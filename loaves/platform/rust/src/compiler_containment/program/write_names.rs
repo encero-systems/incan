@@ -41,24 +41,36 @@ impl<'a> WriteNames<'a> {
                 }
                 Err(error) => return Err(error),
             };
-            // SAFETY: geteuid reads the effective user identity and takes no pointers.
-            let owned = metadata.uid() == unsafe { libc::geteuid() };
-            if metadata.is_file() && metadata.nlink() > 1 && (owned || writable_by_user(file)?) {
-                if self.linked.is_none() {
-                    let mut linked = HashMap::new();
-                    for (index, grant) in self.grants.iter().enumerate() {
-                        index_grant(grant, index, &mut linked)?;
-                    }
-                    self.linked = Some(linked);
+            return self.get_with_metadata(file, &metadata);
+        }
+        Ok(None)
+    }
+
+    /// Reuse a direct entry's lstat when it is a regular file, avoiding a second metadata call. Symbolic links must
+    /// use `get` after their path walk instead. Physical grant containment has already been checked by the caller.
+    #[cfg(unix)]
+    pub(super) fn get_with_metadata(
+        &mut self,
+        file: &Path,
+        metadata: &fs::Metadata,
+    ) -> io::Result<Option<(&'a Path, PathBuf)>> {
+        // SAFETY: geteuid reads the effective user identity and takes no pointers.
+        let owned = metadata.uid() == unsafe { libc::geteuid() };
+        if !self.grants.is_empty() && metadata.is_file() && metadata.nlink() > 1 && (owned || writable_by_user(file)?) {
+            if self.linked.is_none() {
+                let mut linked = HashMap::new();
+                for (index, grant) in self.grants.iter().enumerate() {
+                    index_grant(grant, index, &mut linked)?;
                 }
-                if let Some((index, name)) = self
-                    .linked
-                    .as_ref()
-                    .and_then(|linked| linked.get(&(metadata.dev(), metadata.ino())))
-                {
-                    // Copy only the matching path used to report the refusal; the index owns its retained path.
-                    return Ok(Some((&self.grants[*index], name.clone())));
-                }
+                self.linked = Some(linked);
+            }
+            if let Some((index, name)) = self
+                .linked
+                .as_ref()
+                .and_then(|linked| linked.get(&(metadata.dev(), metadata.ino())))
+            {
+                // Copy only the matching path used to report the refusal; the index owns its retained path.
+                return Ok(Some((&self.grants[*index], name.clone())));
             }
         }
         Ok(None)

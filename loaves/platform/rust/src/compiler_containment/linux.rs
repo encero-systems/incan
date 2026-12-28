@@ -8,7 +8,6 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Output};
 
-use super::elf_loader::program_interpreter;
 use super::{Grant, capture, spawn_piped};
 
 mod audit;
@@ -80,11 +79,18 @@ fn configure(command: &mut Command, grant: &Grant, report_denials: bool) -> io::
     Ok(audit)
 }
 
-/// Prepare the same irreversible restrictions with the program's independent read, write and process rights.
-pub(super) fn prepare_program(command: &mut Command, program: &Path, grant: &Grant, may_spawn: bool) -> io::Result<()> {
+/// Prepare the same irreversible restrictions with the program's independent read, write and process rights. The
+/// interpreter was read during this launch's startup validation; admission consumes that value without reopening it.
+pub(super) fn prepare_program(
+    command: &mut Command,
+    program: &Path,
+    interpreter: Option<&str>,
+    grant: &Grant,
+    may_spawn: bool,
+) -> io::Result<()> {
     let (rules, abi) = ruleset(grant, false)
         .map_err(|error| io::Error::new(error.kind(), format!("governed program Landlock: {error}")))?;
-    admit_program_startup(&rules, program, grant, may_spawn)
+    admit_program_startup(&rules, program, interpreter, grant, may_spawn)
         .map_err(|error| io::Error::new(error.kind(), format!("governed program loader: {error}")))?;
     let filter = filter(may_spawn, abi >= SCOPED_ABI)?;
     // SAFETY: the callback owns the prepared kernel rules and runs `restrict` in the forked child before exec, the
@@ -95,10 +101,17 @@ pub(super) fn prepare_program(command: &mut Command, program: &Path, grant: &Gra
     Ok(())
 }
 
-/// Admit the initial ELF and the exact trusted GNU runtime files required for ordinary native startup.
-fn admit_program_startup(rules: &OwnedFd, program: &Path, grant: &Grant, may_spawn: bool) -> io::Result<()> {
+/// Admit the initial ELF and the exact trusted GNU runtime files required for ordinary native startup, using the
+/// interpreter already read and validated at this launch's startup boundary.
+fn admit_program_startup(
+    rules: &OwnedFd,
+    program: &Path,
+    interpreter: Option<&str>,
+    grant: &Grant,
+    may_spawn: bool,
+) -> io::Result<()> {
     add_path(rules, program, READ_FILE)?;
-    let Some(interpreter) = program_interpreter(program)? else {
+    let Some(interpreter) = interpreter else {
         return Ok(());
     };
     let expected = if cfg!(target_arch = "aarch64") {
