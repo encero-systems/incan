@@ -1,5 +1,5 @@
 # behavior: An empty list with no determining write needs a type annotation at its declaration (#4147)
-# expect-diagnostic: INCAN-T0001
+# expect-diagnostic: INCAN-T0156
 
 def main() -> None:
     mut gates = []

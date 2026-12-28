@@ -453,6 +453,17 @@ pub fn local_type_not_inferred(name: &str, example: &str, span: Span) -> Compile
         .with_hint(format!("Add a type annotation, for example: `{example}`"))
 }
 
+/// Refuse an expression whose structural payload is still open after body inference. The source position names the
+/// value that needs context, and the example shows an annotation whose type parameter the user must supply.
+pub fn expression_type_not_inferred(ty: &str, example: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("cannot infer the complete type of this expression: {ty}"), span)
+        .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+        .with_primary_label("a payload or element type is still undetermined")
+        .with_hint(format!(
+            "Add a type annotation, for example `{example}`, replacing T with the intended type"
+        ))
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

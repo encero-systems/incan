@@ -15,6 +15,8 @@ Each helper has the same branch behavior and return type as the corresponding `R
 | `inspect` | `inspect[T, E](result: Result[T, E], f: Callable[T, None]) -> Result[T, E]` | Observe `Ok(T)` with `f`; preserve the original `Result`. |
 | `inspect_err` | `inspect_err[T, E](result: Result[T, E], f: Callable[E, None]) -> Result[T, E]` | Observe `Err(E)` with `f`; preserve the original `Result`. |
 
+For the corresponding `Result.map` and `Result.map_err` methods, an expected `Result` supplies the callback's result type through the transformed side. A peer `match` arm can also determine missing payload types in an inline callback's result. A payload that remains undetermined requires an annotation (`INCAN-T0156`), for example an absent value bound as `absent: Option[int] = None`.
+
 ## Observer Borrowing
 
 `inspect` and `inspect_err` pass the observed payload through an implicit borrow when the original branch value must remain available after the callback. Source code still spells the observer as `Callable[T, None]` or `Callable[E, None]`; there is no separate borrowed callback syntax.

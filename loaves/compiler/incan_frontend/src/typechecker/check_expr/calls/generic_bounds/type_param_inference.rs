@@ -242,7 +242,8 @@ impl TypeChecker {
     /// `helpers`, against the caller's `Box[int]`) share that structure even when their names differ.
     /// Native re-exports compare by their shared identity; a source collection expands only when the native template
     /// needs its metadata-defaulted owner slots. Whole type parameters still bind the source argument unchanged, and
-    /// a provisional unresolved seed can be closed by later structural evidence. An erased callable view and its
+    /// a provisional unresolved seed can be closed by later structural evidence. Compatible arguments fill its open
+    /// container slots while preserving every concrete checked leaf. An erased callable view and its
     /// supplier bind through the same keyword and positional slots used to check their compatibility.
     pub(in crate::typechecker) fn infer_type_param_bindings(
         &self,
@@ -273,6 +274,8 @@ impl TypeChecker {
                             *existing = actual.clone();
                         } else if !self.types_compatible(actual, existing) {
                             *existing = ResolvedType::Unknown;
+                        } else if existing.has_inference_hole() {
+                            crate::typechecker::check_expr::fill_open_result_parts(existing, actual, true);
                         }
                     })
                     .or_insert_with(|| actual.clone());

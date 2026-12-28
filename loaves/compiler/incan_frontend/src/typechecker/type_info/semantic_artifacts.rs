@@ -290,6 +290,8 @@ pub(crate) struct BodyIrOpenCall {
     /// This complete lexical group has passed explicit destination settlement.
     pub settled: bool,
     pub invalidated: bool,
+    /// A selected intrinsic retains one immutable literal spine, shared by speculative checker snapshots.
+    pub literal_input: Option<std::sync::Arc<BodyIrOpenLiteralInput>>,
 }
 
 /// A value template whose placeholders belong only to the indexed source call.
@@ -297,6 +299,25 @@ pub(crate) struct BodyIrOpenCall {
 pub(crate) struct BodyIrOpenValue {
     pub group: usize,
     pub ty: ResolvedType,
+}
+
+/// A checker-only literal input whose descendants take their types from a settled factory value.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyIrOpenLiteralInput {
+    /// Original storage kind; wrappers in a later destination do not become the literal's own storage.
+    pub observed: ResolvedType,
+    /// Parent-before-child spans and type slots; this retains no AST or runtime value.
+    pub projections: Vec<BodyIrLiteralProjection>,
+}
+
+/// One source span's storage projection from a factory value; a parent always precedes its child.
+#[derive(Debug, Clone)]
+pub(crate) struct BodyIrLiteralProjection {
+    pub span: Span,
+    /// `None` selects the complete value; otherwise the parent is an earlier projection index.
+    pub parent: Option<usize>,
+    /// A generic or tuple slot, or the unchanged parent type for a parenthesis or spread.
+    pub slot: Option<usize>,
 }
 
 /// Source-reference resolution facts keyed by source spans.

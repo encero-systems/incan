@@ -65,6 +65,7 @@ use quote::ToTokens;
 use syn::{GenericArgument, PathArguments, ReturnType, Type as SynType, TypeParamBound};
 
 use super::{GenericPartialTarget, TypeChecker};
+use crate::typechecker::rust_signatures::RustVariantConstruction;
 
 mod builtin_helper_calls;
 mod builtin_receiver_methods;
@@ -80,6 +81,7 @@ mod method_call_targets;
 mod method_calls;
 mod method_resolution;
 mod native_methods;
+mod native_variant_arguments;
 mod receiver_method_fallbacks;
 mod result_combinators;
 mod rust_callables;
@@ -222,6 +224,7 @@ struct MethodArgumentContext {
     rust_receiver_path: Option<String>,
     enum_variant_construction: Option<EnumVariantInstantiation>,
     enum_variant_parameters: Option<Vec<CallableParam>>,
+    rust_variant_construction: Option<RustVariantConstruction>,
 }
 
 /// Canonical provenance and the closed operation selected for one compiler-owned method.
@@ -251,6 +254,7 @@ impl TypeChecker {
         settled: &ResolvedType,
     ) {
         if !matches!(value.node, Expr::Match(_, _) | Expr::Loop(_)) {
+            self.retain_settled_result_callback(value, settled);
             self.retain_literal_carrier_types(value, settled);
             return;
         }
@@ -271,8 +275,8 @@ impl TypeChecker {
             super::fill_open_result_parts(&mut filled, &checked, false);
             if self.type_info.expr_type(branch.span) != Some(&filled) {
                 self.record_expr_type(branch.span, filled.clone());
-                self.record_settled_branch_values(branch, &filled);
             }
+            self.record_settled_branch_values(branch, &filled);
         }
     }
 

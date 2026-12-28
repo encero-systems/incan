@@ -76,6 +76,7 @@ fn an_untyped_expression_of_an_accepted_module_is_refused_once() {
         crate::diagnostics::explain("INCAN-T0139").is_some(),
         "the code has a catalog explanation"
     );
+    check_nested_publication_guard();
 }
 
 /// An existing error accounts for types left unknown during diagnostic recovery.
@@ -168,8 +169,13 @@ fn match_carrier_inference_reaches_the_arm_expression() -> Result<(), Box<dyn st
             Some(&ResolvedType::Int)
         );
     }
+    check_result_map_carriers()?;
+    check_absence_comparison_carriers()?;
+    check_nested_constructor_carriers()?;
     check_empty_local_returns()?;
     check_empty_local_uses()?;
+    check_generic_argument_peers()?;
+    check_fixture_yield_context();
     Ok(())
 }
 
@@ -278,6 +284,7 @@ fn check_empty_local_uses() -> Result<(), Box<dyn std::error::Error>> {
 /// An undetermined match is refused at the expression; an empty local asks for an annotation at its declaration.
 #[test]
 fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn std::error::Error>> {
+    check_undetermined_nested_values()?;
     let source = "def main() -> None:\n    value = match True:\n        True => None\n        False => None\n    println(value)\n";
     let errors = TypeChecker::new()
         .check_test_program(&parse(source)?)
@@ -285,7 +292,7 @@ fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn
         .ok_or("the checker accepted an undetermined match")?;
     assert_eq!(errors.len(), 1, "{errors:?}");
     let error = &errors[0];
-    assert_eq!(error.stable_code(), Some("INCAN-T0139"));
+    assert_eq!(error.stable_code(), Some("INCAN-T0156"));
     assert_eq!(Some(error.span.start), source.find("match True"));
     for (initializer, annotation) in [
         ("None", "Option[T]"),
@@ -321,7 +328,12 @@ fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn
 /// source order, and its `None` is the unit value.
 #[test]
 fn an_open_none_arm_takes_the_unit_side_of_its_peer() -> Result<(), Box<dyn std::error::Error>> {
-    for (first, second) in [("admit(flag)", "Ok(None)"), ("Ok(None)", "admit(flag)")] {
+    for (first, second) in [
+        ("admit(flag)", "Ok(None)"),
+        ("Ok(None)", "admit(flag)"),
+        ("admit(flag)", "Ok(1).map((value) => None)"),
+        ("Ok(1).map((value) => None)", "admit(flag)"),
+    ] {
         let source = format!(
             "def admit(flag: bool) -> Result[None, str]:\n    return Ok(None)\n\n\ndef finish(flag: bool) -> Result[None, str]:\n    admission = match flag and flag:\n        true => {first}\n        false => {second}\n    return admission\n"
         );
@@ -339,11 +351,284 @@ fn an_open_none_arm_takes_the_unit_side_of_its_peer() -> Result<(), Box<dyn std:
             .ok_or("the match has no type")?;
         assert_eq!(matched.result_ok_type(), Some(&ResolvedType::Unit), "{matched:?}");
         let absent = constructors::as_str(ConstructorId::None);
-        let none = source.rfind(&format!("Ok({absent})")).ok_or("missing Ok(None)")? + "Ok(".len();
+        let none = source.rfind(absent).ok_or("missing absent value")?;
         assert_eq!(
             checker.body_ir_checked_value_type(Span::new(none, none + absent.len())),
             Some(&ResolvedType::Unit)
         );
     }
+    Ok(())
+}
+
+/// The same tuple payload is fixed by a peer arm, a declared return, or a call's expected result.
+fn check_result_map_carriers() -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Context: the same transformed channel from three body destinations ----
+    let prelude = "model Memory:\n    peak: int\n\ndef outputs() -> Result[tuple[int, list[str]], str]:\n    return Ok((1, [\"program\"]))\n\ndef measured() -> Result[tuple[int, list[str], Option[Memory]], str]:\n    return Ok((1, [\"program\"], Some(Memory(peak=2))))\n\n";
+    let mapped = "outputs().map((value) => (value[0], value[1], None))";
+    for body in [
+        format!("    result = match flag:\n        true => measured()\n        false => {mapped}\n    return result\n"),
+        format!("    result = match flag:\n        true => {mapped}\n        false => measured()\n    return result\n"),
+        format!("    return {mapped}\n"),
+        format!("    result: Result[tuple[int, list[str], Option[Memory]], str] = {mapped}\n    return result\n"),
+    ] {
+        let source =
+            format!("{prelude}def choose(flag: bool) -> Result[tuple[int, list[str], Option[Memory]], str]:\n{body}");
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+        // ---- Proof: source descendants carry the settled payload ----
+        let start = source.rfind("None").ok_or("missing absent payload")?;
+        let ty = checker
+            .body_ir_checked_value_type(Span::new(start, start + 4))
+            .ok_or("missing absent type")?;
+        assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+        for (span, _) in &checker.type_info.expressions.expr_types {
+            if let Some(ty) = checker.body_ir_checked_value_type(*span) {
+                assert!(!ty.has_inference_hole(), "{}: {ty:?}", &source[span.start..span.end]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A callback's absent payload and an empty index receiver need a source annotation when no use fixes them.
+fn check_undetermined_nested_values() -> Result<(), Box<dyn std::error::Error>> {
+    for (source, at) in [
+        (
+            "def source() -> Result[int, str]:\n    return Ok(1)\n\ndef main() -> None:\n    value = source().map((item) => (item, None))\n",
+            "None",
+        ),
+        ("def main() -> None:\n    value = [][0]\n", "[]"),
+        ("def main() -> None:\n    value = (None, 1)\n", "None"),
+    ] {
+        let errors = TypeChecker::new()
+            .check_test_program(&parse(source)?)
+            .err()
+            .ok_or("accepted undetermined expression")?;
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        let error = &errors[0];
+        assert_eq!(error.stable_code(), Some("INCAN-T0156"), "{error:?}");
+        assert_eq!(source.get(error.span.start..error.span.end), Some(at), "{error:?}");
+        assert!(
+            error
+                .hints()
+                .iter()
+                .any(|hint| hint.contains("annotation") && hint.contains(':')),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The final guard follows effective executable facts recursively while accepting authored generic parameters.
+fn check_nested_publication_guard() {
+    // ---- Refusals: nested holes in the effective executable facts ----
+    let span = Span::new(10, 14);
+    for ty in [
+        option_ty(ResolvedType::Unknown),
+        list_ty(option_ty(ResolvedType::Unknown)),
+        ResolvedType::Tuple(vec![ResolvedType::Int, option_ty(ResolvedType::Unknown)]),
+        ResolvedType::Ref(Box::new(option_ty(ResolvedType::CallSiteInfer))),
+        ResolvedType::Function(vec![], Box::new(option_ty(ResolvedType::Unknown))),
+        ResolvedType::RustPath("_".into()),
+        ResolvedType::RustPath("std::collections::HashMap<_, _>".into()),
+        ResolvedType::RustPath("fn(&str) -> Option<_>".into()),
+        ResolvedType::RustPath("[_; 2]".into()),
+        ResolvedType::RustPath("[u8; _]".into()),
+        ResolvedType::RustPath("dyn Iterator<Item = _>".into()),
+        ResolvedType::RustPath("<_ as native::Trait>::Output".into()),
+        dict_ty(ResolvedType::Str, ResolvedType::RustPath("_".into())),
+    ] {
+        for native in [false, true] {
+            let mut checker = checker_with_an_untyped_expression();
+            // A closed source snapshot cannot hide a still-open executable override or native result.
+            checker.type_info.expressions.expr_types.insert(span, ResolvedType::Int);
+            if native {
+                checker.type_info.rust.checked_calls.insert(
+                    span,
+                    crate::typechecker::RustCheckedCall {
+                        storage: None,
+                        source_type_parameters: Vec::new(),
+                        signature_loans: Vec::new(),
+                        receiver_adjustments: Vec::new(),
+                        path: "native::factory".into(),
+                        type_arguments: Vec::new(),
+                        parameters: Vec::new(),
+                        return_type: ty.clone(),
+                        result_item_path: None,
+                        has_receiver: false,
+                    },
+                );
+            } else {
+                checker
+                    .type_info
+                    .expressions
+                    .body_ir_expr_types
+                    .insert(span, ty.clone());
+            }
+            checker.refuse_untyped_values();
+            assert_eq!(checker.errors.len(), 1, "{:?}", checker.errors);
+            assert_eq!(checker.errors[0].stable_code(), Some("INCAN-T0156"));
+            assert_eq!(checker.errors[0].span, span);
+        }
+    }
+    // ---- Acceptance: an authored generic parameter is a complete type ----
+    for ty in [
+        option_ty(ResolvedType::TypeVar("T".into())),
+        ResolvedType::RustPath("native::_Item".into()),
+        ResolvedType::RustPath("native::Owner<'_>".into()),
+        ResolvedType::RustPath("native::Owner<'_'>".into()),
+    ] {
+        let mut checker = checker_with_an_untyped_expression();
+        checker.type_info.expressions.body_ir_expr_types.insert(span, ty);
+        checker.refuse_untyped_values();
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+    }
+}
+
+/// An absence observation takes an optional partner's payload; a tag-only observation has no inhabited payload.
+fn check_absence_comparison_carriers() -> Result<(), Box<dyn std::error::Error>> {
+    for expression in [
+        "value is None",
+        "None is value",
+        "value is not None",
+        "value == None",
+        "None != value",
+        "None is None",
+        "1 is None",
+    ] {
+        let source = format!("def absent(value: Option[int]) -> bool:\n    return {expression}\n");
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+        for (span, _) in &checker.type_info.expressions.expr_types {
+            let ty = checker
+                .body_ir_checked_value_type(*span)
+                .ok_or("missing comparison operand")?;
+            assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Intrinsic wrappers and direct terminal methods preserve the existing default for an unspelled Result side.
+fn check_nested_constructor_carriers() -> Result<(), Box<dyn std::error::Error>> {
+    for initializer in [
+        "Some(Ok(1))",
+        "Some(Err(\"x\"))",
+        "[Some(Ok(1))]",
+        "(Some(Ok(1)), 2)",
+        "Ok(1).unwrap_or(0)",
+        "Err(\"x\").unwrap_or(0)",
+    ] {
+        let source = format!("def main() -> None:\n    value = {initializer}\n    println(value)\n");
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+        for (span, _) in &checker.type_info.expressions.expr_types {
+            let ty = checker
+                .body_ir_checked_value_type(*span)
+                .ok_or("missing constructor type")?;
+            assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Fixture yields retain the declared injected value at the literal, including the unit form of None.
+fn check_fixture_yield_context() {
+    use crate::ast::{Expr, Literal, Spanned};
+    use crate::typechecker::YieldContext;
+
+    for (literal, expected) in [
+        (Expr::Literal(Literal::None), ResolvedType::Unit),
+        (
+            Expr::Literal(Literal::None),
+            ResolvedType::Generic("Option".into(), vec![ResolvedType::Int]),
+        ),
+        (
+            Expr::List(Vec::new()),
+            ResolvedType::Generic("List".into(), vec![ResolvedType::Int]),
+        ),
+        (
+            Expr::Dict(Vec::new()),
+            ResolvedType::Generic("Dict".into(), vec![ResolvedType::Str, ResolvedType::Int]),
+        ),
+    ] {
+        let mut checker = TypeChecker::new();
+        checker.current_yield_context = YieldContext::Fixture {
+            has_yield: true,
+            value_ty: expected.clone(),
+        };
+        let value_span = Span::new(10, 14);
+        let yielded = Spanned::new(
+            Expr::Yield(Some(Box::new(Spanned::new(literal, value_span)))),
+            Span::new(4, 14),
+        );
+        checker.check_expr(&yielded);
+        checker.refuse_untyped_values();
+        assert!(checker.errors.is_empty(), "{expected:?}: {:?}", checker.errors);
+        assert_eq!(checker.body_ir_checked_value_type(value_span), Some(&expected));
+    }
+}
+
+/// Generic arguments can close one another's partial containers before their literal storage is published.
+fn check_generic_argument_peers() -> Result<(), Box<dyn std::error::Error>> {
+    for (ty, empty, complete) in [
+        ("list[int]", "[]", "[1]"),
+        ("dict[str, int]", "{}", "{\"n\": 1}"),
+        ("Option[int]", "None", "Some(1)"),
+        ("set[int]", "set()", "{1}"),
+        ("tuple[Option[int], list[int]]", "(None, [])", "(Some(1), [1])"),
+        ("Result[list[int], str]", "Ok([])", "Ok([1])"),
+        ("Result[list[int], str]", "Err(\"e\")", "Ok([1])"),
+        ("list[int]", "list()", "[1]"),
+        ("dict[str, int]", "dict()", "{\"n\": 1}"),
+    ] {
+        let source = format!(
+            "enum Holder[T]:\n    Pair(T, T)\n\ndef same[T](left: T, right: T) -> None:\n    pass\n\ndef known() -> {ty}:\n    return {complete}\n\ndef repeated() -> list[{ty}]:\n    value = list.repeat({empty}, 2)\n    return value\n\ndef main() -> None:\n    same({empty}, known())\n    same(left={empty}, right=known())\n    value = Holder.Pair({empty}, known())\n    repeated: list[{ty}] = list.repeat({empty}, 2)\n    named: list[{ty}] = list.repeat(count=2, value={empty})\n    same(list.repeat({empty}, 2), [known()])\n    repeated_value = Holder.Pair(list.repeat({empty}, 2), [known()])\n    compared = [{empty}] == [known()]\n    reverse = [known()] == [{empty}]\n    table = {{\"n\": 1}}\n    borrowed = table[\"n\"]\n"
+        );
+        let mut checker = TypeChecker::new();
+        checker
+            .check_test_program(&parse(&source)?)
+            .map_err(|errors| format!("{source}: {errors:?}"))?;
+    }
+    let source = "def same[T](left: T, right: T) -> None:\n    pass\n\ndef main() -> None:\n    same(([], [1]), ([\"a\"], []))\n";
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&parse(source)?)
+        .map_err(|errors| format!("{errors:?}"))?;
+    for (source, code) in [
+        (
+            "def same[T](left: T, right: T) -> None:\n    pass\n\ndef main() -> None:\n    same([], [])\n",
+            "INCAN-T0001",
+        ),
+        (
+            "enum Holder[T]:\n    Pair(T, T)\n\ndef main() -> None:\n    value = Holder.Pair([], [])\n",
+            "INCAN-T0001",
+        ),
+    ] {
+        let mut checker = TypeChecker::new();
+        let errors = checker
+            .check_test_program(&parse(source)?)
+            .err()
+            .ok_or("unsettled generic literals checked")?;
+        assert!(
+            errors.iter().any(|error| error.stable_code() == Some(code)),
+            "{errors:?}"
+        );
+    }
+    let source = "def fixed(value: list[Option[int]]) -> None:\n    pass\n\ndef main() -> None:\n    first = list.repeat(None, 2)\n    second = list.repeat(None, 2)\n    fixed(first)\n";
+    let errors = TypeChecker::new()
+        .check_test_program(&parse(source)?)
+        .err()
+        .ok_or("an undetermined repeated payload checked")?;
+    assert!(
+        errors.iter().any(|error| error.stable_code() == Some("INCAN-T0156")),
+        "{errors:?}"
+    );
     Ok(())
 }

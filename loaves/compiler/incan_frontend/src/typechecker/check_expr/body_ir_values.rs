@@ -103,7 +103,9 @@ impl TypeChecker {
 
     /// Give a literal aggregate or `None` the selected declaration's expected owners while checking has its scope.
     /// Aggregate elements keep their independently checked owners; contextual storage never substitutes their values. A
-    /// callable value keeps its own checked type and settles only the destination it was checked against.
+    /// callable value keeps its own checked type and settles only the destination it was checked against. An intrinsic
+    /// constructor with open carrier slots retains its settled literal type without checking or executing the call
+    /// again.
     pub(in crate::typechecker::check_expr) fn retain_contextual_literal_type(
         &mut self,
         expression: &Spanned<Expr>,
@@ -147,6 +149,9 @@ impl TypeChecker {
             Expr::List(_) | Expr::Dict(_) | Expr::Set(_) | Expr::Tuple(_)
         ) && !matches!(&expression.node, Expr::Literal(Literal::None) if expected.option_inner_type().is_some())
         {
+            if observed.has_inference_hole() {
+                self.retain_literal_carrier_types(expression, expected);
+            }
             self.settle_callable_destination(expression.span, expected);
             return;
         }

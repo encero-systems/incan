@@ -73,6 +73,7 @@ impl TypeChecker {
             Expr::List(elems) => self.check_list(elems),
             Expr::Dict(entries) => self.check_dict(entries),
             Expr::Set(elems) => self.check_set(elems),
+            Expr::Paren(inner) if self.discarded_value == Some(expr.span) => self.check_discarded_expr(inner),
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
             Expr::FString(parts) => self.check_fstring_parts(parts),
@@ -113,6 +114,25 @@ impl TypeChecker {
         ty
     }
 
+    /// Check a value whose result is discarded, preserving the enclosing discard context on return.
+    /// A bare `None` is unit here; parentheses and match arms preserve this use, while operands, arguments and
+    /// callable bodies keep their own value destinations. Other expression types still need complete payloads.
+    pub(in crate::typechecker) fn check_discarded_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        let enclosing_value = self.discarded_value.replace(expr.span);
+        let enclosing_match = self.discarded_match;
+        if matches!(expr.node, Expr::Match(..)) {
+            self.discarded_match = Some(expr.span);
+        }
+        let ty = if matches!(expr.node, Expr::Literal(Literal::None)) {
+            self.check_expr_with_expected(expr, Some(&ResolvedType::Unit))
+        } else {
+            self.check_expr(expr)
+        };
+        self.discarded_match = enclosing_match;
+        self.discarded_value = enclosing_value;
+        ty
+    }
+
     /// Check a yield under the generator or fixture that owns it and retain the accepted item destination.
     fn check_yield_value(&mut self, value: Option<&Spanned<Expr>>, span: Span) -> ResolvedType {
         match self.current_yield_context.clone() {
@@ -121,7 +141,9 @@ impl TypeChecker {
                 self.errors.push(errors::yield_outside_generator(span));
                 ty
             }
-            super::YieldContext::Fixture => value.map(|inner| self.check_expr(inner)).unwrap_or(ResolvedType::Unit),
+            super::YieldContext::Fixture { value_ty, .. } => value
+                .map(|inner| self.check_expr_with_expected(inner, Some(&value_ty)))
+                .unwrap_or(ResolvedType::Unit),
             super::YieldContext::Generator { element_ty } => {
                 let Some(inner) = value else {
                     self.errors.push(errors::generator_yield_requires_value(span));

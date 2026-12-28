@@ -129,7 +129,7 @@ A test file also receives the fixtures of every `conftest.incn` from its own dir
 
 Each case of a `@parametrize` test is named `TEST[ID]`. `ID` is the case's `param_case(id=...)`, otherwise its entry in the decorator's `ids=[...]`, otherwise its argument values joined with `-`, as in `test_add[1-2-3]`.
 
-Fixtures may use one top-level `yield` statement. Statements before `yield` are setup, the yielded value is injected, and statements after `yield` run as teardown at the fixture scope boundary. Teardown can reference setup locals and fixture parameters, runs after failing tests when the worker remains alive, and fails the run if teardown itself fails. Timeout-enforced worker termination can bypass teardown.
+Fixtures may use one top-level `yield` statement. Statements before `yield` are setup, the yielded value is injected, its literals take their expected type from the fixture's declared result, and statements after `yield` run as teardown at the fixture scope boundary. Teardown can reference setup locals and fixture parameters, runs after failing tests when the worker remains alive, and fails the run if teardown itself fails. Timeout-enforced worker termination can bypass teardown.
 
 Async fixtures use the same `@fixture` decorator.
 

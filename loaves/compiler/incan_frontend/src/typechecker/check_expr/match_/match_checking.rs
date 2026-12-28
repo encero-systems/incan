@@ -8,6 +8,56 @@ use super::{
     expand_coverage_heads, resolve_type, union_ty,
 };
 
+/// Agreement of checked unit arms with otherwise undetermined absent literals. A declared destination owns its
+/// own inference; this accumulator only joins peers when one arm already proves the unit type.
+struct UnitArmJoin {
+    has_unit: bool,
+    has_absent: bool,
+    accepts_unit: bool,
+}
+
+impl UnitArmJoin {
+    /// Start without a determining peer; an all-None match must remain undetermined.
+    fn new() -> Self {
+        Self {
+            has_unit: false,
+            has_absent: false,
+            accepts_unit: true,
+        }
+    }
+
+    /// Classify each arm once during its existing check. Only a source absent literal can lose an open Option
+    /// carrier; an arbitrary call or value with an unresolved payload supplies no such proof.
+    fn observe(&mut self, ty: &ResolvedType, value: Option<&Expr>) {
+        if !self.accepts_unit {
+            return;
+        }
+        match ty {
+            ResolvedType::Unit => self.has_unit = true,
+            ResolvedType::Never | ResolvedType::Unknown => {}
+            ty if ty.option_inner_type() == Some(&ResolvedType::Unknown)
+                && value.is_some_and(crate::typechecker::helpers::is_none_literal) =>
+            {
+                self.has_absent = true
+            }
+            _ => self.accepts_unit = false,
+        }
+    }
+
+    /// Settle only the absent slots of an agreed unit match. The existing branch-retention pass publishes each
+    /// literal's checked type after unification, without checking any expression again.
+    fn settle(&self, values: &mut [(ResolvedType, Span)]) {
+        if !self.has_unit || !self.has_absent || !self.accepts_unit {
+            return;
+        }
+        for (ty, _) in values {
+            if ty.option_inner_type() == Some(&ResolvedType::Unknown) {
+                *ty = ResolvedType::Unit;
+            }
+        }
+    }
+}
+
 impl TypeChecker {
     /// Split a constructor pattern name into its optional enum qualifier and variant segment.
     ///
@@ -116,19 +166,19 @@ impl TypeChecker {
 
     /// Type-check a `match` expression and return its resolved type: the one type its arms unify to.
     ///
-    /// Every arm produces the match's value, in statement position too, since the generated match needs one type
-    /// across its arms. An expression arm is checked against `expected`, the type of the place the match is written to
-    /// when there is one, so a literal arm takes that type as it does at the place itself. A block arm produces no
-    /// value (`None`): it takes part only when it can complete, and a block that ends in `return`, `break` or
-    /// `continue` cannot. The arm types unify as [`Self::unify_branch_value_types`] states: a narrower numeric arm is
-    /// widened and a payload arm is wrapped in `Some` in the arm itself, and arms that share no type are refused with
-    /// a type mismatch. A match written as a statement discards its value, as an `if` statement does: its arms are
-    /// checked on their own and do not unify, and the match has no value; an expression arm is a value written as a
-    /// statement, so a generic call there settles as one does. Each arm is written to the expected type
-    /// directly when that type is numeric or an `Option` that holds no union, the adaptations lowering makes in an
-    /// arm; otherwise the arms unify among themselves and the whole match is written to the place, since an arm is
-    /// not made a union member or any other type in place. The joined type settles the open carrier of each
-    /// contributing arm, including the expressions that construct it. If the result still has holes, final checking
+    /// A value-producing match needs one type across its arms. An expression arm is checked against `expected`, the
+    /// type of the place the match is written to when there is one, so a literal arm takes that type as it does at
+    /// the place itself. A block arm produces no value (`None`): it takes part only when it can complete, and a
+    /// block that ends in `return`, `break` or `continue` cannot. The arm types unify as
+    /// [`Self::unify_branch_value_types`] states: a narrower numeric arm is widened and a payload arm is wrapped in
+    /// `Some` in the arm itself, and arms that share no type are refused with a type mismatch. A match written as a
+    /// statement discards its value, as an `if` statement does: its arms are checked on their own and do not unify,
+    /// and the match has no value; an expression arm is a value written as a statement, so a bare `None` is unit
+    /// and a generic call there settles as one does. Each arm is written to the expected type directly when that
+    /// type is numeric or an `Option` that holds no union, the adaptations lowering makes in an arm; otherwise the
+    /// arms unify among themselves and the whole match is written to the place, since an arm is not made a union
+    /// member or any other type in place. The joined type settles the open carrier of each contributing arm,
+    /// including the expressions that construct it. If the result still has holes, final checking
     /// gives the surrounding destination a chance to fill them. Pattern checking retains native layouts before
     /// coverage reads them, so exhaustiveness never depends on an earlier match having selected the same native
     /// enum.
@@ -166,7 +216,8 @@ impl TypeChecker {
         let view_param = self.pattern_view_param(subject);
 
         let mut arm_values = Vec::new();
-        let mut open_arm_values = Vec::new();
+        let mut arm_expressions = Vec::new();
+        let mut unit_join = (!discarded && expected.is_none()).then(UnitArmJoin::new);
 
         for arm in arms {
             let narrowed_subject_ty = remaining_union_members
@@ -208,14 +259,19 @@ impl TypeChecker {
                     }
                     let arm_ty = self.check_branch_value(e, expected);
                     self.discarded_value = enclosing;
-                    if arm_ty.has_inference_hole() {
-                        open_arm_values.push(e);
+                    // A closed arm result can still contain a callback whose literal descendants need this context.
+                    arm_expressions.push(e);
+                    if let Some(join) = &mut unit_join {
+                        join.observe(&arm_ty, Some(&e.node));
                     }
                     arm_values.push((arm_ty, e.span));
                 }
                 MatchBody::Block(stmts) => {
                     self.check_statement_block(stmts);
                     if !crate::typechecker::reachability::block_leaves(stmts) {
+                        if let Some(join) = &mut unit_join {
+                            join.observe(&ResolvedType::Unit, None);
+                        }
                         arm_values.push((ResolvedType::Unit, arm.span));
                     }
                 }
@@ -243,6 +299,9 @@ impl TypeChecker {
         if discarded {
             return ResolvedType::Unit;
         }
+        if let Some(join) = unit_join {
+            join.settle(&mut arm_values);
+        }
         let arm_destination = expected
             .map(|expected| self.expand_type_aliases(expected.clone()))
             .filter(|expected| {
@@ -252,7 +311,7 @@ impl TypeChecker {
         self.refine_match_list_seed(arms, &mut arm_values);
         let result = self.unify_branch_value_types(&arm_values, arm_destination.as_ref());
         if let Some(result) = &result {
-            for value in open_arm_values {
+            for value in arm_expressions {
                 self.record_settled_branch_values(value, result);
             }
             if !matches!(result, ResolvedType::Unknown) && result.has_inference_hole() {

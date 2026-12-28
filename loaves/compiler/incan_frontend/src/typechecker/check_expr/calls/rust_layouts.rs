@@ -191,7 +191,8 @@ impl TypeChecker {
 
     /// Close a native enum constructor's owner from its destination, payloads and declared defaults. The retained
     /// Body IR carrier is additive: source checking keeps its public constructor result, while lowering receives every
-    /// owner argument needed to specialize the selected enum layout.
+    /// owner argument needed to specialize the selected enum layout. Authored caller parameters remain valid owner
+    /// arguments; foreign native binders and inference holes cannot cross this boundary.
     pub(in crate::typechecker::check_expr) fn retain_rust_variant_owner(
         &mut self,
         path: &str,
@@ -239,9 +240,9 @@ impl TypeChecker {
                 .get(parameter)
                 .cloned()
                 .or_else(|| self.owner_default(info, index, &arguments, path));
-            let Some(argument) = argument.filter(Self::is_settled_type_argument) else {
-                return;
-            };
+            let argument = argument
+                .filter(|argument| !self.rust_inference_value_has_open_native_binder(argument))
+                .unwrap_or(ResolvedType::Unknown);
             arguments.push(argument);
         }
         let public = self.rust_public_type_path(path);

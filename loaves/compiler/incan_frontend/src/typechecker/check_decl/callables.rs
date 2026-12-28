@@ -309,7 +309,10 @@ impl TypeChecker {
                 .push(errors::generator_requires_yield(&func.name, func.return_type.span));
         }
         let yield_context = if fixture_args.is_some() {
-            YieldContext::Fixture
+            YieldContext::Fixture {
+                value_ty: return_type.clone(),
+                has_yield,
+            }
         } else if has_yield {
             match return_type.generator_element_type() {
                 Some(element_ty) => {
@@ -608,20 +611,22 @@ impl TypeChecker {
         let previous_spans = std::mem::take(&mut self.c_abi_span_bindings);
         let previous_consumed_spans = std::mem::take(&mut self.consumed_c_abi_span_bindings);
         let previous_function_values = self.mutation.replace_function_values(Default::default());
-        let returns_value = !matches!(self.current_yield_context, YieldContext::Generator { .. })
-            && self
-                .symbols
-                .current_return_type()
-                .is_some_and(|ty| !matches!(ty, ResolvedType::Unit | ResolvedType::Never | ResolvedType::Unknown));
+        let returns_value = !matches!(
+            self.current_yield_context,
+            YieldContext::Generator { .. } | YieldContext::Fixture { has_yield: true, .. }
+        ) && self
+            .symbols
+            .current_return_type()
+            .is_some_and(|ty| !matches!(ty, ResolvedType::Unit | ResolvedType::Never | ResolvedType::Unknown));
         let trailing = if returns_value {
-            super::super::reachability::trailing_value_matches(body)
+            super::super::reachability::trailing_value_expressions(body)
         } else {
-            Vec::new()
+            HashSet::new()
         };
-        let previous_trailing = std::mem::replace(&mut self.trailing_value_matches, trailing);
+        let previous_trailing = std::mem::replace(&mut self.trailing_value_expressions, trailing);
 
         self.check_statement_block(body);
-        self.trailing_value_matches = previous_trailing;
+        self.trailing_value_expressions = previous_trailing;
         if returns_value && let Some(declared) = self.symbols.current_return_type().cloned() {
             self.refuse_value_body_fall_through(body, &declared);
         }

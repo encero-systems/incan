@@ -114,16 +114,16 @@ impl TypeChecker {
     }
 
     /// Return whether a provisional native value still carries a Rust binder that a surrounding call must not treat
-    /// as concrete evidence. This includes ordinary structured type variables and binders embedded in opaque Rust
-    /// displays such as `[T; N]`, whose element and length cannot be represented independently in `ResolvedType`.
-    fn rust_inference_value_has_open_native_binder(&self, ty: &ResolvedType) -> bool {
-        if Self::mentions_foreign_type_variable(ty, &self.native_call_type_parameters()) {
+    /// as concrete evidence. This includes inference placeholders, foreign structured type variables and binders in
+    /// opaque Rust displays such as `[T; N]`, whose element and length have no independent `ResolvedType` slots.
+    /// Declared source parameters remain valid in their own lexical frame.
+    pub(in crate::typechecker) fn rust_inference_value_has_open_native_binder(&self, ty: &ResolvedType) -> bool {
+        if ty.has_inference_hole() || Self::mentions_foreign_type_variable(ty, &self.native_call_type_parameters()) {
             return true;
         }
         let open = std::cell::Cell::new(false);
         map_resolved_type_leaves(ty, &|leaf| {
             match leaf {
-                ResolvedType::Unknown | ResolvedType::CallSiteInfer => open.set(true),
                 ResolvedType::RustPath(display)
                     if syn::parse_str::<syn::Type>(display)
                         .is_ok_and(|parsed| Self::rust_type_has_open_native_binder(&parsed)) =>
@@ -137,7 +137,7 @@ impl TypeChecker {
         open.get()
     }
 
-    /// Inspect one parsed Rust type for an unevaluated array length or a generic-looking single-name type.
+    /// Inspect one parsed Rust type for an unevaluated array length or generic-looking single-name type.
     fn rust_type_has_open_native_binder(ty: &syn::Type) -> bool {
         match ty {
             syn::Type::Array(array) => {

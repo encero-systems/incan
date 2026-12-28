@@ -19,6 +19,21 @@ pub(super) fn selects_inputs(facts: &TypeCheckInfo, expression: &Spanned<Expr>) 
         },
         _ => return false,
     };
+    if selects_list_repeat(facts, expression.span) {
+        return matches!(&expression.node, Expr::MethodCall(_, _, types, _) if types.is_empty())
+            && facts.expressions.ident_kinds.get(&receiver.span) == Some(&crate::typechecker::IdentKind::TypeName)
+            && method
+                == incan_lang::lang::surface::collection_helpers::member(
+                    incan_lang::lang::surface::collection_helpers::BuiltinCollectionHelperId::ListRepeat,
+                )
+            && arguments.len() == 2
+            && arguments.iter().all(|argument| {
+                matches!(
+                    argument,
+                    crate::ast::CallArg::Positional(_) | crate::ast::CallArg::Named(_, _)
+                )
+            });
+    }
     let Some(operation) = facts.resolved_builtin_method_call(expression.span) else {
         return false;
     };
@@ -110,6 +125,18 @@ pub(super) fn selects_inputs(facts: &TypeCheckInfo, expression: &Spanned<Expr>) 
             && !facts.protocols.explicit_input_calls.contains_key(&expression.span))
 }
 
+/// Static repetition is a checked collection helper, not a call to a source declaration. Its selected registry
+/// identity authenticates the read policy; the `list` type receiver is never evaluated as a runtime value.
+fn selects_list_repeat(facts: &TypeCheckInfo, span: crate::ast::Span) -> bool {
+    use incan_lang::lang::surface::collection_helpers::{self, BuiltinCollectionHelperId};
+    use incan_lang::lang::types::collections::{self, CollectionTypeId};
+    facts.resolved_identity(span)
+        == Some(&crate::symbols::canonical_builtin_member_identity(
+            collections::as_str(CollectionTypeId::List),
+            collection_helpers::member(BuiltinCollectionHelperId::ListRepeat),
+        ))
+}
+
 /// A read observes the underlying value through either kind of checked reference.
 fn value_type(mut ty: &ResolvedType) -> &ResolvedType {
     while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = ty {
@@ -119,7 +146,8 @@ fn value_type(mut ty: &ResolvedType) -> &ResolvedType {
 }
 
 /// Borrowed builtin operands in their observable evaluation order. Encoding validates its label before evaluating
-/// the receiver; every other admitted read evaluates its receiver before its written arguments.
+/// the receiver; static repetition evaluates only its written arguments. Every other admitted read evaluates its
+/// receiver before its written arguments.
 pub(super) fn inputs<'a>(
     facts: &TypeCheckInfo,
     receiver: &'a Spanned<Expr>,
@@ -131,7 +159,7 @@ pub(super) fn inputs<'a>(
         facts.resolved_builtin_method_call(span),
         Some(BuiltinMethodId::Str(StringMethodId::Encode) | BuiltinMethodId::FrozenStr(StringMethodId::Encode))
     );
-    (!label_first)
+    (!label_first && !selects_list_repeat(facts, span))
         .then_some(receiver)
         .into_iter()
         .chain(arguments.iter().filter_map(|argument| match argument {

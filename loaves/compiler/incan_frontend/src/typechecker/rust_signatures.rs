@@ -7,6 +7,18 @@ use super::{
     split_canonical_public_library_type_name, strip_rust_borrow_lifetimes,
 };
 
+/// One metadata-selected native variant, prepared before its arguments are checked and consumed by validation.
+pub(super) struct RustVariantConstruction {
+    /// Semantic payload slots, specialized by the unique declared owner destination when one exists.
+    pub(super) parameters: Vec<CallableParam>,
+    /// Native owner binders remain separate from the caller's equally spelled source parameters.
+    pub(super) type_parameters: Vec<String>,
+    /// The unwrapped native owner that supplies those parameters; the outer use retains its own conversion.
+    pub(super) expected_owner: Option<ResolvedType>,
+    /// Reuse the proved specialization at native function validation instead of inferring it again from open payloads.
+    pub(super) owner_bindings: std::collections::HashMap<String, ResolvedType>,
+}
+
 impl TypeChecker {
     /// Derive one checked call's loan identities from its retained Rust signature. Explicit lifetime names and type
     /// parameters keep their declaration identity; ordinary elision selects the receiver or sole reference input.
@@ -534,28 +546,155 @@ impl TypeChecker {
     /// Return checked Rust metadata for one enum variant constructor's callable parameters.
     ///
     /// Rust enum variants are callable constructors at the source surface, but they are not ordinary inherent
-    /// functions. Named fields retain their metadata names and declaration order for ordinary argument binding;
-    /// tuple payloads remain positional. The same payload contract directs downstream ownership planning.
+    /// functions. Exact declared payload templates supply the same parameter view as ordinary native functions;
+    /// named fields retain their names and declaration order, while tuple payloads remain positional. Boxed payloads
+    /// keep the semantic inner parameter only when their metadata carrier proves the constructor supplies the box.
     pub fn rust_variant_callable_params(&self, rust_path: &str, variant: &str) -> Option<Vec<CallableParam>> {
+        self.rust_variant_construction(rust_path, variant, None)
+            .map(|construction| construction.parameters)
+    }
+
+    /// Select a native variant's semantic payload signature once, before checking its arguments. The expected owner
+    /// follows the same unique-destination rule as literals through Option and union wrappers. Owner binders are
+    /// substituted into payloads here, and the retained owner directs native signature inference and Body IR later.
+    pub(in crate::typechecker) fn rust_variant_construction(
+        &self,
+        rust_path: &str,
+        variant: &str,
+        expected: Option<&ResolvedType>,
+    ) -> Option<RustVariantConstruction> {
         let metadata = self.rust_item_metadata_for_path(rust_path)?;
         let RustItemKind::Type(info) = &metadata.kind else {
             return None;
         };
         let variant = info.variants.iter().find(|candidate| candidate.name == variant)?;
-        Some(
-            variant
-                .fields
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    let ty = self.resolved_type_from_rust_shape(field);
-                    match variant.field_names.get(index) {
-                        Some(name) => CallableParam::named(name, ty, ParamKind::Normal),
-                        None => CallableParam::positional(ty),
+
+        // ---- Destination: select one declared native owner through its wrappers ----
+        let mut arguments = None;
+        let destination = expected.and_then(|expected| {
+            self.literal_destination_type_where(
+                expected,
+                &mut |ty| {
+                    if let Some(found) = self.rust_owner_type_args(ty, rust_path) {
+                        arguments = Some(found);
+                        true
+                    } else {
+                        false
                     }
+                },
+                &|ty| self.rust_variant_destination_is_disjoint(ty),
+            )
+        });
+        let arguments = destination
+            .and(arguments)
+            .filter(|arguments| arguments.len() <= info.type_params.len());
+        let arguments = arguments.and_then(|mut arguments| {
+            self.complete_rust_owner_arguments(info, &mut arguments)
+                .then_some(arguments)
+        });
+        let bindings: std::collections::HashMap<String, ResolvedType> = arguments
+            .as_ref()
+            .map(|arguments| {
+                info.type_params
+                    .iter()
+                    .cloned()
+                    .zip(arguments.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // ---- Payloads: specialize exact field templates with the selected owner ----
+        if variant.fields.len() != variant.field_type_displays.len() {
+            return None;
+        }
+        let substitutions = bindings
+            .iter()
+            .map(|(name, ty)| (name.as_str(), crate::symbols::render_rust_signature_argument(ty)))
+            .collect();
+        let parameters = variant
+            .field_type_displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| {
+                // The exact declared template elides native defaults and retains scalar widths and borrows. The
+                // structural shape is intentionally lossy and may include allocator arguments of Vec and HashMap.
+                let payload = if variant.field_carrier(index) == RustPayloadCarrier::Boxed {
+                    Self::rust_generic_base_and_args(display)?.1.into_iter().next()?
+                } else {
+                    display.as_str()
+                };
+                let specialized = Self::substitute_rust_owner_display(payload, &substitutions, rust_path);
+                let specialized = self.rust_display_for_owner_path(&specialized, rust_path);
+                // A stored payload has the source value view (Vec<u8> is bytes); only leading borrows need the
+                // parameter view. Bare remaining owner binders retain their declaration roles, not nominal names.
+                let ty = if Self::rust_display_borrow_kind(&specialized).is_some() {
+                    self.resolved_param_type_from_rust_display(&specialized)
+                } else {
+                    self.resolved_type_from_rust_display(&specialized)
+                };
+                let ty = crate::resolved_type_subst::map_resolved_type_leaves(&ty, &|leaf| match leaf {
+                    ResolvedType::RustPath(name) if info.type_params.contains(name) => {
+                        Some(ResolvedType::TypeVar(name.clone()))
+                    }
+                    _ => None,
+                });
+                Some(match variant.field_names.get(index) {
+                    Some(name) => CallableParam::named(name, ty, ParamKind::Normal),
+                    None => CallableParam::positional(ty),
                 })
-                .collect(),
-        )
+            })
+            .collect::<Option<Vec<_>>>()?;
+
+        // ---- Publication: retain the specialized owner and its binder map ----
+        let expected_owner = arguments.map(|arguments| {
+            let public = self.rust_public_type_path(rust_path);
+            if arguments.is_empty() {
+                ResolvedType::RustPath(public)
+            } else {
+                ResolvedType::Generic(public, arguments)
+            }
+        });
+        Some(RustVariantConstruction {
+            parameters,
+            type_parameters: info.type_params.clone(),
+            expected_owner,
+            owner_bindings: bindings,
+        })
+    }
+
+    /// A fixed native constructor cannot produce a different concrete storage kind. Traits, callable contracts,
+    /// source newtypes, unresolved parameters and native aliases may overlap its result, so those alternatives cannot
+    /// grant an owner specialization. Native aliases remain conservative until their owner identity is resolved.
+    fn rust_variant_destination_is_disjoint(&self, ty: &ResolvedType) -> bool {
+        if matches!(
+            ty,
+            ResolvedType::Unknown
+                | ResolvedType::TypeVar(_)
+                | ResolvedType::CallSiteInfer
+                | ResolvedType::SelfType
+                | ResolvedType::Trait(_)
+        ) || ty.stored_callable_signature().is_some()
+        {
+            return false;
+        }
+        if let ResolvedType::Named(name) | ResolvedType::Generic(name, _) = ty {
+            if self.lookup_semantic_trait_info(name).is_some() {
+                return false;
+            }
+            if let Some(info) = self.lookup_semantic_type_info(name) {
+                return !matches!(info, TypeInfo::Newtype(_) | TypeInfo::TypeAlias);
+            }
+            if incan_lang::lang::types::collections::from_str(name).is_some() {
+                return true;
+            }
+        } else if !matches!(ty, ResolvedType::RustPath(_)) {
+            return true;
+        }
+        let Some(path) = self.rust_canonical_path_for_receiver_type(ty) else {
+            return false;
+        };
+        self.rust_item_metadata_for_path(&path)
+            .is_some_and(|metadata| matches!(&metadata.kind, RustItemKind::Type(info) if info.alias_target.is_none()))
     }
 
     /// Return the storage carrier of each payload field of one Rust enum variant from its metadata.
@@ -610,10 +749,15 @@ impl TypeChecker {
     ///
     /// `Result<…>` uses top-level generic splitting, so nested generic or tuple commas stay inside the appropriate
     /// argument. Prefer precise typing from Incan surfaces over relying on this heuristic for arbitrary Rust paths.
+    /// A native `_` remains unknown until its surrounding typed destination determines it; it never names an item.
     pub fn resolved_type_from_rust_display(&self, rust_ty: &str) -> ResolvedType {
         let trimmed = rust_ty.trim();
         let display = Self::rust_display_without_lifetimes(trimmed);
         let normalized = Self::compact_rust_display(display.as_str());
+        // An inferred native argument is not an item named `_`; keep it open for its enclosing typed destination.
+        if normalized == "_" {
+            return ResolvedType::Unknown;
+        }
         if normalized == RUST_NEVER_TYPE_DISPLAY {
             return ResolvedType::Never;
         }

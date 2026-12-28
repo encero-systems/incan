@@ -7,6 +7,8 @@ use super::{
     collection_type_id, errors, list_methods, magic_methods, result_methods, string_methods,
 };
 
+use crate::typechecker::check_expr::calls::RustFunctionCallInputs;
+
 impl TypeChecker {
     /// Check compiler-known receiver forms before the general receiver and argument passes.
     ///
@@ -76,7 +78,7 @@ impl TypeChecker {
                 .expressions
                 .ident_kinds
                 .insert(base.span, IdentKind::TypeName);
-            return Some(self.check_builtin_list_repeat_call(args, span));
+            return Some(self.check_builtin_list_repeat_call(args, span, call.expected_return_ty));
         }
         None
     }
@@ -133,7 +135,7 @@ impl TypeChecker {
     /// Select callback, native receiver and enum payload context before any method argument is checked.
     ///
     /// Source list/text/Result methods keep their source contract even when a native carrier is available. Enum payload
-    /// expectations are selected here so their arguments are checked against the destination exactly once.
+    /// expectations are selected here so literal payloads see their declared destination at initial intake.
     pub(super) fn prepare_method_argument_context(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -206,7 +208,11 @@ impl TypeChecker {
             }
             _ => None,
         };
+        let rust_variant_construction = rust_receiver_path
+            .as_deref()
+            .and_then(|path| self.rust_variant_construction(path, call.method, call.expected_return_ty));
         MethodArgumentContext {
+            rust_variant_construction,
             contextual_rust_callable,
             result_callback,
             rust_receiver_path,
@@ -227,6 +233,11 @@ impl TypeChecker {
         base_ty: &ResolvedType,
         context: &MethodArgumentContext,
     ) -> Vec<ResolvedType> {
+        if let Some(construction) = &context.rust_variant_construction
+            && (construction.type_parameters.is_empty() || construction.expected_owner.is_some())
+        {
+            return self.check_call_arg_types_for_params(call.args, &construction.parameters);
+        }
         let defer_rust_closures = context.rust_receiver_path.is_some();
         let mut arg_types = Vec::with_capacity(call.args.len());
         for (index, arg) in call.args.iter().enumerate() {
@@ -359,6 +370,7 @@ impl TypeChecker {
         call: &MethodCallSite<'_>,
         arg_types: &[ResolvedType],
         rust_receiver_path: Option<String>,
+        construction: Option<super::RustVariantConstruction>,
     ) -> Option<ResolvedType> {
         let MethodCallSite {
             base,
@@ -384,7 +396,9 @@ impl TypeChecker {
             return Some(result);
         }
         let path = rust_receiver_path?;
-        if let Some(params) = self.rust_variant_callable_params(&path, method) {
+        if let Some(construction) = construction {
+            let params = &construction.parameters;
+            let expected_return_ty = construction.expected_owner.as_ref().or(expected_return_ty);
             if !type_args.is_empty() {
                 self.errors
                     .push(errors::explicit_call_site_type_args_not_supported(span));
@@ -397,31 +411,55 @@ impl TypeChecker {
                 && let Some(metadata) = self.rust_item_metadata_for_path(&constructor)
                 && let RustItemKind::Function(signature) = &metadata.kind
             {
-                let result = self.validate_rust_function_call_with_expected(
+                // Native callable predicates supply unannotated closure inputs after peer inference. Keep their
+                // existing deferred route; every other variant shares the enum path's completed payload facts.
+                let deferred_closure = construction.expected_owner.is_none()
+                    && !construction.type_parameters.is_empty()
+                    && args
+                        .iter()
+                        .any(|arg| matches!(Self::call_arg_expr(arg).node, Expr::Closure(_, _)));
+                let checked = (!deferred_closure).then(|| {
+                    self.check_rust_variant_arguments(call, &path, &construction, arg_types)
+                        .0
+                });
+                let result = self.validate_rust_function_call_with_inputs(
                     &metadata.canonical_path,
                     signature,
                     args,
                     span,
                     expected_return_ty,
+                    RustFunctionCallInputs {
+                        written_type_arguments: &[],
+                        owner_type_arguments: construction.owner_bindings,
+                        argument_types: checked.as_deref(),
+                    },
                 );
-                self.retain_rust_variant_construction(&path, method, args, &params, span);
-                self.retain_rust_variant_owner(&path, args, &params, expected_return_ty, span);
+                self.retain_rust_variant_construction(&path, method, args, params, span);
+                self.retain_rust_variant_owner(&path, args, params, expected_return_ty, span);
                 return Some(result);
             }
-            let arg_types = self.check_call_arg_types_for_params(args, &params);
-            let mut type_bindings = std::collections::HashMap::new();
+            let (checked_args, mut type_bindings) =
+                self.check_rust_variant_arguments(call, &path, &construction, arg_types);
             self.validate_callable_arg_bindings(
                 format!("rust::{path}.{method}").as_str(),
-                &params,
+                params,
                 args,
-                &arg_types,
+                &checked_args,
                 &mut type_bindings,
                 span,
             );
-            self.type_info.record_call_site_callable_params_exact(span, &params);
-            self.retain_rust_variant_construction(&path, method, args, &params, span);
-            self.retain_rust_variant_owner(&path, args, &params, expected_return_ty, span);
-            return Some(ResolvedType::RustPath(path));
+            self.retain_rust_variant_argument_context(call, &path, &construction, &checked_args, &type_bindings);
+            self.type_info.record_call_site_callable_params_exact(span, params);
+            self.retain_rust_variant_construction(&path, method, args, params, span);
+            self.retain_rust_variant_owner(&path, args, params, expected_return_ty, span);
+            return Some(
+                self.type_info
+                    .calls
+                    .body_ir_constructor_types
+                    .get(&span)
+                    .cloned()
+                    .unwrap_or(ResolvedType::RustPath(path)),
+            );
         }
         Some(
             self.resolve_rust_path_method_call(RustPathMethodCall {
@@ -547,7 +585,8 @@ impl TypeChecker {
     ///
     /// A constructor preserves explicit or expected type arguments, or infers them from its checked payloads when
     /// neither is written, instead of erasing them to the enum name. Payload expressions are checked once with their
-    /// context, then ordinary call binding validates their types and arity. A construction that none of these
+    /// context, then ordinary call binding validates their types and arity. Peer-inferred payloads retain their settled
+    /// literal carriers after that validation. A construction that none of these
     /// determines is refused (#2762). A plain enum receiver keeps its written owner in the source result so
     /// diagnostics never expose the canonical Body IR carrier (#2763); qualified receivers retain that carrier.
     pub(super) fn check_enum_method_call(
@@ -602,18 +641,13 @@ impl TypeChecker {
             }
             _ => return None,
         };
+        let has_declared_context = construction.is_some();
         let construction = construction
             .or_else(|| self.inferred_enum_variant_construction(base_ty, call.method, call.args, arg_types, call.span));
+        let inferred_from_payloads = !has_declared_context && construction.is_some();
         let parameters = construction
             .as_ref()
-            .map(|value| {
-                value
-                    .payloads
-                    .iter()
-                    .cloned()
-                    .map(CallableParam::positional)
-                    .collect::<Vec<_>>()
-            })
+            .map(|value| value.payloads.iter().cloned().map(CallableParam::positional).collect())
             .or(parameters);
         let errors_before_payloads = self.errors.len();
         if let Some(parameters) = parameters {
@@ -627,6 +661,9 @@ impl TypeChecker {
             );
             self.type_info
                 .record_call_site_callable_params_exact(call.span, &parameters);
+            if inferred_from_payloads && self.errors.len() == errors_before_payloads {
+                self.retain_inferred_enum_payload_context(call, &parameters);
+            }
         }
         if let Some(identity) = identity {
             self.record_nominal_member_identity(enum_name, call.span, identity);
@@ -655,5 +692,15 @@ impl TypeChecker {
             (Some(carrier), ResolvedType::Generic(_, arguments)) => ResolvedType::Generic(carrier, arguments),
             (_, result) => result,
         })
+    }
+
+    /// Retain the payload types discovered from compatible peers after ordinary enum argument validation. Reuse the
+    /// existing literal-carrier boundary so arbitrary calls and concrete checked leaves keep their original facts.
+    fn retain_inferred_enum_payload_context(&mut self, call: &MethodCallSite<'_>, parameters: &[CallableParam]) {
+        for (expression, parameter) in Self::arguments_with_parameters(parameters, call.args) {
+            if let Some(parameter) = parameter {
+                self.retain_literal_carrier_types(expression, &parameter.ty);
+            }
+        }
     }
 }

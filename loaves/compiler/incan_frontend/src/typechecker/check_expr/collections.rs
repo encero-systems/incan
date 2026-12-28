@@ -21,28 +21,29 @@ impl TypeChecker {
     /// union has a member a literal of this kind might build without being of the kind (a type parameter, a newtype,
     /// a trait; see [`Self::never_built_by_other_literal`]), since the destination then does not say what the literal
     /// is.
-    fn collection_literal_kinds<'ty>(
+    fn literal_destination_kinds<'ty>(
         &self,
         expected: &'ty ResolvedType,
-        is_kind: &dyn Fn(&ResolvedType) -> bool,
+        is_kind: &mut dyn FnMut(&ResolvedType) -> bool,
+        other_kind_is_disjoint: &dyn Fn(&ResolvedType) -> bool,
     ) -> Option<Vec<&'ty ResolvedType>> {
         if is_kind(expected) {
             return Some(vec![expected]);
         }
         // A literal passed to a borrowed destination builds the referent; the use site takes the borrow.
         if let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = expected {
-            return self.collection_literal_kinds(inner, is_kind);
+            return self.literal_destination_kinds(inner, is_kind, other_kind_is_disjoint);
         }
         if let Some(inner) = expected.option_inner_type() {
-            return self.collection_literal_kinds(inner, is_kind);
+            return self.literal_destination_kinds(inner, is_kind, other_kind_is_disjoint);
         }
         let Some(members) = expected.union_members() else {
             return Some(Vec::new());
         };
         let mut kinds = Vec::new();
         for member in members {
-            let found = self.collection_literal_kinds(member, is_kind)?;
-            if found.is_empty() && !self.never_built_by_other_literal(member) {
+            let found = self.literal_destination_kinds(member, is_kind, other_kind_is_disjoint)?;
+            if found.is_empty() && !other_kind_is_disjoint(member) {
                 return None;
             }
             kinds.extend(found);
@@ -50,18 +51,36 @@ impl TypeChecker {
         Some(kinds)
     }
 
-    /// Return the type a collection literal builds for the destination type `expected`: the one type of the literal's
-    /// kind the destination holds (see [`Self::collection_literal_kinds`]).
+    /// Return the type a literal builds for the destination type `expected`: the one type of the literal's
+    /// kind the destination holds (see [`Self::literal_destination_kinds`]).
     ///
     /// `Option[list[int]]` and `list[int] | str` give `list[int]`: an `[]` assigned to either is a `list[int]`, which
     /// the destination wraps in `Some` or in the union. A destination holding two types of the kind
-    /// (`list[int] | list[str]`), or none, gives nothing, and the literal is checked on its own.
-    fn collection_literal_destination<'ty>(
+    /// (`list[int] | list[str]`), or none, gives nothing, and the literal is checked on its own. Native constructors
+    /// use this same selection rule for the owner that supplies their payload parameters.
+    pub(in crate::typechecker) fn literal_destination_type<'ty>(
         &self,
         expected: &'ty ResolvedType,
         is_kind: &dyn Fn(&ResolvedType) -> bool,
     ) -> Option<&'ty ResolvedType> {
-        match self.collection_literal_kinds(expected, is_kind)?.as_slice() {
+        self.literal_destination_type_where(expected, &mut |ty| is_kind(ty), &|ty| {
+            self.never_built_by_other_literal(ty)
+        })
+    }
+
+    /// Select a unique destination using the value kind's proof that other union members cannot hold it. Collections
+    /// and fixed native constructor results share the wrapper traversal but have different overlap rules for opaque
+    /// native types. An unknown or overlapping alternative must not select a payload type on the caller's behalf.
+    pub(in crate::typechecker) fn literal_destination_type_where<'ty>(
+        &self,
+        expected: &'ty ResolvedType,
+        is_kind: &mut dyn FnMut(&ResolvedType) -> bool,
+        other_kind_is_disjoint: &dyn Fn(&ResolvedType) -> bool,
+    ) -> Option<&'ty ResolvedType> {
+        match self
+            .literal_destination_kinds(expected, is_kind, other_kind_is_disjoint)?
+            .as_slice()
+        {
             [destination] => Some(destination),
             _ => None,
         }
@@ -81,7 +100,7 @@ impl TypeChecker {
                     .tuple_elements()
                     .is_some_and(|items| ty.tuple_elements().is_some_and(|other| items.len() == other.len()))
         };
-        self.collection_literal_destination(template, &is_kind)
+        self.literal_destination_type(template, &is_kind)
     }
 
     /// Refuse a collection literal whose own elements leave part of its type open (`[]`, `[None]`, `(None, 1)`, `{}`)
@@ -110,7 +129,9 @@ impl TypeChecker {
                 || (is_dict && Self::dict_entry_types(ty).is_some())
                 || tuple_arity.is_some_and(|arity| ty.tuple_elements().is_some_and(|items| items.len() == arity))
         };
-        let Some(kinds) = self.collection_literal_kinds(expected, &is_kind) else {
+        let Some(kinds) = self.literal_destination_kinds(expected, &mut |ty| is_kind(ty), &|ty| {
+            self.never_built_by_other_literal(ty)
+        }) else {
             return;
         };
         if kinds.len() < 2 {
@@ -199,11 +220,11 @@ impl TypeChecker {
 
     /// Extract the element type from the list type an expected destination gives a list literal, if one is known.
     ///
-    /// The destination may wrap the list in `Option` or a union (see [`Self::collection_literal_destination`]), so
+    /// The destination may wrap the list in `Option` or a union (see [`Self::literal_destination_type`]), so
     /// `[]` and `[None]` take the element type of an `Option[list[...]]` or `list[...] | str` destination too.
     pub(super) fn list_expected_element_type(&self, expected: Option<&ResolvedType>) -> Option<ResolvedType> {
         let destination =
-            self.collection_literal_destination(expected?, &|ty| Self::list_literal_element_type(ty).is_some())?;
+            self.literal_destination_type(expected?, &|ty| Self::list_literal_element_type(ty).is_some())?;
         Self::list_literal_element_type(destination).cloned()
     }
 
@@ -223,9 +244,8 @@ impl TypeChecker {
         &self,
         expected: Option<&ResolvedType>,
     ) -> (Option<ResolvedType>, Option<ResolvedType>) {
-        let destination = expected.and_then(|expected| {
-            self.collection_literal_destination(expected, &|ty| Self::dict_entry_types(ty).is_some())
-        });
+        let destination = expected
+            .and_then(|expected| self.literal_destination_type(expected, &|ty| Self::dict_entry_types(ty).is_some()));
         match destination.and_then(Self::dict_entry_types) {
             Some((key, value)) => (Some(key.clone()), Some(value.clone())),
             None => (None, None),
@@ -489,7 +509,7 @@ impl TypeChecker {
     /// Type-check a tuple literal against the tuple type its destination expects.
     ///
     /// The destination's tuple type of the literal's length (found through `Option` and union wrappers, see
-    /// [`Self::collection_literal_destination`]) gives each element its expected type, as a list literal's element
+    /// [`Self::literal_destination_type`]) gives each element its expected type, as a list literal's element
     /// type does, so `None`, `Ok(...)`, `Err(...)`, an empty collection and an integer literal in a float slot are
     /// checked against it. Each element of the literal's type is the expected element type when the element is
     /// compatible with it and that type is fully known, which is what `(None, 1)` needs to be an `Option[str]` in a
@@ -502,7 +522,7 @@ impl TypeChecker {
     ) -> ResolvedType {
         let arity = elems.len();
         let Some(expected_elems) = self
-            .collection_literal_destination(expected, &|ty| {
+            .literal_destination_type(expected, &|ty| {
                 ty.tuple_elements().is_some_and(|items| items.len() == arity)
             })
             .and_then(ResolvedType::tuple_elements)
@@ -725,16 +745,33 @@ fn has_open_part(ty: &ResolvedType) -> bool {
 ///
 /// An open `None` (an `Option` whose payload is unknown) where the same part of `observed` is `None`, the unit type,
 /// is that unit value: `Ok(None)` beside a `Result[None, str]` is a `Result[None, str]`.
+/// A compatible generic binding can enable `allow_holes` directly; concrete leaves are never replaced.
 pub(in crate::typechecker) fn fill_open_result_parts(
     member: &mut ResolvedType,
     observed: &ResolvedType,
-    within_result: bool,
+    allow_holes: bool,
 ) {
+    // ---- Tuples: declaration and literal encodings share the same structural slots ----
+    let tuple = match &mut *member {
+        ResolvedType::Tuple(items) => Some(items),
+        ResolvedType::Generic(name, items) if collection_type_id(name) == Some(CollectionTypeId::Tuple) => Some(items),
+        _ => None,
+    };
+    if let (Some(items), Some(observed_items)) = (tuple, observed.tuple_elements())
+        && items.len() == observed_items.len()
+    {
+        for (item, observed_item) in items.iter_mut().zip(observed_items) {
+            fill_open_result_parts(item, observed_item, allow_holes);
+        }
+        return;
+    }
+
+    // ---- Other carriers: fill holes without replacing their concrete checked leaves ----
     match (member, observed) {
         (ResolvedType::Unknown, ResolvedType::Unknown) => {}
-        (member @ ResolvedType::Unknown, observed) if within_result => *member = observed.clone(),
+        (member @ ResolvedType::Unknown, observed) if allow_holes => *member = observed.clone(),
         (member, ResolvedType::Unit)
-            if within_result
+            if allow_holes
                 && member
                     .option_inner_type()
                     .is_some_and(|inner| *inner == ResolvedType::Unknown) =>
@@ -747,18 +784,13 @@ pub(in crate::typechecker) fn fill_open_result_parts(
                     || collection_type_id(name.as_str())
                         .is_some_and(|id| collection_type_id(observed_name.as_str()) == Some(id))) =>
         {
-            let within_result = within_result
+            let allow_holes = allow_holes
                 || matches!(
                     collection_type_id(name.as_str()),
                     Some(CollectionTypeId::Result | CollectionTypeId::Option)
                 );
             for (arg, observed_arg) in args.iter_mut().zip(observed_args) {
-                fill_open_result_parts(arg, observed_arg, within_result);
-            }
-        }
-        (ResolvedType::Tuple(items), ResolvedType::Tuple(observed_items)) if items.len() == observed_items.len() => {
-            for (item, observed_item) in items.iter_mut().zip(observed_items) {
-                fill_open_result_parts(item, observed_item, within_result);
+                fill_open_result_parts(arg, observed_arg, allow_holes);
             }
         }
         _ => {}

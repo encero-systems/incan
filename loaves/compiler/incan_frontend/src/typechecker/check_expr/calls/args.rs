@@ -42,7 +42,7 @@ struct CallArgumentValidationContext<'a> {
 }
 
 /// A call signature's shape, shared by contextual expression checking and final binding.
-pub(super) struct CallParameterSlots<'params> {
+pub(in crate::typechecker) struct CallParameterSlots<'params> {
     fixed: Vec<(usize, &'params CallableParam)>,
     positional: Vec<usize>,
     rest_positional: Option<&'params CallableParam>,
@@ -55,7 +55,7 @@ pub(super) struct CallParameterSlots<'params> {
 impl<'params> CallParameterSlots<'params> {
     /// Index fixed slots and remember the first rest parameter of each kind. Preset slots remain name-addressable
     /// but do not consume positional arguments.
-    pub(super) fn new(params: &'params [CallableParam]) -> Self {
+    pub(in crate::typechecker) fn new(params: &'params [CallableParam]) -> Self {
         let mut slots = Self {
             fixed: Vec::new(),
             positional: Vec::new(),
@@ -105,7 +105,7 @@ impl<'params> CallParameterSlots<'params> {
     }
 
     /// Borrow the contextual parameter at this positional cursor or its rest carrier.
-    fn positional_type(&self, cursor: usize) -> Option<&'params ResolvedType> {
+    pub(in crate::typechecker) fn positional_type(&self, cursor: usize) -> Option<&'params ResolvedType> {
         self.positional
             .get(cursor)
             .map(|&index| self.fixed[index].1)
@@ -114,7 +114,7 @@ impl<'params> CallParameterSlots<'params> {
     }
 
     /// Borrow a named value's contextual parameter, including a keyword rest carrier for unknown names.
-    fn keyword_type(&self, name: &str) -> Option<&'params ResolvedType> {
+    pub(in crate::typechecker) fn keyword_type(&self, name: &str) -> Option<&'params ResolvedType> {
         self.named_slot(name)
             .map(|index| self.fixed[index].1)
             .or(self.rest_keyword)

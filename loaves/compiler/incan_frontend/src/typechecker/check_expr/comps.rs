@@ -107,7 +107,7 @@ impl TypeChecker {
     /// An expected list destination checks the produced expression against that list's element type, just as it does
     /// for a list literal. Nested comprehensions receive the nested element destination recursively, so an open
     /// constructor such as `None` is settled by the annotation at every level rather than reaching Body IR as
-    /// `Option[?]`.
+    /// `Option[?]`. The produced expression also retains any defaulted Result side in its own checked storage type.
     pub(in crate::typechecker::check_expr) fn check_list_comp(
         &mut self,
         comp: &ListComp,
@@ -134,7 +134,7 @@ impl TypeChecker {
         let expected_elem_ty = self.list_expected_element_type(expected);
         let result_elem_ty = self.check_expr_with_expected(&comp.expr, expected_elem_ty.as_ref());
         // A side an `Ok(...)` or `Err(...)` element leaves open is built with a type all the same (#1561).
-        let result_elem_ty = self.settle_open_constructor_side(&comp.expr, result_elem_ty);
+        let result_elem_ty = self.settle_open_constructor_sides_in_place(&comp.expr, result_elem_ty);
         let result_elem_ty = self.owned_collection_item(result_elem_ty, comp.expr.span);
         self.exit_pattern_views(previous_views);
         self.symbols.exit_scope();

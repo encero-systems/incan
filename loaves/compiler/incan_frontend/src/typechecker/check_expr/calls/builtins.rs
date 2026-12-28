@@ -240,7 +240,9 @@ impl TypeChecker {
         }
     }
 
-    /// Check an Ok or Err payload before settling its open side from the destination or enclosing function.
+    /// Check an Ok or Err payload before settling its open side from the destination or enclosing function. A declared
+    /// unit payload settles an absent literal at its source span too, so Body IR never sees the constructor's unit
+    /// result beside an undetermined Option payload.
     fn check_builtin_result_variant(
         &mut self,
         cid: ConstructorId,
@@ -322,6 +324,9 @@ impl TypeChecker {
                             && args.len() == 1
                             && matches!(args[0], ResolvedType::Unknown)
                 ) {
+                if let [CallArg::Positional(value)] = args {
+                    self.record_settled_branch_values(value, &ResolvedType::Unit);
+                }
                 ResolvedType::Unit
             } else {
                 inferred_arg
@@ -830,13 +835,14 @@ impl TypeChecker {
         list_ty(inner)
     }
 
-    /// Require a serialization form for the single value supplied to JSON stringify.
+    /// Require a serialization form for the observed value, settling only proven empty or absent literal holes.
     fn check_builtin_json_stringify(&mut self, name: &str, args: &[CallArg], call_span: Span) -> ResolvedType {
         let Some(arg_expr) = self.builtin_single_argument(name, args, call_span) else {
             return ResolvedType::Str;
         };
         // The value is written as JSON, so its type needs a `Serialize` form.
         let arg_ty = self.check_expr(arg_expr);
+        let arg_ty = self.settle_observed_literal(arg_expr, arg_ty);
         if matches!(arg_ty, ResolvedType::TypeToken(_)) {
             self.errors.push(errors::type_token_operation_not_supported(
                 "serialization",

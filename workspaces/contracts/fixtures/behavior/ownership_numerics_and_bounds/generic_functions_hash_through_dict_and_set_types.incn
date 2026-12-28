@@ -1,4 +1,4 @@
-# behavior: a generic function or method that keeps its type parameter's values in a dict or set, through an annotation, an index write, `add` or `insert`, runs for any hashable type argument, and so does a generic caller forwarding its own type parameter
+# behavior: a generic function or method that keeps its type parameter's values in a dict or set, through an annotation, an index write, `add` or `insert`, runs for any hashable type argument, and so does a generic caller forwarding its own type parameter; compatible peer arguments settle empty generic payloads
 # expect-stdout:
 #   2 1
 #   2 2
@@ -46,7 +46,52 @@ def fill[K, V](mut index: Index[K, V], key: K, value: V) -> int:
     return index.size()
 
 
+enum Peer[T]:
+    """Keep both variant payloads in the same declared type."""
+    Pair(T, T)
+
+
+def typed_peers[T](left: T, right: T) -> None:
+    """Require both values to instantiate the same parameter, including partial literal containers."""
+    pass
+
+
+def known_result() -> Result[list[int], str]:
+    """Provide both Result channels to the generic argument context."""
+    return Ok([1])
+
+
+def repeated_absence() -> list[Option[str]]:
+    """Settle a repeated absent payload from its local's declared return destination."""
+    values = list.repeat(None, 2)
+    return values
+
+
 def main() -> None:
+    """
+    1. Settle empty generic payloads from compatible peer arguments.
+    2. Run the existing generic hash collection and forwarding cases.
+    """
+    # 1. Peer types determine empty and absent literal payloads before lowering.
+    typed_peers([], [1])
+    typed_peers(left=[], right=[1])
+    typed_peers({}, {"n": 1})
+    typed_peers(None, Some(1))
+    typed_peers(set(), {1})
+    typed_peers((None, []), (Some(1), [1]))
+    typed_peers(Ok([]), known_result())
+    typed_peers(Err("e"), known_result())
+    typed_peers(list(), [1])
+    typed_peers(dict(), {"n": 1})
+    typed_peers(([], [1]), (["a"], []))
+    repeated: list[Option[str]] = list.repeat(None, 2)
+    assert repeated == [None, None]
+    assert repeated_absence() == repeated
+    typed_peers(list.repeat(None, 2), [Some("a")])
+    paired = Peer.Pair([], [1])
+    match paired:
+        Peer.Pair(left, right) => assert len(left) == 0 and len(right) == 1
+    # 2. Hash collection inference and generic forwarding retain their existing behavior.
     counts = count(["a", "b", "a"])
     last = counts["a"]
     println(f"{len(counts)} {last}")
