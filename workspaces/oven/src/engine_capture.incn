@@ -2,9 +2,9 @@
 Request capture (DD-0013): a request becomes a `BuildEpoch`, the exact editable inputs it depends on, each checked as
 cheaply as its kind allows.
 
-- **Frozen** inputs (the installed toolchain, the standard Loaves, admitted Loaves and content-named store objects) were
-  verified once at admission and cannot change after it. Capture derives their roots once from what the home admitted
-  and never stats, reads or hashes anything under them.
+- **Frozen** inputs include the installed standard Loaves and Platform, admitted Loaves and content-named objects.
+  They were verified once at admission and cannot change after it. Capture derives their roots from what the home
+  admitted and never stats, reads or hashes anything under them.
 - **Editable inputs in reach** are the request roots, the files their recorded lookups resolve to, the paths where a
   recorded lookup found nothing, `loaf.toml`, the lock, the vocabulary and other files `loaf.toml` declares. Every
   editable Rust facet in reach contributes its source membership. `build` and `bake` add the package's Incan source
@@ -33,6 +33,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from authority_config import USER_CONFIG, organization_config
 from engine_capture_identity import capture_identity
+from engine_capture_roots import installed_frozen_roots
 from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import ManifestDocument, ManifestGeneration, document_from_snapshot_with, manifest_generation
 from manifest_errors import IntakeError
@@ -357,7 +358,7 @@ pub model AdmittedHome:
     pub home: str
     # The toolchain pin: the description that selects the installed toolchain and names what it admitted.
     pub pin: str
-    # The standard Loaves' sources.
+    # The resolved selected standard sources; a checkout outside the installation remains editable.
     pub standard_library: str
     # The immutable installation page and frozen roots already decoded from it.
     pub admission: str
@@ -365,17 +366,10 @@ pub model AdmittedHome:
 
     pub def frozen_roots(self) -> list[str]:
         """
-        The frozen roots the home itself holds: its content-named store and bakery, and the standard Loaves' artifacts
-        and sources. The toolchain pin names the rest.
+        Freeze only content owned by the admitted home and installation. Source selection already resolved paths;
+        an external standard checkout gains no frozen root. The toolchain pin names the remaining admitted inputs.
         """
-        store = Path(self.home)
-        installed = Path(self.pin).parent()
-        return [
-            store.joinpath("store").0,
-            store.joinpath("bakery").0,
-            installed.joinpath("loaves").0,
-            self.standard_library,
-        ]
+        return installed_frozen_roots(self.home, self.pin)
 
 
 pub model SelectedHome:
@@ -457,7 +451,7 @@ pub def capture_with(
     """
     Capture `request` against the previous epoch, reading files with `reader` unless its reach collection read them.
 
-    1. Take the frozen roots: from the previous epoch while the toolchain pin is unchanged, else from the pin's bytes.
+    1. Take the frozen roots from the admitted installation; a selected external standard checkout remains editable.
     2. Capture the roots with their project configuration: the manifest lookup, the lock, the files it declares.
     3. A `build` or `bake` captures the package's membership. A whole unit captures the paths its recorded source
        graphs name. Project programs also capture their shared library's membership.
@@ -508,8 +502,8 @@ model Capture:
     # The sources the request's reach collection read, admitted without a second read while their metadata holds.
     reach_reads: Dict[str, ReachRead] = {}
     clock: ObservationClock = ObservationClock()
-    # The frozen roots: the home's own, and those the pin names (sorted and distinct). A path is frozen when it or one
-    # of its ancestors is one of them.
+    # Frozen roots belong to the home or admitted dependencies. A path is frozen when it or an ancestor is one of them;
+    # exact toolchain entries are searched separately in the sorted pins.
     frozen: list[str] = []
     pinned: list[str] = []
     counters: CaptureCounters = CaptureCounters()

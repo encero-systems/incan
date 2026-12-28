@@ -1,0 +1,22 @@
+"""Installation ownership, rather than a source override, determines which capture roots are immutable."""
+
+from std.fs import Path
+
+
+pub def installed_frozen_roots(home: str, pin: str) -> list[str]:
+    """
+    Derive the admitted roots once per request from the already resolved home and toolchain pin.
+
+    The installation owns its standard sources and Platform as well as compiled Loaves. A selected checkout outside
+    those roots stays editable under capture's ordinary ancestor comparison. No source tree is inspected here, so
+    selecting the installed standard library adds no filesystem work. Hand edits to installation files are unsupported.
+    """
+    store = Path(home)
+    installed = Path(pin).parent()
+    return [
+        store.joinpath("store").0,
+        store.joinpath("bakery").0,
+        installed.joinpath("loaves").0,
+        installed.joinpath("stdlib").0,
+        installed.joinpath("platform").0,
+    ]

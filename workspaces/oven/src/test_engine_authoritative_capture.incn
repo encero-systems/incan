@@ -6,10 +6,11 @@ from rust::std::process import Command
 from rust::std::process import id as process_id
 from std.environ import get_or
 from std.fs import Path
+from pub::incan_platform.names import folder_name
 from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with_prefix, lookup, owned, put
 from engine_capture import BuildEpoch
 from engine_channel import Channel
-from engine_client import service_generation, service_identity
+from engine_client import project_view_name, service_generation, service_identity
 from engine_environment import EnvironmentReply, encode_entries
 from engine_epoch_records import read_epoch, read_head
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Submit
@@ -19,6 +20,7 @@ from engine_replies import refusal_code, send
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
+from home import home, standard_library_dir
 from lowering_record_fixtures import stop_example_engine
 from observation import file_digest, observed_metadata
 from project_lock import LockCommand, lock_project
@@ -36,7 +38,11 @@ const EPOCH: str = "incan.engine.build-epoch\t"
 
 
 pub def test_standalone_projection_preserves_the_first_capture() -> Result[None, str]:
-    """Creating the build output directory leaves the first standalone capture reusable by the live engine."""
+    """
+    1. Keep the first standalone capture reusable after creating its build output directory.
+    2. Observe an imported body edit under selected standard sources without recompiling an independent consumer.
+    """
+    # 1. Projecting output cannot invalidate the unchanged source selection.
     scratch = scratch_directory()?
     root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -55,7 +61,9 @@ pub def test_standalone_projection_preserves_the_first_capture() -> Result[None,
     result = standalone_projection(channel, store, source, (message + "\n").encode("utf-8"))
     channel.transport.close()?
     await_exit(child, true)?
-    return result
+    result?
+    # 2. A selected checkout is editable even when it contains the consumer itself.
+    return verify_selected_checkout_builds(root, binary)
 
 
 def standalone_projection(mut channel: Channel, store: Path, source: Path, output: bytes) -> Result[None, str]:
@@ -109,16 +117,115 @@ pub def test_standalone_repeat_after_reusing_an_executable_writes_no_segment() -
     return Ok(None)
 
 
-def build_standalone(binary: str, project: Path, store: Path, trace: Path) -> Result[Path, str]:
+def build_standalone(
+    binary: str, project: Path, store: Path, trace: Path, standard: Option[Path] = None,
+) -> Result[Path, str]:
     """Project the ordinary CLI output and return the native executable selected for the project."""
     mut command = Command.new(binary)
     command.current_dir(project.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
-    # A standalone program is indexed only on the installed standard library; these tests run with the checkout's.
-    command.env_remove("INCAN_STDLIB")
+    match standard:
+        None => command.env_remove("INCAN_STDLIB")
+        Some(directory) => command.env("INCAN_STDLIB", directory.0)
     command.args(["build", "hello.incn", "out", "--profile", "release"])
     result = command.output().map_err((error) => str(error))?
     assert result.status.success(), result.stderr.decode("utf-8", "replace").unwrap_or("")
     return Ok(project.joinpath("target/incan/release/bin/hello"))
+
+
+def verify_selected_checkout_builds(root: Path, binary: str) -> Result[None, str]:
+    """
+    Build consumers inside a selected standard checkout, edit an imported body, and rebuild only its reader.
+
+    1. Copy matching standard sources and their path dependencies, then select them through a symlink.
+    2. Build two independent consumers and prove unchanged reuse.
+    3. Edit the imported body and prove one native rebuild, new output, and independent reuse.
+    """
+    # 1. The copied sources retain the installed native generation's compatibility.
+    checkout = root.joinpath("selected-sources")
+    make_directory(checkout)?
+    original = standard_library_dir()?.parent()
+    for member in ["stdlib", "platform", "kernel"]:
+        _ = io_result(original.joinpath(member).copy(
+            checkout.joinpath(member), follow_symlinks=false, preserve_metadata=false,
+        ))?
+    standard = checkout.joinpath("stdlib")
+    alias = root.joinpath("standard-alias")
+    folder_name(standard.0, alias.0)?
+    affected = standard.joinpath("primitives/tests/source-edit")
+    independent = standard.joinpath("primitives/tests/independent")
+    for project in [affected, independent]:
+        make_directory(project)?
+        write(project.joinpath("loaf.toml"), (
+            '[project]\nname = "hello"\nversion = "0.1.0"\n'
+            + '[project.scripts]\nhello = "hello.incn"\n'
+            + '[build]\nsource-root = "."\n'
+        ))?
+    source = affected.joinpath("value.incn")
+    write(source, "pub def value() -> int:\n    return 17\n")?
+    prefix = f"selected standard {process_id()}: "
+    write(affected.joinpath("hello.incn"), (
+        'from value import value\n\ndef main() -> None:\n'
+        + f'    println("{prefix}" + str(value()))\n'
+    ))?
+    control = f"independent standard {process_id()}"
+    write(independent.joinpath("hello.incn"), f'def main() -> None:\n    println("{control}")\n')?
+    store = root.joinpath("selected-bakery")
+    trace = root.joinpath("selected-trace")
+    make_directory(trace)?
+
+    # 2. Both consumers share a trace, so an unnecessary native compile is visible.
+    built = build_standalone(binary, affected, store, trace, Some(alias))?
+    assert program_stdout(built)? == f"{prefix}17\n"
+    observed = selected_checkout_capture(store, affected.joinpath("hello.incn"))?
+    files = [item.path for item in observed.inputs]
+    for name in ["hello.incn", "value.incn", "loaf.toml"]:
+        assert affected.joinpath(name).0 in files, f"the build did not capture {name}"
+    lock = affected.joinpath("oven.lock").0
+    assert lock in files or lock in [item.path for item in observed.absent], "the build omitted its lock lookup"
+    assert independent.joinpath("hello.incn").0 not in files
+    assert independent.joinpath("loaf.toml").0 not in files
+    println(f"selected checkout: {len(files)} additional editable files observed")
+    other = build_standalone(binary, independent, store, trace, Some(alias))?
+    assert program_stdout(other)? == f"{control}\n"
+    control_digest = file_digest(other)?
+    cold = compiler_requests(trace)?
+    repeated = build_standalone(binary, affected, store, trace, Some(alias))?
+    assert program_stdout(repeated)? == f"{prefix}17\n"
+    assert compiler_requests(trace)? == cold, "an unchanged selected checkout recompiled"
+
+    # 3. Only the unit reading the edited module must be compiled again.
+    write(source, "pub def value() -> int:\n    return 29\n")?
+    edited = build_standalone(binary, affected, store, trace, Some(alias))?
+    assert program_stdout(edited)? == f"{prefix}29\n", "the selected checkout replayed the old imported body"
+    after_edit = compiler_requests(trace)?
+    _cold_graphs, cold_units = cold
+    _edited_graphs, edited_units = after_edit
+    assert edited_units == cold_units + 1, "the edit did not compile exactly its one reading unit"
+    unchanged = build_standalone(binary, independent, store, trace, Some(alias))?
+    assert file_digest(unchanged)? == control_digest
+    assert compiler_requests(trace)? == after_edit, "the edit recompiled an independent unit"
+    return Ok(None)
+
+
+def program_stdout(binary: Path) -> Result[str, str]:
+    """Run the actual projected executable and retain its successful UTF-8 output."""
+    result = Command.new(binary.0).output().map_err((error) => f"cannot run {binary.0}: {error}")?
+    assert result.status.success(), result.stderr.decode("utf-8", "replace").unwrap_or("")
+    return result.stdout.decode("utf-8").map_err((error) => str(error))
+
+
+def selected_checkout_capture(store: Path, source: Path) -> Result[BuildEpoch, str]:
+    """Read the cold CLI build's selected capture from its private Bakery, whose view is scoped to the home path."""
+    view = project_view_name(home()?.0, source.0, "release", None)?
+    selected = store_result(snapshot(store, view))?
+    heads = store_result(keys_with_prefix(selected, HEAD))?
+    assert len(heads) == 1, "the CLI build did not publish exactly one selected capture"
+    revision, _ = match read_head(record(selected, heads[0])?)?:
+        Some(found) => found
+        None => return Err("the CLI build's capture head is obsolete")
+    match read_epoch(record(selected, EPOCH + revision)?)?:
+        Some(epoch) => return Ok(epoch)
+        None => return Err("the CLI build's capture epoch is obsolete")
 
 
 pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Result[None, str]:
