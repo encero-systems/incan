@@ -24,12 +24,17 @@ const WORKSPACE_MANIFEST: str = "loaf.toml"
 const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
 
 
-pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -> Result[Path, str]:
+pub def prepare_bootstrap(
+    location: RelinkLocation, platform: Path, seed: str, check_only: bool = false,
+) -> Result[Path, str]:
     """
     1. Materialize the native helper's source view without a Git checkout.
     2. Bind its platform dependency to the installed Platform sources and each other Loaf the installed generation holds
        to that installed Loaf, then add the calling checkout's scripts.
     3. Expose both entry points under a private package identity in the staged manifest.
+
+    A check-only projection borrows the current Platform so every path edge keeps one physical source owner. It must
+    never be built: build projections copy the installed Platform to keep build output out of the installation.
     """
     # 1. Use the same native helper source that the support build would have used.
     root = location.lane.joinpath("relink-bootstrap")
@@ -39,7 +44,10 @@ pub def prepare_bootstrap(location: RelinkLocation, platform: Path, seed: str) -
     # 2. Every relative Platform edge selects the installation's own copy of its Platform sources.
     projected = root.joinpath(PLATFORM)
     make_directory(projected.parent())?
-    io_result(projected.symlink_to(platform_copy(root, platform)?))?
+    view = match check_only:
+        true => platform
+        false => platform_copy(root, platform)?
+    io_result(projected.symlink_to(view))?
     # Every other Loaf the installation holds is the installed one, as the installed standard library reaches it.
     for place, holder in installed:
         link = root.joinpath(place)
@@ -80,7 +88,10 @@ pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[N
     standard library reaches that copy, so an exported second one would name the same Loaf twice. It is linked to the
     installed copy, not exported, and is no workspace member.
     """
-    paths = ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]
+    paths = [
+        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+        "workspaces/contracts",
+    ]
     generation = io_result(platform.resolve())?.parent()
     mut exported: list[str] = []
     mut installed: list[(str, Path)] = []
@@ -100,7 +111,7 @@ pub def prepare_seed_scripts(repo: Path, root: Path, platform: Path) -> Result[N
     live = LiveSources.capture(repo, head, exported)?
     physical = platform_copy(root, platform)?.0
     witness = ProjectionWitness(
-        scripts=sources[0], loaf_names=sources[1], registry_contract=sources[2],
+        scripts=sources[0], loaf_names=sources[1], registry_contract=sources[2], contracts=sources[3],
         live=live.digest, shipped_platform=physical,
     ).canonical()?
     admission = root.joinpath("projection.comic")
@@ -130,7 +141,7 @@ def workspace_manifest(paths: list[str]) -> str:
     """
     mut members = ["scripts", "scripts/*"]
     for path in paths:
-        if path.startswith("loaves/"):
+        if path.startswith("loaves/") or path.startswith("workspaces/"):
             members.append(path)
     listed = "".join([f"    \"{member}\",\n" for member in members])
     return f"# The seed projection's source Loaves, built from their sources.\n[workspace]\nmembers = [\n{listed}]\n"
@@ -141,12 +152,13 @@ def replace_seed_projection(
 ) -> Result[None, str]:
     """Install complete staged sources and publish their witness only after the stable project is ready."""
     # The target belongs to the project locator, so source replacement does not retire previous builds.
-    target = root.joinpath("target")
-    old_target = root.joinpath("scripts/target")
-    if not old_target.is_symlink() and old_target.is_dir():
-        _ = io_result(old_target.move(target))?
-    make_directory(target)?
-    io_result(staged.joinpath("scripts/target").symlink_to(target))?
+    for project, output in [("scripts", "target"), ("workspaces/contracts", "contracts-target")]:
+        target = root.joinpath(output)
+        old_target = root.joinpath(project).joinpath("target")
+        if not old_target.is_symlink() and old_target.is_dir():
+            _ = io_result(old_target.move(target))?
+        make_directory(target)?
+        io_result(staged.joinpath(project).joinpath("target").symlink_to(target))?
     if admission.is_file():
         io_result(admission.unlink())?
     for path in paths:
@@ -196,16 +208,24 @@ pub def platform_copy(root: Path, platform: Path) -> Result[Path, str]:
     for project in closure.copied:
         destination = staged.joinpath(project)
         make_directory(destination.parent())?
-        _ = io_result(holder.joinpath(project).copy(destination, true, false))?
-        # Build output an earlier projection wrote through a link is not a source.
-        if destination.joinpath("target").is_dir():
-            io_result(destination.joinpath("target").remove_tree())?
+        copy_project_sources(holder.joinpath(project), destination)?
     for project in closure.linked:
         destination = staged.joinpath(project)
         make_directory(destination.parent())?
         io_result(destination.symlink_to(holder.joinpath(project)))?
     _ = io_result(staged.move(folder))?
     return Ok(copy)
+
+
+def copy_project_sources(source: Path, destination: Path) -> Result[None, str]:
+    """Copy one source project without first copying build output that the projection would immediately discard."""
+    make_directory(destination)?
+    for entry in io_result(source.iterdir())?:
+        name = entry.name()
+        if name == "target" and entry.is_dir():
+            continue
+        _ = io_result(entry.copy(destination.joinpath(name), true, false))?
+    return Ok(None)
 
 
 model InstalledClosure:

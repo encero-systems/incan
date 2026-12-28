@@ -3,15 +3,18 @@
 from host_programs import program_name
 from rust::incan_loaf_names import artifact_stem
 from rust::std::process import Command
+from rust::std::time import Instant
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
+from std.encoding.hex import hexlify
+from pub::incan_platform.native_source_evidence import fingerprint, relative_source_binding
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from pub::incan_platform.resident_processes import remove_resident_scratch
-from native_build import common_environment, private_bakery, runtime_root, share_seed_generations
+from native_build import common_environment, private_bakery, runtime_root
 from registry_checksums import REGISTRY_CHECKSUMS
 from relink import (
     CANDIDATE_HOME,
@@ -37,8 +40,14 @@ from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from relink_test_rust import (
     FixtureRustRecords, fixture_record_path, fixture_sysroot, handoff_builder, require_ready_worker, selected_abi,
 )
+from release_git import command_text
 from release_residents import ReleaseResidents
-from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
+from release_program import reference_census
+from release_run import ReleaseRun, release_paths
+from release_trace import ReleaseTrace
+from options import RelinkLocation
+from seed_scripts import CONTRACT_RUNNER_ENTRY, seed_script
+from release_support import TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain, parse_release_options
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
 # The installed producer proof of the fixture's candidate `incan_lang` sources.
@@ -664,6 +673,13 @@ const HOME_OVEN_OBSERVER: str = """#!/bin/sh
 set -e
 
 if [ "$#" -eq 1 ] && [ "$1" = --internal-readmit ]; then exit 0; fi
+if [ "$1" = run ] && [ "${2##*/}" = relink_driver.incn ] && [ "$6" = --home-bootstrap-check ]; then
+  [ "${DEV8_LANE-unset}" = unset ] && [ "${INCAN_STDLIB-unset}" = unset ] || exit 2
+  [ "$INCAN_HOME" = "$SELFBUILD_HOME" ] && [ -x "$7" ] && [ -d "$8" ] || exit 2
+  [ -d "${11}" ] && [ -d "${12}" ] || exit 2
+  echo bootstrap-check >> "$(dirname "$0")/requests"
+  exit 0
+fi
 if [ "$1" != build ] || [ "$3" != --profile ] || [ "$4" != release ]; then
   printf 'unexpected home Oven invocation: %s\\n' "$*" >&2
   exit 1
@@ -789,6 +805,43 @@ def test_same_version_relink_detects_installed_support_source_changes() -> Resul
     assert native_sources_changed(repo, toolchain)?, "different support bytes must select the rebuild"
     write(repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "seed")?
     assert not native_sources_changed(repo, toolchain)?, "matching support bytes must keep the short route"
+    seed_runner_selection(root.joinpath("selection"))?
+    # Primitives is outside the seed overlay; its inactive Rust source still belongs to macro-source admission.
+    project = repo.joinpath("loaves/stdlib/primitives")
+    make_directory(project.joinpath("rust/src"))?
+    write(
+        project.joinpath("loaf.toml"),
+        '[rust]\nname = "incan_std_primitives"\n[rust.source]\nroot = "rust"\ninputs = ["z-last.txt"]\n',
+    )?
+    write(project.joinpath("rust/src/lib.rs"), "mod host;\n")?
+    write(project.joinpath("rust/src/host.rs"), "host bytes")?
+    write(project.joinpath("z-last.txt"), "declared bytes")?
+    primitive = toolchain.joinpath("native/primitives")
+    make_directory(primitive)?
+    write(primitive.joinpath("library.d"), "library.rlib: rust/src/lib.rs\n")?
+    library_path = "rust/src/lib.rs"
+    library_digest = hexlify(sha256.digest(read(project.joinpath(library_path))?.encode("utf-8")))
+    source_digest = fingerprint([f"{relative_source_binding(library_path)} {library_digest}"])?
+    mut inputs: list[str] = []
+    for path in ["z-last.txt", "rust/src/host.rs", "rust/src/lib.rs"]:
+        digest = hexlify(sha256.digest(read(project.joinpath(path))?.encode("utf-8")))
+        inputs.append(f"{relative_source_binding(path)} {digest}")
+    macro_digest = fingerprint(sorted(inputs))?
+    write(primitive.joinpath("library.portable-inputs"), f"sources {source_digest}\nmacro-sources {macro_digest}\n")?
+    extra = ',{"name":"incan_std_primitives","path":"native/primitives/library.rlib"}'
+    original = '"native/lang/libincan_lang.rlib"}]'
+    replacement = '"native/lang/libincan_lang.rlib"}' + extra + ']'
+    write(manifest, read(manifest)?.replace(original, replacement))?
+    assert not native_sources_changed(repo, toolchain)?, "complete unchanged identities keep the short route"
+    write(project.joinpath("rust/src/host.rs"), "changed inactive host bytes")?
+    assert native_sources_changed(repo, toolchain)?, "macro inputs outside rustc dep-info select the rebuild"
+    write(project.joinpath("rust/src/host.rs"), "host bytes")?
+    source_fact = f"{relative_source_binding(library_path)} {library_digest}"
+    combined = fingerprint(sorted(list(set([source_fact] + inputs))))?
+    write(primitive.joinpath("library.portable-inputs"), f"sources {combined}\nmacro-authority legacy\n")?
+    assert not native_sources_changed(repo, toolchain)?, "legacy combined evidence deduplicates repeated logical inputs"
+    write(project.joinpath("z-last.txt"), "changed declaration")?
+    assert native_sources_changed(repo, toolchain)?, "declared macro inputs participate in admission"
     return Ok(None)
 
 
@@ -845,7 +898,7 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
             assert reason.startswith("relink stopped before the driver changed, and the home is unchanged"), reason
             assert "source identity requires a replacement Oven" in reason, reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:working\noven:working\n", observed
+    assert observed == "source\nhelper:seed\ndriver:working\nbootstrap-check\noven:working\n", observed
     driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
     assert digest(home.joinpath(program_name("bin/incan")))? == before, "a stopped relink replaced the Oven"
@@ -861,13 +914,34 @@ def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[N
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     home = observed_home(root, true)?
-    match run(observed_home_relink(root, home, home_oven("unadmitted_rust"))?):
+    # A refused script stops before opening a candidate or touching the installation; the next request can pass.
+    refused = home_oven("unadmitted_rust").replace(
+        '  exit 0\nfi\nif [ "$1" != build ]',
+        "  echo 'script diagnostic' >&2\n  exit 1\nfi\nif [ \"$1\" != build ]",
+    )
+    relink = observed_home_relink(root, home, refused)?
+    before = installation_state(home)?
+    match run(relink):
+        Ok(_) => assert false, "a refused bootstrap script passed the early check"
+        Err(reason) =>
+            assert "home-bootstrap-check failed with status 1" in reason, reason
+            assert "script diagnostic" in reason, reason
+    assert installation_state(home)? == before, "a refused bootstrap check changed the installation"
+    assert not home.joinpath(CANDIDATE_HOME).exists(), "a refused bootstrap check started the install"
+    evidence = relink.log.parent().joinpath("relink-standard")
+    assert len([entry for entry in io_result(evidence.iterdir())?
+                if entry.name().startswith(".bootstrap-check-")]) == 0, "the parent retained check scratch"
+    write(root.joinpath("requests"), "")?
+    passing = home_oven("unadmitted_rust")
+    executable(Path(relink.builder), passing)?
+    executable(home.joinpath(program_name("bin/incan")), passing)?
+    match run(relink):
         Ok(_) => assert false, "the fixture driver passes no identity check"
         Err(reason) =>
             stopped = "relink stopped before its commit, and the home is unchanged: "
             assert reason.startswith(stopped + "standard Rust ABI driver identity failed"), reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:candidate\n", observed
+    assert observed == "source\nhelper:seed\ndriver:candidate\nbootstrap-check\n", observed
     return Ok(None)
 
 
@@ -1060,132 +1134,57 @@ def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:
     return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())
 
 
-def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_one() -> Result[None, str]:
-    """Select the current pair and sysroot ABI, preserving earlier files and refusing conflicting bytes."""
-    temporary = io_result(TemporaryDirectory.try_new())?
-    toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
-    make_directory(toolchain.joinpath("rust-abi"))?
-    make_directory(toolchain.joinpath("bin"))?
-    earlier = toolchain.joinpath(program_name("bin/incan-rustc-driver-a"))
-    earlier_linker = toolchain.joinpath(program_name("bin/incan-link-a"))
-    io_result(earlier.write_bytes(b"old driver"))?
-    io_result(earlier_linker.write_bytes(b"old linker"))?
-    manifest = toolchain.joinpath("toolchain.json")
-    original = b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"
-    io_result(manifest.write_bytes(original))?
-    built = temporary.path().joinpath(program_name("incan-rustc-driver"))
-    io_result(built.write_bytes(b"driver"))?
-    source_linker = built.parent().joinpath(program_name("incan-link"))
-    driver_digest = digest(built)?
-    sysroot = fixture_sysroot(toolchain)?
-
-    # 1. Refuse an incomplete pair, then reuse a complete pair at its installed pathname.
-    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
-        Ok(_) => assert false, "installed a driver with no built companion"
-        Err(message) => assert "needs a built companion" in message, message
-    assert io_result(manifest.read_bytes())? == original
-    io_result(source_linker.write_bytes(b"first linker"))?
-    first_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
-    alias = temporary.path().joinpath("rust-sysroot-alias")
-    io_result(alias.symlink_to(sysroot))?
-    first = install_driver(toolchain, built, source_linker, alias.0, FixtureRustRecords())?
-    assert first.name() == f"incan-rustc-driver-{first_suffix}"
-    first_abi = selected_abi(toolchain)?
-    first_manifest = io_result(manifest.read_bytes())?
-    same = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
-    assert same.0 == first.0
-    assert selected_abi(toolchain)?.0 == first_abi.0
-    assert io_result(manifest.read_bytes())? == first_manifest
-
-    # 2. Changed metadata at the same sysroot path selects another ABI with the same driver and companion.
-    metadata = sysroot.joinpath("fixture.abi")
-    io_result(metadata.write_bytes(b"changed abi"))?
-    changed = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
-    assert changed.0 == first.0
-    changed_abi = selected_abi(toolchain)?
-    assert changed_abi.0 != first_abi.0
-    assert io_result(first_abi.read_bytes())? == b"abi"
-    assert io_result(changed_abi.read_bytes())? == b"changed abi"
-
-    # 3. A changed companion selects a fresh pair while retaining the identical ABI.
-    io_result(source_linker.write_bytes(b"second linker"))?
-    second_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
-    second = install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords())?
-    assert second.0 != first.0
-    assert second.name() == f"incan-rustc-driver-{second_suffix}"
-    assert selected_abi(toolchain)?.0 == changed_abi.0
-    before = io_result(manifest.read_bytes())?
-    selected = json_result(JsonValue.parse(read(manifest)?))?
-    relative = required_text(selected, "driver")?
-    assert relative == f"bin/{second.name()}", relative
-
-    # 4. Neither a wrong ABI nor a wrong companion at a generation path changes the current manifest.
-    io_result(metadata.write_bytes(b"third abi"))?
-    abi_conflict = toolchain.joinpath(fixture_record_path(b"third abi"))
-    make_directory(abi_conflict.parent())?
-    io_result(abi_conflict.write_bytes(b"wrong abi"))?
-    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
-        Ok(_) => assert false, "selected an ABI with the wrong digest"
-        Err(message) => assert "ABI conflicts" in message, message
-    assert io_result(manifest.read_bytes())? == before
-    assert io_result(abi_conflict.read_bytes())? == b"wrong abi"
-    io_result(source_linker.write_bytes(b"third linker"))?
-    conflict_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
-    conflict = toolchain.joinpath(program_name(f"bin/incan-link-{conflict_suffix}"))
-    io_result(conflict.write_bytes(b"conflicting bytes"))?
-    match install_driver(toolchain, built, source_linker, sysroot.0, FixtureRustRecords()):
-        Ok(_) => assert false, "installed an immutable generation despite a conflicting development linker"
-        Err(message) => assert "development linker generation conflicts" in message, message
-    assert io_result(manifest.read_bytes())? == before
-    assert not toolchain.joinpath(program_name(f"bin/incan-rustc-driver-{conflict_suffix}")).exists()
-    assert io_result(conflict.read_bytes())? == b"conflicting bytes"
-    assert io_result(first.read_bytes())? == b"driver"
-    assert io_result(second.read_bytes())? == b"driver"
-    first_linker = toolchain.joinpath(program_name(f"bin/incan-link-{first_suffix}"))
-    second_linker = toolchain.joinpath(program_name(f"bin/incan-link-{second_suffix}"))
-    assert io_result(first_linker.read_bytes())? == b"first linker"
-    assert io_result(second_linker.read_bytes())? == b"second linker"
-    assert io_result(earlier.read_bytes())? == b"old driver"
-    assert io_result(earlier_linker.read_bytes())? == b"old linker"
-    return Ok(None)
-
-
-def test_a_candidate_home_installs_its_runtime_where_an_installed_home_has_it() -> Result[None, str]:
-    """
-    A release's builder and the home its bundle installs into share one bakery during installed verification. A unit
-    the builder compiled names the runtime from the toolchain directory (`toolchain:<directory>/<generation>/…`), and
-    the installed home resolves that reference against its own toolchain directory, where a packed runtime generation
-    is a directory of `native/`. The builder therefore installs each runtime generation under `native/` too.
-    """
-    toolchain = Path("/home").joinpath(TOOLCHAIN_DIRECTORY)
-    assert runtime_root(toolchain).0 == toolchain.joinpath("native").0, runtime_root(toolchain).0
-    return Ok(None)
-
-
-def test_a_candidate_home_adds_a_generation_beside_the_seeds_without_writing_into_the_seed() -> Result[None, str]:
-    """
-    A release's candidate home reads the seed's native generations and installs its own runtime generation beside
-    them. The seed is immutable, so the candidate owns the directory and links each of the seed's generations into it.
-
-    1. Each generation the seed publishes is read through the candidate's directory.
-    2. A generation the candidate installs there exists in the candidate only.
-    3. A seed that publishes no such tree gives the candidate none.
-    """
-    temporary = io_result(TemporaryDirectory.try_new())?
-    seed = temporary.path().joinpath("seed")
-    make_directory(seed.joinpath("native/a"))?
-    io_result(seed.joinpath("native/a/libsupport.rlib").write_bytes(b"support"))?
-    candidate = temporary.path().joinpath("candidate")
-    make_directory(candidate)?
-    share_seed_generations(seed, candidate, "native")?
-    # 1. The seed's generation, by the candidate's own path.
-    shared = io_result(candidate.joinpath("native/a/libsupport.rlib").read_bytes())?
-    assert shared == b"support"
-    # 2. The candidate's runtime generation never reaches the seed.
-    make_directory(runtime_root(candidate).joinpath("b"))?
-    assert candidate.joinpath("native/b").is_dir()
-    assert not seed.joinpath("native/b").exists(), "the candidate's generation was written into the seed"
-    # 3. Nothing to share is not an error.
-    share_seed_generations(seed, candidate, "absent")?
-    assert not candidate.joinpath("absent").exists()
+def seed_runner_selection(root: Path) -> Result[None, str]:
+    """Exercise the documented check and the real uncached census build against one installed source selection."""
+    paths = release_paths(root.joinpath("out"))
+    home = root.joinpath("home")
+    generation = home.joinpath("toolchains/.generation-seed")
+    runner = paths.source.joinpath(CONTRACT_RUNNER_ENTRY)
+    for name in [
+        "scripts/main.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
+        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/contracts/loaf.toml",
+    ]:
+        file = paths.source.joinpath(name)
+        make_directory(file.parent())?
+        write(file, "# checkout source\n")?
+    make_directory(runner.parent())?
+    write(runner, "# current runner\n")?
+    _ = fixture_git(paths.source, ["init", "--quiet"])?
+    _ = fixture_git(paths.source, ["add", "."])?
+    _ = fixture_git(paths.source, ["commit", "--quiet", "-m", "seed-built programs"])?
+    sha = fixture_git(paths.source, ["rev-parse", "HEAD"])?.strip()
+    make_directory(generation.joinpath("platform"))?
+    write(generation.joinpath("platform/loaf.toml"), "# installed Platform\n")?
+    make_directory(home.joinpath("bin"))?
+    executable = generation.joinpath("bin/incan")
+    make_directory(executable.parent())?
+    # This boundary double refuses the original checkout graph and records the sources each actual route selected.
+    write(executable, "#!/bin/sh\n"
+        + 'action=$1; project=$2\n'
+        + '[ "$action" != check ] || project=${project%/src/main.incn}\n'
+        + 'root=${project%/workspaces/contracts}\n'
+        + 'selected=${INCAN_STDLIB:-$INCAN_HOME/toolchains/.generation-seed/stdlib}\n'
+        + '[ "$selected" = "$INCAN_HOME/toolchains/.generation-seed/stdlib" ] || exit 8\n'
+        + '[ "$(cat "$root/loaves/platform/loaf.toml")" = "# installed Platform" ] || exit 7\n'
+        + 'cat "$project/src/main.incn" "$root/loaves/platform/loaf.toml" > "$INCAN_HOME/$action"\n'
+        + 'if [ "$action" = build ]; then\n'
+        + '  mkdir -p "$project/target/incan/release/bin"\n'
+        + "  printf '%s\\n' '#!/bin/sh' 'echo total: 0 passed, 0 failed, 0 pending' "
+        + '> "$project/target/incan/release/bin/contracts"\n'
+        + '  chmod 755 "$project/target/incan/release/bin/contracts"\nfi\n')?
+    _ = command_text("chmod", ["755", executable.0])?
+    io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-seed/bin/incan")))?
+    location = RelinkLocation(repo=paths.source, home=home, lane=root.joinpath("check"),
+        builder=home.joinpath("bin/incan"), helper_home=home)
+    assert seed_script(location, "check", CONTRACT_RUNNER_ENTRY, [])? == 0
+    mut run = ReleaseRun(
+        root=paths.source, options=parse_release_options([sha, paths.output.0, "--seed-source", sha])?, paths=paths,
+        seed_home=home, seed_oven=home.joinpath("bin/incan"), seed_lsp=Path("unused"), target="",
+        started=Instant.now(), trace=ReleaseTrace.open(paths.output.joinpath("trace"))?,
+    )
+    run.options.reference_cache = root.joinpath("uncached").0
+    log = reference_census(run, paths.output.joinpath("timings.tsv"))?
+    assert read(home.joinpath("check"))? == "# current runner\n# installed Platform\n"
+    assert read(home.joinpath("build"))? == read(home.joinpath("check"))?
+    assert "total: 0 passed, 0 failed, 0 pending" in read(log)?
     return Ok(None)

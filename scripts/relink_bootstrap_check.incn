@@ -1,0 +1,46 @@
+"""Check the relink bootstrap with the new driver before any installation starts."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result
+from native_build import NativeContext, require_native_step, step
+
+const BOOTSTRAP_CHECK_STEP: str = "home-bootstrap-check"
+
+
+pub def check_bootstrap(
+    repo: Path, seed_home: Path, context: NativeContext, driver: Path, sysroot: str,
+) -> Result[None, str]:
+    """
+    1. Start the projection helper with the seed's standard library while `driver`'s provider home still exists.
+    2. Run its source check with the new driver and preserve the ordinary phase log and timing row.
+    3. Report the named phase after success. Parent-owned scratch also disappears when the helper times out.
+    """
+    started = Instant.now()
+    # 1. The parent owns scratch even when the helper is stopped by the phase timeout.
+    temporary = io_result(TemporaryDirectory.try_new_with(".bootstrap-check-", "", Some(context.evidence)))?
+    # Keep the launcher's original build settings: native-provider build flags would force a second launcher build.
+    environment = {
+        "INCAN_HOME": seed_home.0,
+        "SELFBUILD_HOME": seed_home.0,
+        "SELFBUILD_OVEN": context.builder,
+        "OVEN_ENGINE_BINARY": context.builder,
+    }
+    # The launcher must run on the seed's standard library before describing the current program in the private home.
+    mut child = step(
+        context, BOOTSTRAP_CHECK_STEP, context.builder,
+        ["run", repo.joinpath("scripts/relink_start/relink_driver.incn").0, "--profile", "release", "--",
+         f"--{BOOTSTRAP_CHECK_STEP}", driver.0, context.home.0, context.builder, sysroot,
+         context.toolchain_directory().0, temporary.path().0],
+        environment, repo, context.evidence.joinpath(f"{BOOTSTRAP_CHECK_STEP}.log"),
+    )
+    child.remove_environment = [
+        "INCAN_STDLIB", "SELFBUILD_STDLIB", "INCAN_BAKERY", "DEV8_LANE", "SELFBUILD_HELPER_HOME",
+    ]
+    # 2. A refusal retains the script diagnostic and stops before the candidate can be opened.
+    require_native_step(context, child)?
+    # 3. Include the check in the relink's phase report.
+    println(f"{BOOTSTRAP_CHECK_STEP}: passed")
+    println(f"relink timing {BOOTSTRAP_CHECK_STEP}: {started.elapsed().as_secs_f64()}")
+    return Ok(None)

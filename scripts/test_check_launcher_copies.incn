@@ -37,6 +37,14 @@ def test_an_edited_original_is_named_but_imports_may_differ() -> Result[None, st
     append(root, entry.original, "\n\ndef extra() -> None:\n    pass\n")?
     findings = check(root)?
     assert findings == [f"{entry.copy}: the text after its imports differs from {entry.original}"], "\n".join(findings)
+    # A shared seed selector must keep its imports too: equal bodies calling different projections still diverge.
+    selection = [copy for copy in launcher_copies() if copy.same_imports][0]
+    selected = scratch()?
+    source = read(selected.path().joinpath(selection.copy))?
+    redirected = source.replace("from std.toml import TomlError", "from another_module import TomlError")
+    write(selected.path(), selection.copy, redirected)?
+    expected = f"{selection.copy}: its source-selection imports differ from {selection.original}"
+    assert check(selected.path())? == [expected]
     return Ok(None)
 
 

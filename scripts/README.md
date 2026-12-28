@@ -58,7 +58,7 @@ incan run scripts/relink_start/relink_driver.incn --profile release -- --seed-sc
 incan run scripts/relink_start/relink_driver.incn --profile release -- --seed-scripts check scripts/archive_unpack/src/main.incn
 ```
 
-The last two check what the release has the seed build from the checkout with the seed's own standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker.
+The last two check what the release has the seed build from the checkout with the seed's installed Platform and standard Loaves: the reference census's contract runner and the pinned C toolchain's archive unpacker. Both checks and the real seed builds select their sources through the same seed projection. The runner's build output survives a projected source edit.
 
 The repository's check programs take the same route, so they run on a checkout whose Platform differs from the installed one. Start each from the repository root with the check's path and its own arguments; CI's hygiene job starts them this way:
 
@@ -106,6 +106,8 @@ INCAN_DRIVER_INSTALL=oven incan run scripts/relink_start/relink_driver.incn --pr
 ```sh
 incan run scripts/relink_start/relink_driver.incn --profile release -- --check-after
 ```
+
+After building its driver, an installing relink checks the bootstrap's current source projection with that new driver before building replacement tools or starting the candidate installation. The `home-bootstrap-check` phase describes the same bootstrap program and source providers the final build will use, then runs the new driver in check mode in the existing provider home; it installs nothing and removes its temporary projection and unit description. A checker refusal stops the relink with the compiler diagnostic and the phase log. The non-installing `INCAN_DRIVER_INSTALL=oven` route runs this check too; `INCAN_DRIVER_INSTALL=0` remains driver-only.
 
 After a relink commits a new generation, the home builds its own relink bootstrap with that generation and stops its engines, so every clone of the home replays the bootstrap instead of building it. The step writes only under `relink-work/relink-bootstrap`, where its log and row (`home-bootstrap`) are kept, and into the home's Bakery; the relink prints `relink timing home-bootstrap` after its other timings. A home that cannot build its own bootstrap fails the relink with that message. `--home-bootstrap` runs the step alone, for a home built before it existed:
 

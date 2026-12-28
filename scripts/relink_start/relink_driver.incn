@@ -6,6 +6,7 @@ from rust::std::process import Command, exit
 from std.fs import Path
 from bootstrap_io import io_result, make_directory, write_stderr
 from bootstrap_selection import select_bootstrap
+from bootstrap_check import BOOTSTRAP_CHECK_OPTION, check_home_bootstrap
 from check_after import CHECK_AFTER_OPTION, check_after
 from home_bootstrap import HOME_BOOTSTRAP_OPTION, committed_generation, home_bootstrap
 from options import relink_location
@@ -37,6 +38,9 @@ def start(arguments: list[str]) -> Result[i32, str]:
             return Err("--seed-scripts expects check and a release script path")
         return seed_script(location, "check", arguments[2], [])
     make_directory(location.lane)?
+    # The outer relink holds the stock lock; this read-only check must dispatch before acquiring it again.
+    if len(arguments) > 0 and arguments[0] == BOOTSTRAP_CHECK_OPTION:
+        return check_home_bootstrap(location, arguments[1:])
     held = io_result(location.lane.joinpath("stock-relink").lock_exclusive())?
     if len(arguments) > 0 and arguments[0] == HOME_BOOTSTRAP_OPTION:
         if len(arguments) != 1:

@@ -58,6 +58,9 @@ model NativeSourceProof:
     paths: list[str]
     digest: str
     authored_platform: bool = false
+    macro_digest: str = ""
+    macro_paths: list[str] = []
+    combined: bool = false
 
 
 pub def select_seed_source[Rules with SeedSourceRules](
@@ -143,61 +146,131 @@ def source_fingerprint[Rules with SeedSourceRules](
     """Hash each selected source once with the seed proof's existing path and content framing."""
     mut facts: list[str] = []
     for path in paths:
+        if not project.joinpath(path).is_file():
+            return Ok("")
         bytes = io_result(project.joinpath(path).read_bytes())?
         facts.append(f"{bindings.binding_name(path)} {hexlify(sha256.digest(bytes))}")
     return bindings.fingerprint(sorted(facts))
 
 
-def read_source_proof[Rules with SeedSourceRules](directory: Path, bindings: Rules) -> Result[str, str]:
-    """Read the first available source dimension from the seed's installed producer."""
+model NativeProject:
+    """The native source declarations read once from one Loaf manifest during installed-source comparison."""
+
+    project: str
+    crate_name: str
+    source_root: str
+    macro_inputs: list[str]
+
+
+def read_source_dimensions[Rules with SeedSourceRules](
+    directory: Path, bindings: Rules,
+) -> Result[tuple[str, str, bool], str]:
+    """Read the selected producer proof once, retaining its source dimensions and older combined-proof convention."""
     for name in bindings.proof_files():
         proof = directory.joinpath(name)
         if proof.is_file():
-            if let Some(digest) = bindings.recorded(read(proof)?):
-                return Ok(digest)
-    return Ok("")
+            content = read(proof)?
+            if let Some(digest) = bindings.recorded(content):
+                macro_digest = "".join([line[14:] for line in content.split("\n") if line.startswith("macro-sources ")])
+                combined = macro_digest == "" and "\nmacro-authority " in content
+                return Ok((digest, macro_digest, combined))
+    return Ok(("", "", false))
 
 
 pub def native_sources_changed[Rules with SeedSourceRules](repo: Path, toolchain: Path, bindings: Rules) -> Result[bool, str]:
-    """Compare the candidate's actual source bytes against the installed support producers' input proofs."""
-    for proof in installed_proofs(repo, toolchain, installed_manifest(toolchain)?, bindings, false)?:
+    """
+    Compare every installed provider's source dimensions with admission's framing and inventories.
+
+    1. Read each provider's manifest, dependency inventory and selected proof once.
+    2. Hash each reached source once, sharing its fact between dep-info and macro-source dimensions.
+    3. Compare sorted unique facts in each dimension, as source_identity.source_inputs does in admission.
+    """
+    # 1. The seed overlay is only a subset of the native providers admission reaches.
+    manifest = installed_manifest(toolchain)?
+    for proof in installed_proofs(repo, toolchain, manifest, bindings, false, true)?:
         project = repo.joinpath(proof.project)
-        mut facts: list[str] = []
-        for path in proof.paths:
+        # 2. The two dimensions often read the same Rust files; retain only their digests between comparisons.
+        mut facts: Dict[str, str] = {}
+        for path in sorted(list(set(proof.paths + proof.macro_paths))):
             source = project.joinpath(path)
             if not source.is_file():
                 return Ok(true)
-            bytes = io_result(source.read_bytes())?
-            facts.append(f"{bindings.binding_name(path)} {hexlify(sha256.digest(bytes))}")
-        if bindings.fingerprint(sorted(facts))? != proof.digest:
+            digest = hexlify(sha256.digest(io_result(source.read_bytes())?))
+            facts[path] = f"{bindings.binding_name(path)} {digest}"
+        # 3. Older producers combined both inventories; admission deduplicates their logical bindings.
+        mut source_facts = [facts[path] for path in proof.paths]
+        if proof.combined:
+            source_facts.extend([facts[path] for path in proof.macro_paths])
+        if bindings.fingerprint(sorted(list(set(source_facts))))? != proof.digest:
             return Ok(true)
+        if proof.macro_digest != "":
+            if bindings.fingerprint(sorted([facts[path] for path in proof.macro_paths]))? != proof.macro_digest:
+                return Ok(true)
     return Ok(false)
 
 
+def macro_source_paths(repo: Path, project: NativeProject) -> Result[list[str], str]:
+    """Admission's declared inputs and authored Rust sources, deduplicated and sorted; no manifest is reread."""
+    root = repo.joinpath(project.project)
+    library = root.joinpath(project.source_root).joinpath("src/lib.rs")
+    mut sources: list[str] = []
+    if library.is_file():
+        for path in io_result(library.parent().rglob("*.rs"))?:
+            if path.is_file():
+                sources.append(path.0[len(root.0) + 1:])
+    return Ok(sorted(list(set(project.macro_inputs + sources))))
+
+
+def native_projects[Rules with SeedSourceRules](
+    repo: Path, bindings: Rules, all_native: bool,
+) -> Result[list[NativeProject], str]:
+    """Read each selected Loaf manifest once, extending beyond the seed overlay only for live provider admission."""
+    manifests = match all_native:
+        true => io_result(repo.joinpath("loaves").rglob("loaf.toml"))?
+        false => [repo.joinpath(path).joinpath("loaf.toml") for path in bindings.projects()]
+    mut projects: list[NativeProject] = []
+    for path in manifests:
+        relative = path.parent().0[len(repo.0) + 1:]
+        if not path.is_file() and (all_native or relative != "loaves/kernel/incan_lang"):
+            continue
+        manifest = toml_result(TomlValue.parse(read(path)?))?
+        named = toml_result(manifest.get_optional[str]("rust.name"))?
+        if not all_native and named is None:
+            return Err(f"the seed Loaf manifest is missing rust.name: {path.0}")
+        if let Some(name) = named:
+            projects.append(NativeProject(
+                project=relative,
+                crate_name=name,
+                source_root=toml_result(manifest.get_optional[str]("rust.source.root"))?.unwrap_or(""),
+                macro_inputs=toml_result(manifest.get_optional[list[str]]("rust.source.inputs"))?.unwrap_or([]),
+            ))
+    return Ok(projects)
+
+
 def installed_proofs[Rules with SeedSourceRules](
-    repo: Path, toolchain: Path, manifest: Borrowed[JsonValue], bindings: Rules, require_all: bool = true,
+    repo: Path, toolchain: Path, manifest: Borrowed[JsonValue], bindings: Rules,
+    require_all: bool = true, all_native: bool = false,
 ) -> Result[list[NativeSourceProof], str]:
-    """Read the selected artifact and producer proof for each native project the seed source overlays."""
+    """Index installed artifacts once and read one source proof per reached native provider."""
     externs = json_result(manifest.require("externs").and_then((entry) => entry.expect_array()))?
     if len(externs) == 0 and not require_all:
         return Ok([])
+    mut artifacts: Dict[str, list[str]] = {}
+    for entry in externs:
+        name = required_text(entry, "name")?
+        if name not in artifacts:
+            artifacts[name] = []
+        artifacts[name].append(required_text(entry, "path")?)
     mut proofs: list[NativeSourceProof] = []
-    for project in bindings.projects():
-        path = repo.joinpath(project).joinpath("loaf.toml")
-        if not path.is_file() and project != "loaves/kernel/incan_lang":
+    for project in native_projects(repo, bindings, all_native)?:
+        crate_name = project.crate_name
+        selected = artifacts.get(crate_name).unwrap_or([])
+        if len(selected) == 0 and (not require_all or crate_name != "incan_lang"):
             continue
-        text = read(path)?
-        crate_name = manifest_field(text, "rust.name")?
-        mut artifacts: list[Path] = []
-        for entry in externs:
-            if required_text(entry, "name")? == crate_name:
-                artifacts.append(toolchain.joinpath(required_text(entry, "path")?))
-        if len(artifacts) == 0 and (not require_all or crate_name != "incan_lang"):
-            continue
-        if len(artifacts) != 1:
+        if len(selected) != 1:
             return Err(f"expected one installed native producer for {crate_name} in {toolchain.0}")
-        producer = artifacts[0].parent()
-        digest = read_source_proof(producer, bindings)?
+        producer = toolchain.joinpath(selected[0]).parent()
+        digest, macro_digest, combined = read_source_dimensions(producer, bindings)?
         if digest == "":
             return Err(f"the installed native producer for {crate_name} has no recorded source digest")
         paths, _ = bindings.dependency_paths(read(producer.joinpath("library.d"))?)?
@@ -205,8 +278,13 @@ def installed_proofs[Rules with SeedSourceRules](
             components = path.split("/")
             if "" in components or "." in components or ".." in components:
                 return Err(f"the installed native producer for {crate_name} has a nonportable source path: {path}")
-        unique_paths = sorted(list(set(paths)))
-        proofs.append(NativeSourceProof(project=project, crate_name=crate_name, paths=unique_paths, digest=digest))
+        mut macro_paths: list[str] = []
+        if all_native and (combined or macro_digest != ""):
+            macro_paths = macro_source_paths(repo, project)?
+        proofs.append(NativeSourceProof(
+            project=project.project, crate_name=crate_name, paths=sorted(list(set(paths))), digest=digest,
+            macro_digest=macro_digest, macro_paths=macro_paths, combined=combined,
+        ))
     return Ok(proofs)
 
 

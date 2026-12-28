@@ -40,8 +40,9 @@ from pub::incan_platform.toolchain_location import selected_generation
 from check_support import io_result, json_result, write_stderr
 from native_build import NativeContext, publish_support
 from oven_test_program import host_memory, shared_memory
-from registry_checksums import prepare_seed_registry, read_registry_supply
+from relink_registry import declare_tree_registry, registry_publication_context
 from release_registry_supply import complete_registry_supply
+from release_support import installed_toolchain
 from release_helpers import read_json, replace_json
 
 const USAGE: str = (
@@ -132,36 +133,10 @@ def later_stage(arguments: list[str]) -> Result[Path, str]:
     if arguments[0] == "support":
         publish_support(context, helper)?
         return Ok(support)
-    registry = read_registry_supply(context.repo, context.repo)?
-    _ = prepare_seed_registry(support, registry.pins, registry.offers, context.target)?
-    keep_host_units(support.joinpath("registry/closure.json"))?
-    complete_registry_supply(context, helper, context.target, registry)?
+    registry, index, scratch = declare_tree_registry(context, installed_toolchain(context.home)?)?
+    publication = registry_publication_context(context, scratch)
+    complete_registry_supply(publication, helper, context.target, registry, index)?
     return Ok(support)
-
-
-def keep_host_units(closure: Path) -> Result[None, str]:
-    """
-    Keep only the host-domain units of the release's closure in the target's starting closure. The release's
-    target-domain units are compiled for the build host, and the reuse of a compiled unit matches its domain, not its
-    triple, so a target unit left here would be linked into the target's compiles. The host units (compile-time
-    plug-ins and build tools) run on the build host for every target and stay reusable.
-    """
-    mut fields = json_result(read_json(closure)?.expect_object())?
-    mut kept: list[JsonValue] = []
-    mut entries: set[str] = set()
-    for unit in json_result(fields["units"].expect_array())?:
-        if json_result(json_result(unit.require("domain"))?.expect_str())? == "host":
-            kept.append(unit)
-            entries.add(json_result(json_result(unit.require("entry"))?.expect_str())?)
-    fields["units"] = JsonValue.array(kept)
-    if let Some(externs) = fields.get("externs"):
-        named = json_result(externs.expect_object())?
-        mut retained: Dict[str, JsonValue] = {}
-        for entry in named.keys():
-            if entry in entries:
-                retained[entry] = named[entry]
-        fields["externs"] = JsonValue.object(retained)
-    return replace_json(closure, JsonValue.object(fields))
 
 
 def describe(request: SupportRequest) -> Result[Path, str]:

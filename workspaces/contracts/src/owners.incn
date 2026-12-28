@@ -6,8 +6,13 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from pub::incan_platform.resident_processes import OWNER_JOIN, OWNER_SCOPE, remove_resident_scratch, scoped_residents
+from pub::incan_platform.resident_processes import ENGINE_ROLE, process_rows, remove_resident_scratch
+
 from files import io_result
+
+# The owner launch/join protocol is consumed by the runner even when its build seed predates scoped residents.
+pub const OWNER_SCOPE: str = "INCAN_OWNER_SCOPE"
+const OWNER_JOIN: str = "--internal-owner-join"
 
 
 pub def run(arguments: list[str], incan: str) -> Result[i32, str]:
@@ -48,10 +53,31 @@ def finish(incan: str, scope: Path) -> Result[None, str]:
     Join the residents started in the scope before removing its private directories. An older reference Oven
     never starts a scoped resident. Its owning release stage still joins its residents at the stage handoff.
     """
-    if len(scoped_residents(scope.0)?) > 0:
+    if has_owned_residents(scope)?:
         mut command = Command.new(incan)
         command.arg(OWNER_JOIN).env(OWNER_SCOPE, scope.0)
         output = command.output().map_err((error) => str(error))?
         if not output.status.success():
             return Err(RustString.from_utf8_lossy(output.stderr).into_owned().strip())
     return remove_resident_scratch(Path(incan), scope)
+
+
+def has_owned_residents(scope: Path) -> Result[bool, str]:
+    """Read the process census once and stop at the first launch this invocation owns."""
+    for row in process_rows()?:
+        if owned_launch(row.command, scope):
+            return Ok(true)
+    return Ok(false)
+
+
+pub def owned_launch(command: str, scope: Path) -> bool:
+    """Recognize the owner launch protocol using the seed Platform's existing process census."""
+    fields = command.split(f" [incan-owner:{scope.name()}:")
+    if len(fields) != 2:
+        return false
+    member = fields[1].split("] ")
+    if len(member) < 2:
+        return false
+    if member[0] == "":
+        return member[1].startswith(ENGINE_ROLE.strip() + " ")
+    return member[1].startswith("--resident ")
