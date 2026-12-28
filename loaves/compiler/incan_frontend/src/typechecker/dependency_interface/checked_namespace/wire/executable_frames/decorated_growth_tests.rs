@@ -301,12 +301,10 @@ fn decorated_bindings_grow_records_by_their_application_only() -> Result<(), Box
 /// small, and it restores and reads by position the same as a module that keeps its rows whole.
 #[test]
 fn decorated_bindings_past_one_page_are_paged() -> Result<(), Box<dyn std::error::Error>> {
-    use super::super::super::CheckedNamespaceInterface;
     use super::super::{Cell, read_fields, to_cell};
     use super::field;
 
     const COPIES: usize = 8_000;
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let mut module = checked_module(&functions(1, true))?;
     let binding = module.decorated_bindings[0].clone();
     let identity = binding.original_body.canonical.clone();

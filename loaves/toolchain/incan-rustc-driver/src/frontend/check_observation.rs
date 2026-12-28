@@ -12,6 +12,24 @@ use incan_frontend::editor_document::EditorDocument;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeChecker;
 
+/// The source reach selected by Oven for a check. Only a declared program requires a main entry.
+#[derive(Debug)]
+pub(crate) enum CheckSelection {
+    /// A source module, including an undeclared file named `main.incn`.
+    Module(PathBuf),
+    /// A program declared by the project.
+    Program(PathBuf),
+}
+
+impl CheckSelection {
+    /// The authored source whose import reach the check reports.
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Module(path) | Self::Program(path) => path,
+        }
+    }
+}
+
 /// One check command's observation of the build's checking.
 #[derive(Debug, Default)]
 pub(crate) struct CheckObservation {
@@ -21,8 +39,10 @@ pub(crate) struct CheckObservation {
     pub(crate) missing_entry: bool,
     /// The warnings of the attempt that completed checking, already shown as they were produced.
     pub(crate) warnings: Vec<CliDiagnostic>,
-    /// The entry module the check was asked for, as given; `None` checks and reports every module.
-    entry: Option<PathBuf>,
+    /// The selected source reach and its declared entry requirement; `None` reports every module.
+    entry: Option<CheckSelection>,
+    /// The resolved selected program source, shared only across consumers of this attempt.
+    program_source: Option<std::sync::Arc<PathBuf>>,
     /// Once the modules are collected: the entry's module path and the physical files it reaches, itself included.
     reach: Option<(Vec<String>, BTreeSet<PathBuf>)>,
     /// The project root as given and, once resolved, as the file system names it; module paths are physical.
@@ -41,7 +61,7 @@ pub(crate) struct CheckObservation {
 impl CheckObservation {
     /// An observation that reports what `entry` reaches, or every module without one, and with `document` the editor
     /// document of the unit's root module, or of `document_module` when one is named.
-    pub(crate) fn new(entry: Option<PathBuf>, document: bool, document_module: Option<PathBuf>) -> Self {
+    pub(crate) fn new(entry: Option<CheckSelection>, document: bool, document_module: Option<PathBuf>) -> Self {
         Self {
             entry,
             document,
@@ -50,6 +70,21 @@ impl CheckObservation {
                 (module, physical)
             }),
             ..Self::default()
+        }
+    }
+
+    /// Project the selected contract to entry-signature validation. Reuse the physical source already resolved by
+    /// reach collection; a missing program source is an invalid attempt, never an implicit library contract.
+    pub(crate) fn program_entry_check(&self) -> Result<incan_driver::unit::ProgramEntryCheck, String> {
+        use incan_driver::unit::ProgramEntryCheck;
+        match &self.entry {
+            Some(CheckSelection::Module(_)) => Ok(ProgramEntryCheck::SourceModule),
+            Some(CheckSelection::Program(_)) => self
+                .program_source
+                .as_ref()
+                .map(|source| ProgramEntryCheck::Program(std::sync::Arc::clone(source)))
+                .ok_or_else(|| "selected program source was not collected".to_owned()),
+            None => Ok(ProgramEntryCheck::Selected),
         }
     }
 
@@ -125,7 +160,8 @@ impl CheckObservation {
     }
 
     /// Derive the requested entry's reach from the collected modules and their imports, once per attempt. Refuses an
-    /// entry that is not one of the collected modules.
+    /// entry that is not one of the collected modules. Record its main declaration before analysis, since unrelated
+    /// module failures may later be filtered from the report.
     pub(crate) fn reach_from(
         &mut self,
         project_root: &Path,
@@ -135,13 +171,18 @@ impl CheckObservation {
         let Some(entry) = &self.entry else {
             return Ok(());
         };
-        let selected = project_root.join(entry);
+        let selected = project_root.join(entry.path());
         let path = incan_loaf_names::physical(&selected)
             .map_err(|error| format!("cannot resolve entry module {}: {error}", selected.display()))?;
         let index = modules
             .iter()
             .position(|module| crate::frontend::source_keys::same_place(&module.file_path, &path))
-            .ok_or_else(|| format!("entry module {} is not a module of the checked unit", entry.display()))?;
+            .ok_or_else(|| {
+                format!(
+                    "entry module {} is not a module of the checked unit",
+                    entry.path().display()
+                )
+            })?;
         let mut reached = BTreeSet::from([modules[index].file_path.clone()]);
         reached.extend(
             imports
@@ -149,6 +190,11 @@ impl CheckObservation {
                 .iter()
                 .map(|&dependency| modules[dependency].file_path.clone()),
         );
+        self.missing_entry = matches!(entry, CheckSelection::Program(_))
+            && !modules[index].ast.declarations.iter().any(|declaration| {
+            matches!(&declaration.node, incan_frontend::ast::Declaration::Function(function) if function.name == "main")
+        });
+        self.program_source = matches!(entry, CheckSelection::Program(_)).then(|| std::sync::Arc::new(path));
         self.reach = Some((modules[index].path_segments.clone(), reached));
         Ok(())
     }
@@ -211,6 +257,11 @@ impl CheckObservation {
         self.editor_document = Some(incan_driver::check::complete_editor_document(
             document, session, modules, failed,
         ));
+    }
+
+    /// The selected module owns a missing-entry diagnostic; an absent selection cannot require an entry.
+    pub(crate) fn selected_path(&self) -> Option<&Path> {
+        self.entry.as_ref().map(CheckSelection::path)
     }
 
     /// The module path of the requested entry, once its reach is known.

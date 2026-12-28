@@ -82,7 +82,8 @@ pub(super) fn checked_attempt(
 }
 
 /// End a check at its analysis boundary. Receiver and callable-input diagnostics match the ordinary source check;
-/// only the checker pairs cross publication. Executable inputs and namespace retention belong to a later build.
+/// only the checker pairs cross publication. Explicit entry presence was recorded before analysis, including an entry
+/// exported by the admitted library. Executable inputs and namespace retention belong to a later build.
 fn checked_analysis(
     request: &AttemptRequest<'_>,
     records: &incan_frontend::checker_records::GraphBodyRecords,
@@ -95,25 +96,6 @@ fn checked_analysis(
     if let Some(observation) = request.observation {
         let mut observation = observation.borrow_mut();
         observation.warnings = analyzed.analysis.take_warnings();
-        let selected = observation.entry_module();
-        let entry = selected
-            .and_then(|path| {
-                analyzed
-                    .modules
-                    .iter()
-                    .find(|module| module.path_segments.as_slice() == path)
-            })
-            .or_else(|| (request.unit.kind == UnitKind::Program).then(|| &analyzed.modules[analyzed.entry]));
-        if let Some(module) = entry {
-            let own_main = module.ast.declarations.iter().any(|declaration| {
-                matches!(&declaration.node, incan_frontend::ast::Declaration::Function(function) if function.name == "main")
-            });
-            observation.missing_entry = !own_main
-                && library_program_entry(request.unit, analyzed.session.loaves())
-                    .ok()
-                    .flatten()
-                    .is_none();
-        }
     }
     analyzed.observers.publish_checking(records, &analyzed.modules)?;
     analyzed
@@ -193,6 +175,7 @@ fn published_attempt(
         mut analysis,
         entry,
     } = analyzed;
+    let source_package = unit.source_package();
     // Retain launch declarations before Body IR consumes the checked module facts.
     let capabilities = executable_capabilities(unit.kind, &modules, &analysis, &session);
     if let Some(observation) = request.observation {
@@ -206,6 +189,7 @@ fn published_attempt(
         &session,
         request,
         (&mut requested, &checked_local),
+        source_package,
         graph_body_records.publishes_namespace_planning(),
         collects_codegraph,
     )?;
@@ -221,6 +205,7 @@ fn published_attempt(
         &modules,
         &mut program,
         &analysis,
+        source_package,
         &restored,
         graph_body_records,
         &observers.graph_body_output,
@@ -288,7 +273,6 @@ fn completed_attempt(
     published: PublishedParts,
 ) -> Result<CheckedAttempt, CheckFailure> {
     let unit = request.unit;
-    let package_identity = unit.package.as_str();
     let PublishedParts {
         session,
         modules,
@@ -308,6 +292,7 @@ fn completed_attempt(
         signature_documentation,
         checked,
     } = published;
+    let package_identity = unit.source_package();
     let CheckedPublication {
         pending_graph_output,
         native_meanings,
@@ -417,8 +402,9 @@ impl AnalyzedAttempt {
         let manifest =
             self.observers
                 .checked_manifest(&self.modules, self.entry, request.unit, &self.analysis, &self.session)?;
+        let source_package = request.unit.source_package();
         let mut requested =
-            required_loaf_identities(&self.modules, &self.analysis, &request.unit.package).map_err(String::from)?;
+            required_loaf_identities(&self.modules, &self.analysis, source_package).map_err(String::from)?;
         // A program that links its entry from its project library resolves that entry's published frame as it
         // resolves any linked declaration, so lowering can call it.
         requested.extend(
@@ -429,7 +415,7 @@ impl AnalyzedAttempt {
         let checked_local = checked_local_identities(manifest.as_ref());
         let (runtime_callable_bindings, runtime_binding_scopes) =
             runtime_declarations(&self.session, manifest.as_ref())?;
-        let package = request.unit.package.as_str();
+        let package = source_package;
         let inheritance = self
             .analysis
             .receiver_selection(&self.modules, package)
@@ -469,12 +455,7 @@ impl AnalyzedAttempt {
             }
         };
         self.analysis
-            .validate_receiver_inheritance(
-                &inheritance,
-                &self.modules,
-                &resolved.modules,
-                (request.unit.kind == UnitKind::Library).then_some(package),
-            )
+            .validate_receiver_inheritance(&inheritance, &self.modules, &resolved.modules, package)
             .map_err(|failure| request.receipt.diagnostic(failure))?;
         Ok(BodyPreparation::Ready(CheckedBodyInputs {
             manifest,
@@ -557,9 +538,11 @@ fn analyzed_attempt(
         ))
     };
     if let Some(observation) = request.observation {
-        observation
-            .borrow_mut()
-            .reach_from(&unit.project_root, &modules, &imports)?;
+        let mut observation = observation.borrow_mut();
+        observation.reach_from(&unit.project_root, &modules, &imports)?;
+        if observation.missing_entry {
+            observation.missing_entry = library_program_entry(unit, session.loaves()).ok().flatten().is_none();
+        }
     }
     let analyzed = observers.analyze(
         AttemptSources {
@@ -848,6 +831,7 @@ impl ProgramBodies {
         session: &CompilationSession,
         request: &AttemptRequest<'_>,
         (requested, checked_local): (&mut BTreeSet<CanonicalSymbolId>, &BTreeSet<CanonicalSymbolId>),
+        source_package: Option<&str>,
         publishes_planning: bool,
         collects_codegraph: bool,
     ) -> Result<incan_driver::body_ir::CompilationNamespacePlan, CheckFailure> {
@@ -879,7 +863,7 @@ impl ProgramBodies {
             modules,
             analysis,
             session,
-            request.unit.package.as_str(),
+            source_package,
             requested,
             checked_local,
             &plan.rebindings,
@@ -924,7 +908,7 @@ impl ProgramBodies {
         modules: &[incan_frontend::ParsedModule],
         analysis: &CompilationAnalysis,
         session: &CompilationSession,
-        package_identity: &str,
+        package_identity: Option<&str>,
         requested: &mut BTreeSet<CanonicalSymbolId>,
         checked_local: &BTreeSet<CanonicalSymbolId>,
         rebound: &incan_driver::body_ir::NamespaceRebindings,
@@ -1077,11 +1061,13 @@ type SettledCallInputs = (
 );
 
 /// Compare each module's recorded call reads with this attempt's checked bodies.
+/// Settle calls against the exact selected providers, including this project's library when the unit is executable.
 fn settle_call_reads(
     unit: &UnitDescription,
     modules: &[incan_frontend::ParsedModule],
     program: &mut ProgramBodies,
     analysis: &CompilationAnalysis,
+    source_package: Option<&str>,
     restored: &BTreeSet<String>,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     graph_body_output: &graph_body_output::GraphBodyOutput,
@@ -1112,9 +1098,7 @@ fn settle_call_reads(
         .iter()
         .filter_map(|module| analysis.type_info_for_path(&module.file_path))
         .flat_map(incan_frontend::typechecker::TypeCheckInfo::call_overlap_targets)
-        .filter(|target| {
-            matches!(&target.origin, incan_semantics_core::SymbolOrigin::Package { library, .. } if library != &unit.package)
-        })
+        .filter(|target| incan_driver::body_ir::requires_package_artifact(target, source_package))
         .collect();
     let retained = previous
         .iter()
@@ -1211,7 +1195,7 @@ impl AttemptProducts {
         session: &CompilationSession,
         requested: BTreeSet<CanonicalSymbolId>,
         checked_local: &BTreeSet<CanonicalSymbolId>,
-        package_identity: &str,
+        package_identity: Option<&str>,
     ) -> Result<CheckedProgram, String> {
         let _dependency_context =
             tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::complete_checked_dependency_context")
@@ -1243,7 +1227,8 @@ impl AttemptProducts {
                     diagnostics: std::sync::Arc::new(program.diagnostics),
                     layout_admissions: program.layout_admissions,
                     checked_callables: program.checked_callables,
-                    package: package_identity.to_owned(),
+                    package: session.unit().package.clone(),
+                    owns_package: package_identity.is_some(),
                     layout_modules: Vec::new(),
                 },
                 modules: program.bodies,

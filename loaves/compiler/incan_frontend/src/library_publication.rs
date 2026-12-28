@@ -9,6 +9,10 @@ use crate::library_manifest::MadePrivateTypeExport;
 use crate::registry_metadata::CheckedRegistryMetadataModule;
 use crate::typechecker::{CapabilityDeclarationInfo, ProviderOperationDeclarationInfo};
 
+mod namespace_inputs;
+pub(crate) use namespace_inputs::NamespacePublicationInputs;
+pub(crate) use namespace_inputs::{NamespaceEntryBinding, NamespaceEntryInputs};
+
 /// A module's complete contribution to its declaring library, before package-wide projection and settlement.
 ///
 /// This is checked declaration data, never a checker snapshot. Native paths are successful queries against the

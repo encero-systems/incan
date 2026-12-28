@@ -25,6 +25,8 @@ pub enum NamespaceReceiverDemand<'a> {
     ProgramEntry {
         /// Logical module already authenticated by namespace admission.
         module_path: &'a [String],
+        /// Declared source package of this compilation, absent for standalone modules.
+        package: Option<&'a str>,
         /// Exact authored `main` declaration in that module's unchanged source.
         declaration: HirSourceSpan,
     },

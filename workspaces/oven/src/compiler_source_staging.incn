@@ -16,6 +16,7 @@ from compiler_prepared_records import PreparedBodyRecordSource
 from unit import UnitDescription
 from compiler_source_projection import SourceProjection, SourceProjectionRecord
 from compiler_projection_cache import (
+    uses_declaration_position,
     cached_editable_dependency_header_record,
     cached_editable_dependency_signature_record,
     cached_editable_dependency_span_records,
@@ -183,16 +184,6 @@ def contains_position(text: str, position: int) -> bool:
             return true
     return false
 
-
-def uses_declaration_position(dependency: Borrowed[CompiledBodyDependencyRead]) -> bool:
-    """Select declaration references that reach executable IR as physical locators."""
-    kind = dependency.identity.split(":")[0]
-    if kind in ["trait", "member/variant", "member/method", "member/property", "member/field", "static"]:
-        return true
-    # A type annotation alone does not carry the locator a constructor uses.
-    if kind in ["model", "class", "enum", "newtype", "partial"]:
-        return dependency.reference_subject.startswith("expr:")
-    return false
 
 
 pub def stage_source_record(

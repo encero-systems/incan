@@ -35,15 +35,17 @@ pub(super) fn publish(
     internal_models::publish_namespace_interface(&to_atom(interface.wire_value()?))
 }
 
-/// Encode a checked namespace as it is stored, naming each package declaration `checker` reached by its path, with the
-/// Loaf interfaces those paths name. A declaration without a path keeps the namespace positioned, as it was stored
-/// before paths, and is counted by its reason: a move in its library then has the module checked again.
+/// Store the checked namespace with dependency declarations named by their paths and the Loaf interfaces those paths
+/// read. `source_package` keeps its own admitted declarations and spans without querying a dependency. A dependency
+/// declaration without a path leaves the namespace positioned and is counted by its reason; a move in that dependency
+/// then checks the module again.
 pub(super) fn publish_stored(
     interface: &CheckedNamespaceInterface,
     checker: &TypeChecker,
     writer: &incan_frontend::package_paths::PackagePathWriter<'_>,
+    source_package: Option<&str>,
 ) -> Result<(internal_models::NamespacePublication, PackageInterfaces), String> {
-    let (root, libraries) = match interface.stored_wire_value(|identity| writer.path(identity)) {
+    let (root, libraries) = match interface.stored_wire_value(|identity| writer.path(identity), source_package) {
         Ok(stored) => stored,
         Err(CheckedNamespaceError::PackagePath(refusal)) => {
             refused_package_path(interface.module_name(), refusal.reason());
@@ -119,6 +121,19 @@ impl GraphNamespaceInterface for RetainedInterface {
         _: &Arc<LoafIndex>,
     ) -> Result<Option<Arc<incan_frontend::library_publication::ModulePublication>>, String> {
         Ok(self.checked.publication())
+    }
+
+    /// Derive only on library demand, sharing this namespace's one authenticated decode.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &incan_frontend::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<CheckedNamespaceInterface>, String> {
+        self.checked
+            .with_derived_publication(loaves, program, package, registry_path, published_path)
     }
 
     /// Lend the same checked nominal names used by ordinary library documentation validation.
@@ -396,6 +411,19 @@ impl GraphNamespaceInterface for EncodedInterface {
         self.checked_interface(loaves)?.publication(loaves)
     }
 
+    /// Derive only on library demand, sharing this namespace's one authenticated decode.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &incan_frontend::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<CheckedNamespaceInterface>, String> {
+        self.checked_interface(loaves)?
+            .derive_publication(loaves, program, package, registry_path, published_path)
+    }
+
     /// Lend the same checked nominal names used by ordinary library documentation validation.
     fn publication_type_info(
         &self,
@@ -574,6 +602,7 @@ mod tests {
         ))
     }
 
+    /// Parse one namespace fixture through the ordinary frontend.
     fn program(source: &str) -> Result<incan_frontend::ast::Program, String> {
         let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
@@ -714,18 +743,59 @@ mod tests {
         Ok(())
     }
 
+    /// Source declarations that the existing namespace ownership boundary admits, with public model members,
+    /// borrowed parameter results, a public alias and inherited members for an independent library-mode comparison.
+    fn publication_provider() -> Result<incan_frontend::ast::Program, String> {
+        program(
+            r#"
+pub model Order:
+    pub quantity: int
+    pub labels: list[str] = []
+
+    def tags(self, values: Borrowed[list[str]], marker: Owned[int] = 0) -> Borrowed[list[str]] from values:
+        return values
+
+pub def quantity(order: Order) -> int:
+    return order.quantity
+
+pub def labels(values: Borrowed[list[str]], marker: Owned[int] = 0) -> Borrowed[list[str]] from values:
+    return values
+
+pub read_labels = alias labels
+measure = alias quantity
+
+pub class Base:
+    pub amount: int
+
+    def score(self) -> int:
+        return self.amount
+
+pub class Child extends Base:
+    pub label: str
+
+def main() -> None:
+    println("entry")
+"#,
+        )
+    }
+
     /// Downstream uses the restored namespace with an empty provider AST. Only the value the real compiler
     /// published can supply the callable, its model, the field type and the initializer's ownership proof.
     #[test]
     fn checked_namespace_crumb_installs_for_an_ordinary_consumer() -> Result<(), String> {
         let loaves = no_loaves()?;
-        let provider = program(
-            "pub model Order:\n    pub quantity: int\n    pub labels: list[str] = []\n\npub def quantity(order: Order) -> int:\n    return order.quantity\n",
-        )?;
+        let provider = publication_provider()?;
         let path = vec!["domain".to_string()];
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(path.clone()));
         checker
+            .check_program(&provider)
+            .map_err(|errors| format!("{errors:?}"))?;
+        // A fresh library request checks with a package, unlike the program that produced the stored row.
+        let mut library_checker = TypeChecker::new();
+        library_checker.set_current_module_path(Some(path.clone()));
+        library_checker.set_current_package_identity(Some("some-scope/some-tool".into()));
+        library_checker
             .check_program(&provider)
             .map_err(|errors| format!("{errors:?}"))?;
         let original = CheckedNamespaceInterface::from_checked("domain", &path, &provider, &checker)?
@@ -761,6 +831,64 @@ mod tests {
         assert_eq!(restored.to_bytes(&codec)?, bytes);
         assert!(CheckedNamespaceInterface::from_bytes(&bytes[..bytes.len() - 1], &codec).is_err());
         assert!(CheckedNamespaceInterface::from_bytes(br#"{"schema":6,"module_name":"domain"}"#, &codec).is_err());
+        // A program publishes only source facts. A later library request derives its contribution from the
+        // admitted row; completing and reopening that row serves the next request without another projection.
+        assert!(selected.publication(&loaves)?.is_none());
+        let mut derived = restored
+            .derive_publication(
+                &loaves,
+                &provider,
+                "some-scope/some-tool",
+                vec!["domain".into()],
+                &["domain".into()],
+            )?
+            .ok_or("source facts did not yield a contribution")?;
+        let contribution = derived.publication().ok_or("derived contribution was absent")?;
+        assert_eq!(contribution.package, "some-scope/some-tool");
+        assert_eq!(
+            contribution.api,
+            incan_frontend::api_metadata::collect_checked_api_metadata(&provider, &library_checker, path.clone(),)
+        );
+        assert_eq!(
+            contribution.program_entry,
+            incan_frontend::api_metadata::checked_program_entry(
+                &provider,
+                &library_checker,
+                "some-scope/some-tool",
+                path.clone(),
+            )
+        );
+        // Source signatures name the checker that produced the bodies. A different package-mode check can have a
+        // different nominal signature; projection must preserve the admitted producer rather than rename it.
+        let expected = incan_frontend::library_exports::collect_checked_public_exports(&provider, &checker);
+        assert_eq!(contribution.exports.len(), expected.len());
+        for (export, source) in contribution.exports.iter().zip(&expected) {
+            assert_eq!(export.identity.canonical, source.identity.canonical);
+            assert_eq!(export.identity.source_signature, source.identity.source_signature);
+        }
+        assert_eq!(
+            incan_frontend::library_manifest::LibraryManifest::from_checked_exports(
+                "some-scope/some-tool",
+                "0.1.0",
+                &contribution.exports
+            ),
+            incan_frontend::library_manifest::LibraryManifest::from_checked_exports(
+                "some-scope/some-tool",
+                "0.1.0",
+                &expected
+            ),
+        );
+        drop(contribution);
+        derived.complete_publication(Default::default())?;
+        let derived_bytes = derived.to_bytes(&codec)?;
+        let reopened = CheckedNamespaceInterface::from_bytes(&derived_bytes, &codec)?;
+        assert!(reopened.publication().is_some());
+        assert_eq!(reopened.to_bytes(&codec)?, derived_bytes);
+        assert!(
+            reopened
+                .with_derived_publication(&loaves, &provider, "some-scope/some-tool", vec![], &[])?
+                .is_none()
+        );
         let mut consumer = TypeChecker::new();
         consumer.set_current_module_path(Some(vec!["app".into()]));
         consumer.register_dependency_module_path_segments("domain", path);

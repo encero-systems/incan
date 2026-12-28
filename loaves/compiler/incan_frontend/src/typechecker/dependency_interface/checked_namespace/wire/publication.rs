@@ -6,6 +6,8 @@ mod part_0;
 mod part_1;
 #[path = "publication_2.rs"]
 mod part_2;
+#[path = "publication_inputs.rs"]
+mod publication_inputs;
 
 impl<T: Project> Project for std::sync::Arc<[T]> {
     /// A module's immutable export list has one payload shared by publication and its namespace owner.
@@ -57,5 +59,25 @@ impl crate::library_publication::ModulePublication {
         }
         value.validate()?;
         Ok(value)
+    }
+}
+
+impl Project for super::super::NamespacePublicationSource {
+    /// Keep raw declaration facts inside the namespace's ordinary package-path projection and single encoding.
+    fn project(&self) -> Cell {
+        self.value.project()
+    }
+
+    /// Restore the typed fields and bind their shared origin table while the namespace's path resolver is active.
+    fn restore(value: Cell) -> Result<Self, String> {
+        let mut value = crate::library_publication::NamespacePublicationInputs::restore(value)?;
+        let exports = std::sync::Arc::get_mut(&mut value.exports)
+            .ok_or("publication inputs escaped before export origins were bound")?;
+        for export in exports {
+            export.identity.type_origins = std::sync::Arc::clone(&value.export_origins);
+        }
+        Ok(Self {
+            value: std::sync::Arc::new(value),
+        })
     }
 }

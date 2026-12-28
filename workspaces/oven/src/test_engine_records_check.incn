@@ -155,8 +155,9 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
     1. A cold check reads and projects each module once.
     2. Two unchanged checks project and read no module.
     3. Only the edited module is read and projected, once, then an unchanged check does nothing again.
-    4. An edit after a check's capture reaches neither its compiler nor its record.
-    5. A refused check still reports its diagnostic and generates no code.
+    4. A changed import header shares its unchanged supplier's selected records.
+    5. An edit after a check's capture reaches neither its compiler nor its record.
+    6. A refused check still reports its diagnostic and generates no code.
     """
     # 1. The cold check reads and projects both modules once; capture admits the reach collection's read (#4577).
     helper = project.joinpath("helper.incn")
@@ -190,10 +191,24 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
     settled = observed_module_sources(trace)?
     assert settled.projections == edited.projections and settled.reads == edited.reads, "a check after the edit reprojected"
 
-    # 4. The compiler checks the captured bytes from their staged copies (#4578).
+    # 4. Namespace and body readers share the unchanged helper's selected source records.
+    changed_header = checked_census("Hello again").replace("import shout", "import shout as speak")
+    write(source, changed_header.replace("shout(", "speak("))?
+    wait_past_ticks([source])?
+    accepted_check(binary, source, store, project, trace)?
+    header = observed_module_sources(trace)?
+    assert header.projections.get("main.incn", 0) == 3 and header.projections.get("helper.incn", 0) == 1, (
+        f"the header check projected {header.projections}"
+    )
+    assert header.reads.get("main.incn", 0) == edited_reads + 1, f"the header check read {header.reads}"
+    assert header.reads.get("helper.incn", 0) == cold.reads.get("helper.incn", 0), (
+        f"the header check read {header.reads}"
+    )
+
+    # 5. The compiler checks the captured bytes from their staged copies (#4578).
     check_across_an_edit(binary, source, store, project, trace)?
 
-    # 5. A refused census check reports its diagnostic and generates no code.
+    # 6. A refused census check reports its diagnostic and generates no code.
     write(source, refused_census())?
     refused = records_check(binary, source, store, trace)?
     report = RustString.from_utf8(refused.stdout).map_err((error) => str(error))?

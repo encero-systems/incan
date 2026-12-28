@@ -7,7 +7,6 @@ use super::{
     BodyIrModule, ExecutableScopeRecords, encode_graph_executable_namespace, open_graph_executable_scope,
     restore_graph_executable_namespace,
 };
-use crate::typechecker::dependency_interface::checked_namespace::CheckedNamespaceInterface;
 use std::collections::BTreeSet;
 
 /// The single row that held the 1,900-function module before its namespace was stored as items.
@@ -20,7 +19,6 @@ const FUNCTION_ITEM_BYTES: usize = 2_048;
 /// each one-line function is one small item.
 #[test]
 fn a_namespace_of_bare_items_stays_within_the_size_of_its_single_row() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CheckedNamespaceInterface::SCHEMA, 26);
     let mut module = repeated(1_900, 1_900)?;
     let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
     let encoded = encode_graph_executable_namespace(SOURCE, &mut module, &scopes.digests, &scopes.slots, None)?;

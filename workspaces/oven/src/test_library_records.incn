@@ -92,7 +92,7 @@ pub def test_a_test_epoch_prepares_its_projects_library_as_the_one_unit() -> Res
     )?
     # 2. No whole-unit reason stands between the library and its records.
     library = prepared.unit
-    assert library.kind == "library" and library.package == library_key("records-app"), f"{library.kind} {library.package}"
+    assert library.kind == "library" and library.package == "records-app", f"{library.kind} {library.package}"
     assert prepared.whole == "", f"the tested library is compiled whole: {prepared.whole}"
     # 3. The runner describes the module for tests and links its shared library as `compile_tests` does.
     toolchain = load_toolchain()?

@@ -106,7 +106,7 @@ pub def stage_compiled_body_values(
             offered.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             for key in dependency_provider_keys(provider_shapes, origin, dependency)?:
                 local_reads.append(prepared_product_request(key))
-            match dependency_signature_key(projections, project_sources, dependency)?:
+            match dependency_signature_key(projections, project_sources, dependency, source.project_signatures)?:
                 Some(key) =>
                     local_reads.append(prepared_product_request(key))
                     local_reads.append(prepared_product_request(signature_scope_key(key)))

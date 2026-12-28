@@ -565,7 +565,8 @@ fn check_linked_library(source: &str) -> TestResult<BodyIrModule> {
     checker.set_current_module_path(Some(owner.clone()));
     checker.set_current_package_identity(Some("proof".to_owned()));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
-    let requested = incan_driver::body_ir::checked_package_roots(&[(owner.as_slice(), checker.type_info())], "proof");
+    let requested =
+        incan_driver::body_ir::checked_package_roots(&[(owner.as_slice(), checker.type_info())], Some("proof"));
     let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations(
         &loaves,
         &requested,

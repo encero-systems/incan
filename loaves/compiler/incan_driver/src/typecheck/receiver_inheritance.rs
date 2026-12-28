@@ -151,7 +151,7 @@ impl ReceiverSelection {
             usize,
             NamespaceReceiverDemand<'_>,
         ) -> Result<Option<ReceiverDeclaration<'a>>, CliDiagnosticFailure>,
-        package: &str,
+        package: Option<&str>,
     ) -> Result<Self, CliDiagnosticFailure> {
         let mut selection = Self::default();
         for (index, module) in modules.iter().enumerate() {
@@ -175,8 +175,7 @@ impl ReceiverSelection {
             .iter()
             .filter_map(|(_, extension)| {
                 let parent = &extension.edge.parent;
-                matches!(&parent.origin, SymbolOrigin::Package { library, .. } if library != package)
-                    .then(|| parent.clone())
+                crate::body_ir::requires_package_artifact(parent, package).then(|| parent.clone())
             })
             .collect();
         Ok(selection)

@@ -76,8 +76,11 @@ fn complete_field(field: &mut ValueField, shape: &NamespaceShape) -> Result<(), 
             {
                 supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
             }
-            (CALLABLE_HEADER_FUNCTION, value) => {
-                supply_empty(value, CALLABLE_RESULT_DEPENDENCY)?;
+            (CALLABLE_HEADER_FUNCTION, Value::Record(members))
+                if members.iter().any(|member| member.identity == PARAMETERS) =>
+            {
+                // A retained entry's `function` is an enum, rather than a callable header's declaration record.
+                supply_empty(&mut field.value, CALLABLE_RESULT_DEPENDENCY)?;
             }
             (DECORATED_CALLABLE, Value::Some(items)) => {
                 for item in items {

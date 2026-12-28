@@ -18,7 +18,7 @@ from unit import UnitDescription, UnitLoaf, project_root_of
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
-# The suffix that names a project's shared library, as package and dependency key, after the project's package.
+# The suffix that distinguishes a project's shared library linkage and artifact key from its declared package.
 pub const LIBRARY_SUFFIX: str = "_project_library"
 # The generated root of a shared library, its root module `lib`. It imports nothing: a library unit holds every module
 # of its source root, `main` among them.
@@ -134,66 +134,88 @@ pub def program_executable_name(unit: UnitDescription) -> Result[Option[str], st
 
 
 pub def reports_entry(unit: UnitDescription, source: str) -> Result[bool, str]:
-    """
-    Whether a check of `source` through its project's shared library reports what that source's own run reports: a
-    test module, the project's `main.incn`, or a program a script declaration names. Any other module of the library,
-    as an editor opens it, is checked as the library is.
-    """
-    path = Path(source)
-    if is_test_module(path.name()) or path.name() == "main.incn":
-        return Ok(true)
-    root = Path(unit.project_root)
-    if not root.joinpath("loaf.toml").is_file():
+    """Whether the project declares `source` as a program whose check requires its main entry."""
+    if unit.kind not in ["program", "test"]:
         return Ok(false)
-    resolved = match path.resolve():
-        Ok(found) => found
-        Err(_) => return Ok(false)
-    project = intake_result(read_project(root, unit.manifests))?
-    for script in project.intent.scripts.values():
-        if declared_program(root, script) == Some(resolved.0):
-            return Ok(true)
-    return Ok(false)
+    return Ok(declares_source(source, declared_programs(unit)?))
 
 
-pub def checked_in_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
-    """
-    A program unit for a module that no script of its project names, in a project whose scripts share a library: a
-    check of that module, as an editor opens it, describes it as linking that library, which holds it. Every other
-    unit as it was.
-    """
-    if unit.kind != "program" or unit.project_library is not None:
-        return Ok(unit)
+def declared_programs(unit: UnitDescription) -> Result[set[str], str]:
+    """Resolve this project's distinct script targets once, reusing its request's parsed manifest."""
     root = Path(unit.project_root)
-    if not root.joinpath("loaf.toml").is_file():
-        return Ok(unit)
     mut programs: set[str] = set()
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(programs)
     for script in intake_result(read_project(root, unit.manifests))?.intent.scripts.values():
         if let Some(program) = declared_program(root, script):
             programs.add(program)
-    if len(programs) < 2:
-        return Ok(unit)
-    return with_project_library(unit, captured)
+    return Ok(programs)
+
+
+def declares_source(source: str, programs: set[str]) -> bool:
+    """Whether the source's physical target is one of the project's already resolved programs."""
+    if len(programs) == 0:
+        return false
+    match Path(source).resolve():
+        Ok(resolved) => return resolved.0 in programs
+        Err(_) => return false
+
+
+pub def checked_in_library(
+    unit: UnitDescription, captured: Option[list[str]] = None,
+) -> Result[tuple[UnitDescription, bool], str]:
+    """
+    Select a check's project library and declared-entry requirement from one set of resolved script targets.
+
+    1. Resolve the project's programs and remember whether they declare this source.
+    2. Link the shared library for an eligible program unit when at least two distinct programs share it.
+    """
+    # 1. A library root has no program entry; source units share one program-target census.
+    if unit.kind not in ["program", "test"]:
+        return Ok((unit, false))
+    programs = declared_programs(unit)?
+    program = declares_source(unit.source, programs)
+    # 2. Test units retain their own source reach, including a test-shaped source declared as a program.
+    if unit.kind != "program" or unit.project_library is not None or len(programs) < 2:
+        return Ok((unit, program))
+    return Ok((with_project_library(unit, captured)?, program))
 
 
 pub def checked_entry_options(
-    unit: UnitDescription, entry: str, editor_document: bool,
+    unit: UnitDescription, entry: str, editor_document: bool, program: bool,
 ) -> Result[tuple[list[str], list[str]], str]:
     """
-    For a check of `entry` through its project's shared library, the options naming the module the check answers for,
-    and the products they add to the check's identity. A program's, a test's or a script's check reports what that
-    entry reaches (`--entry-module`); an editor view's document is the one of the module it opened
-    (`--document-module`), never the library's generated root.
+    Select the source reach a check reports using the entry contract established before preparation. Library roots
+    check the whole library. Test units keep test-entry validation and a declared script still requires main.
+    An editor document names the opened module when checking through a shared library. Products keep the two
+    entry contracts apart in replay identity.
+
+    1. Name the source below the project using the same directory normalization as unit description.
+    2. Select the opened module's editor document when the check uses a shared library.
+    3. Carry the established program or module contract into compiler options and report identity.
     """
-    if unit.kind != "library" or Path(entry).name() == "lib.incn":
+    # 1. A library root checks the whole library; other sources have a project-relative identity.
+    if unit.kind not in ["library", "program", "test"] or Path(entry).name() == "lib.incn":
         return Ok(([], []))
+    # Match unit description: resolve the owning directory, retaining an authored alias filename.
+    source = Path(entry)
+    named = io_result(source.parent().resolve())?.joinpath(source.name())
+    relative = match place_below(named.0, unit.project_root):
+        Some(path) => path
+        None => return Err(f"checked source {entry} is outside its project {unit.project_root}")
     mut options: list[str] = []
     mut products: list[str] = []
-    if editor_document:
+    # 2. A shared library's generated root is not the document the editor opened.
+    if editor_document and unit.kind == "library":
         options.extend(["--document-module", entry])
-        products.append(f"document-module:{entry}")
-    if reports_entry(unit, entry)?:
+        products.append(f"document-module:{relative}")
+    # 3. This flag is a request fact, not a second script-declaration lookup.
+    if program:
         options.extend(["--entry-module", entry])
-        products.append(f"entry-module:{entry}")
+        products.append(f"entry-module:{relative}")
+    else:
+        options.extend(["--source-module", entry])
+        products.append(f"source-module:{relative}")
     return Ok((options, products))
 
 
@@ -215,7 +237,7 @@ def declared_program(root: Path, script: str) -> Option[str]:
 
 
 pub def library_key(package: str) -> str:
-    """The package name and dependency key of a project's shared library."""
+    """The linkage and artifact key of a project's shared library; never a package identity."""
     return package.replace("-", "_") + LIBRARY_SUFFIX
 
 
@@ -234,13 +256,12 @@ pub def with_testing_features(unit: UnitDescription, features: list[str]) -> Uni
 
 pub def shared_library(unit: UnitDescription, key: str) -> Result[UnitDescription, str]:
     """
-    The shared library carries the requesting unit's own project, package features and Loaves. It has its own package
-    name and checks the project's modules as a program does. Testing features apply only to the test unit.
+    The shared library retains the project's declared package and registry identity, features and Loaves. Its key
+    selects a separate artifact directory; it checks modules as a program does. Testing features stay on the test.
     """
     mut library = unit.clone()
     library.kind = "library"
     library.source = library_root(unit, key)?.0
-    library.package = key
     library.project_library = None
     library.program_checks = true
     library.program_entries = []
@@ -281,8 +302,11 @@ pub def library_output(unit: UnitDescription, key: str, native_name: str) -> Pat
 
 
 pub def library_loaf(unit: UnitDescription, key: str, output: Path) -> UnitLoaf:
-    """The shared library as a project unit reaches it, under its key."""
-    return UnitLoaf(key=key, name=key, dir=output.parent().0, standard=false, source_root=Some(unit.source_root))
+    """Expose the declared producer under its shared-library linkage key without renaming its models."""
+    return UnitLoaf(
+        key=key, name=unit.package, dir=output.parent().0, standard=false,
+        source_root=Some(unit.source_root), registry_id=unit.registry_id,
+    )
 
 
 def library_root(unit: UnitDescription, key: str) -> Result[Path, str]:

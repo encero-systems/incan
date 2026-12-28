@@ -1,6 +1,9 @@
-# behavior: A declared program whose entry module defines no `main` is refused when it runs
+# behavior: Building or running a mainless source refuses, whether the project declares it as a program or not
 # cli-commands:
 #   run src/values.incn
+#   build src/values.incn
+#   run src/module_only.incn
+#   build src/module_only.incn
 # expect-stderr-contains:
 #   selected program has no main entrypoint
 # expect-exit: 1

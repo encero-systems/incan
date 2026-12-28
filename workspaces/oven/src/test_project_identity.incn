@@ -1,0 +1,143 @@
+"""Project tests and programs retain manifest identity and see every selected Incan path-Loaf facade."""
+
+from rust::std::path import Path as NativePath
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_platform.children import named_program
+from std.testing import fixture as test_fixture
+from files import make_directory, write
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+
+const REGISTRY: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+const HELPER: str = "pub def home() -> str:\n    return \"h\"\n"
+const MAIN: str = "from helper import home\n\ndef main() -> None:\n    println(home())\n"
+const TEST: str = "from helper import home\n\ndef test_home() -> None:\n    assert home() == \"h\"\n"
+const MODEL: str = """from std.primitives.reflection import Walk, Reconstruct
+
+pub model Place with Walk, Reconstruct:
+    \"\"\"A project-owned record whose namespace is independent of test linkage.\"\"\"
+    pub name: str
+"""
+const CODEC_TEST: str = """from places import Place
+from std.primitives.crumb import decode, encode, operation_budget
+
+
+def test_round_trip() -> Result[None, str]:
+    original = Place(name="home")
+    encoded = encode(original, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    restored = decode[Place](encoded, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    assert restored.name == original.name
+    return Ok(None)
+"""
+
+
+pub def test_a_scoped_projects_two_modules_run_under_test() -> Result[None, str]:
+    """1. Declare a scoped project. 2. Run its external test against both source modules."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    # 1. Both ordinary modules belong to the declared project.
+    scoped_project(project)?
+    # 2. The external test links their shared library.
+    write(project.joinpath("tests/test_home.incn"), TEST)?
+    return passed(project, ["test", "tests/test_home.incn"], "test_home.incn::test_home PASSED")
+
+
+pub def test_a_scoped_loafs_own_test_module_runs() -> Result[None, str]:
+    """1. Declare a scoped Loaf. 2. Run a test module directly inside its source root."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    # 1. The Loaf has its own declared namespace and facade.
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), scoped_manifest())?
+    write(project.joinpath("src/lib.incn"), "pub from helper import home\n")?
+    write(project.joinpath("src/helper.incn"), HELPER)?
+    # 2. A test inside the Loaf uses the same shared-library rule.
+    write(project.joinpath("src/test_home.incn"), TEST)?
+    return passed(project, ["test", "src/test_home.incn"], "test_home.incn::test_home PASSED")
+
+
+pub def test_a_scoped_project_model_round_trips_inside_a_test() -> Result[None, str]:
+    """1. Declare a model in the project. 2. Encode and reconstruct it from the test that links the project."""
+    scratch = scratch_directory()?
+    project = scratch.path()
+    # 1. The model is authored in the project, rather than in a test-only source.
+    scoped_project(project)?
+    write(project.joinpath("src/places.incn"), MODEL)?
+    # 2. The imported model keeps its namespace when the test links the shared provider.
+    write(project.joinpath("tests/test_codec.incn"), CODEC_TEST)?
+    return passed(project, ["test", "tests/test_codec.incn"], "test_codec.incn::test_round_trip PASSED")
+
+
+pub def test_a_path_loaf_is_available_to_build_test_and_run() -> Result[None, str]:
+    """
+    1. Admit a scoped Loaf by path under two distinct consumer aliases.
+    2. Build and run its consumer, then test the same import from an external test module.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path()
+    scoped_project(project)?
+    # The consumer has a local name; only the Loaf declares a persistent namespace.
+    write(
+        project.joinpath("loaf.toml"),
+        "[project]\nname = \"path-tool\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+        + "\n[dependencies]\nrecords = { loaf = \"some-scope/some-records\", path = \"records\" }\n"
+        + "archive = { loaf = \"some-scope/some-records\", path = \"records\" }\n",
+    )?
+    library = project.joinpath("records")
+    make_directory(library.joinpath("src"))?
+    write(library.joinpath("loaf.toml"), scoped_manifest("some-scope/some-records"))?
+    write(library.joinpath("src/lib.incn"), HELPER)?
+    second = "from pub::archive import home as archived_home\n"
+    program = second + MAIN.replace("from helper", "from pub::records")
+    tested = second + TEST.replace("from helper", "from pub::records")
+    write(project.joinpath("src/main.incn"), program + "    assert archived_home() == home()\n")?
+    write(project.joinpath("tests/test_home.incn"), tested + "    assert archived_home() == home()\n")?
+    # 1. Lock the admitted copy, rather than depending on a workspace source edge.
+    passed(project, ["update"], "admitted the local Loaf some-scope/some-records")?
+    # 2. Every ordinary command sees the same public dependency alias.
+    passed(project, ["build", "src/main.incn"], "")?
+    passed(project, ["run", "src/main.incn"], "h\n")?
+    return passed(project, ["test", "tests/test_home.incn"], "test_home.incn::test_home PASSED")
+
+
+def scoped_manifest(name: str = "some-scope/some-tool") -> str:
+    """Declare the same canonical identity for a project or a library, independent of its linkage key."""
+    return f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\nregistry-id = \"{REGISTRY}\"\n"
+
+
+def scoped_project(project: Path) -> Result[None, str]:
+    """Write a source root with two modules and a separate test directory to force shared-library planning."""
+    make_directory(project.joinpath("src"))?
+    make_directory(project.joinpath("tests"))?
+    write(
+        project.joinpath("loaf.toml"),
+        scoped_manifest() + "\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(project.joinpath("src/main.incn"), MAIN)?
+    write(project.joinpath("src/helper.incn"), HELPER)?
+    return Ok(None)
+
+
+def passed(project: Path, arguments: list[str], expected: str) -> Result[None, str]:
+    """Select the Oven surface and require observable success, with all generated state owned by the fixture."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = named_program(NativePath.new(binary), "oven")
+    completed = command.args(arguments)
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", project.joinpath("bakery").0)
+        .output()
+        .map_err((error) => str(error))?
+    output = completed.stdout.decode().map_err((error) => str(error))?
+    errors = completed.stderr.decode().map_err((error) => str(error))?
+    assert completed.status.success() and expected in output + errors, f"{arguments}: {output}{errors}"
+    return Ok(None)
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Stop every fixture's residents before deleting the project and its private Bakery, including on failure."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

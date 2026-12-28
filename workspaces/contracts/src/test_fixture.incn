@@ -57,6 +57,15 @@ def test_fixture_filenames_require_exact_spelling() -> Result[None, str]:
     project = materialize(cases[0], location.path().joinpath("scratch"))?
     assert read(project.joinpath("loaf.toml"))? == manifest
     assert read(project.joinpath("src/main.incn"))? == program
+    # A check-only main.incn remains a module; an authored project retains its own declarations above.
+    check_source = fixtures.joinpath("check/accepted/module_only.incn")
+    make_directory(check_source.parent())?
+    write(check_source, '"""A mainless source module."""\n')?
+    checked = discover_family(fixtures, "check")?
+    staged = materialize(checked[0], location.path().joinpath("check-scratch"))?
+    assert "[project.scripts]" not in read(staged.joinpath("loaf.toml"))?
+    assert staged.joinpath("src/lib.incn").is_file()
+    assert read(staged.joinpath("src/main.incn"))? == read(check_source)?
     return Ok(None)
 
 

@@ -6,5 +6,6 @@ pub from rust::internal_models_native import (
     NAMESPACE_MODULE_PATH,
     namespace_root,
     namespace_descriptions,
+    namespace_storage_descriptions,
     namespace_field_is_canonical,
 )

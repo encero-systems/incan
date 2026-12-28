@@ -98,6 +98,8 @@ pub class PreparedBodyRecordSource with RecordSource:
     interfaces: list[RecordKey] = []
     # The graph this publication's transaction stages over; a source value it holds byte for byte is not staged.
     pub staged_over: Option[Snapshot] = None
+    # Exact signatures selected from unchanged module censuses, shared by every fresh checker reader.
+    pub project_signatures: Dict[str, RecordKey] = {}
 
     @staticmethod
     pub def open(scope: ReadScope) -> PreparedBodyRecordSource:
@@ -118,9 +120,13 @@ pub class PreparedBodyRecordSource with RecordSource:
 
     pub def add(mut self, key: str, value: bytes) -> None:
         """Replace a pending value's owner; later readers derive its logical projection and digests only once."""
+        self.add_prepared(key, PreparedBodyInput.open(value))
+
+    pub def add_prepared(mut self, key: str, value: PreparedBodyInput) -> None:
+        """Transfer an already prepared input, sharing its physical owner and any logical projection across readers."""
         _ = HashSet.remove(self.imported, key)
         _ = HashMap.remove(self.selected_namespace_digests, key)
-        self.values[key] = PreparedBodyInput.open(value)
+        self.values[key] = value
 
     def release_import(mut self, key: str) -> None:
         """Release one selected supplier this source imported; a value the transaction supplied stays."""

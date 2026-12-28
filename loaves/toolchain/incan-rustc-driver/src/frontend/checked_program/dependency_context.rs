@@ -14,7 +14,10 @@ pub(super) struct RuntimeDependencyContext {
     pub(super) layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
     /// Implementation ranges selected by the same reached dependency closure.
     pub(super) checked_callables: incan_frontend::executable_resolution::PublishedCallableRanges,
+    /// The declared project package, retained for dependency reporting.
     pub(super) package: String,
+    /// Whether this request compiles that package's declarations rather than consuming a provider.
+    pub(super) owns_package: bool,
     /// Declaration-only runtime modules that stabilize lowering layouts without becoming dependency roots.
     pub(super) layout_modules: Vec<BodyIrModule>,
 }
@@ -39,7 +42,7 @@ pub(super) fn complete_dependency_context(
     mut program: CheckedProgram,
     loaves: &LoafIndex,
     requested: BTreeSet<CanonicalSymbolId>,
-    package_identity: &str,
+    package_identity: Option<&str>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
 ) -> Result<CheckedProgram, String> {
     complete_dependency_context_in_place(&mut program, loaves, requested, package_identity, checked_local)?;
@@ -51,14 +54,12 @@ pub(super) fn complete_dependency_context_in_place(
     program: &mut CheckedProgram,
     loaves: &LoafIndex,
     mut requested: BTreeSet<CanonicalSymbolId>,
-    package_identity: &str,
+    package_identity: Option<&str>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
 ) -> Result<(), String> {
     let comparisons = incan_frontend::body_ir::required_comparison_defaults(&program.modules[program.own..])
         .into_iter()
-        .filter(
-            |identity| matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity),
-        )
+        .filter(|identity| incan_driver::body_ir::requires_package_artifact(identity, package_identity))
         .map(|identity| (identity, RootOrigin::ComparisonDefault));
     let adapters = incan_frontend::body_ir::required_primitive_adapters(loaves, &requested)
         .map_err(|error| error.to_string())?
@@ -557,7 +558,10 @@ pub(super) fn prepare_dependency_context(program: &mut CheckedProgram) -> Result
     let loaves = std::sync::Arc::clone(&program.dependencies.loaves);
     let requested = program.dependencies.requested.clone();
     let checked_local = program.dependencies.checked_local.clone();
-    let package = program.dependencies.package.clone();
-    complete_dependency_context_in_place(program, &loaves, requested, &package, &checked_local)?;
+    let package = program
+        .dependencies
+        .owns_package
+        .then(|| program.dependencies.package.clone());
+    complete_dependency_context_in_place(program, &loaves, requested, package.as_deref(), &checked_local)?;
     loaves.validate_demands().map_err(|error| error.to_string())
 }

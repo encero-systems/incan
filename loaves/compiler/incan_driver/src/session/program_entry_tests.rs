@@ -16,10 +16,16 @@ use crate::unit::UnitDescription;
 
 /// The project library `producer`, holding the entry module `app` whose `main` has no `pub`.
 const LIBRARY: &str = "producer";
+/// The project library linkage key selects the artifact, never its package identity.
+const LINKAGE: &str = "producer_project_library";
 
-/// Check the entry module and return its listed program entry.
+/// Check the project declarations, distinguish source ownership from consumer requirements, and retain its entry.
 fn checked_entry() -> Result<incan_frontend::library_manifest::ProgramEntryExport, Box<dyn std::error::Error>> {
-    let source = "def main() -> None:\n    pass\n";
+    let source = concat!(
+        "pub model Place:\n    pub name: str\n\n",
+        "pub def home() -> str:\n    return \"h\"\n\n",
+        "def main() -> None:\n    pass\n",
+    );
     let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = incan_frontend::typechecker::TypeChecker::new();
@@ -28,6 +34,13 @@ fn checked_entry() -> Result<incan_frontend::library_manifest::ProgramEntryExpor
     checker
         .check_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
+    let path = vec!["app".to_owned()];
+    let checked = [(path.as_slice(), checker.type_info())];
+    assert!(crate::body_ir::checked_package_roots(&checked, Some(LIBRARY)).is_empty());
+    let roots = crate::body_ir::checked_package_roots(&checked, None);
+    for name in ["Place", "home", "main"] {
+        assert!(roots.iter().any(|root| root.declaration_name == name), "missing {name}");
+    }
     Ok(
         incan_frontend::api_metadata::checked_program_entry(&program, &checker, LIBRARY, vec!["app".to_owned()])
             .ok_or("no program entry")?,
@@ -82,29 +95,9 @@ fn only_the_librarys_own_program_resolves_its_listed_entry() -> Result<(), Box<d
     let mut module = BodyIrModule::declarations_only(owner);
     module.bodies.push(entry_body(identity.clone()));
     fs::write(dir.join("app.incn"), "def main() -> None:\n    pass\n")?;
-    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
-    let program = |package: &str, project_library: &str| {
-        let unit = internal_models_native::UnitRecord {
-            kind: "program".into(),
-            source: text(&dir.join("app.incn")),
-            project_root: text(dir),
-            source_root: text(dir),
-            package: package.into(),
-            version: "0.1.0".into(),
-            profile: "debug".into(),
-            project_library: Some(project_library.into()),
-            loaves: vec![internal_models_native::UnitLoafRecord {
-                key: LIBRARY.into(),
-                name: LIBRARY.into(),
-                dir: text(dir),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        UnitDescription::from_record(unit, &dir.join(format!("{package}.unit")))
-    };
-    let own = program(LIBRARY, LIBRARY)?;
-    let foreign = program("consumer", "consumer")?;
+    let own = program(dir, LIBRARY, LINKAGE)?;
+    let foreign_bound = program(dir, "consumer", LINKAGE)?;
+    let foreign = program(dir, "consumer", "consumer")?;
     let requested = BTreeSet::from([identity]);
     let resolve = |unit: &UnitDescription| {
         let session = CompilationSession::new(unit)?;
@@ -113,17 +106,6 @@ fn only_the_librarys_own_program_resolves_its_listed_entry() -> Result<(), Box<d
             &requested,
             &BTreeSet::new(),
         ))
-    };
-    let refused = |outcome: Result<_, _>, case: &str| -> Result<(), Box<dyn std::error::Error>> {
-        let Err(error) = outcome else {
-            return Err(format!("{case}: the private `main` was resolved").into());
-        };
-        let error: incan_frontend::executable_resolution::ExecutableResolutionError = error;
-        assert!(
-            error.to_string().contains("publishes no executable representation"),
-            "{case}: {error}"
-        );
-        Ok(())
     };
     for listed in [true, false] {
         let mut manifest = LibraryManifest::new(LIBRARY, "0.1.0");
@@ -150,7 +132,11 @@ fn only_the_librarys_own_program_resolves_its_listed_entry() -> Result<(), Box<d
                 .map(|module| module.module_id.path())
                 .collect::<Vec<_>>();
             assert_eq!(modules, ["pub::producer::app"]);
-            refused(resolve(&foreign)?, "another package's program")?;
+            refused_entry(resolve(&foreign)?, "another package's program")?;
+            refused_entry(
+                resolve(&foreign_bound)?,
+                "another package selecting the same linkage key",
+            )?;
             let rust = super::RustFactsSetup {
                 caches: Vec::new(),
                 local_headers: None,
@@ -192,8 +178,56 @@ fn only_the_librarys_own_program_resolves_its_listed_entry() -> Result<(), Box<d
                 checked.human_message
             );
         } else {
-            refused(resolve(&own)?, "an unlisted entry")?;
+            refused_entry(resolve(&own)?, "an unlisted entry")?;
         }
     }
+    Ok(())
+}
+
+/// Describe one executable with the selected project linkage and its independently declared package.
+fn program(
+    dir: &std::path::Path,
+    package: &str,
+    project_library: &str,
+) -> Result<UnitDescription, Box<dyn std::error::Error>> {
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let unit = internal_models_native::UnitRecord {
+        kind: "program".into(),
+        source: text(&dir.join("app.incn")),
+        project_root: text(dir),
+        source_root: text(dir),
+        package: package.into(),
+        version: "0.1.0".into(),
+        profile: "debug".into(),
+        project_library: Some(project_library.into()),
+        loaves: vec![internal_models_native::UnitLoafRecord {
+            key: LINKAGE.into(),
+            name: LIBRARY.into(),
+            dir: text(dir),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    Ok(UnitDescription::from_record(
+        unit,
+        &dir.join(format!("{package}.unit")),
+    )?)
+}
+
+/// Refuse foreign or unlisted private entries through the ordinary missing-publication result.
+fn refused_entry(
+    outcome: Result<
+        incan_frontend::executable_resolution::ResolvedExecutableModules,
+        incan_frontend::executable_resolution::ExecutableResolutionError,
+    >,
+    case: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Err(error) = outcome else {
+        return Err(format!("{case}: the private `main` was resolved").into());
+    };
+    assert!(
+        error.to_string().contains("publishes no executable representation"),
+        "{case}: {error}"
+    );
     Ok(())
 }

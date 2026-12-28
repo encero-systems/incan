@@ -544,6 +544,19 @@ impl GraphNamespaceInterface for FrameInterface {
         self.open()?.publication(loaves)
     }
 
+    /// Derive through the same authenticated frame and its single retained decode.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &incan_frontend::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<incan_frontend::typechecker::CheckedNamespaceInterface>, String> {
+        self.open()?
+            .derive_publication(loaves, program, package, registry_path, published_path)
+    }
+
     /// Keep library documentation under the selected frame's declaring nominal scope.
     fn publication_type_info(
         &self,
@@ -559,8 +572,44 @@ impl GraphNamespaceInterface for FrameInterface {
 
 #[cfg(test)]
 mod interface_tests {
-    use super::{Arc, FrameRevision, RecordKey, ResidentInterfaces};
+    use super::{Arc, FrameAccess, FrameInterface, FrameRevision, RecordKey, ResidentInterfaces};
+    use incan_frontend::checker_records::GraphNamespaceInterface;
     use incan_frontend::typechecker::TypeChecker;
+    use std::sync::OnceLock;
+
+    /// Wrap an already admitted checked value in the same frame indirection ordinary graph restoration uses.
+    fn admitted_frame(
+        rows: incan_frontend::typechecker::CheckedNamespaceInterface,
+        bakery: &std::path::Path,
+    ) -> FrameInterface {
+        let opened: Arc<dyn GraphNamespaceInterface> = Arc::new(rows);
+        FrameInterface {
+            source: "value.incn".into(),
+            name: "value".into(),
+            path: vec!["value".into()],
+            proof: Arc::default(),
+            resident: None,
+            admitted: OnceLock::new(),
+            opened: OnceLock::from(Ok(opened)),
+            access: FrameAccess::new(&bakery.to_string_lossy(), None),
+            frame: internal_models::NamespaceReference {
+                key: internal_models::RecordKey {
+                    family: String::new(),
+                    identity: "value.incn".into(),
+                    identity_profile: String::new(),
+                    origin: String::new(),
+                    facet: String::new(),
+                    context: String::new(),
+                },
+                segment: String::new(),
+                offset: 0,
+                length: 0,
+                frame_digest: Vec::new(),
+                value_digest: String::new(),
+                inline_value: false,
+            },
+        }
+    }
 
     /// A replaced entry survives the old interface's release, and leaves the index after its last reader drops.
     #[test]
@@ -569,9 +618,26 @@ mod interface_tests {
             .map_err(|errors| format!("{errors:?}"))?;
         let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(vec!["value".into()]));
         checker
             .check_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
+        let checked = incan_frontend::typechecker::CheckedNamespaceInterface::from_checked(
+            "value",
+            &["value".into()],
+            &program,
+            &checker,
+        )?
+        .ok_or("missing source namespace")?;
+        let temporary = tempfile::tempdir().map_err(|why| why.to_string())?;
+        let frame = admitted_frame(checked, temporary.path());
+        let declaring = Arc::new(incan_frontend::loaf_index::LoafIndex::default());
+        assert!(frame.publication(&declaring)?.is_none());
+        assert!(
+            frame
+                .derive_publication(&declaring, &program, "shelf", vec!["value".into()], &["value".into()])?
+                .is_some()
+        );
         let revision = || FrameRevision {
             key: RecordKey {
                 family: String::new(),

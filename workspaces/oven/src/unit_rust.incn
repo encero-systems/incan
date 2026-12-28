@@ -819,9 +819,11 @@ pub def prepare_native(
     toolchain: Toolchain,
     unattended: bool = false,
     provider_body_work: Option[ProviderBodyWork] = None,
+    declared_program: bool = false,
 ) -> Result[UnitDescription, str]:
     """
-    Prepare exact artifacts for one selected unit, preserving its kind and activated root features.
+    Prepare exact artifacts for one selected unit and its activated root features. A source check of a declared
+    program uses program source semantics even when its filename selected the test dependency environment.
 
     1. Prepare the shared local graph, or resolve a standalone unit's declared Rust imports.
     2. Bind the selected artifacts and toolchain inputs to the unit.
@@ -832,6 +834,8 @@ pub def prepare_native(
     """
     # 1. Incan and Rust consumers share one activation graph and one artifact per source provider.
     mut unit = described.clone()
+    if declared_program and unit.kind == "test":
+        unit.kind = "program"
     unit.unattended = unattended or unit.unattended
     if Path(unit.project_root).joinpath("loaf.toml").is_file():
         resolving = begin_work()

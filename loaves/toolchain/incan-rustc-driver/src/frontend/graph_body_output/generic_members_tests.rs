@@ -55,6 +55,18 @@ impl GraphNamespaceInterface for Ambiguous {
         Err(REFUSAL.into())
     }
 
+    /// Refuse demanded projection through the same deliberately unrestoreable test interface.
+    fn derive_publication(
+        &self,
+        _: &Arc<LoafIndex>,
+        _: &incan_frontend::ast::Program,
+        _: &str,
+        _: Vec<String>,
+        _: &[String],
+    ) -> Result<Option<incan_frontend::typechecker::CheckedNamespaceInterface>, String> {
+        Err(REFUSAL.into())
+    }
+
     /// Refuse the declaration tables through the same ambiguous namespace.
     fn publication_type_info(&self, _: &Arc<LoafIndex>) -> Result<Option<Arc<TypeCheckInfo>>, String> {
         Err(REFUSAL.into())
@@ -126,16 +138,23 @@ impl NamespacePlanningSource for EntrySignature {
         let NamespaceReceiverDemand::ProgramEntry {
             module_path,
             declaration,
+            package,
         } = demand
         else {
             return Ok(None);
         };
-        let identity = CanonicalSymbolId::module_declaration(
+        let mut identity = CanonicalSymbolId::module_declaration(
             module_path.to_vec(),
             ENTRYPOINT_NAME,
             SemanticSourceTargetKind::Function,
             declaration,
         );
+        if let Some(package) = package {
+            identity.origin = SymbolOrigin::Package {
+                library: package.to_owned(),
+                module_path: module_path.to_vec(),
+            };
+        }
         let call = CompilerNodeId::declaration_span("main", declaration.start, declaration.end);
         Ok(Some(Arc::new(NamespaceReceiverRow::Body(checked_body(
             &call,

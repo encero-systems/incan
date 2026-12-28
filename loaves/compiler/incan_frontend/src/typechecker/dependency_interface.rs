@@ -38,7 +38,8 @@ pub use checked_namespace::{
     restore_executable_module_value, restore_executable_scope_value, stored_identity, to_atom, to_cell,
 };
 pub(crate) use checked_namespace::{
-    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
+    CheckedCellProjection, NamespaceMemberIdentities, callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
 };
 use serde::Serialize;
 use stable_encoding::stable_encode;

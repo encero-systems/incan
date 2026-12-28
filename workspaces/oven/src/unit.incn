@@ -19,17 +19,17 @@ from features import ActiveGraph, FeatureRequest, resolve_features
 from frozen_inputs import observation as frozen_observation
 from git_store import GitStore
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
-from intake import LocalIntake, LocalProject, ManifestReader, intake, source_root_of
+from intake import LocalIntake, LocalProject, ManifestReader, intake, read_project, source_root_of
 from rust_manifest import RustFacet
 from workspace_inheritance import stands_alone
-from loaf_local_graph import LocalFacet, root_purpose
+from loaf_local_graph import LocalDemand, LocalFacet, root_purpose
 from rust::std::io import Write, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from compiler_rust_witnesses import RustWitnessValues
 from observation import PassReads, SourceReading
 from preparation_evidence import PreparationEvidence
-from rust_activation import ActivationPurpose
+from rust_activation import ActivationPurpose, DependencyDomain
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
 from unadmitted_rust import UnadmittedRust
@@ -604,7 +604,7 @@ def project_unit(
             profile=profile,
             declared_features=sorted([name for name in own.intent.features.keys()]),
             active_features=active.active[own.root],
-            loaves=project_loaves(own, profile, artifact_root, active, projects, reader, selected_standard)?,
+            loaves=project_loaves(own, profile, artifact_root, active, reader, selected_standard)?,
             rust_crates=rust_crates_of(own, active.facets),
             contract_models=own.intent.contract_models,
             c_headers=own.intent.c_headers,
@@ -652,40 +652,78 @@ def project_loaves(
     profile: str,
     artifact_root: str,
     active: ActiveGraph,
-    projects: Dict[str, LocalProject],
     reader: ManifestReader,
     selected_standard: Option[list[StandardPackage]],
 ) -> Result[list[UnitLoaf], str]:
     """
-    List a project's reachable Loaves, preserving direct aliases before transitive package names.
+    Compute the public libraries of build, run and test from their one selected dependency graph.
 
-    1. Find every project reachable from this one through the active edges.
-    2. The direct Incan libraries come first, each under the alias this project names it by.
-    3. The transitive Incan libraries follow, each under its package name.
-    4. The standard packages come last.
+    1. Index the active target facets, including Loaves selected by `loaf` plus `path`.
+    2. Follow each producer once, reusing its binding for direct aliases before transitive package names.
+    3. Bind each standard package through its canonical toolchain route, once.
 
-    The native preparation graph binds Rust-only dependencies to their actual artifacts.
+    A Loaf contributes an Incan library exactly when its selected source root holds `lib.incn`, regardless of its
+    origin or whether it also has a Rust facet. The manifest reader retains each selected project's parsed intent.
     """
-    # 1. A unit links every project reachable through the active edges, however far.
-    reached = reachable_roots(own.root, active)
-    # 2. A direct dependency is named in the unit's source by the alias the project gave it.
+    # 1. Native activation already selected sources from the lock; do not reconstruct an origin-specific list.
+    packages = match selected_standard:
+        Some(known) => known
+        None => standard_packages(reader)?
+    ambient = set([package.name for package in packages])
+    facets = {
+        facet.key(): index for index, facet in enumerate(active.facets) if facet.domain == DependencyDomain.Target
+    }
+    root = LocalDemand(
+        project=own.root, domain=DependencyDomain.Target, features=[], defaults=false,
+        purpose=root_purpose(active.facets, own.root),
+    )
+    root_key = root.key()
+    let selected: Borrowed[LocalFacet] = active.facets[facets[root_key]]
+    # 2. Direct aliases belong to the consumer; transitive libraries retain their producer's name.
     mut loaves: list[UnitLoaf] = []
-    mut direct: set[str] = set()
-    for edge in active.edges:
-        if edge.requester_root != own.root:
+    mut reached = [root_key]
+    mut seen = {root_key}
+    mut direct: Dict[str, Option[int]] = {}
+    for edge in selected.local:
+        if edge.domain != DependencyDomain.Target:
             continue
-        if let Some(loaf) = authored_dependency(projects[edge.dependency_root], edge.alias, artifact_root, profile)?:
-            loaves.append(loaf)
-        direct.add(edge.dependency_root)
-    # 3. A transitive dependency is named by its package, since no alias of this project reaches it.
-    for root in reached[1:]:
-        if root in direct:
-            continue
-        project = projects[root]
-        if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
-            loaves.append(loaf)
-    # 4. Every standard package is available, except the one the unit is.
-    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, selected_standard, loaves)?)
+        key = edge.key()
+        if key in direct:
+            if let Some(position) = direct[key]:
+                # Each alias owns a small binding; the producer and its admission are read only once.
+                mut aliased = loaves[position].clone()
+                aliased.key = edge.alias
+                loaves.append(aliased)
+        else:
+            direct[key] = None
+            project = intake_result(read_project(Path(edge.project), reader))?
+            if project.intent.name not in ambient:
+                if let Some(loaf) = authored_dependency(project, edge.alias, artifact_root, profile)?:
+                    direct[key] = Some(len(loaves))
+                    loaves.append(loaf)
+        if key not in seen:
+            seen.add(key)
+            reached.append(key)
+    mut index = 1
+    while index < len(reached):
+        key = reached[index]
+        let facet: Borrowed[LocalFacet] = active.facets[facets[key]]
+        if key not in direct:
+            project = intake_result(read_project(Path(facet.project), reader))?
+            if project.intent.name not in ambient:
+                if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
+                    loaves.append(loaf)
+        for edge in facet.local:
+            if edge.domain != DependencyDomain.Target:
+                continue
+            child = edge.key()
+            if child not in seen:
+                seen.add(child)
+                reached.append(child)
+        index += 1
+    # 3. A native edge can reach a standard package's source project too. Its public namespace still uses the
+    #    toolchain's canonical binding, not a second facade whose native closure names the same crates elsewhere.
+    return Ok(loaves + standard_loaves(own.intent.name, profile, reader, Some(packages), loaves)?)
 
 
 def authored_dependency(

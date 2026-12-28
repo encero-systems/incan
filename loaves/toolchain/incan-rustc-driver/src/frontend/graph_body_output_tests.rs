@@ -184,7 +184,7 @@ fn attached_output(
         std::sync::Arc::from(incan_frontend::module::exported_symbols(&module.ast)),
         true,
     );
-    output.observe(&module, &checker, Some(&provider), &[], "app");
+    output.observe(&module, &checker, Some(&provider), &[], None);
     if let Some(error) = output.error.take() {
         return Err(error.into());
     }
@@ -512,7 +512,7 @@ fn library_census_preserves_unavailable_owners(root: &std::path::Path) -> Result
     let mut output = GraphBodyOutput::prepare(Some(output_path.clone()), root.to_owned(), true)?;
     // Withhold the checker records while keeping the concrete method that must be accounted for.
     let no_records = incan_frontend::typechecker::TypeChecker::new();
-    output.observe(&module, &no_records, None, &["src/restored.incn".into()], "app");
+    output.observe(&module, &no_records, None, &["src/restored.incn".into()], None);
     let restored = root.join("src/restored.incn");
     let indexes = std::collections::BTreeMap::from([(restored.clone(), 0)]);
     output.include_restored_imports(&restored, &indexes, |_| Vec::new())?;

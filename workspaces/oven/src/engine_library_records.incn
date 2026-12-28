@@ -9,6 +9,7 @@ from engine_program_records import ProgramOutcome
 from engine_program_staging import RecordProgramRequest
 from home import dependency_artifact_dir
 from incan_units import Made
+from project_library import library_key, library_output
 from provider_body_work import ProviderBodyCount, ProviderBodyWork
 from retained_receipt_selection import RetainedCheck
 from unit import UnitDescription
@@ -44,7 +45,9 @@ pub model LinkedLibrary:
 
 
 pub def library_archive(unit: Borrowed[UnitDescription]) -> Path:
-    """Where a library unit's archive is stored: its artifact directory in its project, as every build stores it."""
+    """Keep a shared provider in its linkage-key directory; ordinary Loaves use their declared package directory."""
+    if unit.program_checks:
+        return library_output(unit, library_key(unit.package), crate_name(unit))
     directory = dependency_artifact_dir(unit.project_root, unit.package, unit.profile)
     return directory.joinpath(f"lib{crate_name(unit)}.rlib")
 

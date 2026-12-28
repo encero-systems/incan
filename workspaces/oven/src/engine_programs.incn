@@ -183,14 +183,15 @@ pub def check_program(
     )?
     asked.source_readings = source_readings
     verify_scheduled_origin(asked, scheduled_origin)?
-    asked = checked_in_library(asked, epoch.project_sources(asked.source_root))?
+    selected, program = checked_in_library(asked, epoch.project_sources(asked.source_root))?
+    asked = selected
     if asked.project_library is not None:
         asked = root_library(asked, RootUnit.ProgramLibrary, epoch.project_sources(asked.source_root))?
     # The compiler checks the bytes the capture read, staged as a build stages them, never the authored files (#4578).
     # The staged directory lives until this check returns.
     staged = CompilerSourceCapture.stage_check(toolchain, source_readings)?
     toolchain.captured_source_directory = staged.path
-    mut ready = prepared_for(view, asked, toolchain)?
+    mut ready = prepared_for(view, asked, toolchain, declared_program=program)?
     if ready.trust_stop != "":
         if not is_editor_view(view) or format != "json":
             return Err(ready.trust_stop)
@@ -202,7 +203,9 @@ pub def check_program(
     whole = whole_unit_reason(ready, toolchain, unit_options)?
     if whole != "":
         trace(f"unit {ready.package} {ready.kind}: whole-unit check ({whole})")
-        whole_check = check_prepared(ready, toolchain, format, None, is_editor_view(view))?
+        whole_check = check_prepared(
+            ready, toolchain, format, program, None, is_editor_view(view), entry=Some(root.0),
+        )?
         return Ok(CheckOutcome(code=whole_check.code, console=console))
     # 2. The request's graph also names Rust imports from ambient toolchain libraries.
     keyed, graph = unit_key_and_reach(ready, toolchain)?
@@ -214,7 +217,7 @@ pub def check_program(
     if ready.graph_rust_cache != "":
         key.descriptor = descriptor_digest(ready)?
     options, products = check_report_options(ready, toolchain, format, is_editor_view(view))
-    named, named_products = checked_entry_options(ready, root.0, "--editor-document" in options)?
+    named, named_products = checked_entry_options(ready, root.0, "--editor-document" in options, program)?
     if let Some(code) = replayed_check(ready, toolchain, format, store, key, products + named_products)?:
         return Ok(CheckOutcome(code=code, console=console))
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
@@ -282,12 +285,14 @@ pub def reconcile_staged_graph(
 
 def prepared_for(
     view: str, described: UnitDescription, toolchain: Toolchain, provider_work: Option[ProviderBodyWork] = None,
+    declared_program: bool = false,
 ) -> Result[UnitDescription, str]:
     """
     Prepare a request's unit. An editor's overlay request was never asked for by its user, so it is unattended: it
     stops before compile-time code that no trust entry covers, and the stop names what lacks trust (RFC 117).
+    Declared source checks select program semantics before native fact discovery and keying.
     """
-    return prepare_native(described, toolchain, is_editor_view(view), provider_work)
+    return prepare_native(described, toolchain, is_editor_view(view), provider_work, declared_program)
 
 
 pub def obtain(
@@ -918,7 +923,7 @@ def requested_unit(
     """
     Describe the unit a request asks for: the root's unit with the features, program
     entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library. A test root is
-    described for the Test purpose, as `oven test` describes it.
+    described for the Test purpose and selected as a test unit, as `oven test` describes it.
     """
     options = decode_unit_options(unit_options)?
     # A Clove is compiled the way the caller's environment says, never the engine's own.
@@ -933,7 +938,9 @@ def requested_unit(
     )?
     described.program_entries = options.program_entries
     described = with_c_abi_target(described, options.interop_target)?
-    if root.name() == "lib.incn":
+    if purpose == ActivationPurpose.Test:
+        described.kind = "test"
+    elif root.name() == "lib.incn":
         described.kind = "library"
     return Ok(described)
 

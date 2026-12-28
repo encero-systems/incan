@@ -37,7 +37,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 mod callable_crumb;
 mod callable_products;
 mod check_failure;
-mod check_observation;
+pub(crate) mod check_observation;
 #[cfg(test)]
 pub(crate) mod checked_module_archive;
 pub(crate) mod checked_program;

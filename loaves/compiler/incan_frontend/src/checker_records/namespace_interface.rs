@@ -35,6 +35,17 @@ pub trait GraphNamespaceInterface: std::fmt::Debug + Send + Sync {
     /// Materialize a library contribution only when library publication consumes the admitted namespace.
     fn publication(&self, loaves: &Arc<LoafIndex>) -> Result<Option<Arc<ModulePublication>>, String>;
 
+    /// Derive a contribution from retained admitted declaration facts only when the library consumer needs it.
+    /// Suppliers without the new source facts return absence and retain the established rebuild refusal.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &crate::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<CheckedNamespaceInterface>, String>;
+
     /// Supply only the declaring nominal-name scope needed by library API documentation.
     fn publication_type_info(&self, loaves: &Arc<LoafIndex>) -> Result<Option<Arc<TypeCheckInfo>>, String>;
 
@@ -55,6 +66,18 @@ impl GraphNamespaceInterface for CheckedNamespaceInterface {
     /// Lend the same source-owned contribution as the namespace's typed record.
     fn publication(&self, _: &Arc<LoafIndex>) -> Result<Option<Arc<ModulePublication>>, String> {
         Ok(self.publication())
+    }
+
+    /// Project the library view without entering the checker again.
+    fn derive_publication(
+        &self,
+        loaves: &Arc<LoafIndex>,
+        program: &crate::ast::Program,
+        package: &str,
+        registry_path: Vec<String>,
+        published_path: &[String],
+    ) -> Result<Option<CheckedNamespaceInterface>, String> {
+        self.with_derived_publication(loaves, program, package, registry_path, published_path)
     }
 
     /// Supply the retained nominal names without reconstructing expression-checking facts.

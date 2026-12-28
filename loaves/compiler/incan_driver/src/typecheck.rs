@@ -14,7 +14,7 @@ use crate::diagnostics::{
     render_module_warnings, typecheck_diagnostic_phase, typecheck_warning_diagnostics,
 };
 use crate::modules::{SourceModuleImports, register_module_path_segments};
-use crate::unit::UnitDescription;
+use crate::unit::{ProgramEntryCheck, UnitDescription};
 use incan_frontend::checker_records::{NamespaceLoafInterfaces, RecordAdapterFault};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::module::{ExportedSymbol, exported_symbols};
@@ -122,7 +122,8 @@ pub(crate) enum TypecheckOutput {
 }
 
 /// Typecheck a collected graph in dependency-safe order against the program's Loaves, retaining one result for every
-/// input module. Full and diagnostic checks verify C bindings against `c_abi_plan` (the host when absent).
+/// input module. Full and diagnostic checks verify C bindings against `c_abi_plan` (the host when absent). The
+/// request's entry contract controls process-signature validation without changing module checking or reuse.
 /// A library unit passes its `package`, the identity of every declaration it checks (DD-0007). `visit` sees each
 /// module's checker once it is checked and receives the exact sealed dependency interface on success. Editors also
 /// receive partial facts from checks that report errors.
@@ -133,6 +134,7 @@ pub(crate) fn typecheck_modules(
     modules: &[ParsedModule],
     imports: &SourceModuleImports,
     unit: &UnitDescription,
+    entry_check: ProgramEntryCheck,
     loaves: &Arc<LoafIndex>,
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     package: Option<&str>,
@@ -152,7 +154,7 @@ pub(crate) fn typecheck_modules(
     // A stored value names package declarations by path, resolved against these Loaves, before any namespace is read.
     let package_paths = graph_body_records.bind_loaves(loaves);
     let mut context = CheckContext {
-        program_entries: program_entries::selected_sources(unit),
+        program_entries: program_entries::selected_sources(unit, &entry_check),
         package_paths,
         modules,
         unit,
@@ -202,9 +204,8 @@ pub(crate) fn typecheck_modules(
         let mut refused = Vec::new();
         for (index, outcome) in restore_namespaces(&selected, loaves).map_err(typecheck_failure)? {
             match outcome {
-                // Stored rows name their package only through their declarations; this build's package is the one
-                // their module's check would give them.
-                Ok(Some(installed)) if !installed.declares_only_package(package) => {
+                // Source declarations have the same exact owner in every request that compiles them.
+                Ok(Some(installed)) if !installed.declares_only_package(unit.source_package().or(package)) => {
                     refused.push((
                         index,
                         "the stored namespace declares another package than this build".into(),
@@ -237,8 +238,8 @@ pub(crate) fn typecheck_modules(
             && restored[idx]
         {
             if context.program_entries.contains(module.file_path.as_path()) {
-                let errors =
-                    program_entries::retained_signature_errors(module, &admitted).map_err(typecheck_failure)?;
+                let errors = program_entries::retained_signature_errors(module, &admitted, unit.source_package())
+                    .map_err(typecheck_failure)?;
                 products.diagnostics.extend(
                     errors
                         .into_iter()
@@ -298,7 +299,7 @@ pub(crate) fn typecheck_modules(
             );
         }
     }
-    products.finish(modules, package)
+    products.finish(modules, unit.source_package().or(package))
 }
 
 /// Publish conflicts that can be seen only across the unit's authored declarations.
@@ -476,7 +477,7 @@ impl CheckContext<'_> {
         let mut checker = typechecker::TypeChecker::new();
         checker.set_declared_crate_names(self.declared.clone());
         checker.set_current_module_path(Some(module.path_segments.clone()));
-        checker.set_current_package_identity(self.package.map(str::to_owned));
+        checker.set_current_package_identity(self.package.or_else(|| self.unit.source_package()).map(str::to_owned));
         checker.set_diagnostic_package_name(self.diagnostic_package_name.clone());
         checker.set_record_package_identity(self.unit.record_package_identity());
         checker.set_record_identity_absence(self.unit.record_identity_absence());

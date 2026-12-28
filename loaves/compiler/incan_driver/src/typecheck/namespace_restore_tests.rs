@@ -53,6 +53,18 @@ impl GraphNamespaceInterface for Unrestorable {
         self.refuse()
     }
 
+    /// Refuse demanded projection through the same deliberately unrestoreable test interface.
+    fn derive_publication(
+        &self,
+        _: &Arc<LoafIndex>,
+        _: &incan_frontend::ast::Program,
+        _: &str,
+        _: Vec<String>,
+        _: &[String],
+    ) -> Result<Option<incan_frontend::typechecker::CheckedNamespaceInterface>, String> {
+        self.refuse()
+    }
+
     fn publication_type_info(&self, _: &Arc<LoafIndex>) -> Result<Option<Arc<TypeCheckInfo>>, String> {
         self.refuse()
     }
@@ -204,7 +216,8 @@ fn a_reused_namespace_no_checked_module_reads_is_not_restored_by_checking() -> T
 }
 
 /// An entry restored from an ordinary module's namespace is checked against the selected program's ABI, without
-/// installing that namespace's declaration tables or rechecking its body.
+/// installing that namespace's declaration tables or rechecking its body. A prior source-module request accepts the
+/// same ordinary signature and cannot change the later program request's contract.
 #[test]
 fn a_reused_entry_keeps_the_same_signature_diagnostic() -> TestResult {
     use incan_semantics_core::IncanPrimitiveType::{Int, Str};
@@ -245,6 +258,33 @@ fn a_reused_entry_keeps_the_same_signature_diagnostic() -> TestResult {
         ))));
         let modules = collect_modules_detailed_with_session(unit.source.clone(), &session)
             .map_err(|error| error.render_human())?;
+        let imports = Arc::new(crate::modules::SourceModuleImports::new(
+            &modules,
+            session.own_standard_package(),
+        ));
+        session
+            .analyze_unit_keeping_checks_with_entry_contract(
+                &modules,
+                None,
+                Arc::clone(&imports),
+                false,
+                crate::unit::ProgramEntryCheck::SourceModule,
+                &mut |_, _, _| {},
+            )
+            .map_err(|failed| format!("source module refused a restored ordinary main: {:?}", failed.failure))?;
+        let requested = session.analyze_unit_keeping_checks_with_entry_contract(
+            &modules,
+            None,
+            imports,
+            false,
+            crate::unit::ProgramEntryCheck::Program(Arc::new(unit.source.clone())),
+            &mut |_, _, _| {},
+        );
+        let Err(failure) = requested else {
+            return Err(format!("a requested reused invalid entry was accepted: {source}").into());
+        };
+        assert_eq!(failure.failure.diagnostics.len(), 1);
+        assert!(failure.failure.diagnostics[0].error.message.contains(expected));
         let checked = session.analyze_unit(&modules, None, &mut |_, _| {});
         let Err(failure) = checked else {
             return Err(format!("a reused invalid entry was accepted: {source}").into());
@@ -294,6 +334,7 @@ impl incan_frontend::checker_records::NamespacePlanningSource for EntryRows {
         let NamespaceReceiverDemand::ProgramEntry {
             module_path,
             declaration,
+            ..
         } = demand
         else {
             return Ok(None);
