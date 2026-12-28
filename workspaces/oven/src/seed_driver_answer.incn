@@ -11,6 +11,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from installation_capability import DriverProfiles
 from toolchain_types import InstalledCompiler
+from target_selection import host_program
 
 # The internal command a toolchain answers for a newer one that inherits its driver.
 pub const SEED_DRIVER_COMMAND: str = "--internal-seed-driver-profiles"
@@ -76,7 +77,7 @@ pub def ask_seed_toolchain(seed: Path, directory: Path, compiler: InstalledCompi
     Ask the Oven of the seed's installation `directory`, in its own home `seed`, for the capabilities of the driver
     `compiler` selected. The seed refuses a driver other than the one it admitted.
     """
-    executable = directory.joinpath("bin/incan")
+    executable = directory.joinpath("bin").joinpath(host_program("incan"))
     found = match len(compiler.compiler_facts) > 0:
         true => compiler.compiler_facts[0]
         false => "(missing)"

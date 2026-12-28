@@ -10,7 +10,7 @@ from apple_sdk import selected_sdk
 from codegen import DARWIN_UUID_SALT
 from compiler_plan_frames import canonical_digest
 from compiler_runtime import compiler_executables
-from core_process import CompilerGrant, capture_compiler, set_environment
+from core_process import CompilerGrant, capture_compiler, minimal_search_path, set_environment, temporary_variables
 from files import json_text, make_directory, parse_json, write
 from json_fields import array_value, required_items, required_text, string_value
 from observation import trace
@@ -21,6 +21,7 @@ from macro_compiler_support import link_tool_libraries, macro_host_linker, selec
 from native_jobs import governed_jobs
 from rust_target import decoded
 from toolchain_types import Toolchain
+from target_selection import host_program
 
 
 pub model CarrierAdmission:
@@ -116,12 +117,14 @@ def produce_carrier(toolchain: Toolchain, work: Path, output: Path, request: Jso
     mut command = Command.new(toolchain.driver)
     command.args(["--produce-native-carrier", work.0, output.0]).current_dir(installation.0)
     mut environment = carrier_environment(toolchain.sysroot)?
-    environment["TMPDIR"] = output.joinpath("tmp").0
+    for name in temporary_variables(OS):
+        environment[name] = output.joinpath("tmp").0
     sdk = environment.get("SDKROOT", "")
     if sdk != "":
         reads.append(sdk)
     set_environment(command, environment)
-    programs = sorted(list(set([toolchain.driver, Path(toolchain.sysroot).joinpath("bin/rustc").0] + tools)))
+    rustc = Path(toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc")).0
+    programs = sorted(list(set([toolchain.driver, rustc] + tools)))
     grant = CompilerGrant(
         read=sorted(list(set(reads))), directories=directories, write=[output.0],
         execute=compiler_executables(reads, programs)?,
@@ -146,7 +149,7 @@ def carrier_command(toolchain: Toolchain, arguments: list[str]) -> Result[str, s
 
 def carrier_environment(sysroot: str) -> Result[Dict[str, str], str]:
     """Use the same selected SDK and link inputs for the provider and its parent-side recipe query."""
-    mut environment = {"PATH": "/usr/bin:/bin"}
+    mut environment = {"PATH": minimal_search_path()}
     sdk = native_sdk(sysroot)?
     if sdk != "":
         environment["SDKROOT"] = sdk

@@ -1,6 +1,7 @@
 """Bind publisher-selected Rust arguments and published native inputs to one ordinary local compile."""
 
 from std.fs import Path
+from pub::incan_platform.target_names import TargetNames
 from bakery_views import read_view
 from rust_fact_out import PreparedOut
 from toolchain_types import NativeCrate
@@ -11,6 +12,8 @@ pub model PublisherArchive:
     """A static link alias and the actual complete archive publication selected for it."""
 
     pub alias: str
+    # The target the archive was made for, whose name rule spells its file.
+    pub target: str
     pub path: Path
     pub unit: str
     pub digest: str
@@ -32,7 +35,8 @@ pub def publisher_arguments(arguments: list[str], selected: PublisherRustInputs)
     mut directories: set[str] = set()
     mut names: set[str] = set()
     for archive in selected.archives:
-        if archive.alias in names or archive.path.name() != f"lib{archive.alias}.a":
+        expected = TargetNames(triple=archive.target).static_library(archive.alias)
+        if archive.alias in names or archive.path.name() != expected:
             return Err(f"{archive.path.0}: unexpected or repeated publisher archive alias {archive.alias}")
         names.add(archive.alias)
         unit, digest = publication(archive.path)?

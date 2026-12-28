@@ -15,6 +15,12 @@ const MACHO_COMMAND_BYTES: int = 1024 * 1024
 const ELF_HEADER: int = 64
 const ELF_SECTION: int = 64
 const ELF_PROGBITS: int = 1
+# The COFF machine words of an x86-64 and an Arm64 object, the bytes of one section header, and a section's flag
+# for initialized data. A COFF section name holds at most eight characters, so the compiler shortens the name.
+const COFF_AMD64: int = 34404
+const COFF_ARM64: int = 43620
+const COFF_SECTION: int = 40
+const COFF_INITIALIZED_DATA: int = 64
 const ELF_STRTAB: int = 3
 const MAX_WITNESS_BYTES: int = 64 * 1024 * 1024
 const FRAME_HEADER: int = 16
@@ -44,9 +50,13 @@ pub def bind_caller_positions(
     file = io_result(path.open("r+b"))?
     length = io_result(file.seek(0, 2))?
     header = read(file, 0, ELF_HEADER)?
-    selected = match little_u32(header, 0)? == MACHO_MAGIC:
-        true => macho_locations(file, header, length, object)?
-        false => elf_locations(file, header, length)?
+    mut selected: Option[Extent] = None
+    if little_u32(header, 0)? == MACHO_MAGIC:
+        selected = macho_locations(file, header, length, object)?
+    elif header[:2] == b"MZ" or word16(header, 0)? in [COFF_AMD64, COFF_ARM64]:
+        selected = coff_locations(file, header, length)?
+    else:
+        selected = elf_locations(file, header, length)?
     if let Some(extent) = selected:
         extent.validate(length)?
         witness = read(file, extent.start, extent.size)?
@@ -193,8 +203,47 @@ def elf_locations(file: File, header: bytes, length: int) -> Result[Option[Exten
     return Ok(found)
 
 
+def coff_locations(file: File, header: bytes, length: int) -> Result[Option[Extent], str]:
+    """
+    Select the compiler's initialized-data section of a COFF object or a Windows program by its exact name.
+
+    1. A program opens with `MZ` and names where its `PE` header starts; an object starts with its COFF header.
+    2. The section table follows the COFF header's optional header; each entry is bounded before it is read.
+    3. In a program the section's raw data is padded to the file alignment, so the cells end at its virtual size.
+    """
+    # 1. The COFF header's place: after the PE signature in a program, at the start of an object.
+    mut coff = 0
+    if header[:2] == b"MZ":
+        coff = little_u32(header, 60)? + 4
+        if coff < 4 or coff > length - 20 or read(file, coff - 4, 4)? != b"PE\x00\x00":
+            return Err("caller-location Windows program has no PE header")
+    fields = read(file, coff, 20)?
+    if word16(fields, 0)? not in [COFF_AMD64, COFF_ARM64]:
+        return Err("caller-location publication requires an x86-64 or Arm64 COFF image")
+    # 2. Every section header lies inside the file.
+    table = Extent(start=coff + 20 + word16(fields, 16)?, size=word16(fields, 2)? * COFF_SECTION)
+    table.validate(length)?
+    entries = read(file, table.start, table.size)?
+    mut found: Option[Extent] = None
+    for at in range(0, len(entries), COFF_SECTION):
+        if entries[at:at + 8] != b".incnloc":
+            continue
+        if found is not None or little_u32(entries, at + 36)? & COFF_INITIALIZED_DATA == 0:
+            return Err("caller-location COFF section is repeated or lacks initialized data")
+        # 3. An object's section has no virtual size; a program's ends its cells before the alignment padding.
+        raw = little_u32(entries, at + 16)?
+        mapped = little_u32(entries, at + 8)?
+        if mapped > raw:
+            return Err("caller-location COFF section has fewer file bytes than its cells")
+        size = match mapped == 0:
+            true => raw
+            false => mapped
+        found = Some(Extent(start=little_u32(entries, at + 20)?, size=size))
+    return Ok(found)
+
+
 def word16(data: bytes, offset: int) -> Result[int, str]:
-    """Read an ELF header field without assuming its containing image is fully available."""
+    """Read an ELF or COFF header field without assuming its containing image is fully available."""
     if offset + 2 > len(data):
         return Err("caller-location integer exceeds its section")
     return Ok(int(data[offset]) + 256 * int(data[offset + 1]))

@@ -1,0 +1,27 @@
+"""Two links of the same program or library for a Windows MSVC target give the same bytes."""
+
+from codegen import macro_link_arguments, reproducible_link_options
+
+const MSVC: str = "x86_64-pc-windows-msvc"
+
+
+pub def test_an_msvc_link_is_reproducible_and_names_only_its_debug_file() -> Result[None, str]:
+    """
+    Microsoft's linker stamps a link with its time and writes the debug file's full path into the program. An MSVC
+    target's links take `/Brepro`, which derives the stamp from the content, and `/PDBALTPATH:%_PDB%`, which writes
+    only the debug file's name. No other target takes either.
+    """
+    options = reproducible_link_options(MSVC)
+    assert options == ["link-arg=/Brepro", "link-arg=/PDBALTPATH:%_PDB%"], f"options {options}"
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]:
+        assert reproducible_link_options(triple) == [], f"{triple} took MSVC link options"
+    return Ok(None)
+
+
+pub def test_an_msvc_procedural_macro_is_linked_reproducibly() -> Result[None, str]:
+    """A procedural macro for an MSVC target is a DLL, linked with the same options; a Rust library is not linked."""
+    named = macro_link_arguments("proc-macro", "macros-0123456789abcdef", ["--target", MSVC])
+    assert named == ["-C", "link-arg=/Brepro", "-C", "link-arg=/PDBALTPATH:%_PDB%"], f"named {named}"
+    library = macro_link_arguments("lib", "support-0123456789abcdef", ["--target", MSVC])
+    assert library == [], f"a Rust library was linked with {library}"
+    return Ok(None)

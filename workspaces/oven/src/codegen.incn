@@ -2,10 +2,11 @@
 
 from rust::std::process import id
 from target_link import cross_link, target_code_options
-from target_selection import build_host, cross_target, targets_apple
+from target_selection import build_host, cross_target, selected_target, targets_apple
 from std.fs import Path
 from request_directory import working_directory
 from request_environment import environment_value
+from pub::incan_platform.path_components import plain_spelling
 
 pub const SOURCE_PREFIX: str = "source"
 pub const TOOLCHAIN_PREFIX: str = "toolchain"
@@ -89,6 +90,8 @@ pub def native_executable_arguments(profile: str) -> list[str]:
         if targets_apple():
             arguments.append("-Clink-arg=-Wl,-reproducible")
             arguments.append("-Clink-arg=-Wl,-no_adhoc_codesign")
+    for option in reproducible_link_options(selected_target()):
+        arguments.append(f"-C{option}")
     return arguments
 
 
@@ -100,7 +103,21 @@ pub def rust_executable_arguments(profile: str) -> list[str]:
         if targets_apple():
             arguments.extend(["-C", "link-arg=-Wl,-reproducible"])
             arguments.extend(["-C", "link-arg=-Wl,-no_adhoc_codesign"])
+    for option in reproducible_link_options(selected_target()):
+        arguments.extend(["-C", option])
     return arguments
+
+
+pub def reproducible_link_options(triple: str) -> list[str]:
+    """
+    The codegen options that make two links of the same program or library for `triple` the same bytes, in every
+    profile. Microsoft's linker stamps each link with its time and writes the debug file's full path into the program;
+    `/Brepro` derives the stamp from the content, and `/PDBALTPATH:%_PDB%` writes only the debug file's name. Other
+    targets need none here.
+    """
+    if not triple.endswith("-windows-msvc"):
+        return []
+    return ["link-arg=/Brepro", "link-arg=/PDBALTPATH:%_PDB%"]
 
 
 pub def rust_iteration_enabled(profile: str, setting: str) -> bool:
@@ -181,9 +198,12 @@ pub def remap_arguments(
         match Path(sysroot).resolve():
             Ok(resolved) => mappings.append((resolved.0, str(TOOLCHAIN_PREFIX)))
             Err(_) => pass
+    # rustc matches a rule against a source path as it was handed over, and Oven hands over a path in its plain
+    # spelling whenever that is valid, so a Windows root resolved to its verbatim spelling (`\\?\C:\...`) is given
+    # in that plain spelling too; a rule with the verbatim spelling would match nothing.
     mut arguments: list[str] = []
     for root, logical in mappings:
-        arguments.extend(["--remap-path-prefix", f"{root}={logical}"])
+        arguments.extend(["--remap-path-prefix", f"{plain_spelling(root)}={logical}"])
     return Ok(arguments)
 
 
@@ -194,7 +214,7 @@ pub def macro_link_arguments(kind: str, stem: str, linked: list[str]) -> list[st
     its install name, and the path of every archive it took objects from, the toolchain's standard library inside a
     home, as its debug map. rustc loads a macro by the path it is given and nothing links against one, so the install
     name is never followed and is given as `@rpath/<file name>`; a macro is never debugged from that map, so the
-    linker writes none (`-S`).
+    linker writes none (`-S`). A macro for a Windows MSVC target is a DLL that takes `reproducible_link_options`.
     """
     if kind != "proc-macro":
         return []
@@ -202,6 +222,11 @@ pub def macro_link_arguments(kind: str, stem: str, linked: list[str]) -> list[st
     for index in range(0, len(linked) - 1):
         if linked[index] == "--target":
             triple = linked[index + 1]
+    if triple.endswith("-windows-msvc"):
+        mut arguments: list[str] = []
+        for option in reproducible_link_options(triple):
+            arguments.extend(["-C", option])
+        return arguments
     if "-apple-" not in triple:
         return []
     return ["-C", f"link-arg=-Wl,-install_name,@rpath/{stem}.dylib", "-C", "link-arg=-Wl,-S"]

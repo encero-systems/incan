@@ -619,11 +619,15 @@ def expect_capability_refusal(path: Path, page: Installation, name: str) -> Resu
 
 
 def verify_published_installation(scratch: Path, original: Path) -> Result[None, str]:
-    """Installation verifies each staged payload once; first selection reads only the admission marker and description."""
+    """Admit transported payloads before binding the local runtime, then select the completed installation once."""
     stage = scratch.joinpath("installation-stage")
     write_installation(stage, original, "fixture compiler", "installed producer")?
+    # A packed tree excludes the local sysroot; payload admission must not require its compiler yet.
+    runtime = scratch.joinpath("local-runtime")
+    rename(stage.joinpath("sysroot").0, runtime.0).map_err((error) => str(error))?
     _, admission = prepare_installation(stage)?
     assert len(admission.payloads) == 1 and len(admission.facts) == 2
+    folder_name(runtime.0, stage.joinpath("sysroot").0)?
     target = scratch.joinpath("installation-published")
     rename(stage.0, target.0).map_err((error) => str(error))?
     finish_installation(target, admission)?

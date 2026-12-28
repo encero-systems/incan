@@ -46,6 +46,7 @@ from installation_runtime import installed_runtime, rebind_install_runtime, runt
 from frozen_inputs import clear as clear_documents, select as select_documents
 from error_text import intake_result
 from pub::incan_platform.error_text import store_result
+from target_selection import host_program
 
 # How many times admission reads an installation that first use may still be settling, and the pause between reads.
 const ADMISSION_ATTEMPTS: int = 5
@@ -199,7 +200,7 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
                 page.stamps,
                 page.toolchain.registry_units,
                 page.toolchain.registry_units_identity,
-                Path(page.toolchain.sysroot).joinpath("bin/rustc").0,
+                Path(page.toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc")).0,
                 page.toolchain.rustc_observation,
             )
             return Ok(Some(page))
@@ -347,7 +348,7 @@ def admit_generation(
         page.stamps,
         page.toolchain.registry_units,
         page.toolchain.registry_units_identity,
-        Path(page.toolchain.sysroot).joinpath("bin/rustc").0,
+        Path(page.toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc")).0,
         page.toolchain.rustc_observation,
     )
     return Ok(page)
@@ -443,7 +444,7 @@ def capture(
     if let Some(verified) = runtime:
         documents.append(runtime_document(directory, alias, verified)?)
     installed.installed_runtime = installed_runtime(installed, documents)?
-    rustc = Path(toolchain.sysroot).joinpath("bin").joinpath("rustc").0
+    rustc = Path(toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc")).0
     installed.rust_version = compiler_version(rustc)?
     installed.default_deployment_target = deployment_target(rustc, installed.rust_version, [])?
     installed.default_sdk_identity = default_sdk_identity(toolchain.sysroot)?

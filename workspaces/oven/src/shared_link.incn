@@ -1,7 +1,7 @@
 """Select local debug linkage and bind its loader generations at link time."""
 
 from rust::std::env::consts import OS
-from target_selection import cross_target
+from target_selection import build_host, cross_target, toolchain_linker
 from rust::std::fs import metadata
 from program_files import unix_mode
 from request_environment import get_or
@@ -92,9 +92,11 @@ pub def shared_arguments(
     arguments += ["--installed-home", installed.0]
     for name in sorted([native.name for native in toolchain.externs]):
         arguments += ["--installed-extern", name]
-    # 3. Darwin links through the driver's own linker and the SDK's `ld`, and Windows through the MSVC `link.exe` rustc
-    # finds itself; elsewhere rustc runs `cc`.
-    if OS != "macos" and OS != "windows":
+    # 3. A host whose names give the toolchain's own linker (Windows: its `rust-lld.exe`) links through that file.
+    # Darwin links through the driver's own linker and the SDK's `ld`; elsewhere rustc runs `cc`.
+    if let Some(linker) = toolchain_linker(toolchain.sysroot, build_host())?:
+        arguments += ["--link-tool", linker]
+    elif OS != "macos":
         if let Some(linker) = search_path_program("cc"):
             arguments += ["--link-tool", linker]
     return Ok(arguments)

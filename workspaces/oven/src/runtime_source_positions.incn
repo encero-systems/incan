@@ -20,7 +20,8 @@ from loaf.files import make_directory, read_bytes
 from loaf.linked_source_positions import linked_position_rows
 from loaf.observation import trace
 from loaf.publication import place
-from loaf.target_selection import targets_apple, targets_linux
+from pub::incan_platform.target_names import TargetNames
+from loaf.target_selection import selected_target, targets_apple, targets_linux
 from loaf.unit_freshness import fingerprint
 from loaf.view_directory import clone, replace_view_directory
 from loaf.view_lock import read_view_lock
@@ -122,7 +123,8 @@ pub def view_positioned_image(
         trace(f"{DEBUG_BUNDLE_TRACE} for {destination.0}")
         write_authored_debug_bundle(store, staged, positions, scratch.path(), staged_debug)?
         retire_link_debug_map(staged)?
-    if targets_apple() or targets_linux():
+    # A Windows program carries its cells in a COFF section, which the same binder reads.
+    if targets_apple() or targets_linux() or TargetNames(triple=selected_target()).windows():
         bind_caller_positions(staged, positions)?
     if targets_apple():
         append_image_positions(staged, footer)?

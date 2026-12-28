@@ -3,6 +3,7 @@
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::env import args
 from std.fs import Path
+from pub::incan_platform.target_names import is_any_dynamic_library
 from std.json import JsonValue
 from std.environ import get_or
 from features import FeatureRequest
@@ -285,8 +286,10 @@ def installed_support(
         if declared.crate_name not in artifacts or len(artifacts[declared.crate_name]) != 1:
             return Err(f"native support generation has no unique {declared.crate_name} artifact")
         artifact = Path(artifacts[declared.crate_name][0])
-        expected = f"lib{declared.crate_name}-{artifact_context(facet, declared, "release")?}."
-        if not artifact.name().startswith(expected):
+        expected = f"{declared.crate_name}-{artifact_context(facet, declared, "release")?}."
+        # A Rust archive keeps its `lib` prefix on every target; a Windows dynamic library has none.
+        name = artifact.name()
+        if not name.startswith("lib" + expected) and not (is_any_dynamic_library(name) and name.startswith(expected)):
             return Err(f"native support generation does not match {facet.project}'s selected features")
         if not artifact.is_file():
             return Err(f"native support artifact does not exist: {artifact.0}")

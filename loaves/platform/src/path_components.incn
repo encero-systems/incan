@@ -282,7 +282,7 @@ def without_empty_components(parts: list[str]) -> list[str]:
     return components
 
 
-def plain_spelling(path: str) -> str:
+pub def plain_spelling(path: str) -> str:
     """
     A Windows drive or network path without its verbatim prefix: `\\\\?\\C:\\x` is `C:\\x` and
     `\\\\?\\UNC\\server\\share` is `\\\\server\\share`. Device and volume paths, and a drive with no separator

@@ -64,16 +64,23 @@ def sysroot_library(sysroot: Path, host: str, name: str) -> Result[Path, str]:
     else its archive, else its metadata, whose code a shared library of the toolchain contains.
     """
     directory = sysroot.joinpath("lib/rustlib").joinpath(host).joinpath("lib")
-    prefix = f"lib{name}-"
+    # A Rust archive and metadata keep the `lib` prefix on every target; a Windows dynamic library has none.
+    prefixed = f"lib{name}-"
+    plain = f"{name}-"
     mut found: list[Path] = []
     mut stems: list[str] = []
     for candidate in directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?:
         file = candidate.name()
+        kind = library_kind(file)
+        prefix = match kind == "dynamic" and not file.startswith(prefixed):
+            true => plain
+            false => prefixed
         stem = file.split(".")[0]
-        if file.startswith(prefix) and "-" not in stem[len(prefix):] and library_kind(file) != "":
+        if kind != "" and file.startswith(prefix) and "-" not in stem[len(prefix):]:
             found.append(candidate)
-            if stem not in stems:
-                stems.append(stem)
+            # One library is one hash, whatever prefix its kinds carry.
+            if stem[len(prefix):] not in stems:
+                stems.append(stem[len(prefix):])
     if len(stems) != 1:
         return Err(f"sysroot dependency `{name}` names {len(stems)} libraries of the pinned toolchain in {directory.0}")
     for kind in ["dynamic", "rlib", "rmeta"]:

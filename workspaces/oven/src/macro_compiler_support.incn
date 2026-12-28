@@ -17,7 +17,7 @@ from pub::incan_platform.error_text import io_result
 from rust_macro_files import macro_sdk_receipt
 from rust_macro_inputs import MacroArtifacts, macro_source_reach
 from rust_target import decoded, run_text
-from target_selection import build_host
+from target_selection import build_host, toolchain_linker
 from toolchain import Toolchain
 from unit_freshness import fingerprint
 
@@ -102,7 +102,12 @@ pub def link_tool_libraries(programs: list[str]) -> list[str]:
 
 
 pub def macro_host_linker(sysroot: str) -> Result[tuple[list[str], list[str]], str]:
-    """Select the host linker programs and the exact code generation options that name them."""
+    """
+    Select the host linker programs and the exact code generation options that name them: the toolchain's own linker
+    where the host's names give one (`toolchain_linker`), else the platform's linker driver.
+    """
+    if let Some(linker) = toolchain_linker(sysroot, build_host())?:
+        return Ok(([linker], [f"-Clinker={linker}"]))
     if OS == "macos":
         sdk = sdk_root(sysroot)?
         settings = [("SDKROOT", sdk)]

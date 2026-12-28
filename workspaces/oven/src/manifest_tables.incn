@@ -199,11 +199,7 @@ pub def validate_facets(
         if "bin" in rust_facet:
             validate_binaries(rust_facet["bin"], manifest)?
         if "lib" in rust_facet:
-            library = table(rust_facet["lib"], manifest, ["rust", "lib"])?
-            allowed(library, ["unstable_features"], manifest, ["rust", "lib"])?
-            if "unstable_features" in library:
-                features = {"unstable_features": library["unstable_features"]}
-                read_access(features, BINARY_SEPARATOR, manifest, ["rust", "lib"])?
+            validate_library_declaration(rust_facet["lib"], manifest)?
         if flag(rust_facet, "build-script", false, manifest, ["rust"])? and not issued:
             return Err(
                 refusal(
@@ -227,6 +223,40 @@ pub def validate_facets(
             )
         allowed(vocab, ["entry"], manifest, ["vocab"])?
         required(vocab, "entry", manifest, ["vocab", "entry"])?
+    return Ok(None)
+
+
+def validate_library_declaration(value: TomlValue, manifest: str) -> Result[None, IntakeError]:
+    """
+    Admit the feature table or a declaration of the conventional library, without changing source discovery.
+
+    1. Validate a feature table through the access reader shared with other Rust units.
+    2. Require an array to name only the one conventional src/lib.rs crate, granting no other source or feature.
+    """
+    field = ["rust", "lib"]
+    # 1. Only the table form carries compiler feature declarations.
+    if let Ok(library) = value.as_table():
+        allowed(library, ["unstable_features"], manifest, field)?
+        if "unstable_features" in library:
+            features = {"unstable_features": library["unstable_features"]}
+            read_access(features, BINARY_SEPARATOR, manifest, field)?
+        return Ok(None)
+    # 2. The array identifies the library that source discovery already selects.
+    libraries = value.as_array().map_err(
+        (error) => refusal(manifest, field, IntakeErrorKind.Invalid, error.message()),
+    )?
+    if len(libraries) != 1:
+        return Err(refusal(manifest, field, IntakeErrorKind.Invalid, "rust.lib declares one conventional library"))
+    library = table(libraries[0], manifest, field)?
+    allowed(library, ["path"], manifest, field)?
+    path = required(library, "path", manifest, field + ["path"])?
+    if path != "src/lib.rs":
+        return Err(refusal(
+            manifest,
+            field + ["path"],
+            IntakeErrorKind.Unsupported,
+            "rust.lib declares src/lib.rs; select its root with rust.source.root",
+        ))
     return Ok(None)
 
 

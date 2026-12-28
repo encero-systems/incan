@@ -1,17 +1,15 @@
 //! Cross-target compilation (RFC 163).
 //!
-//! A unit compiled for a target other than this compiler's host loads each procedural macro twice: the host build,
-//! which runs during compilation, and the target build, whose identity the unit records. The unit's metadata then
-//! names the target build, so the target host can compile against the unit with its own procedural macros. Oven
-//! supplies both builds of a directly named procedural macro as two paths of one crate name.
+//! Procedural macros run on the build host under rustc's ordinary loading rules. A cross-built library can be a link
+//! input of a target program, but is not an installed library supply for a compiler on another host. The first target
+//! toolchain rebuilds that supply natively, so it records the macros of its own host without experimental dual loading.
 
 use std::path::PathBuf;
 
-/// Load procedural macros for both the host and the target when a session compiles for another target.
+/// Keep cross sessions on the ordinary host procedural-macro route, including when a forwarded option requests dual
+/// loading.
 pub(crate) fn configure(config: &mut rustc_interface::interface::Config) {
-    if config.opts.target_triple.tuple() != rustc_session::config::host_tuple() {
-        config.opts.unstable_opts.dual_proc_macros = true;
-    }
+    config.opts.unstable_opts.dual_proc_macros = false;
 }
 
 /// Whether forwarded compiler arguments select a target other than this compiler's host.

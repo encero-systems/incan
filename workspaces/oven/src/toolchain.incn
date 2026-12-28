@@ -44,7 +44,7 @@ from pub::internal_models.unit_document import unit_schema
 from files import read_json
 from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
 pub from home_paths import located
-from target_selection import cross_target
+from target_selection import cross_target, host_program
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
 from native_closure_input import NativeClosureInput
@@ -117,7 +117,7 @@ pub def finish_installation(directory: Path, admission: InstallationAdmission) -
 
 pub def rust_compiler(toolchain: Toolchain) -> str:
     """Select the installed toolchain's Rust compiler for every Rust facet operation."""
-    return Path(toolchain.sysroot).joinpath("bin").joinpath("rustc").0
+    return Path(toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc")).0
 
 
 pub def load_toolchain() -> Result[Toolchain, str]:
@@ -327,11 +327,16 @@ def retire_legacy_admission(directory: Path) -> Result[None, str]:
 
 
 pub def admit_compiler_facts(toolchain: Toolchain) -> Result[None, str]:
-    """Admit compiler, Rust fact caches and SDK settings before any unit asks for their content identities."""
+    """
+    Admit compiler, Rust fact caches and SDK settings before any unit asks for their content identities.
+
+    Transported-payload admission precedes binding the machine-local sysroot. Admit its compiler when present;
+    installation binds and verifies the runtime before completing admission or publishing the generation.
+    """
     clock = begin()
     for path in [toolchain.driver] + rust_fact_files(toolchain.rust_abi):
         admit_fact(Path(path))?
-    compiler = Path(toolchain.sysroot).joinpath("bin/rustc")
+    compiler = Path(rust_compiler(toolchain))
     if compiler.is_file():
         admit_fact(compiler)?
     mut sdk = selected_sdk(toolchain.sysroot)?
