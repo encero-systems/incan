@@ -16,6 +16,9 @@ def test_a_grant_for_a_key_admits_the_names_the_host_finds_it_under() -> None:
     assert admitted_key(OsString.from("PATH"), granted)
     assert admitted_key(OsString.from("Path"), granted) == windows()
     assert not admitted_key(OsString.from("PATHS"), granted)
+    for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"]:
+        assert not admitted_key(OsString.from(key), None), f"an unscoped grant admitted {key}"
+        assert admitted_key(OsString.from(key), Some([key])), f"the explicit key {key} was withheld"
 
 
 def test_an_inherited_spelling_of_a_private_directory_variable_is_replaced() -> None:
