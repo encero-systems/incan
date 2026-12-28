@@ -2,7 +2,9 @@
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from std.fs import Path
-from unit_freshness import archive_receipt_current
+from unit_library_reuse import registered_library, reused_library
+pub from unit_library_reuse import keyed_library_is_sealed
+from native_body_reads import body_base, certify_body_reads
 from home import loaf_build_dir
 from rust::std::rc import Rc
 from rust::std::mem import drop
@@ -23,7 +25,6 @@ from bakery import (
     claim,
     prepare_seal,
     fact_bytes,
-    fact_file,
     fact_member,
     find,
     library_fact,
@@ -86,14 +87,15 @@ from compiler_rust_records import bind_provider_rust_records, bind_request_rust_
 from provider_call_shapes import (
     LIBRARY_CALL_SHAPES_PROFILE,
     PROVIDER_CALL_SHAPES,
-    provider_call_shapes_member,
     stage_provider_call_shapes,
 )
 from scratch import scratch_directory
-from loaf.unit_freshness import Key, fingerprint, open_caller_key, published_artifact_files, unit_key
+from loaf.unit_freshness import (
+    NATIVE_BODY_INPUT, Key, fingerprint, open_caller_key, published_artifact_files, unit_key,
+)
 from unit_publication import record_payload
 from compiler_facts import admit_fact, rust_fact_files
-from compiler_refusals import ordinary_compilation, replay_checked_warnings, retain_checked_warnings, warning_identity
+from compiler_refusals import ordinary_compilation, retain_checked_warnings, warning_identity
 from frozen_inputs import observation as frozen_observation
 from vocabulary import prepare_vocabulary, published_workers, selected_vocabulary_entry, stage_vocabulary
 from compile_time_trust import MissingTrust, combine as combine_trust, decide, decide_registry
@@ -389,14 +391,16 @@ def keyed_library_result(
         return compile_unbaked(library, toolchain, output, key, provider_counts)
     store = bakery()?
     identity, warnings, retained = library_identities(key)?
-    registration = Registration.start(store, library.project_root, registration_label(library)?, retained)?
-    completed = select_library(store, identity, library, toolchain, output, key, provider_counts, warnings)?
+    mut registration = Registration.start(store, library.project_root, registration_label(library)?, retained)?
+    completed = select_library(
+        store, identity, library, toolchain, output, key, provider_counts, warnings, registration,
+    )?
     # Drop this request's input holds and producer claim before waiting on the output view.
     drop(library)
     if let Some(fact) = completed.library_fact:
         if project_view:
             view_library(store, fact, directory)?
-        registration.commit(retained)?
+        registration.commit([fact.identity] + retained[1:])?
     return Ok(completed)
 
 
@@ -422,11 +426,13 @@ def select_library(
     store: Path,
     identity: str,
     library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, provider_counts: Option[bool],
-    warnings: str,
+    warnings: str, mut registration: BorrowedMut[Registration],
 ) -> Result[PreparedUnitCompletion, str]:
     """Find or seal a complete fact. The producer claim ends before the caller publishes a view."""
     documents = SignatureDocSelection()
-    if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, "")?:
+    if let Some(reused) = registered_library(
+        store, identity, library, toolchain, warnings, documents, key, registration,
+    )?:
         return Ok(reused)
     directory = output.parent()
     prior = previous_native_library(store, directory, library, toolchain)?
@@ -434,39 +440,6 @@ def select_library(
     if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE)?:
         return Ok(reused)
     return bake_library(store, identity, library, toolchain, output, key, provider_counts, warnings, prior)
-
-
-def reused_library(
-    store: Path, identity: str, library: UnitDescription, toolchain: Toolchain, warnings: str,
-    documents: SignatureDocSelection, note: str,
-) -> Result[Option[PreparedUnitCompletion], str]:
-    """Deliver the library's current sealed Fact, with its warnings."""
-    if let Some(fact) = current_library_fact(store, identity, library, documents)?:
-        trace(f"unit {library.package} library: reused{note}")
-        return Ok(Some(retained_library(library, toolchain, store, fact, warnings)?))
-    return Ok(None)
-
-
-def current_library_fact(
-    store: Path, identity: str, library: UnitDescription, documents: SignatureDocSelection,
-) -> Result[Option[Fact], str]:
-    """The sealed Fact of `identity`, when its signature documentation is the library's current one."""
-    if let Some(fact) = find(store, identity)?:
-        receipt = match fact_file(store, fact, artifact_stem(library.package) + ".incnfacts"):
-            Some(path) => path
-            None => return Ok(None)
-        if not archive_receipt_current(receipt)?:
-            return Ok(None)
-        if documents.matches_fact(library, store, fact)?:
-            return Ok(Some(fact))
-    return Ok(None)
-
-
-pub def keyed_library_is_sealed(store: Path, library: UnitDescription, key: Key) -> Result[bool, str]:
-    """Whether `store` holds the sealed Fact of a prepared library's `key`, with its current documentation."""
-    if key.refusal != "":
-        return Ok(false)
-    return Ok(current_library_fact(store, unit_identity(key), library, SignatureDocSelection())? is not None)
 
 
 pub model LibraryRecords:
@@ -494,6 +467,18 @@ pub model RecordedLibrary:
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
     pub ranked_rust_witnesses: str = ""
 
+    @staticmethod
+    pub def reused(
+        completion: PreparedUnitCompletion, warnings: str, registration: Registration,
+    ) -> Result[RecordedLibrary, str]:
+        """Retain the selected Fact's actual identity when body validation reused an older envelope."""
+        identity = match completion.library_fact:
+            Some(fact) => fact.identity
+            None => return Err("a reused library has no sealed Fact")
+        return Ok(RecordedLibrary(
+            completion=completion, identity=identity, warnings=warnings, registration=Rc.new(registration),
+        ))
+
 
 pub def obtain_recorded_library(
     store: Path, library: UnitDescription, toolchain: Toolchain, output: Path, key: Key, records: LibraryRecords,
@@ -516,12 +501,12 @@ pub def obtain_recorded_library(
     """
     # 1. The identity and its warning receipt are leased for the project before any reuse.
     identity, warnings, retained = library_identities(key)?
-    registration = Rc.new(Registration.start(store, library.project_root, registration_label(library)?, retained)?)
+    mut registration = Registration.start(store, library.project_root, registration_label(library)?, retained)?
     if not recompile:
-        if let Some(reused) = reused_library(store, identity, library, toolchain, warnings, documents, "")?:
-            return Ok(RecordedLibrary(
-                completion=reused, identity=identity, warnings=warnings, registration=registration,
-            ))
+        if let Some(reused) = registered_library(
+            store, identity, library, toolchain, warnings, documents, key, registration,
+        )?:
+            return RecordedLibrary.reused(reused, warnings, registration)
     # 2. One bake of the identity at a time; a Fact another command sealed meanwhile is reused.
     prior = previous_native_library(store, output.parent(), library, toolchain)?
     sealed_before = recompile and find(store, identity)? is not None
@@ -530,18 +515,17 @@ pub def obtain_recorded_library(
         if let Some(reused) = reused_library(
             store, identity, library, toolchain, warnings, documents, BUILT_MEANWHILE,
         )?:
-            return Ok(RecordedLibrary(
-                completion=reused, identity=identity, warnings=warnings, registration=registration,
-            ))
+            return RecordedLibrary.reused(reused, warnings, registration)
     elif not sealed_before and find(store, identity)? is not None:
         trace(f"unit {library.package} library: {SEALED_MEANWHILE}")
         return Ok(RecordedLibrary(
             completion=PreparedUnitCompletion(code=0), sealed_meanwhile=true, identity=identity, warnings=warnings,
-            registration=registration,
+            registration=Rc.new(registration),
         ))
     if not retained_check.compiles()?:
         return Ok(RecordedLibrary(
-            completion=PreparedUnitCompletion(code=0), identity=identity, warnings=warnings, registration=registration,
+            completion=PreparedUnitCompletion(code=0), identity=identity, warnings=warnings,
+            registration=Rc.new(registration),
         ))
     mut pages = records.pages.clone()
     mut methods: Dict[str, list[MethodLookup]] = {}
@@ -560,7 +544,8 @@ pub def obtain_recorded_library(
     )?
     return Ok(RecordedLibrary(
         completion=completed, baked=completed.code == 0, identity=identity, warnings=warnings,
-        claim=Some(Rc.new(held)), registration=registration, ranked_methods=methods, ranked_rust_witnesses=witnesses,
+        claim=Some(Rc.new(held)), registration=Rc.new(registration),
+        ranked_methods=methods, ranked_rust_witnesses=witnesses,
     ))
 
 
@@ -651,6 +636,7 @@ def seal_library(
     """
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
+    certify_body_reads(staged, body_base(key, false)?)?
     artifacts = published_artifact_files(staged, library.package)?
     for artifact in artifacts:
         if not artifact.is_file():
@@ -719,11 +705,16 @@ def native_library_request(
     store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, archive: str,
     previous: Option[Fact],
 ) -> Result[Option[NativeLibraryReuse], str]:
-    """Bind the normalized compiler request to the same admitted native inputs and profile as the raw unit."""
+    """
+    Bind the normalized compiler request to its admitted native inputs and profile. The compiler's native key covers
+    the body authorities it actually compiled; the conservative body envelope must not invalidate that narrower key.
+    """
     if not toolchain.supports_native_library_reuse:
         return Ok(None)
     scope = fingerprint([
-        part for part in key.parts if not part.startswith("sources ") and not part.startswith("symbols ")
+        part for part in key.parts
+        if not part.startswith("sources ") and not part.startswith("symbols ")
+        and not part.startswith(NATIVE_BODY_INPUT)
     ])?
     mut fields = {"scope": JsonValue.string(scope)}
     private_inputs = scratch_directory()?
@@ -748,19 +739,6 @@ def native_library_request(
         argument=json_text(JsonValue.object(fields))?, files=files, prior_key_digest=prior_key_digest,
         private_inputs=Some(private_inputs),
     )))
-
-
-def retained_library(
-    library: UnitDescription, toolchain: Toolchain, store: Path, fact: Fact, warnings: str,
-) -> Result[PreparedUnitCompletion, str]:
-    """Deliver a selected library's checked warnings and require its provider accounting members."""
-    if library.publication_profile() is not None:
-        _ = provider_call_shapes_member(store, fact)?
-    if warnings != "":
-        _ = replay_checked_warnings(store, warnings, library.project_root, library.source, toolchain.console)?
-    mut completed = PreparedUnitCompletion(code=0)
-    completed.library_fact = Some(fact)
-    return Ok(completed)
 
 
 def compile_unbaked(

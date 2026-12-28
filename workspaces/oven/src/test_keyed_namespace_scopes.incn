@@ -9,6 +9,7 @@ from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models.records import encode_record_key
 from compiler_executable_scopes import ExecutableScopeInputs, ExecutableScopePayload
 from files import make_directory, write
+from freshness_fixtures import verify_library_consumers
 from keyed_test_scopes import stage_keyed_scopes
 from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
@@ -215,6 +216,8 @@ pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -
     A body-only edit preserves the consumer's declaration facts and checked namespace. The warm test must observe the
     new body without checking the test module again: the first body passes, and the edited body fails its assertion.
     """
+    scratch = scratch_directory()?
+    verify_library_consumers(scratch.path(), testing=true)?
     header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
     return run_steps(Steps(
         manifest=PROGRAM,

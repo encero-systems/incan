@@ -78,17 +78,20 @@ pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities
     library = library_consumer(setup.unit)
     # 1. The first publication.
     publish(manifest, "{\"fixture\":\"dependency\"}", "dependency", "facts one")?
-    first_library = unit_key(library, setup.toolchain)?.digest
+    first_library_key = unit_key(library, setup.toolchain)?
+    first_library = first_library_key.digest
     first_program = unit_key(setup.unit, setup.toolchain)?.digest
     # 2. and 3. A docstring edit: new manifest bytes and producer identity, the same semantic facts.
     publish(manifest, "{\"fixture\":\"dependency, redocumented\"}", "redocumented dependency", "facts one")?
     assert unit_key(library, setup.toolchain)?.digest == first_library, "a library consumer is not rekeyed"
     assert unit_key(setup.unit, setup.toolchain)?.digest == first_program, "the program is not rekeyed"
-    # Body aggregates conservatively change native keys; a slot certificate authorizes narrower executable reuse.
+    # Body aggregates change native keys; a slot certificate authorizes narrower library or executable reuse.
     checked = loaf_identities(setup.unit)?
     publish(manifest, "generic body changed", "changed body", "facts one", bodies="edited bodies")?
     assert loaf_identities(setup.unit)? == checked, "a body edit changed checking facts"
-    assert unit_key(library, setup.toolchain)?.digest == first_library, "unused bodies changed library checking inputs"
+    body_edited = unit_key(library, setup.toolchain)?
+    assert body_edited.body_base == first_library_key.body_base, "unused bodies changed library checking inputs"
+    assert body_edited.digest != first_library, "body envelope did not change the native library identity"
     assert unit_key(setup.unit, setup.toolchain)?.digest != first_program, "body envelope did not change native identity"
     # 4. A change to what consumers compile against.
     publish(manifest, "{\"fixture\":\"dependency, new signature\"}", "changed dependency", "facts two")?

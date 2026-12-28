@@ -20,16 +20,16 @@ pub def caller_open_mode(
     store: Path, library: UnitDescription, toolchain: Toolchain, key: Key, names: list[str],
 ) -> Result[Option[bool], str]:
     """
-    1. Reuse classification for the entire checked surface at the selected source and dependency identity.
+    1. Reuse classification for the checked surface, independently of native body envelopes.
     2. On a miss, borrow declarations from a publication of this exact generation if one exists.
     3. Intersect the checked inventory with the graph's syntactic path union.
     """
     source = Path(library.source)
-    if let Some(result) = recall(source, DEMAND, key.digest, ReadingKind.ProjectLock):
+    if let Some(result) = recall(source, DEMAND, key.replayed(), ReadingKind.CallerInventory):
         return Ok(Some(selected_items(result, names)?))
     if let Some(items) = published_items(store, library, toolchain, key)?:
         opened = selected_items(items, names)?
-        retain_content(source, DEMAND, key.digest, items)
+        retain_content(source, DEMAND, key.replayed(), items, ReadingKind.CallerInventory)
         return Ok(Some(opened))
     return Ok(None)
 
@@ -78,13 +78,14 @@ pub model CallerActivation:
 
 
 pub def retain_caller_items(library: UnitDescription, key: Key, inventory: JsonValue) -> None:
-    """Reuse the checked inventory across both native identities for the admitted source generation."""
-    retain_content(Path(library.source), DEMAND, key.digest, inventory)
+    """Reuse the checked inventory across native variants and body envelopes of the same checked source inputs."""
+    retain_content(Path(library.source), DEMAND, key.replayed(), inventory, ReadingKind.CallerInventory)
 
 
 def selected_items(items: JsonValue, names: list[str]) -> Result[bool, str]:
     """Enable publication whenever a source-selected path can reach an open declaration."""
+    wanted = set(names)
     for item in array_value(items)?:
-        if string_value(item)? in names:
+        if string_value(item)? in wanted:
             return Ok(true)
     return Ok(false)

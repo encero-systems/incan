@@ -514,6 +514,7 @@ pub def test_an_edit_validates_only_the_readers_of_what_it_changed() -> Result[N
 
     cutoff = edit_cutoff(graph, [edited_input.key], ["profile"])?
     assert cutoff.active and len(cutoff.stale) == 2, f"the edit named {len(cutoff.stale)} stale evaluations"
+    assert cutoff.reader_origins == set([key("cutoff-edited-owner").origin])
     assert cutoff.revalidates(encode_record_key(key("cutoff-edited-owner"))?)
     assert cutoff.revalidates(encode_record_key(key("cutoff-edited-reader"))?)
     assert not cutoff.revalidates(encode_record_key(key("cutoff-kept-owner"))?)

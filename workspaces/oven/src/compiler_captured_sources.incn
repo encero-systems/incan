@@ -38,7 +38,7 @@ from compiler_signature_documentation import SignatureDocSelection, stage_curren
 from core_process import executable
 from loaf.observation import FileMetadata, Ledger, observe, source_reading, trace
 from jec import begin as begin_work, record as record_work
-from compiler_graph_records import decode_record_key
+from compiler_graph_records import EditCutoff, decode_record_key
 from compiler_plan_reads import PlanReads
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
@@ -81,7 +81,7 @@ pub model PreparedSourceInputs:
     # Authored changes confined to a published dependency's documentation or trivia.
     pub provider_trivia_only: set[Tuple[str, str]] = set()
 
-    pub def changes_plan_inputs(self, origin: str) -> Result[bool, str]:
+    pub def changes_plan_inputs(self, origin: str, cutoff: EditCutoff = EditCutoff()) -> Result[bool, str]:
         """
         Whether the capture changes something the selected graph's retained plans were made from, as each family
         declares it (`SourceFamily.plan_reading`). A native Bakery hit publishes these projections without plans of
@@ -93,9 +93,13 @@ pub model PreparedSourceInputs:
         locators. The capture still publishes their changes so the next request cannot open a stale frame.
         Dependency documentation, comments and blank lines can move raw declarations while the projected native
         code stays the same. The executable's key still authenticates the provider's published semantics and archive.
+        An active cutoff also proves which origins read an edit: changed provider records with no reader in this unit
+        do not invalidate its plans. An inactive cutoff retains the conservative rule.
         """
         for key in self.keys:
             family = source_family(key)?
+            if key.origin != origin and cutoff.active and origin not in cutoff.reader_origins:
+                continue
             module = (key.origin, key.identity)
             if module in self.provider_trivia_only:
                 continue

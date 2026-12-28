@@ -5,6 +5,7 @@ from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from pub::internal_models_bindings import LibraryDesugarer
 from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
 from files import read, read_bytes, remove
@@ -24,15 +25,17 @@ from std.testing import fixture as test_fixture
 from shared_link import linkage_key
 from rust_freshness import compilation_observations, inputs_unchanged, library_key, relocate_dependencies
 from rust_build import linking
+from rust_caller_demand import caller_open_mode, retain_caller_items
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
 from unit import UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
 from unit_transport import read_unit_document
-from unit_publication import admit_payload, published_identity, record_path, record_payload
+from unit_publication import admit_payload, facts_path, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
-from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL
+from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL, FactSetReceipt
+from publication import publish_binary
 from freshness_fixtures import Fixture, fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
@@ -75,6 +78,7 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_descriptor_selection(setup)?
     verify_clove_symbol_identity(setup)?
     verify_library_publication_contract(setup)?
+    verify_library_body_inputs(scratch.path().joinpath("library-body-inputs"))?
     verify_vocabulary_symbol_identity(scratch.path().joinpath("vocabulary-symbols"))?
     verify_generated_vocabulary_relocation(scratch.path().joinpath("generated-vocabulary"))?
     verify_published_identity(scratch.path().joinpath("publication"))?
@@ -92,6 +96,40 @@ def verify_library_publication_contract(setup: Fixture) -> Result[None, str]:
     assert f"library-publication {library.library_publication} {ARCHIVE_RECEIPT_MODEL}" in profiled.parts
     assert ordinary.digest != profiled.digest and ordinary.descriptor != profiled.descriptor
     assert ordinary.codegen == profiled.codegen
+    return Ok(None)
+
+
+def verify_library_body_inputs(scratch: Path) -> Result[None, str]:
+    """Library body envelopes exclude final-link bytes and keep publication facts in the certified base."""
+    setup = fixture(scratch)?
+    mut library = setup.unit.clone()
+    library.kind = "library"
+    original = unit_key(library, setup.toolchain)?
+    assert original.body_base != "", "a native library has no consumer-body envelope"
+    dependency = artifact_files(Path(library.loaves[0].dir), "dep")?
+    receipt_path = facts_path(dependency[1])
+    mut receipt = FactSetReceipt.decode(read_bytes(receipt_path)?)?
+    receipt.codegen_facts = fingerprint(["edited generic body"])?
+    publish_binary(receipt_path, receipt.encode()?)?
+    edited = unit_key(library, setup.toolchain)?
+    assert edited.digest != original.digest, "a library consumer kept its key after a generic body edit"
+    assert edited.body_base == original.body_base
+    # Caller mode reads checking facts, so a body envelope must not turn a known variant into a cold activation.
+    retain_caller_items(library, original, JsonValue.array([JsonValue.string("open")]))
+    mode = caller_open_mode(scratch.joinpath("bakery"), library, setup.toolchain, edited, ["open"])?
+    assert mode == Some(true), "a changed body envelope discarded the checked Rust-caller classification"
+    retain_caller_items(library, original, JsonValue.array([]))
+    closed = caller_open_mode(scratch.joinpath("bakery"), library, setup.toolchain, edited, ["open"])?
+    assert closed == Some(false), "an empty checked inventory was confused with an unknown caller mode"
+    # The synthetic description has no native extern for dep: merely binding its checked Loaf does not link bytes.
+    write(dependency[0], "different linked native bytes")?
+    record_payload(dependency[0], fingerprint(["different linked native bytes"])?)?
+    linked = unit_key(library, setup.toolchain)?
+    assert linked.digest == edited.digest, "a library added an executable-only linked archive input"
+    library.library_publication = "fixture-checked-products/1"
+    profiled = unit_key(library, setup.toolchain)?
+    assert profiled.body_base != linked.body_base, "publication facts escaped the certified non-body base"
+    assert profiled.codegen == linked.codegen
     return Ok(None)
 
 

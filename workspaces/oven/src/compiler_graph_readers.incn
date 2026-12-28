@@ -28,6 +28,8 @@ pub model EditCutoff:
 
     pub active: bool = false
     pub stale: set[str] = set()
+    # Origins reached by the same authoritative sweep; unread providers do not change another unit's plans.
+    pub reader_origins: set[str] = set()
     # The unit's modules captured with the bytes their selected projection was made from: their source records are
     # the selected graph's, so a retained owner's current source need not be projected to be compared with them.
     pub carried: set[str] = set()
@@ -92,6 +94,7 @@ def stale_reader_outputs(
             output = encode_record_key(reader.output)?
             if output not in cutoff.stale:
                 cutoff.stale.add(output)
+                cutoff.reader_origins.add(reader.output.origin)
                 frontier.append(reader.output)
     return Ok(frontier)
 

@@ -4,8 +4,10 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.target_names import TargetNames
+from target_selection import build_host
 from pub::internal_models_bindings import LibraryDesugarer, LibraryHeader, encode_library_header
-from files import make_directory, write as write_file
+from files import make_directory, read, write as write_file
 from observation import file_digest, load_ledger
 from scratch import wait_past_ticks
 from lowering_record_fixtures import stop_example_engine
@@ -241,3 +243,197 @@ pub def counted_rust_compilers(root: Path) -> Result[CountedRustCompilers, str]:
         graph_attempts=graph_attempts,
         graph_script=graph_script,
     ))
+
+
+pub def verify_library_consumers(scratch: Path, testing: bool = false) -> Result[None, str]:
+    """Edit bodies through direct, transitive and project-test library consumers, retaining unrelated native units."""
+    routes = match testing:
+        true => ["test"]
+        false => ["direct", "transitive"]
+    for route in routes:
+        for generic in [true, false]:
+            chain = LibraryChain(root=scratch.joinpath(f"{route}-{generic}"), generic=generic, route=route)
+            chain.prepare()?
+            outcome = chain.verify()
+            stopped = stop_example_engine(chain.binary(), chain.root.joinpath("bakery"))
+            outcome?
+            stopped?
+    return Ok(None)
+
+
+model LibraryChain:
+    """One path-dependency graph and its ordinary builds, observed without replacing any published artifact."""
+
+    pub root: Path
+    pub generic: bool
+    pub route: str
+
+    pub def binary(self) -> str:
+        """The same Oven selected for the surrounding integration test."""
+        return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+    pub def prepare(self) -> Result[None, str]:
+        """Create B, its closed wrapper A, a forwarding C and an unrelated library reached by the program."""
+        write(self.root.joinpath("loaf.toml"),
+            '[workspace]\nmembers = ["b", "a", "c", "p", "unused"]\n')?
+        projects: list[tuple[str, list[str]]] = [
+            ("b", []), ("a", ["b", "unused"]), ("c", ["a"]), ("unused", []),
+        ]
+        for package, dependencies in projects:
+            self.project(package, dependencies)?
+        selected = match self.route:
+            "transitive" => ["c", "unused"]
+            _ => ["a", "unused"]
+        self.project("p", selected)?
+        write(self.root.joinpath("a/src/lib.incn"),
+            "from pub::b import value\nfrom pub::unused import stable\n\n"
+            + "pub def answer() -> int:\n    return value(0) + stable() - 17\n")?
+        write(self.root.joinpath("c/src/lib.incn"),
+            "from pub::a import answer\n\npub def forwarded() -> int:\n    return answer()\n")?
+        write(self.root.joinpath("unused/src/lib.incn"), "pub def stable() -> int:\n    return 17\n")?
+        imports = match self.route:
+            "transitive" => "from pub::c import forwarded as answer"
+            _ => "from pub::a import answer"
+        write(self.root.joinpath("p/src/main.incn"), imports
+            + '\nfrom pub::unused import stable\n\ndef main() -> None:\n'
+            + '    println(str(answer()) + " " + str(stable()))\n')?
+        write(self.root.joinpath("a/tests/test_answer.incn"),
+            'from lib import answer\n\ndef test_answer() -> Result[None, str]:\n'
+            + '    if answer() != 1:\n        return Err("new library body")\n    return Ok(None)\n')?
+        make_directory(self.root.joinpath("trace"))?
+        return Ok(None)
+
+    pub def project(self, package: str, dependencies: list[str]) -> Result[None, str]:
+        """Declare each path edge inside the workspace so source edits are observed in their owning project."""
+        mut manifest = f'[project]\nname = "{package}"\nversion = "0.1.0"\n'
+        if package == "p":
+            manifest += '[project.scripts]\nmain = "src/main.incn"\n'
+        if len(dependencies) > 0:
+            manifest += "[dependencies]\n"
+            for dependency in dependencies:
+                manifest += f'{dependency} = {{ path = "../{dependency}" }}\n'
+        return write(self.root.joinpath(package).joinpath("loaf.toml"), manifest)
+
+    pub def provider(self, value: int, unused: int = 7) -> Result[None, str]:
+        """Change only the used or unused body's result, retaining every declaration's checking facts."""
+        parameters, argument = match self.generic:
+            true => ("[T]", "T")
+            false => ("", "int")
+        return write(self.root.joinpath("b/src/lib.incn"),
+            f"pub def value{parameters}(item: {argument}) -> int:\n    return {value}\n\n"
+            + f"pub def spare[T](item: T) -> int:\n    return {unused}\n")
+
+    pub def verify(self) -> Result[None, str]:
+        """
+        1. Build cold and prove unchanged reuse.
+        2. Edit the used body and require its new behavior and exact consumer work.
+        3. Edit an unused generic body and reuse consumers whose admitted native externs stay equal.
+        """
+        # 1. Traces count compiler activations, not source-check or lowering reuse.
+        self.provider(1)?
+        self.run(true)?
+        cold = self.compiled()?
+        self.run(true)?
+        assert self.compiled()? == cold, "an unchanged library graph compiled again"
+        # 2. A consumer of a generic body must compile it again, including a project's shared library.
+        self.provider(2)?
+        self.run(false)?
+        edited = self.compiled()?
+        changed = sorted([path for path in edited if path not in cold])
+        mut wanted = ["b/src/lib.incn", "a/src/lib.incn"]
+        if self.route == "transitive":
+            wanted.append("c/src/lib.incn")
+        if self.route == "test":
+            wanted.append("a/tests/test_answer.incn")
+        else:
+            wanted.append("p/src/main.incn")
+        observed = sorted([path.split("\t")[1] for path in changed])
+        assert observed == sorted(wanted), f"{self.route} generic={self.generic}: compiled {observed}, not {wanted}"
+        # 3. An unread body permits certified reuse while the admitted native externs stay equal.
+        previous_native = file_digest(self.archive("b"))?
+        self.provider(2, 8)?
+        self.run(false)?
+        unused_edit = self.compiled()?
+        observed_unused = sorted([path.split("\t")[1] for path in unused_edit if path not in edited])
+        # An unused body certificate cannot excuse a changed admitted native extern. A closed provider can still
+        # publish different native bytes; the ordinary compiler inputs then require its consumers to activate.
+        expected_unused = match file_digest(self.archive("b"))? == previous_native:
+            true => ["b/src/lib.incn"]
+            false => wanted
+        assert observed_unused == sorted(expected_unused), (
+            f"{self.route} generic={self.generic}: unused edit compiled {observed_unused}, expected {expected_unused}"
+        )
+        self.run(false)?
+        assert self.compiled()? == unused_edit, "the reused Fact was not retained as this slot's current result"
+        if self.route != "test":
+            self.metadata_edit(unused_edit)?
+        return Ok(None)
+
+    pub def archive(self, package: str) -> Path:
+        """The native dependency view of the root project this chain builds."""
+        project = match self.route:
+            "test" => "a"
+            _ => "p"
+        return self.root.joinpath(project).joinpath(f"target/incan/loaves/{package}/debug/lib{package}.rlib")
+
+    pub def metadata_edit(self, before: list[str]) -> Result[None, str]:
+        """Republish A and require consumers to follow the compiler's actual native archive selection."""
+        archive = self.archive("a")
+        native = file_digest(archive)?
+        source = self.root.joinpath("a/src/lib.incn")
+        write(source, read(source)? + "# metadata-only source edit\n")?
+        self.run(false)?
+        after = self.compiled()?
+        compiled = sorted([path.split("\t")[1] for path in after if path not in before])
+        mut wanted = ["a/src/lib.incn"]
+        # A fresh compiler publication can change native metadata even when the authored edit is only trivia.
+        # Consumers must follow those bytes; the next unchanged request must retain that exact selection.
+        if file_digest(archive)? != native:
+            if self.route == "transitive":
+                wanted.append("c/src/lib.incn")
+            wanted.append("p/src/main.incn")
+        assert compiled == sorted(wanted), f"a native publication compiled {compiled}, expected {wanted}"
+        self.run(false)?
+        assert self.compiled()? == after, "the republished native selection did not survive an unchanged request"
+        return Ok(None)
+
+    pub def run(self, original: bool) -> Result[None, str]:
+        """Build then run P, or require A's test to fail at runtime after the body edit."""
+        package = match self.route:
+            "test" => "a"
+            _ => "p"
+        project = self.root.joinpath(package)
+        arguments = match self.route:
+            "test" => ["test", "tests/test_answer.incn"]
+            _ => ["build", "src/main.incn", project.joinpath("out").0]
+        ran = Command.new(self.binary()).args(arguments).current_dir(project.0)
+            .env("INCAN_BAKERY", self.root.joinpath("bakery").0)
+            .env("INCAN_ENGINE_TRACE", self.root.joinpath("trace").0).output().map_err((error) => str(error))?
+        output = decoded(ran.stdout) + decoded(ran.stderr)
+        if self.route == "test" and not original:
+            observed_edit = not ran.status.success() and 'Error: "new library body"' in output
+            assert observed_edit, f"edited library test did not observe the new body: {output}"
+        else:
+            assert ran.status.success(), output
+        if self.route != "test":
+            binary = project.joinpath("out").joinpath(TargetNames(triple=build_host()).executable("p"))
+            executed = Command.new(binary.0).output().map_err((error) => str(error))?
+            value = match original:
+                true => "1 17\n"
+                false => "2 17\n"
+            assert executed.status.success(), decoded(executed.stderr)
+            actual = decoded(executed.stdout)
+            assert actual == value, f"warm library consumer returned {actual}, expected {value}"
+        return Ok(None)
+
+    pub def compiled(self) -> Result[list[str], str]:
+        """Read each trace once and retain each compile span's unique identity with its project-relative source."""
+        mut compiled: list[str] = []
+        for file in io_result(self.root.joinpath("trace").iterdir())?:
+            for line in read(file)?.split("\n"):
+                if '"function":"incan_rustc_driver::compile_unit"' not in line or '"kind":"begin"' not in line:
+                    continue
+                identity = line.split('"id":"')[1].split('"')[0]
+                source = line.split('"input":"')[1].split('"')[0]
+                compiled.append(identity + "\t" + source[len(self.root.0) + 1:])
+        return Ok(sorted(compiled))
