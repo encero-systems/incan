@@ -1,10 +1,11 @@
 //! The linked-crate generations associated with a program's private native output, and the files of its session.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use incan_semantics_core::generated_names::component;
 use incan_std_primitives::held_files::{remove_file_when_free, when_free};
 use internal_models_bindings::FileStatus;
 
@@ -39,11 +40,7 @@ impl PrivateOutput {
         crates.push(format!("producer\t{producer}"));
         let digest = incan_semantics_core::semantic_digest::semantic_digest(&crates)
             .map_err(|error| DriverError::Invocation(format!("cannot fingerprint linked crates: {error}")))?;
-        let prefix = format!(".{scope}.");
-        let name = format!(
-            "{prefix}{}.rustc-incremental",
-            &digest.trim_start_matches("sha256:")[..16]
-        );
+        let name = session_path_name(scope, &digest);
         let directory = self
             .path
             .parent()
@@ -51,15 +48,33 @@ impl PrivateOutput {
         let failed =
             |error| DriverError::Invocation(format!("cannot settle incremental sessions for {scope}: {error}"));
         let index = directory.join(INDEX);
-        let (previous, imported) = read_sessions(parent, &index, &prefix).map_err(failed)?;
-        let mut retained = BTreeSet::from([name.clone()]);
-        for other in &previous {
-            if other != &name && keep_working(&parent.join(other)).map_err(failed)? {
-                retained.insert(other.clone());
+        let (previous, mut changed) = read_sessions(&index, scope).map_err(failed)?;
+        let mut retained = BTreeMap::new();
+        let mut current = false;
+        for (other, generation) in previous {
+            if other == name {
+                if generation != digest {
+                    return Err(failed(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incremental session names another linked generation",
+                    )));
+                }
+                current = true;
+                retained.insert(other, generation);
+            } else if keep_working(&parent.join(&other)).map_err(failed)? {
+                retained.insert(other, generation);
+            } else {
+                changed = true;
             }
         }
-        if imported || retained != previous {
-            write_lines(&index, &retained).map_err(failed)?;
+        if !current {
+            retained.insert(name.clone(), digest);
+            changed = true;
+        }
+        if changed {
+            let bytes = super::output_records::encode_sessions(scope, retained.values().map(String::as_str))
+                .map_err(|reason| failed(io::Error::other(reason)))?;
+            super::output_records::publish(&index, &bytes).map_err(failed)?;
         }
         let session = parent.join(name);
         discard_damaged(&session, &directory.join(FILES)).map_err(failed)?;
@@ -80,37 +95,47 @@ impl PrivateOutput {
     }
 }
 
-/// Read the exact private roster or discover pre-index sessions once while their private output lock is held.
-fn read_sessions(parent: &Path, index: &Path, prefix: &str) -> io::Result<(BTreeSet<String>, bool)> {
-    match fs::read_to_string(index) {
-        Ok(contents) => {
-            let mut sessions = BTreeSet::new();
-            for name in contents.lines() {
-                if !session_name(name, prefix) || !sessions.insert(name.to_owned()) {
-                    return Ok((discover_sessions(parent, prefix)?, true));
+/// Derive a session component from its complete scope identity and the complete linked-generation digest.
+fn session_path_name(scope: &str, digest: &str) -> String {
+    format!(
+        ".{}.rustc-incremental",
+        component(&format!("{}:{scope}{}:{digest}", scope.len(), digest.len()))
+    )
+}
+
+/// Read the exact scope and generations from its existing private roster. Names are rederived from those values,
+/// never decoded from readable prefixes. Missing records start fresh without scanning an old naming scheme.
+fn read_sessions(index: &Path, scope: &str) -> io::Result<(BTreeMap<String, String>, bool)> {
+    match fs::read(index) {
+        Ok(bytes) => {
+            let Ok((owner, generations)) = super::output_records::decode_sessions(&bytes) else {
+                return Ok((BTreeMap::new(), true));
+            };
+            if owner != scope {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incremental roster belongs to another output scope",
+                ));
+            }
+            let mut sessions = BTreeMap::new();
+            for generation in generations {
+                if !generation.strip_prefix("sha256:").is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                }) {
+                    return Ok((BTreeMap::new(), true));
+                }
+                let name = session_path_name(scope, &generation);
+                if sessions.insert(name, generation).is_some() {
+                    return Ok((BTreeMap::new(), true));
                 }
             }
             Ok((sessions, false))
         }
         Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => {
-            Ok((discover_sessions(parent, prefix)?, true))
+            Ok((BTreeMap::new(), true))
         }
         Err(error) => Err(error),
     }
-}
-
-/// Find the sessions of one scope by name.
-fn discover_sessions(parent: &Path, prefix: &str) -> io::Result<BTreeSet<String>> {
-    let mut sessions = BTreeSet::new();
-    for entry in fs::read_dir(parent)? {
-        let name = entry?.file_name();
-        if let Some(name) = name.to_str()
-            && session_name(name, prefix)
-        {
-            sessions.insert(name.to_owned());
-        }
-    }
-    Ok(sessions)
 }
 
 /// Remove a session whose finished files are not the ones its last compile recorded, so rustc starts fresh. Rustc
@@ -172,15 +197,6 @@ fn subdirectories(directory: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(found)
-}
-
-/// A session path contains only the generated program prefix and short hexadecimal linked-crate digest.
-fn session_name(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .and_then(|part| part.strip_suffix(".rustc-incremental"))
-        .is_some_and(|digest| {
-            digest.len() == 16 && digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
 }
 
 /// Publish a whole private file while the output lock excludes another owner.

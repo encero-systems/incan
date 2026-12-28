@@ -788,15 +788,18 @@ fn a_program_s_incremental_session_is_named_by_the_crates_it_links() -> Result<(
     let library = crates.path().join("libfacet.rlib");
     std::fs::write(&library, b"facet built under one metadata")?;
     let linked = vec![("facet".to_owned(), library.clone())];
-    let legacy = units.path().join(".oven.abc.0000000000000000.rustc-incremental");
+    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
+    let legacy = held.incremental_session(units.path(), "oven.abc", "previous producer", &linked)?;
     let working = legacy.join("crate/session-working");
     std::fs::create_dir_all(&working)?;
-    let held = PrivateOutput::acquire(units.path(), "oven.abc", "oven", "abc")?;
     let first = held.incremental_session(units.path(), "oven.abc", "producer", &linked)?;
     assert!(first.is_dir());
     assert!(legacy.is_dir(), "the legacy session was still working");
     std::fs::remove_dir(working)?;
-    let outside = units.path().join(".oven.abc.1111111111111111.rustc-incremental");
+    let outside = units.path().join(format!(
+        ".{}.rustc-incremental",
+        super::component("unindexed linked generation")
+    ));
     std::fs::create_dir(&outside)?;
     assert_eq!(
         held.incremental_session(units.path(), "oven.abc", "producer", &linked)?,
@@ -893,7 +896,11 @@ fn optimization_follows_unit_profile() {
 fn a_private_output_records_its_compiler_whole() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
-    assert_eq!(std::fs::read_to_string(directory.path().join("compiler"))?, "abc");
+    assert!(std::fs::read(directory.path().join("compiler"))?.starts_with(b"CRMB"));
+    assert_eq!(
+        super::output_records::decode_owner(&std::fs::read(directory.path().join("compiler"))?)?,
+        "abc"
+    );
     assert_eq!(
         std::fs::read_dir(directory.path())?.count(),
         1,
@@ -902,5 +909,127 @@ fn a_private_output_records_its_compiler_whole() -> Result<(), Box<dyn std::erro
     super::claim_compiler(directory.path(), "abc").map_err(|error| format!("{error:?}"))?;
     let other = super::claim_compiler(directory.path(), "abd");
     assert!(format!("{:?}", other.err().ok_or("another compiler was admitted")?).contains("belongs to another"));
+    let root = tempfile::tempdir()?;
+    let output = Path::new("program");
+    let first = scope("first", UnitKind::Program, output);
+    let second = scope("second", UnitKind::Program, output);
+    let same_placement = first.name()?;
+    drop(PrivateOutput::acquire(
+        root.path(),
+        &same_placement,
+        "program",
+        &first.identity()?,
+    )?);
+    let refused = PrivateOutput::acquire(root.path(), &same_placement, "program", &second.identity()?);
+    assert!(
+        refused.is_err(),
+        "one physical name admitted another complete scope identity"
+    );
+    Ok(())
+}
+
+/// Long crate and output identities fit every generated component, keep exact ownership and distinguish equal
+/// readable prefixes. Staging paths stay outside the identity, while output, kind and compiler all separate scopes.
+#[test]
+fn long_native_names_keep_the_complete_scope_and_session_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let public = "program".repeat(28);
+    let output = PathBuf::from(&public);
+    for name in [
+        "a".repeat(200),
+        incan_loaf_names::native_crate_name(&format!("{}name", "scope/".repeat(100))),
+    ] {
+        let scope = scope(&name, UnitKind::Program, &output);
+        let named = scope.name()?;
+        let mut args = vec!["-o".to_owned(), public.clone()];
+        let mut held = native_incremental(
+            &mut args,
+            &scope,
+            "target",
+            Some(root.path()),
+            &"producer".repeat(100),
+            &[],
+            &mut Timing::requested(),
+        )?
+        .ok_or("the long scope kept no private output")?;
+        let session = held.session.as_deref().ok_or("the long scope kept no session")?;
+        for path in [&held.path, session, held.path.parent().ok_or("no private directory")?] {
+            assert!(
+                path.file_name().ok_or("no generated name")?.len() <= 143,
+                "{}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            super::output_records::decode_owner(&std::fs::read(
+                held.path.parent().ok_or("no owner")?.join("compiler")
+            )?)?,
+            scope.identity()?
+        );
+        held.record_session();
+        let first = session.to_owned();
+        assert_eq!(
+            held.incremental_session(root.path(), &scope.identity()?, &"producer".repeat(100), &[])?,
+            first
+        );
+        let other_crate = format!("{}_", &name[..name.len() - 1]);
+        assert_ne!(
+            named,
+            super::OutputScope {
+                crate_name: &other_crate,
+                ..scope
+            }
+            .name()?
+        );
+        assert_eq!(
+            &named[..16],
+            &super::OutputScope {
+                crate_name: &other_crate,
+                ..scope
+            }
+            .name()?[..16],
+            "the two crate identities should share their decorative prefix"
+        );
+        let other_output = PathBuf::from(format!("{public}b"));
+        assert_ne!(
+            named,
+            super::OutputScope {
+                output: &other_output,
+                ..scope
+            }
+            .name()?
+        );
+        assert_ne!(
+            named,
+            super::OutputScope {
+                kind: UnitKind::Library,
+                ..scope
+            }
+            .name()?
+        );
+        assert_ne!(
+            named,
+            super::OutputScope {
+                toolchain: "another compiler",
+                ..scope
+            }
+            .name()?
+        );
+        let new_session = held.incremental_session(root.path(), &scope.identity()?, "another producer", &[])?;
+        assert_ne!(first, new_session);
+        held.session = Some(new_session);
+    }
+    let too_long = PathBuf::from("é".repeat(128));
+    let error = scope("crate", UnitKind::Program, &too_long)
+        .name()
+        .err()
+        .ok_or("public name was shortened")?;
+    assert!(error.to_string().contains("256 bytes; the limit is 255 bytes"));
+    let companion = PathBuf::from(format!("{}.rust.incngraph", "x".repeat(245)));
+    let error = super::output_file_name(&companion)
+        .err()
+        .ok_or("an overlong graph name was accepted")?;
+    assert!(error.to_string().contains(&companion.to_string_lossy()[..]));
+    assert!(error.to_string().contains("260 bytes; the limit is 255 bytes"));
     Ok(())
 }

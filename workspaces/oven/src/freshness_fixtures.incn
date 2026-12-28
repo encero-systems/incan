@@ -1,5 +1,6 @@
 """Shared fixtures of the unit freshness contracts: a scratch project, its toolchain, and one reconciliation pass."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
@@ -206,7 +207,7 @@ def compiled_dependency(scratch: Path, value: int) -> Result[Path, str]:
         stop_example_engine(binary, store)?
     output = built.map_err((error) => str(error))?
     assert output.status.success(), decoded(output.stderr)
-    return Ok(project.joinpath("target/incan/loaves/dep/debug"))
+    return Ok(project.joinpath(f"target/incan/loaves/{component("dep")}/debug"))
 
 
 pub model CountedRustCompilers:

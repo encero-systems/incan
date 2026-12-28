@@ -3,18 +3,24 @@
 from rust::std::process import id
 from files import read, write
 from scratch import scratch_directory
-from view_directory import replace_view_directory
+from view_directory import replace_view_directory, retired_view_name
 from pub::incan_platform.error_text import io_result
 
 
 pub def test_directory_publication_preserves_complete_trees() -> Result[None, str]:
     """
     1. Publish an absent view and replace it with a complete second tree under its normal view lock.
-    2. Restore the second tree when the next swap has no stage to publish.
+    2. Sweep only this destination's retired generations, including long names with the same readable prefix.
+    3. Restore the second tree when the next swap has no stage to publish.
     """
     scratch = scratch_directory()?
     root = scratch.path()
-    view = root.joinpath("view")
+    view = root.joinpath("view" * 50)
+    other = root.joinpath("view" * 50 + "other")
+    assert len(retired_view_name(view, "4294967295")) <= 143
+    assert retired_view_name(view, "1") != retired_view_name(other, "1")
+    retired = [root.joinpath(retired_view_name(view, generation)) for generation in ["1", "2"]]
+    kept = root.joinpath(retired_view_name(other, "1"))
     staged = root.joinpath("staged")
     io_result(staged.mkdir(true, false))?
     write(staged.joinpath("member"), "first")?
@@ -23,10 +29,16 @@ pub def test_directory_publication_preserves_complete_trees() -> Result[None, st
     assert read(view.joinpath("member"))? == "first"
     io_result(staged.mkdir(false, false))?
     write(staged.joinpath("member"), "second")?
+    # 2. An earlier process can leave several retired siblings behind.
+    for directory in retired + [kept]:
+        io_result(directory.mkdir(false, false))?
     replace_view_directory(staged, view)?
+    for directory in retired:
+        assert not directory.exists()
+    assert kept.is_dir()
     assert read(view.joinpath("member"))? == "second"
-    # 2. A missing replacement rolls the retired view back into place.
+    # 3. A missing replacement rolls the retired view back into place.
     assert replace_view_directory(staged, view).is_err()
     assert read(view.joinpath("member"))? == "second"
-    assert not root.joinpath(f"view.retired-{id()}").exists()
+    assert not root.joinpath(retired_view_name(view, str(id()))).exists()
     return Ok(None)

@@ -58,7 +58,8 @@ pub def test_staging_a_packed_tree_refuses_what_the_archive_route_refuses() -> R
     root = scratch.path()
     linked = root.joinpath("linked.toolchain")
     fixture(linked.joinpath("toolchain.json"), "{}\n")?
-    alias = create_symlink(RustPath.new(linked.joinpath("toolchain.json").0), RustPath.new(linked.joinpath("alias.json").0))
+    manifest_path = RustPath.new(linked.joinpath("toolchain.json").0)
+    alias = create_symlink(manifest_path, RustPath.new(linked.joinpath("alias.json").0))
     alias.map_err((error) => str(error))?
     refused(linked, root.joinpath("linked-stage"), "is neither a directory nor a regular file")?
     reserved = root.joinpath("reserved.toolchain")

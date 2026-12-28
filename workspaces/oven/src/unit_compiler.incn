@@ -1,5 +1,6 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::incan_loaf_names import native_crate_name
 from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
@@ -780,7 +781,7 @@ def write_selected_unit(
         if supports_rust_records(toolchain):
             ready = bind_request_rust_records(ready, toolchain, test_worker=test_worker)?
         else:
-            facts = directory.joinpath(f"{name}.rust-facts")
+            facts = directory.joinpath(component(name) + ".rust-facts")
             facts.mkdir(true, true).map_err((error) => f"{facts.0}: {error.message()}")?
             refresh_rust_facts(bakery()?, facts, ready.project_root, registration_label(ready)?)?
     if described != "" and ready.graph_rust_cache != "":

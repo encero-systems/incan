@@ -6,6 +6,7 @@ compiler then reads the facts that build admitted under the identity it computes
 local Rust crate is named to the compiler as missing or stale, and the compiler refuses its imported items.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from std.fs import Path
 from std.json import JsonValue
 from bakery import bind_selected_library, library_fact
@@ -259,7 +260,7 @@ pub def write_metadata_unit(
             ready.graph_rust_cache = cache
     description = write_unit(ready, name, Some(directory), compiler=Some(toolchain))?
     if reads_rust_facts and not graph_reader:
-        place_admitted_facts(unit, description.parent().joinpath(f"{name}.rust-facts"))?
+        place_admitted_facts(unit, description.parent().joinpath(component(name) + ".rust-facts"))?
     return Ok(description)
 
 

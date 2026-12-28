@@ -1,4 +1,4 @@
-"""A COFF object's and a Windows program's caller cells are bound to their authored lines, as ELF and Mach-O cells are."""
+"""A COFF object's and a Windows program's caller cells are bound to their authored lines, like ELF and Mach-O cells."""
 
 from std.fs import Path
 from std.io import BytesIO, Endian, _BytesIO

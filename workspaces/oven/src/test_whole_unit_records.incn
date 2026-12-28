@@ -3,7 +3,9 @@ Units the records producer cannot give per-declaration records are compiled whol
 inputs: one canonical spelling of a request's unit options names one engine unit, and an unchanged rerun does no work.
 """
 
-from rust::std::os::unix::process import CommandExt
+from rust::incan_semantics_core::generated_names import component
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -150,7 +152,7 @@ def build_library_graph(binary: str, project: Path, store: Path, package: str) -
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
     if not outcome.status.success():
         return Err(f"library graph build: status={outcome.status.code()} stdout={output} stderr={errors}")
-    graph = project.joinpath(f"target/incan/loaves/{package}/debug/{package}.incngraph")
+    graph = project.joinpath(f"target/incan/loaves/{component(package)}/debug/{package}.incngraph")
     assert graph.is_file(), f"no graph at {graph.0}; stderr={errors}"
     return Ok(None)
 
@@ -193,10 +195,8 @@ def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> 
     store = project.joinpath(label).joinpath("bakery")
     make_directory(trace)?
     # `tools` is a language command: the engine binary answers it as `incan`, whatever its file is named.
-    outcome = Command
-        .new(binary)
+    outcome = named_program(binary, host_program("incan"))
         .current_dir(project.0)
-        .arg0("incan")
         .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
         .env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0)
@@ -219,7 +219,7 @@ def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> 
 
 def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     """Open the sole callable inventory written by the completed, isolated graphlib build."""
-    root = project.joinpath("target/incan/loaves/graphlib/.products")
+    root = project.joinpath(f"target/incan/loaves/{component("graphlib")}/.products")
     mut inventories: list[Path] = []
     for context in io_result(root.iterdir())?:
         profile = context.joinpath(CHECKER_PROFILE)

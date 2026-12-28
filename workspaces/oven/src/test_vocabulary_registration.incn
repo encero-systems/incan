@@ -1,5 +1,6 @@
 """Publication, checking and documentation use the provider's recorded registration."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -157,7 +158,7 @@ def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str
     assert built.succeeded, built.errors
     # The library header declares the vocabulary and its worker. Its descriptors are the recorded registration's, which
     # the compiler publishes as the Loaf's vocabulary record.
-    published = vocabulary_of(project.joinpath("target/incan/loaves/queries/debug/queries.incnlib"))?
+    published = vocabulary_of(project.joinpath(f"target/incan/loaves/{component("queries")}/debug/queries.incnlib"))?
     assert published.get("metadata_version") is not None, "the library publication declared no vocabulary"
     recorded = project.joinpath("target/incan/vocabulary/registration.json")
     mut entry = "loaf.vocab"

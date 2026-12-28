@@ -1,5 +1,6 @@
 """Select private callable products by complete source-independent semantic input equivalence."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::cell import RefCell
 from rust::std::mem import take
 from rust::std::ops import DerefMut
@@ -128,9 +129,8 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     selected.checked_context = Some(context)
     selected.checked_interfaces = Some(Rc.new(interfaces.selected))
     selected.checked_product_refusal = None
-    selected.checked_products = Some(
-        unit.build_directory().joinpath("loaves").joinpath(unit.package).joinpath(".products").joinpath(context).0,
-    )
+    products = unit.build_directory().joinpath("loaves").joinpath(component(unit.package)).joinpath(".products")
+    selected.checked_products = Some(products.joinpath(context).0)
     return Ok(selected)
 
 

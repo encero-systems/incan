@@ -1,5 +1,6 @@
 """Dependency reuse contracts: a changed dependency artifact, worker or installed interface rekeys its consumers."""
 
+from rust::incan_semantics_core::generated_names import component
 from pub::incan_platform.names import folder_name
 
 from pub::internal_models.library_fact_archive import FactSetReceipt
@@ -1049,7 +1050,7 @@ def compiled_library_members(scratch: Path) -> Result[Path, str]:
     assert output.status.success(), decoded(output.stderr)
     members = scratch.joinpath("real-library-members")
     make_directory(members)?
-    for member in published_artifact_files(project.joinpath("target/incan/loaves/app/debug"), "app")?:
+    for member in published_artifact_files(project.joinpath(f"target/incan/loaves/{component("app")}/debug"), "app")?:
         io_result(members.joinpath(member.name()).write_bytes(read_bytes(member)?))?
     return Ok(members)
 

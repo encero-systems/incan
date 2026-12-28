@@ -1,5 +1,6 @@
 """File diagnostics retain the attempted operation and exact path; the plain helpers keep the library's message."""
 
+from publication import publish, publish_binary
 from error_text import crumb_result, encoding_result, hash_result, intake_result, json_result, toml_result
 from files import make_directory, parse_json, read, read_bytes, remove, write
 from intake import read_project
@@ -30,6 +31,7 @@ pub def test_file_errors_name_operation_and_path() -> Result[None, str]:
     """
     scratch = scratch_directory()?
     root = scratch.path()
+    verify_publication_names(root)?
     # 1. Missing-input failures identify what was attempted and where.
     missing = root.joinpath("missing.txt")
     require_context(read(missing), "read", missing)
@@ -151,3 +153,19 @@ def refusal[T](result: Result[T, str]) -> str:
             fail("the operation unexpectedly succeeded")
             return ""
         Err(reason) => return reason
+
+
+def verify_publication_names(root: Path) -> Result[None, str]:
+    """Atomic publication preserves long public spellings and diagnoses an overlong UTF-8 name before staging."""
+    name = "a" * 200
+    first = root.joinpath(name)
+    second = root.joinpath(name + "b")
+    publish(first, "first")?
+    publish_binary(second, b"second")?
+    assert read(first)? == "first" and read(second)? == "second"
+    too_long = "é" * 128
+    match publish(root.joinpath(too_long), "refused"):
+        Ok(_) => return Err("an overlong public file name was silently changed")
+        Err(reason) =>
+            assert too_long in reason and "256 bytes" in reason and "255 bytes" in reason, reason
+    return Ok(None)

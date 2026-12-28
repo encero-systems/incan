@@ -19,6 +19,7 @@ Explicit collection reclaims superseded layouts and unreachable payloads under l
 the store has no size ceiling.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from pub::incan_platform.names import immutable_file_name, name_leads_to
 from rust::std::fs import metadata
 from rust::std::process import id
@@ -348,7 +349,7 @@ pub def staging(store: Path, identity: str, estimate: int = 0, claimed: str = ""
     last baked under its name. Without one, admission still refuses a store that is already inside its reserve. A
     write that does not fit stops here with a decision-required outcome, before anything is staged.
     """
-    name = f"{identity}.{id()}"
+    name = component(f"{identity}.{id()}")
     directory = staging_root(store).joinpath(name)
     if directory.is_dir():
         directory.remove_tree().map_err((error) => f"{directory.0}: {error.message()}")?
