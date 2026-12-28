@@ -24,13 +24,13 @@ The standard Loaves follow with `release_target.incn standard`. Nothing here is 
 that exists is refused, not changed.
 """
 
+from rust::incan_std_primitives::ownership import refuse_writes
+from rust::std::path import Path as RustPath
 from rust::std::env import args
 from rust::std::process import Command, exit
 from std import toml
 from std.toml import TomlValue
-from std.encoding.hex import hexlify
 from std.fs import Path
-from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.target_support import (
@@ -44,6 +44,7 @@ from relink_registry import declare_tree_registry, registry_publication_context
 from release_registry_supply import complete_registry_supply
 from release_support import installed_toolchain
 from release_helpers import read_json, replace_json
+from release_support import digest
 
 const USAGE: str = (
     "usage: target_support.incn -- describe SOURCE HOME TARGET DISTRIBUTION\n"
@@ -74,13 +75,20 @@ model TargetFacts:
     system_libraries: list[str]
 
 
-model SupportRequest:
+model CheckedComponent:
+    """One authenticated component archive, with the exact path reused by extraction and its published identity."""
+
+    archive: Path
+    record: SupportComponent
+
+
+pub model SupportRequest:
     """One `describe` run: the source tree, the release it extends, the target and the component archives' folder."""
 
-    source: Path
-    release: Path
-    target: str
-    distribution: Path
+    pub source: Path
+    pub release: Path
+    pub target: str
+    pub distribution: Path
 
 
 def main() -> None:
@@ -113,19 +121,7 @@ def later_stage(arguments: list[str]) -> Result[Path, str]:
     """
     output = Path(arguments[6])
     io_result(output.mkdir(true, true))?
-    context = NativeContext(
-        repo=Path(arguments[1]),
-        lane=output.joinpath("lane"),
-        home=Path(arguments[2]),
-        builder=arguments[4],
-        stdlib=Path(arguments[1]).joinpath("loaves/stdlib").0,
-        evidence=output,
-        timings=output.joinpath("timings.tsv"),
-        jobs=4,
-        memory=shared_memory(host_memory()),
-        timeout_seconds=7200,
-        target=arguments[3],
-    )
+    context = later_context(arguments)?
     support = context.toolchain_directory()
     if not support.joinpath(SUPPORT_RECORD).is_file():
         return Err(f"{support.0} has no support record; run `describe` first")
@@ -139,8 +135,34 @@ def later_stage(arguments: list[str]) -> Result[Path, str]:
     return Ok(support)
 
 
-def describe(request: SupportRequest) -> Result[Path, str]:
-    """Assemble the support beside the release under a staging name, then publish it in one rename."""
+pub def later_context(arguments: list[str]) -> Result[NativeContext, str]:
+    """Use the same installed generation as describe for every following target-support stage."""
+    output = Path(arguments[6])
+    return Ok(NativeContext(
+        repo=Path(arguments[1]),
+        lane=output.joinpath("lane"),
+        home=Path(arguments[2]),
+        generation=selected_generation(arguments[2], "")?,
+        builder=arguments[4],
+        stdlib=Path(arguments[1]).joinpath("loaves/stdlib").0,
+        evidence=output,
+        timings=output.joinpath("timings.tsv"),
+        jobs=4,
+        memory=shared_memory(host_memory()),
+        timeout_seconds=7200,
+        target=arguments[3],
+    ))
+
+
+pub def describe(request: SupportRequest) -> Result[Path, str]:
+    """
+    Add a target's authenticated support component without changing a published component.
+
+    1. Authenticate the target facts and component archives before creating any staging directory.
+    2. Assemble the replacement component set under one private staging name and publish it by rename.
+    3. Remove the staging tree on failure, preserving the original cause if cleanup also fails.
+    """
+    # 1. Failed input checks create no staging state.
     facts = read_facts(request.source, request.target)?
     support = request.release.joinpath("targets").joinpath(request.target)
     if support.exists() or support.is_symlink():
@@ -152,11 +174,33 @@ def describe(request: SupportRequest) -> Result[Path, str]:
     staging = request.release.joinpath("targets").joinpath(f".{request.target}.staging")
     if staging.exists():
         return Err(f"{staging.0} is left from a stopped run; remove it first")
+    # 2. Only the staging owner may publish these inputs.
     io_result(staging.mkdir(false, false))?
+    result = stage_description(request, components, host_sysroot, staging, support, facts)
+    # 3. A failed operation leaves no transaction-owned scratch behind.
+    if let Err(error) = result:
+        if staging.exists():
+            match discard_staging(staging):
+                Ok(_) => pass
+                Err(cleanup) => return Err(f"{error}; cannot remove staging: {cleanup}")
+    return result
+
+
+def stage_description(
+    request: SupportRequest, components: list[CheckedComponent], host_sysroot: Path,
+    staging: Path, support: Path, facts: TargetFacts,
+) -> Result[Path, str]:
+    """Build only under the transaction's private name; a failed step returns to its cleanup owner."""
     sysroot = staging.joinpath("sysroot")
-    command("cp", ["-c", "-R", "-p", host_sysroot.0, sysroot.0])?
+    _ = io_result(host_sysroot.copy(sysroot, false, true))?
+    # The cloned host may already hold this target. Replace its complete component set, never copy onto sealed files.
+    rustlib = sysroot.joinpath("lib/rustlib")
+    refuse_writes(RustPath.new(rustlib.0), false).map_err((error) => f"{rustlib.0}: {error}")?
+    target = rustlib.joinpath(request.target)
+    if target.exists():
+        discard_staging(target)?
     for component in components:
-        add_component(request, component.name, sysroot)?
+        add_component(request, component.archive, sysroot)?
     description = read_json(request.release.joinpath("toolchain.json"))?
     write_description(description, request.release, request.target, staging)?
     commit = rust_commit(host_sysroot)?
@@ -171,11 +215,14 @@ def describe(request: SupportRequest) -> Result[Path, str]:
         minimum_build_tools=facts.minimum_build_tools,
         c_runtime=facts.c_runtime,
         system_libraries=facts.system_libraries,
-        components=components,
+        components=[component.record for component in components],
     )
     io_result(staging.joinpath(SUPPORT_RECORD).write_bytes(record.encode()?))?
     _ = io_result(staging.rename(support))?
-    add_release_target(request.release, request.target)?
+    if let Err(error) = add_release_target(request.release, request.target, description):
+        if let Err(cleanup) = discard_staging(support):
+            return Err(f"{error}; cannot remove support: {cleanup}")
+        return Err(error)
     return Ok(support)
 
 
@@ -214,7 +261,7 @@ def fact(document: TomlValue, path: Path, key: str) -> Result[str, str]:
     return document.get[str](key).map_err((error) => f"{path.0}: {error.message()}")
 
 
-def checked_component(manifest: TomlValue, request: SupportRequest, name: str) -> Result[SupportComponent, str]:
+def checked_component(manifest: TomlValue, request: SupportRequest, name: str) -> Result[CheckedComponent, str]:
     """A component archive whose sha256 is the one the pinned channel manifest names for this target."""
     pinned = manifest.get[str](f"pkg.{name}.target.{request.target}.xz_hash").map_err(
         (error) => f"the pinned Rust release has no {name} for {request.target}: {error.message()}",
@@ -224,32 +271,63 @@ def checked_component(manifest: TomlValue, request: SupportRequest, name: str) -
     archive = request.distribution.joinpath(f"{name}-{number}-{request.target}.tar.xz")
     if not archive.is_file():
         return Err(f"{archive.0} does not exist")
-    observed = hexlify(sha256.digest(io_result(archive.read_bytes())?))
+    observed = digest(archive)?
     if observed != pinned:
         return Err(f"{archive.0} has sha256 {observed}; the pinned Rust release names {pinned}")
-    return Ok(SupportComponent(name=name, archive_sha256=pinned))
+    return Ok(CheckedComponent(archive=archive, record=SupportComponent(name=name, archive_sha256=pinned)))
 
 
-def add_component(request: SupportRequest, name: str, sysroot: Path) -> Result[None, str]:
+def add_component(request: SupportRequest, archive: Path, sysroot: Path) -> Result[None, str]:
     """Unpack one checked archive and add its libraries for the target to the support's sysroot."""
     unpacked = io_result(TemporaryDirectory.try_new())?
-    archives = [path for path in io_result(request.distribution.iterdir())? if path.name().startswith(f"{name}-")]
-    archive = [path for path in archives if path.name().endswith(f"-{request.target}.tar.xz")][0]
     command("tar", ["-xJf", archive.0, "-C", unpacked.path().0])?
     root = unpacked.path().joinpath(archive.name()[:len(archive.name()) - len(".tar.xz")])
     mut added = 0
     for entry in io_result(root.iterdir())?:
         libraries = entry.joinpath("lib/rustlib").joinpath(request.target)
         if libraries.is_dir():
-            # The cloned sysroot keeps the installed one's read-only folders; only the one that gains the target opens.
-            command("chmod", ["u+w", sysroot.joinpath("lib/rustlib").0])?
             destination = sysroot.joinpath("lib/rustlib").joinpath(request.target)
-            io_result(destination.mkdir(true, true))?
-            command("cp", ["-c", "-R", "-p", f"{libraries.0}/.", destination.0])?
+            merge_component(libraries, destination)?
             added += 1
     if added == 0:
         return Err(f"{archive.0} holds no libraries for {request.target}")
     return Ok(None)
+
+
+pub def merge_component(source: Path, destination: Path) -> Result[None, str]:
+    """Merge component directories and replace each file name before clone-copying, keeping sealed files untouched."""
+    prepare_component(source, destination)?
+    _ = io_result(source.copy(destination, false, true))?
+    return Ok(None)
+
+
+def prepare_component(source: Path, destination: Path) -> Result[None, str]:
+    """Prepare directory permissions and remove colliding names before one recursive component clone-copy."""
+    if destination.is_symlink():
+        io_result(destination.unlink())?
+    io_result(destination.mkdir(true, true))?
+    refuse_writes(RustPath.new(destination.0), false).map_err((error) => f"{destination.0}: {error}")?
+    for entry in io_result(source.iterdir())?:
+        placed = destination.joinpath(entry.name())
+        if entry.is_dir() and not entry.is_symlink():
+            prepare_component(entry, placed)?
+        else:
+            if placed.exists() or placed.is_symlink():
+                io_result(placed.unlink())?
+    return Ok(None)
+
+
+pub def discard_staging(directory: Path) -> Result[None, str]:
+    """Remove only this transaction's cloned tree, opening directories but never changing sealed files' attributes."""
+    if directory.is_symlink():
+        return io_result(directory.unlink())
+    refuse_writes(RustPath.new(directory.0), false).map_err((error) => f"{directory.0}: {error}")?
+    for entry in io_result(directory.iterdir())?:
+        if entry.is_dir() and not entry.is_symlink():
+            discard_staging(entry)?
+        else:
+            io_result(entry.unlink())?
+    return io_result(directory.rmdir())
 
 
 def write_description(release: JsonValue, directory: Path, target: str, support: Path) -> Result[None, str]:
@@ -280,10 +358,10 @@ def write_description(release: JsonValue, directory: Path, target: str, support:
     return replace_json(support.joinpath("toolchain.json"), JsonValue.object(described))
 
 
-def add_release_target(release: Path, target: str) -> Result[None, str]:
+def add_release_target(release: Path, target: str, description: JsonValue) -> Result[None, str]:
     """Add the triple to the release description's `targets`, keeping the order and every other field."""
     path = release.joinpath("toolchain.json")
-    mut fields = json_result(read_json(path)?.expect_object())?
+    mut fields = json_result(description.expect_object())?
     mut targets: list[JsonValue] = []
     if "targets" in fields:
         targets = json_result(fields["targets"].expect_array())?

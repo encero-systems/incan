@@ -52,6 +52,8 @@ pub model NativeContext:
     pub jobs: int
     pub memory: int
     pub timeout_seconds: int
+    # The release output directory, or the selected installed generation for target-support extension.
+    pub generation: str = TOOLCHAIN_DIRECTORY
     pub trace: Option[ReleaseTrace] = None
     pub seed_driver_home: str = ""
     # A target other than the build host (RFC 163): native production writes that target's support, and the owner
@@ -64,7 +66,7 @@ pub model NativeContext:
 
     pub def toolchain_directory(self) -> Path:
         """The toolchain this context produces: the release's, or the selected target's support inside it."""
-        release = self.home.joinpath(TOOLCHAIN_DIRECTORY)
+        release = self.home.joinpath(self.generation)
         if self.target == "":
             return release
         return release.joinpath("targets").joinpath(self.target)
@@ -75,6 +77,7 @@ pub model NativeContext:
             repo=repo,
             lane=self.lane,
             home=self.home,
+            generation=self.generation,
             builder=self.builder,
             stdlib=self.stdlib,
             evidence=self.evidence,
@@ -312,6 +315,7 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         repo=context.repo,
         lane=context.lane,
         home=context.home,
+        generation=context.generation,
         builder=context.builder,
         stdlib=context.stdlib,
         evidence=context.evidence,
