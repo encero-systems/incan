@@ -1,0 +1,278 @@
+"""A stored module lends only function products whose own evaluation can still be selected."""
+
+from compiler_body_keys import body_key
+from compiler_graph_records import (
+    EditCutoff, edit_cutoff, evaluation_record_key, prepare_evaluation, publish_evaluation, reusable_evaluation,
+    OutputSlots, decode_record_key, evaluation_authority, family_outputs, supersede_outputs, witness_request,
+)
+from compiler_plan_modules import plan_module_key
+from compiler_plan_reads import LOWERING_PROFILE
+from compiler_graph_record_fixtures import required
+from compiler_source_projection import SourceFamily, signature_scope_key
+from pub::internal_models.source_value_records import encode_source_text
+from compiler_plan_values import select_plan_inventory_except, select_plan_modules
+from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+from pub::incan_mir_plan import (
+    LoweringEvent, PlanModuleFunction, PlanModuleValue, encode_lowering_event, encode_plan_module,
+)
+from pub::incan_platform.error_text import io_result, store_result
+from std.environ import get_or
+from std.fs import Path
+from files import write
+from engine_body_selection import trust_mark_key
+from scratch import scratch_directory
+from store_path_conversion import snapshot as disk_snapshot
+from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
+from pub::incan_platform.store import Snapshot, Transaction, begin, commit, delete, get, put, stage_delete
+from pub::incan_platform.store import snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import ReadReceipt, ReadScope, RecordKey, encode_record_key
+
+const ORIGIN: str = "restore_probe"
+const FILE: str = "src/helpers.incn"
+const TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+
+def scalar_key(name: str) -> RecordKey:
+    """The ordinary scalar slot a fixture module's event names."""
+    return body_key("plan-function", ORIGIN, name, "body:" + name, TOKEN)
+
+
+def demand_key(name: str) -> RecordKey:
+    """The scalar demand whose digest the normal reuse inventory must carry with its product."""
+    return body_key("lowering-demand", ORIGIN, name, name, TOKEN)
+
+
+def input_key(name: str) -> RecordKey:
+    """A visible source name whose binding can change while a stored function product remains."""
+    signature = body_key(SourceFamily.DeclarationSignature.value(), ORIGIN, FILE, name, "")
+    return signature_scope_key(signature)
+
+
+def fixture_receipt(graph: Snapshot, output: RecordKey, inputs: list[RecordKey]) -> Result[ReadReceipt, str]:
+    """Observe exact inputs through the same prepared source used in Plan publication."""
+    scope = ReadScope(snapshot=graph.digest, profile=LOWERING_PROFILE)
+    mut source = PreparedBodyRecordSource.open(scope)
+    for input in inputs:
+        encoded = encode_record_key(input)?
+        source.add(encoded, required(graph, encoded)?)
+    return source.receipt(scope, output, [prepared_product_request(key) for key in inputs])
+
+
+def publish_scalar(graph: Snapshot, name: str) -> Result[Snapshot, str]:
+    """Evaluate one scalar from its current demand and publish all its authority together."""
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=0)
+    receipt = fixture_receipt(graph, scalar_key(name), [demand_key(name), input_key(name)])?
+    mut writing = begin(graph)
+    _ = prepare_evaluation(writing, name, rank, name.encode("utf-8"), receipt)?
+    supersede_outputs(graph, writing)?
+    return store_result(commit(writing))
+
+
+def publish_module(graph: Snapshot) -> Result[Snapshot, str]:
+    """Fold both scalar products into one ordinary module evaluation."""
+    mut functions: list[PlanModuleFunction] = []
+    for name in ["affected", "steady"]:
+        event = LoweringEvent(
+            identity=name, key=TOKEN, function=name, product=name.encode("utf-8"), module="helpers", reused=true,
+        )
+        functions.append(PlanModuleFunction(
+            identity=name, symbol=name, function=name, key=TOKEN, event=encode_lowering_event(event)?,
+        ))
+    value = encode_plan_module(PlanModuleValue(module="helpers", functions=functions))?
+    output = plan_module_key(ORIGIN, FILE, value)
+    receipt = fixture_receipt(graph, output, [scalar_key("affected"), scalar_key("steady")])?
+    rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=1)
+    return Ok(publish_evaluation(graph, "module", rank, value, receipt)?.snapshot)
+
+
+def fixture_graph() -> Result[Snapshot, str]:
+    """Build two independent scalar evaluations and the module that witnesses their unchanged bytes."""
+    mut graph = store_result(store_snapshot(memory_root()))?
+    for name in ["affected", "steady"]:
+        graph = store_result(commit(put(
+            begin(graph), encode_record_key(input_key(name))?, encode_source_text("before")?,
+        )))?
+        graph = store_result(commit(put(begin(graph), encode_record_key(demand_key(name))?, b"demand")))?
+        graph = publish_scalar(graph, name)?
+    return publish_module(graph)
+
+
+pub def test_a_module_with_unusable_scalar_authority_lends_only_its_valid_sibling() -> Result[None, str]:
+    """
+    Missing evaluations and changed scalar witnesses are misses even when a module still witnesses the same product.
+
+    1. Publish a module with two independent functions, then make one evaluation unusable.
+    2. Require scalar selection to reuse only the valid sibling.
+    3. Replace the unusable evaluation and require complete module reuse again.
+    """
+    for absent in [false, true]:
+        # 1. Construct stale source-name witnesses and absent evaluations independently.
+        mut graph = fixture_graph()?
+        affected = scalar_key("affected")
+        mut cutoff = EditCutoff(active=true)
+        if absent:
+            evaluation = evaluation_record_key(LOWERING_PROFILE, encode_record_key(affected)?)
+            graph = store_result(commit(delete(begin(graph), evaluation)))?
+        else:
+            supplier = input_key("affected")
+            graph = store_result(commit(put(begin(graph), encode_record_key(supplier)?, encode_source_text("after")?)))?
+            cutoff = edit_cutoff(graph, [supplier], [LOWERING_PROFILE])?
+        assert reusable_evaluation(graph, affected, LOWERING_PROFILE, cutoff)? is None
+        # 2. Refusing the aggregate must not withdraw its valid scalar sibling.
+        selected = select_plan_modules(graph, ORIGIN, [], [], cutoff=cutoff)?
+        assert len(selected.records) == 0, "a module lent a function whose own evaluation was unusable"
+        scalars = select_plan_inventory_except(graph, ORIGIN, [], selected.outputs, cutoff=cutoff)?
+        assert len(scalars) == 1, "the valid sibling lost scalar reuse"
+        assert scalars[0].value == b"steady", "the unusable product escaped through scalar selection"
+
+        # 3. Repair only the affected function; the next selection lends both without planning.
+        graph = publish_scalar(graph, "affected")?
+        graph = publish_module(graph)?
+        ready = select_plan_modules(graph, ORIGIN, [], [], cutoff=EditCutoff(active=true))?
+        assert len(ready.records) == 1 and len(ready.outputs) == 2, "the replacement did not restore module reuse"
+        assert reusable_evaluation(graph, affected, LOWERING_PROFILE)? is not None
+    return Ok(None)
+
+
+pub def test_a_build_replans_only_an_unusable_stored_function_and_replays_unchanged() -> Result[None, str]:
+    """
+    Repair missing and stale scalar authority during a real build, keeping its sibling and subsequent replay.
+
+    1. Author an independent scratch project for each unusable state.
+    2. Exercise its repair and stop its engine on success or refusal.
+    """
+    for absent in [false, true]:
+        # 1. Each case starts with source and a Bakery no other build has used.
+        scratch = scratch_directory()?
+        root = scratch.path()
+        source = root.joinpath("src")
+        io_result(source.mkdir(true, true))?
+        write(root.joinpath("loaf.toml"), (
+            '[project]\nname = "restore_build_probe"\nversion = "0.1.0"\n'
+            + '[project.scripts]\nmain = "src/main.incn"\n'
+        ))?
+        write(source.joinpath("helpers.incn"), (
+            "pub def affected() -> int:\n    return 20\n\n"
+            + "pub def steady() -> int:\n    return 21\n"
+        ))?
+        main = source.joinpath("main.incn")
+        text = (
+            "from helpers import affected, steady\n\ndef main() -> None:\n"
+            + "    println(str(affected() + steady() + 1))\n"
+        )
+        write(main, text)?
+        binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+        store = root.joinpath("bakery")
+        # 2. Close the fixture engine even when the proof refuses.
+        exercised = verify_build_repair(binary, main, store, text, absent)
+        stop_example_engine(binary, store)?
+        _ = exercised?
+    return Ok(None)
+
+
+def verify_build_repair(binary: str, main: Path, store: Path, text: str, absent: bool) -> Result[None, str]:
+    """Introduce one unusable result in the fixture store, then require bounded repair and an idle replay."""
+    _ = lowering_example_run(binary, main, store, "42")?
+    stop_example_engine(binary, store)?
+    control_store = store.parent().joinpath("control-bakery")
+    control = regular_edit_plans(binary, main, control_store, text)
+    stop_example_engine(binary, control_store)?
+    baseline = control?
+    graph = store_result(disk_snapshot(store))?
+    functions = fixture_functions(graph)?
+    affected = functions["affected"]
+    make_unusable_function(graph, functions, main, absent)?
+    # Validate the unqualified stored state before dispatch. The main edit forces a native request in the same unit.
+    write(main, text.replace("+ 1)", "+ 2)"))?
+    repaired = lowering_example_run(binary, main, store, "43")?
+    checked = proof_count(repaired, "body_evaluations")?
+    planned = proof_count(repaired, "plan_function_evaluations")?
+    reused = proof_count(repaired, "plan_function_reuses")?
+    retries = proof_count(repaired, "stale_retries")?
+    diagnostic = (
+        f"missing={absent}: baseline={baseline}, checked={checked}, planned={planned}, "
+        + f"reused={reused}, retries={retries}"
+    )
+    assert checked == 1, diagnostic
+    assert planned == baseline + 1, diagnostic
+    assert retries == 0, diagnostic
+    assert reused == 1, diagnostic
+    unchanged = lowering_example_run(binary, main, store, "43")?
+    for counter in ["unit_evaluations", "body_evaluations", "plan_function_evaluations"]:
+        work = proof_count(unchanged, counter)?
+        assert work == 0, f"unchanged {counter} = {work}"
+    current = store_result(disk_snapshot(store))?
+    assert reusable_evaluation(current, affected, LOWERING_PROFILE)? is not None, "the unusable result was left behind"
+    return Ok(None)
+
+
+def fixture_functions(graph: Snapshot) -> Result[Dict[str, RecordKey], str]:
+    """Find the real helper outputs in the fixture's published graph."""
+    slots = OutputSlots(origin="restore_build_probe")
+    mut functions: Dict[str, RecordKey] = {}
+    for output in family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots))?:
+        key = decode_record_key(output)?
+        for name in ["affected", "steady"]:
+            if key.identity.startswith("function:helpers::" + name + "|"):
+                functions[name] = key
+    assert len(functions) == 2, "the fixture did not publish its independent helper functions"
+    return Ok(functions)
+
+
+def make_unusable_function(
+    graph: Snapshot, functions: Dict[str, RecordKey], main: Path, absent: bool,
+) -> Result[None, str]:
+    """Construct missing authority or a changed supplier using the fixture store's ordinary publication APIs."""
+    affected = functions["affected"]
+    mut writing = begin(graph)
+    if absent:
+        writing = delete(writing, evaluation_record_key(LOWERING_PROFILE, encode_record_key(affected)?))
+    else:
+        supplier = scalar_demand(graph, affected)?
+        other = scalar_demand(graph, functions["steady"])?
+        evaluation, receipt = match evaluation_authority(graph, supplier, LOWERING_PROFILE)?:
+            Some(found) => found
+            None => return Err("the fixture scalar has no demand evaluation")
+        rank = ProducerRank(namespace=evaluation.namespace, stage=ProducerStage.LoweringDemand, dependency=0)
+        _ = prepare_evaluation(writing, "changed-demand", rank, required(graph, encode_record_key(other)?)?, receipt)?
+    unqualify_unit(graph, writing, main)?
+    _ = store_result(commit(writing))?
+    return Ok(None)
+
+
+def regular_edit_plans(binary: str, main: Path, store: Path, text: str) -> Result[int, str]:
+    """Measure the same unqualified main edit with valid helper state, including its required entry binding."""
+    write(main, text)?
+    _ = lowering_example_run(binary, main, store, "42")?
+    stop_example_engine(binary, store)?
+    graph = store_result(disk_snapshot(store))?
+    mut writing = begin(graph)
+    unqualify_unit(graph, writing, main)?
+    _ = store_result(commit(writing))?
+    write(main, text.replace("+ 1)", "+ 2)"))?
+    report = lowering_example_run(binary, main, store, "43")?
+    assert proof_count(report, "body_evaluations")? == 1, "the control edit rechecked a helper"
+    assert proof_count(report, "stale_retries")? == 0, "the control edit retried compilation"
+    return proof_count(report, "plan_function_evaluations")
+
+
+def unqualify_unit(graph: Snapshot, mut writing: Transaction, main: Path) -> Result[None, str]:
+    """Construct an unqualified retained unit without withdrawing its native result or any semantic record."""
+    mark = trust_mark_key("restore_build_probe", io_result(main.resolve())?.0)
+    assert store_result(get(graph, mark))? is not None, "the fixture unit was never qualified"
+    stage_delete(writing, mark)
+    return Ok(None)
+
+
+def scalar_demand(graph: Snapshot, function: RecordKey) -> Result[RecordKey, str]:
+    """Locate the ordinary scalar's real demand through its authenticated producer receipt."""
+    _, receipt = match evaluation_authority(graph, function, LOWERING_PROFILE)?:
+        Some(found) => found
+        None => return Err("the fixture function has no evaluation")
+    for witness in receipt.witnesses:
+        request = witness_request(witness)
+        if request.key.family == "lowering-demand":
+            return Ok(request.key)
+    return Err("the fixture function has no lowering demand")

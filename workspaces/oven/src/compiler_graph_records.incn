@@ -1131,7 +1131,7 @@ def retire_edges(
         note_graph_demand("output-slot", selected, slot)
         prior_pointer = store_result(get(selected, slot))?
     superseded = match prior_pointer:
-        Some(pointer) => Some(prior_evaluation_reads(selected, profile, slot, pointer, plan_reads, earlier)?)
+        Some(pointer) => prior_evaluation_reads(selected, profile, slot, pointer, plan_reads, earlier)?
         None => None
     incoming_edges = incoming_keys(earlier)?
     if let Some(prior) = superseded:
@@ -1155,21 +1155,24 @@ def retire_edges(
 def prior_evaluation_reads(
     selected: Snapshot, profile: str, slot: str, pointer: bytes, plan_reads: PlanReads,
     mut earlier: list[OutgoingEdge],
-) -> Result[SupersededOutput, str]:
-    """Add the reads of the evaluation a slot's index names to `earlier`, and name that evaluation's records."""
+) -> Result[Option[SupersededOutput], str]:
+    """Read prior edges; replacing a Plan function whose evaluation is absent treats that prior result as absent."""
     # An authenticated frame can still be bound to another slot or producer: check both, as reuse does.
     reader = checked_pointer(profile, slot, pointer)?
     evaluation, _ = match selected_evaluation(selected, reader, profile, plan_reads)?:
         Some(found) => found
-        None => return Err("a selected output has no evaluation to retire its reads from")
+        None =>
+            if profile == LOWERING_PROFILE and decode_record_key(reader)?.family == "plan-function":
+                return Ok(None)
+            return Err("a selected output has no evaluation to retire its reads from")
     receipt = decode_read_receipt_view(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
     for read in forward_reads(reader, profile, normalized_edges(receipt.witnesses)?):
         earlier.append(read)
-    return Ok(SupersededOutput(
+    return Ok(Some(SupersededOutput(
         output=reader, profile=profile, evaluation_key=evaluation_record_key(profile, reader),
         receipt_key=receipt_record_key(evaluation.receipt_root),
-    ))
+    )))
 
 
 def forward_reads(reader: str, profile: str, edges: list[EdgeFact]) -> list[OutgoingEdge]:

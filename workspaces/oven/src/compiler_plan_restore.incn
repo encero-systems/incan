@@ -1,0 +1,45 @@
+"""Check scalar evaluation authority before lending an aggregate module to lowering."""
+
+from compiler_body_keys import body_key
+from compiler_graph_records import EditCutoff, evaluation_authority, evaluation_record_key, witnesses_validate
+from compiler_plan_reads import LOWERING_PROFILE, PlanReads
+from compiler_plan_summaries import SelectedPlanModule
+from pub::incan_platform.store import Snapshot
+from pub::internal_models.records import RecordRequest, encode_record_key
+
+
+pub def module_evaluations_current(
+    selected: Snapshot, origin: str, module: Borrowed[SelectedPlanModule], cutoff: EditCutoff, frames: PlanReads,
+) -> Result[bool, str]:
+    """
+    Lend a module only while each function has its own selected evaluation.
+
+    1. Select the member evaluations' exact addresses together, without reading their payloads.
+    2. Treat missing authority as absent and validate only receipts the edit can have made stale.
+
+    A module witnesses product bytes, not the evaluation that produced them. Its receipt can still validate after a
+    member's inputs changed. Refusing this aggregate leaves ordinary scalar selection to reuse valid siblings and
+    evaluate only unusable functions. The request owns these addresses and shares any opened frames with publication.
+    """
+    # 1. A summary already holds the scalar keys; no module page or scalar product is decoded here.
+    outputs = [
+        body_key("plan-function", origin, member.identity, "body:" + member.function, member.key)
+        for member in module.functions
+    ]
+    encoded = [encode_record_key(output)? for output in outputs]
+    evaluations = [evaluation_record_key(LOWERING_PROFILE, output) for output in encoded]
+    frames.select_locations(selected, evaluations)?
+    # 2. Unaffected evaluations are valid by the cutoff, but absence cannot be certified by that cutoff.
+    mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+    for index in range(len(outputs)):
+        match frames.location(selected, evaluations[index])?:
+            Some(found) if not found.tombstone => pass
+            _ => return Ok(false)
+        output = outputs[index]
+        if cutoff.revalidates(encoded[index]):
+            evaluation, receipt = match evaluation_authority(selected, output, LOWERING_PROFILE, frames)?:
+                Some(found) => found
+                None => return Ok(false)
+            if not witnesses_validate(selected, evaluation.receipt_root, receipt, verified, set(), frames)?:
+                return Ok(false)
+    return Ok(true)
