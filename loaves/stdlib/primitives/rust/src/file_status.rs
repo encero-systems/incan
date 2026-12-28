@@ -72,6 +72,22 @@ impl FileStatus {
         host::of_path(path, follow)
     }
 
+    /// Reuse a caller's path metadata when the host can project identity from it. Windows Metadata carries no stable
+    /// file identity, so Windows observes the named path with `follow` instead; Unix performs no additional query.
+    /// `info` must describe `path` with the same link-following policy as `follow`.
+    pub fn of_path_metadata(path: &Path, follow: bool, info: &std::fs::Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let _ = (path, follow);
+            host::project(info)
+        }
+        #[cfg(windows)]
+        {
+            let _ = info;
+            Self::of_path(path, follow)
+        }
+    }
+
     /// Project the same metadata a caller already read, without another status query. Unsupported birth time is zero;
     /// an unrepresentable birth time or another metadata error refuses the observation.
     #[cfg(unix)]
@@ -542,6 +558,8 @@ mod tests {
         let file = File::open(&path)?;
         let opened = FileStatus::of_file(&file)?;
         let named = FileStatus::of_path(&path, true)?;
+        let metadata = fs::metadata(&path)?;
+        assert_eq!(FileStatus::of_path_metadata(&path, true, &metadata)?, named);
         assert!(opened.same_file(&named));
         assert_eq!(opened, named);
         assert_eq!((opened.size, opened.links), (7, 1));

@@ -1,5 +1,6 @@
 """Admit the one immutable Rust runtime selected by the ordinary toolchain installer."""
 
+from rust::std::path import MAIN_SEPARATOR_STR
 from pub::incan_platform.names import folder_name_target
 from pub::incan_platform.directory_retention import (
     RetainedRuntimeReceipt,
@@ -187,9 +188,7 @@ pub def installed_runtime(
 
 def slashed(path: str) -> str:
     """A host path with each of its separators spelled `/`: on Windows `\\` is one too."""
-    if OS == "windows":
-        return path.replace("\\", "/")
-    return path
+    return path.replace(str(MAIN_SEPARATOR_STR), "/")
 
 
 def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str) -> Result[InstalledRuntime, str]:

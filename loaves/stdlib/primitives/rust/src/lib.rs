@@ -51,7 +51,10 @@ pub mod validation;
 
 // The one comparison of environment names lives with the grants that decide by it.
 pub use incan_authority::environment_names::{environment_name_key, same_environment_name};
-pub use os_text::{os_string_bytes, os_string_from_bytes};
+pub use os_text::{
+    environment_bytes_named, environment_bytes_text, os_bytes_contain_nul, os_string_bytes, os_string_from_bytes,
+    validate_os_bytes,
+};
 pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTypeClassName};
 
 /// Internal re-exports used by compiler-generated code and primitive async sources.

@@ -3,6 +3,7 @@ Discover Incan test modules, then select, run and report the tests compiled Inca
 test in its own process, every invocation afresh, under the runner options of one invocation.
 """
 
+from pub::incan_platform.host_conventions import harness_program
 from rust::std::env::consts import OS
 from rust::std::cell import RefCell
 from rust::std::env import join_paths, split_paths, var_os
@@ -45,7 +46,6 @@ from toolchain import Toolchain
 from unit import UnitDescription
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.program_name import named_program
 
 
 pub def test_sources(project: Path) -> Result[list[Path], str]:
@@ -604,9 +604,7 @@ def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
     belongs to this invocation alone, so the commands a test starts keep the Bakery's reuse.
     """
     # Windows gives a program no first argument of its own, so there the harness reads its file name.
-    mut command = match OS == "windows":
-        true => Command.new(program)
-        false => named_program(program, logical)
+    mut command = harness_program(program, logical)
     command.env_remove(str(EXECUTABLE_STORE))
     if let Some(compiler) = rustc:
         # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name, joined as the host joins it.

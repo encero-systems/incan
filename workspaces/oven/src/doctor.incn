@@ -15,7 +15,7 @@ from home_paths import TOOLCHAIN, home
 from target_selection import build_host
 from toolchain import installed_versions
 from error_text import json_result
-from program_files import program_name, unix_mode
+from program_files import program_name, unix_metadata_mode
 
 pub const DOCTOR_USAGE: str = "incan tools doctor [--format text|json]"
 const PROGRAMS: FrozenList[str] = ["incan", "oven", "incan-lsp"]
@@ -115,10 +115,9 @@ def entry(path: str) -> Entry:
     match metadata(path):
         Ok(info) =>
             if info.is_file():
-                found.executable = match unix_mode(path, true):
-                    Ok(Some(mode)) => mode // 64 % 2 == 1
-                    Ok(None) => program_name(Path(path).name())
-                    Err(_) => false
+                found.executable = match unix_metadata_mode(info):
+                    Some(mode) => mode // 64 % 2 == 1
+                    None => program_name(Path(path).name())
         Err(_) => pass
     return found
 

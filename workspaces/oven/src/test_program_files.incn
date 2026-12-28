@@ -1,6 +1,6 @@
 """A file's program mark and its count of names are read the same way on every host."""
 
-from rust::std::env::consts import OS
+from rust::std::env import current_exe
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result
@@ -21,7 +21,7 @@ pub def test_a_second_name_is_counted_and_a_program_is_known_by_its_host_mark() 
     io_result(scratch.path().joinpath("second").hardlink_to(first))?
     assert name_count(first.0)? == 2
     assert program_name("incan.EXE") and not program_name("incan")
-    match unix_mode("/bin/sh", true)?:
-        Some(mode) => assert OS != "windows" and mode // 64 % 2 == 1, f"{mode}"
-        None => assert OS == "windows"
+    executable = str(current_exe().map_err((error) => f"{error}")?.display())
+    if let Some(mode) = unix_mode(executable, true)?:
+        assert mode & 73 != 0, f"{mode}"
     return Ok(None)

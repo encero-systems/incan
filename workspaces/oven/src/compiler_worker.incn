@@ -2,7 +2,7 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from rust::std::env::consts import OS
+from pub::incan_platform.host_conventions import resident_program, finish_resident_arguments
 from rust::std::fs import File
 from rust::std::io import Error as IoError, Read, Seek, SeekFrom, Write, pipe, stderr, stdout
 from rust::std::mem import drop
@@ -17,7 +17,6 @@ from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
 from pub::incan_platform.children import retain_child, spawn_detached
-from pub::incan_platform.program_name import named_program
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
 from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
@@ -64,7 +63,6 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 from trace_adapter import worker_retired, worker_waited
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.program_name import named_program
 
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4
@@ -739,9 +737,8 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
         if scope != "":
             lock = Path(endpoint.lock).name()
             scoped = owner_scope_argument(scope, f"{endpoint.generation}/{lock}")
-            if OS != "windows":
-                name = scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}")
-                command = named_program(toolchain.driver, name)
+            name = scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}")
+            command = resident_program(toolchain.driver, name)
     set_environment(command, environment)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
@@ -757,8 +754,7 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
         JsonValue.string(retirement_receipts(endpoint).0),
     ]))?)?
     clock = begin()
-    if scoped != "" and OS == "windows":
-        command.arg(scoped)
+    finish_resident_arguments(command, scoped)
     errors = error_file(endpoint)
     started_child = spawn_detached(command, Some(errors.0)).map_err((error) => f"cannot start compiler worker: {error}")
     if started_child.is_err():

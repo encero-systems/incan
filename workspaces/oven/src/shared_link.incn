@@ -1,9 +1,9 @@
 """Select local debug linkage and bind its loader generations at link time."""
 
-from rust::std::env::consts import OS
+from pub::incan_platform.host_conventions import default_link_program
 from target_selection import build_host, cross_target, toolchain_linker
 from rust::std::fs import metadata
-from program_files import unix_mode
+from program_files import unix_metadata_mode
 from request_environment import get_or
 from std.fs import Path
 from std.json import parse
@@ -96,8 +96,8 @@ pub def shared_arguments(
     # Darwin links through the driver's own linker and the SDK's `ld`; elsewhere rustc runs `cc`.
     if let Some(linker) = toolchain_linker(toolchain.sysroot, build_host())?:
         arguments += ["--link-tool", linker]
-    elif OS != "macos":
-        if let Some(linker) = search_path_program("cc"):
+    elif let Some(program) = default_link_program():
+        if let Some(linker) = search_path_program(program):
             arguments += ["--link-tool", linker]
     return Ok(arguments)
 
@@ -115,7 +115,7 @@ def search_path_program(program: str) -> Option[str]:
         candidate = Path(directory).joinpath(program)
         match metadata(candidate.0):
             Ok(info) =>
-                if let Ok(Some(mode)) = unix_mode(candidate.0, true):
+                if let Some(mode) = unix_metadata_mode(info):
                     if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
                         return Some(candidate.0)
             Err(_) => pass

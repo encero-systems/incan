@@ -9,7 +9,7 @@ is taken whole, every header under it, since only a compiler's dependency output
 """
 
 from rust::std::fs import symlink_metadata
-from program_files import program_name, unix_mode
+from program_files import program_name, unix_metadata_mode
 from std.fs import Path
 from std.toml import TomlValue
 from manifest_models import ProjectIntent
@@ -271,7 +271,7 @@ pub def loaf_archive_entries(
         data = match relative:
             "loaf.toml" => manifest
             _ => Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
-        program = match unix_mode(file, false)?:
+        program = match unix_metadata_mode(info):
             Some(mode) => (mode & 73) != 0
             None => program_name(relative)
         entries.append(TarEntry(path=relative, executable=program, data=data))

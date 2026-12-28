@@ -1,6 +1,6 @@
 """A request's environment reaches the engine as its host's text, and an entry no host can hold is refused."""
 
-from rust::std::env::consts import OS
+from rust::incan_std_primitives import os_string_from_bytes
 from rust::std::ffi import OsString
 from engine_environment import decode_entries, encode_entries
 from request_environment import EnvironmentEntry
@@ -19,7 +19,7 @@ def test_an_entry_that_is_no_text_of_this_host_is_refused_with_its_name() -> Non
     """
     name = EnvironmentEntry.text("ODD_VALUE", "").name
     decoded = decode_entries(encode_entries([EnvironmentEntry(name=name, value=b"A")]))
-    if OS == "windows":
+    if os_string_from_bytes(b"A").is_err():
         match decoded:
             Ok(_) => assert false, "an odd count of bytes was read as Windows text"
             Err(refusal) => assert "ODD_VALUE" in refusal.detail, refusal.detail

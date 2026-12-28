@@ -1,5 +1,10 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
+from pub::incan_platform.host_conventions import (
+    containment_mechanism as native_containment_mechanism, kept_variables as native_kept_variables,
+    temporary_variables as native_temporary_variables, search_path_minimum as native_search_path_minimum,
+    resident_program, finish_resident_arguments,
+)
 from rust::std::env import VarError, current_exe, var as launch_variable, var_os
 from rust::std::env::consts import OS
 from rust::std::ffi import OsString
@@ -22,7 +27,6 @@ from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
 from pub::incan_platform.toolchain_location import executable_generation
 from pub::incan_platform.path_components import same_place
 from pub::incan_platform.error_text import io_result
-from pub::incan_platform.program_name import named_program
 from target_selection import host_program, oven_program
 
 
@@ -98,11 +102,7 @@ pub def containment_mechanism(host: str) -> str:
     The mechanism that contains a governed compiler on `host` (the Platform's `OS` value), as its evidence names it:
     `none` where the host has none, as Windows has none yet.
     """
-    if host == "macos":
-        return "sandbox-exec"
-    if host == "linux":
-        return "Landlock/seccomp"
-    return "none"
+    return native_containment_mechanism(host)
 
 
 def capture_with_jobs(
@@ -198,13 +198,13 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
     console streams, in the resident directory. The starter's console interrupts do not reach the service, which
     outlives its starter, whose working directory may be deleted before its next request.
     """
-    mut command = match OWNER_SCOPE in environment and OS != "windows":
-        true => named_program(executable, scoped_program(executable, environment[OWNER_SCOPE]))
+    mut command = match OWNER_SCOPE in environment:
+        true => resident_program(executable, scoped_program(executable, environment[OWNER_SCOPE]))
         false => Command.new(executable)
     for argument in arguments:
         command.arg(argument)
-    if OWNER_SCOPE in environment and OS == "windows":
-        command.arg(owner_scope_argument(environment[OWNER_SCOPE], ""))
+    if OWNER_SCOPE in environment:
+        finish_resident_arguments(command, owner_scope_argument(environment[OWNER_SCOPE], ""))
     set_environment(command, environment)
     if "INCAN_HOME" not in environment:
         command.env("INCAN_HOME", home()?.0)
@@ -215,18 +215,11 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
 
 # The option that carries a resident's owner scope as its last argument.
 const OWNER_SCOPE_OPTION: str = "--owner-scope="
-# What a Windows child keeps from the process that starts it, whatever else its environment holds. `SystemRoot`: without
-# it a child cannot load system DLLs, make a socket or look up a name, so rustc, the linker and a build script fail.
-# `TEMP` and `TMP`: rustc and the linker write temporary files, and a temporary file needs both. A Unix child keeps
-# nothing. Each name is one variable here, so a twin in another case is never kept beside it.
-const WINDOWS_KEPT_VARIABLES: FrozenList[str] = ["SystemRoot", "TEMP", "TMP"]
 
 
 pub def kept_variables(host: str) -> list[str]:
     """The names a child on `host` (the Platform's `OS` value) keeps from its starter when its environment is set."""
-    if host == "windows":
-        return [str(name) for name in WINDOWS_KEPT_VARIABLES]
-    return []
+    return native_kept_variables(host)
 
 
 pub def temporary_variables(host: str) -> list[str]:
@@ -234,9 +227,7 @@ pub def temporary_variables(host: str) -> list[str]:
     The names that point a child at its temporary directory on `host`: `TMPDIR`, and on Windows also `TMP` and `TEMP`,
     which Windows programs read instead (without them they write in the Windows folder).
     """
-    if host == "windows":
-        return ["TMPDIR", "TMP", "TEMP"]
-    return ["TMPDIR"]
+    return native_temporary_variables(host)
 
 
 pub def search_path_minimum(host: str, system_root: str) -> str:
@@ -244,9 +235,7 @@ pub def search_path_minimum(host: str, system_root: str) -> str:
     The executable search path a compiler child gets on `host`: the system's own program folders, `/usr/bin:/bin` on
     Unix and, on Windows, `System32` and the Windows folder `system_root` names.
     """
-    if host == "windows":
-        return f"{system_root}\\System32;{system_root}"
-    return "/usr/bin:/bin"
+    return native_search_path_minimum(host, system_root)
 
 
 pub def minimal_search_path() -> str:

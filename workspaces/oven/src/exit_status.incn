@@ -4,6 +4,7 @@ child that a signal ended, with one line on stderr that names the signal. A Wind
 exception code as its status, with one line that names the exception.
 """
 
+from pub::incan_platform.host_conventions import exception_text
 from rust::std::env::consts import OS
 from rust::std::io import Write, stderr
 from rust::std::process import ExitStatus
@@ -13,13 +14,6 @@ from surfaces import invoked
 
 # The shell's convention: a process that a signal ended reports 128 plus the signal's number.
 const SIGNALED_BASE: int = 128
-# Windows ends a crashed program with an exception code as its exit code, a 32-bit value from 0xC0000000 on; a signed
-# reading of the code is negative. `crash_name` names the common crashes; another code of that range is named by number.
-const WINDOWS_FAILURE_CODES: int = 3221225472
-const WINDOWS_CODE_RANGE: int = 4294967296
-const HEX_DIGITS: str = "0123456789ABCDEF"
-
-
 pub model WaitedStatus:
     """A waited child's result as its command reports it: the exit status, and the stderr line a signal needs."""
 
@@ -79,38 +73,7 @@ pub def crash_text(code: int, host: str) -> Option[str]:
     code from 0xC0000000 on, read as an unsigned 32-bit value, such as `exception 0xC0000005 (access violation)`. None
     for an ordinary exit, and on every other host, where a crash ends a child by a signal.
     """
-    if host != "windows":
-        return None
-    unsigned = match code < 0:
-        true => code + WINDOWS_CODE_RANGE
-        false => code
-    if unsigned < WINDOWS_FAILURE_CODES or unsigned >= WINDOWS_CODE_RANGE:
-        return None
-    # Each hex digit is read by dividing, so `unsigned` itself is never stepped through.
-    mut digits = ""
-    mut divisor = 1
-    for _ in range(8):
-        digits = HEX_DIGITS[(unsigned // divisor) % 16] + digits
-        divisor = divisor * 16
-    text = f"exception 0x{digits}"
-    match crash_name(unsigned):
-        Some(name) => return Some(f"{text} ({name})")
-        None => return Some(text)
-
-
-def crash_name(code: int) -> Option[str]:
-    """
-    The name of a Windows exception code that a report names; None for another code of that range. Codes are matched
-    by their offset from 0xC0000000, which keeps every literal within a 32-bit integer.
-    """
-    match code - WINDOWS_FAILURE_CODES:
-        5 => return Some("access violation")
-        29 => return Some("illegal instruction")
-        148 => return Some("integer division by zero")
-        253 => return Some("stack overflow")
-        884 => return Some("heap corruption")
-        1033 => return Some("stack buffer overrun")
-        _ => return None
+    return exception_text(code, host)
 
 
 pub def status_code(code: int) -> i32:

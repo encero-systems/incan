@@ -9,8 +9,8 @@ use std::fs::File;
 use std::io;
 
 pub use incan_std_primitives::ownership::{
-    EntryStatus, create_private, entry_status, only_owner_opens, only_owner_reaches, path_owner, refuse_writes,
-    restrict_to_owner,
+    EntryStatus, create_private, create_private_folder, entry_status, only_owner_opens, only_owner_reaches, path_owner,
+    private_directory_permissions, refuse_writes, restrict_to_owner, temporary_entries_stable,
 };
 
 use crate::LocalStream;

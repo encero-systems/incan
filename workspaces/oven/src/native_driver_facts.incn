@@ -11,7 +11,8 @@ from files import json_text, parse_json
 from home_paths import select_bakery
 from observation import FileMetadata, file_metadata, matches_recorded_digest
 from payload_types import PayloadAdmission
-from program_files import program_name, unix_mode
+from program_files import program_name
+from pub::incan_platform.host_conventions import unix_status_mode
 from rust_bakery import rust_unit_name
 from rust_macro_files import macro_receipt_name, macro_sdk_receipt
 from unit_publication import verified_payload
@@ -94,9 +95,9 @@ def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue],
         or len(fact.files) != expected_members
     ):
         return Err(f"the producing Bakery names another native binary Fact: {binary.0}")
-    mode = member_mode(binary)?
+    mode = member_mode(binary, executable_info)
     require_member(fact, binary.name(), executable, executable_info, mode, true)?
-    require_member(fact, scan.name(), dependencies, dependency_info, member_mode(scan)?, false)?
+    require_member(fact, scan.name(), dependencies, dependency_info, member_mode(scan, dependency_info), false)?
     document = parse_json(layout_fact_text(fact, "rust binary")?)?
     return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(mode)})))
 
@@ -118,17 +119,17 @@ def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], s
     return Ok((admission, info))
 
 
-def member_mode(path: Path) -> Result[int, str]:
+def member_mode(path: Path, info: FileMetadata) -> int:
     """
     The permission bits of a selected member: its own on Unix. Windows has no mode bits, so there a member named as a
     program has the mode a pack gives a program, and any other member that of a plain file.
     """
-    match unix_mode(path.0, false)?:
-        Some(mode) => return Ok(mode % 4096)
+    match unix_status_mode(info.mode):
+        Some(mode) => return mode % 4096
         None =>
             if program_name(path.name()):
-                return Ok(493)
-            return Ok(420)
+                return 493
+            return 420
 
 
 def require_member(

@@ -32,8 +32,9 @@ pub use mirror_path::mirror_relative;
 pub use named_program::named_program;
 pub use names::{folder_name, folder_name_target, immutable_file_name, name_leads_to, remove_file_name, retire_folder};
 pub use ownership::{
-    EntropySource, EntryStatus, create_private, entry_status, only_owner_opens, only_owner_reaches, own_owner,
-    path_owner, peer_owner, refuse_writes, restrict_to_owner,
+    EntropySource, EntryStatus, create_private, create_private_folder, entry_status, only_owner_opens,
+    only_owner_reaches, own_owner, path_owner, peer_owner, private_directory_permissions, refuse_writes,
+    restrict_to_owner, temporary_entries_stable,
 };
 #[cfg(unix)]
 pub use process_boundary::{
@@ -75,6 +76,14 @@ pub use compiler_containment::{
     open_job_pool, own_program_loader, refuse_writable_executable_grants,
 };
 
+pub use host_conventions::{
+    archive_program, compiler_environment_names, containment_mechanism, default_link_program, exception_text,
+    finish_resident_arguments, harness_program, host_triple, invocation_name, kept_variables, listed_member,
+    member_attributes, null_device, open_member_hint, resident_program, same_program_name, search_path_minimum,
+    temporary_variables, unix_metadata_mode, unix_mode, unix_status_mode,
+};
+
+pub use program_alias::{prepare_program_alias, publish_program_alias};
 mod access_checks;
 mod closing;
 mod compiler_containment;
@@ -82,6 +91,7 @@ mod detached_process;
 mod endpoint_folder;
 mod filesystem_volume;
 mod folder_owner;
+mod host_conventions;
 #[cfg(test)]
 mod local_sockets_tests;
 mod mirror_path;
@@ -96,6 +106,7 @@ mod process_group;
 mod process_leases;
 mod process_list;
 mod process_table;
+mod program_alias;
 mod program_replacement;
 mod programs;
 mod request_jobs;

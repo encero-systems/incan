@@ -43,6 +43,68 @@ pub fn os_string_from_bytes(bytes: Vec<u8>) -> io::Result<OsString> {
     }
 }
 
+/// Validate the host transport without constructing or copying an OS string. Unix admits arbitrary bytes; Windows
+/// admits arbitrary UTF-16 units, including unpaired surrogates, but refuses an odd byte count.
+pub fn validate_os_bytes(bytes: &[u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    if bytes.len() % 2 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "odd byte count in Windows text",
+        ));
+    }
+    let _ = bytes;
+    Ok(())
+}
+
+/// Whether a validated host-transport string contains a NUL code unit, without decoding it or copying its payload.
+pub fn os_bytes_contain_nul(bytes: &[u8]) -> bool {
+    #[cfg(unix)]
+    {
+        bytes.contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        bytes.chunks_exact(2).any(|unit| unit == [0, 0])
+    }
+}
+
+/// Compare a transported environment name with Unicode text without copying Unix name bytes. Windows decodes its
+/// UTF-16 transport and applies the same system name comparison as native environment lookup.
+pub fn environment_bytes_named(bytes: &[u8], name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        bytes == name.as_bytes()
+    }
+    #[cfg(windows)]
+    {
+        environment_bytes_text(bytes).is_ok_and(|found| crate::same_environment_name(&found, name))
+    }
+}
+
+/// Decode a borrowed environment value as Unicode on this host. Invalid UTF-8 or UTF-16 is an error; no replacement
+/// characters or intermediate OS-string copy are introduced. The returned string owns the one decoded value.
+pub fn environment_bytes_text(bytes: &[u8]) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+    #[cfg(windows)]
+    {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "odd byte count in Windows text",
+            ));
+        }
+        let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+        String::from_utf16(&units).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{os_string_bytes, os_string_from_bytes};
@@ -51,9 +113,18 @@ mod tests {
     /// Every kind of text comes back as it was.
     #[test]
     fn a_text_survives_the_round_trip() -> std::io::Result<()> {
-        for text in ["", "PATH", "größe имя 名前", "\u{1F600}", "a\nb"] {
+        for text in ["", "PATH", "größe имя 名前", "\u{1F600}", "a\nb", "a\0b"] {
             let text = OsString::from(text);
-            assert_eq!(os_string_from_bytes(os_string_bytes(&text))?, text);
+            let bytes = os_string_bytes(&text);
+            super::validate_os_bytes(&bytes)?;
+            assert_eq!(
+                super::os_bytes_contain_nul(&bytes),
+                text.to_string_lossy().contains('\0')
+            );
+            assert_eq!(super::environment_bytes_text(&bytes)?, text.to_string_lossy());
+            assert!(super::environment_bytes_named(&bytes, &text.to_string_lossy()));
+            assert!(!super::environment_bytes_named(&bytes, "another name"));
+            assert_eq!(os_string_from_bytes(bytes)?, text);
         }
         Ok(())
     }

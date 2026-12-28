@@ -1,5 +1,6 @@
 """Transfer a request's invocation environment in bounded, disposable engine pages."""
 
+from rust::incan_std_primitives import os_bytes_contain_nul
 from engine_channel import Channel
 from engine_messages import EnvironmentPage, EnvironmentRequest, Message
 from engine_replies import send
@@ -102,13 +103,10 @@ pub def decode_entries(encoded: bytes) -> Result[list[EnvironmentEntry], Refusal
 def has_nul(entry: Borrowed[EnvironmentEntry]) -> bool:
     """
     Whether the entry's name or value, read as this host's text, holds a NUL, which no environment entry can hold on
-    any host. A received entry has already been read, so both reads succeed.
+    any host. The primitive reads the validated transport bytes directly, without copying or decoding either value.
     """
-    for text in [entry.os_name(), entry.os_value()]:
-        if let Ok(found) = text:
-            if "\x00" in str(found.to_string_lossy()):
-                return true
-    return false
+    return os_bytes_contain_nul(entry.name) or os_bytes_contain_nul(entry.value)
+
 
 
 pub def environment_order() -> Refusal:

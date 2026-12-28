@@ -15,9 +15,52 @@ mod windows;
 #[cfg(windows)]
 use windows as host;
 #[cfg(windows)]
-pub use windows::{
-    create_private_folder, entry_and_place, private_command, process_owner, take_over_from, would_take_over_from,
-};
+pub use windows::{entry_and_place, private_command, process_owner, take_over_from, would_take_over_from};
+
+/// Create a new directory that only this user can reach from its creating call. An existing name is refused.
+/// Unix creates mode 0700 subject to umask; Windows supplies the private access list to CreateDirectoryW.
+pub fn create_private_folder(path: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        crate::path_spelling::check_new_name(path.as_ref())?;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_private_folder(path)
+    }
+}
+
+/// Whether an observed directory has the private scratch access contract. Unix requires exactly mode 0700 from the
+/// caller's entry observation; Windows reads the access list, since its status mode is an attribute word.
+pub fn private_directory_permissions(path: &str, observed_mode: i64) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Ok(observed_mode & 0o7777 == 0o700)
+    }
+    #[cfg(windows)]
+    {
+        let _ = observed_mode;
+        only_owner_reaches(path)
+    }
+}
+
+/// Whether another user can replace entries in this temporary directory, independently of their own access lists.
+/// Unix sticky directories protect their entries; Windows asks the directory's effective replacement rights.
+pub fn temporary_entries_stable(path: &str) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        Ok(mode & 0o022 == 0 || mode & 0o1000 != 0)
+    }
+    #[cfg(windows)]
+    {
+        Ok(others_who_may_replace(path)?.is_empty())
+    }
+}
 
 /// The owner of the file or folder at `path`, following a link.
 pub fn path_owner(path: &str) -> io::Result<String> {
@@ -295,6 +338,15 @@ mod tests {
     #[test]
     fn a_restricted_folder_is_its_owners_alone() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempdir()?;
+        let private = root.path().join("created private");
+        let private_name = private.to_str().ok_or("not Unicode")?;
+        super::create_private_folder(private_name)?;
+        assert!(only_owner_reaches(private_name)?);
+        assert!(super::create_private_folder(private_name).is_err());
+        assert!(super::temporary_entries_stable(private_name)?);
+        let status = super::entry_status(private_name)?;
+        assert!(super::private_directory_permissions(private_name, status.status.mode)?);
+
         let folder = root.path().join("private é");
         fs::create_dir(&folder)?;
         let name = folder.to_str().ok_or("the folder's name is not Unicode")?;
