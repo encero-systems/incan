@@ -4,6 +4,9 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from closure_fixture import LOAVES_PUB, archived, indexed, items, produce_closure, registry_entry, rooted, text
+from closure_operator_index import selected_operator_index
+from rust_registry import read_registry_units
+from pub::incan_registry_contract import ROOT_FILE
 from codegen import SOURCE_PREFIX
 from files import make_directory, parse_json, read, read_bytes, write
 from lock_format import (
@@ -201,7 +204,23 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     fixture_index(index, "tiny-b", second)?
     rooted(index)?
     lock = root.joinpath("app.oven.lock")
-    target = host_triple(rust_compiler(load_toolchain()?))?
+    toolchain = load_toolchain()?
+    target = host_triple(rust_compiler(toolchain))?
+    admitted = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
+    assert selected_operator_index(index.0, admitted)?.issuer == LOAVES_PUB
+    typed_index = root.joinpath("typed-index")
+    rooted(typed_index, typed=true)?
+    assert selected_operator_index(typed_index.0, admitted)?.issuer == LOAVES_PUB
+    linked_index = root.joinpath("linked-index")
+    rooted(linked_index, typed=true)?
+    invalid = root.joinpath("invalid-root-bytes")
+    write(invalid, "not a registry root")?
+    public_root = linked_index.joinpath(ROOT_FILE)
+    io_result(public_root.unlink())?
+    io_result(public_root.symlink_to(invalid))?
+    match selected_operator_index(linked_index.0, admitted):
+        Ok(_) => return Err("a linked registry root was admitted")
+        Err(message) => assert "no physical registry public root" in message, message
     fixture_lock(lock, first, second, target)?
     original = read(lock)?
     result = root.joinpath("result")

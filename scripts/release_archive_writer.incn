@@ -13,6 +13,7 @@ tree, and each source archive's digest. Every fetched byte is checked against th
 from host_programs import program_name
 from std.fs import Path
 from std.json import JsonValue
+from registry_index_reader import IndexReader, index_root_member
 from native_build import NativeContext, require_native_step, step
 from registry_checksums import REGISTRY_CHECKSUMS
 from registry_feature_manifest import source_defines_default
@@ -53,7 +54,7 @@ pub model ArchiveWriterPlan:
 
     pub def index_members(self) -> list[str]:
         """The regular index files that describe every pinned and installed Loaf, and the registry root."""
-        mut members = ["keys/root.json"]
+        mut members: list[str] = ["keys"]
         for unit in self.units + [self.installed]:
             members.append(f"index/{unit.loaf}")
             members.append(f"{unit.loaf}/{unit.version}")
@@ -149,8 +150,13 @@ def installed_units(toolchain: Path, plan: ArchiveWriterPlan) -> Result[bool, st
 pub def stage_registry_index(
     context: NativeContext, root: Path, issuer: str, index_commit: str, index_tree: str, members: list[str],
     phase: str = "archive-writer",
-) -> Result[None, str]:
-    """Project only the needed regular files of the pinned index commit, after checking its commit and tree."""
+) -> Result[IndexReader, str]:
+    """
+    1. Authenticate the fetched index against the pinned commit and tree.
+    2. Require every requested member and project only regular files from that tree.
+    3. Admit the contract root under the pinned registry identity.
+    """
+    # 1. The transport's selected ref never replaces either committed identity.
     checkout = root.joinpath("index-git")
     io_result(checkout.mkdir(false, false))?
     git(context, checkout, phase, "init", ["init", "--quiet"])?
@@ -162,14 +168,24 @@ pub def stage_registry_index(
     tree = command_text("git", ["-C", checkout.0, "rev-parse", "--verify", "FETCH_HEAD^{tree}"])?.strip()
     if commit != index_commit or tree != index_tree:
         return Err("the fetched registry index differs from the pinned commit and tree")
+    # 2. A missing subtree is a named refusal even when other requested members exist.
     listing = command_text("git", ["-C", checkout.0, "ls-tree", "-r", commit, "--"] + members)?
-    for row in listing.strip().split("\n"):
-        if not row.startswith("100644 blob "):
-            return Err(f"the pinned registry index has a non-regular entry: {row}")
+    entries = [row.split("\t")[1] for row in listing.strip().split("\n") if "\t" in row]
+    member = index_root_member(entries)?
+    mut selected: list[str] = []
+    for requested in members:
+        match requested:
+            "keys" => selected.append(member)
+            _ => selected.append(requested)
+    requested = [
+        row for row in listing.split("\n")
+        if "\tkeys/" not in row or row.split("\t")[1] == member
+    ]
+    require_index_members("\n".join(requested), selected)?
     projection = root.joinpath("index.tar")
     git(context, checkout, phase, "archive", [
         "archive", "--format=tar", f"--output={projection.0}", commit, "--",
-    ] + members)?
+    ] + selected)?
     index = root.joinpath("index")
     io_result(index.mkdir(false, false))?
     unpack = step(
@@ -177,10 +193,34 @@ pub def stage_registry_index(
         context.evidence.joinpath(f"{phase}-index-unpack.log"),
     )
     require_native_step(context, unpack)?
-    registry = manifest_string(read_json(index.joinpath("keys/root.json"))?, "registry")?
-    if f"sha256:{registry}" != issuer:
-        return Err("the pinned registry index names another registry root")
+    # 3. The same typed root supplies downstream enrollment without another read.
+    return read_index_root(index, issuer)
+
+
+pub def require_index_members(listing: str, members: list[str]) -> Result[None, str]:
+    """Require every requested file or subtree in the authenticated tree, with only regular blob descendants."""
+    mut present: set[str] = set()
+    for row in listing.strip().split("\n"):
+        if row == "":
+            continue
+        if not row.startswith("100644 blob ") or "\t" not in row:
+            return Err(f"the pinned registry index has a non-regular entry: {row}")
+        path = row.split("\t")[1]
+        parts = path.split("/")
+        for end in range(1, len(parts) + 1):
+            present.add("/".join(parts[:end]))
+    for member in members:
+        if member not in present:
+            return Err(f"the pinned registry index lacks required member: {member}")
     return Ok(None)
+
+
+pub def read_index_root(index: Path, issuer: str) -> Result[IndexReader, str]:
+    """Select the index root once and bind its decoded identity to the caller's pin."""
+    root = IndexReader.open(index)?
+    if f"sha256:{root.authority.registry}" != issuer:
+        return Err("the pinned registry index names another registry root")
+    return Ok(root)
 
 
 def git(context: NativeContext, checkout: Path, phase: str, operation: str, arguments: list[str]) -> Result[None, str]:

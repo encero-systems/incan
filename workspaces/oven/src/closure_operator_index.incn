@@ -3,8 +3,7 @@
 from std.fs import Path
 from closure_legacy_selection import installed_selection
 from closure_sources import SourceIndex
-from files import read_json
-from json_fields import required_text
+from registry_index_reader import IndexReader, index_root_member
 from registry_configuration import configured_registries, configured_root
 from registry_units import RegistryUnits
 from pub::incan_platform.error_text import io_result
@@ -14,19 +13,21 @@ pub def selected_operator_index(index: str, admitted: RegistryUnits) -> Result[S
     """Join the operator's explicit index to an installed issued root or independent operator registration."""
     root = io_result(Path(index).resolve())?
     keys = root.joinpath("keys")
-    document = keys.joinpath("root.json")
-    if not keys.is_dir() or keys.is_symlink() or not document.is_file() or document.is_symlink():
+    if not keys.is_dir() or keys.is_symlink():
         return Err(f"{index}: the explicitly selected index has no physical registry public root")
-    value = read_json(document)?
-    if required_text(value, "schema")? != "loaves.pub/root/1":
-        return Err(f"{document.0}: invalid registry public root schema")
-    issuer = "sha256:" + required_text(value, "registry")?
-    verified = configured_root(issuer, required_text(value, "root")?)?
+    member = index_root_member([f"keys/{entry.name()}" for entry in io_result(keys.iterdir())?])?
+    document = root.joinpath(member)
+    if not document.is_file() or document.is_symlink():
+        return Err(f"{index}: the explicitly selected index has no physical registry public root")
+    reader = IndexReader.open(root)?
+    reader.require_operator_schema()?
+    issuer = "sha256:" + reader.authority.registry
+    verified = configured_root(issuer, reader.authority.root)?
     if installed_loaves_pub(issuer, admitted)?:
-        return Ok(SourceIndex(root=root, issuer=issuer, allow_legacy=true))
+        return Ok(SourceIndex(root=root, issuer=issuer, allow_legacy=true, reader=Some(reader)))
     for registration in configured_registries(root)?:
         if registration.root.registry == verified.registry:
-            return Ok(SourceIndex(root=root, issuer=issuer))
+            return Ok(SourceIndex(root=root, issuer=issuer, reader=Some(reader)))
     return Err(f"{document.0}: no admitted registry root for the explicitly selected publisher index")
 
 

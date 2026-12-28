@@ -87,6 +87,9 @@ pub def launcher_copies() -> list[LauncherCopy]:
         LauncherCopy(copy="scripts/relink_seed_search.incn", original="scripts/relink_start/relink_seed_search.incn"),
         LauncherCopy(copy="scripts/rust_release_pin.incn", original="workspaces/oven/src/rust_release_pin.incn"),
         LauncherCopy(copy="workspaces/contracts/src/unit_text.incn", original="scripts/unit_text.incn"),
+        LauncherCopy(
+            copy="workspaces/oven/src/registry_index_reader.incn", original="scripts/registry_index_reader.incn",
+        ),
     ]
 
 

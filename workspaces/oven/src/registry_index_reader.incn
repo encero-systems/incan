@@ -1,0 +1,176 @@
+"""
+Checked copy of scripts/registry_index_reader.incn, guarded by scripts/check_launcher_copies.incn.
+
+The bootstrap stages the scripts beside the seed's Oven, whose manifest cannot name another shared Loaf.
+"""
+
+from std.fs import Path
+from std.json import JsonError, JsonValue
+from std.primitives.reflection import ShapeInfo
+from pub::incan_registry_contract import (
+    IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RecordTypeReader, RegistryRequest, RegistryRoot,
+)
+
+# The existing released seed's root spelling, retained for the reader-only release.
+const JSON_ROOT: str = "keys/root.json"
+
+
+pub def index_root_member(members: list[str]) -> Result[str, str]:
+    """Select the format only from the root record the index holds; ambiguous or absent roots refuse."""
+    roots = [member for member in members if member in [ROOT_FILE, JSON_ROOT]]
+    if len(roots) != 1:
+        return Err("the registry index must hold exactly one root record")
+    return Ok(roots[0])
+
+
+pub class IndexRow:
+    """One immutable row view owned by its staged package; consumers share the class handle."""
+
+    typed: bool = false
+    version_value: str = ""
+    revision_value: int = 0
+    checksum_value: str = ""
+    yanked_value: bool = false
+    name_value: str = ""
+    manifest_value: str = ""
+    dependencies: list[IndexDependency] = []
+    original: JsonValue = JsonValue.null()
+
+    @staticmethod
+    pub def from_typed(row: IndexVersion) -> IndexRow:
+        """Move the consumed coordinates and declarations into one local view; release unused publication facts."""
+        return IndexRow(
+            typed=true, version_value=row.version, revision_value=row.revision(), checksum_value=row.cksum,
+            yanked_value=row.yanked, name_value=row.name, manifest_value=row.manifest, dependencies=row.deps,
+        )
+
+    @staticmethod
+    pub def from_json(row: JsonValue) -> IndexRow:
+        """Keep the existing JSON row unchanged until the pin move deletes this alternative."""
+        return IndexRow(original=row)
+
+    pub def version(self) -> Result[str, str]:
+        """The version spelling used by exact pin and lock selection."""
+        if self.typed:
+            return Ok(self.version_value)
+        return string(self.original, "vers")
+
+    pub def revision(self) -> Result[int, str]:
+        """The adopted revision, never a request to choose a newer one."""
+        if self.typed:
+            return Ok(self.revision_value)
+        adopted = json(self.original.require("adopted"))?
+        return adopted.require("revision").and_then((value) => value.expect_int()).map_err(
+            (error) => error.message(),
+        )
+
+    pub def checksum(self) -> Result[str, str]:
+        """The issued archive digest at this exact row."""
+        if self.typed:
+            return Ok(self.checksum_value)
+        return string(self.original, "cksum")
+
+    pub def yanked(self) -> Result[bool, str]:
+        """The row's existing fresh-selection exclusion."""
+        if self.typed:
+            return Ok(self.yanked_value)
+        return self.original.require("yanked").and_then((value) => value.expect_bool()).map_err(
+            (error) => error.message(),
+        )
+
+    pub def requests(self) -> Result[list[RegistryRequest], str]:
+        """The declared requirements used to find release version alternatives."""
+        if self.typed:
+            return Ok([
+                RegistryRequest(loaf=edge.loaf, requirement=edge.req, features=[]) for edge in self.dependencies
+            ])
+        edges = self.original.require("deps").and_then((value) => value.expect_array()).map_err(
+            (error) => error.message(),
+        )?
+        mut requests: list[RegistryRequest] = []
+        for edge in edges:
+            requests.append(RegistryRequest(loaf=string(edge, "loaf")?, requirement=string(edge, "req")?, features=[]))
+        return Ok(requests)
+
+    pub def manifest(self) -> Result[Option[str], str]:
+        """The recorded manifest locator, absent only in the original one-row bake fixture."""
+        if self.typed:
+            return Ok(Some(self.manifest_value))
+        if self.original.get("manifest") is None:
+            return Ok(None)
+        return Ok(Some(string(self.original, "manifest")?))
+
+    pub def name(self) -> Result[Option[str], str]:
+        """The recorded package name, absent only in the original one-row bake fixture."""
+        if self.typed:
+            return Ok(Some(self.name_value))
+        if self.original.get("name") is None:
+            return Ok(None)
+        return Ok(Some(string(self.original, "name")?))
+
+
+pub model IndexPackage:
+    """One package's decoded rows retained for the calling stage."""
+
+    pub records: list[IndexRow]
+
+
+pub class IndexReader:
+    """One root-format decision and reusable typed reader for an immutable staged index."""
+
+    root: Path
+    pub member: str
+    pub authority: RegistryRoot
+    original: Option[JsonValue] = None
+
+    @staticmethod
+    pub def open(root: Path) -> Result[IndexReader, str]:
+        """Admit exactly the root the physical index holds, without examining package file contents."""
+        members = [member for member in [ROOT_FILE, JSON_ROOT] if root.joinpath(member).is_file()]
+        member = index_root_member(members)?
+        path = root.joinpath(member)
+        if member == ROOT_FILE:
+            data = path.read_bytes().map_err((error) => error.message())?
+            authority = RegistryRoot.read(data)?
+            return Ok(IndexReader(root=root, member=member, authority=authority))
+        value = json(JsonValue.parse(path.read_text("utf-8", "strict").map_err((error) => error.message())?))?
+        authority = RegistryRoot(registry=string(value, "registry")?, root=string(value, "root")?)
+        return Ok(IndexReader(root=root, member=member, authority=authority, original=Some(value)))
+
+    pub def require_operator_schema(self) -> Result[None, str]:
+        """Keep the operator intake's existing JSON root schema comparison on its original call path."""
+        if let Some(value) = self.original:
+            if string(value, "schema")? != "loaves.pub/root/1":
+                return Err(f"{self.root.joinpath(self.member).0}: invalid registry public root schema")
+        return Ok(None)
+
+    pub def packages(self, names: list[str]) -> Result[Dict[str, IndexPackage], str]:
+        """Decode each requested package once and share typed metadata work across the whole staging batch."""
+        mut admitted: Dict[str, IndexPackage] = {}
+        if self.member == ROOT_FILE:
+            reader = RecordTypeReader.create([ShapeInfo.of[IndexVersion]()])?
+            for loaf in names:
+                path = self.root.joinpath(f"index/{loaf}")
+                data = path.read_bytes().map_err((error) => error.message())?
+                package = PackageIndex.from_records(reader.read[IndexVersion](data)?, Some(loaf))?
+                rows = [IndexRow.from_typed(package.records[key]) for key in sorted(package.records.keys())]
+                admitted[loaf] = IndexPackage(records=rows)
+            return Ok(admitted)
+        for loaf in names:
+            path = self.root.joinpath(f"index/{loaf}")
+            mut rows: list[IndexRow] = []
+            for line in path.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+                if line.strip() != "":
+                    rows.append(IndexRow.from_json(json(JsonValue.parse(line))?))
+            admitted[loaf] = IndexPackage(records=rows)
+        return Ok(admitted)
+
+
+def string(value: Borrowed[JsonValue], key: str) -> Result[str, str]:
+    """The JSON-era required string field, moved here with the old index branch."""
+    return value.require(key).and_then((item) => item.expect_str()).map_err((error) => error.message())
+
+
+def json[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """Keep the old JSON reader's error text at the cutover boundary."""
+    return result.map_err((error) => error.message())
