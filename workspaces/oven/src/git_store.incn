@@ -289,7 +289,7 @@ pub class GitStore:
         mut selection = GitSourceSelection(
             root=stage.path(), members=members,
             read_blob=(object_id) => git(
-                ["--git-dir", mirror.0, "cat-file", "blob", object_id],
+                ["--git-dir", mirror.0.clone(), "cat-file", "blob", object_id],
                 f"cannot read selected source of {pin.repository} at {pin.commit}",
             ),
         )

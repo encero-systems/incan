@@ -26,6 +26,7 @@ pub(crate) fn select(method: FloatMethodId, receiver: &PlanType, span: &SourceSp
     };
     let return_type = if predicate { PlanType::Bool } else { PlanType::Float };
     Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{width}::{}", as_str(method)),
         type_arguments: Vec::new(),
         parameters,

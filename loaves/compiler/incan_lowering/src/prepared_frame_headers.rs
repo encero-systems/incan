@@ -174,6 +174,7 @@ mod tests {
         let mut calls = Vec::new();
         for size in 0..64 {
             let first = ExternalFunction {
+                loan_contract: Default::default(),
                 path: "crate::read".into(),
                 type_arguments: vec![PlanType::NativeArray(vec![PlanType::Int], size)],
                 parameters: vec![PlanType::StringRef],

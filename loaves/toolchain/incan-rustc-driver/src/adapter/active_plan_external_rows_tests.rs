@@ -6,6 +6,7 @@ use crate::plan::{ExternalFunction, PlanType};
 /// One declaration of `native::extent` at a line, with its checked result.
 fn at(line: i64, return_type: PlanType) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "native::extent".into(),
         type_arguments: vec![PlanType::Int],
         parameters: Vec::new(),
@@ -32,4 +33,23 @@ fn a_folded_call_site_reads_only_a_single_abi_row() {
         Some(0)
     );
     assert_eq!(external_row(&several, Some([].into_iter()), [].into_iter()), None);
+    let mut payload = at(2, PlanType::Int);
+    payload.loan_contract.container_payloads = vec![0];
+    let scalar_contracts = [at(1, PlanType::Int), payload.clone()];
+    assert_eq!(
+        external_row(&scalar_contracts, Some([].into_iter()), [0, 1].into_iter()),
+        Some(0)
+    );
+    let mut callback = at(1, PlanType::Int);
+    callback.type_arguments = vec![PlanType::ExclusiveClosure(vec![PlanType::Unit])];
+    payload.type_arguments = callback.type_arguments.clone();
+    let different_contracts = [callback, payload];
+    assert_eq!(
+        external_row(&different_contracts, Some([].into_iter()), [0, 1].into_iter()),
+        None
+    );
+    assert_eq!(
+        external_row(&different_contracts, Some([1].into_iter()), [0, 1].into_iter()),
+        Some(1)
+    );
 }

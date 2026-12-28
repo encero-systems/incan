@@ -137,28 +137,55 @@ impl TypeChecker {
     /// checking, so each payload must itself be new or copyable. A read of a stored value is never fresh. The body
     /// decides separately whether an appended local binding is given up at that read (`appended_values`).
     pub(super) fn is_fresh_value(&self, expr: &Spanned<Expr>) -> bool {
+        self.fresh_value_with_reads(expr, true)
+    }
+
+    /// A result may reuse a stored value only through its checked Copy guarantee. Fresh owned call results still
+    /// follow their named function's input and return contract; constructor payloads never acquire an implicit clone.
+    pub(in crate::typechecker) fn is_fresh_or_copy_value(&self, expr: &Spanned<Expr>) -> bool {
+        self.fresh_value_with_reads(expr, false)
+            || self
+                .type_info
+                .expr_type(expr.span)
+                .is_some_and(|ty| self.input_copy_value(ty))
+    }
+
+    /// Identify a call that constructs storage from its arguments, using the checked declaration identity or
+    /// selected field binding. Fresh-value classification and closure input proof share this constructor boundary.
+    pub(in crate::typechecker) fn is_constructor_call(&self, span: crate::ast::Span) -> bool {
+        self.type_info.resolved_identity(span).is_some_and(|identity| {
+            matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Variant
+                    | SemanticSourceTargetKind::Model
+                    | SemanticSourceTargetKind::Class
+                    | SemanticSourceTargetKind::Newtype
+            ) || identity.origin == SymbolOrigin::Builtin
+                && constructors::from_str(&identity.declaration_name).is_some()
+        }) || self.type_info.calls.constructor_field_bindings.contains_key(&span)
+    }
+
+    /// Apply the existing fresh-value classification with the boundary's permitted stored reads. Ordinary append
+    /// materialization permits Clone; a repeatable closure result permits only Copy unless its body clones explicitly.
+    fn fresh_value_with_reads(&self, expr: &Spanned<Expr>, clone_reads: bool) -> bool {
         let arguments_are_fresh_or_copyable = |args: &[CallArg]| {
             args.iter().all(|arg| match arg {
-                CallArg::Positional(value) | CallArg::Named(_, value) => self.is_fresh_or_copyable_value(value),
+                CallArg::Positional(value) | CallArg::Named(_, value) => {
+                    if clone_reads {
+                        self.is_fresh_or_copyable_value(value)
+                    } else {
+                        self.is_fresh_or_copy_value(value)
+                    }
+                }
                 CallArg::PositionalUnpack(_) | CallArg::KeywordUnpack(_) => false,
             })
         };
         match &expr.node {
             Expr::Literal(_) | Expr::FString(_) => true,
-            Expr::Paren(inner) | Expr::Try(inner) => self.is_fresh_value(inner),
+            Expr::Paren(inner) | Expr::Try(inner) => self.fresh_value_with_reads(inner, clone_reads),
             Expr::Constructor(_, args) => arguments_are_fresh_or_copyable(args),
             Expr::Call(_, _, args) | Expr::MethodCall(_, _, _, args) => {
-                if self.type_info.resolved_identity(expr.span).is_some_and(|identity| {
-                    matches!(
-                        identity.kind,
-                        SemanticSourceTargetKind::Variant
-                            | SemanticSourceTargetKind::Model
-                            | SemanticSourceTargetKind::Class
-                            | SemanticSourceTargetKind::Newtype
-                    ) || identity.origin == SymbolOrigin::Builtin
-                        && constructors::from_str(&identity.declaration_name).is_some()
-                }) || self.type_info.calls.constructor_field_bindings.contains_key(&expr.span)
-                {
+                if self.is_constructor_call(expr.span) {
                     return arguments_are_fresh_or_copyable(args);
                 }
                 self.type_info.expr_type(expr.span).is_some_and(|ty| {

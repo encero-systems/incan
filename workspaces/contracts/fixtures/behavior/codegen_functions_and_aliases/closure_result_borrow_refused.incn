@@ -1,0 +1,12 @@
+# behavior: A closure result carrying a borrow is refused at its source until callable signatures can name the loan
+# expect-diagnostic: INCAN-T0126
+
+"""Exercise the borrow refused closure result contract."""
+
+
+def main() -> None:
+    """Keep the source alive, while exposing the missing callback result-source contract."""
+    items = [7]
+    view: Borrowed[list[int]] = items
+    result = () => (1, Some(view))
+    result()

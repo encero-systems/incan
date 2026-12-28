@@ -159,6 +159,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     let mut unit = plan(vec![unchanged, changed, helpers[0].clone(), helpers[1].clone()], &[]);
     unit.enums.push(layout);
     unit.externals.push(ExternalFunction {
+        loan_contract: Default::default(),
         path: "rustself_native::native_len".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

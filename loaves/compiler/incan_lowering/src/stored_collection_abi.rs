@@ -44,6 +44,7 @@ impl<'a> FrozenStoredWalk<'a> {
             _ => return Err("stored frozen collection has invalid kind or arity".into()),
         };
         let view = ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: elements.clone(),
             parameters: vec![shared_receiver_type(native.clone())?],
@@ -102,6 +103,7 @@ impl StoredHashWalk {
         let iterator = PlanType::HashedIterator(collection_arguments(native));
         let length = collection_declaration(native, "length", vec![reference.clone()], PlanType::Int, span)?;
         let start = ExternalFunction {
+            loan_contract: Default::default(),
             path: "core::iter::IntoIterator::into_iter".into(),
             type_arguments: vec![reference.clone()],
             parameters: vec![reference],
@@ -109,6 +111,7 @@ impl StoredHashWalk {
             span: span.clone(),
         };
         let next = ExternalFunction {
+            loan_contract: Default::default(),
             path: "core::iter::Iterator::next".into(),
             type_arguments: vec![iterator.clone()],
             parameters: vec![PlanType::ScalarMutRef(vec![iterator])],
@@ -136,6 +139,7 @@ impl StoredHashWalk {
             span,
         )?;
         let start = ExternalFunction {
+            loan_contract: Default::default(),
             path: "incan_native_runtime::walk_dict_entries".into(),
             type_arguments: arguments.clone(),
             parameters: vec![reference],
@@ -143,6 +147,7 @@ impl StoredHashWalk {
             span: span.clone(),
         };
         let next = ExternalFunction {
+            loan_contract: Default::default(),
             path: "incan_native_runtime::next_dict_entry".into(),
             type_arguments: arguments,
             parameters: vec![PlanType::ScalarMutRef(vec![iterator])],

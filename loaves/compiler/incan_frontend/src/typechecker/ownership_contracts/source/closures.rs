@@ -209,8 +209,9 @@ impl Builder<'_> {
         Ok(value.incoming)
     }
 
-    /// Evaluate checked captures in order. An ordinary inline value may copy a capture into its own environment.
-    /// Copies of the outer value still preserve dependencies held inside that value.
+    /// Evaluate checked captures in order from the invocation's shared transfer facts. Only a reusable ordinary
+    /// inline value may snapshot a non-Copy capture; consuming results transfer it at construction. Copies of the
+    /// outer value still preserve dependencies held inside that value.
     fn evaluate_closure_captures(
         &mut self,
         closure: &Spanned<Expr>,
@@ -277,16 +278,21 @@ impl Builder<'_> {
                 && self.checker.is_clone_type(&capture.ty)
                 && !self.checker.type_holds_borrow(&capture.ty)
                 && !self.checker.type_holds_native_loan(&capture.ty);
-            // A Copy capture can read through a loan into the new environment without transferring its source.
-            let copies_value = !capture.writes
-                && (self.copy_value(&capture.ty) || (!retained_place && project_owned_captures && can_snapshot));
             let static_reader = self.static_effects.is_some()
                 && self.graph.dependent_locals.contains_key(&identity)
                 && (capture.ty.iterator_item_type().is_some()
                     || matches!(&capture.ty,
                     ResolvedType::Generic(name, _) if incan_lang::lang::types::collections::from_str(name)
                         == Some(incan_lang::lang::types::collections::CollectionTypeId::Generator)));
-            let transfers_capture = !copies_value && (transfers.contains(&identity) || static_reader);
+            // Invocation consumes its owned environment even when ordinary capture creation supplied a snapshot.
+            let consumes_capture = transfers.contains(&identity) || static_reader;
+            consumes_environment |= consumes_capture;
+            // Only Copy values remain readable after a consuming capture. Ordinary argument adaptation cannot
+            // turn this checked transfer into a hidden clone, even when the capture's type implements Clone.
+            let copies_value = !capture.writes
+                && (self.copy_value(&capture.ty)
+                    || (!consumes_capture && !retained_place && project_owned_captures && can_snapshot));
+            let transfers_capture = !copies_value && consumes_capture;
             if transfers_capture && retained_place {
                 return Err(refuse(
                     "an owning closure capture cannot transfer from a borrowed place",
@@ -295,7 +301,6 @@ impl Builder<'_> {
             if copies_value || transfers_capture {
                 let access = if transfers_capture {
                     self.constrained.insert(path.place.root.clone());
-                    consumes_environment = true;
                     Access::Move
                 } else {
                     Access::Read

@@ -132,7 +132,7 @@ pub(super) fn scalar_reference_ast(elements: &[PlanType], mutable: bool, span: S
 
 /// Construct an admitted native AST value type without generating or parsing Rust source.
 pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
-    if let Some(carrier) = open_carrier_ast(kind, span) {
+    if let Some(carrier) = standard_carrier_ast(kind, span) {
         return carrier;
     }
     if let Some(ty) = static_reference_ty(kind, span) {
@@ -202,14 +202,13 @@ pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     })
 }
 
-/// Rust must see a scoped Option or Result's actual type arguments where their binders are declared.
-fn open_carrier_ast(kind: &PlanType, span: Span) -> Option<Box<ast::Ty>> {
+/// Expose every standard carrier's payload where Rust declares signature binders.
+/// A closed presence carrier can contain a borrowed partial input too; spelling its region-erased storage alias here
+/// hides the reference from callable lifetime elision, including the FnOnce::Output projection. Body storage still uses
+/// the native alias.
+fn standard_carrier_ast(kind: &PlanType, span: Span) -> Option<Box<ast::Ty>> {
     let (slot, name) = match kind {
-        PlanType::Enum(slot, name) | PlanType::EnumRef(slot, name) | PlanType::EnumMutRef(slot, name)
-            if name.starts_with(incan_mir_plan_native::OPEN_CARRIER_PREFIX) =>
-        {
-            (*slot, name)
-        }
+        PlanType::Enum(slot, name) | PlanType::EnumRef(slot, name) | PlanType::EnumMutRef(slot, name) => (*slot, name),
         _ => return None,
     };
     let plan = crate::adapter::active_plan().ok()?;

@@ -1,0 +1,16 @@
+# behavior: Capturing closures return frozen text with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the frozen text closure result contract."""
+
+const TEXT: FrozenStr = "value"
+
+
+def main() -> None:
+    """Return a captured frozen text handle on repeated calls."""
+    text = TEXT
+    result: Callable[() -> FrozenStr] = () => text
+    assert len(result()) == 5
+    assert len(result()) == 5
+    println(true)

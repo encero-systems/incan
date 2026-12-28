@@ -409,6 +409,7 @@ fn loaf_item_signature(
     signature.push(result.clone());
     let name = declaration.item.clone();
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: name.clone(),
         type_arguments: Vec::new(),
         parameters: signature[..signature.len() - 1].to_vec(),
@@ -437,6 +438,7 @@ pub(crate) fn item_declaration(
 ) -> Option<ExternalFunction> {
     let (result, parameters) = signature.split_last()?;
     registered_item(builder, name).then(|| ExternalFunction {
+        loan_contract: Default::default(),
         path: name.to_owned(),
         type_arguments: Vec::new(),
         parameters: parameters.to_vec(),

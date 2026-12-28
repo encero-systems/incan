@@ -545,7 +545,10 @@ impl Builder<'_> {
                 )
             );
             let fresh_or_copy_field = self.fresh_or_copy_field(value);
-            let classified = if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
+            let requires_store = !copy_scalar
+                && !fresh_or_copy_field
+                && (!self.allow_fresh_aggregate_elements || self.captured_owner(value)?);
+            let classified = if requires_store {
                 element_type
                     .map(|element| {
                         self.classify_value_use(value, super::value_uses::ValueUseContext::AggregateElement(element))
@@ -559,7 +562,7 @@ impl Builder<'_> {
                 incoming = self.apply_value_use(value, plan, incoming)?;
                 continue;
             }
-            if !copy_scalar && !fresh_or_copy_field && !self.allow_fresh_aggregate_elements {
+            if requires_store {
                 let element = element_type.ok_or(Unavailable {
                     span: value.span,
                     reason: "list storage has no checked element type".into(),
@@ -1039,9 +1042,13 @@ impl Builder<'_> {
     }
 
     /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned and nested
-    /// constructed values own their fresh storage (a list literal's elements are checked separately).
+    /// constructed values own their fresh storage. Carrier payloads and list elements retain their separate checked
+    /// accesses; recognizing their new outer storage never makes a non-Copy payload a Copy read.
     /// A source place with a non-Copy type is never reclassified as fresh merely because its last use is here.
     pub(super) fn fresh_or_copy_field(&self, value: &Spanned<Expr>) -> bool {
+        if super::super::builtins::carrier_construction(&self.checker.type_info, value).is_some() {
+            return true;
+        }
         if self
             .checker
             .type_info

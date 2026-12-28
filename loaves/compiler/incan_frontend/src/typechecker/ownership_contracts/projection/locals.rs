@@ -9,18 +9,42 @@ use crate::symbols::ResolvedType;
 use crate::typechecker::TypeCheckInfo;
 
 impl TypeCheckInfo {
-    /// Read whole-owner transfers from the closure's independently checked invocation. The environment
-    /// supplies only these captures by move, whether the checker facts are fresh or rebound.
+    /// Read the captured owners the invocation transfers. A projected field consumes its capture's environment
+    /// once, using the same projected transfer facts that diagnostics use to show the explicit clone remedy.
     pub(crate) fn closure_transfers(&self, span: HirSourceSpan) -> impl Iterator<Item = &CanonicalSymbolId> {
-        let binding = self.declarations.nested_declaration_identities.get(&span).or_else(|| {
-            self.declarations
-                .function_bindings_by_span
-                .get(&span)?
-                .identity
-                .as_ref()
-        });
-        binding
+        self.closure_transfer_places(span)
+            .filter_map(|place| match &place.root {
+                super::flow::Root::Binding(identity) => Some(identity),
+                _ => None,
+            })
+    }
+
+    /// Select the checked lexical owner of this closure. Restored nested identities precede current declaration
+    /// bindings, and an ordinary function can never authorize a closure invocation's flow.
+    pub(in crate::typechecker::ownership_contracts) fn closure_input_owner(
+        &self,
+        span: HirSourceSpan,
+    ) -> Option<&CanonicalSymbolId> {
+        self.declarations
+            .nested_declaration_identities
+            .get(&span)
+            .or_else(|| {
+                self.declarations
+                    .function_bindings_by_span
+                    .get(&span)?
+                    .identity
+                    .as_ref()
+            })
             .filter(|identity| crate::closure_body::is_closure(identity))
+    }
+
+    /// Read the invocation's exact moved places without erasing their field projections. Checking and lowering
+    /// use their root identities; diagnostics keep the projection so the suggested body clone copies that value.
+    pub(in crate::typechecker::ownership_contracts) fn closure_transfer_places(
+        &self,
+        span: HirSourceSpan,
+    ) -> impl Iterator<Item = &super::flow::Place> {
+        self.closure_input_owner(span)
             .and_then(|owner| self.protocols.explicit_input_flow.get(owner))
             .into_iter()
             .flat_map(|flow| match flow {
@@ -29,14 +53,10 @@ impl TypeCheckInfo {
             })
             .filter_map(|node| match &node.event {
                 super::flow::Event::Access {
-                    place:
-                        super::flow::Place {
-                            root: super::flow::Root::Binding(identity),
-                            projection,
-                        },
+                    place,
                     access: super::flow::Access::Move,
                     through: None,
-                } if projection.is_empty() => Some(identity),
+                } => Some(place),
                 _ => None,
             })
     }

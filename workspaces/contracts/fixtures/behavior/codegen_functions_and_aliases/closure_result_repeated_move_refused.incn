@@ -1,0 +1,30 @@
+# behavior: A closure cannot return the same non-Copy capture twice or leave a transferred capture usable outside
+# expect-diagnostic: INCAN-T0126
+
+"""Exercise the repeated move refused closure result contract."""
+
+
+def main() -> None:
+    """Use a consuming closure after its captured owner has moved."""
+    items = [7]
+    take = () => items
+    take()
+    take()
+
+
+model Failure:
+    """Store the path that a closure takes."""
+
+    path: str
+    detail: str
+
+
+def read(path: str) -> Result[int, str]:
+    """Supply the chained error-mapping receiver."""
+    return Ok(len(path))
+
+
+def captured_path_reused(path: str) -> Result[Failure, Failure]:
+    """Refuse the later capture read before native compilation."""
+    value = read(path).map_err((error) => Failure(path=path, detail=error))?
+    return Ok(Failure(path=path, detail=str(value)))

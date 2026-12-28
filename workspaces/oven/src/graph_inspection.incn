@@ -346,7 +346,7 @@ def limit_refusal() -> str:
 def budget_of(item: str) -> Result[int, str]:
     """Accept the context byte bound only within the public token-budget range."""
     refusal = "--budget needs an integer"
-    budget = parse(item).map_err((_) => refusal)?.expect_int().map_err((_) => refusal)?
+    budget = parse(item).map_err((_) => refusal.clone())?.expect_int().map_err((_) => refusal)?
     return validate_context_budget(budget)
 
 

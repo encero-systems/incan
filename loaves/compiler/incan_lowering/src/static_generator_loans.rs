@@ -98,6 +98,7 @@ fn selected_source(
         "copied"
     };
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::static_{family}_{suffix}"),
         type_arguments: arguments,
         parameters: parameters

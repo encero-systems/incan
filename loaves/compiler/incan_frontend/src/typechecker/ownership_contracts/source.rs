@@ -436,6 +436,15 @@ fn empty_graph(owner: &CanonicalSymbolId, span: Span) -> Graph {
 }
 
 impl<'a> Builder<'a> {
+    /// A Copy selector introduces no payload-owner extraction at an owning match-result boundary. A borrowed
+    /// selector copies its referent's value only when that referent is Copy; copying a reference grants no such move.
+    pub(super) fn copied_match_subject(&self, scrutinee: &Spanned<Expr>) -> bool {
+        self.checker.type_info.expr_type(scrutinee.span).is_some_and(|ty| {
+            let value = self.checker.function_input_mode(ty).map_or(ty, |(_, value)| value);
+            self.copy_value(value)
+        })
+    }
+
     /// A builder for one callable owned by `identity`, starting from its empty graph and the checker's local
     /// permissions. Inputs, the receiver and any declared result source are added by the caller.
     fn new(
@@ -618,7 +627,7 @@ impl<'a> Builder<'a> {
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
             Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
-                if !self.prospective {
+                if !self.copied_match_subject(scrutinee) {
                     self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "expression needs checked call or dependency access facts".into(),
@@ -842,7 +851,7 @@ impl<'a> Builder<'a> {
         let access = if consume
             && (place.through.is_some() || self.constrained.contains(&place.place.root))
             && !self.copy_value(ty)
-            && !(self.prospective && self.source_can_copy(ty))
+            && !(self.prospective && self.source_can_copy(ty) && !self.graph.captured_input(&place.place.root))
         {
             Access::Move
         } else {

@@ -452,6 +452,7 @@ fn keyed_plan_calling_a_linked_crate_publishes_the_interface() -> Result<(), Str
     let main = unit_function("main", 1);
     let mut unit = plan(vec![main.clone()], &[]);
     unit.externals = vec![ExternalFunction {
+        loan_contract: Default::default(),
         path: "rustself_native::native_len".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

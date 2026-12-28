@@ -633,7 +633,8 @@ fn entry_result(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
 
 /// Whether an entry's error implements the `Debug` its report prints: text, a scalar, a linked model or enum, a source
 /// model or enum that derives it, or an owned or frozen collection, tuple, Option, Result or union of such errors,
-/// whose `Debug` prints the member it holds. A callable, a generator or a borrowed value has none.
+/// whose `Debug` prints the member it holds. Permanent static text and bytes retain `Debug`; a callable, a generator or
+/// an ordinary borrowed value has none.
 fn entry_error(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
     let debug = |derives: &[String]| {
         derives
@@ -663,6 +664,8 @@ fn entry_error(plan: &DeclarationInputs<'_>, ty: &PlanType) -> bool {
         | PlanType::String
         | PlanType::FrozenStr
         | PlanType::FrozenBytes
+        | PlanType::StaticText
+        | PlanType::StaticBytes
         | PlanType::ValidationError => true,
         // The adapter erases the physical marker argument to unit; no represented value is stored or printed.
         PlanType::TypeToken(elements) => elements.len() == 1,

@@ -24,7 +24,7 @@ A function declared to return a value gives it with `return`, or by ending its b
 
 ## Function Types
 
-`Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. Use `Callable[() -> R]` for zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
+`Callable[(A, B) -> R]` annotates a value that takes an `A` and a `B` and returns an `R`. `Callable[() -> R]` takes zero arguments. A compatible named function, closure, or explicitly adopting object can fill the annotation. With `def double(x: int) -> int`:
 
 ```incan
 f: Callable[(int) -> int] = double          # accepted
@@ -56,7 +56,7 @@ Writing `Never` in a type annotation reports an unknown symbol.
 
 ### Callable annotations
 
-Use `Callable[S]` or a transparent alias in value annotations, including parameters, results, fields, and container elements. A bare arrow in a value annotation is refused with `INCAN-T0147`. The diagnostic shows the wrapper with the written signature. For a callable result within a signature, write the inner annotation too, as in `Callable[(int) -> Callable[(int) -> int]]`.
+`Callable[S]` or a transparent alias is a callable value annotation for parameters, results, fields, and container elements. A bare arrow in a value annotation is refused with `INCAN-T0147`. The diagnostic shows the wrapper with the written signature. A callable result within a signature has its own annotation, as in `Callable[(int) -> Callable[(int) -> int]]`.
 
 A `Callable` application takes one signature argument. An invalid argument list, including the former `Callable[Params, R]` spelling, is refused with `INCAN-T0146`.
 
@@ -78,6 +78,10 @@ def main() -> None:
 ### Closures that capture local values
 
 A closure that reads a local or parameter of an enclosing function or reads `self` captures that value. A local partial keeps its presets. The stored callable's receiver and borrow requirements apply to the closure. A closure that holds a loan can be used only while that loan remains valid.
+
+Owned closure results use the same value forms as named function results, including tuples, nested `Option` and `Result` payloads, nominal values, callable values, generators, bytes and frozen values. Transferring a captured non-`Copy` value, or a non-`Copy` field of a capture, makes the closure consuming: it can be called only once. The capture transfers when the closure is constructed. Using it again in the enclosing body is refused with `INCAN-T0126`, which identifies the capture, the closure and the later use. An explicit `.clone()` on a captured value or field inside the closure body supplies an independent owned value at that use, without transferring the captured original. The copy runs only when the closure runs. A stored `Callable[S]` still requires its declared repeatable invocation guarantee.
+
+A closure result that retains a borrow is refused with `INCAN-T0126` at the result expression. Named functions can declare a result source. See [returning captured values](../explanation/closures.md#returning-captured-values).
 
 ### `mut` parameters
 
@@ -505,7 +509,7 @@ Refused (`INCAN-T0135`): a direct construction of a class, outside the class's o
 
 ### Method overloads
 
-Ordinary methods of one type may share a name when their positional argument counts or parameter types let every call select exactly one of them. A method that overlaps an earlier one of the same name is refused with ``Type 'T' declares conflicting 'm' method overloads``, which also points at the earlier method.
+Ordinary methods of one type may share a name when their positional argument counts or parameter types let every call select exactly one of them. A method that overlaps an earlier one of the same name is refused with `INCAN-T0001`, which also points at the earlier method.
 
 ## Function Values
 
@@ -535,7 +539,7 @@ An explicit type-argument list on a call of a function or method that declares n
 
 ## Unreachable Code
 
-Statements after a `return` in the same block never run and produce the warning `INCAN-T0101`, ``Unreachable code after `return` ``, which points at the `return`. The check is local to the block: it does not follow `if`, `match` or loop divergence, and the program still compiles.
+Statements after a `return` in the same block never run and produce the warning `INCAN-T0101`, which points at the `return`. The check is local to the block: it does not follow `if`, `match` or loop divergence, and the program still compiles.
 
 ## Program Entry
 
@@ -558,12 +562,12 @@ A closure passed to a Rust parameter whose bounds require `Send` or `Sync`, such
 - For a Rust type, an explicit implementation decides whether it has the property. When Rust derives the property from the type’s storage, every stored part must have it, including private fields and enum payloads. A shared Rust reference requires `Sync` on its referent for either property. A mutable reference requires the same property on its referent. Rust function pointers have both properties and raw pointers have neither.
 - A borrowed capture never has it.
 
-A capture without the property is refused with ``Captured value 'NAME' of type 'TYPE' lacks retained `MARKER` evidence for this Rust callback``.
+A capture without the property is refused with `INCAN-T0001`; the diagnostic identifies the capture, its type and the required property.
 
 Checking also refuses these Rust calls and types:
 
 - `INCAN-T0122`: a Rust method call whose arguments check but for which no single native callee can be selected; the diagnostic names the callee and why.
 - `INCAN-T0105`: a Rust associated call that leaves its owner's type arguments open when nothing later fixes them. A local bound to such a call, as in `mut table = HashMap.new()`, takes them from its first use that depends on them.
 - `INCAN-T0120`: a return or field type that names a Rust type borrowing data. A parameter type may name one.
-- A call of an unsafe Rust function: ``Unsafe Rust call `rust::PATH` is unsupported: unsafe interop is out of scope``.
+- A call of an unsafe Rust function (`INCAN-T0001`).
 - An owned use of a Rust value whose type has no retained `Clone` implementation.

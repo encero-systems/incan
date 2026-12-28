@@ -234,6 +234,7 @@ impl CheckedTextHelper {
     /// Declare the borrowed text arguments before their lowering can request the helper.
     pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path.to_owned(),
             parameters: vec![PlanType::StringRef; self.parameters],
             return_type: self.result.clone(),

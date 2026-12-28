@@ -744,14 +744,38 @@ impl ModelDeclaration {
     }
 }
 
+/// Producer-declared roles of native type arguments whose callable storage carries a loan.
+/// Unlisted arguments are direct, call-scoped callbacks. Container slots name payloads of the
+/// operation's checked storage; a returned view names the input whose existing loan it retains.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExternalLoanContract {
+    /// Type-argument positions stored in a collection, never inferred from a native path or trait bound.
+    pub container_payloads: Vec<i64>,
+    /// Input supplying a returned view; absence requires an independently owned result.
+    pub result_source: Option<i64>,
+}
+
 /// The signature of a canonical dependency function used by this plan.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalFunction {
+    /// Checked payload roles and returned-view dependency, preserved through products and verification reuse.
+    pub loan_contract: ExternalLoanContract,
     pub path: String,
     pub type_arguments: Vec<PlanType>,
     pub parameters: Vec<PlanType>,
     pub return_type: PlanType,
     pub span: SourceSpan,
+}
+
+impl ExternalFunction {
+    /// Lend only the contract that this instantiation needs: producer roles are significant when a selected
+    /// callable carries an erased loan. Ordinary scalar and nominal instantiations share their unchanged ABI.
+    pub fn callable_loan_contract(&self) -> Option<&ExternalLoanContract> {
+        self.type_arguments
+            .iter()
+            .any(crate::callable_contains_loan)
+            .then_some(&self.loan_contract)
+    }
 }
 
 /// Compare a retained carrier's exact checked type without reconstructing identity from diagnostic text.

@@ -954,7 +954,13 @@ fn external_row(
         return Some(row);
     }
     let first = declared.next()?;
-    let abi = |index: usize| (&externals[index].parameters, &externals[index].return_type);
+    let abi = |index: usize| {
+        (
+            &externals[index].parameters,
+            &externals[index].return_type,
+            externals[index].callable_loan_contract(),
+        )
+    };
     (!call || declared.all(|index| abi(index) == abi(first))).then_some(first)
 }
 

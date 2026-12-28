@@ -145,6 +145,7 @@ fn native_product_keeps_a_frozen_collection() -> Result<(), String> {
 
 fn external(path: &str, parameters: Vec<PlanType>, return_type: PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: Vec::new(),
         parameters,

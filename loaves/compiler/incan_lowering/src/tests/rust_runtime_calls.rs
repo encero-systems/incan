@@ -77,6 +77,7 @@ fn retain(
 #[test]
 fn generic_rust_runtime_call_stays_a_native_instantiated_external() -> Result<(), String> {
     let external = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::append_list".into(),
         type_arguments: vec![PlanType::Int],
         parameters: vec![PlanType::ListMutRef(ListLeaf::Int, 1), PlanType::Int],
@@ -228,6 +229,7 @@ fn governed_runtime_signatures_preserve_the_selected_executables() -> Result<(),
         span: span.clone(),
     });
     let external = ExternalFunction {
+        loan_contract: Default::default(),
         path: plain_path,
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

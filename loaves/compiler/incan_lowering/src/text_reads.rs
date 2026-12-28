@@ -63,6 +63,7 @@ impl TextRead {
             Vec::new()
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments,
             parameters,
@@ -102,6 +103,7 @@ fn slice_parameters() -> Vec<PlanType> {
 /// Declare the materialization that turns baked bytes into a vector without changing their byte values.
 pub(crate) fn copy_frozen_bytes_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::copy_frozen_bytes".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::FrozenBytes],

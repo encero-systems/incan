@@ -383,6 +383,7 @@ pub(crate) fn compiled_validator(
         .ok_or("invalid Body IR compiled Validate declaration frame")?;
     let return_type = return_representation(frame, resolve(&callable.return_type)?)?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: callable.item.clone(),
         parameters: vec![receiver],
         return_type,

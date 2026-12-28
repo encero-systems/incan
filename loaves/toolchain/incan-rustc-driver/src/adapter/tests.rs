@@ -111,6 +111,22 @@ pub def owned(limit: int) -> bool:
     """Call an erased closure that captures an owned scalar."""
     permits: Callable[(int) -> bool] = (item) => limit < item
     return permits(5)
+
+pub def tuple_result(value: int) -> tuple[int, Option[int]]:
+    """Return a captured scalar in a tuple through an erased callback."""
+    callback: Callable[() -> tuple[int, Option[int]]] = () => (value, Some(value))
+    return callback()
+
+pub def nested_result(value: int) -> Option[Result[tuple[int, Option[int]], str]]:
+    """Keep the nested result carrier through a captured callback."""
+    callback: Callable[() -> Option[Result[tuple[int, Option[int]], str]]] = () => Some(Ok((value, Some(value))))
+    return callback()
+
+pub def frozen_result(value: FrozenList[int]) -> FrozenList[int]:
+    """Copy a frozen handle as an ordinary function result."""
+    callback: Callable[() -> FrozenList[int]] = () => value
+    return callback()
+
 "#;
 
 /// Compile direct writable, lent shared, and cloneable erased callable environments.

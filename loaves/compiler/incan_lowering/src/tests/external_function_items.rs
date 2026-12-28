@@ -58,6 +58,7 @@ fn item_frame(span: &SourceSpan) -> Result<(Function, Vec<ExternalFunction>), St
     builder.new_block(span);
     // The item's signature registers its declaration, as a Loaf item's signature does when it is named.
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: ITEM.to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

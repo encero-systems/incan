@@ -87,6 +87,7 @@ fn read_tuple_field(field: &TupleElement) -> TupleElement {
 /// The shared native call that copies one immutable static byte view into an owned vector.
 pub(crate) fn own_static_bytes_declaration(span: &SourceSpan) -> incan_mir_plan_native::ExternalFunction {
     incan_mir_plan_native::ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::own_static_bytes".into(),
         type_arguments: vec![PlanType::StaticBytes],
         parameters: vec![PlanType::StaticBytes],

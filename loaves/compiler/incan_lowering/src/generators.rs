@@ -444,6 +444,7 @@ fn collect_converted(
     let (owned_leaf, owned_depth) = crate::lists::list_shape(&output_type).ok_or("generator collect lost its list")?;
     let item_type = crate::lists::list_element(&owned_leaf, owned_depth);
     let allocate_output = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::empty_list".into(),
         type_arguments: vec![item_type.clone()],
         parameters: Vec::new(),
@@ -505,6 +506,7 @@ fn collect_converted(
     builder
         .claim_declared(
             ExternalFunction {
+                loan_contract: Default::default(),
                 path: "incan_native_runtime::append_list".into(),
                 type_arguments: vec![item_type.clone()],
                 parameters: vec![crate::frame::place_type(&builder.locals, &result_ref), item_type],
@@ -554,6 +556,7 @@ pub(crate) fn generator_poll_declarations(leaf: &ListLeaf, depth: i64, span: &So
     let element = generator_element(leaf, depth);
     let buffer = PlanType::ListMutRef(leaf.clone(), depth + 1);
     let declaration = |path: &str, parameters, return_type| ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: vec![element.clone()],
         parameters,

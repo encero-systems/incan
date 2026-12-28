@@ -49,6 +49,7 @@ impl StaticFieldWriter {
     pub(crate) fn replacement(&self) -> ExternalFunction {
         let field = &self.parameters[1].ty;
         ExternalFunction {
+            loan_contract: Default::default(),
             path: REPLACE.into(),
             type_arguments: vec![field.clone()],
             parameters: vec![self.reference.clone(), field.clone()],

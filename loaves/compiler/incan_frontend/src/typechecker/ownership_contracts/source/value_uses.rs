@@ -117,8 +117,15 @@ impl Builder<'_> {
                 }))
             }
             ValueUseContext::ConstructorField(expected) => {
-                let kind = if self.constructor_move(value, expected)? {
-                    Some(if self.prospective && self.source_can_copy(expected) {
+                // A closure's captured invocation inputs own their stored projections. Ordinary constructors keep
+                // their existing source-input admission; capture transfer does not grant another body that authority.
+                let moves = if crate::closure_body::is_closure(&self.owner) {
+                    self.aggregate_move(value, expected)?
+                } else {
+                    self.constructor_move(value, expected)?
+                };
+                let kind = if moves {
+                    Some(if self.ordinary_value_copy(value, expected)? {
                         ValueUseKind::Read
                     } else {
                         ValueUseKind::Move
@@ -142,7 +149,7 @@ impl Builder<'_> {
                 let kind = if self.closed_call_result(value, expected) {
                     Some(ValueUseKind::CallResult)
                 } else if self.aggregate_move(value, expected)? {
-                    Some(if self.prospective && self.source_can_copy(expected) {
+                    Some(if self.ordinary_value_copy(value, expected)? {
                         ValueUseKind::Read
                     } else {
                         ValueUseKind::Move
@@ -181,6 +188,15 @@ impl Builder<'_> {
                 }))
             }
         }
+    }
+
+    /// Ordinary source may copy a reusable plain value into storage. An invocation's captured input is already
+    /// owned by its environment, so storing it transfers that input unless the source explicitly clones it.
+    fn ordinary_value_copy(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
+        if !self.prospective || !self.source_can_copy(expected) {
+            return Ok(false);
+        }
+        Ok(!self.captured_owner(value)?)
     }
 
     /// Classify one ordinary immutable argument that takes a canonical field from a fresh, dependency-free direct
@@ -781,13 +797,11 @@ impl Builder<'_> {
                 .is_some_and(|permission| permission.transferable))
     }
 
-    /// A declaration-constrained parameter can transfer its non-Copy whole value only under an owned input mode.
-    /// Borrowed parameters and paths through a loan have no transfer permission.
+    /// A declared parameter or captured invocation input transfers its whole value only under an owned permission.
+    /// The input registry supplies its role; borrowed parameters and paths through a loan cannot transfer.
     fn explicit_owned_input(&self, path: &Path) -> bool {
         path.through.is_none()
             && path.place.projection.is_empty()
-            && matches!(&path.place.root, Root::Binding(identity)
-                if identity.kind == SemanticSourceTargetKind::Parameter)
             && self.declared_constrained_inputs.contains(&path.place.root)
             && self
                 .graph

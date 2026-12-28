@@ -142,6 +142,7 @@ pub(crate) fn adapter_declaration(
         let mapped = source_element(&result)?;
         let callback = callback_type(argument, &[element.clone(), mapped.clone()])?;
         return Ok(ExternalFunction {
+            loan_contract: Default::default(),
             path: format!("{}::iter::Generator::map", incan_lang::lang::stdlib::facets::PRIMITIVES),
             type_arguments: vec![element, mapped, callback.clone()],
             parameters: vec![source, callback],
@@ -194,6 +195,7 @@ pub(crate) fn adapter_declaration(
         _ => return Err("unsupported Body IR generator adapter result or method".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{path}"),
         type_arguments: types,
         parameters,
@@ -241,6 +243,7 @@ fn flat_map_declaration(
         )
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{path}"),
         type_arguments,
         parameters,
@@ -315,6 +318,7 @@ pub(crate) fn zip_declaration(
     let right = source_element(&second)?;
     require_pair_result(&result, pair_component(&left)?, pair_component(&right)?)?;
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::zip_generators".into(),
         type_arguments: vec![left, right],
         parameters: vec![first, second],

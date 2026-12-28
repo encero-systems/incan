@@ -39,6 +39,7 @@ fn is_text(ty: &PlanType) -> bool {
 /// Select generic string equality with the actual owned or frozen input loans.
 fn text_equality_declaration(parameters: [PlanType; 2], span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_std_primitives::strings::str_eq".into(),
         type_arguments: parameters.to_vec(),
         parameters: parameters.into(),
@@ -50,6 +51,7 @@ fn text_equality_declaration(parameters: [PlanType; 2], span: &SourceSpan) -> Ex
 /// Select byte-slice equality for either arrangement of the owned and frozen byte payloads.
 fn byte_equality_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::cmp::PartialEq::eq".into(),
         type_arguments: vec![PlanType::NativeSlice(vec![PlanType::U8]); 2],
         parameters: vec![PlanType::SliceRef(vec![PlanType::U8]); 2],
@@ -220,6 +222,7 @@ pub(super) fn bytes_view(
 /// Describe the static byte slice borrowed from the exact frozen wrapper.
 pub(super) fn frozen_bytes_view_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_std_primitives::frozen::FrozenBytes::as_slice".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenBytes])],

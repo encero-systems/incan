@@ -6,7 +6,7 @@ use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, SemanticSourceTargetKind};
 
 use super::{CheckedInputBody, flow};
-use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchBody, Span, Spanned, Statement};
+use crate::ast::{CallArg, Condition, Expr, FStringPart, ListEntry, MatchArm, MatchBody, Span, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 use crate::typechecker::type_info::CheckedCallTarget;
 
@@ -113,22 +113,7 @@ impl CheckedInputBody<'_> {
                     node: Expr::Match(scrutinee, arms),
                     ..
                 }) => {
-                    self.visit_operation_expression(scrutinee, parameters, execution, seen)?;
-                    let mut reaches = false;
-                    for arm in arms {
-                        if let Some(guard) = &arm.node.guard {
-                            self.visit_operation_expression(guard, parameters, execution, seen)?;
-                        }
-                        reaches |= match &arm.node.body {
-                            MatchBody::Expr(value) => {
-                                self.visit_operation_expression(value, parameters, execution, seen)?;
-                                true
-                            }
-                            MatchBody::Block(body) => {
-                                self.visit_operation_statements(body, parameters, execution, seen)?
-                            }
-                        };
-                    }
+                    let reaches = self.visit_match_operations(scrutinee, arms, parameters, execution, seen)?;
                     if !reaches {
                         return Ok(false);
                     }
@@ -217,6 +202,33 @@ impl CheckedInputBody<'_> {
             }
         }
         Ok(parameters)
+    }
+
+    /// Visit each checked match region once in source order. The execution-edge validator independently proves
+    /// which arms can run; this pass requires every arm's operations and calls to have their retained dependencies.
+    fn visit_match_operations(
+        &self,
+        scrutinee: &Spanned<Expr>,
+        arms: &[Spanned<MatchArm>],
+        parameters: &BTreeSet<CanonicalSymbolId>,
+        execution: &[usize],
+        seen: &mut SourceCoverage,
+    ) -> Result<bool, &'static str> {
+        self.visit_operation_expression(scrutinee, parameters, execution, seen)?;
+        let mut reaches = false;
+        for arm in arms {
+            if let Some(guard) = &arm.node.guard {
+                self.visit_operation_expression(guard, parameters, execution, seen)?;
+            }
+            reaches |= match &arm.node.body {
+                MatchBody::Expr(value) => {
+                    self.visit_operation_expression(value, parameters, execution, seen)?;
+                    true
+                }
+                MatchBody::Block(body) => self.visit_operation_statements(body, parameters, execution, seen)?,
+            };
+        }
+        Ok(reaches)
     }
 
     /// Follow the supported expression forms and their operand order. This is an admission validator: extending
@@ -311,6 +323,9 @@ impl CheckedInputBody<'_> {
                     self.visit_operation_expression(key, parameters, execution, seen)?;
                     self.visit_operation_expression(value, parameters, execution, seen)?;
                 }
+            }
+            Expr::Match(scrutinee, arms) => {
+                self.visit_match_operations(scrutinee, arms, parameters, execution, seen)?;
             }
             Expr::ListComp(comprehension) => {
                 self.visit_comprehension(

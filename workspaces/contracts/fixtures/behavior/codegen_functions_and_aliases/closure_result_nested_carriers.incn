@@ -1,0 +1,31 @@
+# behavior: Result.map returns a tuple holding a captured optional model on either branch
+# expect-stdout:
+#   true
+#   true
+
+"""Reduce absent tuple payload inference through Result.map and a match."""
+
+model Memory:
+    """The nominal optional payload."""
+    peak: int
+
+def measured() -> Result[tuple[int, list[str], Option[Memory]], str]:
+    """Return the fully typed measured branch."""
+    return Ok((1, ["program"], Some(Memory(peak=2))))
+
+def outputs() -> Result[tuple[int, list[str]], str]:
+    """Return the original outputs."""
+    return Ok((1, ["program"]))
+
+def choose(flag: bool) -> Result[tuple[int, list[str], Option[Memory]], str]:
+    """Both branches return the same declared optional payload."""
+    absent: Option[Memory] = None
+    result = match flag:
+        true => measured()
+        false => outputs().map((value) => (value[0], value[1], absent))
+    return result
+
+def main() -> None:
+    """Use the branch with the absent payload."""
+    println(choose(false).is_ok())
+    println(choose(true).is_ok())

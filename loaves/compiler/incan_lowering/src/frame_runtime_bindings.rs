@@ -93,6 +93,7 @@ fn declare_runtime_frame_call(
     let symbol = function_name(module, frame);
     // 2. The compiled callee itself owns the checked ABI rustc must verify; its callee is that declaration's.
     let compiled = ExternalFunction {
+        loan_contract: Default::default(),
         path: native,
         type_arguments: Vec::new(),
         parameters,

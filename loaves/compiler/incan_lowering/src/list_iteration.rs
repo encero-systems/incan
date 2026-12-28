@@ -312,6 +312,7 @@ pub(crate) fn frozen_list_snapshot_declaration(ty: PlanType, span: &SourceSpan) 
         _ => "incan_native_runtime::frozen_list_items",
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: elements.clone(),
         parameters: vec![ty],
@@ -664,6 +665,7 @@ pub(crate) fn frozen_cursor_item_declaration(
         _ => return Err("unsupported Body IR frozen loop kind".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: elements.to_vec(),
         parameters: vec![

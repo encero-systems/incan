@@ -26,7 +26,7 @@ Named functions defined with `def` are also first-class values — you can pass 
 def double(x: int) -> int:
     return x * 2
 
-def apply(f: Callable[int, int], x: int) -> int:
+def apply(f: Callable[(int) -> int], x: int) -> int:
     return f(x)
 
 result = apply(double, 5)      # pass by name — no closure needed
@@ -88,13 +88,13 @@ A closure bound to a new name without an annotation has no such context, so its 
     We deliberately chose **not** to include Python-style `lambda` in Incan for several reasons:
 
     1. **Readability** — `lambda x, y: x + y` is less clear than `(x, y) => x + y`
-    2. **Backend alignment** — the current backend lowers closures to Rust-style closure expressions
+    2. **Backend alignment** — checked captures and invocation guarantees carry through native compilation
     3. **Modern syntax** — Arrow functions are familiar from JavaScript, TypeScript, and Rust
     4. **Visual distinction** — The `=>` arrow clearly separates parameters from body
 
     *Comparison*
 
-    | Python               | Incan             | Rust (generated) |
+    | Python               | Incan             | Rust syntax |
     | -------------------- | ----------------- | ---------------- |
     | `lambda: 42`         | `() => 42`        | `\|\| 42`        |
     | `lambda x: x * 2`    | `(x) => x * 2`    | `\|x\| x * 2`    |
@@ -111,3 +111,13 @@ A closure bound to a new name without an annotation has no such context, so its 
 An ordinary capture uses the value the outer binding held when the closure was constructed. A later statement or loop iteration can change the binding without changing the closure's snapshot. Incan refuses writes to that snapshot.
 
 Capturing a writable alias keeps a borrow of the original place. When the closure calls a mutating method through the alias, each call updates the same place. A helper that only calls the closure can use that borrow during the call. After the closure's last use, the owner can read the updated field. See the [capture rules](../reference/functions.md#closure-captures) and [function parameter rules](../reference/functions.md#closures-that-capture-local-values).
+
+## Returning captured values
+
+A closure can return the same owned value forms as a named function. When its body transfers a captured value that cannot be copied, creating the closure transfers that value out of the enclosing body. The closure can then run once. A later use of the original value is a use after that transfer, even when the closure has not run or a `Result` callback takes a success branch and never calls it.
+
+To keep the original usable, write `.clone()` inside the closure body where the result takes the capture, for example `(error) => Failure(path=path.clone(), detail=error)`. That copies `path` only when the callback runs. The same choice permits repeated calls that each return an independent owned value.
+
+Constructing `[path]` transfers `path` before `.clone()` runs in `() => [path].clone()`. Copy the element with `[path.clone()]` to keep the original.
+
+A result that keeps a loan from a capture needs a declared result source, which anonymous closures do not provide. Return an independent owned value with an explicit `.clone()`, or use a named function with a declared result source. The [function reference](../reference/functions.md#closures-that-capture-local-values) defines the accepted result and capture contracts.

@@ -241,6 +241,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut captured_operands = Vec::with_capacity(free_names.len());
         let mut capture_locals = Vec::with_capacity(free_names.len());
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
+        let mut captured_aliases = Vec::new();
         let enclosing_identity_bindings = self.identity_bindings.clone();
         let transfers = self
             .type_info
@@ -280,6 +281,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
             if let Some(identity) = identity {
                 self.locals[capture_local.index()].identity = Some(Box::new(identity.clone()));
+                // The deferred frame reads this capture slot, not the enclosing alias's base and projection.
+                if let Some(alias) = self.input_aliases.remove_entry(&identity) {
+                    captured_aliases.push(alias);
+                }
                 self.identity_bindings.insert(identity, capture_local);
             }
             capture_locals.push(capture_local);
@@ -315,6 +320,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.lower_deferred_closure_expression(body_expr, expr_span, checked_owner, closure_scope);
         self.restore_local_bindings(saved_bindings);
         self.identity_bindings = enclosing_identity_bindings;
+        self.input_aliases.extend(captured_aliases);
 
         let takes_zip =
             consumes_zip_environment(&mut captured_operands, &capture_locals, &mut body_stmts, &result, out);
@@ -342,6 +348,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Lower the deferred expression under its own checked input proof and keep outer range facts intact.
+    /// Captured aliases are suspended by the caller so every read resolves to this invocation's capture slot.
     fn lower_deferred_closure_expression(
         &mut self,
         body_expr: &ast::Spanned<ast::Expr>,

@@ -65,6 +65,7 @@ pub(crate) fn carrier_payload_clone_declaration(
     };
     let clone_trait = incan_lang::lang::traits::rust_paths(incan_lang::lang::traits::TraitId::Clone)[0];
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{clone_trait}::clone"),
         type_arguments: vec![ty.clone()],
         parameters: vec![reference],

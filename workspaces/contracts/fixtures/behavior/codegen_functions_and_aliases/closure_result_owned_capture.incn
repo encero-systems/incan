@@ -1,0 +1,92 @@
+# behavior: A closure consumes a non-Copy capture at creation or clones its result explicitly to preserve later uses
+# expect-stdout:
+#   true
+
+"""Exercise the owned capture closure result contract."""
+
+
+class Holder:
+    """Own a non-Copy field that a closure may transfer once."""
+
+    pub items: list[int]
+
+
+def main() -> None:
+    """Exercise the owning result paths.
+
+    1. Transfer a captured owner and explicitly clone a repeatable result.
+    2. Transfer a captured field.
+    3. Run selected and skipped consuming Result callbacks.
+    4. Preserve an enclosing path through explicit callback-body copies.
+    5. Create and consume a fresh capture on each loop iteration.
+    """
+    # 1. Transfer once or explicitly clone each result.
+    text = "owned"
+    take = () => text
+    assert take() == "owned"
+    items = [7]
+    copy_items = () => items.clone()
+    first = copy_items()
+    second = copy_items()
+    assert first[0] == 7
+    assert second[0] == 7
+    # 2. Transfer the captured field once.
+    owner = Holder(items=[9])
+    take_field = () => owner.items
+    field = take_field()
+    assert field[0] == 9
+    # 3. Consume or drop each Result callback on its selected branch.
+    unused = "unused"
+    failed: Result[int, str] = Err("failed")
+    skipped = failed.map((value) => (value, unused))
+    assert skipped.is_err()
+    selected = "selected"
+    success: Result[int, str] = Ok(7)
+    mapped = success.map((value) => (value, selected))
+    assert mapped.is_ok()
+    alias_owner = Holder(items=[11])
+    alias = alias_owner.items
+    failed_alias: Result[int, str] = Err("failed")
+    cloned_alias = failed_alias.map_err((error) => (alias.clone(), error))
+    assert cloned_alias.is_err()
+    assert len(alias) == 1
+    # 4. Keep each explicit copy inside the callback that needs it.
+    check_callback_copies("root")
+    # 5. A new local replaces the previous iteration's moved value.
+    for index in range(2):
+        iteration_text = f"row{index}"
+        iteration_take = () => iteration_text
+        assert iteration_take() == f"row{index}"
+    println(true)
+
+
+model Failure:
+    """Keep the captured path and the selected error."""
+
+    path: str
+    detail: str
+
+
+def failed() -> Result[int, str]:
+    """Select the callback so its written copy is exercised."""
+    return Err("failed")
+
+
+def check_callback_copies(path: str) -> None:
+    """Preserve a path across literal, named and nested error callbacks.
+
+    1. Run each callback with a written copy inside its body.
+    2. Read the original path after each construction and call.
+    """
+    # 1. Run each callback with a copy only on its error branch.
+    direct = failed().map_err((error) => Failure(path=path.clone(), detail=error))
+    assert direct.is_err()
+    wrap: Callable[(str) -> Failure] = (error) => Failure(path=path.clone(), detail=error)
+    assert path == "root"
+    bound = failed().map_err(wrap)
+    assert bound.is_err()
+    outer = () => failed().map_err((error) => Failure(path=path.clone(), detail=error))
+    assert path == "root"
+    assert outer().is_err()
+    # 2. The enclosing path remains usable after the callbacks finish.
+    assert path == "root"

@@ -294,6 +294,7 @@ impl WalkerView {
             Self::Bytes => ("[]::iter", vec![PlanType::U8], PlanType::SliceRef(vec![PlanType::U8])),
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments,
             parameters: vec![slice],

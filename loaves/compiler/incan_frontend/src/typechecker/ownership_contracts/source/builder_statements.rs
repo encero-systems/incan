@@ -136,7 +136,8 @@ impl Builder<'_> {
     }
 
     /// Retain the checked access of a destination after its value has been evaluated. Aliases write through the
-    /// active loan, existing owners are replaced, and new owners simply enter the graph.
+    /// active loan, and both declarations and existing owners replace storage. A declaration executes again on a
+    /// loop back edge, so its replacement must clear the previous iteration's consuming capture.
     pub(super) fn write_name(
         &mut self,
         root: CanonicalSymbolId,
@@ -157,7 +158,7 @@ impl Builder<'_> {
         }
         let previously_known = self.graph.permissions.contains_key(&Root::Binding(root.clone()));
         let place = self.root(&root, span)?;
-        if !previously_known && !matches!(binding, BindingKind::Reassign) {
+        if !previously_known && !matches!(binding, BindingKind::Reassign) && root.declaration_span != span {
             return Ok(incoming);
         }
         Ok(self.event(
@@ -405,6 +406,7 @@ impl Builder<'_> {
             || self.bound_method_value(&assignment.value)
         {
             let incoming = self.bind_closure(root.clone(), &assignment.value, incoming)?;
+            let incoming = self.write_name(root.clone(), assignment.binding, assignment.name_span, incoming)?;
             return Ok((incoming, true));
         }
         let value = &assignment.value;

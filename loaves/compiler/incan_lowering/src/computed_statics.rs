@@ -229,6 +229,7 @@ impl ModuleInitializationCall {
 /// The producer's published module initializer, entered with no inputs.
 fn linked_initializer(path: &str, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: Vec::new(),
         parameters: Vec::new(),
@@ -295,6 +296,7 @@ fn module_initialization_externals(span: &SourceSpan) -> [ExternalFunction; 3] {
         (FAIL_MODULE_INITIALIZATION, PlanType::Unit),
     ]
     .map(|(path, return_type)| ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::U64, PlanType::Int],

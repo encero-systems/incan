@@ -5,6 +5,16 @@ use crate::ast::{CallArg, Expr, Param, Spanned};
 use incan_semantics_core::CanonicalSymbolId;
 
 impl SourceAccesses<'_, '_> {
+    /// A closure invocation owns its captured storage, just as the producer's captured-input preparation does.
+    /// Source-resolved roots outside the closure's span are captures; statics keep their separate read-only policy.
+    pub(super) fn constrain_captured_storage(&mut self) {
+        for root in self.proof.graph.permissions.keys() {
+            if self.proof.graph.captured_input(root) {
+                self.constrained.insert(root.clone());
+            }
+        }
+    }
+
     /// A returned callable holder uses its stored environment before argument evaluation and retains the same
     /// loans through completion. Its invocation must match the ordinary source call and dependency events.
     pub(super) fn stored_callable_invocation(

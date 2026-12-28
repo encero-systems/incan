@@ -500,8 +500,15 @@ impl Builder<'_> {
             reason: "builtin value input has no checked type".into(),
         })?;
         let consumes = !self.copy_value(ty);
-        if self.closure_local(value).is_some() {
-            return self.evaluate_input_value(value, incoming, consumes);
+        if let Some(closure) = self.closure_local(value) {
+            let loans = self.closures[&closure]
+                .borrowed
+                .iter()
+                .filter_map(|path| path.through)
+                .collect();
+            // A named callback uses the same captured loans and once-only environment as a literal callback.
+            let incoming = self.use_closure_captures(&closure, value.span, incoming)?;
+            return Ok(RetainedResult { incoming, loans });
         }
         let Some(source) = self.optional_place(value)? else {
             return self.evaluate_input_value(value, incoming, consumes);

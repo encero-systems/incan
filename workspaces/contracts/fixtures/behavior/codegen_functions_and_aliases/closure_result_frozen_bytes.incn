@@ -1,0 +1,16 @@
+# behavior: Capturing closures return frozen bytes with the ordinary function result contract
+# expect-stdout:
+#   true
+
+"""Exercise the frozen bytes closure result contract."""
+
+const RAW: FrozenBytes = b"xy"
+
+
+def main() -> None:
+    """Return captured frozen bytes on repeated calls."""
+    raw = RAW
+    result: Callable[() -> FrozenBytes] = () => raw
+    assert len(result()) == 2
+    assert len(result()) == 2
+    println(true)

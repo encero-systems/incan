@@ -370,6 +370,10 @@ pub(crate) fn declare_list_method(
 ) -> Result<ExternalFunction, String> {
     if matches!(method, ListMethodId::Reserve | ListMethodId::ReserveExact) && arity == 2 {
         return Ok(ExternalFunction {
+            loan_contract: incan_mir_plan_native::ExternalLoanContract {
+                container_payloads: vec![0],
+                result_source: None,
+            },
             path: format!("alloc::vec::Vec::{}", list_method_name(method)),
             type_arguments: vec![list_element(leaf, depth)],
             parameters: vec![PlanType::ListMutRef(leaf.clone(), depth), PlanType::USize],
@@ -666,6 +670,7 @@ fn frozen_collection_length_declaration(
         _ => "incan_native_runtime::frozen_list_length_ref",
     };
     ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: elements,
         parameters: vec![reference],
@@ -843,6 +848,7 @@ pub(crate) fn lower_frozen_empty(
 /// Measure an immutable byte constant without allocating a vector.
 fn frozen_bytes_length_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::length_frozen_bytes".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::FrozenBytes],
@@ -992,6 +998,10 @@ pub(crate) fn list_contains_declaration(element: PlanType, span: &SourceSpan) ->
     let needle = shared_receiver_type(element.clone())?;
     let slice = PlanType::SliceRef(vec![element.clone()]);
     Ok(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: None,
+        },
         path: "incan_std_primitives::collections::list_contains".to_owned(),
         type_arguments: vec![element],
         parameters: vec![slice, needle],

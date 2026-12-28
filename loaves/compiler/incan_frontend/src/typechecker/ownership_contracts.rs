@@ -426,9 +426,39 @@ impl TypeChecker {
         self.retain_type_answers(&identity);
     }
 
+    /// Read this callable's recorded call requirements once. Closure eligibility and ordinary flow production use
+    /// the same explicit-input and consuming-call decisions, including indirect callables with owned parameters.
+    fn input_call_requirements(&self, identity: &CanonicalSymbolId) -> (bool, bool) {
+        self.type_info.protocols.explicit_input_calls.of(identity).fold(
+            (false, false),
+            |(explicit, consuming), (_, call)| {
+                let owns_input = call.kind == InputCallKind::Indirect
+                    && call.parameters.iter().any(|parameter| {
+                        !parameter.is_partial_preset
+                            && self
+                                .function_input_mode(&parameter.ty)
+                                .is_some_and(|(access, _)| access == incan_semantics_core::IncanInputAccess::Owned)
+                    });
+                (
+                    explicit
+                        || (call.kind == InputCallKind::Explicit
+                            && !self.refused_ownership_authorities.contains(&call.callee))
+                        || (call.kind == InputCallKind::Indirect && owns_input),
+                    consuming
+                        || (call.kind == InputCallKind::Indirect
+                            && self
+                                .type_info
+                                .resolved_operator_call(call.site)
+                                .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)),
+                )
+            },
+        )
+    }
+
     /// Build and publish the input flow of the callable `identity`, when its `body` needs one. A call through a local
     /// partial needs the explicit flow only for what it supplies itself, not for the presets the partial holds. A body
-    /// that needs the flow only for a local bound to a `setdefault` entry is projected as an ordinary place body.
+    /// that needs the flow only for a local bound to a `setdefault` entry or a consuming closure keeps its ordinary
+    /// place profile. A closure's own result transfers retain the strict invocation proof independently.
     fn record_input_flow(
         &mut self,
         callable: CallableSource<'_>,
@@ -439,16 +469,7 @@ impl TypeChecker {
         let requires_declared_flow = self.type_info.declarations.ownership_contracts.contains_key(&identity)
             || self.type_info.protocols.explicit_local_modes.has_owner(&identity);
         let binds_entry_view = self.entry_view_bodies.remove(&identity);
-        let checked_environment = body.is_some_and(|body| {
-            self.type_info.protocols.explicit_input_flow.keys().any(|nested| {
-                nested.declaration_span.start >= body.start
-                    && nested.declaration_span.end <= body.end
-                    && crate::closure_body::is_closure(nested)
-                    && self
-                        .closure_captures(nested.declaration_span)
-                        .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))
-            })
-        });
+        let checked_environment = self.checked_nested_environment(callable.body());
         // A reader returned by a closure may borrow its environment even when the callable has no explicit inputs.
         // Its settled result keeps that invocation's source proof under the closure's own existing identity.
         let closure_reader_result = crate::closure_body::is_closure(&identity)
@@ -458,30 +479,14 @@ impl TypeChecker {
                 .function_bindings_by_span
                 .get(&identity.declaration_span)
                 .is_some_and(|binding| closure_bodies::returns_iterator(&binding.return_type));
-        let requires_explicit_inputs = requires_declared_flow
-            || closure_reader_result
-            || checked_environment
-            || self
-                .type_info
-                .protocols
-                .explicit_input_calls
-                .of(&identity)
-                .any(|(_, call)| {
-                    (call.kind == InputCallKind::Explicit && !self.refused_ownership_authorities.contains(&call.callee))
-                        || (call.kind == InputCallKind::Indirect
-                            && (self
-                                .type_info
-                                .resolved_operator_call(call.site)
-                                .is_some_and(|operation| operation.kind == ResolvedOperatorKind::ConsumingCall)
-                                || call.parameters.iter().any(|parameter| {
-                                    // A local partial's preset was given when the partial was built, not by this call.
-                                    !parameter.is_partial_preset
-                                        && self.function_input_mode(&parameter.ty).is_some_and(|(access, _)| {
-                                            access == incan_semantics_core::IncanInputAccess::Owned
-                                        })
-                                })))
-                });
-        let requires_explicit_flow = requires_explicit_inputs || binds_entry_view;
+        let closure_result_transfer = self.closure_result_body_needs_flow(&identity, callable);
+        let closure_capture_flow =
+            crate::closure_body::is_closure(&identity) && self.closure_captures_need_flow(identity.declaration_span);
+        let (explicit_calls, consuming_calls) = self.input_call_requirements(&identity);
+        let requires_explicit_inputs =
+            requires_declared_flow || closure_result_transfer || closure_reader_result || explicit_calls;
+        let requires_environment_flow = checked_environment || consuming_calls || closure_capture_flow;
+        let requires_explicit_flow = requires_explicit_inputs || binds_entry_view || requires_environment_flow;
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);
         let may_classify_dictionary_lookup = self.dictionary_lookup_bodies.remove(&identity);
@@ -497,8 +502,8 @@ impl TypeChecker {
         // A local bound to a `setdefault` entry aliases the stored value as an ordinary place alias does, so a body
         // that needs its proof for that alone is projected in the ordinary-place profile: a builtin that only
         // observes its inputs, such as `get` or `upper`, is read there without explicit input facts.
-        let ordinary_places =
-            self.type_info.ordinary_place_body(&identity) || (binds_entry_view && !requires_explicit_inputs);
+        let ordinary_places = self.type_info.ordinary_place_body(&identity)
+            || ((binds_entry_view || requires_environment_flow) && !requires_explicit_inputs);
         if !needs_input_flow {
             self.drop_ordinary_input_calls(&identity);
             return;

@@ -79,6 +79,7 @@ pub(crate) fn zip_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}"),
         type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
         parameters,

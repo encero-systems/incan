@@ -253,6 +253,7 @@ impl SourcePaths<'_> {
                 outgoing.extend(left);
                 Ok(self.region(expression.span, outgoing))
             }
+            Expr::Match(scrutinee, arms) => self.match_paths(scrutinee, arms, incoming),
             Expr::ListComp(comprehension) => {
                 self.comprehension(&comprehension.clauses, &[&comprehension.expr], incoming)
             }

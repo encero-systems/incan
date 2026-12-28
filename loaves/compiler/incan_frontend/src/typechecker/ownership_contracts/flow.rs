@@ -345,6 +345,22 @@ pub(in crate::typechecker) struct Graph {
 }
 
 impl Graph {
+    /// Identify an invocation input captured from outside this checked closure. This lexical role is shared by
+    /// construction, replay and conflict filtering; only the graph's access events establish an actual transfer.
+    pub(super) fn captured_input(&self, root: &Root) -> bool {
+        let Root::Binding(identity) = root else { return false };
+        crate::closure_body::is_closure(&self.owner)
+            && matches!(
+                identity.kind,
+                incan_semantics_core::SemanticSourceTargetKind::Local
+                    | incan_semantics_core::SemanticSourceTargetKind::Parameter
+                    | incan_semantics_core::SemanticSourceTargetKind::Receiver
+            )
+            && (identity.declaration_span.expansion != self.owner.declaration_span.expansion
+                || identity.declaration_span.start < self.owner.declaration_span.start
+                || identity.declaration_span.end > self.owner.declaration_span.end)
+    }
+
     /// Bracket reads of tuples and frozen collections cannot lend replacement access. Checked dot projections of
     /// tuple fields are structural places and inherit the access of their owner.
     fn read_only_binding_slot(&self, place: &Place) -> bool {
@@ -532,7 +548,7 @@ pub(in crate::typechecker) fn analyze(graph: &Graph) -> Result<SettledAnalysis, 
     })
 }
 
-/// Analyze every place of an explicit input body, or the local aliases of an ordinary one.
+/// Analyze explicit input bodies, or the aliases and observed transfers of ordinary bodies.
 fn analyze_profile(graph: &Graph) -> Result<Analysis, InvalidGraph> {
     if graph.ordinary_place_aliases {
         validate_local_destinations(graph)?;
@@ -549,13 +565,23 @@ fn analyze_profile(graph: &Graph) -> Result<Analysis, InvalidGraph> {
     analyze_validated(graph, &validated, graph.loans.len(), &BTreeSet::new())
 }
 
-/// Apply optional settled transfers to the same ordinary source graph used to prove each alias.
+/// Keep ordinary alias conflicts and proven transfers of callable values or their captures. Other ordinary input
+/// moves retain their existing borrowing and copy adaptations until that input's source contract settles them.
 pub(super) fn analyze_alias_accesses(graph: &Graph, moves: &BTreeSet<usize>) -> Result<Analysis, InvalidGraph> {
     let mut analysis = analyze_settled_place_bindings(graph, 0, moves)?;
     let aliases = graph.local_loans.values().copied().collect();
-    analysis
-        .conflicts
-        .retain(|conflict| graph.concerns_local_alias(conflict, &aliases));
+    let transferred = closure_transfers::ordinary_transfer_bindings(graph)?;
+    analysis.conflicts.retain(|conflict| {
+        let closure_move = if let ConflictKind::Moved(origin) = conflict.kind {
+            matches!(&graph.nodes[origin].event,
+                Event::Access { place, .. }
+                    if matches!(&place.root, Root::Binding(identity) if transferred.contains(&identity))
+                        || graph.captured_input(&place.root))
+        } else {
+            false
+        };
+        closure_move || graph.concerns_local_alias(conflict, &aliases)
+    });
     Ok(analysis)
 }
 
@@ -982,7 +1008,17 @@ fn check_event(
             let permission = permission(graph, place, grant)?;
             let allowed = match access {
                 Access::Read => true,
-                Access::Write | Access::Replace => permission.writable,
+                Access::Write => permission.writable,
+                // A canonical local declaration initializes fresh storage each time control reaches it. Source
+                // replay authenticates this exact declaration write; it grants no later mutation permission.
+                Access::Replace => {
+                    permission.writable
+                        || (through.is_none()
+                            && place.projection.is_empty()
+                            && matches!(&place.root, Root::Binding(identity)
+                                if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Local
+                                    && identity.declaration_span == graph.nodes[node].span))
+                }
                 Access::Move => permission.transferable,
             };
             (place, access, *through, allowed)

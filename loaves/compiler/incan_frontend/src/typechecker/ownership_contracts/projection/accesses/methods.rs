@@ -120,13 +120,17 @@ impl SourceAccesses<'_, '_> {
         {
             if let Expr::Closure(_, body) = &value.node {
                 self.builtin_callback(value, body)?;
+            } else if self.closure_callee(value).is_some()
+                && super::super::super::builtin_calls::takes_value(self.proof.facts, expression.span, input)
+            {
+                self.closure_invocation_accesses(value, value.span)?;
             } else {
                 let consumes =
                     super::super::super::builtin_calls::takes_value(self.proof.facts, expression.span, input);
                 self.expression(value, consumes)?;
             }
         }
-        for argument in arguments {
+        for (index, argument) in arguments.iter().enumerate() {
             let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
                 return Err("builtin read has an unchecked expansion");
             };
@@ -137,6 +141,11 @@ impl SourceAccesses<'_, '_> {
                     .closures
                     .get(&value.span)
                     .ok_or("builtin callback has no checked capture record")?;
+                let loans = captures.loans.iter().map(|(_, loan)| *loan).collect::<Vec<_>>();
+                self.closure_capture_accesses(expression.span, &loans)?;
+            } else if let Some(captures) = self.closure_callee(value)
+                && super::super::super::builtin_calls::takes_value(self.proof.facts, expression.span, index + 1)
+            {
                 let loans = captures.loans.iter().map(|(_, loan)| *loan).collect::<Vec<_>>();
                 self.closure_capture_accesses(expression.span, &loans)?;
             }

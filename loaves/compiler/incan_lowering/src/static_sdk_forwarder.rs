@@ -184,6 +184,7 @@ impl StaticSdkForwarder {
     /// The native method this forwarder calls, with its closed ABI.
     pub(crate) fn external(&self) -> ExternalFunction {
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path.clone(),
             type_arguments: self.type_arguments.clone(),
             parameters: self.parameters.iter().map(|parameter| parameter.ty.clone()).collect(),

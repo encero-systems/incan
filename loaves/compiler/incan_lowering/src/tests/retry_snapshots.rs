@@ -76,6 +76,7 @@ fn runtime_declaration_suspends_before_ordinary_frames() -> Result<(), crate::Lo
         .inventories
         .externals
         .push(incan_mir_plan_native::ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: Vec::new(),

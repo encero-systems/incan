@@ -101,6 +101,7 @@ pub(crate) fn select(
     };
     let result = PlanType::Applied(path.into(), args.clone());
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: operation.into(),
         type_arguments: args,
         parameters,

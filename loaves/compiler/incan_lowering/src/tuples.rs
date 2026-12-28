@@ -303,6 +303,7 @@ fn tuple_formatter(ty: &PlanType, span: &SourceSpan) -> Result<ExternalFunction,
         _ => return Err("unsupported Body IR tuple display element".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}"),
         type_arguments: Vec::new(),
         parameters: vec![parameter],

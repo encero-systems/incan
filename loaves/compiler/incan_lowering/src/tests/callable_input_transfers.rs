@@ -57,3 +57,51 @@ fn only_an_inferred_loan_of_the_same_collection_is_copied() -> Result<(), String
     assert!(InputTransfer::select(&lent(), &owned(), IncanInputAccess::Exclusive, inferred).is_err());
     Ok(())
 }
+
+/// A lifted closure keeps every ordinary function result carrier, including nested tuples, loans, frozen handles,
+/// callable results and open types. Admission never introduces a conversion or a copy of the returned value.
+#[test]
+fn closure_results_keep_the_ordinary_function_transfer_representation() -> Result<(), String> {
+    use incan_mir_plan_native::{TupleElement, source_span};
+
+    use crate::closure_evaluator::ClosureEvaluator;
+    use crate::closures::{closure_arguments, return_representation};
+
+    let body = super::bodies::empty_body("result");
+    let span = source_span("results.incn", 1, 1);
+    for result in [
+        PlanType::Tuple(vec![TupleElement::Int, TupleElement::Enum(0, "OptionMemory".into())]),
+        PlanType::Enum(0, "OptionResultTuple".into()),
+        PlanType::Enum(1, "ResultTuple".into()),
+        PlanType::Enum(2, "Union".into()),
+        PlanType::Model(0, "Memory".into()),
+        PlanType::ListRef(ListLeaf::Int, 1),
+        PlanType::ScalarRef(vec![PlanType::Int]),
+        PlanType::FunctionPointer(vec![PlanType::Int]),
+        PlanType::Closure(vec![PlanType::Int]),
+        PlanType::List(ListLeaf::U8, 1),
+        PlanType::FrozenStr,
+        PlanType::FrozenBytes,
+        PlanType::FrozenCollection(
+            incan_lang::lang::types::collections::as_str(
+                incan_lang::lang::types::collections::CollectionTypeId::FrozenList,
+            )
+            .into(),
+            vec![PlanType::Int],
+        ),
+        PlanType::Parameter(0, "T".into()),
+    ] {
+        let named = return_representation(&body, result)?;
+        let signature = [PlanType::Int, named.clone()];
+        assert_eq!(closure_arguments(&signature)?, vec![PlanType::Int]);
+        let evaluator = ClosureEvaluator::checked("result", &[], &signature, 1, &span)?;
+        assert_eq!(evaluator.signature().return_type, &named);
+    }
+    for frozen in [PlanType::FrozenStr, PlanType::FrozenBytes] {
+        assert!(crate::closures::closure_capture_type(&frozen, false));
+    }
+    let input = PlanType::Tuple(vec![TupleElement::Int, TupleElement::List(ListLeaf::Str, 1)]);
+    assert_eq!(closure_arguments(&[input.clone(), PlanType::Int])?, vec![input]);
+    assert!(closure_arguments(&[]).is_err());
+    Ok(())
+}

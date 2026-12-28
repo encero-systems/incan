@@ -57,3 +57,26 @@ fn an_owned_set_or_dict_capture_is_lent_to_its_collection_reference() {
         CaptureTransfer::Clone
     ));
 }
+
+/// A checked consuming result moves its captured owner rather than cloning it; a repeatable explicitly cloned
+/// result can borrow that owner for the call. Nested result shape never changes either transfer.
+#[test]
+fn a_consuming_closure_result_moves_its_capture_without_a_hidden_clone() {
+    for capture in [
+        PlanType::String,
+        PlanType::List(ListLeaf::Int, 1),
+        PlanType::Model(0, "Memory".into()),
+        PlanType::Enum(0, "OptionMemory".into()),
+        PlanType::Tuple(vec![incan_mir_plan_native::TupleElement::String]),
+    ] {
+        assert!(matches!(
+            capture_transfer(true, false, &capture, Some(&capture)),
+            CaptureTransfer::Move
+        ));
+        let loan = PlanType::ScalarRef(vec![capture.clone()]);
+        assert!(matches!(
+            capture_transfer(false, false, &capture, Some(&loan)),
+            CaptureTransfer::BorrowSharedOwner
+        ));
+    }
+}

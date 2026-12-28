@@ -44,7 +44,9 @@ pub def validate_workspace(
         if key in workspace:
             entries = workspace[key]
                 .as_array()
-                .map_err((error) => refusal(manifest, ["workspace", key], IntakeErrorKind.Invalid, error.message()))?
+                .map_err((error) => refusal(
+                    manifest, ["workspace", key.clone()], IntakeErrorKind.Invalid, error.message()
+                ))?
             for entry in entries:
                 text(entry, manifest, ["workspace", key])?
     # 2. Shared dependencies.

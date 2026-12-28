@@ -148,6 +148,7 @@ pub(crate) fn model_comparison_declaration(
         ));
     }
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}"),
         type_arguments: vec![ty.clone()],
         parameters: vec![PlanType::ModelRef(*owner, model_name.clone()); 2],
@@ -236,6 +237,7 @@ pub(crate) fn checked_model_display(program: &ProgramContext, owner: i64) -> Opt
 /// Declare the compiled display method that lends the original model and returns owned text.
 pub(crate) fn model_display_declaration(path: String, owner: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ModelRef(owner, name.to_owned())],
@@ -397,6 +399,7 @@ pub fn lower_model_from_json(
 /// Declare the selected model parser against the exact checked Result layout the runtime returns.
 pub(crate) fn deserialize_model_declaration(model: PlanType, result: PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::deserialize_model".into(),
         type_arguments: vec![model],
         parameters: vec![PlanType::StringRef],

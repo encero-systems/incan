@@ -28,6 +28,26 @@ impl SourceAccesses<'_, '_> {
         scrutinee: &Spanned<Expr>,
         arms: &[Spanned<MatchArm>],
     ) -> Result<bool, &'static str> {
+        self.match_access(scrutinee, arms, false)
+    }
+
+    /// A match used as an owned result consumes its selected arm's value under the same stored-value contract
+    /// as the producer. Pattern selection, guards and source loans retain the statement match's exact order.
+    pub(super) fn match_value(
+        &mut self,
+        scrutinee: &Spanned<Expr>,
+        arms: &[Spanned<MatchArm>],
+    ) -> Result<(), &'static str> {
+        self.match_access(scrutinee, arms, true).map(|_| ())
+    }
+
+    /// Replay one match's source accesses, distinguishing an owning result from a discarded statement value.
+    fn match_access(
+        &mut self,
+        scrutinee: &Spanned<Expr>,
+        arms: &[Spanned<MatchArm>],
+        consume_results: bool,
+    ) -> Result<bool, &'static str> {
         let carrier = self.proof.carrier_loan(scrutinee).is_some();
         let source = if carrier || self.proof.graph.dependent_locals.is_empty() {
             None
@@ -54,7 +74,7 @@ impl SourceAccesses<'_, '_> {
             }
             reaches |= match &arm.node.body {
                 MatchBody::Expr(value) => {
-                    self.expression(value, false)?;
+                    self.expression(value, consume_results)?;
                     true
                 }
                 MatchBody::Block(body) => self.block(body)?,

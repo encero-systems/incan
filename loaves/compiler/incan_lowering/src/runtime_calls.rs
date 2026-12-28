@@ -426,6 +426,7 @@ mod tests {
         let calls: Vec<ExternalFunction> = [used, used, external, "unrelated::external"]
             .iter()
             .map(|path| ExternalFunction {
+                loan_contract: Default::default(),
                 path: (*path).into(),
                 type_arguments: Vec::new(),
                 parameters: Vec::new(),
