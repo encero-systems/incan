@@ -18,6 +18,7 @@ pub(crate) const INVALID_UTF8_ERROR: &str = "incan_native_runtime::invalid_utf8_
 /// Declare the C string bridge with the Result storage selected for this frame.
 pub(crate) fn nul_terminated_declaration(result: PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: NUL_TERMINATED_UTF8.into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringRef],
@@ -63,6 +64,7 @@ impl TextPrimitive {
             Self::InvalidUtf8 => (INVALID_UTF8_ERROR, &[PlanType::String], PlanType::ValidationError),
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: parameters.to_vec(),

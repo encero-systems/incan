@@ -80,6 +80,8 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_EXTERNAL: Shape = Shape {
         field(b"\xf5(!*Im", "parameters", "list<enum@234b6c9b62c7>"),
         field(b"\xf6\xa2\x14\xf7\xa5\xfc", "result", "enum@234b6c9b62c7"),
         field(b"7\xa0\x02Z\xa1\xf2", "span", "record@533bfbed0457"),
+        field(b"paylds", "container_payloads", "list<i64>"),
+        field(b"rsrc__", "result_source", "i64"),
     ]),
 };
 

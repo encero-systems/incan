@@ -31,6 +31,7 @@ fn item_holder(path: &str) -> (Function, ExternalFunction) {
     };
     holder.blocks[0].statements = vec![assign_at(1, Projection::Whole, RvalueKind::FunctionItem(item), &span)];
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::Int],

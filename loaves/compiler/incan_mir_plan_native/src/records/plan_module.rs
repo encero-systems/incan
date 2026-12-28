@@ -985,6 +985,7 @@ mod tests {
                 })],
             }],
             externals: vec![crate::ExternalFunction {
+                loan_contract: Default::default(),
                 path: "std::probe".into(),
                 type_arguments: Vec::new(),
                 parameters: vec![crate::PlanType::Int],

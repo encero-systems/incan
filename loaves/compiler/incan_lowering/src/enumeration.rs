@@ -158,6 +158,7 @@ impl Enumeration {
         };
         let item = enumerated_element(&element)?;
         Ok(ExternalFunction {
+            loan_contract: Default::default(),
             path: format!("incan_native_runtime::{name}"),
             type_arguments: types,
             parameters,

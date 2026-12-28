@@ -109,6 +109,7 @@ pub(crate) fn slice_comparison_declaration(operator: BinOp, element: PlanType, s
     let slice = PlanType::NativeSlice(vec![element.clone()]);
     let view = PlanType::SliceRef(vec![element]);
     ExternalFunction {
+        loan_contract: Default::default(),
         path: comparison_trait_path(operator).into(),
         type_arguments: vec![slice.clone(), slice],
         parameters: vec![view.clone(), view],
@@ -173,6 +174,10 @@ pub(crate) fn slice_length_declaration(
     span: &SourceSpan,
 ) -> incan_mir_plan_native::ExternalFunction {
     incan_mir_plan_native::ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: None,
+        },
         path: "[]::len".into(),
         type_arguments: vec![element.clone()],
         parameters: vec![PlanType::SliceRef(vec![element.clone()])],
@@ -208,6 +213,10 @@ pub(crate) fn slice_element_declaration(
     span: &SourceSpan,
 ) -> Result<incan_mir_plan_native::ExternalFunction, String> {
     Ok(incan_mir_plan_native::ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: Some(0),
+        },
         path: "incan_std_primitives::collections::list_get".into(),
         type_arguments: vec![element.clone()],
         parameters: vec![PlanType::SliceRef(vec![element.clone()]), PlanType::Int],
@@ -249,6 +258,10 @@ pub fn copy_slice(
 /// Declare the actual owned vector created when a checked slice escapes its shared borrow.
 pub(crate) fn slice_copy_declaration(element: &PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
     Ok(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: None,
+        },
         path: "[]::to_vec".into(),
         type_arguments: vec![element.clone()],
         parameters: vec![PlanType::SliceRef(vec![element.clone()])],
@@ -351,6 +364,10 @@ pub(crate) fn declare_slice_method(
         _ => return Ok(None),
     };
     Ok(Some(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: None,
+        },
         path: operation.into(),
         type_arguments: vec![element.clone()],
         parameters: vec![
@@ -480,6 +497,7 @@ fn vector_input_forwarder(
             span: span.clone(),
         });
         let declaration = ExternalFunction {
+            loan_contract: Default::default(),
             path: "core::convert::AsRef::as_ref".into(),
             type_arguments: vec![
                 PlanType::List(leaf.clone(), *depth),

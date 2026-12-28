@@ -213,6 +213,7 @@ fn append(builder: &mut Builder, result: &Place, text: Operand, span: &SourceSpa
 /// Invoke the existing native String append method; it copies only the input bytes into the result's allocation.
 fn append_reference(builder: &mut Builder, receiver: Operand, text: Operand, span: &SourceSpan) -> Result<(), String> {
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "alloc::string::String::push_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringMutRef, PlanType::StrRef],

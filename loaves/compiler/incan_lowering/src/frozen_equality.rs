@@ -166,6 +166,7 @@ pub(crate) fn frozen_comparison_declaration(
     };
     let reference = frozen_reference_type(ty)?;
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: vec![ty.clone()],
         parameters: vec![reference.clone(), reference],

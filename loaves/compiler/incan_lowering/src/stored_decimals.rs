@@ -47,6 +47,7 @@ impl DecimalNative {
             Self::Construct => return crate::frame_runtime::FrameRuntimeCall::DecimalFromParts.declare(span),
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path,
             parameters,
             return_type,

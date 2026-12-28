@@ -44,6 +44,13 @@ pub(super) fn check_fixture_with_loaves(
     checker.set_current_module_path(Some(owner.clone()));
     checker.set_current_package_identity(library.map(str::to_owned));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    let (contracts, diagnostics) = incan_frontend::typechecker::StoredCallableContracts::settle([(
+        checker.type_info().stored_callable_evidence(),
+        true,
+    )]);
+    if !diagnostics.is_empty() {
+        return Err(format!("{diagnostics:?}").into());
+    }
     let providers = ProviderOperationCatalog::new();
     let mut module = build_body_ir_module(
         &parsed,
@@ -55,7 +62,7 @@ pub(super) fn check_fixture_with_loaves(
             registry_package: None,
             library_package: library,
             include_inline_tests: false,
-            stored_callable_contracts: None,
+            stored_callable_contracts: Some(&contracts),
         },
     );
     module.string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(

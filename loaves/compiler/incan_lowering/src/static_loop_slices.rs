@@ -44,6 +44,7 @@ pub(crate) fn select(
         .collect();
     let result = PlanType::Applied(VIEW.into(), vec![element.clone()]);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::borrow_list_slice".into(),
         type_arguments: vec![element],
         parameters,
@@ -74,6 +75,7 @@ pub(crate) fn length(builder: &mut Builder, view: &Place, target: Place, span: &
     };
     let (operand, reference) = receiver(builder, view, span);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{path}::len"),
         type_arguments: args,
         parameters: vec![reference],
@@ -104,6 +106,7 @@ pub(crate) fn bind(
     };
     let (operand, reference) = receiver(builder, view, span);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{path}::get"),
         type_arguments: args.clone(),
         parameters: vec![reference, PlanType::Int],

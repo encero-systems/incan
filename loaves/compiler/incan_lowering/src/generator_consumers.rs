@@ -218,6 +218,7 @@ pub(crate) fn consumer_declaration(
         _ => return Err("unsupported Body IR generator consumer element or method".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments,
         parameters,

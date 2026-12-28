@@ -42,6 +42,7 @@ pub fn lower_bytes_concat(
     let operands = vec![byte_slice(builder, left, span)?, byte_slice(builder, right, span)?];
     let slice = PlanType::SliceRef(vec![PlanType::U8]);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: CONCAT_BYTES.into(),
         type_arguments: Vec::new(),
         parameters: vec![slice.clone(), slice],
@@ -68,6 +69,7 @@ pub fn lower_bytes_contains(
     let operands = vec![byte_slice(builder, haystack, span)?, byte_slice(builder, needle, span)?];
     let slice = PlanType::SliceRef(vec![PlanType::U8]);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: if negate { NOT_CONTAINS_BYTES } else { CONTAINS_BYTES }.into(),
         type_arguments: Vec::new(),
         parameters: vec![slice.clone(), slice],
@@ -118,6 +120,7 @@ fn byte_slice(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -
     }
     let frozen = borrow_scalar_operand(builder, value, &[PlanType::FrozenBytes], false, span)?;
     let view = ExternalFunction {
+        loan_contract: Default::default(),
         path: FROZEN_BYTES_VIEW.into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenBytes])],

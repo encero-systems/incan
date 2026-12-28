@@ -1,14 +1,19 @@
 //! Source diagnostic projection of validated ownership conflicts. Related locations follow graph reachability,
 //! including reborrow ancestry, rather than selecting a later textual occurrence of the same name.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
+use incan_semantics_core::CanonicalSymbolId;
 
 use super::flow::{Access, Analysis, ConflictKind, Event, Graph, LoanId, LoanKind, Place, Projection, Root};
 use crate::ast::Span;
 use crate::diagnostics::CompileError;
 use crate::typechecker::TypeCheckInfo;
+
+/// Projection data borrowed only while rendering this body's conflicts. Each affected invocation's field transfers
+/// are indexed once; diagnostics neither clone its graph nor repeatedly scan it for later uses of one capture.
+type CaptureFields<'a> = BTreeMap<Span, BTreeMap<&'a CanonicalSymbolId, &'a Place>>;
 
 /// Explain unsupported call boundaries at the call itself, keeping internal proof vocabulary out of the user's
 /// diagnosis. Other source restrictions retain their existing diagnostics and their more specific remedies.
@@ -44,6 +49,7 @@ pub(super) fn unavailable_call_diagnostic(
 /// editor and serialized diagnostic projections; native storage selection is not involved.
 pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInfo) -> Vec<CompileError> {
     let mut projected: Vec<ProjectedConflict> = Vec::new();
+    let mut capture_fields = CaptureFields::new();
     for conflict in &analysis.conflicts {
         if super::dictionary::owns_conflict(graph, analysis, conflict) {
             continue;
@@ -138,7 +144,9 @@ pub(super) fn conflicts(graph: &Graph, analysis: &Analysis, facts: &TypeCheckInf
                 .with_hint(
                     "Preset a copy the partial owns, `.clone()` of the value, or use the value before the partial",
                 ),
-            ConflictKind::Moved(origin) => moved_storage_diagnostic(error, graph, origin, &operation.event),
+            ConflictKind::Moved(origin) => {
+                moved_storage_diagnostic(error, graph, facts, origin, &operation.event, &mut capture_fields)
+            }
             ConflictKind::UnavailableLoan(loan) => error
                 .with_related_span(graph.loans[loan.0].span, "this borrow is established here")
                 .with_hint("Establish the borrow on every path that reaches its use"),
@@ -891,7 +899,43 @@ pub(super) fn partial_kept_preset(graph: &Graph, node: usize, facts: &TypeCheckI
 }
 
 /// Use the ordinary transfer diagnostic for both direct owners and captures passed on with their environment.
-fn moved_storage_diagnostic(error: CompileError, graph: &Graph, origin: usize, operation: &Event) -> CompileError {
+fn moved_storage_diagnostic<'a>(
+    mut error: CompileError,
+    graph: &Graph,
+    facts: &'a TypeCheckInfo,
+    origin: usize,
+    operation: &Event,
+    fields: &mut CaptureFields<'a>,
+) -> CompileError {
+    if let Some((span, closure, capture)) = moved_capture(graph, origin) {
+        let name = &capture.declaration_name;
+        let closure = closure.local.as_ref().map_or_else(
+            || "this closure".to_owned(),
+            |local| format!("closure `{}`", local.declaration_name),
+        );
+        let transferred = fields.entry(span).or_insert_with(|| {
+            facts
+                .closure_transfer_places(span)
+                .filter_map(|place| match &place.root {
+                    Root::Binding(identity) => Some((identity, place)),
+                    _ => None,
+                })
+                .collect()
+        });
+        let returned = transferred
+            .get(capture)
+            .map_or_else(|| name.clone(), |place| display_place(place));
+        error.message = format!("Capture `{name}` may already have been moved into {closure} before this use");
+        return error
+            .with_related_span(
+                span,
+                format!("ownership transferred here: {closure} takes capture `{name}` when it is created"),
+            )
+            .with_hint(format!(
+                "Write explicit `.clone()` calls for the transferred captures inside the closure body, \
+                 for example `{returned}.clone()`, so copying runs only when the closure runs"
+            ));
+    }
     let label = match operation {
         Event::Access {
             place: Place {
@@ -907,4 +951,23 @@ fn moved_storage_diagnostic(error: CompileError, graph: &Graph, origin: usize, o
     error
         .with_related_span(graph.nodes[origin].span, label)
         .with_hint("Use the value before transferring it, or reinitialize the moved place before using it")
+}
+
+/// Label an already validated construction move through its exact closure record. The access event establishes
+/// the transfer; the span selects its diagnostic context. A later environment pass keeps its invocation diagnostic.
+fn moved_capture(graph: &Graph, origin: usize) -> Option<(Span, &super::flow::ClosureCaptures, &CanonicalSymbolId)> {
+    let node = graph.nodes.get(origin)?;
+    let Event::Access {
+        place: Place {
+            root: Root::Binding(capture),
+            ..
+        },
+        access: Access::Move,
+        through: None,
+    } = &node.event
+    else {
+        return None;
+    };
+    let closure = graph.closures.get(&node.span)?;
+    Some((node.span, closure, capture))
 }

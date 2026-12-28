@@ -57,6 +57,7 @@ pub(crate) fn callable_registration_declaration(path: &str, span: &SourceSpan) -
         _ => return None,
     };
     Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: entry.to_owned(),
         type_arguments: Vec::new(),
         parameters,

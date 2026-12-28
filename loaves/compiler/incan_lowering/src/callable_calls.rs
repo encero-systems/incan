@@ -352,6 +352,7 @@ pub(crate) fn emit_open_checked_call(
         .map(|operand| value_type(builder, operand))
         .collect::<Result<_, _>>()?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments,
         parameters,

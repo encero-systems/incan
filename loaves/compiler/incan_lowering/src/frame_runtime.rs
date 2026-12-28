@@ -58,6 +58,7 @@ impl ScalarFormatter {
     /// Declare the matching monomorphic call at the displayed value's source position.
     pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.1.into(),
             type_arguments: Vec::new(),
             parameters: vec![self.0.clone()],
@@ -215,6 +216,7 @@ impl FrameRuntimeCall {
     pub(crate) fn declare(self, span: &SourceSpan) -> ExternalFunction {
         let (path, parameters, return_type) = self.signature();
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: parameters.to_vec(),

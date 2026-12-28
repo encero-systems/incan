@@ -893,6 +893,7 @@ impl<'a> ScalarCellOperation<'a> {
             self.carrier.clone()
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.entry.into(),
             type_arguments: Vec::new(),
             parameters: vec![PlanType::U64, PlanType::Int, self.carrier.clone()],

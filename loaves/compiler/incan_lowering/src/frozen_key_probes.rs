@@ -70,6 +70,7 @@ pub(crate) fn frozen_dictionary_declaration(
         FrozenDictionaryProbe::Membership => ("incan_native_runtime::frozen_dict_contains", PlanType::Bool),
     };
     Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: fields.clone(),
         parameters: vec![
@@ -136,6 +137,7 @@ fn frozen_text_probe_declaration(
         return None;
     }
     Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: frozen_text_probe_path(kind)?.into(),
         type_arguments: fields.to_vec(),
         parameters: vec![PlanType::FrozenCollection(name, fields.to_vec()), PlanType::StringRef],
@@ -275,6 +277,7 @@ fn frozen_sequence_probe_declaration(carrier: &PlanType, span: &SourceSpan) -> R
         return probe_declaration(path, receiver, fields, PlanType::Bool, span);
     }
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: fields.clone(),
         parameters: vec![receiver, shared_receiver_type(storage.clone())?],
@@ -357,6 +360,7 @@ fn probe_declaration(
         PlanType::Bool,
     ];
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: helper.into(),
         type_arguments: std::iter::once(storage.clone())
             .chain(std::iter::once(observed))
@@ -475,6 +479,7 @@ fn component_declaration(
         _ => return Err("invalid baked key field layout".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments,
         parameters: vec![stored, shared_receiver_type(observed.clone())?],

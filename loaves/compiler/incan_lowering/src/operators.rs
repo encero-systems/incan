@@ -724,6 +724,7 @@ pub(crate) fn enum_comparison_declaration(
     };
     Ok(Some((
         ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: vec![ty.clone(), ty.clone()],
             parameters: vec![reference.clone(), reference],
@@ -1096,6 +1097,7 @@ pub(crate) fn tuple_comparison_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: ordering_path(operator).into(),
         type_arguments: vec![owned.clone(), owned],
         parameters: vec![reference.clone(), reference],
@@ -1162,6 +1164,7 @@ fn newtype_equality(
         newtype_comparison_operand(builder, right, &ty, &reference, span)?,
     ];
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::cmp::PartialEq::eq".to_owned(),
         type_arguments: vec![ty.clone(), ty],
         parameters: vec![reference.clone(), reference],

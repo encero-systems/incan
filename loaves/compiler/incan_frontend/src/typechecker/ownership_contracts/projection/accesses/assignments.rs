@@ -24,7 +24,8 @@ impl SourceAccesses<'_, '_> {
             .flatten();
         // A closure binding reads or borrows its captures where it is built; those events are its retained record's.
         if let Expr::Closure(params, body) = &assignment.value.node {
-            return self.closure_binding(&root, &assignment.value, params, body);
+            self.closure_binding(&root, &assignment.value, params, body)?;
+            return self.name_write(root, assignment.binding, assignment.name_span);
         }
         if mode.is_none() && self.local_element_reference(assignment, &root)? {
             return Ok(());
@@ -195,10 +196,11 @@ impl SourceAccesses<'_, '_> {
                 .ok_or("source assignment alias loan is absent")?;
             return self.access(span, &loan.source, Some(*id), flow::Access::Write);
         }
+        let declaration = root.declaration_span == span;
         let binding = flow::Root::Binding(root);
         let known = self.known.contains(&binding);
         self.known.insert(binding.clone());
-        if known || matches!(binding_kind, BindingKind::Reassign) {
+        if declaration || known || matches!(binding_kind, BindingKind::Reassign) {
             self.access(
                 span,
                 &flow::Place {

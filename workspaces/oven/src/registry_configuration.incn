@@ -179,8 +179,8 @@ def strings(table: Dict[str, TomlValue], key: str) -> Result[list[str], str]:
     if key not in table:
         return Err(f"missing {key}")
     error = f"{key} must be an array of strings"
-    members = table[key].as_array().map_err((_) => error)?
+    members = table[key].as_array().map_err((_) => error.clone())?
     mut values: list[str] = []
     for member in members:
-        values.append(member.as_str().map_err((_) => error)?)
+        values.append(member.as_str().map_err((_) => error.clone())?)
     return Ok(values)

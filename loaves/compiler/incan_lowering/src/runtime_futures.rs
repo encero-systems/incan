@@ -61,6 +61,7 @@ pub fn retain_runtime_future_instances(
             arguments.push(runtime_argument(&typed, argument)?);
         }
         let external = ExternalFunction {
+            loan_contract: Default::default(),
             path: path.clone(),
             type_arguments: types,
             parameters: function

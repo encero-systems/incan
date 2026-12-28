@@ -387,6 +387,7 @@ pub fn clone_enum_reference(
 pub(crate) fn linked_enum_clone(index: i64, name: &str, span: &SourceSpan) -> ExternalFunction {
     let owned = PlanType::Enum(index, name.to_owned());
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::clone::Clone::clone".into(),
         type_arguments: vec![owned.clone()],
         parameters: vec![PlanType::EnumRef(index, name.to_owned())],
@@ -506,6 +507,7 @@ pub(crate) const fn value_error_path() -> [&'static str; 3] {
 /// Declare the canonical diverging error ABI shared by checked preparation and emission.
 pub(crate) fn value_error_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: value_error_path().join("::"),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StrRef],
@@ -622,6 +624,7 @@ fn lower_file_builtin(
     let local = output.local;
     let path = format!("incan_native_runtime::{name}");
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters,

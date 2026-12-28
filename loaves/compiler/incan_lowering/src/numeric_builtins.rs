@@ -81,6 +81,7 @@ fn lower_range_sum(
 pub(crate) fn sum_declaration(source: PlanType, span: &SourceSpan) -> Result<ExternalFunction, String> {
     if source == PlanType::RangeValue {
         return Ok(ExternalFunction {
+            loan_contract: Default::default(),
             path: "incan_native_runtime::sum_range".into(),
             type_arguments: Vec::new(),
             parameters: range_field_types(),
@@ -110,6 +111,7 @@ pub(crate) fn sum_declaration(source: PlanType, span: &SourceSpan) -> Result<Ext
     type_arguments.extend(value);
     type_arguments.push(total.clone());
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{entry}"),
         type_arguments,
         parameters: vec![source],
@@ -149,6 +151,7 @@ pub(crate) fn absolute_declaration(operand: PlanType, span: &SourceSpan) -> Resu
         _ => return Err("unsupported Body IR builtin abs operand".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments,
         parameters: vec![operand.clone()],

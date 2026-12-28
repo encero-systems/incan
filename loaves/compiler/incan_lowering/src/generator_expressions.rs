@@ -110,6 +110,7 @@ pub(crate) fn list_source_declaration(ty: PlanType, span: &SourceSpan) -> Result
         return Err("unsupported Body IR borrowed generator expression source".into());
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::list_generator".into(),
         type_arguments: vec![list_element(leaf, *depth)],
         return_type: PlanType::Generator(leaf.clone(), depth - 1),
@@ -124,6 +125,7 @@ pub(crate) fn set_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<
         return Err("checked generator source is not an owned set".into());
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::set_generator".into(),
         type_arguments: vec![generator_element(leaf, 0)],
         return_type: PlanType::Generator(leaf.clone(), 0),
@@ -138,6 +140,7 @@ pub(crate) fn zip_source_declaration(ty: PlanType, span: &SourceSpan) -> Result<
         return Err("checked generator source is not an owned list zip".into());
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::zip_lists_generator".into(),
         type_arguments: vec![tuple_element_type(left), tuple_element_type(right)],
         return_type: PlanType::Generator(ListLeaf::Tuple(vec![(**left).clone(), (**right).clone()]), 0),
@@ -283,6 +286,7 @@ pub(crate) fn chain_declaration(
         )
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments,
         parameters: vec![source, callable],
@@ -321,6 +325,7 @@ pub(crate) fn step_result_declaration(
     let (leaf, depth) = generator_shape(&result).ok_or("invalid native generator expression step result")?;
     let element = generator_element(&leaf, depth);
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: if accepted {
             "incan_native_runtime::once_generator"
         } else {

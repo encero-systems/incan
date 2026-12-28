@@ -88,6 +88,7 @@ impl CheckedInputBody<'_> {
                 .ok_or("source access receiver has no canonical declaration")?;
             coverage.known.insert(root.clone());
         }
+        coverage.constrain_captured_storage();
         coverage.block(function.body())?;
         if self
             .graph
@@ -630,6 +631,7 @@ impl SourceAccesses<'_, '_> {
                     }
                 }
             }
+            Expr::Match(scrutinee, arms) => self.match_value(scrutinee, arms)?,
             Expr::ListComp(comprehension) => self.comprehension(&comprehension.clauses, &[&comprehension.expr])?,
             Expr::DictComp(comprehension) => {
                 self.comprehension(&comprehension.clauses, &[&comprehension.key, &comprehension.value])?

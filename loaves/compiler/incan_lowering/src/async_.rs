@@ -453,6 +453,7 @@ pub(crate) fn declare_async_entry(
         path = "incan_native_runtime::run_result_future_entry";
     }
     let external = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: arguments,
         parameters: vec![future],

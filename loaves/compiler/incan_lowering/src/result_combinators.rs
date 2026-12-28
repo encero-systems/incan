@@ -15,7 +15,7 @@ use incan_semantics_core::body_ir::{
 };
 
 use crate::callable_calls::lower_callable_result;
-use crate::callable_values::call_closure;
+use crate::callable_values::{call_closure, call_closure_once};
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, parameter_local_index};
@@ -225,9 +225,23 @@ fn observe(
     let selected = builder.new_block(span);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
+    let skipped = if consuming_callback(builder, &callback) {
+        builder.new_block(span)
+    } else {
+        join
+    };
     let condition = variant_condition(builder, &source, slot, span);
-    builder.finish(TerminatorKind::SwitchBool(condition, join, selected), span);
+    builder.finish(TerminatorKind::SwitchBool(condition, skipped, selected), span);
+    let retained = if skipped != join {
+        builder.select(skipped);
+        drop_owned(builder, callback.local, span);
+        builder.finish(TerminatorKind::Goto(join), span);
+        builder.owned.clone()
+    } else {
+        owners.clone()
+    };
     builder.select(selected);
+    builder.owned = owners;
     let argument = Payload {
         place: carrier_payload_place(&source, slot, payload_type.clone(), span)?,
         moves: false,
@@ -243,7 +257,7 @@ fn observe(
     call_callback(module, builder, call, span)?;
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(join);
-    builder.owned = owners;
+    builder.owned = retained;
     let kept = if owned {
         forget_owned(builder, source.local);
         read_place(source, true, span)
@@ -315,6 +329,9 @@ fn transform(
         return Err("unsupported Body IR Result combinator changing the untouched side".into());
     }
     assign_carrier(builder, output.clone(), owner, kept_slot, vec![converted], span);
+    if consuming_callback(builder, &callback) {
+        drop_owned(builder, callback.local, span);
+    }
     let retained = builder.owned.clone();
     builder.finish(TerminatorKind::Goto(join), span);
     builder.select(selected);
@@ -365,6 +382,15 @@ struct Callback {
     result: PlanType,
 }
 
+/// A consuming callback owns its environment through the combinator. The selected branch moves it into the call;
+/// the other branch drops it before joining, so no path leaves an initialized owner for an already consumed value.
+fn consuming_callback(builder: &Builder, callback: &Place) -> bool {
+    matches!(
+        place_type(&builder.locals, callback),
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+    )
+}
+
 /// Call the held callback at its checked ABI, retaining an owned payload through an implicit shared view.
 fn call_callback(
     module: &BodyIrModule,
@@ -382,6 +408,9 @@ fn call_callback(
     }
     let (prepared, held) = callback_argument(builder, call.argument, &call.payload, &signature[0], span)?;
     match ty {
+        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
+            call_closure_once(builder, call.callback, &signature, vec![prepared], call.output, span)?;
+        }
         PlanType::Closure(_)
         | PlanType::ClosureRef(_)
         | PlanType::BorrowingClosure(_)

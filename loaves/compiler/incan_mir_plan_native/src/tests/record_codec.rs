@@ -408,6 +408,7 @@ fn whole_plan_keeps_its_own_runtime_inventory() -> Result<(), String> {
     let first = empty_function("first", PlanType::Unit, &span);
     let second = empty_function("second", PlanType::Unit, &span);
     let runtime = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::println_text".to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String],

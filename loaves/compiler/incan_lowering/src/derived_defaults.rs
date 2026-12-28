@@ -278,6 +278,7 @@ fn native_default(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Re
         .first()
         .ok_or("Default has no registered native path")?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{path}::default"),
         type_arguments: vec![ty.clone()],
         parameters: Vec::new(),

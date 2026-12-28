@@ -250,6 +250,7 @@ fn underlying_conversion(
 /// Describe the same checked integer parser from a direct invocation or a raw newtype chain.
 fn integer_conversion(result: &PlanType, span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::parse_newtype_int".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String],

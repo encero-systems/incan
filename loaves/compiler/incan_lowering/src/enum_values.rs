@@ -36,6 +36,7 @@ pub fn serialize_enum_operand(
     let path = "incan_native_runtime::serialize_model";
     let ty = PlanType::Enum(owner, name);
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: vec![ty],
         parameters: vec![reference_type],

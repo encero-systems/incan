@@ -48,6 +48,7 @@ pub(crate) fn set_add(
         element_plan_operand(builder, argument, &element, span)
     })?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::add_set".into(),
         type_arguments: vec![element.clone()],
         parameters: vec![collection_reference(&set, true), element],
@@ -120,6 +121,7 @@ fn dictionary_setdefault(
     };
     let default = argument_value(builder, arguments, 2, span)?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments,
         parameters: vec![receiver, key_parameter, value],
@@ -186,6 +188,7 @@ fn dictionary_pop(
             let output = list_root_place(builder, place, span)?;
             let option = optional_value_carrier(builder, &output, &value)?;
             let declaration = ExternalFunction {
+                loan_contract: Default::default(),
                 path: "incan_native_runtime::pop_dict".into(),
                 type_arguments,
                 parameters: vec![receiver, probe.reference.clone()],
@@ -200,6 +203,7 @@ fn dictionary_pop(
         3 => {
             let default = argument_value(builder, arguments, 2, span)?;
             let declaration = ExternalFunction {
+                loan_contract: Default::default(),
                 path: "incan_native_runtime::pop_dict_or".into(),
                 type_arguments,
                 parameters: vec![receiver, probe.reference.clone(), value.clone()],

@@ -135,12 +135,12 @@ def read_commits(value: TomlValue, file: Path) -> Result[list[str], str]:
     """The `trust.commits` entries, each `{ git = URL, rev = COMMIT }`, as `commit_entry` spells them."""
     shape = f"{file.0}: `trust.commits` must be an array of {{ git = URL, rev = COMMIT }} tables"
     mut entries: list[str] = []
-    for item in value.as_array().map_err((_) => shape)?:
-        entry = item.as_table().map_err((_) => shape)?
+    for item in value.as_array().map_err((_) => shape.clone())?:
+        entry = item.as_table().map_err((_) => shape.clone())?
         if len(entry) != 2 or "git" not in entry or "rev" not in entry:
             return Err(shape)
-        repository = entry["git"].as_str().map_err((_) => shape)?
-        commit = entry["rev"].as_str().map_err((_) => shape)?
+        repository = entry["git"].as_str().map_err((_) => shape.clone())?
+        commit = entry["rev"].as_str().map_err((_) => shape.clone())?
         text = commit_entry(repository, commit)
         validate_entry(COMMIT, text).map_err((reason) => f"{file.0}: `trust.commits`: {reason}")?
         entries.append(text)

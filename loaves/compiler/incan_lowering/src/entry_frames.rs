@@ -36,6 +36,7 @@ impl IntegerEntry {
             name,
             evaluator,
             external: ExternalFunction {
+                loan_contract: Default::default(),
                 path: "incan_native_runtime::finish_integer_entry".into(),
                 type_arguments: vec![output.clone()],
                 parameters: vec![output],

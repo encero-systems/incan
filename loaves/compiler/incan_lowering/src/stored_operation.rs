@@ -72,6 +72,7 @@ pub(super) fn malformed_value() -> StoredCallback<'static> {
 pub(super) fn metadata_comparison(ty: PlanType, span: &SourceSpan) -> ExternalFunction {
     let reference = PlanType::ScalarRef(vec![ty.clone()]);
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::cmp::PartialEq::eq".into(),
         type_arguments: vec![ty.clone(), ty],
         parameters: vec![reference.clone(), reference],

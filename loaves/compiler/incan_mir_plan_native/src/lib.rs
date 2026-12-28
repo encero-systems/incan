@@ -41,7 +41,7 @@ pub use nominal::{
     carrier_position, describe_nominals, is_carrier_index, resolve_nominals, unit_nominals, unresolved_nominal,
 };
 pub use plan::{
-    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction,
+    AttributeArgument, AttributeValue, Carrier, EnumDeclaration, EnumVariant, ExternalFunction, ExternalLoanContract,
     FallibleIteratorMethods, Function, FunctionSlot, GenericEnumDeclaration, GenericEnumVariant, GenericLayoutField,
     GenericLayoutType, GenericLoan, GenericModelDeclaration, IteratorMethods, ModelDeclaration, NativeAttribute,
     NativeTraitAdoption, NativeTraitMethod, OpenBound, OpenForwarder, OpenOwner, OpenParameter, OpenTrait,
@@ -99,7 +99,7 @@ pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShap
 pub use span_file::{SpanFile, logical_span_path, with_logical_span_paths};
 pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
-    list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
+    callable_contains_loan, list_leaf_type, range_field_types, sized_plan_type, source_span, tuple_element_type,
 };
 pub use types::{native_coordinate, with_native_positions};
 

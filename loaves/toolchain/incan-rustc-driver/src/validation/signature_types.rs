@@ -254,29 +254,14 @@ pub(super) fn scalar_referent(ty: &Scalar) -> bool {
         )
 }
 
-/// Callable objects accept exact scalars, text, owned models, enums and validation errors, shared views, and
-/// exclusive borrows. Owned collections and generators can also cross the result slot. Nested reusable callable inputs
-/// and results use the same validated object contract. Tuple inputs use the same recursively validated by-value layout
-/// as source function parameters, including captured generator steps over enumerate and zip items. Collection results
-/// retain their full
-/// layout and transfer ownership to the caller; borrowed collection results remain outside this signature contract.
-/// Owned model inputs and variadic packs move through the same validated storage as ordinary by-value parameters.
-/// External metadata still checks the exact native carrier and trait bounds.
+/// Callable objects preserve the ordinary source-function result contract, including nested owned and frozen
+/// carriers. Input admission keeps its existing scalar, nominal, collection, tuple and checked-reference boundary;
+/// external metadata independently validates exact native carriers and trait bounds.
 pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
     let Some((result, inputs)) = signature.split_last() else {
         return false;
     };
-    (callable_object_value(result)
-        || matches!(result, Scalar::Closure(signature) if callable_object_signature(signature))
-        || matches!(
-            result,
-            Scalar::List(_, _)
-                | Scalar::Set(_)
-                | Scalar::Dict(_, _)
-                | Scalar::Generator(_, _)
-                | Scalar::Model(_)
-                | Scalar::Enum(_)
-        ))
+    source_return_type(result)
         && inputs.iter().all(|ty| {
             callable_object_value(ty)
                 || matches!(ty, Scalar::Closure(signature) if callable_object_signature(signature))

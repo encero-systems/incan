@@ -63,6 +63,7 @@ pub(crate) fn assertion_runtime_declaration(path: &str, span: &SourceSpan) -> Op
         vec![PlanType::String]
     };
     Some(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: Vec::new(),
         parameters,
@@ -221,6 +222,7 @@ fn lower_raises_assertion(
         read_place(owned_literal(builder, "", span)?, true, span)
     };
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::assert_raises_value".into(),
         type_arguments: vec![block_type.clone(), returned],
         parameters: vec![block_type, PlanType::String, PlanType::String],
@@ -267,6 +269,7 @@ pub(crate) fn lower_deferred_message(
     let failure_text = crate::frame::variant_payload_place(&failure, 1, 0, PlanType::String, &span)?;
     let message_value = evaluate_message_frame(module, builder, message_frame, message, index, &span)?;
     let finish = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::finish_raises_failure".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::String, PlanType::String],
@@ -315,6 +318,7 @@ fn raises_outcome(
         &builder.file,
     )?;
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::raises_failure".into(),
         type_arguments: vec![block_type.clone(), returned],
         parameters: vec![block_type, PlanType::String],

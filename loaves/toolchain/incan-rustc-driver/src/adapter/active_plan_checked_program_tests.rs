@@ -14,6 +14,9 @@ use crate::adapter::active_plan::checked_frames::CheckedNativeRoster;
 use crate::adapter::compilation_session::NativePlacement;
 use crate::adapter::tests::{describe_native_fixture, native_fixture_home};
 
+#[path = "partial_presets_tests.rs"]
+mod partial_presets;
+
 const FIXTURE: &str = "INCAN_CHECKED_NATIVE_PROGRAM_FIXTURE";
 const CASE: &str = "adapter::active_plan::checked_source_tests::program_tests::checked_native_program_matches_independent_native_sessions";
 const EXECUTABLE: &str = "checked_program";
@@ -818,5 +821,32 @@ def main() -> None:
     stored: Callable[() -> Result[None, Error]] = step
     assert when_free([], stored).is_ok()
 "#;
-    verify_checked_program(PROGRAM, "rust-callback-storage")
+    verify_checked_program(PROGRAM, "rust-callback-storage")?;
+    verify_stored_callable_containers()
+}
+
+/// Read the unchanged behavior corpus as runtime test input, compile it through this tree's debug driver,
+/// and compare the exact streams. No contract source is copied into or embedded by the driver crate.
+fn verify_stored_callable_containers() -> Result<(), Box<dyn std::error::Error>> {
+    let current = std::env::current_dir()?;
+    let fixtures = current
+        .ancestors()
+        .map(|root| root.join("workspaces/contracts/fixtures/behavior/codegen_functions_and_aliases"))
+        .find(|path| path.is_dir())
+        .ok_or("stored Callable contract corpus is absent from this checkout")?;
+    for (name, expected) in [
+        ("stored_callable_mutable_bus", "15\n20\n"),
+        ("stored_callable_mutable_dict", "3\n6\n9\n"),
+        ("stored_callable_views", "19\n19\n19\n19\n"),
+    ] {
+        let source = fs::read_to_string(fixtures.join(format!("{name}.incn")))?;
+        let output = verify_program_status(&source, name, 0)?;
+        assert_eq!(output.stdout, expected.as_bytes(), "{name}");
+        assert!(
+            output.stderr.is_empty(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
 }

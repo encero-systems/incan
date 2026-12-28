@@ -2,9 +2,14 @@
 
 use std::sync::Arc;
 
+use incan_lang::lang::derives::DeriveId;
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
+
+use super::DeriveSupport;
 use super::derive_support::tests::clone_facts;
 use crate::diagnostics::CompileError;
 use crate::loaf_index::LoafIndex;
+use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
 use crate::typechecker::ownership_contracts::tests::one_type::{consumer_checkers, consumer_checkers_with_facts};
 
@@ -400,6 +405,32 @@ fn only_the_declaring_module_records_the_derives_of_a_newtype() -> Result<(), Bo
 /// Frozen storage has no implicit Default; a declared field default remains a valid construction contract.
 #[test]
 fn frozen_fields_require_declared_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    let checker = TypeChecker::new();
+    for ty in [
+        ResolvedType::FrozenList(Box::new(ResolvedType::Str)),
+        ResolvedType::FrozenSet(Box::new(ResolvedType::Str)),
+        ResolvedType::FrozenDict(Box::new(ResolvedType::Str), Box::new(ResolvedType::Str)),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![ResolvedType::Str],
+        ),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenSet).into(),
+            vec![ResolvedType::Str],
+        ),
+        ResolvedType::Generic(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![ResolvedType::Str, ResolvedType::Str],
+        ),
+    ] {
+        for derive in [DeriveId::Copy, DeriveId::Clone] {
+            assert_eq!(
+                checker.derive_support(&ty, derive),
+                DeriveSupport::Supported,
+                "{ty:?}: {derive:?}"
+            );
+        }
+    }
     for (ty, value) in [
         ("FrozenStr", "\"\""),
         ("FrozenBytes", "b\"\""),

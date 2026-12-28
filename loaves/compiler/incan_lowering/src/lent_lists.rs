@@ -77,6 +77,7 @@ pub(crate) fn lent_list_generator(
         return Err("invalid Body IR lent list element".into());
     };
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: incan_mir_plan_native::plan::LENT_LIST_PATH.into(),
         type_arguments: vec![element.clone()],
         parameters: vec![lent_list_type(element)],

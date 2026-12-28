@@ -402,6 +402,7 @@ fn point_function(
         span.clone(),
     );
     let runtime = vec![ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_std_primitives::inspect".to_owned(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ModelRef(model_position, point_name.to_owned())],

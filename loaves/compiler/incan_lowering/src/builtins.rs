@@ -69,6 +69,7 @@ impl ScalarBuiltin {
     /// Declare the exact native scalar signature at its checked source position.
     pub(crate) fn declare(&self, span: &SourceSpan) -> ExternalFunction {
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path().into(),
             type_arguments: Vec::new(),
             parameters: vec![self.0.1.clone()],
@@ -116,6 +117,12 @@ pub(crate) fn list_declaration(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: vec![0],
+            result_source: crate::explicit_arguments::reference_contract(&return_type)
+                .is_ok()
+                .then_some(0),
+        },
         path: format!("incan_native_runtime::{name}"),
         type_arguments: vec![element],
         parameters,

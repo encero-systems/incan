@@ -31,6 +31,7 @@ fn iterator_call(
 pub(crate) fn list_iterator_start(leaf: &ListLeaf, depth: i64, span: &SourceSpan) -> ExternalFunction {
     let source = PlanType::List(leaf.clone(), depth);
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::iter::IntoIterator::into_iter".into(),
         type_arguments: vec![source.clone()],
         parameters: vec![source],
@@ -86,6 +87,7 @@ pub(crate) fn list_iterator_next(
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::iter::Iterator::next".into(),
         type_arguments: vec![PlanType::ListIntoIter(leaf.clone(), depth)],
         parameters: vec![PlanType::ListIntoIterMutRef(leaf.clone(), depth)],

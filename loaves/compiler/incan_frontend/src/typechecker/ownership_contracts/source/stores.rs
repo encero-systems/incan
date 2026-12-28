@@ -128,11 +128,9 @@ impl Builder<'_> {
         if let [node] = frontier
             && self.graph.nodes[*node].span == source.span
             && matches!(
-                self.graph.nodes[*node].event,
-                Event::Access {
-                    access: Access::Move,
-                    ..
-                }
+                &self.graph.nodes[*node].event,
+                Event::Access { place, access: Access::Move, .. }
+                    if !self.graph.captured_input(&place.root)
             )
             && self
                 .checker
@@ -338,7 +336,7 @@ impl Builder<'_> {
         {
             return self.access_place_expression(value, path, incoming, Access::Move);
         }
-        let can_copy = self.source_can_copy(ty);
+        let can_copy = self.source_can_copy(ty) && !self.captured_owner(value)?;
         let place = self.store_source_place(value, can_copy)?;
         if !can_copy && let Some(place) = place {
             return self.access_place_expression(value, place, incoming, Access::Move);

@@ -95,6 +95,7 @@ impl NewtypeExtract {
         let mut parameters = vec![PlanType::String; self.arity()];
         parameters[0] = input;
         Ok(ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path().into(),
             type_arguments: vec![target.clone(), error.clone()],
             parameters,

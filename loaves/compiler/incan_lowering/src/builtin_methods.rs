@@ -262,6 +262,7 @@ fn lower_integer_helper(
         coerce_numeric_operand(builder, value, &operand_type, span)?,
     ];
     let declaration = incan_mir_plan_native::ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("{}::{}", numerics::as_str(kind), integer_helper_name(family, operation)),
         type_arguments: Vec::new(),
         parameters: vec![receiver, operand_type],

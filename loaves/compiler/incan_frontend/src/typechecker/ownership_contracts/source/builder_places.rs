@@ -71,7 +71,8 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Register the enclosing values carried into the invocation as independent inputs.
+    /// Register the enclosing values as owned invocation inputs. Captures retain the same declared-input membership
+    /// as an owned parameter, so constructor storage and call adaptation cannot mistake them for reusable locals.
     pub(super) fn captured_inputs(&mut self, span: Span) {
         for capture in self.checker.closure_captures(span).into_iter().flatten() {
             if let Some(identity) = &capture.identity {
@@ -85,9 +86,26 @@ impl Builder<'_> {
                         caller_visible: false,
                     },
                 );
+                self.declared_constrained_inputs.insert(root.clone());
                 self.constrained.insert(root);
             }
         }
+    }
+
+    /// A non-Copy place owned by this invocation's captured environment must transfer when stored. Ordinary
+    /// copy adaptation cannot silently duplicate it; an authored clone is a fresh expression rather than this place.
+    pub(super) fn captured_owner(&mut self, value: &Spanned<Expr>) -> Result<bool, Unavailable> {
+        if self
+            .checker
+            .type_info
+            .expr_type(value.span)
+            .is_some_and(|ty| self.copy_value(ty))
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .optional_place(value)?
+            .is_some_and(|path| path.through.is_none() && self.graph.captured_input(&path.place.root)))
     }
 
     /// Connect each current predecessor to one evaluated operation, preserving distinct branch paths.

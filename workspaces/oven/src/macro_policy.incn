@@ -94,18 +94,18 @@ def read_selection(file: Path, project: Path) -> Result[Option[MacroSelection], 
     if table_name not in document:
         return Ok(None)
     shape = f"{file.0}: [{table_name}] requires mode and a nonempty artifacts list of SHA-256 digests"
-    table = document[table_name].as_table().map_err((_) => shape)?
+    table = document[table_name].as_table().map_err((_) => shape.clone())?
     if len(table) != 2 or "mode" not in table or "artifacts" not in table:
         return Err(shape)
-    raw = table["mode"].as_str().map_err((_) => shape)?
+    raw = table["mode"].as_str().map_err((_) => shape.clone())?
     mode = match raw:
         "governed" => MacroMode.Governed
         "observe" => MacroMode.Observe
         "permissive" => MacroMode.Permissive
         _ => return Err(f"{file.0}: unsupported procedural macro mode {raw}")
     mut artifacts: list[str] = []
-    for value in table["artifacts"].as_array().map_err((_) => shape)?:
-        artifact = value.as_str().map_err((_) => shape)?
+    for value in table["artifacts"].as_array().map_err((_) => shape.clone())?:
+        artifact = value.as_str().map_err((_) => shape.clone())?
         if not fact_digest(artifact) or artifact in artifacts:
             return Err(f"{file.0}: invalid or repeated procedural macro artifact {artifact}")
         artifacts.append(artifact)

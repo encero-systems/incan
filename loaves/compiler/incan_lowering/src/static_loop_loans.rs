@@ -778,6 +778,7 @@ pub(crate) fn acquire_guard(
     let guard_type = PlanType::Applied("incan_native_runtime::StaticReadGuard".into(), vec![root]);
     let guard = temporary(builder, guard_type.clone(), span);
     let acquisition = ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: Vec::new(),
@@ -807,6 +808,7 @@ fn guard_payload(
     let reference = shared_receiver_type(root.clone())?;
     let payload = temporary(builder, reference.clone(), span);
     let accessor = ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_native_runtime::static_guard_value".into(),
         type_arguments: vec![root],
         parameters: vec![guard_ref_type],

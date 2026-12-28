@@ -203,6 +203,16 @@ pub(crate) fn collection_declaration(
     span: &SourceSpan,
 ) -> Result<ExternalFunction, String> {
     Ok(ExternalFunction {
+        loan_contract: incan_mir_plan_native::ExternalLoanContract {
+            container_payloads: match collection_owned(ty) {
+                PlanType::Dict(..) => vec![0, 1],
+                PlanType::Set(_) => vec![0],
+                _ => return Err("unsupported Body IR container payload contract".into()),
+            },
+            result_source: crate::explicit_arguments::reference_contract(&return_type)
+                .is_ok()
+                .then_some(0),
+        },
         path: format!("incan_native_runtime::{}", collection_name(ty, operation)?),
         type_arguments: collection_arguments(ty),
         parameters,

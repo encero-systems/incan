@@ -528,6 +528,7 @@ pub(crate) fn linked_snapshot_declaration(
     let copy = if snapshot_owns(ty) {
         let path = "core::clone::Clone::clone";
         externals.push(ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: vec![ty.clone()],
             parameters: vec![receiver.clone()],
@@ -1059,6 +1060,7 @@ pub(crate) fn linked_store_declaration(
         .ok_or("linked static has no writable producer storage")?;
     let path = linked_static_item(declaration, store).ok_or("linked static has no declaring Loaf")?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: vec![ty.clone()],
@@ -1078,6 +1080,7 @@ fn linked_load_declaration(
     };
     let path = linked_static_item(storage, &accessors.load).ok_or("linked static has no declaring Loaf")?;
     Ok(Some(ExternalFunction {
+        loan_contract: Default::default(),
         path,
         type_arguments: Vec::new(),
         parameters: Vec::new(),

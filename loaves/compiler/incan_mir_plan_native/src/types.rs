@@ -662,3 +662,19 @@ pub fn source_span(file: &str, line: i64, column: i64) -> SourceSpan {
 }
 
 crate::structural_debug!(SourceSpan, "SourceSpan", file, line, column);
+
+/// Whether a callable carrier erases a loan to its environment or receiver at native instantiation.
+/// Owned read-only closures have no erased capture loan; stored exclusive and lending carriers retain theirs.
+pub fn callable_contains_loan(ty: &PlanType) -> bool {
+    matches!(
+        ty,
+        PlanType::BorrowingClosure(_)
+            | PlanType::BorrowingClosureOnce(_)
+            | PlanType::BorrowingClosureRef(_)
+            | PlanType::ClosureRef(_)
+            | PlanType::ExclusiveClosure(_)
+            | PlanType::ExclusiveClosureRef(_)
+            | PlanType::LendingClosure(_)
+            | PlanType::LendingClosureRef(_)
+    )
+}

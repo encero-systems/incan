@@ -879,7 +879,9 @@ def stamped_page_at(
         admit_cursor_page(path, length, len(checked.spans.as_ref()), cursor_capacity)?
         return Ok((checked, stamp))
     needs_mapping = not backing.is_mapped()
-    mapped = backing.map().map_err((detail) => unreadable(path, StoreIoError(path=path.value, detail=detail)))?
+    mapped = backing.map().map_err(
+        (detail) => unreadable(path, StoreIoError(path=path.value.clone(), detail=detail))
+    )?
     if needs_mapping:
         pages_read["mappings"] = pages_read.get("mappings", 0) + 1
         request.store_mapping(physical, backing)

@@ -158,6 +158,7 @@ pub(crate) fn sequence_builtin_declaration(
         _ => return Err("unsupported Body IR sequence builtin".into()),
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments: Vec::new(),
         parameters: vec![borrowed],
@@ -189,6 +190,7 @@ fn extrema_declaration(
         "minimum"
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: format!("incan_native_runtime::{name}_{suffix}"),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ListRef(leaf, depth)],
@@ -553,6 +555,7 @@ impl TextJoinInput {
             Self::List => (PlanType::ListRef(ListLeaf::Str, 1), Vec::new()),
         };
         ExternalFunction {
+            loan_contract: Default::default(),
             path: self.path().into(),
             parameters: vec![PlanType::StringRef, input],
             return_type: PlanType::String,

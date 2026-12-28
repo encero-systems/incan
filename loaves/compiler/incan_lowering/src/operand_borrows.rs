@@ -95,6 +95,7 @@ pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &
 /// Declare the native loan that exposes a checked String's contents as a string slice.
 pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "alloc::string::String::as_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::StringRef],
@@ -106,6 +107,7 @@ pub(crate) fn string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
 /// View baked static text as an ordinary string slice without copying it; only the loan's lifetime narrows.
 pub(crate) fn static_text_slice(builder: &mut Builder, text: Operand, span: &SourceSpan) -> Result<Operand, String> {
     let declaration = ExternalFunction {
+        loan_contract: Default::default(),
         path: "core::convert::AsRef::as_ref".into(),
         type_arguments: vec![PlanType::NativeStr, PlanType::NativeStr],
         parameters: vec![PlanType::StaticText],
@@ -132,6 +134,7 @@ pub(crate) fn frozen_text_slice(builder: &mut Builder, place: Place, span: &Sour
 /// Declare the native slice that borrows a frozen text wrapper in place.
 pub(crate) fn frozen_string_slice_declaration(span: &SourceSpan) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: "incan_std_primitives::frozen::FrozenStr::as_str".into(),
         type_arguments: Vec::new(),
         parameters: vec![PlanType::ScalarRef(vec![PlanType::FrozenStr])],
@@ -521,6 +524,7 @@ pub(crate) fn list_slice_declaration(
         (PlanType::SliceRef(elements.to_vec()), "core::convert::AsRef::as_ref")
     };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: path.to_owned(),
         type_arguments: vec![PlanType::List(element, depth), PlanType::NativeSlice(elements.to_vec())],
         parameters: vec![parameter],

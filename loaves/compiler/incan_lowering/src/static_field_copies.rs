@@ -105,6 +105,7 @@ fn external(
     span: &SourceSpan,
 ) -> ExternalFunction {
     ExternalFunction {
+        loan_contract: Default::default(),
         path: path.into(),
         type_arguments,
         parameters: vec![reference],

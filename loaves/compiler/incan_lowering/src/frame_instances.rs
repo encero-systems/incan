@@ -880,7 +880,9 @@ pub fn merge_indexed(
 
 /// Whether two declarations of one path and type arguments instantiate the same native ABI.
 fn same_abi(retained: &ExternalFunction, external: &ExternalFunction) -> bool {
-    retained.parameters == external.parameters && retained.return_type == external.return_type
+    retained.parameters == external.parameters
+        && retained.return_type == external.return_type
+        && retained.callable_loan_contract() == external.callable_loan_contract()
 }
 
 /// Index the same physical call coordinates the native adapter uses to select a checked const-argument equation.
@@ -1008,6 +1010,7 @@ mod tests {
     #[test]
     fn external_index_replaces_an_unsettled_suffix() -> Result<(), String> {
         let declaration = |path: &str, return_type| ExternalFunction {
+            loan_contract: Default::default(),
             path: path.into(),
             type_arguments: Vec::new(),
             parameters: Vec::new(),
@@ -1047,6 +1050,14 @@ mod tests {
         other_extent.span = source_span("linkage.incn", 3, 1);
         merge_indexed(&mut externals, &mut index, vec![other_extent.clone()])?;
         assert_eq!(&externals[2..], [other_extent, second_site]);
+        let mut scalar_contract = first.clone();
+        scalar_contract.loan_contract.result_source = Some(0);
+        merge_indexed(&mut externals, &mut index, vec![scalar_contract])?;
+        let mut callback = declaration("callback", PlanType::Int);
+        callback.type_arguments = vec![PlanType::ExclusiveClosure(vec![PlanType::Unit])];
+        merge_indexed(&mut externals, &mut index, vec![callback.clone()])?;
+        callback.loan_contract.container_payloads = vec![0];
+        assert!(merge_indexed(&mut externals, &mut index, vec![callback]).is_err());
         Ok(())
     }
 
@@ -1057,6 +1068,7 @@ mod tests {
     #[test]
     fn one_declaration_keeps_one_row_across_its_call_sites() -> Result<(), String> {
         let at = |line, return_type| ExternalFunction {
+            loan_contract: Default::default(),
             path: "native::extent".into(),
             type_arguments: vec![PlanType::Int],
             parameters: Vec::new(),

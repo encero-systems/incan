@@ -173,6 +173,7 @@ fn read_external(value: &Wire, positions: &WirePositions) -> Result<ExternalFunc
     let types =
         |value: &Wire| -> Result<Vec<PlanType>, String> { read_list(value, |ty| read_plan_type(ty, positions)) };
     Ok(ExternalFunction {
+        loan_contract: Default::default(),
         path: text(&fields[1].value)?,
         type_arguments: types(&fields[4].value)?,
         parameters: types(&fields[0].value)?,

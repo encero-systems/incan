@@ -1,10 +1,10 @@
 //! Keep the transfer origin of an owned capture attached to the environment that now owns it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use super::{Access, ClosureCaptures, Event, Graph, Root, State};
-use incan_semantics_core::IncanInputAccess;
+use super::{Access, ClosureCaptures, Event, Graph, InvalidGraph, Root, State};
+use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind};
 
 /// Index owned environment passes once per analysis from existing capture and invocation links. Both links already
 /// survive record replay; no second transfer record or source-span search supplies ownership authority.
@@ -39,6 +39,45 @@ pub(super) fn environment_transfers(graph: &Graph) -> BTreeMap<usize, &ClosureCa
             .then_some((node, *closure))
         })
         .collect()
+}
+
+/// Index callable bindings and moved captures from the graph's authenticated invocation and construction records.
+/// Ordinary argument moves may still be provisional, so only these owners retain transfer conflicts in the ordinary
+/// alias profile. The index borrows identities, visits each current call and capture read once, and owns no payload.
+pub(super) fn ordinary_transfer_bindings(graph: &Graph) -> Result<BTreeSet<&CanonicalSymbolId>, InvalidGraph> {
+    let mut bindings = BTreeSet::new();
+
+    // ---- Captured storage ----
+    for closure in graph.closures.values() {
+        bindings.extend(closure.local.as_ref());
+        for (_, node) in &closure.reads {
+            let event = &graph
+                .nodes
+                .get(*node)
+                .ok_or(InvalidGraph("closure capture read is outside its body"))?
+                .event;
+            if let Event::Access {
+                place,
+                access: Access::Move,
+                through: None,
+            } = event
+                && let Root::Binding(identity) = &place.root
+            {
+                bindings.insert(identity);
+            }
+        }
+    }
+
+    // ---- Invoked callable values ----
+    for invocation in graph.invocations.values() {
+        if matches!(
+            invocation.callee.kind,
+            SemanticSourceTargetKind::Local | SemanticSourceTargetKind::Parameter | SemanticSourceTargetKind::Receiver
+        ) {
+            bindings.insert(&invocation.callee);
+        }
+    }
+    Ok(bindings)
 }
 
 impl State {

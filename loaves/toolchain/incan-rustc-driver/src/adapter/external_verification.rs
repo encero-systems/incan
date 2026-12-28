@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 
 use super::{PlanError, callees, has_opaque_return_abi};
 use crate::plan::ExternalFunction;
+use incan_mir_plan_native::callable_contains_loan as callback_contains_loan;
+
+#[path = "external_container_loans.rs"]
+mod container_loans;
 use crate::types::native_type;
 
 const MAX_VERIFIED_EXTERNALS: usize = 8192;
@@ -74,7 +78,14 @@ impl VerifiedExternals {
             return verify_signature(tcx, def, args, external, Some(expected), environment).map(|()| false);
         }
         self.select(tcx);
-        let key = signature_key(tcx, def, args, &expected.0, expected.1);
+        let key = signature_key(
+            tcx,
+            def,
+            args,
+            &expected.0,
+            expected.1,
+            external.callable_loan_contract(),
+        );
         if self.signatures.contains(&key) {
             return Ok(true);
         }
@@ -97,7 +108,7 @@ impl VerifiedExternals {
             return callees::verify_bounds(tcx, def, args);
         }
         self.select(tcx);
-        let key = signature_key(tcx, def, args, &[], tcx.types.unit);
+        let key = signature_key(tcx, def, args, &[], tcx.types.unit, None);
         if !self.bounds.contains(&key) {
             callees::verify_bounds(tcx, def, args)?;
             if self.bounds.len() < MAX_VERIFIED_BOUNDS {
@@ -164,6 +175,7 @@ fn signature_key<'tcx>(
     args: GenericArgsRef<'tcx>,
     parameters: &[Ty<'tcx>],
     output: Ty<'tcx>,
+    contract: Option<&incan_mir_plan_native::ExternalLoanContract>,
 ) -> [u8; 16] {
     let fingerprint: Fingerprint = tcx.with_stable_hashing_context(|mut context| {
         let mut hasher = StableHasher::new();
@@ -172,6 +184,10 @@ fn signature_key<'tcx>(
             args.stable_hash(context, &mut hasher);
             parameters.stable_hash(context, &mut hasher);
             output.stable_hash(context, &mut hasher);
+            if let Some(contract) = contract {
+                contract.container_payloads.stable_hash(context, &mut hasher);
+                contract.result_source.stable_hash(context, &mut hasher);
+            }
         });
         hasher.finish()
     });
@@ -203,7 +219,17 @@ pub(crate) fn verify_signature<'tcx>(
     environment: ty::TypingEnv<'tcx>,
 ) -> Result<(), PlanError> {
     if external.type_arguments.iter().any(callback_contains_loan) {
-        verify_borrowed_callback(tcx, def, external)?;
+        container_loans::verify(tcx, def, external)?;
+        if external.type_arguments.iter().enumerate().any(|(slot, argument)| {
+            callback_contains_loan(argument)
+                && !external
+                    .loan_contract
+                    .container_payloads
+                    .iter()
+                    .any(|payload| usize::try_from(*payload) == Ok(slot))
+        }) {
+            verify_borrowed_callback(tcx, def, external)?;
+        }
     }
     callees::verify_bounds_in(tcx, def, args, environment)?;
     if !args.has_param() {
@@ -251,23 +277,6 @@ pub(crate) fn verify_signature<'tcx>(
     Ok(())
 }
 
-/// Recognize callback carriers whose erased native regions may cover caller-owned storage.
-fn callback_contains_loan(ty: &crate::plan::PlanType) -> bool {
-    use crate::plan::PlanType;
-
-    matches!(
-        ty,
-        PlanType::BorrowingClosure(_)
-            | PlanType::BorrowingClosureOnce(_)
-            | PlanType::BorrowingClosureRef(_)
-            | PlanType::ClosureRef(_)
-            | PlanType::ExclusiveClosure(_)
-            | PlanType::ExclusiveClosureRef(_)
-            | PlanType::LendingClosure(_)
-            | PlanType::LendingClosureRef(_)
-    )
-}
-
 /// Bind borrowed callbacks only where the Rust declaration proves they cannot leave the call. Each callback
 /// binder occurs once as a whole input; other inputs cannot store it. Closed structural results cannot retain the
 /// erased callback loan, and the predicate check preserves outlives restrictions erased by native MIR storage.
@@ -281,12 +290,19 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         .skip_binder();
     // ---- Callback input positions ----
     let generics = tcx.generics_of(def);
-    let callbacks: Vec<_> = generics
-        .own_params
-        .iter()
-        .filter(|parameter| matches!(parameter.kind, ty::GenericParamDefKind::Type { .. }))
+    let callbacks: Vec<_> = callees::explicit_type_parameters(tcx, def, external.type_arguments.len())?
+        .into_iter()
         .zip(&external.type_arguments)
-        .filter_map(|(parameter, argument)| callback_contains_loan(argument).then_some(parameter.index))
+        .enumerate()
+        .filter_map(|(slot, (index, argument))| {
+            (callback_contains_loan(argument)
+                && !external
+                    .loan_contract
+                    .container_payloads
+                    .iter()
+                    .any(|payload| usize::try_from(*payload) == Ok(slot)))
+            .then_some(index)
+        })
         .collect();
     let takes_callbacks = !callbacks.is_empty()
         && callbacks.iter().all(|index| {
