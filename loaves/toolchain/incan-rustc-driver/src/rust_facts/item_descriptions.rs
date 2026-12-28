@@ -995,25 +995,31 @@ pub(super) fn concrete_impl_may_apply<'tcx>(tcx: TyCtxt<'tcx>, implementation: D
     }
 
     // ---- Conditional native applicability ----
-    // Applicability is a may-hold query, not a proof of every existential input. Rustc's overlap check uses eight
-    // levels for its shallow probe too, so each predicate is first probed that deep: starting near the native limit
-    // lets the recursion guard return an overflow without emitting a diagnostic. An overflow there settles nothing,
-    // so that predicate alone is asked again at rustc's own limit, where an overflow is one rustc reports as well: the
-    // impl does not apply. The selected closed consumer still proves the retained predicates.
+    // Applicability is a may-hold query, not a proof of every existential input. A predicate the owner closes names
+    // no inference variable: rustc answers it at its own limit, where an overflow is one rustc reports as well, and
+    // its session cache shares the answer and every nested one with each later owner that asks. A predicate that
+    // still names an impl binder is an existential search: like rustc's overlap check it is probed eight levels deep,
+    // starting near the native limit so the recursion guard returns an overflow without a diagnostic. An overflow
+    // there settles nothing and the impl stays a candidate; searching on to the native limit multiplies with every
+    // nested impl over a growing receiver. The selected closed consumer still proves the retained predicates.
     const APPLICABILITY_DEPTH: usize = 8;
     let mut selection = SelectionContext::with_query_mode(&infcx, TraitQueryMode::Canonical);
     tcx.predicates_of(implementation)
         .instantiate(tcx, arguments)
         .into_iter()
         .all(|(clause, _)| {
-            let mut obligation =
-                rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause.skip_normalization());
-            obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
-            let probed = selection.evaluate_root_obligation(&obligation).or_else(|_| {
-                obligation.recursion_depth = 0;
-                selection.evaluate_root_obligation(&obligation)
-            });
-            probed.is_ok_and(|result| result.may_apply())
+            let clause = infcx.resolve_vars_if_possible(clause.skip_normalization());
+            let mut obligation = rustc_infer::traits::Obligation::new(tcx, cause.clone(), param_env, clause);
+            if clause.has_non_region_infer() {
+                obligation.recursion_depth = tcx.recursion_limit().0.saturating_sub(APPLICABILITY_DEPTH);
+                return selection
+                    .evaluate_root_obligation(&obligation)
+                    .ok()
+                    .is_none_or(|result| result.may_apply());
+            }
+            selection
+                .evaluate_root_obligation(&obligation)
+                .is_ok_and(|result| result.may_apply())
         })
 }
 

@@ -301,3 +301,114 @@ fn a_closed_projection_keeps_the_trait_implementations_of_its_type() -> TestResu
         .map_err(|errors| format!("{errors:?}"))?;
     Ok(())
 }
+
+/// Unsigned type-level numbers as a bit list, least significant bit outermost, with the recursive arithmetic of a
+/// type-level number library: addition, multiplication by shift and add, and powers by repeated squaring. `Root<E>`
+/// holds when the number is an even power, so its exponent stays open while the receiver is a closed number: searching
+/// for one squares the receiver again at every level. Every number up to `count` is a public alias of its bits.
+fn type_level_numbers(count: usize) -> String {
+    let mut source = String::from(
+        "pub struct Term;\n\
+         pub struct Bits<U, B>(pub U, pub B);\n\
+         pub struct B0;\n\
+         pub struct B1;\n\
+         pub trait Bit {}\n\
+         impl Bit for B0 {}\n\
+         impl Bit for B1 {}\n\
+         pub trait Unsigned {}\n\
+         impl Unsigned for Term {}\n\
+         impl<U: Unsigned, B: Bit> Unsigned for Bits<U, B> {}\n\
+         pub trait Plus<R> { type Output; }\n\
+         pub type Sum<L, R> = <L as Plus<R>>::Output;\n\
+         impl<R: Unsigned> Plus<R> for Term { type Output = R; }\n\
+         impl<U: Unsigned, B: Bit> Plus<Term> for Bits<U, B> { type Output = Self; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B0>> for Bits<L, B0> { type Output = Bits<Sum<L, R>, B0>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B1>> for Bits<L, B0> { type Output = Bits<Sum<L, R>, B1>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B0>> for Bits<L, B1> { type Output = Bits<Sum<L, R>, B1>; }\n\
+         impl<L: Plus<R>, R> Plus<Bits<R, B1>> for Bits<L, B1>\n\
+         where\n\
+             Sum<L, R>: Plus<Bits<Term, B1>>,\n\
+         {\n\
+             type Output = Bits<Sum<Sum<L, R>, Bits<Term, B1>>, B0>;\n\
+         }\n\
+         pub trait Times<R> { type Output; }\n\
+         pub type Product<L, R> = <L as Times<R>>::Output;\n\
+         impl<R> Times<R> for Term { type Output = Term; }\n\
+         impl<L: Times<R>, R> Times<R> for Bits<L, B0> { type Output = Bits<Product<L, R>, B0>; }\n\
+         impl<L: Times<R>, R> Times<R> for Bits<L, B1>\n\
+         where\n\
+             Bits<Product<L, R>, B0>: Plus<R>,\n\
+         {\n\
+             type Output = Sum<Bits<Product<L, R>, B0>, R>;\n\
+         }\n\
+         pub trait Raise<E> { type Output; }\n\
+         pub type Power<X, E> = <X as Raise<E>>::Output;\n\
+         impl<X> Raise<Term> for X { type Output = Bits<Term, B1>; }\n\
+         impl<X: Times<X>, E> Raise<Bits<E, B0>> for X\n\
+         where\n\
+             Product<X, X>: Raise<E>,\n\
+         {\n\
+             type Output = Power<Product<X, X>, E>;\n\
+         }\n\
+         impl<X: Times<X>, E> Raise<Bits<E, B1>> for X\n\
+         where\n\
+             Product<X, X>: Raise<E>,\n\
+             Power<Product<X, X>, E>: Times<X>,\n\
+         {\n\
+             type Output = Product<Power<Product<X, X>, E>, X>;\n\
+         }\n\
+         pub trait Root<E> {}\n\
+         impl<U: Unsigned, B: Bit, E> Root<Bits<E, B0>> for Bits<U, B> where Bits<U, B>: Raise<Bits<E, B0>> {}\n",
+    );
+    source.push_str("pub type N0 = Term;\n");
+    for number in 1..=count {
+        source.push_str(&format!(
+            "pub type N{number} = Bits<N{}, B{}>;\n",
+            number / 2,
+            number % 2
+        ));
+    }
+    source
+}
+
+/// A library of type-level numbers, each a public alias of a closed instantiation of generic arithmetic, extracts
+/// within a bound that a healthy extraction meets with a wide margin. An alias keeps the closed answers of its
+/// conditional impls and the open ones as candidates.
+#[test]
+fn type_level_number_aliases_extract_within_a_bound() -> TestResult {
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    let root = tempfile::tempdir()?;
+    let sysroot = crate::identity::loaded_test_sysroot()?;
+    let provider = compile(&sysroot, root.path(), "number_native", &type_level_numbers(256), &[])?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The extraction runs beside the bound, so a search that does not end fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        let listed = extract(RustFactsRequest {
+            sysroot: &sysroot,
+            target: None,
+            externs: &[("number_native".to_owned(), provider)],
+            search: &[],
+            scope: RustFactsScope::Crates(BTreeSet::from(["number_native".to_owned()])),
+        })
+        .and_then(|facts| implementations(&facts, "number_native::N200").map_err(|error| error.to_string()));
+        let _ = sender.send(listed);
+    });
+    let listed = receiver
+        .recv_timeout(BOUND)
+        .map_err(|_| format!("type-level number aliases were not extracted within {BOUND:?}"))??;
+    for (name, self_type) in [
+        ("Unsigned", "number_native::Bits<U, B>"),
+        ("Root", "number_native::Bits<U, B>"),
+        ("Plus", "number_native::Bits<L, number_native::B0>"),
+    ] {
+        assert!(
+            lists(&listed, name, self_type),
+            "`{name}` for `{self_type}` was dropped: {listed:#?}"
+        );
+    }
+    assert!(
+        !lists(&listed, "Plus", "number_native::Bits<L, number_native::B1>"),
+        "an impl for another number is listed: {listed:#?}"
+    );
+    Ok(())
+}
