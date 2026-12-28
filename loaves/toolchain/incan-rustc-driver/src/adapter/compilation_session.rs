@@ -194,6 +194,7 @@ impl CompilationSession<'_> {
         prepare_reader: impl FnOnce() -> Result<PlanReader, DriverError>,
     ) -> Result<Option<NativeMacroReach>, DriverError> {
         // ---- Optional shared native dependencies ----
+        super::output_file_name(self.output)?;
         let mut compilation = COMPILATION.lock().map_err(|_| DriverError::State)?;
         if self.shared_store.is_some() && self.kind == UnitKind::Library {
             return Err(DriverError::Invocation(

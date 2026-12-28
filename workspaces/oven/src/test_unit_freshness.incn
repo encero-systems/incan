@@ -3,6 +3,8 @@
 from rust::std::path import Path as RustPath
 from rust::incan_std_primitives::file_mode import set_file_mode
 from rust::std::fs import metadata
+from rust::incan_semantics_core::generated_names import component
+from home import loaf_build_dir, unit_ledger
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
@@ -32,7 +34,7 @@ from toolchain_access import ToolchainAccess
 from unit import UnitDescription, UnitLoaf
 from unit_reading import read_unit
 from unit_compiler import crate_name, described_by, graph_body_output_path, plan_record_report_path, write_unit
-from unit_transport import read_unit_document
+from unit_transport import descriptor_path, read_unit_document
 from unit_publication import admit_payload, facts_path, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
 from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL, FactSetReceipt
@@ -75,6 +77,7 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_project_entries(scratch.path().joinpath("project-entries"))?
     verify_invocation_identity(setup)?
     verify_declared_access(setup)?
+    verify_bounded_unit_names()?
     verify_record_identity()?
     verify_descriptor_selection(setup)?
     verify_clove_symbol_identity(setup)?
@@ -374,7 +377,7 @@ pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_report
     unit.project_root = scratch.path().0
     key = Key(digest="portable", parts=[], descriptor="descriptor")
     typed = write_unit(unit, "app", None, described_by(key))?
-    assert typed.name() == "descriptor.unit.crumb"
+    assert typed.name() == component("descriptor") + ".unit.crumb"
     assert read_unit_document(typed)? == unit.record()
     assert Path(typed.0 + ".oven-description").is_file()
     mut suffix = ".project-source-modules-v1.executable-crumb.published"
@@ -1084,8 +1087,8 @@ pub def test_each_test_source_keeps_its_own_executable() -> Result[None, str]:
     first_view = tests_binary(first)
     second_view = tests_binary(second)
     tests = setup.root.joinpath(f"target/incan/{first.profile}/tests")
-    assert first_view.parent().0 == tests.joinpath("test_first").0
-    assert second_view.parent().0 == tests.joinpath("test_second").0
+    assert first_view.parent().0 == tests.joinpath(component("test_first")).0
+    assert second_view.parent().0 == tests.joinpath(component("test_second")).0
     assert first_view.name() == second_view.name()
     view_baked(store, "1b00000000000000000000000000000000000000000000000000000000000000", first_view, "first")?
     view_baked(store, "1c00000000000000000000000000000000000000000000000000000000000000", second_view, "second")?
@@ -1219,3 +1222,19 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+def verify_bounded_unit_names() -> Result[None, str]:
+    """Package placements and observation ledgers retain complete identity without unbounded components."""
+    for name in ["a" * 200, "scope/" * 100, "é" * 200]:
+        directory = loaf_build_dir("root", name)
+        assert len(directory.name().encode()) <= 143
+        assert directory != loaf_build_dir("root", name + "b")
+        descriptor = descriptor_path(Path("root"), name)
+        assert len(descriptor.name().encode()) <= 143
+        assert descriptor != descriptor_path(Path("root"), name + "b")
+        ledger = unit_ledger(Path("root"), name)
+        assert len(ledger.name().encode()) <= 143
+        assert ledger != unit_ledger(Path("root"), name + "b")
+        assert component(name) != component(name + "b")
+    return Ok(None)

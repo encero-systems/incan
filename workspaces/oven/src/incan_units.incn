@@ -12,6 +12,7 @@ same identity. A normal repeat replays them; crashes, signals, resource failures
 retryable.
 """
 
+from rust::incan_semantics_core::generated_names import component, require_file_name
 from pub::incan_platform.names import folder_name, name_leads_to
 
 from graph_interop import record_program_origin
@@ -19,7 +20,7 @@ from rust::incan_loaf_names import native_crate_name
 from rust::std::fs import read_link
 from rust::std::env import temp_dir
 from rust::std::env::consts import OS
-from rust::std::os::unix::process import CommandExt
+from pub::incan_platform.host_conventions import harness_program
 from trace_adapter import flush as flush_trace
 from rust::std::process import Child, Command, Stdio
 from rust::incan_authority::authority import LaunchAuthority, TEST_CASES_CHANNEL
@@ -1166,10 +1167,11 @@ pub class ProgramLaunch:
         2. Run the program and report its exit. A direct run may replace this process.
         """
         # 1. Pass the caller's arguments and inherit its streams and working directory.
-        mut command = Command.new(self.program)
-        match argv0:
-            Some(value) => _ = command.arg0(value)
-            None => _ = command.arg0(self.logical)
+        name = match argv0:
+            Some(value) => value
+            None => self.logical
+        # A logical argv[0] must keep the selected physical generation, rather than select a sibling program.
+        mut command = harness_program(self.program, name)
         for argument in arguments:
             command.arg(argument)
         trace_launch(self.program)
@@ -1208,25 +1210,32 @@ pub def program_binary(unit: UnitDescription) -> Result[Path, str]:
     Where a program unit's executable is stored in its project: `target/incan/<profile>/bin/<crate>`, or under its
     declaration's name when the project declares more than one program (see `program_executable_name`).
     """
-    match program_executable_name(unit)?:
-        Some(name) => return Ok(executable_view(Path(unit.project_root), unit.profile, "bin", name))
-        None => return Ok(stored_executable(unit, "bin"))
+    output = match program_executable_name(unit)?:
+        Some(name) => executable_view(Path(unit.project_root), unit.profile, "bin", name)
+        None => stored_executable(unit, "bin")
+    name = output.name()
+    for suffix in ["", ".oven-unit", ".dSYM", ".pdb"]:
+        _ = require_file_name(name + suffix).map_err((error) => error.to_string())?
+    return Ok(output)
 
 
 pub def stored_executable(unit: UnitDescription, directory: str) -> Path:
-    """Where an executable of a unit is stored: `target/incan/<profile>/<directory>/<crate>` in its project."""
-    return executable_view(Path(unit.project_root), unit.profile, directory, crate_name(unit))
+    """The program's public crate spelling, or a test's bounded generated name, under its project output directory."""
+    mut name = crate_name(unit)
+    if unit.kind == "test":
+        name = component(name)
+    return executable_view(Path(unit.project_root), unit.profile, directory, name)
 
 
 pub def test_source_name(unit: UnitDescription) -> str:
     """
-    The test source a test unit compiles, by the file name its test ids carry. Each test source of a project has its
+    A bounded name derived from the source file whose name the test ids carry. Each test source of a project has its
     own executable and its own latest result, so testing two sources at once never replaces the other's. A batch unit,
     which compiles further test modules beside its entry, is named apart from the entry's own unit.
     """
     if len(unit.test_batch) > 0:
-        return f"{Path(unit.source).stem()}-batch"
-    return Path(unit.source).stem()
+        return component(f"{Path(unit.source).stem()}-batch")
+    return component(Path(unit.source).stem())
 
 
 pub def executable_view(project: Path, profile: str, directory: str, name: str) -> Path:

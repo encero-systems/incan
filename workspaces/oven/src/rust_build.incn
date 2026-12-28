@@ -3,6 +3,7 @@ The shared Rust build request: unit ordering, the externs and search directories
 toolchain's libraries, and rustc invocation.
 """
 
+from rust::incan_semantics_core::generated_names import component, require_file_name
 from rust::std::env::consts import OS
 from request_environment import get_or
 from native_jobs import apply_request_jobs
@@ -31,7 +32,8 @@ from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
 from target_link import ShippedHostUnit, cross_link, shipped_host_units, target_code_options
 from target_selection import (
-    cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host, toolchain_linker,
+    cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host,
+    toolchain_linker,
 )
 from registry_units import RegistryUnits, is_dynamic_library, sole_library
 from pub::incan_platform.target_names import TargetNames, is_any_dynamic_library
@@ -190,8 +192,8 @@ pub def rust_output(project: Path, profile: str) -> Path:
 
 
 pub def rust_library_view(output: Path, facet: LocalFacet, declared: RustFacet, profile: str) -> Path:
-    """Locate a local Rust library's build view for both production and admission."""
-    return output.joinpath(f"{declared.crate_name}-{facet_slot(facet, profile)}")
+    """Locate a bounded view by the complete crate and facet slot, shared by production and admission."""
+    return output.joinpath(component(f"{declared.crate_name}-{facet_slot(facet, profile)}"))
 
 
 pub def prepared_build(request: RustBuild) -> Result[RustBuild, str]:
@@ -706,6 +708,20 @@ pub def artifact_context(facet: LocalFacet, declared: RustFacet, profile: str) -
     return Ok(digest[:16])
 
 
+pub def require_library_file_names(declared: RustFacet, context: str, arguments: list[str]) -> Result[None, str]:
+    """Refuse the exact target archive and its publication name before invoking their native writer."""
+    mut target = toolchain_host()
+    if "--target" in arguments:
+        target = arguments[arguments.index("--target") + 1]
+    stem = f"{declared.crate_name}-{context}"
+    mut artifact = f"lib{stem}.rlib"
+    if declared.kind not in ["lib", "rlib"]:
+        artifact = TargetNames(triple=target).dynamic_library(stem)
+    for name in [artifact, artifact + ".oven-unit"]:
+        _ = require_file_name(name).map_err((error) => error.to_string())?
+    return Ok(None)
+
+
 pub def materialized_arguments(arguments: list[str], key: Key) -> list[str]:
     """
     Pass only the selected code-generation identity to rustc's symbol disambiguator.
@@ -751,7 +767,8 @@ pub def library_arguments(declared: RustFacet) -> list[str]:
 pub def incremental_directory(request: RustBuild, facet: LocalFacet, role: str) -> Path:
     """Keep per-unit rustc scratch in the requesting build's target, even when artifacts publish into a home."""
     slot = facet_slot(facet, request.profile)
-    return rust_output(Path(request.project), request.profile).joinpath("incremental").joinpath(f"{slot}-{role}")
+    directory = rust_output(Path(request.project), request.profile).joinpath("incremental")
+    return directory.joinpath(component(f"{slot}-{role}"))
 
 
 pub model ToolchainLibraries:

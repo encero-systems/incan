@@ -7,6 +7,7 @@ A local Loaf is one admission however an edge spells or reaches it: nested in an
 shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from pub::incan_platform.names import folder_name
 
 from rust::std::env::consts import OS
@@ -342,7 +343,7 @@ def check_position_edits(app: Path, library: Path, store: Path, profile: str, jo
             check_debug_line(app, expected)?
             declaration = len(edited.split("pub def second")[0].split("\n"))
             bundle = app.joinpath("target/incan/debug/bin/ordinary.dSYM")
-            archive = app.joinpath("target/incan/loaves/doc_provider/debug/libdoc_provider.rlib")
+            archive = app.joinpath(f"target/incan/loaves/{component("doc_provider")}/debug/libdoc_provider.rlib")
             call = match joined:
                 true => Some(len(edited.split("native_value()")[0].split("\n")))
                 false => None

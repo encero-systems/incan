@@ -89,8 +89,11 @@ pub(crate) struct MixedCompiler {
 }
 
 impl MixedCompiler {
-    /// Validate root admission and derive the ordinary native arguments with the authored Rust input.
+    /// Validate root admission and public output names, then derive native arguments with the authored Rust input.
     pub(crate) fn prepare(inputs: MixedInputs<'_>) -> Result<Self, DriverError> {
+        if !inputs.source.analysis_only {
+            super::output_file_name(inputs.output)?;
+        }
         let scope = SourceScope::new(inputs.project, &inputs.source.root)
             .map_err(|error| DriverError::Invocation(error.to_string()))?;
         let mut args = super::compilation_arguments(
@@ -109,6 +112,19 @@ impl MixedCompiler {
             args.push(format!("--emit=link,dep-info={}", dependencies.display()));
         }
         super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
+        let graph = inputs.source.graph.or_else(|| {
+            if inputs.source.analysis_only {
+                return None;
+            }
+            inputs
+                .output
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| inputs.output.with_file_name(format!("{name}.rust.incngraph")))
+        });
+        if let Some(output) = &graph {
+            super::output_file_name(output)?;
+        }
         Ok(Self {
             args,
             name: inputs.source.name,
@@ -119,16 +135,7 @@ impl MixedCompiler {
             project: inputs.project.to_path_buf(),
             environment: inputs.source.environment,
             extern_names: inputs.externs.iter().map(|(name, _)| name.clone()).collect(),
-            graph: inputs.source.graph.or_else(|| {
-                if inputs.source.analysis_only {
-                    return None;
-                }
-                inputs
-                    .output
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| inputs.output.with_file_name(format!("{name}.rust.incngraph")))
-            }),
+            graph,
             analysis_only: inputs.source.analysis_only,
         })
     }

@@ -6,11 +6,12 @@ standard packages come from.
 - A standard package's artifacts live in the home, under the toolchain that built them:
   `loaves/<package>/<profile>` within the generation the home's `bin/incan` selects.
 - A path dependency's artifacts live in the target directory of the root project that reaches it, so one graph's
-  unified features build it once: `<root>/target/incan/loaves/<package>/<profile>`.
+  unified features build it once: `<root>/target/incan/loaves/<bounded-package>/<profile>`.
 - The standard packages are the packages of the toolchain's standard-library directory, `INCAN_STDLIB` when set,
   else the installed toolchain's `stdlib`: each of its immediate subdirectories that holds a `loaf.toml`.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from request_environment import get_or
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
@@ -43,13 +44,13 @@ pub def dependency_artifact_dir(root_project: str, package: str, profile: str) -
 
 
 pub def loaf_build_dir(root_project: str, package: str) -> Path:
-    """The producer's Loaf build directory shared by native profiles and private checked item products."""
-    return Path(root_project).joinpath("target").joinpath("incan").joinpath("loaves").joinpath(package)
+    """The bounded package placement shared by native profiles and private checked item products."""
+    return Path(root_project).joinpath("target").joinpath("incan").joinpath("loaves").joinpath(component(package))
 
 
 pub def unit_ledger(directory: Path, name: str) -> Path:
-    """The ledger of one unit's inputs under its selected build-state directory, never inferred from its sources."""
-    return directory.joinpath("observations").joinpath(f"{name}.crumb")
+    """The bounded ledger name for a unit's complete input scope under its selected build-state directory."""
+    return directory.joinpath("observations").joinpath(component(name) + ".crumb")
 
 
 pub def configured_stdlib() -> Option[str]:

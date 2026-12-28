@@ -41,6 +41,8 @@ from rust_build import (
     native_artifacts,
     rust_library_compiler_identity,
     rust_output,
+    rust_library_view,
+    incremental_directory,
 )
 from rust_binaries import refuse_absolute_runtime_path
 from rust_manifest import RustFacet, package_environment
@@ -131,6 +133,7 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
         registry_aliases=[],
     )
     request = RustBuild(project="root", rustc="rustc", registry=RegistryUnits(units=[], search=[]))
+    verify_bounded_rust_names(facet, request)?
     archive_compiler = rust_library_compiler_identity("rlib", "compiler", "sdk one")?
     assert archive_compiler != "compiler"
     assert archive_compiler == rust_library_compiler_identity(
@@ -596,7 +599,7 @@ def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
     assert read(graph_attempts)? == graphs + "x"
 
     # 4. Prepare the installed producer inputs for the replacement native compiler.
-    installed_directory = scratch.joinpath("changed-output").joinpath(f"{crate_name}-{facet_slot(facet, "release")}")
+    installed_directory = rust_library_view(scratch.joinpath("changed-output"), facet, declared, "release")
     installed_artifact = installed_directory.joinpath(
         f"lib{crate_name}-{artifact_context(facet, declared, "release")?}.rlib",
     )
@@ -1212,3 +1215,22 @@ def private_resident_scratch() -> None:
     open_resident_scratch()
     yield None
     close_resident_scratch()
+
+
+def verify_bounded_rust_names(facet: LocalFacet, request: RustBuild) -> Result[None, str]:
+    """Generated library views and scratch components remain bounded for long crate and role identities."""
+    for name in ["a" * 200, "scope/" * 100]:
+        declared = RustFacet(
+            crate_name=name, kind="lib", edition="2024", library="lib.rs", binaries=[], package="app", version="1",
+        )
+        view = rust_library_view(Path("root"), facet, declared, "debug")
+        other = RustFacet(
+            crate_name=name + "b", kind="lib", edition="2024", library="lib.rs", binaries=[],
+            package="app", version="1",
+        )
+        assert len(view.name().encode()) <= 143
+        assert view != rust_library_view(Path("root"), facet, other, "debug")
+        scratch = incremental_directory(request, facet, name)
+        assert len(scratch.name().encode()) <= 143
+        assert scratch != incremental_directory(request, facet, name + "b")
+    return Ok(None)

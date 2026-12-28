@@ -91,6 +91,7 @@ from rust_build import (
     incan_artifacts,
     invoke_rustc,
     library_arguments,
+    require_library_file_names,
     linking,
     linking_with_profile,
     materialized_arguments,
@@ -875,6 +876,7 @@ pub def library_compile_arguments(
     # The library is the production unit in a test activation too: a test-only edge is linked by the test program.
     linked = linking_with_profile(production_facet(facet, request.manifests)?, request, built, search, profile)?
     mut unit_options: list[str] = []
+    require_library_file_names(declared, unit, linked)?
     # A published registry unit is compiled as its authors released it: its lints never fail a consumer's build.
     if request.publisher is not None:
         unit_options = ["--cap-lints", "allow"]

@@ -1,5 +1,6 @@
 """Read a Loaf's Rust facet declaration: its library crate, its binaries and what they ask of the toolchain."""
 
+from rust::incan_semantics_core::generated_names import require_file_name
 from std.toml import TomlValue
 from std.fs import Path
 from json_fields import field
@@ -80,6 +81,8 @@ pub def rust_facet(
         _ => source_root
     mut library = Path(base).joinpath("src").joinpath("lib.rs")
     mut kind = library_type(document, library)?
+    if kind != "":
+        _ = require_file_name(f"{crate_name}.incngraph.oven-unit").map_err((error) => error.to_string())?
     # 3. Each `[[rust.bin]]` is a crate of its own, and may need unstable features or the toolchain's libraries.
     binaries = read_binaries(document, root)?
     # 4. An Incan library supplies its compiled Rust crate; a project with neither language's crate is refused.

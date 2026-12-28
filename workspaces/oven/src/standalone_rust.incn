@@ -1,5 +1,6 @@
 """Resolve the registry dependencies of standalone source before checking its Rust items."""
 
+from rust::incan_semantics_core::generated_names import component
 from std.fs import Path
 from view_lock import read_view_locks
 from std.json import JsonValue
@@ -204,7 +205,7 @@ def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[
     3. Retain them only while the unit's inputs are still those the compiler read.
     """
     directory = unit.build_directory().joinpath("units")
-    retained = directory.joinpath(f"{unit.package}.imports.crumb")
+    retained = directory.joinpath(component(unit.package) + ".imports.crumb")
     # 1. A unit whose identity is refused is never answered from a record.
     identity = imports_identity(unit, toolchain)?
     if identity != "":

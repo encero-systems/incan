@@ -1,5 +1,6 @@
 """Anchored native-closure references resolve in every home that shares a bakery."""
 
+from rust::incan_semantics_core::generated_names import component
 from pub::incan_platform.names import folder_name
 
 from rust::std::process import Command
@@ -66,7 +67,7 @@ rebuild_dep = { path = "../library" }
 """ + dependency)?
     source = app.joinpath("src/main.incn")
     write(source, "from pub::rebuild_dep import answer\n\ndef main() -> None:\n    println(answer())\n")?
-    closure = app.joinpath("target/incan/loaves/rebuild_dep/release/rebuild_dep.native.json")
+    closure = app.joinpath(f"target/incan/loaves/{component("rebuild_dep")}/release/rebuild_dep.native.json")
     removed = root.joinpath("toolchains/.generation-removed/registry")
     entry = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     artifact = removed.joinpath(f"entries/{entry}/artifacts/libserde.rlib")

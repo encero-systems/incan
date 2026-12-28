@@ -11,6 +11,7 @@ macros and compiler of its last compile. Another macro set or compiler starts in
 earlier one; `target` takes the rest with it.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from std.fs import Path
 from std.fs.locking import FileLock
 from files import make_directory
@@ -34,7 +35,7 @@ pub model MacroSession:
         compiler. While another request holds the unit, wait for it: a compile without the unit's state would give the
         unit other bytes. The wait is recorded as its own operation, apart from compile time.
         """
-        owner = units.joinpath(f".{name}.{fingerprint([name] + unit)?[:16]}.macro-session")
+        owner = units.joinpath("." + component(f"{name}.{fingerprint([name] + unit)?}") + ".macro-session")
         make_directory(owner)?
         directory = owner.joinpath(fingerprint(authority)?)
         lock = owner.joinpath("session")

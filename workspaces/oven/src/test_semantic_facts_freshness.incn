@@ -1,5 +1,6 @@
 """Compilation identity keeps publication versions and documentation outside a checked library's meaning."""
 
+from rust::incan_semantics_core::generated_names import component
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from publication import publish_binary
 from rust::std::process import Command
@@ -59,7 +60,7 @@ def published_version(binary: str, root: Path, store: Path, version: str) -> Res
     outcome = command.output().map_err((error) => str(error))?
     if not outcome.status.success():
         return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
-    facts = root.joinpath("target/incan/loaves/priced/release/priced.incnfacts")
+    facts = root.joinpath(f"target/incan/loaves/{component("priced")}/release/priced.incnfacts")
     return FactSetReceipt.decode(read_bytes(facts)?)
 
 

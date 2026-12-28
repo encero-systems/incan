@@ -3,6 +3,7 @@ An edit's cutoff trusts an evaluation only while nothing it read has changed or 
 whichever request made the change and whichever unit the evaluation belongs to.
 """
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -196,7 +197,7 @@ def finished(project: Path, child: Child) -> Result[Ran, str]:
 def documentation(project: Path, home: Path, store: Path) -> Result[str, str]:
     """The documentation record of `base` in the `dep` library `project` admitted, as `oven inspect facts` prints it."""
     mut command = named_program(binary(), host_program("oven"))
-    library = "target/incan/loaves/dep/release/dep.incnlib"
+    library = f"target/incan/loaves/{component("dep")}/release/dep.incnlib"
     command.args(["inspect", "facts", library, "base", "--docs"]).current_dir(project.0)
     command.env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
     outcome = command.stdin(Stdio.null()).output().map_err((error) => str(error))?

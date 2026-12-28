@@ -1,5 +1,6 @@
 """Compile a Rust library and its checked graph with an owner-selected output boundary."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::incan_std_primitives::file_status import FileStatus
 from rust::std::path import Path as RustPath
 from pub::incan_platform.names import remove_file_name
@@ -121,7 +122,7 @@ pub def compile_rust_producer(
         )?
         if previous_status.link or previous_status.readonly:
             remove_file_name(previous.0)?
-    pending = output.joinpath(f"{declared.crate_name}.incngraph.{id()}.pending")
+    pending = output.joinpath(component(f"{declared.crate_name}.incngraph.{id()}.pending"))
     incremental = rust_incremental_arguments(incremental_directory(request, facet, "library"), arguments)
     session = session_environment_arguments(variables)
     scope = source_scope_arguments(declared.source_root)

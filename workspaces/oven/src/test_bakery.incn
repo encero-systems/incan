@@ -989,7 +989,7 @@ pub def test_view_writers_reuse_one_swap_and_wait_for_readers() -> Result[None, 
     scratch = scratch_directory()?
     root = scratch.path()
     store = root.joinpath("bakery")
-    target = root.joinpath("target/incan/loaves/example/release")
+    target = dependency_artifact_dir(root.0, "example", "release")
     first = digest_of("a")
     second = digest_of("b")
     assert bake(store, first, "first")?

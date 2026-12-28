@@ -10,6 +10,7 @@ use crate::plan::{Carrier, Plan, PlanType};
 use crate::spans::Sources;
 use crate::{bodies, callees, declarations, types, union_debug, validation, value_enum_serde};
 use incan_driver::unit::{ToolchainAccess, UnitKind};
+use incan_semantics_core::generated_names::{component, require_file_name};
 use rustc_ast as ast;
 use rustc_data_structures::steal::Steal;
 use rustc_hir::def_id::LocalDefId;
@@ -45,6 +46,7 @@ mod native_caller_locations;
 mod native_frames;
 mod native_object_products;
 mod native_support;
+mod output_records;
 pub(crate) use file_replacement::{publish_new, publish_staged, rename_staged};
 mod query_inputs;
 mod query_report;
@@ -332,15 +334,16 @@ fn native_incremental(
     timing: &mut crate::native_timing::Timing,
 ) -> Result<Option<PrivateOutput>, DriverError> {
     args.retain(|argument| !argument.starts_with("-Cmetadata=incan-"));
-    let named = scope.name()?;
+    let identity = scope.identity()?;
+    let named = component(&identity);
     timing.mark("native_arguments_prepared");
     let mut private = state
         .map(|state| {
             let file = match scope.kind {
-                UnitKind::Library => scope.crate_name.to_owned(),
-                _ => file_replacement::program_file_name(scope.crate_name, target),
+                UnitKind::Library => component(scope.crate_name),
+                _ => file_replacement::program_file_name(&component(scope.crate_name), target),
             };
-            PrivateOutput::acquire(state, &named, &file, &scope.compiler()?)
+            PrivateOutput::acquire(state, &named, &file, &identity)
         })
         .transpose()?;
     timing.mark("native_output_wait");
@@ -353,7 +356,7 @@ fn native_incremental(
     args.push("-C".into());
     args.push(format!("metadata={}", metadata.trim_start_matches("sha256:")));
     if let Some((held, state)) = private.as_mut().zip(state) {
-        let incremental = held.incremental_session(state, &named, producer, linked)?;
+        let incremental = held.incremental_session(state, &identity, producer, linked)?;
         args.push("-C".into());
         args.push(format!("incremental={}", incremental.display()));
         held.session = Some(incremental);
@@ -382,27 +385,20 @@ pub(crate) struct OutputScope<'a> {
 }
 
 impl OutputScope<'_> {
-    /// The scope's name in its private output directory and in its sessions' names. On Windows it carries only the
-    /// first [`COMPILER_NAME_DIGITS`] digits of the compiler's digest, which keeps a session's file paths within the
-    /// length Windows allows below a usual cache folder; the private output keeps the whole digest
-    /// ([`PrivateOutput::acquire`]). Other hosts carry the whole digest, as before.
+    /// The bounded physical name of the complete scope. It never includes the staging directory and is not parsed.
     fn name(&self) -> Result<String, DriverError> {
+        Ok(component(&self.identity()?))
+    }
+
+    /// Length-delimit every field that separates compiles, retaining the complete value in the existing owner record.
+    /// File names are public: refuse an overlong one without changing the requested spelling.
+    fn identity(&self) -> Result<String, DriverError> {
         let compiler = self.compiler()?;
-        let executable = self
-            .output
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| DriverError::Invocation(format!("output {} has no file name", self.output.display())))?;
-        Ok(format!(
-            "{}.{}.{executable}.{}",
-            self.crate_name,
-            self.kind.as_str(),
-            if cfg!(windows) {
-                &compiler[..COMPILER_NAME_DIGITS]
-            } else {
-                &compiler[..]
-            }
-        ))
+        let executable = output_file_name(self.output)?;
+        Ok([self.crate_name, self.kind.as_str(), executable, &compiler]
+            .into_iter()
+            .map(|field| format!("{}:{field}", field.len()))
+            .collect())
     }
 
     /// The whole digest of the compiler that writes this scope's native objects, in hexadecimal.
@@ -412,14 +408,21 @@ impl OutputScope<'_> {
     }
 }
 
-/// The digits of the compiler's digest a scope's name carries on Windows: 64 bits, enough to tell apart the compilers
-/// of one machine, and checked against the whole digest kept in the private output.
-const COMPILER_NAME_DIGITS: usize = 16;
+/// Keep the public output spelling and reject a missing, non-Unicode or overlong filename before its native writer.
+/// Companion writers use the same check after adding their required suffix, so the diagnostic names the actual file.
+fn output_file_name(output: &Path) -> Result<&str, DriverError> {
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| DriverError::Invocation(format!("output {} has no file name", output.display())))?;
+    require_file_name(name).map_err(|error| DriverError::Invocation(error.to_string()))?;
+    Ok(name)
+}
 
-/// The file in a private output directory that names the whole digest of the compiler its scope belongs to.
+/// The existing compiler record now holds the complete compiler and output-scope identity on every host.
 const COMPILER_FILE: &str = "compiler";
 
-/// Record `compiler` as the compiler of the private output `directory`, or check the one recorded there. The record
+/// Record the complete scope identity in the existing compiler record, or check the one recorded there. The record
 /// is written whole under a temporary name and renamed into place, so a process stopped while writing it leaves no
 /// short record that would refuse every later build.
 fn claim_compiler(directory: &Path, compiler: &str) -> Result<(), DriverError> {
@@ -430,16 +433,22 @@ fn claim_compiler(directory: &Path, compiler: &str) -> Result<(), DriverError> {
         ))
     };
     let named = directory.join(COMPILER_FILE);
-    match std::fs::read_to_string(&named) {
-        Ok(recorded) if recorded == compiler => Ok(()),
-        Ok(_) => Err(DriverError::Invocation(format!(
-            "private native output {} belongs to another compiler",
-            directory.display()
-        ))),
+    match std::fs::read(&named) {
+        Ok(bytes) => {
+            let recorded = output_records::decode_owner(&bytes)
+                .map_err(|reason| failed(std::io::Error::new(std::io::ErrorKind::InvalidData, reason)))?;
+            if recorded == compiler {
+                return Ok(());
+            }
+            Err(DriverError::Invocation(format!(
+                "private native output {} belongs to another compiler or output scope",
+                directory.display()
+            )))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
-            std::io::Write::write_all(&mut staged, compiler.as_bytes()).map_err(failed)?;
-            publish_staged(staged, &named).map_err(failed)
+            let bytes =
+                output_records::encode_owner(compiler).map_err(|reason| failed(std::io::Error::other(reason)))?;
+            output_records::publish(&named, &bytes).map_err(failed)
         }
         Err(error) => Err(failed(error)),
     }
@@ -472,8 +481,8 @@ impl PrivateOutput {
     /// Hold the private output of `scope` beside its incremental sessions, waiting while another compile holds it.
     /// What bounds the wait is the holder: a live one until its compile ends, a dead one until the system releases
     /// the lock of its ended process. A wait says so on stderr, once, with the lock it waits on. `file` is the name
-    /// rustc writes the output under, with the target's program suffix. `compiler` is the whole digest the scope's name
-    /// shortens; a directory that names another is refused, since its objects were written by another compiler.
+    /// rustc writes the output under, with the target's program suffix. `compiler` is the complete scope identity;
+    /// the existing compiler record compares it exactly on every host before any output is reused.
     fn acquire(parent: &Path, scope: &str, file: &str, compiler: &str) -> Result<Self, DriverError> {
         let failed =
             |error: std::io::Error| DriverError::Invocation(format!("cannot hold private native output: {error}"));
@@ -494,10 +503,7 @@ impl PrivateOutput {
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
         }
-        if cfg!(windows) {
-            // Only a Windows scope name shortens the digest; elsewhere the name itself tells the compilers apart.
-            claim_compiler(&directory, compiler)?;
-        }
+        claim_compiler(&directory, compiler)?;
         Ok(Self {
             path: directory.join(file),
             _lock: lock,
@@ -554,6 +560,7 @@ impl PrivateOutput {
         }
         let debug_file = self.path.with_extension("pdb");
         if cfg!(windows) && debug_file.is_file() {
+            output_file_name(&output.with_extension("pdb"))?;
             file_replacement::replace(&debug_file, &output.with_extension("pdb")).map_err(failed)?;
         }
         let Some(directory) = self.path.parent().filter(|_| objects_stored) else {

@@ -50,6 +50,12 @@ pub def test_a_macro_reaches_only_the_session_of_its_own_unit_and_authority() ->
     changed.retire_others()
     assert not kept.parent().exists(), "the earlier macro's session stayed"
     assert changed.directory.is_dir()
+    drop(changed)
+    for name in ["a" * 200, "scope/" * 100]:
+        held = MacroSession.claim(units, name, ["program"], ["macro", "compiler"])?
+        assert len(held.directory.parent().name().encode()) <= 143
+        other = MacroSession.claim(units, name + "b", ["program"], ["macro", "compiler"])?
+        assert held.directory.parent() != other.directory.parent()
     return Ok(None)
 
 

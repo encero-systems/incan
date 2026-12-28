@@ -37,6 +37,7 @@ mod body_ir_identity;
 pub mod emitted_symbol;
 pub mod executable_representation;
 mod facts;
+pub mod generated_names;
 mod hir;
 /// Calls from hand-written Rust into Incan-lowered functions, whatever passing form the compiler chose.
 pub mod lowered_calls;

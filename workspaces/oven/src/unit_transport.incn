@@ -1,5 +1,6 @@
 """Publish one prepared unit as the typed unit record the compiler reads, and read such a record back."""
 
+from rust::incan_semantics_core::generated_names import component
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -19,8 +20,8 @@ from pub::incan_platform.error_text import io_result
 
 
 pub def descriptor_path(directory: Path, stem: str) -> Path:
-    """The path of a unit's record in `directory`."""
-    return directory.joinpath(f"{stem}.unit.crumb")
+    """The bounded physical name of a unit record; its complete identity remains in the record and witness."""
+    return directory.joinpath(component(stem) + ".unit.crumb")
 
 
 pub model CompilerSourceCapture:

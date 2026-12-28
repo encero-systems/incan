@@ -21,7 +21,9 @@ from pub::incan_platform.store.backing import file_id_text
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from release_trust import Carried
-from toolchain_members import PACKED_DIRECTORY_MODE, admit_archive_member, admit_packed_links, admit_packed_mode, packed_file_mode
+from toolchain_members import (
+    PACKED_DIRECTORY_MODE, admit_archive_member, admit_packed_links, admit_packed_mode, packed_file_mode,
+)
 from pub::incan_platform.archive_entries import ArchiveNames
 
 

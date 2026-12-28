@@ -1,5 +1,6 @@
 """Rust facets use their test dependencies and report both passing and failing unit tests."""
 
+from rust::incan_semantics_core::generated_names import component
 from core_process import issuing_oven
 from pub::incan_platform.children import join_search_path, split_search_path
 
@@ -542,7 +543,7 @@ def verify_mixed_provider(request: RustBuild, root: Path) -> Result[None, str]:
     assert len(programs) == 1
     output = Command.new(programs[0]).output().map_err((error) => str(error))?
     assert output.status.success() and output.stdout == b"7\x0a" and output.stderr == b""
-    leaf = outer.joinpath(f"target/incan/loaves/mixed/{selected.profile}")
+    leaf = outer.joinpath(f"target/incan/loaves/{component("mixed")}/{selected.profile}")
     for name in ["mixed.incnlib", "libmixed.rlib"]:
         artifact = leaf.joinpath(name)
         assert artifact.is_file(), f"transitive library artifact was not staged: {artifact.0}"
@@ -688,7 +689,8 @@ def verify_macro_domains(macro: Path, helper: Path, request: RustBuild) -> Resul
     for project, domain, name in roles:
         root = io_result(project.resolve())?
         facet = local_facet(root.0, domain, name)
-        directory = rust_output(macro, request.profile).joinpath(f"{name}-{facet_slot(facet, request.profile)}")
+        view = component(f"{name}-{facet_slot(facet, request.profile)}")
+        directory = rust_output(macro, request.profile).joinpath(view)
         assert directory.is_dir(), f"{name} must retain its {domain.value()} producer identity"
     # 2. A different Loaf with the same declaration is refused independently of its target slot.
     here = local_facet(helper.0, DependencyDomain.Target, "helper")
