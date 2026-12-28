@@ -350,7 +350,7 @@ fn evaluate_message_frame(
     let callable = scalar_place(builder, &message.place, span)?;
     let message_value = temporary(builder, PlanType::String, span);
     match place_type(&builder.locals, &callable) {
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_) => {
             crate::callable_values::call_closure_once(
                 builder,
                 callable,

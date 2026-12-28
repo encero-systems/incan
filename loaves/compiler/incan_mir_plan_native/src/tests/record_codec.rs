@@ -30,6 +30,12 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
     ] {
         function.locals.push(crate::Local { ty, span: span.clone() });
     }
+    for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+        function.locals.push(crate::Local {
+            ty: PlanType::NativeClosureOnce(vec![PlanType::Model(4, "Item".into()), PlanType::Unit], send, sync),
+            span: span.clone(),
+        });
+    }
     let leaf = ListLeaf::Model(4, "Item".into());
     for kind in [
         CalleeKind::SpawnGenerator("items".into(), leaf.clone(), 2),
@@ -38,6 +44,10 @@ fn generator_calls_round_trip_with_other_revised_targets() -> Result<(), String>
         CalleeKind::CallExclusiveClosure(vec![PlanType::Unit]),
         CalleeKind::CallLendingClosure(vec![PlanType::Unit]),
         CalleeKind::CallBorrowingClosureOnce(vec![PlanType::Unit]),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], false, false),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], true, false),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], false, true),
+        CalleeKind::CallNativeClosureOnce(vec![PlanType::Unit], true, true),
         CalleeKind::CloneModel(4, "Item".into()),
     ] {
         let call = TerminatorKind::Call(

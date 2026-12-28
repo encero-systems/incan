@@ -324,6 +324,10 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
         PlanType::NativeClosure(signature, send, sync) => {
             boxed_object_ast(native_callable_object_ast(signature, span, "Fn", *send, *sync), span)
         }
+        PlanType::NativeClosureOnce(signature, send, sync) => boxed_object_ast(
+            native_callable_object_ast(signature, span, "FnOnce", *send, *sync),
+            span,
+        ),
         PlanType::NativeTraitObject(path, send, sync) => native_object_ast(path, *send, *sync, span),
         PlanType::ClosureRef(signature) => reference_ast(callable_object_ast(signature, span, false), false),
         PlanType::BorrowingClosure(signature) => {

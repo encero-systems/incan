@@ -192,6 +192,7 @@ pub(crate) fn call_instance<'tcx>(
         arguments.push(crate::types::callable_arguments_type(tcx, parameters)?.into());
     }
     if let crate::plan::CalleeKind::CallClosureOnce(signature)
+    | crate::plan::CalleeKind::CallNativeClosureOnce(signature, ..)
     | crate::plan::CalleeKind::CallBorrowingClosureOnce(signature) = &callee.kind
     {
         let (_, parameters) = signature.split_last().ok_or_else(|| PlanError::Invalid {
@@ -200,6 +201,8 @@ pub(crate) fn call_instance<'tcx>(
         })?;
         let object = if matches!(callee.kind, crate::plan::CalleeKind::CallBorrowingClosureOnce(_)) {
             crate::types::borrowing_once_object_type(tcx, signature)?
+        } else if let crate::plan::CalleeKind::CallNativeClosureOnce(_, send, sync) = &callee.kind {
+            crate::types::native_once_object_type(tcx, signature, *send, *sync)?
         } else {
             crate::types::consuming_callable_object_type(tcx, signature)?
         };

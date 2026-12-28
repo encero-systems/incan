@@ -48,6 +48,7 @@ pub(crate) fn collect(ty: &PlanType, signatures: &mut Vec<Vec<PlanType>>) {
         | PlanType::FunctionItem(_, signature)
         | PlanType::CallableArguments(signature)
         | PlanType::NativeClosure(signature, ..)
+        | PlanType::NativeClosureOnce(signature, ..)
         | PlanType::SharedCallable(signature)
         | PlanType::ClosureOnce(signature)
         | PlanType::BorrowingClosureOnce(signature)

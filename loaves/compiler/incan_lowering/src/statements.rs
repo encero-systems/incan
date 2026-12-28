@@ -76,6 +76,7 @@ pub fn is_owned_callable(ty: &PlanType) -> bool {
         ty,
         PlanType::Closure(_)
             | PlanType::ClosureOnce(_)
+            | PlanType::NativeClosureOnce(..)
             | PlanType::BorrowingClosureOnce(_)
             | PlanType::BorrowingClosure(_)
             | PlanType::ExclusiveClosure(_)

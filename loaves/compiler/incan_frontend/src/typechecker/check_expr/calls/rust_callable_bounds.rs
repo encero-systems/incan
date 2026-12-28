@@ -398,10 +398,10 @@ impl TypeChecker {
         obligations.filter(|_| self.owns_its_captures(origin))
     }
 
-    /// Whether this closure's environment is Rust's owned box from its creation. It borrows nothing, and either it
-    /// owns a value that cannot cross threads, so no stored view can hold it, or it is a Callable literal written at a
-    /// binder that needs the box: nothing else reads it, so it never needs the view's Send, Sync and Clone, and its
-    /// captures need only the auto traits the binder asks for.
+    /// Select Rust's owned box at construction for an environment with no loans. A consuming receiver comes from the
+    /// checked invocation graph and cannot use a reusable Clone view; its box retains precisely the native binder's
+    /// auto traits. A repeatable environment takes this route only when a stored view cannot hold its captures or a
+    /// literal is written at a binder that needs the box.
     fn native_environment_at_creation(
         &self,
         origin: crate::ast::Span,
@@ -409,7 +409,10 @@ impl TypeChecker {
         obligations: Option<(bool, bool)>,
     ) -> bool {
         let written_here = obligations.is_some() && closure_literal(expression);
-        self.owns_its_captures(origin) && (written_here || self.closure_stays_in_its_thread(origin))
+        self.owns_its_captures(origin)
+            && (written_here
+                || self.closure_stays_in_its_thread(origin)
+                || self.closure_receiver(origin) == CallableReceiver::Consuming)
     }
 
     /// Whether the closure at `origin` carries an environment that holds no loan.

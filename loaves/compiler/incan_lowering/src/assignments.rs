@@ -307,7 +307,9 @@ fn lower_local_assignment_at(
                         let pointer_storage = builder.function_pointer_locals.contains(&target.local);
                         assign_callable(builder, target, callable, pointer_storage, span)
                     }
-                    PlanType::ClosureOnce(signature) | PlanType::BorrowingClosureOnce(signature) => {
+                    PlanType::ClosureOnce(signature)
+                    | PlanType::NativeClosureOnce(signature, ..)
+                    | PlanType::BorrowingClosureOnce(signature) => {
                         // A call-once partial keeps its presence inputs in the binding, as a reusable one does.
                         let source = PlanType::ClosureOnce(signature.clone());
                         crate::partial_callables::retain_local_presence(builder, &target, &source)?;

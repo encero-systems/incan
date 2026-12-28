@@ -1,5 +1,5 @@
-//! Transfer a consuming environment at the selected owned input boundary. Borrowed captures remain invocation
-//! dependencies; the call's existing result relation decides whether those dependencies survive the call.
+//! Transfer the environment at a selected native owned-input boundary, independently of its invocation guarantee.
+//! Borrowed captures remain dependencies; the call's existing result relation decides whether they survive the call.
 
 use super::super::retained_results::RetainedResult;
 use super::{Access, Builder, Event, Expr, InputEvaluation, InvocationArgument, Spanned, Unavailable};
@@ -8,17 +8,20 @@ use incan_lang::interop::capabilities::CallableReceiver;
 use incan_semantics_core::IncanInputAccess;
 
 impl Builder<'_> {
-    /// Recognize consumption from checked capture facts, without weakening the refusal for arbitrary closure places.
-    pub(in crate::typechecker::ownership_contracts::source) fn consuming_closure_input(
+    /// An owning native parameter receives the whole checked environment independently of how often its body may
+    /// invoke it. Incan inputs still require the consuming guarantee; arbitrary callable places keep their own route.
+    pub(in crate::typechecker::ownership_contracts::source) fn owns_closure_input(
         &self,
+        kind: InputCallKind,
         expression: &Spanned<Expr>,
     ) -> bool {
         let expression = Self::closure_input_expression(expression);
         if let Some(local) = self.closure_local(expression) {
-            return self.closures[&local].consumes_environment;
+            return kind == InputCallKind::Native || self.closures[&local].consumes_environment;
         }
         matches!(expression.node, Expr::Closure(..))
-            && self.checker.closure_receiver(expression.span) == CallableReceiver::Consuming
+            && (kind == InputCallKind::Native
+                || self.checker.closure_receiver(expression.span) == CallableReceiver::Consuming)
     }
 
     /// Admit the selected owned input before generic place evaluation. Native checking has already proved its

@@ -822,6 +822,7 @@ def main() -> None:
     assert when_free([], stored).is_ok()
 "#;
     verify_checked_program(PROGRAM, "rust-callback-storage")?;
+    verify_consuming_thread_source()?;
     verify_stored_callable_containers()
 }
 
@@ -849,4 +850,46 @@ fn verify_stored_callable_containers() -> Result<(), Box<dyn std::error::Error>>
         );
     }
     Ok(())
+}
+
+/// Run bound and inline consuming thread callbacks through native admission, checked archival and execution.
+fn verify_consuming_thread_source() -> Result<(), Box<dyn std::error::Error>> {
+    const PROGRAM: &str = r#"
+from rust::std::thread import spawn
+
+
+def consume(value: Owned[str]) -> int:
+    """Consume the callback's captured text."""
+    return len(value)
+
+
+def selected(threaded: bool) -> int:
+    """Use the same consuming storage through a native call or a direct invocation."""
+    text = "branch"
+    callback = () => consume(text)
+    if threaded:
+        worker = spawn(callback)
+        match worker.join():
+            Ok(value) => return value
+            Err(_) => return 0
+    return callback()
+
+
+def main() -> None:
+    """Join bound and inline callbacks and exercise both consuming invocation paths."""
+    assert selected(true) == 6
+    assert selected(false) == 6
+    text = "owned"
+    callback = () => consume(text)
+    worker = spawn(callback)
+    match worker.join():
+        Ok(value) => assert value == 5
+        Err(_) => assert false
+    inline_text = "inline"
+    inline_worker = spawn(() => consume(inline_text))
+    match inline_worker.join():
+        Ok(value) => assert value == 6
+        Err(_) => assert false
+"#;
+    verify_checked_program(PROGRAM, "consuming-thread-callback")
 }

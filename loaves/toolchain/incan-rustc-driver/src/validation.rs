@@ -174,6 +174,8 @@ enum Scalar {
     FunctionItem(String, Vec<Scalar>),
     Closure(Vec<Scalar>),
     NativeClosure(Vec<Scalar>, bool, bool),
+    /// A consuming native object retains exactly its checked Send and Sync requirements.
+    NativeClosureOnce(Vec<Scalar>, bool, bool),
     NativeTraitObject(String, bool, bool),
     SharedCallable(Vec<Scalar>),
     ClosureOnce(Vec<Scalar>),
@@ -378,6 +380,9 @@ fn scalar(ty: &PlanType) -> Scalar {
             Scalar::NativeClosure(signature.iter().map(scalar).collect(), *send, *sync)
         }
         PlanType::SharedCallable(signature) => Scalar::SharedCallable(signature.iter().map(scalar).collect()),
+        PlanType::NativeClosureOnce(signature, send, sync) => {
+            Scalar::NativeClosureOnce(signature.iter().map(scalar).collect(), *send, *sync)
+        }
         PlanType::ClosureOnce(signature) => Scalar::ClosureOnce(signature.iter().map(scalar).collect()),
         PlanType::BorrowingClosureOnce(signature) => {
             Scalar::BorrowingClosureOnce(signature.iter().map(scalar).collect())

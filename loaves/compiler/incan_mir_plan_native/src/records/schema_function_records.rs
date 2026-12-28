@@ -437,3 +437,29 @@ pub(crate) const BORROWING_ONCE_TARGET_VARIANTS: &[ShapeVariant] = &[
         &[field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>")],
     ),
 ];
+
+/// Canonical member identity of the native consuming callback and its exact auto traits.
+pub(crate) const CALL_NATIVE_CLOSURE_ONCE: &[u8] = b"\xa4\xeb\xab\xa9\xb7\x44";
+/// Append the native consuming contract without changing descriptions used by earlier records.
+pub(crate) const NATIVE_ONCE_TARGET_VARIANTS: &[ShapeVariant] = &[
+    BORROWING_ONCE_TARGET_VARIANTS[0],
+    BORROWING_ONCE_TARGET_VARIANTS[1],
+    BORROWING_ONCE_TARGET_VARIANTS[2],
+    BORROWING_ONCE_TARGET_VARIANTS[3],
+    BORROWING_ONCE_TARGET_VARIANTS[4],
+    BORROWING_ONCE_TARGET_VARIANTS[5],
+    BORROWING_ONCE_TARGET_VARIANTS[6],
+    BORROWING_ONCE_TARGET_VARIANTS[7],
+    BORROWING_ONCE_TARGET_VARIANTS[8],
+    BORROWING_ONCE_TARGET_VARIANTS[9],
+    BORROWING_ONCE_TARGET_VARIANTS[10],
+    variant(
+        CALL_NATIVE_CLOSURE_ONCE,
+        "CallNativeClosureOnce",
+        &[
+            field(b"_\xec\xebf\xff\xc8", "0", "list<enum@234b6c9b62c7>"),
+            field(b"k\x86\xb2s\xff4", "1", "boolean"),
+            field(b"\xd4s^:&^", "2", "boolean"),
+        ],
+    ),
+];

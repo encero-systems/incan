@@ -387,7 +387,7 @@ struct Callback {
 fn consuming_callback(builder: &Builder, callback: &Place) -> bool {
     matches!(
         place_type(&builder.locals, callback),
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_)
     )
 }
 
@@ -408,7 +408,7 @@ fn call_callback(
     }
     let (prepared, held) = callback_argument(builder, call.argument, &call.payload, &signature[0], span)?;
     match ty {
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_) => {
             call_closure_once(builder, call.callback, &signature, vec![prepared], call.output, span)?;
         }
         PlanType::Closure(_)

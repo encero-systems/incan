@@ -402,6 +402,8 @@ pub enum PlanType {
     /// A call-scoped FnOnce object transfers owned captures while retaining its captures' shared lifetime.
     /// It cannot escape that lifetime and never acquires the owned ClosureOnce object's static bound.
     BorrowingClosureOnce(Vec<PlanType>),
+    /// A native FnOnce box retains its checked Send and Sync obligations while consuming its environment.
+    NativeClosureOnce(Vec<PlanType>, bool, bool),
 }
 
 impl PlanType {
@@ -425,6 +427,7 @@ impl PlanType {
             | Self::ClosureOnce(types)
             | Self::BorrowingClosureOnce(types)
             | Self::NativeClosure(types, _, _)
+            | Self::NativeClosureOnce(types, _, _)
             | Self::SharedCallable(types)
             | Self::BorrowingClosure(types)
             | Self::BorrowingClosureRef(types)

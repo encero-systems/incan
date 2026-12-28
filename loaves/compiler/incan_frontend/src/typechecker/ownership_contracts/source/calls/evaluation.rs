@@ -454,7 +454,7 @@ impl Builder<'_> {
                 span: expression.span,
                 reason: reason.into(),
             })?;
-        if access == IncanInputAccess::Owned && self.consuming_closure_input(expression) {
+        if access == IncanInputAccess::Owned && self.owns_closure_input(site.call.kind, expression) {
             let (outgoing, argument) =
                 self.owned_closure_argument(site.call.kind, expression, (slot, written_position), incoming)?;
             invocation.arguments.push(argument);

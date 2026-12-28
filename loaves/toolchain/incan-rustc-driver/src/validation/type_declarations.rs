@@ -401,6 +401,7 @@ pub(super) fn validate_retained_type_declaration(plan: &DeclarationInputs<'_>, t
     }
     if let PlanType::Closure(signature)
     | PlanType::NativeClosure(signature, _, _)
+    | PlanType::NativeClosureOnce(signature, ..)
     | PlanType::ClosureOnce(signature)
     | PlanType::BorrowingClosureOnce(signature)
     | PlanType::ClosureRef(signature)
@@ -420,6 +421,7 @@ pub(super) fn validate_retained_type_declaration(plan: &DeclarationInputs<'_>, t
     }
     if let PlanType::Closure(signature)
     | PlanType::NativeClosure(signature, _, _)
+    | PlanType::NativeClosureOnce(signature, ..)
     | PlanType::ClosureOnce(signature)
     | PlanType::BorrowingClosureOnce(signature)
     | PlanType::ClosureRef(signature)

@@ -6,13 +6,13 @@ use sha2::{Digest, Sha256};
 
 use super::schema_body_records::{EXTERNAL_FUNCTION_ITEM, SHAPE_BODY_RECORDS_STORED_TYPE};
 use super::schema_function_records::{
-    CALL_BORROWING_CLOSURE_ONCE, CALL_LENDING_CLOSURE, SHAPE_FUNCTION_RECORDS_STORED_FUNCTION,
-    SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
+    CALL_BORROWING_CLOSURE_ONCE, CALL_LENDING_CLOSURE, CALL_NATIVE_CLOSURE_ONCE,
+    SHAPE_FUNCTION_RECORDS_STORED_FUNCTION, SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
 };
 use super::schema_layout_type_records::{
     BORROWING_CLOSURE_ONCE, CLOSURE, EXCLUSIVE_CLOSURE, HASHED_ITERATOR, LENDING_CLOSURE, LENDING_CLOSURE_REF,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    NATIVE_CLOSURE_ONCE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
 use super::wire_schema::STORED_FUNCTION_SCHEMA;
 use crate::wire::{Shape, ShapeBody, ShapeField};
@@ -27,15 +27,17 @@ pub(super) enum Revision {
     Callable,
     BorrowingOnce,
     ExternalItem,
+    NativeOnce,
 }
 
 impl Revision {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Original,
         Self::StoredProtocol,
         Self::Callable,
         Self::BorrowingOnce,
         Self::ExternalItem,
+        Self::NativeOnce,
     ];
 
     /// Identify the first module revision that admits this alternative in its owning shape.
@@ -55,6 +57,9 @@ impl Revision {
         }
         if identity == EXTERNAL_FUNCTION_ITEM {
             return Self::ExternalItem;
+        }
+        if [NATIVE_CLOSURE_ONCE, CALL_NATIVE_CLOSURE_ONCE].contains(&identity) {
+            return Self::NativeOnce;
         }
         Self::Original
     }

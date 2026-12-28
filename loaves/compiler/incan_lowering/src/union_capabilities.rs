@@ -108,6 +108,7 @@ impl Walk<'_, '_> {
             | PlanType::Future(_)
             | PlanType::ListIntoIter(..)
             | PlanType::ClosureOnce(_)
+            | PlanType::NativeClosureOnce(..)
             | PlanType::BorrowingClosureOnce(_)
             | PlanType::ExclusiveClosure(_)
             | PlanType::LendingClosure(_) => UnionTraits::NONE,

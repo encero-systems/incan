@@ -6,8 +6,9 @@
 
 use super::schema_layout_type_records::{
     APPLIED, BORROWING_CLOSURE_ONCE, CLOSURE, EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF, HASHED_ITERATOR,
-    LENDING_CLOSURE, LENDING_CLOSURE_REF, NEVER, PARAMETER, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF,
-    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
+    LENDING_CLOSURE, LENDING_CLOSURE_REF, NATIVE_CLOSURE_ONCE, NEVER, PARAMETER,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_LIST_LEAF, SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+    SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_TUPLE_ELEMENT,
 };
 use super::wire_sized_numeric::{read_sized_numeric, wire_sized_numeric};
 use crate::records::prelude::{
@@ -768,6 +769,15 @@ fn wire_plan_type_2(value: &PlanType) -> Result<Wire, String> {
             BORROWING_CLOSURE_ONCE,
             vec![list(signature, wire_plan_type)?],
         ),
+        PlanType::NativeClosureOnce(signature, send, sync) => revised_alternative(
+            &SHAPE_LAYOUT_TYPE_RECORDS_STORED_LAYOUT_PLAN_TYPE,
+            NATIVE_CLOSURE_ONCE,
+            vec![
+                list(signature, wire_plan_type)?,
+                Wire::Boolean(*send),
+                Wire::Boolean(*sync),
+            ],
+        ),
         PlanType::ClosureOnce(field0) => alternative(b"\xd3\x9eqf\x1f.", vec![list(field0, wire_plan_type)?]),
         PlanType::ClosureRef(field0) => alternative(b"\x7f&q\xb2)\xed", vec![list(field0, wire_plan_type)?]),
         PlanType::ExclusiveClosure(types) => alternative(EXCLUSIVE_CLOSURE, vec![list(types, wire_plan_type)?]),
@@ -1013,6 +1023,11 @@ fn read_plan_type_alternative_2(
         b"V\xfe9\xc0\xf7\xb9" if fields.len() == 1 => {
             PlanType::SharedCallable(read_list(&fields[0].value, |item0| read_plan_type(item0, positions))?)
         }
+        NATIVE_CLOSURE_ONCE if fields.len() == 3 => PlanType::NativeClosureOnce(
+            read_list(&fields[0].value, |item| read_plan_type(item, positions))?,
+            boolean_value(&fields[1].value)?,
+            boolean_value(&fields[2].value)?,
+        ),
         BORROWING_CLOSURE_ONCE if fields.len() == 1 => {
             PlanType::BorrowingClosureOnce(read_list(&fields[0].value, |item| read_plan_type(item, positions))?)
         }
