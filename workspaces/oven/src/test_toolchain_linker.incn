@@ -1,0 +1,34 @@
+"""A target that links through the pinned toolchain's own linker names that file, never one on the search path."""
+
+from std.tempfile import TemporaryDirectory
+from files import make_directory, write
+from target_selection import toolchain_linker
+from pub::incan_platform.error_text import io_result
+
+const MSVC: str = "x86_64-pc-windows-msvc"
+
+
+pub def test_a_windows_target_links_through_the_toolchain_s_own_linker() -> Result[None, str]:
+    """
+    1. A Windows MSVC target links through the toolchain's `rust-lld.exe` below its sysroot, at the place the target's
+       names give it.
+    2. A toolchain without that file is refused, naming where it was looked for.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    sysroot = scratch.path()
+    tools = sysroot.joinpath("lib").joinpath("rustlib").joinpath(MSVC).joinpath("bin")
+    missing = toolchain_linker(sysroot.0, MSVC)
+    assert missing.is_err(), f"a missing linker was accepted: {missing}"
+    make_directory(tools)?
+    write(tools.joinpath("rust-lld.exe"), "")?
+    linker = toolchain_linker(sysroot.0, MSVC)?
+    assert linker == Some(tools.joinpath("rust-lld.exe").0), f"linker {linker}"
+    return Ok(None)
+
+
+pub def test_a_unix_target_links_through_its_platform_s_driver() -> Result[None, str]:
+    """An Apple or Linux target names no toolchain linker: its link runs through the platform's own driver."""
+    for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]:
+        linker = toolchain_linker("/nonexistent", triple)?
+        assert linker is None, f"{triple} named {linker}"
+    return Ok(None)

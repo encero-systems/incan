@@ -28,7 +28,8 @@ from loaf.elf_debug_positions import write_authored_elf_positions
 from loaf.native_caller_positions import bind_caller_positions
 from loaf.scratch import scratch_directory
 from loaf.macho_debug_object import authored_debug_object
-from loaf.target_selection import targets_apple, targets_linux
+from pub::incan_platform.target_names import TargetNames
+from loaf.target_selection import selected_target, targets_apple, targets_linux
 from loaf.unit_freshness import fingerprint
 from loaf.unit_publication import record_path, record_payload, verified_payload
 
@@ -104,7 +105,10 @@ pub model AuthoredLibraryArchive:
         mut options = OpenOptions.new()
         options.write(true).create_new(true)
         mut output = options.open(target.0).map_err((error) => error.to_string())?
-        return write_archive_to_stream(output, members.as_slice(), ArchiveKind.Gnu, false, None).map_err(
+        mut kind = ArchiveKind.Gnu
+        if self.format == "coff":
+            kind = ArchiveKind.Coff
+        return write_archive_to_stream(output, members.as_slice(), kind, false, None).map_err(
             (error) => error.to_string(),
         )
 
@@ -164,14 +168,17 @@ def write_extent(path: Path, content: MappedView) -> Result[None, str]:
 pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArchive], str]:
     """Select an authored project archive from the installed platform's complete native Loaf fact."""
     darwin = targets_apple()
-    if fact.kind != "library" or (not darwin and not targets_linux()):
+    windows = TargetNames(triple=selected_target()).windows()
+    if fact.kind != "library" or (not darwin and not windows and not targets_linux()):
         return Ok(None)
     name = fact.name.split("\t")
     if len(name) != 5 or name[2] != "library":
         return Ok(None)
-    format = match darwin:
-        true => "macho"
-        false => "elf"
+    mut format = "elf"
+    if darwin:
+        format = "macho"
+    elif windows:
+        format = "coff"
     debug = name[3] == "debug"
     package = name[0]
     archive_path = f"lib{native_crate_name(package)}.rlib"

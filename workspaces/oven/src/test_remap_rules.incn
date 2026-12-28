@@ -1,0 +1,23 @@
+"""A compiler's remap rules name each root as the source paths handed to the compiler spell it."""
+
+from codegen import SOURCE_PREFIX, remap_arguments
+
+
+pub def test_a_verbatim_root_is_remapped_in_its_plain_spelling() -> Result[None, str]:
+    """
+    A Windows root resolved to its verbatim spelling is remapped in its plain spelling, the one source paths reach the
+    compiler by: a rule in the verbatim spelling matches nothing and leaves the local path in the library. No rule
+    keeps the verbatim spelling.
+    """
+    arguments = remap_arguments("\\\\?\\C:\\work\\project")?
+    assert f"C:\\work\\project={SOURCE_PREFIX}" in arguments, f"no plain rule for the project: {arguments}"
+    for argument in arguments:
+        assert not argument.startswith("\\\\?\\"), f"a verbatim rule was given: {argument}"
+    return Ok(None)
+
+
+pub def test_a_plain_root_is_remapped_as_it_is() -> Result[None, str]:
+    """A root without a verbatim prefix, every Unix root among them, is remapped exactly as given."""
+    arguments = remap_arguments("/work/project")?
+    assert f"/work/project={SOURCE_PREFIX}" in arguments, f"no rule for the project: {arguments}"
+    return Ok(None)

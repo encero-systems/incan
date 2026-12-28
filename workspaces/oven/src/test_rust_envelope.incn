@@ -25,7 +25,7 @@ pub def test_rust_facet_exclusions_name_the_value_and_alternative() -> Result[No
     """
     1. Refuse an rlib alias and Rust's unstable dynamic-library format with their alternatives.
     2. Name the currently unsupported standalone carrier products and an unknown type.
-    3. Admit the two library kinds and the explicit binary role that the reference defines.
+    3. Admit the library kinds, conventional library declaration and binary role; refuse other source selections.
     4. Require the selected Oven's public build command to emit the same rlib replacement.
     """
     # 1. These exclusions are distinct: a spelling alias and an unsupported compiler ABI.
@@ -40,6 +40,22 @@ pub def test_rust_facet_exclusions_name_the_value_and_alternative() -> Result[No
     assert parse_intent(PROJECT + BINARY, "loaf.toml").is_ok()
     refused("[rust.lib]\npath='elsewhere.rs'\n", ["rust", "lib", "path"], ["outside local intake"])
     refused("[rust]\nlib='elsewhere.rs'\n", ["rust", "lib"], [])
+    assert parse_intent(PROJECT + "[[rust.lib]]\npath='src/lib.rs'\n", "loaf.toml").is_ok()
+    # Array members retain their field path even when TOML's literal-key locator cannot span it.
+    for declaration, field, fragment in [
+        ("[[rust.lib]]\npath='elsewhere.rs'\n", ["rust", "lib", "path"], "src/lib.rs"),
+        ("[rust]\nlib=[]\n", ["rust", "lib"], "one"),
+        ("[[rust.lib]]\npath='src/lib.rs'\n[[rust.lib]]\npath='src/lib.rs'\n", ["rust", "lib"], "one"),
+        ("[rust]\nlib=[7]\n", ["rust", "lib"], "table"),
+        ("[rust]\nlib=[{}]\n", ["rust", "lib", "path"], "required"),
+        ("[[rust.lib]]\npath=7\n", ["rust", "lib", "path"], "string"),
+        ("[[rust.lib]]\npath='src/lib.rs'\nextra=true\n", ["rust", "lib", "extra"], "outside"),
+    ]:
+        match parse_intent(PROJECT + declaration, "loaf.toml"):
+            Ok(_) => fail(f"accepted invalid library declaration: {declaration}")
+            Err(error) =>
+                assert error.field == field, error.message()
+                assert fragment in error.detail, error.message()
 
     # 4. This verifies the actual Oven executable, not just the parser linked into this test harness.
     sample = fixture()?

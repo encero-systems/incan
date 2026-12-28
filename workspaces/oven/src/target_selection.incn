@@ -119,6 +119,22 @@ pub def output_profile(profile: str) -> str:
     return f"{target}/{profile}"
 
 
+pub def toolchain_linker(sysroot: str, triple: str) -> Result[Option[str], str]:
+    """
+    The pinned toolchain's own linker that links programs and libraries for `triple`, at the place below `sysroot`
+    the target's names give it (`TargetNames.toolchain_linker`), such as the toolchain's `rust-lld.exe` for a Windows
+    MSVC target. None for a target linked through its platform's own linker driver. A toolchain without the linker its
+    target names is refused, so no link falls back to a program found on the search path.
+    """
+    relative = TargetNames(triple=triple).toolchain_linker()
+    if relative == "":
+        return Ok(None)
+    linker = Path(sysroot).joinpath(relative)
+    if not linker.is_file():
+        return Err(f"the Rust toolchain has no linker for {triple} at {linker.0}")
+    return Ok(Some(linker.0))
+
+
 pub def targets_apple() -> bool:
     """Whether the selected target is an Apple platform, whose executables take Apple's link and signing steps."""
     return "-apple-" in selected_target()
@@ -241,6 +257,15 @@ pub def run_for_target(request: TargetRequest) -> Result[i32, str]:
     status = child.status().map_err((error) => f"cannot run the {request.triple} build: {error}")?
     return Ok(waited_status(status, request.arguments[1], f"the {request.triple} {request.arguments[1]}"))
 
+
+def invocation_name(argument: str) -> str:
+    """The invocation's program name, with the executable suffix its host requires."""
+    if OS == "windows":
+        if let Some(stem) = RustPath.new(argument).file_stem():
+            return host_program(str(stem.to_string_lossy()))
+    return argument
+
+
 pub def baked_selection(context: str, version: str, host_domain: bool) -> str:
     """
     The selection a unit is baked under: its artifact context, its package version, and the triple it compiles for when
@@ -255,11 +280,3 @@ pub def baked_selection(context: str, version: str, host_domain: bool) -> str:
     if len(target) == 2:
         return f"{selected}\t{target[1]}"
     return selected
-
-
-def invocation_name(argument: str) -> str:
-    """The invocation's program name, with the executable suffix its host requires."""
-    if OS == "windows":
-        if let Some(stem) = RustPath.new(argument).file_stem():
-            return host_program(str(stem.to_string_lossy()))
-    return argument
