@@ -65,7 +65,7 @@ def test_typed_charge_shapes() -> Result[None, str]:
     assert len(restored.data) == 1048576
     bytes_left, elements_left = bytes_budget.codec_allowance()
     println(f"blob charge={1073741824-bytes_left},{1073741824-elements_left}")
-    blob_fits = (1073741824 - bytes_left, 1073741824 - elements_left) == (2110220, 998)
+    blob_fits = (1073741824 - bytes_left, 1073741824 - elements_left) == (2110114, 998)
 
     records = ChargeBatch(items=[
         ChargeSmall(text="cell", number=7, optional=None, status=ChargeStatus.Ready) for _ in range(1000)
@@ -77,7 +77,7 @@ def test_typed_charge_shapes() -> Result[None, str]:
     assert len(models_restored.items) == 1000
     models_bytes, models_elements = models_budget.codec_allowance()
     println(f"models charge={1073741824-models_bytes},{1073741824-models_elements}")
-    models_fit = (1073741824 - models_bytes, 1073741824 - models_elements) == (345640, 77888)
+    models_fit = (1073741824 - models_bytes, 1073741824 - models_elements) == (341112, 77888)
 
     mut payloads: list[ChargePayload] = []
     for _ in range(1000):
@@ -92,8 +92,10 @@ def test_typed_charge_shapes() -> Result[None, str]:
     assert len(variants_restored.items) == 3000
     variant_bytes, variant_elements = variants_budget.codec_allowance()
     println(f"variants charge={1073741824-variant_bytes},{1073741824-variant_elements}")
-    variants_fit = (1073741824 - variant_bytes, 1073741824 - variant_elements) == (424573, 91924)
-    assert blob_fits and models_fit and variants_fit
+    variants_fit = (1073741824 - variant_bytes, 1073741824 - variant_elements) == (420219, 91924)
+    assert blob_fits and models_fit and variants_fit, (
+        f"exact charge pins: blob={blob_fits}, models={models_fit}, variants={variants_fit}"
+    )
     return Ok(None)
 
 

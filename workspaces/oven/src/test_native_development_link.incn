@@ -394,7 +394,7 @@ def verify_library_positions(project: Path, bakery: Path, binary: str) -> Result
        section, with library frames at the authored line.
     """
     write_position_probe(project)?
-    library = "source/loaves/positions_project_library/src/probe_helpers.incn:10:5"
+    library = "source/loaves/positions/src/probe_helpers.incn:10:5"
     expected = "out of range for list of length 1"
     # 1. The expected failures index a list of length 1; the failing tests index one of length 2.
     for profile in ["debug", "release"]:

@@ -334,7 +334,8 @@ pub def test_a_keystroke_decodes_no_page_an_earlier_keystroke_decoded() -> Resul
 pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     """
     After a build and a first keystroke, a save that edits one function in place builds the editor view. The next
-    keystroke, which edits another function, checks that function alone and restores the saved one and `main`.
+    keystroke, which edits another function, checks that function alone, restores the saved one and `main`, and
+    writes at most one body page.
     """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -364,6 +365,7 @@ pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     work = answer.require("work").map_err((error) => f"{error.message()}: {text}")?
     assert count(work, "body_evaluations")? == 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
     assert count(work, "body_reuses")? == 2, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
+    assert count(work, "body_page_writes")? <= 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
     return Ok(None)
 
 
