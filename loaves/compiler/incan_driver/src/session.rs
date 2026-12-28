@@ -18,7 +18,7 @@ use crate::modules::SourceModuleImports;
 pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
 use crate::typecheck::receiver_inheritance::{ReceiverDeclaration, SourceReceivers, has_extension};
 use crate::typecheck::{TypecheckedModules, typecheck_modules};
-use crate::unit::UnitDescription;
+use crate::unit::{ProgramEntryCheck, UnitDescription};
 use incan_frontend::ast::{Program, Span};
 use incan_frontend::checker_records::{GraphBodyRecords, GraphNamespaceRecord, NamespaceReceiverDemand};
 use incan_frontend::contract_metadata::{
@@ -195,7 +195,7 @@ impl CompilationAnalysis {
     pub fn receiver_selection(
         &self,
         modules: &[ParsedModule],
-        package: &str,
+        package: Option<&str>,
     ) -> Result<ReceiverSelection, CliDiagnosticFailure> {
         ReceiverSelection::collect(
             modules,
@@ -239,6 +239,16 @@ impl CompilationAnalysis {
         self.lowering_namespaces
             .iter()
             .flat_map(|header| header.lowering_inputs.iter())
+    }
+
+    /// Lend the already admitted namespace header so a demanded projection retains its source facts and receipts.
+    pub fn lowering_namespace_header(
+        &self,
+        source: &str,
+    ) -> Option<&Arc<incan_frontend::checker_records::GraphNamespaceHeader>> {
+        self.lowering_namespace_positions
+            .get(source)
+            .and_then(|index| self.lowering_namespaces.get(*index))
     }
 
     /// Return the already admitted checked declaration interface for one restored source.
@@ -377,10 +387,8 @@ impl CompilationSession {
                 .filter(|loaf| loaf.admitted_copy && !loaf.standard)
                 .map(|loaf| loaf.key.as_str()),
         );
-        loaves.bind_program_entry_library(
-            unit.library_entry_module(&unit.source)
-                .and(unit.project_library.as_deref()),
-        );
+        // A linkage key selects the artifact. Only the requesting package can supply its private entry.
+        loaves.bind_program_entry_library(unit.library_entry_module(&unit.source).map(|_| unit.package.as_str()));
         let loaves = Arc::new(loaves);
         // Prelude names are resolved through the declared owner's named namespace and declaration records.
         // Source-selected conversion and entry contracts perform their own authenticated demands.
@@ -648,6 +656,33 @@ impl CompilationSession {
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
     ) -> Result<CompilationAnalysis, crate::typecheck::TypecheckFailure> {
+        self.analyze_unit_keeping_checks_with_entry_contract(
+            modules,
+            package,
+            imports,
+            collect_semantic_snapshots,
+            ProgramEntryCheck::Selected,
+            visit,
+        )
+    }
+
+    /// Analyze with a request-local process-entry contract, retaining partial products on failure as
+    /// [`Self::analyze_unit_keeping_checks`] does. Only source-module checks omit process ABI validation; the policy
+    /// is an argument rather than session state, so a later build still validates every selected entry. A requested
+    /// program source selects its ABI even when the unit groups its declarations in a library.
+    pub fn analyze_unit_keeping_checks_with_entry_contract(
+        &self,
+        modules: &[ParsedModule],
+        package: Option<&str>,
+        imports: Arc<SourceModuleImports>,
+        collect_semantic_snapshots: bool,
+        entry_check: ProgramEntryCheck,
+        visit: &mut dyn FnMut(
+            &ParsedModule,
+            &TypeChecker,
+            Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
+        ),
+    ) -> Result<CompilationAnalysis, crate::typecheck::TypecheckFailure> {
         let output = if self.checked_metadata {
             crate::typecheck::TypecheckOutput::SourceMetadata
         } else {
@@ -662,7 +697,7 @@ impl CompilationSession {
                 .flatten();
             crate::typecheck::TypecheckOutput::Full { observed }
         };
-        let checked = self.typecheck_unit_keeping_checks(modules, package, &imports, visit, output)?;
+        let checked = self.typecheck_unit_keeping_checks(modules, package, &imports, visit, output, entry_check)?;
         Ok(self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked))
     }
 
@@ -762,7 +797,7 @@ impl CompilationSession {
                     .map(ReceiverDeclaration::Resident))
             }
         };
-        let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, &self.unit.package)?;
+        let selection = ReceiverSelection::collect(modules, &checked.source_receivers, namespace, None)?;
         let admitted = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
             self.loaves(),
             &BTreeSet::new(),
@@ -800,7 +835,7 @@ impl CompilationSession {
         modules: &[ParsedModule],
         analysis: &mut CompilationAnalysis,
     ) -> Result<(), CliDiagnosticFailure> {
-        let selection = analysis.receiver_selection(modules, &self.unit.package)?;
+        let selection = analysis.receiver_selection(modules, self.unit.source_package())?;
         let admitted = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
             self.loaves(),
             &BTreeSet::new(),
@@ -809,12 +844,7 @@ impl CompilationSession {
             &Default::default(),
         )
         .map_err(|error| selection.unavailable(modules, error.to_string()))?;
-        analysis.validate_receiver_inheritance(
-            &selection,
-            modules,
-            &admitted.modules,
-            (self.unit.kind == crate::unit::UnitKind::Library).then_some(self.unit.package.as_str()),
-        )?;
+        analysis.validate_receiver_inheritance(&selection, modules, &admitted.modules, self.unit.source_package())?;
         if !analysis.callable_inputs.is_empty() {
             crate::body_ir::check_callable_inputs(modules, analysis, self)?;
         }
@@ -836,7 +866,7 @@ impl CompilationSession {
         ),
         output: crate::typecheck::TypecheckOutput,
     ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
-        self.typecheck_unit_keeping_checks(modules, package, imports, visit, output)
+        self.typecheck_unit_keeping_checks(modules, package, imports, visit, output, ProgramEntryCheck::Selected)
             .map_err(|failed| failed.failure)
     }
 
@@ -852,11 +882,13 @@ impl CompilationSession {
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
         output: crate::typecheck::TypecheckOutput,
+        entry_check: ProgramEntryCheck,
     ) -> Result<TypecheckedModules, crate::typecheck::TypecheckFailure> {
         let checked = typecheck_modules(
             modules,
             imports,
             &self.unit,
+            entry_check,
             &self.loaves,
             self.own_standard_package,
             package,

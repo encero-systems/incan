@@ -47,6 +47,19 @@ impl UnitKind {
     }
 }
 
+/// The process-entry validation selected by one analysis request, independent of the unit's source and native kind.
+/// Source-module checks do not select a process ABI; this choice is never retained in a session or unit record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProgramEntryCheck {
+    /// Validate the program entries the unit description selects, including restored signatures.
+    #[default]
+    Selected,
+    /// Treat every source declaration as an ordinary callable, including a function named `main`.
+    SourceModule,
+    /// Validate the requested program source even when its declarations belong to a library unit.
+    Program(std::sync::Arc<PathBuf>),
+}
+
 /// One unit: its source, its package and every Loaf it reaches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitDescription {
@@ -271,6 +284,15 @@ pub struct UnitLoaf {
 }
 
 impl UnitDescription {
+    /// The declared package whose source this unit compiles. A manifest-owned program and a library check the same
+    /// source declarations under the same owner. Standalone scripts own module declarations; a unit linking its
+    /// project library still needs that library's artifact rather than claiming its declarations as source.
+    pub fn source_package(&self) -> Option<&str> {
+        (self.kind == UnitKind::Library
+            || self.kind == UnitKind::Program && !self.standalone_script && self.project_library.is_none())
+        .then_some(self.package.as_str())
+    }
+
     /// The module path of this program's entry when the project's shared library provides that module and `file` is
     /// the entry: a program unit naming a project library, without explicit program entries, whose entry file is under
     /// the source root and not excluded. Such a program compiles none of its own source; its root binds the entry's

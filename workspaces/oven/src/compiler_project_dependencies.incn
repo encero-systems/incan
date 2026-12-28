@@ -1,0 +1,187 @@
+"""Bind fresh project readers to exact checked declaration slots, carrying unchanged source evidence."""
+
+from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyValue
+from pub::internal_models.records import RecordKey, encode_record_key
+from rust::std::str import from_utf8
+from compiler_prepared_inputs import PreparedBodyInput
+from compiler_graph_records import decode_record_key
+from pub::incan_platform.store import Snapshot, Transaction, get
+from pub::incan_platform.error_text import store_result
+from compiler_body_keys import project_declaration_slot
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_projection_cache import cached_project_signature_record, holds_carried_import, project_dependency_module
+from compiler_source_projection import (
+    OwnerSelection, SourceProjection, compiled_owner_ordinal, declaration_index_key, owner_census_key,
+    scope_member, signature_key, signature_scope_key,
+)
+from compiler_source_staging import hold_selected_source, stage_source_record, stage_source_value
+from compiler_body_projection import dependency_projection_refusal
+from store_selection_records import encode_binding, read_binding
+
+
+pub model ProjectSlots:
+    """One publication's exact declaration claims and the unchanged selected slots a check can carry."""
+
+    pub values: Dict[str, list[str]] = {}
+    pub held: set[str] = set()
+    pub signatures: Dict[str, RecordKey] = {}
+    # Selected payload handles share one physical owner and cached projection for this publication.
+    pub records: Dict[str, PreparedBodyInput] = {}
+
+    pub def share_sources(self, mut source: PreparedBodyRecordSource) -> None:
+        """Share this publication's selected inputs before namespace and body readers use them. Each copy keeps the
+        same physical owner and cached logical projection; the table ends with this publication."""
+        let selected: Borrowed[Dict[str, PreparedBodyInput]] = self.records
+        for key in selected:
+            if not source.holds(key):
+                source.add_prepared(key, selected[key])
+
+
+pub def project_slots(
+    values: Borrowed[list[CompiledBodyValue]], origin: str, selected: Option[Snapshot],
+    carried: Borrowed[set[str]], project_sources: Borrowed[Dict[str, str]], checking: bool,
+) -> Result[ProjectSlots, str]:
+    """
+    Collect each slot's claims once; a check reuses a slot only when its module capture and complete binding agree.
+
+    1. Collect exact declaration claims and group unchanged candidate modules.
+    2. Authenticate each module's selected records and each complete slot binding once.
+    """
+    # 1. Each checked read contributes one declaration to its slot.
+    mut slots = ProjectSlots()
+    mut candidates: Dict[str, set[str]] = {}
+    for value in values:
+        for dependency in value.dependency_reads:
+            if dependency.package is not None:
+                continue
+            slot = encode_record_key(
+                project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity),
+            )?
+            if slot not in slots.values:
+                slots.values[slot] = []
+            if dependency.identity not in slots.values[slot]:
+                slots.values[slot].append(dependency.identity)
+            if checking:
+                module = project_dependency_module(project_sources, dependency.module)?
+                if module in carried:
+                    if module not in candidates:
+                        candidates[module] = set()
+                    candidates[module].add(slot)
+    # Canonicalize each complete claim list once; publication serializes it once when its first reader arrives.
+    slots.values = ordered_claims(slots.values)
+    # 2. Only an unchanged module and exact complete binding can supply a check.
+    if let Some(graph) = selected:
+        let eligible: Borrowed[Dict[str, set[str]]] = candidates
+        for module in eligible:
+            if not holds_carried_import(Some(graph), carried, origin, module)?:
+                continue
+            census = owner_census_key(origin, module)
+            encoded = match store_result(get(graph, encode_record_key(census)?))?:
+                Some(value) => value
+                None => return Err("a carried module lost its selected owner census")
+            input = PreparedBodyInput.open(encoded)
+            logical = input.projected(census)?
+            view = match logical.payload_view()?:
+                Some(found) => found
+                None => return Err("a carried owner census has no logical extent")
+            facets = str(from_utf8(view.0.as_bytes()).map_err((error) => str(error))?)
+            slots.records[encode_record_key(census)?] = input
+            owners = facets.split("\n")
+            mut selection = OwnerSelection()
+            for ordinal, facet in enumerate(owners):
+                if facet != "":
+                    selection.add(facet, ordinal)
+            let module_slots: Borrowed[set[str]] = eligible[module]
+            for slot in module_slots:
+                if let Some(stored) = store_result(get(graph, slot))?:
+                    if read_binding(slot, stored)?.split("\n") == slots.values[slot]:
+                        declaration = decode_record_key(slot)?
+                        held_slot = held_signature(
+                            graph, origin, module, declaration.facet, slots.values[slot],
+                            owners, selection, slots.records,
+                        )?
+                        if let Some(key) = held_slot:
+                            slots.held.add(slot)
+                            slots.signatures[slot] = key
+    return Ok(slots)
+
+
+def held_signature(
+    graph: Snapshot, origin: str, module: str, name: str, claims: Borrowed[list[str]],
+    facets: Borrowed[list[str]], selection: Borrowed[OwnerSelection],
+    mut records: BorrowedMut[Dict[str, PreparedBodyInput]],
+) -> Result[Option[RecordKey], str]:
+    """Carry a slot only when all its claims select one present signature and name binding in its unchanged census."""
+    mut chosen: Option[RecordKey] = None
+    for identity in claims:
+        facet = facets[compiled_owner_ordinal(selection, module, name, identity)?]
+        key = signature_key(origin, module, facet)
+        if let Some(prior) = chosen:
+            if encode_record_key(prior)? != encode_record_key(key)?:
+                return Ok(None)
+        chosen = Some(key)
+    if let Some(key) = chosen:
+        for required in [key, signature_scope_key(key)]:
+            encoded = encode_record_key(required)?
+            if encoded not in records:
+                match store_result(get(graph, encoded))?:
+                    Some(value) =>
+                        records[encoded] = PreparedBodyInput.open(value)
+                    None => return Ok(None)
+    return Ok(chosen)
+
+
+def ordered_claims(claims: Borrowed[Dict[str, list[str]]]) -> Dict[str, list[str]]:
+    """Canonicalize the completed claims into their new owner while borrowing the input collection."""
+    return {slot: sorted(claims[slot]) for slot in claims}
+
+
+pub def stage_project_dependency_source(
+    mut prepared: Transaction,
+    mut source: PreparedBodyRecordSource,
+    mut slots: BorrowedMut[ProjectSlots],
+    projections: Borrowed[Dict[str, SourceProjection]],
+    value: CompiledBodyValue,
+    dependency: CompiledBodyDependencyRead,
+    origin: str,
+    project_sources: Borrowed[Dict[str, str]],
+) -> Result[None, str]:
+    """Stage one exact project slot; an authenticated carried slot borrows its existing module records, while a changed
+    slot stages its current index, name binding and signature from the captured projection."""
+    slot = project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)
+    slot_key = encode_record_key(slot)?
+    if slot_key not in slots.values:
+        return Err(f"a checked declaration read has no project slot claim: {slot_key}")
+    if len(slots.values[slot_key]) == 0:
+        # The slot, its supplier's projection, name and signature were staged with its first read.
+        return Ok(None)
+    slot_value = encode_binding(slot_key, "\n".join(slots.values[slot_key]))?
+    if slot_key in slots.held:
+        for identity in slots.values[slot_key]:
+            source.project_signatures[identity] = slots.signatures[slot_key]
+    slots.values[slot_key] = []
+    stage_source_value(prepared, source, slot_key, slot_value)?
+    if slot_key in slots.held:
+        key = slots.signatures[slot_key]
+        module = project_dependency_module(project_sources, dependency.module)?
+        for required in [key, signature_scope_key(key), owner_census_key(origin, module)]:
+            encoded = encode_record_key(required)?
+            if not source.holds(encoded):
+                return Err("a carried declaration lost its authenticated source record")
+        hold_selected_source(source, encode_record_key(declaration_index_key(origin, module))?)?
+        return Ok(None)
+    projection = projections[project_dependency_module(project_sources, dependency.module)?]
+    for record in [projection.declarations, projection.census]:
+        if not source.holds(encode_record_key(record.key)?):
+            stage_source_record(prepared, source, record)?
+    signature = cached_project_signature_record(
+        projections,
+        project_sources,
+        dependency.module,
+        dependency.name,
+        dependency.identity,
+    ).map_err((error) => dependency_projection_refusal(error, value.module, value.name, value.identity, dependency))?
+    binding = signature_scope_key(signature.key)
+    if not source.holds(encode_record_key(binding)?):
+        stage_source_record(prepared, source, scope_member(projection.census, projection.bindings, binding.facet))?
+    return stage_source_record(prepared, source, signature)

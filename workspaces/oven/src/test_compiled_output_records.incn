@@ -257,7 +257,7 @@ def verify_editable_dependency_layouts(unit: UnitDescription, provider: Path) ->
         )
         assert projection_refusals(unit, "app", [consumer], {}) == []
         outputs = CompiledBodyOutputs(namespaces=[], values=[consumer], fallbacks=[])
-        projections = projection_cache(unit, "app", outputs, set(), {}, {})?
+        projections = projection_cache(unit, "app", outputs, set(), {}, {}, None, set(), set())?
         key = editable_dependency_projection_key("provider", module)
         projected = compiled_owner_source(projections[key], module, "value", identity)?
         expected = compiled_owner_source(project_source("provider", module, text)?, module, "value", identity)?

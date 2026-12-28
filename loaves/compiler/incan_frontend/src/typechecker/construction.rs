@@ -61,7 +61,7 @@ impl TypeChecker {
         self.borrow_layout_source_revision = Default::default();
     }
 
-    /// Set the defining package for declarations checked for a compiled-library artifact.
+    /// Set the declared package that owns checked source, independently of whether this request publishes a library.
     pub fn set_current_package_identity(&mut self, package_identity: Option<String>) {
         self.symbols.set_package_identity(package_identity);
     }

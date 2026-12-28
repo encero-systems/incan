@@ -25,7 +25,8 @@ use declarations::{
     OVERLOAD_KEY_SEPARATOR, declaration_identity_keys, declared_identity, namespace_declaration_name,
     namespace_declaration_span, namespace_declaration_symbol, namespace_exports, namespace_numeric_const,
 };
-use member_identities::NamespaceMemberIdentities;
+pub(crate) use member_identities::NamespaceMemberIdentities;
+use publication::NamespacePublicationSource;
 pub use wire::executable_frames;
 pub use wire::package_rows::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use wire::package_tables::{AdoptedTables, PackagePathNames, PackagePathResolver, join_read, read_identity_text};
@@ -34,6 +35,7 @@ pub use wire::{
     executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,
 };
+
 pub(crate) use wire::{
     Project as CheckedCellProjection, callable_fields as callable_projection, contract_projection, install_projection,
     source_span_field_ids,
@@ -58,6 +60,8 @@ pub struct CheckedNamespaceInterface {
     schema: u32,
     /// Library publication facts share this namespace and its complete input identity.
     publication: Option<NamespacePublication>,
+    /// Existing checked exports and declaration facts retained for a later library projection.
+    publication_inputs: Option<NamespacePublicationSource>,
     module_name: String,
     module_path: Vec<String>,
     api: crate::api_metadata::CheckedApiMetadata,
@@ -105,7 +109,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 26;
+    pub const SCHEMA: u32 = 27;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -135,10 +139,9 @@ impl CheckedNamespaceInterface {
         if !declarations::supports_namespace(program, publication.is_some()) {
             return Ok(None);
         }
-        let mut api = crate::api_metadata::collect_checked_namespace_api(program, checker, module_path.to_vec());
-        api.declarations.retain(
-            |declaration| !matches!(declaration, crate::api_metadata::ApiDeclaration::Alias(alias) if !alias.is_public),
-        );
+        let (mut api, exports, entry) =
+            crate::api_metadata::collect_checked_namespace_api(program, checker, module_path.to_vec());
+        let private_aliases = publication::take_private_aliases(&mut api);
         let imports_project_namespace = program
             .declarations
             .iter()
@@ -201,8 +204,9 @@ impl CheckedNamespaceInterface {
             .map(|(name, definition)| (name.clone(), definition.subjects.clone()))
             .collect();
         registry_subjects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        let retained = Self {
+        let mut retained = Self {
             schema: Self::SCHEMA,
+            publication_inputs: None,
             publication: publication.map(|value| NamespacePublication {
                 value,
                 encoded: Vec::new(),
@@ -231,7 +235,11 @@ impl CheckedNamespaceInterface {
                 return Ok(None);
             }
         }
-        Ok(projected.is_empty().then_some(retained))
+        if !projected.is_empty() {
+            return Ok(None);
+        }
+        retained.retain_publication_inputs(entry, checker, exports, private_aliases);
+        Ok(Some(retained))
     }
 
     /// Share checked lexical bindings and add only missing native nominal names, preserving lexical precedence.

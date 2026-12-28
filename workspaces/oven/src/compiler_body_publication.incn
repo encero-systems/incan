@@ -31,7 +31,6 @@ from pub::internal_models.records import (
 from pub::internal_models.source_value_records import source_value
 from compiler_owner_retirement import retire_missing_functions, retire_missing_methods
 from compiler_owner_records import read_body_frame
-from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from graph_read_demands import note_graph_witness_demand
@@ -72,7 +71,7 @@ from compiler_body_projection import (
     namespace_dependency_reads,
     source_projection,
 )
-from compiler_body_keys import body_key, namespace_header_key, namespace_key, project_declaration_slot
+from compiler_body_keys import body_key, namespace_header_key, namespace_key
 from compiler_rust_witnesses import checked_rust_slots, read_rust_witnesses
 from compiler_signature_documentation import SignatureDocSelection, stage_checked_documentation
 from compiler_plan_values import LOWERING_PROFILE
@@ -97,15 +96,13 @@ from compiler_source_projection import (
     owner_source_key,
     signature_record,
     scope_key,
-    scope_member,
-    signature_scope_key,
 )
 from compiler_source_staging import (
     ProjectDeclarationSpanStaging, hold_selected_source, stage_editable_dependency, stage_source_record,
     stage_source_value,
 )
+from compiler_project_dependencies import ProjectSlots, project_slots, stage_project_dependency_source
 from compiler_projection_cache import (
-    cached_project_signature_record,
     project_dependency_module,
     projection_cache,
 )
@@ -210,6 +207,8 @@ pub model CompiledBodyInputs:
     pub admission_report: Option[Path] = None
     pub cutoff: EditCutoff = EditCutoff()
     pub compiler: str = ""
+    # A check has no executable locator consumers and may carry exact unchanged declaration slots.
+    pub checking: bool = false
     pub captured_sources: Dict[str, SourceProjection] = {}
     pub plan_admissions: Option[PlanModuleAdmissions] = None
     pub completed_plan_events: Option[CompletedPlanEvents] = None
@@ -433,7 +432,8 @@ def prepare_publication_sources(
     sources_from = len(transaction.writes)
     mut staged = stage_compiled_body_sources(
         transaction, unit, origin, authenticated.outputs, authenticated.methods, authenticated.project_sources,
-        inputs.compiler, take(inputs.captured_sources), selected, authenticated.scopes, inputs.cutoff.carried.clone(),
+        inputs.compiler, take(inputs.captured_sources), selected, authenticated.scopes, inputs.cutoff.carried,
+        inputs.checking,
     )?
     if unit.graph_rust_selection != "":
         observed = read_rust_witnesses(inputs.ranked_rust_witnesses + authenticated.rust_witnesses, origin)?
@@ -735,7 +735,8 @@ def stage_compiled_body_sources(
     mut captured_sources: Dict[str, SourceProjection],
     selected: Option[Snapshot],
     items: Borrowed[ExecutableScopeInputs],
-    carried: set[str] = set(),
+    carried: Borrowed[set[str]],
+    checking: bool = false,
 ) -> Result[StagedCompiledBodySources, str]:
     """
     Stage the source, dependency and declaration records that authenticate compiler output rows, and the
@@ -766,8 +767,10 @@ def stage_compiled_body_sources(
     for groups in methods.groups.values():
         for group in groups:
             lookup_modules.add(project_dependency_module(project_sources, group.module)?)
+    mut slots = project_slots(outputs.values, origin, selected, carried, project_sources, checking)?
+    slots.share_sources(source)
     mut projections = projection_cache(
-        unit, origin, outputs, lookup_modules, project_sources, captured_sources, selected, carried,
+        unit, origin, outputs, lookup_modules, project_sources, captured_sources, selected, carried, slots.held,
     )?
     record_work(Operation.EngineGraphStaging, "compiled-source-projection-cache", projecting)
     staging_projections = begin_work()
@@ -780,7 +783,7 @@ def stage_compiled_body_sources(
     declarations_from = len(prepared.writes)
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     declaration_spans = stage_compiled_dependency_sources(
-        prepared, source, projections, outputs, editable_packages, origin, project_sources, items, unit,
+        prepared, source, projections, outputs, editable_packages, origin, project_sources, items, unit, slots,
     )?
     for value in outputs.values:
         declaration_root = admitted_root(value, CheckedFamily.Declaration)?
@@ -878,6 +881,7 @@ def stage_compiled_dependency_sources(
     project_sources: Borrowed[Dict[str, str]],
     items: Borrowed[ExecutableScopeInputs],
     unit: UnitDescription,
+    mut slots: BorrowedMut[ProjectSlots],
 ) -> Result[ProjectDeclarationSpans, str]:
     """
     Stage the exact editable-package or same-project declaration records each compiled owner reports reading, and the
@@ -886,7 +890,6 @@ def stage_compiled_dependency_sources(
     Overloads of one spelling are distinct checked declarations behind one project slot, so the slot binds every
     declaration this publication's readers claim through it, and a signature edit to any of them changes the binding.
     """
-    mut slots = project_slot_claims(outputs.values, origin)?
     mut spans = ProjectDeclarationSpanStaging()
     for value in outputs.values:
         for dependency in value.dependency_reads:
@@ -923,58 +926,6 @@ def stage_compiled_dependency_sources(
         prepared, source, projections, project_sources, outputs.namespaces, items, origin, unit,
     )?
     return Ok(spans.spans)
-
-
-def project_slot_claims(values: list[CompiledBodyValue], origin: str) -> Result[Dict[str, list[str]], str]:
-    """Every same-project declaration slot the compiled owners read through, with the checked identities claiming it."""
-    mut claims: Dict[str, list[str]] = {}
-    for value in values:
-        for dependency in value.dependency_reads:
-            if dependency.package is None:
-                slot_key = encode_record_key(project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity))?
-                if slot_key not in claims:
-                    claims[slot_key] = []
-                if dependency.identity not in claims[slot_key]:
-                    claims[slot_key].append(dependency.identity)
-    return Ok(claims)
-
-
-def stage_project_dependency_source(
-    mut prepared: Transaction,
-    mut source: PreparedBodyRecordSource,
-    mut slots: Dict[str, list[str]],
-    projections: Borrowed[Dict[str, SourceProjection]],
-    value: CompiledBodyValue,
-    dependency: CompiledBodyDependencyRead,
-    origin: str,
-    project_sources: Borrowed[Dict[str, str]],
-) -> Result[None, str]:
-    """Stage one same-project declaration slot, module index and exact checked signature."""
-    slot = project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)
-    slot_key = encode_record_key(slot)?
-    if slot_key not in slots:
-        return Err(f"a checked declaration read has no project slot claim: {slot_key}")
-    if len(slots[slot_key]) == 0:
-        # The slot, its supplier's projection, name and signature were staged with its first read.
-        return Ok(None)
-    slot_value = encode_binding(slot_key, "\n".join(sorted(slots[slot_key])))?
-    slots[slot_key] = []
-    stage_source_value(prepared, source, slot_key, slot_value)?
-    projection = projections[project_dependency_module(project_sources, dependency.module)?]
-    for record in [projection.declarations, projection.census]:
-        if not source.holds(encode_record_key(record.key)?):
-            stage_source_record(prepared, source, record)?
-    signature = cached_project_signature_record(
-        projections,
-        project_sources,
-        dependency.module,
-        dependency.name,
-        dependency.identity,
-    ).map_err((error) => dependency_projection_refusal(error, value.module, value.name, value.identity, dependency))?
-    binding = signature_scope_key(signature.key)
-    if not source.holds(encode_record_key(binding)?):
-        stage_source_record(prepared, source, scope_member(projection.census, projection.bindings, binding.facet))?
-    return stage_source_record(prepared, source, signature)
 
 
 def lowering_witnesses(

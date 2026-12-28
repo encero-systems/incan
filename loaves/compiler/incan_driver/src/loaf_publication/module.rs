@@ -20,14 +20,9 @@ type ModuleRows = (
 );
 
 impl PublicationFacts {
-    /// Gather declaration-owned values once, before the checker releases its transient expression facts.
-    pub(super) fn capture_module(
-        &mut self,
-        module: &ParsedModule,
-        checker: &TypeChecker,
-        entry: bool,
-    ) -> ModulePublication {
-        let exports = collect_checked_public_exports_with_origin_pool(&module.ast, checker, &mut self.type_origins);
+    /// Name the selected module's registry and migration projections by the same entry/inspection contract for
+    /// fresh checking and a library contribution demanded from retained namespace facts.
+    pub fn namespace_publication_paths(&self, module: &ParsedModule, entry: bool) -> (Vec<String>, Vec<String>) {
         let published_path = if entry {
             Vec::new()
         } else {
@@ -43,6 +38,18 @@ impl PublicationFacts {
                 .map(|stem| vec![stem.to_owned()])
                 .unwrap_or_else(|| module.path_segments.clone()),
         };
+        (registry_path, published_path)
+    }
+
+    /// Gather declaration-owned values once, before the checker releases its transient expression facts.
+    pub(super) fn capture_module(
+        &mut self,
+        module: &ParsedModule,
+        checker: &TypeChecker,
+        entry: bool,
+    ) -> ModulePublication {
+        let exports = collect_checked_public_exports_with_origin_pool(&module.ast, checker, &mut self.type_origins);
+        let (registry_path, published_path) = self.namespace_publication_paths(module, entry);
         let mut native_queries = checker.observed_rust_metadata_queries();
         let mut public_native = BTreeSet::new();
         for declaration in &module.ast.declarations {

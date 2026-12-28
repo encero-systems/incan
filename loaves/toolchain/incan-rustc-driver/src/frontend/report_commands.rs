@@ -6,13 +6,14 @@
 /// checked. A library check publishes its checking output when checking ends.
 ///
 /// With `entry`, a module of the unit, the check reports and fails only on diagnostics in the modules that entry
-/// reaches, and refuses an entry its library lists no program entry for, as the build of that program does. Every
-/// module is still checked. With `document`, the report carries the editor document of the unit's root module.
+/// reaches. A declared program selection requires main, while a module selection does not. Every module is still
+/// checked. A declared program that selected test dependencies still checks authored program source, not generated test
+/// case entries. With `document`, the report carries the editor document of the unit's root module.
 pub(crate) fn check_through_build(
     mut unit: UnitDescription,
     dependencies: Dependencies,
     resident: bool,
-    entry: Option<PathBuf>,
+    entry: Option<check_observation::CheckSelection>,
     document: bool,
     document_module: Option<PathBuf>,
 ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
@@ -21,6 +22,10 @@ pub(crate) fn check_through_build(
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
     if dependencies.library {
         unit.kind = UnitKind::Library;
+    }
+    // A script declaration selects program semantics even when its filename selected the test dependency environment.
+    if unit.kind == UnitKind::Test && matches!(&entry, Some(check_observation::CheckSelection::Program(_))) {
+        unit.kind = UnitKind::Program;
     }
     let rust = dependencies.rust_facts();
     let checked = check_compilation_source(
@@ -43,13 +48,11 @@ pub(crate) fn check_through_build(
     let bodies = std::mem::take(&mut observation.bodies);
     let report = match checked.result {
         Ok(None) => {
-            if observation.missing_entry {
-                let mut refused = CheckOutput::refused(MissingProgramEntry.to_string(), 1, Vec::new());
-                refused.reproducible = true;
-                return Ok((refused, bodies));
-            }
             let mut warnings = std::mem::take(&mut observation.warnings);
             observation.retain_reported(&mut warnings);
+            if observation.missing_entry {
+                return missing_program_entry_check(&mut observation, bodies, warnings);
+            }
             DiagnosticReport::passed(&warnings, bodies)
         }
         Ok(Some(_)) => return Err("a check prepared an executable program".into()),
@@ -57,6 +60,9 @@ pub(crate) fn check_through_build(
             observation.retain_reported(&mut failure.diagnostics);
             observation.retain_reported(&mut failure.warnings);
             if failure.diagnostics.is_empty() {
+                if observation.missing_entry {
+                    return missing_program_entry_check(&mut observation, bodies, failure.warnings);
+                }
                 DiagnosticReport::passed(&failure.warnings, bodies)
             } else {
                 DiagnosticReport::refused(*failure, bodies)
@@ -66,6 +72,33 @@ pub(crate) fn check_through_build(
     };
     let report = report.with_editor_document(observation.editor_document.take());
     let output = report.presentation(Vec::new())?;
+    Ok((output, report.into_bodies()))
+}
+
+/// Report a missing declared entry through the ordinary diagnostic envelope, preserving the build's human wording.
+/// The absent function has no source span; the selected module owns the diagnostic at its start.
+fn missing_program_entry_check(
+    observation: &mut check_observation::CheckObservation,
+    bodies: incan_driver::check::CheckedBodies,
+    warnings: Vec<incan_driver::diagnostics::CliDiagnostic>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    use incan_driver::check::DiagnosticReport;
+    use incan_frontend::diagnostics::{CompileError, DiagnosticPhase};
+
+    let message = MissingProgramEntry.to_string();
+    let mut failure = CliDiagnosticFailure::single(
+        observation
+            .selected_path()
+            .ok_or("missing entry refusal has no selected source")?
+            .to_string_lossy(),
+        "",
+        CompileError::new(message.clone(), Default::default()),
+        DiagnosticPhase::Typecheck,
+    );
+    failure.warnings = warnings;
+    let report = DiagnosticReport::refused(failure, bodies).with_editor_document(observation.editor_document.take());
+    let mut output = report.presentation(Vec::new())?;
+    output.human_message = Some(message);
     Ok((output, report.into_bodies()))
 }
 

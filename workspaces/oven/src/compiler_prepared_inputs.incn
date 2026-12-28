@@ -75,8 +75,9 @@ pub class PreparedBodyInput:
         )
         return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
 
-    def projected(self, key: Borrowed[RecordKey]) -> Result[StagedValue, str]:
-        """Project a source row once; opaque values share their physical owner and digest directly."""
+    pub def projected(self, key: Borrowed[RecordKey]) -> Result[StagedValue, str]:
+        """Project this input under its exact owning key once. The returned shared handle keeps the logical payload
+        alive across census selection and receipt reads; opaque values share their physical owner and digest."""
         if key.identity_profile != SOURCE_PROFILE:
             return Ok(self.physical.clone())
         mut held = self.logical.as_ref().borrow_mut()

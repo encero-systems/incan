@@ -2,7 +2,7 @@
 
 use crate::encoded_descriptions::encoded_descriptions;
 use crate::namespace_schema::{
-    NAMESPACE_INTERFACE_DESCRIPTION, namespace_descriptions_for_signature, publication_descriptions,
+    NAMESPACE_INTERFACE_DESCRIPTION, PUBLICATION_INPUTS, namespace_descriptions_for_signature, publication_descriptions,
 };
 
 /// The package path field of a namespace frame root and the selectors of its two shapes.
@@ -43,7 +43,12 @@ fn the_library_publication_dictionary_does_not_describe_the_package_path_table()
 fn only_the_stored_namespace_frame_describes_the_package_path_table() -> Result<(), String> {
     let stored = namespace_descriptions_for_signature(false, false, false, false, false, true);
     let published = namespace_descriptions_for_signature(false, false, false, false, false, false);
-    assert_eq!(stored.len(), published.len() + 2);
+    assert!(
+        stored.len() > published.len() + 2,
+        "stored namespaces also describe retained source facts"
+    );
+    assert!(describes(&stored, PUBLICATION_INPUTS)?);
+    assert!(!describes(&published, PUBLICATION_INPUTS)?);
     let before_type_ref = published.len() - 1;
     for slot in (0..before_type_ref).filter(|slot| *slot != NAMESPACE_INTERFACE_DESCRIPTION) {
         assert_eq!(stored[slot], published[slot], "slot {slot} moved");

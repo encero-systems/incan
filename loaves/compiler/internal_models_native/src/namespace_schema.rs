@@ -10,6 +10,8 @@ use internal_models_bindings::Description;
 pub const NAMESPACE_SCHEMA: &[u8] = b"\xdf\x0a\xd6\xe4\x38\x80";
 pub const NAMESPACE_MODULE_NAME: &[u8] = b"\x2c\x96\x84\xb9\x61\xb6";
 pub const NAMESPACE_MODULE_PATH: &[u8] = b"\x81\x51\x94\x99\x5b\xb8";
+/// Typed declaration inputs retained only by source namespace records.
+pub(crate) const PUBLICATION_INPUTS: &[u8] = b"\x30\x95\x0c\x63\xc8\xa0";
 /// The stable data model shared by editable and published checked declarations.
 pub(crate) const API_DECLARATION_STORAGE: &str = "enum@9708428a03cc";
 /// The additional variant in the checked namespace's callable signature dictionary.
@@ -24,6 +26,8 @@ const CANONICAL_SPAN_START: &[u8] = b"\xa2\xf1\xbb\x14\xfa\xae";
 
 #[path = "namespace_schema/publication.rs"]
 mod publication;
+#[path = "namespace_schema/publication_inputs.rs"]
+mod publication_inputs;
 
 include!("namespace_schema/shapes_access_mode_to_primitive_type.rs");
 include!("namespace_schema/shapes_incan_type_to_type_ref.rs");
@@ -101,6 +105,11 @@ pub(crate) fn signature_reflection_type_descriptions() -> Vec<Description> {
 /// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
     namespace_descriptions_for_signature(true, true, true, true, true, false)
+}
+
+/// Describe stored source namespaces, including retained publication inputs and scoped package paths.
+pub fn namespace_storage_descriptions() -> Vec<Description> {
+    namespace_descriptions_for_signature(true, true, true, true, true, true)
 }
 
 /// Select extended descriptions only for namespaces that publish their additional facts.
@@ -210,6 +219,8 @@ pub(crate) fn namespace_descriptions_for_signature(
     if publication {
         descriptions.push(shape_package_declaration_path());
         descriptions.push(shape_package_path_step());
+        descriptions.extend(publication::descriptions());
+        descriptions.extend(publication_inputs::descriptions());
     }
     descriptions.push(shape_type_ref(rich));
     descriptions
@@ -302,7 +313,7 @@ pub fn namespace_root() -> Vec<u8> {
 /// Exclude presentation facts and the library publication capsule from an imported declaration's identity.
 /// Publication consumes its capsule under the exact namespace receipt; importers consume the ordinary API projection.
 pub fn namespace_field_is_canonical(identity: &[u8]) -> bool {
-    const NON_CANONICAL: [&[u8]; 7] = [
+    const NON_CANONICAL: [&[u8]; 8] = [
         b"\x6e\x50\xd9\x8d\x24\x31",
         b"\xf7\xea\x2f\x6a\xdd\xd6",
         b"\xa2\xf1\xbb\x14\xfa\xae",
@@ -311,6 +322,7 @@ pub fn namespace_field_is_canonical(identity: &[u8]) -> bool {
         b"\xb9\x20\xe3\x7e\x0f\xfb",
         // Publication consumes the capsule, while imported interfaces read the ordinary declaration projection.
         b"\x3f\x66\x20\x04\xcb\x46",
+        PUBLICATION_INPUTS,
     ];
     !NON_CANONICAL.contains(&identity)
 }

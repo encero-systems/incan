@@ -81,7 +81,7 @@ pub def add_fresh_lowering_witnesses(
         for dependency in value.dependency_reads:
             signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             signatures.extend(dependency_provider_keys(provider_shapes, origin, dependency)?)
-            match dependency_signature_key(projections, project_sources, dependency)?:
+            match dependency_signature_key(projections, project_sources, dependency, {})?:
                 Some(key) =>
                     signatures.append(key)
                     signatures.append(signature_scope_key(key))

@@ -71,6 +71,7 @@ macro_rules! tuple_model {
 }
 
 include!("projection.rs");
+include!("projection_support.rs");
 
 impl Project for incan_semantics_core::SemanticRegistrySubjectKind {
     /// Keep a stable discriminator for each checked subject kind.

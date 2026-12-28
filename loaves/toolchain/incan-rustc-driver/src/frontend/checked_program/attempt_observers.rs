@@ -37,7 +37,8 @@ impl From<String> for FailedAnalysis {
 }
 
 impl AttemptObservers {
-    /// Analyze the unit, letting every observer see each checked module and its dependency interface.
+    /// Analyze the unit under its request's entry contract, letting every observer see each checked module and its
+    /// dependency interface. Source-module selection changes only process ABI validation, never source products.
     fn analyze(
         &mut self,
         sources: AttemptSources<'_>,
@@ -58,13 +59,17 @@ impl AttemptObservers {
                 .collect::<BTreeMap<_, _>>()
         });
         let contextual_rank = graph_body_records.has_contextual_rank();
+        let entry_check = observation.map_or(Ok(incan_driver::unit::ProgramEntryCheck::Selected), |observation| {
+            observation.borrow().program_entry_check()
+        })?;
         let analysis = {
             let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::analyze_modules", modules = sources.modules.len()).entered();
-            let analysis = session.analyze_unit_keeping_checks(
+            let analysis = session.analyze_unit_keeping_checks_with_entry_contract(
                 sources.modules,
                 library.then_some(package_identity),
                 std::sync::Arc::clone(sources.imports),
                 collect_codegraph,
+                entry_check,
                 &mut |module, checker, provider| {
                     let checked_bodies = checker.check_work().body_local_checks;
                     self.body_evaluations = self.body_evaluations.saturating_add(checked_bodies);
@@ -116,7 +121,7 @@ impl AttemptObservers {
                             checker,
                             provider,
                             &dependencies,
-                            package_identity,
+                            sources.unit.source_package(),
                             publication,
                         );
                     }
@@ -140,10 +145,26 @@ impl AttemptObservers {
                 }
             }
         };
+        self.admit_restored_publications(&sources, &analysis, session)?;
+        if let Some(indexes) = &namespace_indexes {
+            self.graph_body_output
+                .include_restored_imports(sources.path, indexes, |index| sources.project_dependencies(index))?;
+        }
+        Ok(analysis)
+    }
+
+    /// Admit already checked contributions or derive only missing ones from restored namespace facts.
+    fn admit_restored_publications(
+        &mut self,
+        sources: &AttemptSources<'_>,
+        analysis: &CompilationAnalysis,
+        session: &CompilationSession,
+    ) -> Result<(), String> {
+        let package_identity = sources.unit.package.as_str();
         if let Some(publication) = self.publication.as_mut() {
             let mut reader = incan_frontend::typechecker::TypeChecker::new();
             reader.set_loaves(std::sync::Arc::clone(session.loaves()));
-            for module in sources.modules {
+            for (index, module) in sources.modules.iter().enumerate() {
                 let Some(source) =
                     crate::frontend::source_keys::source_key(&sources.unit.project_root, &module.file_path)
                 else {
@@ -152,7 +173,27 @@ impl AttemptObservers {
                 let Some(interface) = analysis.lowering_namespace_interface(&source) else {
                     continue;
                 };
-                let contribution = interface.publication(session.loaves())?.ok_or_else(|| format!(
+                let contribution = match interface.publication(session.loaves())? {
+                    Some(contribution) => Some(contribution),
+                    None => {
+                        let (registry_path, published_path) =
+                            publication.namespace_publication_paths(module, module.file_path == *sources.path);
+                        match interface.derive_publication(
+                            session.loaves(), &module.ast, package_identity, registry_path, &published_path,
+                        )? {
+                            Some(derived) => {
+                                let contribution = derived.publication();
+                                let header = analysis.lowering_namespace_header(&source)
+                                    .ok_or("derived namespace has no admitted source header")?;
+                                self.graph_body_output.capture_restored_publication(
+                                    header, derived, &sources.project_dependencies(index), package_identity,
+                                );
+                                contribution
+                            }
+                            None => None,
+                        }
+                    }
+                }.ok_or_else(|| format!(
                     "library namespace `{source}` has no publication contribution; rebuild it with the current compiler"
                 ))?;
                 if contribution.package != package_identity || contribution.module_path != module.path_segments {
@@ -170,11 +211,7 @@ impl AttemptObservers {
                 publication.admit_module(&contribution, &reader);
             }
         }
-        if let Some(indexes) = &namespace_indexes {
-            self.graph_body_output
-                .include_restored_imports(sources.path, indexes, |index| sources.project_dependencies(index))?;
-        }
-        Ok(analysis)
+        Ok(())
     }
 
     /// Gather a library's checked manifest while its source facts are still available.

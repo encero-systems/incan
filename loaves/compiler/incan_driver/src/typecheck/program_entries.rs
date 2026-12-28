@@ -11,14 +11,18 @@ use incan_frontend::typechecker::TypeCheckInfo;
 use incan_lang::lang::conventions::ENTRYPOINT_NAME;
 
 use super::NamespaceAdmission;
-use crate::unit::{UnitDescription, UnitKind};
+use crate::unit::{ProgramEntryCheck, UnitDescription, UnitKind};
 use incan_frontend::checker_records::{NamespaceReceiverDemand, NamespaceReceiverRow};
 
-/// Borrow the same source paths that seed collection. Imported functions named `main`, library declarations and
-/// tests keep ordinary callable signatures; selection performs no filesystem lookup or path copy.
-pub(super) fn selected_sources(unit: &UnitDescription) -> HashSet<&Path> {
-    if unit.kind != UnitKind::Program {
-        return HashSet::new();
+/// Borrow a request's resolved program source, or the same source paths that seed unit collection. Imported functions
+/// named `main`, library declarations and tests keep ordinary callable signatures. A source-module request selects
+/// no process entry. Selection performs no filesystem lookup or path copy.
+pub(super) fn selected_sources<'a>(unit: &'a UnitDescription, entry_check: &'a ProgramEntryCheck) -> HashSet<&'a Path> {
+    match entry_check {
+        ProgramEntryCheck::SourceModule => return HashSet::new(),
+        ProgramEntryCheck::Program(source) => return HashSet::from([source.as_path()]),
+        ProgramEntryCheck::Selected if unit.kind != UnitKind::Program => return HashSet::new(),
+        ProgramEntryCheck::Selected => {}
     }
     let sources = if unit.program_entries.is_empty() {
         std::slice::from_ref(&unit.source)
@@ -103,6 +107,7 @@ pub(super) fn linked_signature_errors(
 pub(super) fn retained_signature_errors(
     module: &ParsedModule,
     admitted: &NamespaceAdmission,
+    package: Option<&str>,
 ) -> Result<Vec<CompileError>, String> {
     let mut errors = Vec::new();
     for declaration in &module.ast.declarations {
@@ -136,6 +141,7 @@ pub(super) fn retained_signature_errors(
                 let row = planning
                     .read_receiver_declaration(NamespaceReceiverDemand::ProgramEntry {
                         module_path: &module.path_segments,
+                        package,
                         declaration: declaration.span,
                     })
                     .map_err(|error| error.to_string())?

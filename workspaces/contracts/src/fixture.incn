@@ -374,6 +374,11 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
         collect_fixture(fixture, "src", files)?
     else:
         collect(fixture.entry, "src/main.incn", files, fixture.input)?
+    if fixture.family == "check":
+        # A check-only source is a module; the empty library admits the project without declaring a program.
+        manifest = PROJECT_ONLY_MANIFEST.replace("{name}", fixture.name)
+        if "src/lib.incn" not in files:
+            files["src/lib.incn"] = b'"""The check fixture has no declared program."""\n'
     files[LOAF_MANIFEST] = manifest.encode("utf-8")
     return Ok(files)
 

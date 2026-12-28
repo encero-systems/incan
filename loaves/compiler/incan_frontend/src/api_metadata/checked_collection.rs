@@ -16,7 +16,7 @@ pub fn collect_checked_api_metadata(
     checker: &TypeChecker,
     module_path: Vec<String>,
 ) -> CheckedApiMetadata {
-    collect_api(program, checker, module_path, ParameterDefaults::Public)
+    collect_api(program, checker, module_path, ParameterDefaults::Public).0
 }
 
 /// Collect a source module's callable contracts for other modules of the same unit.
@@ -24,7 +24,7 @@ pub(crate) fn collect_checked_namespace_api(
     program: &Program,
     checker: &TypeChecker,
     module_path: Vec<String>,
-) -> CheckedApiMetadata {
+) -> (CheckedApiMetadata, Vec<CheckedNamedExport>, Option<Span>) {
     collect_api(program, checker, module_path, ParameterDefaults::SourceNamespace)
 }
 
@@ -34,7 +34,7 @@ fn collect_api(
     checker: &TypeChecker,
     module_path: Vec<String>,
     defaults: ParameterDefaults,
-) -> CheckedApiMetadata {
+) -> (CheckedApiMetadata, Vec<CheckedNamedExport>, Option<Span>) {
     let checked_exports = collect_checked_public_exports(program, checker);
     let checked_by_name: HashMap<String, CheckedNamedExport> = checked_exports
         .iter()
@@ -43,7 +43,14 @@ fn collect_api(
         .collect();
 
     let mut declarations = Vec::new();
+    let mut entry = None;
     for decl in &program.declarations {
+        if matches!(defaults, ParameterDefaults::SourceNamespace)
+            && let Declaration::Function(function) = &decl.node
+            && function.name == incan_lang::lang::conventions::ENTRYPOINT_NAME
+        {
+            entry = Some(decl.span);
+        }
         if let Some(nominal) = checked_nominal_api_declaration(decl, &checked_by_name, checker, &module_path, defaults)
         {
             declarations.push(nominal);
@@ -113,7 +120,7 @@ fn collect_api(
 
     attach_checked_alias_projections(&mut declarations, &checked_by_name, checker, &module_path, defaults);
 
-    crate::library_manifest::with_checked_type_origins(
+    let api = crate::library_manifest::with_checked_type_origins(
         CheckedApiMetadata {
             schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
             derivable_traits: TypeChecker::derivable_traits_from_program(program),
@@ -121,7 +128,8 @@ fn collect_api(
             declarations,
         },
         &checker.checked_nominal_type_origins(),
-    )
+    );
+    (api, checked_exports, entry)
 }
 
 /// The program entry of one checked module of the library `package`: its module-level `main`, with or without `pub`,

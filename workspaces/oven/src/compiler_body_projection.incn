@@ -374,10 +374,13 @@ pub def dependency_signature_key(
     projections: Borrowed[Dict[str, SourceProjection]],
     project_sources: Borrowed[Dict[str, str]],
     dependency: CompiledBodyDependencyRead,
+    carried: Borrowed[Dict[str, RecordKey]],
 ) -> Result[Option[RecordKey], str]:
     """Expose each editable callee's signature as a direct checker and lowering invalidation dependency."""
     if dependency.package is not None:
         return Ok(None)
+    if dependency.identity in carried:
+        return Ok(Some(carried[dependency.identity]))
     key = cached_project_signature_key(
         projections, project_sources, dependency.module, dependency.name, dependency.identity,
     )?

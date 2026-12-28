@@ -552,13 +552,14 @@ impl super::CheckedNamespaceInterface {
 
     /// The value a stored record keeps, with the libraries its package path table names: each package identity names a
     /// row of the table, which `path` fills, in place of its span. The table is written even when empty, since a stored
-    /// frame describes it.
+    /// frame describes it. Declarations of `own_package` keep their source spans and never demand dependency paths.
     pub fn stored_wire_value(
         &self,
         path: impl Fn(&CanonicalSymbolId) -> Result<PackageDeclarationPath, PackagePathRefusal>,
+        own_package: Option<&str>,
     ) -> Result<(NamespaceCell, BTreeSet<String>), CheckedNamespaceError> {
         self.validate().map_err(CheckedNamespaceError::Invalid)?;
-        let (mut root, paths) = package_rows::project_with_package_paths(|| self.project(), path)?;
+        let (mut root, paths) = package_rows::project_with_package_paths(|| self.project(), path, own_package)?;
         let libraries = paths
             .iter()
             .filter_map(|path| Some(path.package()?.0.to_owned()))

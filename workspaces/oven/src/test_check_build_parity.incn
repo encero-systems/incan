@@ -55,8 +55,10 @@ pub def test_a_check_of_an_entry_without_main_is_refused_as_its_build_is() -> Re
     store = root.joinpath("bakery")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     result = check_and_run(binary, project, store, "build", "src/values.incn")
+    reports = check_entry_reports(binary, project, store)
     stopped = stop_example_engine(binary, store)
     checked, built = result?
+    reports?
     stopped?
     assert built.code == 1 and built.lines == ["selected program has no main entrypoint"], "\n".join(built.lines)
     assert checked.code == built.code, f"the check exited {checked.code}, its build {built.code}"
@@ -90,6 +92,30 @@ pub def test_a_check_of_a_test_file_checks_its_test_entries_as_its_test_run_does
     assert run.code == 1 and run.lines == [refusal], "\n".join(run.lines)
     assert checked.code == run.code, f"the check exited {checked.code}, its test run {run.code}"
     assert checked.lines == run.lines, "\n".join(checked.lines)
+    return Ok(None)
+
+
+def check_entry_reports(binary: str, project: Path, store: Path) -> Result[None, str]:
+    """Keep the declared refusal machine-readable, and accept an undeclared main.incn without a main function."""
+    mut command = Command.new(binary)
+    command.args(["check", "src/values.incn", "--format", "json"]).current_dir(project.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    output = command.output().map_err((error) => str(error))?
+    report = from_utf8(output.stdout).map_err((error) => str(error))?
+    assert output.status.code() == Some(1i32), report
+    assert '"ok": false' in report and '"message": "selected program has no main entrypoint"' in report, report
+    assert len(output.stderr) == 0
+    # The same path is a module when the project does not declare it as a script.
+    write(project.joinpath("loaf.toml"), '[project]\nname = "parity"\nversion = "0.1.0"\n')?
+    write(project.joinpath("src/lib.incn"), '"""The project library."""\n')?
+    write(project.joinpath("src/main.incn"), "pub def value() -> int:\n    return 1\n")?
+    mut source = Command.new(binary)
+    source.args(["check", "src/main.incn", "--format", "json"]).current_dir(project.0)
+    source.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    accepted = source.output().map_err((error) => str(error))?
+    text = from_utf8(accepted.stdout).map_err((error) => str(error))?
+    assert accepted.status.success() and '"ok": true' in text, text
+    assert len(accepted.stderr) == 0
     return Ok(None)
 
 
@@ -132,7 +158,15 @@ def diagnostics_of(binary: str, project: Path, store: Path, command_name: str, e
     command.env_remove("INCAN_ENGINE_TRACE").env_remove("INCAN_NATIVE_TIMING").env_remove("OVEN_TRACE")
     outcome = command.output().map_err((error) => str(error))?
     errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    lines = [line for line in errors.split("\n") if diagnostic_line(line)]
+    # A preparation refusal carries the command label; keep its message for the same exact comparison.
+    prefix = f"incan {command_name}: "
+    mut lines: list[str] = []
+    for raw in errors.split("\n"):
+        line = match raw.startswith(prefix):
+            true => raw[len(prefix):]
+            false => raw
+        if diagnostic_line(line):
+            lines.append(line)
     return Ok(Outcome(code=outcome.status.code().unwrap_or(-1), lines=lines))
 
 

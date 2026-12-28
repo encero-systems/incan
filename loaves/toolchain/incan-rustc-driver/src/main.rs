@@ -143,7 +143,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH [--watch-caller] | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--editor-document [--document-module PATH]] [--entry-module PATH] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --codegraph-store-rows GRAPH | --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy] | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--editor-document [--document-module PATH]] [--entry-module PATH | --source-module PATH] [--captured-sources DIRECTORY] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --codegraph-store-rows GRAPH | --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy] | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] [--timings] | --rust-library-records SYSROOT DIRECTORY CRATE... | --resident SOCKET GENERATION READY HOME | --identity SYSROOT | --unit-schema\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -651,6 +651,7 @@ fn checked_bodies_report(
 ///
 /// With `--entry-module PATH`, a module of the unit, the check reports and fails only on diagnostics in the modules
 /// that entry reaches, and refuses an entry without `main` as the build of that program does; every module is checked.
+/// `--source-module PATH` selects the same reach without requiring a program entry.
 ///
 /// With `--graph-body-output PATH`, or with an entry module, the check is the build's checking, stopped before
 /// lowering: it publishes the checked output there, a library's included, and reports in the requested format with
@@ -692,7 +693,14 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
         return Err("--document-module names the module of the editor document; pass --editor-document".into());
     }
     let (entry, options) = match options {
-        [flag, entry, options @ ..] if flag == "--entry-module" => (Some(std::path::PathBuf::from(entry)), options),
+        [flag, entry, options @ ..] if flag == "--entry-module" => (
+            Some(frontend::check_observation::CheckSelection::Program(entry.into())),
+            options,
+        ),
+        [flag, entry, options @ ..] if flag == "--source-module" => (
+            Some(frontend::check_observation::CheckSelection::Module(entry.into())),
+            options,
+        ),
         options => (None, options),
     };
     let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;

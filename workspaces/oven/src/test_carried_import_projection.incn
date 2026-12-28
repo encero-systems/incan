@@ -1,6 +1,6 @@
 """A carried import whose records the graph holds is not projected again; every other module a publication needs is."""
 
-from pub::incan_platform.store import Snapshot
+from pub::incan_platform.store import Snapshot, begin, commit, stage_delete, stage_put
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.error_text import io_result, store_result
@@ -8,7 +8,13 @@ from pub::internal_models import (
     CompiledBodyDependencyRead, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue,
 )
 from compiler_projection_cache import projection_cache
-from compiler_source_projection import project_source, publish_source_projection
+from compiler_project_dependencies import project_slots
+from compiler_body_keys import project_declaration_slot
+from pub::internal_models.records import encode_record_key
+from store_selection_records import encode_binding
+from compiler_source_projection import (
+    compiled_owner_source, owner_signature_key, project_source, publish_source_projection, scope_member, scope_members,
+)
 from scratch import scratch_directory
 from std.fs import Path
 from unit import UnitDescription
@@ -40,7 +46,13 @@ def importing(values: list[CompiledBodyValue]) -> CompiledBodyOutputs:
 def graph_holding(module: str) -> Result[Snapshot, str]:
     """A graph that holds `module`'s published projection, as a request that carried it finds it."""
     empty = store_result(store_snapshot(memory_root()))?
-    return Ok(publish_source_projection(empty, project_source("main", module, HELPER)?)?.snapshot)
+    projection = project_source("main", module, HELPER)?
+    published = publish_source_projection(empty, projection)?.snapshot
+    # A complete checked supplier publishes its name bindings alongside its declaration signatures.
+    scope = scope_member(projection.census, scope_members(projection.census.text), "value")
+    mut transaction = begin(published)
+    stage_put(transaction, encode_record_key(scope.key)?, scope.encoded()?)
+    return store_result(commit(transaction))
 
 
 pub def test_a_carried_import_the_graph_holds_is_not_projected_and_any_other_import_is() -> Result[None, str]:
@@ -51,22 +63,28 @@ pub def test_a_carried_import_the_graph_holds_is_not_projected_and_any_other_imp
     """
     scratch = scratch_directory()?
     unit = project_unit(scratch.path().joinpath("program"))?
+    no_slots: set[str] = set()
     graph = graph_holding("helper.incn")?
     carried = set(["helper.incn", "other.incn"])
-    projections = projection_cache(unit, "main", importing([]), set(), {}, {}, Some(graph), carried)?
+    projections = projection_cache(
+        unit, "main", importing([]), set(), {}, {}, Some(graph), carried, no_slots,
+    )?
     assert "helper.incn" not in projections, "a carried import the graph holds was projected again"
     assert "other.incn" in projections, "a carried import whose records the graph lacks was not projected"
     assert "main.incn" in projections
 
-    uncarried = projection_cache(unit, "main", importing([]), set(), {}, {}, Some(graph), set(["other.incn"]))?
+    uncarried = projection_cache(
+        unit, "main", importing([]), set(), {}, {}, Some(graph), set(["other.incn"]), no_slots,
+    )?
     assert "helper.incn" in uncarried, "an import whose capture is not carried was not projected"
     return Ok(None)
 
 
 pub def test_a_carried_import_whose_owner_a_rechecked_body_reads_is_projected() -> Result[None, str]:
-    """An owner a rechecked body reads gets its module's projection, carried or not."""
+    """Native owners project their suppliers; checks carry only exact selected bindings from unchanged captures."""
     scratch = scratch_directory()?
     unit = project_unit(scratch.path().joinpath("program"))?
+    no_slots: set[str] = set()
     graph = graph_holding("helper.incn")?
     read = CompiledBodyDependencyRead(
         package=None, module="helper", name="value", identity="main|module:helper|value|function|module|0|() -> int",
@@ -77,7 +95,46 @@ pub def test_a_carried_import_whose_owner_a_rechecked_body_reads_is_projected() 
         declaration=b"", local=b"", final=b"", body_ir=b"", dependency_reads=[read], scope_names=[],
     )
     projections = projection_cache(
-        unit, "main", importing([reader]), set(), {"helper": "helper.incn"}, {}, Some(graph), set(["helper.incn"]),
+        unit, "main", importing([reader]), set(), {"helper": "helper.incn"}, {},
+        Some(graph), set(["helper.incn"]), no_slots,
     )?
     assert "helper.incn" in projections, "a carried import whose owner a rechecked body reads was not projected"
+
+    # A check can carry the exact binding it already published; a build still needs the owner projection above.
+    key = encode_record_key(project_declaration_slot("main", "helper", "value", reader.dependency_reads[0].identity))?
+    mut transaction = begin(graph)
+    stage_put(transaction, key, encode_binding(key, reader.dependency_reads[0].identity)?)
+    published = store_result(commit(transaction))?
+    carried = set(["helper.incn"])
+    sources = {"helper": "helper.incn"}
+    claims = project_slots([reader], "main", Some(published), carried, sources, true)?
+    assert key in claims.held
+    owner = compiled_owner_source(project_source("main", "helper.incn", HELPER)?, "helper", "value", read.identity)?
+    assert claims.signatures[key] == owner_signature_key(owner.key)
+    checked = projection_cache(
+        unit, "main", importing([reader]), set(), sources, {}, Some(published), carried, claims.held,
+    )?
+    assert "helper.incn" not in checked, "a check projected the unchanged supplier of an exact carried slot"
+    native = project_slots([reader], "main", Some(published), carried, sources, false)?
+    assert len(native.held) == 0, "a native build carried a checking-only dependency"
+    uncaptured = project_slots([reader], "main", Some(published), set(), sources, true)?
+    assert len(uncaptured.held) == 0, "a check carried a slot without its unchanged module capture"
+
+    # A missing selected signature must be projected, even with an unchanged capture and complete slot binding.
+    mut incomplete = begin(published)
+    stage_delete(incomplete, encode_record_key(claims.signatures[key])?)
+    missing = store_result(commit(incomplete))?
+    absent_signature = project_slots([reader], "main", Some(missing), carried, sources, true)?
+    assert len(absent_signature.held) == 0, "a check carried a slot without its selected signature"
+
+    # An obsolete binding cannot certify the current declarations, even when the file capture still matches.
+    mut replacement = begin(published)
+    stage_put(replacement, key, encode_binding(key, "a different checked declaration")?)
+    changed = store_result(commit(replacement))?
+    refused = project_slots([reader], "main", Some(changed), carried, sources, true)?
+    assert len(refused.held) == 0, "a changed declaration binding was carried"
+    rebuilt = projection_cache(
+        unit, "main", importing([reader]), set(), sources, {}, Some(changed), carried, refused.held,
+    )?
+    assert "helper.incn" in rebuilt, "a changed checked binding lost its source projection"
     return Ok(None)

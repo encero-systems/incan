@@ -217,15 +217,18 @@ fn check_reserved_paths(project: &Path) -> TestResult {
         sources.join("main.incn"),
         "from host.fs import read\n\ndef main() -> None:\n    pass\n",
     )?;
-    for (kind, package, reserved_path) in [
-        (UnitKind::Program, "app", Some("host.fs.read")),
-        (UnitKind::Test, "app", Some("host.fs.read")),
-        (UnitKind::Library, "host", Some("host.host.fs.read")),
-        (UnitKind::Library, "foreign", None),
-        (UnitKind::Library, "hosted", None),
+    for (kind, package, standalone, reserved_path) in [
+        (UnitKind::Program, "app", false, None),
+        (UnitKind::Program, "app", true, Some("host.fs.read")),
+        (UnitKind::Program, "host", false, Some("host.host.fs.read")),
+        (UnitKind::Test, "app", false, Some("host.fs.read")),
+        (UnitKind::Library, "host", false, Some("host.host.fs.read")),
+        (UnitKind::Library, "foreign", false, None),
+        (UnitKind::Library, "hosted", false, None),
     ] {
         let mut unit = host_unit(project, package)?;
         unit.kind = kind;
+        unit.standalone_script = standalone;
         let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
         let (_, modules) = collect_source_graph_reads(unit.source.clone(), &session);
         let modules = modules.map_err(|failure| failure.render_human())?;
@@ -278,7 +281,7 @@ fn check_reference_refusals(project: &Path) -> TestResult {
 }
 
 /// The selected source owner survives each reference route, while a foreign module spelling supplies no
-/// reserved host identity. Ordinary entry declarations keep executable-local origins in either package.
+/// reserved host identity. Manifest source programs retain their declared package, while test entries stay local.
 fn check_host_identity(project: &Path, package: &str, kind: UnitKind) -> TestResult {
     let mut unit = host_unit(project, package)?;
     unit.kind = kind;
@@ -327,9 +330,12 @@ fn check_host_identity(project: &Path, package: &str, kind: UnitKind) -> TestRes
     if package == "std/web" {
         assert!(matches!(read.origin, SymbolOrigin::Package { ref library, .. } if library == package));
     }
-    assert!(matches!(
-        main.ok_or("the entry lost its local main")?.origin,
-        SymbolOrigin::Module(_)
-    ));
+    let main = main.ok_or("the entry lost its local main")?;
+    match kind {
+        UnitKind::Program => assert!(matches!(main.origin,
+            SymbolOrigin::Package { library, module_path } if library == package && module_path == ["main"])),
+        UnitKind::Test => assert!(matches!(main.origin, SymbolOrigin::Module(path) if path == ["main"])),
+        UnitKind::Library => return Err("host reference fixture selected a library entry".into()),
+    }
     Ok(())
 }

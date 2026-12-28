@@ -65,8 +65,8 @@ fn declared_at(
 fn a_stored_namespace_names_a_moved_package_declaration_at_its_current_span() -> TestResult {
     let placed = HirSourceSpan::new(10, 40);
     let moved = HirSourceSpan::new(90, 120);
-    let before = facade(placed)?.stored_wire_value(path)?.0;
-    let (after, libraries) = facade(moved)?.stored_wire_value(path)?;
+    let before = facade(placed)?.stored_wire_value(path, None)?.0;
+    let (after, libraries) = facade(moved)?.stored_wire_value(path, None)?;
     assert_eq!(before, after);
     assert_eq!(libraries, std::collections::BTreeSet::from(["remote".to_owned()]));
     let restored = CheckedNamespaceInterface::from_stored_wire_value(before, declared_at(moved))?;
@@ -81,7 +81,7 @@ fn a_stored_namespace_names_a_moved_package_declaration_at_its_current_span() ->
 /// is refused.
 #[test]
 fn a_package_path_row_outside_its_table_is_refused() -> TestResult {
-    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path)?.0;
+    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path, None)?.0;
     let NamespaceCell::Record(mut fields) = stored.clone() else {
         return Err("a namespace root is a record".into());
     };
@@ -102,7 +102,7 @@ fn a_package_path_row_outside_its_table_is_refused() -> TestResult {
 /// declaration with no path fails the write.
 #[test]
 fn a_package_path_that_does_not_resolve_fails_the_restore() -> TestResult {
-    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path)?.0;
+    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path, None)?.0;
     let absent = CheckedNamespaceInterface::from_stored_wire_value(stored.clone(), |_| Err(PackagePathRefusal::Absent));
     assert!(matches!(
         absent,
@@ -114,7 +114,7 @@ fn a_package_path_that_does_not_resolve_fails_the_restore() -> TestResult {
         Ok(identity)
     });
     assert!(renamed.is_err());
-    let refused = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(|_| Err(PackagePathRefusal::Binder));
+    let refused = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(|_| Err(PackagePathRefusal::Binder), None);
     assert!(matches!(
         refused,
         Err(wire::CheckedNamespaceError::PackagePath(PackagePathRefusal::Binder))
@@ -125,7 +125,7 @@ fn a_package_path_that_does_not_resolve_fails_the_restore() -> TestResult {
 /// A resolver whose identity still carries a row marker fails the restore with a refusal, not a panic.
 #[test]
 fn a_resolved_identity_that_carries_a_row_marker_fails_the_restore() -> TestResult {
-    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path)?.0;
+    let stored = facade(HirSourceSpan::new(10, 40))?.stored_wire_value(path, None)?.0;
     let marked = HirSourceSpan {
         start: 0,
         end: 0,
@@ -142,10 +142,22 @@ fn a_resolved_identity_that_carries_a_row_marker_fails_the_restore() -> TestResu
 /// A namespace naming no package declaration is stored as it always was.
 #[test]
 fn a_namespace_without_package_declarations_is_stored_unchanged() -> TestResult {
+    let owned = facade(HirSourceSpan::new(10, 40))?;
+    let reads = std::cell::Cell::new(0);
+    let (stored, libraries) = owned.stored_wire_value(
+        |identity| {
+            reads.set(reads.get() + 1);
+            path(identity)
+        },
+        Some("remote"),
+    )?;
+    assert_eq!(reads.get(), 0, "source ownership demanded a dependency path");
+    assert!(libraries.is_empty());
+    assert_eq!(stored, owned.wire_value()?);
     let mut local = facade(HirSourceSpan::new(10, 40))?;
     let identity = local.identities.get_mut("process_id").ok_or("missing alias identity")?;
     identity.origin = SymbolOrigin::Module(vec!["helpers".into()]);
-    assert_eq!(local.stored_wire_value(path)?.0, local.wire_value()?);
+    assert_eq!(local.stored_wire_value(path, None)?.0, local.wire_value()?);
     Ok(())
 }
 

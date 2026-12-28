@@ -1,0 +1,7 @@
+[project]
+name = "entry_module_without_main_json"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+test_values = "src/test_values.incn"

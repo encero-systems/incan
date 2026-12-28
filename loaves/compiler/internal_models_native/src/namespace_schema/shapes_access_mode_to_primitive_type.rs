@@ -762,6 +762,13 @@ pub(crate) fn checked_namespace_interface_description(registries: bool, publicat
     ];
     if publication {
         fields.push(ModelField::non_canonical(
+            PUBLICATION_INPUTS,
+            "publication_inputs",
+            "option<record@00cfd3607d6a>",
+        ));
+    }
+    if publication {
+        fields.push(ModelField::non_canonical(
             b"\x3f\x66\x20\x04\xcb\x46",
             "publication",
             "option<binary>",

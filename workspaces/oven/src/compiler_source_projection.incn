@@ -585,40 +585,47 @@ pub def compiled_owner_source(
     A stable identity that names a declaration kind selects that kind's owner of the name first, so a field or
     default that shares a type's name never stands in for the type.
     """
+    return Ok(projection.owners[compiled_owner_ordinal(projection.selection, module, name, identity)?])
+
+
+pub def compiled_owner_ordinal(
+    selection: Borrowed[OwnerSelection], module: str, name: str, identity: str,
+) -> Result[int, str]:
+    """Select an owner from either a fresh projection or an authenticated census using the same stable identity."""
     if identity.startswith("member/"):
-        return compiled_member_source(projection, module, name, identity)
+        return compiled_member_ordinal(selection, module, name, identity)
     kind = identity.split(":")[0]
     if nominal_kind(kind) or kind in ["type_alias", "const", "static", "capability"]:
-        if let Some(ordinal) = projection.selection.exact.get(kind + ":" + name):
-            return Ok(projection.owners[ordinal])
-    if let Some(ordinal) = projection.selection.exact.get(name):
-        return Ok(projection.owners[ordinal])
+        if let Some(ordinal) = selection.exact.get(kind + ":" + name):
+            return Ok(ordinal)
+    if let Some(ordinal) = selection.exact.get(name):
+        return Ok(ordinal)
     declaration = stable_member_declaration(identity)
     if declaration != "":
         for prefix in ["default\t", "field\t"]:
-            if let Some(ordinal) = projection.selection.suffixes.get(prefix + declaration + ":" + name):
-                return Ok(projection.owners[ordinal])
+            if let Some(ordinal) = selection.suffixes.get(prefix + declaration + ":" + name):
+                return Ok(ordinal)
         for nominal in ["model", "class", "trait", "enum", "newtype", "rusttype"]:
-            if let Some(ordinal) = projection.selection.exact.get(nominal + ":" + declaration):
-                return Ok(projection.owners[ordinal])
-    default = projection.selection.suffixes.get("default\t" + name)
-    field = projection.selection.suffixes.get("field\t" + name)
+            if let Some(ordinal) = selection.exact.get(nominal + ":" + declaration):
+                return Ok(ordinal)
+    default = selection.suffixes.get("default\t" + name)
+    field = selection.suffixes.get("field\t" + name)
     if declaration == "" and (default is not None or field is not None):
         return Err(f"compiled field body has no stable declaration identity: {module}:{name}")
-    if name in projection.selection.ambiguous_defaults:
+    if name in selection.ambiguous_defaults:
         return Err(f"compiled body output has ambiguous default source: {module}:{name}; identity={identity}")
     if let Some(ordinal) = default:
-        return Ok(projection.owners[ordinal])
+        return Ok(ordinal)
     if let Some(ordinal) = field:
-        return Ok(projection.owners[ordinal])
-    if let Some(ordinal) = projection.selection.suffixes.get(name):
-        return Ok(projection.owners[ordinal])
+        return Ok(ordinal)
+    if let Some(ordinal) = selection.suffixes.get(name):
+        return Ok(ordinal)
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
-def compiled_member_source(
-    projection: Borrowed[SourceProjection], module: str, name: str, identity: str,
-) -> Result[SourceProjectionRecord, str]:
+def compiled_member_ordinal(
+    selection: Borrowed[OwnerSelection], module: str, name: str, identity: str,
+) -> Result[int, str]:
     """Resolve the compiler's enclosing declaration and select its most specific projected source facet."""
     if let Some(facet) = member_enclosure(identity):
         mut facets = [facet]
@@ -626,8 +633,8 @@ def compiled_member_source(
             field = facet + ":" + name
             facets = ["default:" + field, "field:" + field, facet]
         for candidate in facets:
-            if let Some(ordinal) = projection.selection.exact.get(candidate):
-                return Ok(projection.owners[ordinal])
+            if let Some(ordinal) = selection.exact.get(candidate):
+                return Ok(ordinal)
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 

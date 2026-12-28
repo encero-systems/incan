@@ -226,7 +226,7 @@ pub use namespace_rows::{
 pub use namespace_schema::{
     CanonicalLayoutSelectors, NAMESPACE_MODULE_NAME, NAMESPACE_MODULE_PATH, NAMESPACE_SCHEMA,
     canonical_layout_selectors, canonical_symbol_descriptions, executable_type_descriptions, namespace_descriptions,
-    namespace_field_is_canonical, namespace_root,
+    namespace_field_is_canonical, namespace_root, namespace_storage_descriptions,
 };
 pub use overload_members::{
     LOOKUP_FILE, MethodLookup, MethodReads, OVERLOAD_MEMBERS, contract_output_suffix, coordinate_output_suffix,

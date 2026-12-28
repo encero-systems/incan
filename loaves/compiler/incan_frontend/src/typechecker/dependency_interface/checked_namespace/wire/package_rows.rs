@@ -1,12 +1,13 @@
-//! Package identities in a stored namespace record, named by rows of the record's package path table.
+//! Dependency package identities in a stored namespace record, named by rows of its package path table.
 //!
-//! A stored record outlives the compile that wrote it, while a package identity's span moves with every edit above the
-//! declaration in its library. Inside a writing scope, each package identity is written with the row of its path in
-//! the record's table in place of its span: the span field carries [`PACKAGE_PATH_ROW`] as its expansion and the row as
-//! its range, a value no source span has. The table holds each path once, in the paths' own order, so neither the
-//! table nor the rows change when the library moves a declaration. Restoring resolves every row against the library as
-//! it is now before anything is read, and each marked span is replaced by the identity its row resolved to; a marked
-//! span outside a restoring scope is refused. This module is the only reader and writer of the marker.
+//! A dependency declaration can move after a record is written. Inside a writing scope, each dependency identity is
+//! written with the row of its path in the record's table in place of its span: the span field carries
+//! [`PACKAGE_PATH_ROW`] as its expansion and the row as its range, a value no source span has. The table holds each
+//! path once, in the paths' own order, so neither the table nor the rows change when the library moves a declaration.
+//! Restoring resolves every row against the library as it is now before anything is read, and each marked span is
+//! replaced by the identity its row resolved to; a marked span outside a restoring scope is refused. Source-owned
+//! declarations retain the exact spans admitted with their namespace and never enter its dependency path table. This
+//! module is the only reader and writer of the marker.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -78,11 +79,13 @@ impl Project for PackageDeclarationPath {
 pub struct PackageRows {
     rows: Vec<CanonicalSymbolId>,
     index: HashMap<CanonicalSymbolId, usize>,
+    /// Source declarations keep their admitted spans; only dependencies need a movable package path.
+    own_package: Option<Box<str>>,
 }
 
 impl PackageRows {
-    /// Run `write` inside this table's writing scope: each package identity it projects, or passes to
-    /// [`stored_identity`], is written as its row.
+    /// Run `write` inside this table's scope: dependency identities become rows, while the configured source package
+    /// keeps its admitted spans. The same rule applies to identities passed through [`stored_identity`].
     pub fn write<T>(&mut self, write: impl FnOnce() -> T) -> Result<T, CheckedNamespaceError> {
         let open = OpenScope::enter(Scope::Writing(std::mem::take(self))).map_err(CheckedNamespaceError::Invalid)?;
         let written = write();
@@ -178,13 +181,23 @@ impl Drop for OpenScope {
     }
 }
 
-/// The span a projected identity is written with: inside a writing scope a package identity's is its row's marker.
+/// Give a dependency identity its path-row marker inside a writing scope. The configured source package keeps its
+/// admitted span rather than asking a dependency to resolve its own declarations.
 pub(super) fn stored_span(identity: &CanonicalSymbolId) -> HirSourceSpan {
     if !matches!(identity.origin, SymbolOrigin::Package { .. }) {
         return identity.declaration_span;
     }
     SCOPE.with(|open| match open.borrow_mut().as_mut() {
-        Some(Scope::Writing(PackageRows { rows, index })) => {
+        Some(Scope::Writing(PackageRows {
+            rows,
+            index,
+            own_package,
+        })) => {
+            if matches!(&identity.origin, SymbolOrigin::Package { library, .. }
+                if own_package.as_deref() == Some(library.as_str()))
+            {
+                return identity.declaration_span;
+            }
             let row = *index.entry(identity.clone()).or_insert_with(|| {
                 rows.push(identity.clone());
                 rows.len() - 1
@@ -199,7 +212,7 @@ pub(super) fn stored_span(identity: &CanonicalSymbolId) -> HirSourceSpan {
     })
 }
 
-/// The identity a byte or text field stores: inside a writing scope a package identity's span is its row's marker.
+/// Store the identity with the dependency path marker or admitted source span selected by the current writing scope.
 pub fn stored_identity(identity: &CanonicalSymbolId) -> CanonicalSymbolId {
     CanonicalSymbolId {
         declaration_span: stored_span(identity),
@@ -249,13 +262,17 @@ pub(super) fn restored_identity(stored: CanonicalSymbolId, row: usize) -> Result
     })
 }
 
-/// Project inside a writing scope, then name each package identity the projection wrote by its path. The table holds
+/// Project dependency paths inside a writing scope while source-owned identities keep their spans. The table holds
 /// each path once, in the paths' order, and the projection's rows are renumbered to match it.
 pub(super) fn project_with_package_paths(
     project: impl FnOnce() -> Cell,
     path: impl Fn(&CanonicalSymbolId) -> Result<PackageDeclarationPath, PackagePathRefusal>,
+    own_package: Option<&str>,
 ) -> Result<(Cell, Vec<PackageDeclarationPath>), CheckedNamespaceError> {
-    let mut rows = PackageRows::default();
+    let mut rows = PackageRows {
+        own_package: own_package.map(Box::from),
+        ..PackageRows::default()
+    };
     let mut cell = rows.write(project)?;
     let mut paths = rows
         .paths(path)?

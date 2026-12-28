@@ -102,7 +102,7 @@ fn remember_generated_member_owner<'a>(
 /// through its checked declaring owner before selecting the package root.
 fn retained_body_call_requirements<'a>(
     modules: impl Iterator<Item = (&'a BodyIrModule, &'a String)>,
-    package_identity: &str,
+    package_identity: Option<&str>,
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
     selected: &super::namespace_preparation::SelectedNamespaces,
     rebound: &incan_driver::body_ir::NamespaceRebindings,
@@ -112,7 +112,7 @@ fn retained_body_call_requirements<'a>(
 
     let mut retain = |identity: &CanonicalSymbolId| {
         let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-        if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+        if incan_driver::body_ir::requires_package_artifact(requirement, package_identity) {
             requirements.insert(requirement.clone());
         }
     };
@@ -1063,6 +1063,7 @@ mod tests {
                 layout_admissions: Default::default(),
                 checked_callables: Default::default(),
                 package: String::new(),
+                owns_package: false,
                 layout_modules: Vec::new(),
             },
             cacheable_bodies: Vec::new(),

@@ -183,10 +183,10 @@ pub use type_info::{
     FixedUnpackPlan, FunctionBindingInfo, IdentKind, ImportedRegistryDefinitionInfo, MethodDecoratorReceiverRole,
     MethodDecoratorReceiverSlot, PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind,
     ProtocolIterationInfo, ProviderOperationDeclarationInfo, QualifiedTypeReferenceInfo, RegistryArtifacts,
-    RegistryDefinitionInfo, RegistryDescriptionRegistry, RegistryExplicitEntryInfo, ResolvedMethodCall,
-    ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustArgCoercionInfo, RustArgCoercionKind,
-    SourceTargetInfo, StandardRegistryTypes, TypeCheckInfo, ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode,
-    ValidatedNewtypeCoercionStep, c_binding_descriptor_identity,
+    RegistryDefinitionInfo, RegistryDescriptionInfo, RegistryDescriptionRegistry, RegistryExplicitEntryInfo,
+    ResolvedMethodCall, ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustArgCoercionInfo,
+    RustArgCoercionKind, SourceTargetInfo, StandardRegistryTypes, TypeCheckInfo, ValidatedNewtypeCoercionInfo,
+    ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep, c_binding_descriptor_identity,
 };
 
 use std::cell::{Cell, RefCell};
@@ -246,7 +246,8 @@ pub use dependency_interface::{
     read_identity_text, stored_identity,
 };
 pub(crate) use dependency_interface::{
-    CheckedCellProjection, callable_projection, contract_projection, install_projection, source_span_field_ids,
+    CheckedCellProjection, NamespaceMemberIdentities, callable_projection, contract_projection, install_projection,
+    source_span_field_ids,
 };
 pub use dependency_interface::{
     CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, DependencyInterfaceRelease,

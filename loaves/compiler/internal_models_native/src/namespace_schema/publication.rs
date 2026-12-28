@@ -57,7 +57,7 @@ fn native_meaning_descriptions() -> Vec<Description> {
 }
 
 /// Use the namespace's exact canonical and empty-extension policies for the same field identities.
-fn publication_description(key: &[u8], name: &str, fields: &[ModelField]) -> Description {
+pub(super) fn publication_description(key: &[u8], name: &str, fields: &[ModelField]) -> Description {
     let fields = fields
         .iter()
         .map(|field| ModelField {

@@ -45,6 +45,7 @@ impl CheckedNamespaceInterface {
         if !super::declarations::supports_namespace(program, true) {
             return Ok(None);
         }
+        self.publication_inputs = None;
         self.publication = Some(NamespacePublication {
             value,
             encoded: Vec::new(),

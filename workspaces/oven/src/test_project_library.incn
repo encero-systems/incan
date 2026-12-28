@@ -4,6 +4,7 @@ from rust::std::process import Command
 from rust::std::os::unix::process import CommandExt
 from std.environ import get_or
 from std.fs import Path
+from engine_library_records import library_archive
 from engine_protocol_fixtures import json_text_is
 from error_text import intake_result
 from files import make_directory, parse_json, read, write
@@ -130,7 +131,9 @@ pub def test_two_test_sources_share_one_shared_library() -> Result[None, str]:
     reading = shared_library(first, key)?
     shaping = shared_library(second, key)?
     assert reading.kind == "library"
-    assert reading.package == key
+    assert reading.package == first.package
+    assert reading.record().package == first.package
+    assert reading.registry_id == first.registry_id
     assert reading.program_checks
     assert reading.project_library == None
     assert reading.source == shaping.source
@@ -138,7 +141,17 @@ pub def test_two_test_sources_share_one_shared_library() -> Result[None, str]:
     assert reading.excluded_sources == shaping.excluded_sources
     assert description_digest(reading)? == description_digest(shaping)?
     assert library_output(first, key, key).0 == library_output(second, key, key).0
+    assert library_archive(reading).parent() == library_output(first, key, key).parent()
     assert library_loaf(first, key, library_output(first, key, key)).key == key
+    # Explicit model namespaces survive the linkage-only key too.
+    mut scoped = first.clone()
+    scoped.package = "example/catalog"
+    scoped.registry_id = Some("sha256:1111111111111111111111111111111111111111111111111111111111111111")
+    provider = shared_library(scoped, "catalog_project_library")?
+    assert provider.package == scoped.package and provider.registry_id == scoped.registry_id
+    assert provider.record().package == scoped.package
+    loaf = library_loaf(scoped, "catalog_project_library", Path("artifacts/libcatalog.rlib"))
+    assert loaf.name == scoped.package and loaf.registry_id == scoped.registry_id
     return Ok(None)
 
 

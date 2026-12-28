@@ -1,19 +1,17 @@
 """Render the native checked-namespace projection from the typed Crumb descriptions."""
 
-from pub::internal_models.namespace_schema import namespace_descriptions
+from pub::internal_models.namespace_schema import namespace_storage_descriptions
 from std.encoding.hex import hexlify
 from std.environ import EnvironError, args
 from std.fs import IoError, Path
-from std.hash import sha256
 from std.primitives.crumb.budget import Budget
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.errors import CrumbError
-from std.primitives.crumb.metadata_values import binary, boolean, get, items, text
+from std.primitives.crumb.metadata_values import binary, get, items, text
 from std.primitives.crumb.values import Metadata
 
 const HEADER: str = "// Generated from internal_models/namespace_schema.incn by scripts/generate_namespace_projection.incn."
 const NAMESPACE: str = "checked_namespace."
-const PREFIX: str = "incan.compiler.checked-namespace/7/"
 # The native type parameters of the checked-namespace types that carry references, by type name.
 const SCOPED_TYPES: FrozenDict[str, str] = {
     "AccessMode": "AccessMode<TypeRef>",
@@ -35,7 +33,7 @@ def main() -> Result[None, str]:
     if len(options) == 0:
         return Err("usage: namespace_projection TARGET [--check]")
     target = Path(options[0])
-    generated = ProjectionRenderer.generate(namespace_descriptions())?
+    generated = ProjectionRenderer.generate(namespace_storage_descriptions())?
     if target.is_file() and io_result(target.read_text("utf-8", "strict"))? == generated:
         return Ok(None)
     if "--check" in options:
@@ -58,20 +56,28 @@ class ProjectionRenderer:
         mut renderer = ProjectionRenderer(_budget=budget)
         mut result = [str(HEADER), ""]
         for description in descriptions:
-            result.extend(renderer.render(description.metadata)?)
-            result.append("")
+            rendered = renderer.render(description.metadata)?
+            if len(rendered) > 0:
+                result.extend(rendered)
+                result.append("")
         return Ok("\n".join(result))
 
     def render(mut self, metadata: Metadata) -> Result[list[str], str]:
         """Verify the namespace and type selector before expanding its declared shape."""
         path = self.text_property(metadata, "path")?
         if not path.startswith(NAMESPACE):
+            # The namespace dictionary also owns typed library-publication facts projected beside this file.
+            if path.startswith("incan.checked-publication.") or path.startswith("incan.namespace-publication-inputs."):
+                return Ok([])
             return Err("unexpected checked-namespace path: " + path)
         name = path[len(NAMESPACE):]
-        key = self.selector(metadata, "nominal", label_id(str(PREFIX) + name) + "00")?
+        key = self.selector(metadata, "nominal", 7)?
         if key in self._selected:
             return Err("repeated checked-namespace selector: " + key)
         self._selected.add(key)
+        if name in ["CanonicalSymbolId", "HirSourceSpan", "PackageDeclarationPath", "PackagePathStep"]:
+            # Their native adapters own package-path tables and resolve stored rows without inventing source spans.
+            return Ok([])
         kind = self.text_property(metadata, "kind")?
         match ProjectedKind.from_value(kind):
             Some(ProjectedKind.Record) => return self.record(name, metadata)
@@ -80,17 +86,27 @@ class ProjectionRenderer:
 
     def record(mut self, name: str, metadata: Metadata) -> Result[list[str], str]:
         """Render named fields or the single unnamed scope discriminant value."""
-        declarations = self.fields(metadata)?
+        mut declarations = self.fields(metadata)?
         if name == "ScopeDiscriminant":
             if len(declarations) != 1 or not declarations[0].startswith("value: "):
                 return Err("checked-namespace scope requires exactly its positional value")
             return Ok(["tuple_model!(ScopeDiscriminant, " + declarations[0][7:] + ");"])
         fields = self.members(metadata, "fields")?
-        if len(fields) > 0 and self.text_property(fields[-1], "absent")? == "empty":
+        mut empty: list[str] = []
+        for index in range(len(fields)):
+            if self.text_property(fields[index], "absent")? == "empty":
+                empty.append(declarations[index])
+        if name == "CheckedNamespaceInterface":
+            # The storage envelope owns this table; its scoped native adapter projects it separately.
+            declarations = [value for value in declarations if not value.startswith("package_paths: ")]
+        if len(empty) > 1:
+            return Err("checked-namespace model has several empty extensions: " + name)
+        if len(empty) == 1:
             mut result = ["model_with_empty! { " + scoped_type(name) + " {"]
-            for declaration in declarations[:-1]:
-                result.append("    " + declaration + ",")
-            result.append("    ; " + declarations[-1] + ",")
+            for declaration in declarations:
+                if declaration != empty[0]:
+                    result.append("    " + declaration + ",")
+            result.append("    ; " + empty[0] + ",")
             result.append("} }")
             return Ok(result)
         mut result = ["model! { " + scoped_type(name) + " {"]
@@ -105,7 +121,7 @@ class ProjectionRenderer:
         mut seen: set[str] = set()
         for alternative in self.members(metadata, "variants")?:
             label = self.text_property(alternative, "name")?
-            tag = self.selector(alternative, "id", label_id(label))?
+            tag = self.selector(alternative, "id", 6)?
             if tag in seen:
                 return Err("repeated checked-namespace alternative: " + label)
             seen.add(tag)
@@ -120,23 +136,19 @@ class ProjectionRenderer:
         mut seen: set[str] = set()
         for field in self.members(metadata, "fields")?:
             name = self.text_property(field, "name")?
-            canonical = crumb_result(boolean(self.property(field, "canonical")?))?
-            mut label = name.clone()
-            if not canonical:
-                label = "checked_namespace.presentation." + name
-            identity = self.selector(field, "id", label_id(label))?
+            identity = self.selector(field, "id", 6)?
             if identity in seen:
                 return Err("repeated checked-namespace field: " + name)
             seen.add(identity)
             result.append(name + ": 0x" + identity)
         return Ok(result)
 
-    def selector(mut self, metadata: Metadata, key: str, expected: str) -> Result[str, str]:
-        """Require the typed selector's exact width and label-derived identity."""
+    def selector(mut self, metadata: Metadata, key: str, width: int) -> Result[str, str]:
+        """Preserve the typed schema's declared identity, including identities retained across source renames."""
         encoded = binary(self.property(metadata, key)?).map_err((error) => f"{key}: {error.message()}")?
         actual = hexlify(encoded)
-        if actual != expected:
-            return Err(f"invalid checked-namespace selector {actual}, expected {expected}")
+        if len(encoded) != width or (key == "nominal" and not actual.endswith("00")):
+            return Err(f"invalid checked-namespace selector: {actual}")
         return Ok(actual)
 
     def members(mut self, metadata: Metadata, name: str) -> Result[list[Metadata], str]:
@@ -150,11 +162,6 @@ class ProjectionRenderer:
     def property(mut self, metadata: Metadata, name: str) -> Result[Metadata, str]:
         """Read a required Crumb property and name it in any refusal."""
         return get(metadata, name, self._budget).map_err((error) => f"{name}: {error.message()}")
-
-
-def label_id(name: str) -> str:
-    """Derive the stable six-byte member identity from its schema label."""
-    return hexlify(sha256.digest(name.encode()))[:12]
 
 
 def scoped_type(name: str) -> str:

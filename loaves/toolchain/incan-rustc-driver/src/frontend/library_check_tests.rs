@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use super::check_observation::CheckSelection;
 use super::provider_count_tests::test_sysroot;
 
 type Failure = Box<dyn std::error::Error>;
@@ -103,10 +104,21 @@ impl SharedLibrary {
         document: bool,
         document_module: Option<&str>,
     ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Failure> {
+        let entry = entry.map(|file| CheckSelection::Program(self.scratch.path().join(file)));
+        self.check_selected(name, entry, document, document_module)
+    }
+
+    /// Check the selected source reach with the explicit program or module contract supplied by Oven.
+    fn check_selected(
+        &self,
+        name: &str,
+        entry: Option<CheckSelection>,
+        document: bool,
+        document_module: Option<&str>,
+    ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Failure> {
         let arguments = self.arguments(name, &[])?;
         let unit = incan_driver::unit::UnitDescription::read(&self.unit).map_err(|error| error.message)?;
         let dependencies = super::dependencies_with_check_products(&unit, &arguments[2..], true)?;
-        let entry = entry.map(|file| self.scratch.path().join(file));
         let root = fs::canonicalize(self.scratch.path())?;
         let document_module = document_module.map(|file| root.join(file));
         super::check_through_build(unit, dependencies, false, entry, document, document_module)
@@ -227,11 +239,19 @@ fn an_entry_reports_only_the_modules_it_reaches() -> Result<(), Failure> {
     Ok(())
 }
 
-/// An entry module without `main` is refused with the words its build refuses it with, and no position.
+/// An entry module without `main` is refused with its build's words and no position, even when an unrelated module
+/// fails checking.
 #[test]
 fn an_entry_without_main_is_refused_as_its_build_is() -> Result<(), Failure> {
-    let library = SharedLibrary::create(&[("values.incn", "pub def value() -> int:\n    return 1\n")])?;
+    let library = SharedLibrary::create(&[
+        ("values.incn", "pub def value() -> int:\n    return 1\n"),
+        ("wrong.incn", WRONG_RETURN),
+    ])?;
+    let selected = CheckSelection::Module(library.scratch.path().join("values.incn"));
+    let (module, _) = library.check_selected("module", Some(selected), false, None)?;
+    assert_eq!(module.exit_code, 0, "{:?}", module.human_message);
     let output = library.check("values", Some("values.incn"))?;
+    assert_missing_entry_report(&output)?;
     assert_eq!(output.exit_code, 1);
     assert_eq!(
         output.human_message.as_deref(),
@@ -240,24 +260,72 @@ fn an_entry_without_main_is_refused_as_its_build_is() -> Result<(), Failure> {
     Ok(())
 }
 
-/// A program checked from its own sources whose entry module declares no `main` is refused with its build's words:
-/// the parity rule has no exception for the program route.
+/// A declared program needs its authored main even when its filename selected the test dependency environment.
+/// A generated test harness must never satisfy that program's entry requirement. An ordinary module function named
+/// `main` keeps its own signature, while selecting it as a program still enforces the process ABI.
 #[test]
 fn a_program_check_without_main_is_refused_as_its_build_is() -> Result<(), Failure> {
-    let program = SharedLibrary::create_unit(
-        "program",
-        (
-            "main.incn",
-            "from values import value\n\n\ndef shown() -> int:\n    return value()\n",
-        ),
-        &[("values.incn", "pub def value() -> int:\n    return 1\n")],
-    )?;
-    let output = program.check("own", None)?;
-    assert_eq!(output.exit_code, 1, "{:?}", output.human_message);
+    for (kind, file) in [("program", "main.incn"), ("test", "test_values.incn")] {
+        let program = SharedLibrary::create_unit(
+            kind,
+            (
+                file,
+                "from values import value\n\n\ndef shown() -> int:\n    return value()\n\n\ndef test_value(absent: int) -> None:\n    pass\n",
+            ),
+            &[("values.incn", "pub def value() -> int:\n    return 1\n")],
+        )?;
+        if kind == "program" {
+            let selected = CheckSelection::Module(program.scratch.path().join(file));
+            let (module, _) = program.check_selected("source", Some(selected), false, None)?;
+            assert_eq!(module.exit_code, 0, "{:?}", module.human_message);
+        }
+        let output = program.check("own", Some(file))?;
+        assert_missing_entry_report(&output)?;
+        assert_eq!(output.exit_code, 1, "{kind}: {:?}", output.human_message);
+        assert_eq!(
+            output.human_message.as_deref(),
+            Some("selected program has no main entrypoint")
+        );
+    }
+    for (source, refused) in [
+        ("def main[T](value: T) -> T:\n    return value\n", "return None, int"),
+        ("def main() -> str:\n    return \"ordinary\"\n", "return None, int"),
+        ("def main() -> int:\n    return 4294967296\n", "exit status"),
+    ] {
+        for kind in ["program", "library"] {
+            let program = SharedLibrary::create_unit(kind, ("main.incn", source), &[])?;
+            let selected = CheckSelection::Module(program.scratch.path().join("main.incn"));
+            let (module, _) = program.check_selected("module", Some(selected), false, None)?;
+            assert_eq!(module.exit_code, 0, "{kind}: {source}: {:?}", module.human_message);
+            let output = program.check("declared-program", Some("main.incn"))?;
+            assert_eq!(output.exit_code, 1, "{kind}: {source}: {:?}", output.human_message);
+            let report = output.json.ok_or("declared program check printed no JSON report")?;
+            assert!(report.contains(refused), "{kind}: {source}: {report}");
+        }
+    }
+
+    Ok(())
+}
+
+/// A missing entry is a reproducible source refusal in the existing public report, with the selected source owner.
+fn assert_missing_entry_report(output: &incan_driver::check::CheckOutput) -> Result<(), Failure> {
+    let json = output
+        .json
+        .as_ref()
+        .ok_or("missing entry check printed no JSON report")?;
+    let report: serde_json::Value = serde_json::from_str(json)?;
+    assert_eq!(report["schema_version"], 2);
+    assert_eq!(report["ok"], false);
     assert_eq!(
-        output.human_message.as_deref(),
-        Some("selected program has no main entrypoint")
+        report["diagnostics"][0]["message"],
+        "selected program has no main entrypoint"
     );
+    assert!(
+        report["diagnostics"][0]["primary_span"]["file"]
+            .as_str()
+            .is_some_and(|file| file.ends_with(".incn"))
+    );
+    assert!(output.reproducible);
     Ok(())
 }
 
