@@ -41,6 +41,7 @@ fn local_union_reads_keep_the_checked_member() -> Result<(), Box<dyn std::error:
         let plan = super::borrowed_plans::lowered(&source).map_err(|why| format!("{form}: {why}"))?;
         assert_eq!(super::static_reads::copies(&plan, "inspect")?, 0, "{form}");
     }
+    super::union_enum_boundaries::assert_enum_member_boundaries()?;
     Ok(())
 }
 

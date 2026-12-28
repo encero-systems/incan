@@ -17,7 +17,8 @@ impl TypeChecker {
     /// Record a concrete owner's request to implement an inspected Rust trait, with every trait method slot it fills.
     ///
     /// The native compiler checks the trait's signatures, required methods, defaults and supertraits. A concrete
-    /// model or class can implement a concrete Rust trait that declares only methods.
+    /// model or class can implement a concrete Rust trait that declares only methods. Missing metadata or checked
+    /// declaration identities remain refusals, identified separately from unsupported declaration shapes.
     pub(super) fn check_native_trait_adoption(
         &mut self,
         owner: NativeTraitOwner<'_>,
@@ -26,31 +27,47 @@ impl TypeChecker {
         path: &str,
         metadata: Option<&RustItemMetadata>,
     ) -> Option<type_info::BodyIrCheckedTraitAdoption> {
+        // ---- Trait declaration shape ----
         let concrete = match metadata.map(|metadata| &metadata.kind) {
-            Some(RustItemKind::Trait(info)) => (!owner.generic
-                && bound.type_args.is_empty()
-                && info.type_params.is_empty()
-                && info
+            None => Err("missing admitted trait metadata"),
+            Some(RustItemKind::Trait(_)) if owner.generic => Err("the adopting type has type parameters"),
+            Some(RustItemKind::Trait(_)) if !bound.type_args.is_empty() => Err("the adoption has type arguments"),
+            Some(RustItemKind::Trait(info)) if !info.type_params.is_empty() => Err("the trait has type parameters"),
+            Some(RustItemKind::Trait(info))
+                if info
                     .items
                     .iter()
-                    .all(|item| matches!(item, RustTraitAssoc::Function { .. })))
-            .then_some(info),
-            _ => None,
+                    .any(|item| !matches!(item, RustTraitAssoc::Function { .. })) =>
+            {
+                Err("the trait declares associated types or constants")
+            }
+            Some(RustItemKind::Trait(info)) => Ok(info),
+            Some(_) => Err("the admitted item is not a trait"),
         };
+        // ---- Checked declaration identities ----
         let identity = |name: &str| {
             self.symbols
                 .lookup(name)
                 .and_then(|id| self.symbols.identity_of(id))
                 .cloned()
         };
-        let (Some(info), Some(mut trait_identity), Some(identity)) =
-            (concrete, identity(&bound.name), identity(owner.name))
-        else {
-            self.errors.push(errors::nominal_rust_trait_adoption_unsupported(
-                owner.kind, owner.name, path, span,
-            ));
-            return None;
+        let admitted = concrete.and_then(|info| {
+            let trait_identity = identity(&bound.name).ok_or("missing checked trait symbol identity")?;
+            let owner_identity = identity(owner.name).ok_or("missing checked adopter symbol identity")?;
+            Ok((info, trait_identity, owner_identity))
+        });
+        let (info, mut trait_identity, identity) = match admitted {
+            Ok(inputs) => inputs,
+            Err(reason) => {
+                self.errors.push(
+                    errors::nominal_rust_trait_adoption_unsupported(owner.kind, owner.name, path, span)
+                        .with_hint(reason),
+                );
+                return None;
+            }
         };
+
+        // ---- Native trait slots ----
         // The inspected metadata establishes a trait; the imported path still names it.
         trait_identity.kind = SemanticSourceTargetKind::Trait;
         trait_identity.namespace = incan_semantics_core::SymbolNamespace::OrdinaryLexical;
@@ -74,7 +91,9 @@ impl TypeChecker {
     }
 
     /// Fill one Rust trait method slot with the canonical identity of the owner's corresponding method.
-    /// A method aimed at another trait does not fill it; an unfilled slot keeps the trait's default.
+    /// A method aimed at another trait does not fill it; an unfilled slot keeps the trait's default. A selected
+    /// method needs a checked identity, an instance receiver and a body, without method type parameters; refusals
+    /// identify the missing or unsupported member input.
     fn bind_native_trait_methods(
         &mut self,
         owner: &NativeTraitOwner<'_>,
@@ -93,6 +112,8 @@ impl TypeChecker {
             {
                 continue;
             }
+
+            // ---- Written method requirements ----
             let implementation = self
                 .type_info
                 .declarations
@@ -102,15 +123,29 @@ impl TypeChecker {
             let Some(implementation) = implementation.filter(|_| {
                 method.node.type_params.is_empty() && method.node.receiver.is_some() && method.node.body.is_some()
             }) else {
-                self.errors.push(errors::nominal_rust_trait_method_unsupported(
-                    owner.kind,
-                    owner.name,
-                    &method.node.name,
-                    path,
-                    method.span,
-                ));
+                let reason = if !method.node.type_params.is_empty() {
+                    "the implementing method has type parameters"
+                } else if method.node.receiver.is_none() {
+                    "the implementing method has no instance receiver"
+                } else if method.node.body.is_none() {
+                    "the implementing method has no body"
+                } else {
+                    "missing checked implementation method identity"
+                };
+                self.errors.push(
+                    errors::nominal_rust_trait_method_unsupported(
+                        owner.kind,
+                        owner.name,
+                        &method.node.name,
+                        path,
+                        method.span,
+                    )
+                    .with_hint(reason),
+                );
                 return None;
             };
+
+            // ---- Retained native implementation ----
             self.type_info.declarations.native_trait_implementations.push(
                 incan_semantics_core::body_ir::TraitImplementation {
                     owner: identity.clone(),
@@ -141,3 +176,6 @@ impl TypeChecker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

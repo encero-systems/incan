@@ -70,6 +70,7 @@ mod string_conversion_adopters;
 mod table_views;
 mod text_path_views;
 mod trait_adoptions;
+mod union_enum_boundaries;
 mod union_equality;
 mod union_key_agreement;
 mod union_narrowing;

@@ -1,11 +1,15 @@
-# behavior: Appending a fresh native enum variant may compute its payload from a named input (#2251); declared native variant payloads and annotated native owners settle empty collections
+# behavior: Native enum payloads may be computed or inferred; narrowed members keep types at value boundaries (#2251)
 # expect-stdout:
 #   node
 
+"""Exercise native payload context and narrowed enum members alongside computed payloads."""
+
 from rust::defect_probe import Attribute, describe
 from rust::std::task import Poll
+from narrowed_members import check_narrowed_members
 
 def copy_text(text: str) -> str:
+    """Render fresh text for a native variant whose payload is computed from an input."""
     return f"{text}"
 
 def empty_ready() -> Poll[list[int]]:
@@ -32,7 +36,7 @@ def ready_count(value: Poll[list[int]]) -> int:
 
 def main() -> None:
     """
-    1. Check declared native payloads and wrapped destinations with empty collections.
+    1. Check native payload context and narrowed native and source enum members.
     2. Render computed payloads collected from owned names.
     """
     # 1. Declared payloads and native destinations determine empty collections.
@@ -45,6 +49,7 @@ def main() -> None:
         None => assert false
     choice = union_ready()
     assert not isinstance(choice, str)
+    check_narrowed_members()
     # 2. Computed payloads retain the existing owned construction behavior.
     names = ["node"]
     mut values: list[Attribute] = []

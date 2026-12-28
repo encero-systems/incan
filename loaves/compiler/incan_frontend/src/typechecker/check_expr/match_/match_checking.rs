@@ -378,7 +378,11 @@ impl TypeChecker {
     /// Public nominal aliases share their selected artifact and canonical declaration. Assignment conversions do
     /// not prove coverage: even mutually compatible numeric types remain separate union alternatives. A source
     /// import and its retained nominal carrier compare through the same declaration proof used by ordinary typing.
-    pub(super) fn match_union_member_matches(&self, member: &ResolvedType, target: &ResolvedType) -> bool {
+    pub(in crate::typechecker) fn match_union_member_matches(
+        &self,
+        member: &ResolvedType,
+        target: &ResolvedType,
+    ) -> bool {
         if let (Some((left, left_args)), Some((right, right_args))) = (
             self.public_library_type_identity_for_type(member),
             self.public_library_type_identity_for_type(target),

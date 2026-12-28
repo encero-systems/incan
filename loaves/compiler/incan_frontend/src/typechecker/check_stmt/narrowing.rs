@@ -113,15 +113,18 @@ impl TypeChecker {
         })
     }
 
-    /// Return whether two union member candidates are equivalent for narrowing.
+    /// Return whether two checked union members name the same alternative.
     ///
-    /// A `str` and a `FrozenStr` are one semantic string: `isinstance(value, str)` selects a `FrozenStr` member, the
-    /// same way lowering binds that member for the branch, so the branch checks the value as the member it holds
-    /// rather than as the whole union (#1748).
+    /// A `str` and a `FrozenStr` are one semantic string: `isinstance(value, str)` selects a `FrozenStr` member, so the
+    /// branch checks the value as the member it holds rather than as the whole union (#1748).
+    ///
+    /// Native displays use their checked structural storage before exact membership comparison: permissive assignment
+    /// compatibility of an unresolved Rust path cannot prove that a type test selected or removed that member.
     pub(super) fn union_member_matches(&self, member: &ResolvedType, target: &ResolvedType) -> bool {
+        let member = self.rust_storage_resolved(member, &[]);
+        let target = self.rust_storage_resolved(target, &[]);
         let is_text = |ty: &ResolvedType| matches!(ty, ResolvedType::Str | ResolvedType::FrozenStr);
-        (is_text(member) && is_text(target))
-            || (self.types_compatible(member, target) && self.types_compatible(target, member))
+        (is_text(&member) && is_text(&target)) || self.match_union_member_matches(&member, &target)
     }
 
     /// Return the type available in the true branch of an `isinstance` check.
