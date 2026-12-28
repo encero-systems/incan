@@ -1,0 +1,12 @@
+"""Let only a file's or folder's owner reach it, on every host."""
+
+from rust::incan_platform_clock import restrict_to_owner as native_restrict_to_owner
+
+
+pub def restrict_to_owner(path: str) -> Result[None, str]:
+    """
+    Let only the owner reach the file or folder at `path`; what is created in a folder afterwards is as private. Unix
+    removes every right of the group and of others; Windows replaces the access list with one entry for the user. A
+    path that belongs to another user is refused, the refusal naming the path.
+    """
+    return native_restrict_to_owner(path).map_err((error) => f"{path}: {error}")

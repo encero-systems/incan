@@ -5,6 +5,7 @@ from rust::incan_authority::authority import (
     AUTHORITY_CATALOG_SUFFIX, AUTHORITY_CEILING_FILE, INVOCATION_AUTHORITY_CHANNEL, TEST_CASES_CHANNEL,
     LaunchAuthority, launcher_reserved, prepare_launch_authority, private_directory_variables,
 )
+from pub::incan_platform.environment_names import environment_name_key
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
 from rust::std::process import Child, Command, Stdio
@@ -246,15 +247,24 @@ pub def launch_environment(
 
 
 def commanded_environment(command: Borrowed[Command]) -> list[tuple[OsString, OsString]]:
-    """The environment the command would carry: this process's, with the command's own settings and removals."""
-    mut changed: list[OsString] = []
+    """
+    The environment the command would carry: this process's, with the command's own settings and removals. On Windows
+    a setting or removal applies to the inherited name in any case, as it does when the command itself starts.
+    """
+    mut changed: set[str] = set()
+    mut native: list[OsString] = []
     mut environment: list[tuple[OsString, OsString]] = []
     for key, value in command.get_envs():
-        changed.append(key.to_os_string())
+        match key.to_str():
+            Some(text) => changed.add(environment_name_key(str(text)))
+            None => native.append(key.to_os_string())
         if let Some(set) = value:
             environment.append((key.to_os_string(), set.to_os_string()))
     for key, value in vars_os():
-        if key not in changed:
+        replaced = match key.to_str():
+            Some(text) => environment_name_key(str(text)) in changed
+            None => key in native
+        if not replaced:
             environment.append((key, value))
     return environment
 

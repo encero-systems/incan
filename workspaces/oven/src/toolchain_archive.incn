@@ -6,6 +6,7 @@ from pub::internal_models.library_fact_archive import FactSetReceipt
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.rust_std_dispatch import DISPATCH_DIGEST, DISPATCH_LIBRARY
 from archive_decompression import plain_archive
+from archive_tools import tar_program
 from bakery_views import FILE_VIEW_SUFFIX, LEGACY_VIEW, VIEW_RECORD
 from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
@@ -27,6 +28,8 @@ from local_admission import archive_manifest
 from workspace_version import inherits_version
 from publication import publish_binary
 from pub::incan_platform.toolchain_location import active_generation
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.target_names import is_any_dynamic_library
 from json_fields import array_value, required_items, required_text, string_value
 from toolchain_types import GRAPH_EXECUTABLE_FIELD
 from compiler_facts import SIGNATURE_CELLS, rust_fact_members
@@ -51,7 +54,7 @@ from native_references import (
 )
 from rust_registry import read_registry_units
 from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
-from target_selection import cross_target
+from target_selection import cross_target, host_program
 from toolchain_target_pack import target_installation
 from rust_target import decoded
 from rust_release_pin import RUST_DRIVER_COMPONENT, RUST_RELEASE, rust_install_command
@@ -80,8 +83,9 @@ from error_text import intake_result, json_result
 from source_identity_inputs import LIBRARY_SOURCES, OVEN_SOURCE
 from pub::incan_platform.error_text import io_result
 
-# The file extensions of the native libraries an archive keeps in a Loaf's profile directory.
-const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a", ".lib"]
+# The file extensions of the native libraries an archive keeps in a Loaf's profile directory, besides every platform's
+# dynamic libraries (`DYNAMIC_LIBRARY_SUFFIXES`, a Windows `.dll` among them).
+const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".a", ".lib"]
 # The caches of file observations, keyed by the builder's paths; an installation observes its files afresh.
 const OBSERVATION_CACHES: FrozenList[str] = ["observations.crumb", "portable-observations.crumb", "observations.json", "portable-observations.json"]
 # The profile directories of a standard Loaf an archive keeps.
@@ -768,10 +772,11 @@ def stage_c_toolchain(toolchain: Toolchain, stage: Path) -> Result[list[Tuple[st
         compiler = compiler_path
             .resolve()
             .map_err((error) => f"C compiler: cannot {error.message()}")?
-        link_file(compiler, stage.joinpath("c/clang/bin/clang"))?
+        staged = f"c/clang/bin/{host_program("clang")}"
+        link_file(compiler, stage.joinpath(staged))?
         resources = compiler.parent().parent().joinpath("lib").joinpath("clang")
         link_file(resources, stage.joinpath("c/clang/lib/clang"))?
-        fields.append(("c_compiler", "c/clang/bin/clang"))
+        fields.append(("c_compiler", staged))
     return Ok(fields)
 
 
@@ -953,14 +958,13 @@ pub def stage_standard_source_closure(
     2. Follow its production path declarations, including Rust dependencies.
     """
     source = stdlib.parent()
-    prefix = source.0 + "/"
-    standard_prefix = stdlib.0 + "/"
     mut staged: set[str] = set()
     while len(pending) > 0:
         # 1. The source layout must fit in the installation without rebinding a manifest's path edges.
         root = io_result(pending.pop().resolve())?
-        if not root.0.startswith(prefix):
-            return Err(f"standard source Loaf {root.0} is outside {source.0}")
+        place = match place_below(root.0, source.0):
+            Some(found) => found
+            None => return Err(f"standard source Loaf {root.0} is outside {source.0}")
         if root.0 in staged:
             continue
         staged.add(root.0)
@@ -969,9 +973,9 @@ pub def stage_standard_source_closure(
             snapshot, reader, standard=true,
         ))?
         intent = document.intent
-        relative = match root.0.startswith(standard_prefix):
-            true => "stdlib/" + root.0[len(standard_prefix):]
-            false => root.0[len(prefix):]
+        relative = match place_below(root.0, stdlib.0):
+            Some(below) => "stdlib/" + below
+            None => place
         mut manifest: Option[bytes] = None
         if intake_result(inherits_version(snapshot.parsed, snapshot.evidence.path))?:
             manifest = Some(archive_manifest(snapshot, intent.version)?)
@@ -1005,6 +1009,8 @@ def stage_source_tree(source: Path, destination: Path, manifest: Option[bytes] =
 
 def is_native_library(name: str) -> bool:
     """Whether a file name is a native library an archive keeps."""
+    if is_any_dynamic_library(name):
+        return true
     for suffix in NATIVE_LIBRARY_SUFFIXES:
         if name.endswith(suffix):
             return true
@@ -1162,17 +1168,17 @@ def install_staged(
     plain = selection.plain_archive()
     readable = plain_archive(archive, plain)?
     # The names come from `tar -tf`; their kinds from the first letter of the same tar's verbose listing.
-    names = command_text("tar", ["-tf", readable.0]).map_err(
+    names = command_text(tar_program(), ["-tf", readable.0]).map_err(
         (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
     )?
-    kinds = command_text("tar", ["-tvf", readable.0]).map_err(
+    kinds = command_text(tar_program(), ["-tvf", readable.0]).map_err(
         (error) => f"cannot inventory toolchain archive {archive.0}: {error}",
     )?
     files = admit_archive_listing(archive.0, names, kinds)?
     record(Operation.ArchiveInventory, archive.0, clock)
     # 2. The archive is unpacked into the stage; `-k` never replaces a file, and the stage must then hold every file.
     clock = begin()
-    run_command("tar", ["-xkf", readable.0, "-C", stage.0]).map_err(
+    run_command(tar_program(), ["-xkf", readable.0, "-C", stage.0]).map_err(
         (error) => f"cannot unpack toolchain archive {archive.0} into {stage.0}: {error}",
     )?
     verify_written(stage, files).map_err((reason) => f"toolchain archive {archive.0}: {reason}")?

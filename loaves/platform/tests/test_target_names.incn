@@ -81,3 +81,18 @@ pub def test_only_an_msvc_target_names_the_toolchain_linker() -> Result[None, st
     for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu"]:
         assert TargetNames(triple=triple).toolchain_linker() == ""
     return Ok(None)
+
+
+pub def test_a_static_library_is_named_as_its_target_names_it() -> Result[None, str]:
+    """An MSVC target names a static library `<stem>.lib`; Apple and Linux targets name it `lib<stem>.a`."""
+    assert TargetNames(triple=WINDOWS).static_library("publisher") == "publisher.lib"
+    assert TargetNames(triple=LINUX).static_library("publisher") == "libpublisher.a"
+    assert TargetNames(triple=APPLE).static_library("publisher") == "libpublisher.a"
+    assert TargetNames(triple=WINDOWS).is_static_library("publisher.lib")
+    assert not TargetNames(triple=WINDOWS).is_static_library("std-f01d16aa207effe6.dll.lib")
+    assert not TargetNames(triple=WINDOWS).is_static_library("libpublisher.a")
+    assert TargetNames(triple=LINUX).is_static_library("libpublisher.a")
+    assert not TargetNames(triple=LINUX).is_static_library("publisher.lib")
+    assert TargetNames(triple=APPLE).is_static_library("libpublisher.a")
+    assert not TargetNames(triple=APPLE).is_static_library("libpublisher.rlib")
+    return Ok(None)

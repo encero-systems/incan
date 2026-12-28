@@ -3,13 +3,13 @@
 from rust::std::env::consts import OS
 from target_selection import cross_target
 from rust::std::fs import metadata
-from rust::std::os::unix::fs import PermissionsExt
+from program_files import unix_mode
 from request_environment import get_or
 from std.fs import Path
 from std.json import parse
 from bakery import fact_file
 from bakery_records import Fact
-from home_paths import bakery, home
+from home_paths import bakery, home, resolved_location
 from toolchain_types import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key, fingerprint
@@ -84,9 +84,7 @@ pub def shared_arguments(
     baked = match store:
         Some(chosen) => chosen
         None => bakery()?
-    directory = baked.joinpath("native-shared").absolute().map_err(
-        (error) => f"cannot {error.message()}",
-    )?
+    directory = shared_store(baked)?
     # 2. Installed carriers.
     installed = installed_home()?
     mut arguments = ["--shared-native", directory.0]
@@ -94,8 +92,9 @@ pub def shared_arguments(
     arguments += ["--installed-home", installed.0]
     for name in sorted([native.name for native in toolchain.externs]):
         arguments += ["--installed-extern", name]
-    # 3. Darwin links through the driver's own linker and the SDK's `ld`; elsewhere rustc runs `cc`.
-    if OS != "macos":
+    # 3. Darwin links through the driver's own linker and the SDK's `ld`, and Windows through the MSVC `link.exe` rustc
+    # finds itself; elsewhere rustc runs `cc`.
+    if OS != "macos" and OS != "windows":
         if let Some(linker) = search_path_program("cc"):
             arguments += ["--link-tool", linker]
     return Ok(arguments)
@@ -107,16 +106,16 @@ def installed_home() -> Result[Path, str]:
 
 
 def search_path_program(program: str) -> Option[str]:
-    """The program a search-path invocation runs: the first `PATH` entry that is an executable file."""
+    """The program a Unix search-path invocation runs: the first `PATH` entry that is an executable file."""
     for directory in get_or("PATH", "").split(":"):
         if directory == "":
             continue
         candidate = Path(directory).joinpath(program)
         match metadata(candidate.0):
             Ok(info) =>
-                mode = int(info.permissions().mode())
-                if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
-                    return Some(candidate.0)
+                if let Ok(Some(mode)) = unix_mode(candidate.0, true):
+                    if info.is_file() and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                        return Some(candidate.0)
             Err(_) => pass
     return None
 
@@ -157,3 +156,13 @@ pub def carrier_paths(witness: Path) -> Result[list[str], str]:
         loaded = library.require("path").map_err((error) => f"{witness.0}: {error.message()}")?
         paths.append(loaded.expect_str().map_err((error) => f"{witness.0}: {error.message()}")?)
     return Ok(paths)
+
+
+pub def shared_store(bakery: Path) -> Result[Path, str]:
+    """
+    The bakery's shared native store as the driver is told it and as its link objects are mirrored: the bakery's
+    resolved path, so a home or bakery named with `..` or through a link has one spelling, which the mirror accepts.
+    A planned bakery may not exist yet; naming it resolves its existing ancestors without creating the rest.
+    """
+    resolved = resolved_location(bakery)?
+    return Ok(resolved.joinpath("native-shared"))

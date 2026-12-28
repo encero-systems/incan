@@ -90,17 +90,24 @@ pub def decode_entries(encoded: bytes) -> Result[list[EnvironmentEntry], Refusal
     while reader.remaining() > 0:
         name = reader.binary()?
         value = reader.binary()?
-        if has_nul(name) or has_nul(value):
+        entry = EnvironmentEntry.received(name, value).map_err(
+            (detail) => Refusal(kind=RefusalKind.Schema, detail=detail),
+        )?
+        if has_nul(entry):
             return Err(Refusal(kind=RefusalKind.Schema, detail="NUL in invocation environment"))
-        entries.append(EnvironmentEntry(name=name, value=value))
+        entries.append(entry)
     return Ok(entries)
 
 
-def has_nul(raw: bytes) -> bool:
-    """NUL cannot occur inside a Unix environment entry."""
-    for octet in raw:
-        if octet == 0u8:
-            return true
+def has_nul(entry: Borrowed[EnvironmentEntry]) -> bool:
+    """
+    Whether the entry's name or value, read as this host's text, holds a NUL, which no environment entry can hold on
+    any host. A received entry has already been read, so both reads succeed.
+    """
+    for text in [entry.os_name(), entry.os_value()]:
+        if let Ok(found) = text:
+            if "\x00" in str(found.to_string_lossy()):
+                return true
     return false
 
 

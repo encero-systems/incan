@@ -1,7 +1,6 @@
 """Format-1 oven.lock contracts for serialization, identity and tamper refusal."""
 
 from rust::std::fs import OpenOptions, metadata
-from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command, Stdio
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_or
@@ -58,6 +57,8 @@ from scratch import scratch_directory
 from toolchain import load_toolchain
 from trace_adapter import count_work, finish_counting
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 
 def example_lock() -> Result[OvenLock, str]:
@@ -588,8 +589,8 @@ def verify_installed_standard_registry_lock() -> Result[None, str]:
 
 def standard_source_command(binary: str, root: Path, arguments: list[str]) -> Result[str, str]:
     """Run the Oven command with the fixture's standard-library root and the selected toolchain."""
-    mut command = Command.new(binary)
-    command.arg0("oven").args(arguments).env("INCAN_STDLIB", root.0).stdin(Stdio.null())
+    mut command = named_program(binary, host_program("oven"))
+    command.args(arguments).env("INCAN_STDLIB", root.0).stdin(Stdio.null())
     output = command.output().map_err((error) => error.to_string())?
     assert output.status.success(), decoded(output.stderr)
     return Ok(decoded(output.stdout))

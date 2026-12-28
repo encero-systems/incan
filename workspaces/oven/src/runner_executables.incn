@@ -8,8 +8,6 @@ retired with its view: its records go, and a payload another owner still holds s
 The tests never inherit the store, so the commands they start keep the Bakery's reuse.
 """
 
-from rust::std::fs import symlink_metadata
-from rust::std::os::unix::fs import MetadataExt
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -24,6 +22,7 @@ from pub::incan_platform.store.path import StorePath
 from observation import trace
 from store_path_conversion import oven_path, store_path
 from view_directory import clone
+from program_files import program_name, unix_mode
 
 # The managed store a test runner names for the test executables its invocation builds.
 pub const EXECUTABLE_STORE: str = "OVEN_TEST_EXECUTABLES"
@@ -66,8 +65,10 @@ pub def publish_runner_executable(
     mut programs: set[str] = set()
     for name in names:
         source = compiled.joinpath(name)
-        info = symlink_metadata(source.0).map_err((error) => f"{source.0}: {error}")?
-        if (int(info.mode()) & 73) != 0:
+        program = match unix_mode(source.0, false)?:
+            Some(mode) => (mode & 73) != 0
+            None => program_name(name)
+        if program:
             programs.add(name)
         payloads.append(ExecutablePayload(name=name, source=store_path(source)))
     mut writes = begin_compared(store_result(snapshot(root, executable_view(owner)))?)

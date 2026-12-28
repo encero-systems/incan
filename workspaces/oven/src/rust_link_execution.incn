@@ -3,6 +3,7 @@
 from rust::std::process import Command, Stdio
 from std.fs import Path
 from std.json import JsonValue
+from core_process import clear_environment
 from files import json_text, read
 from indexed_link_archive import ArchiveObject
 from observation import file_digest, trace
@@ -22,7 +23,7 @@ pub def compile_link_object(invocation: LinkInvocation) -> Result[ArchiveObject,
     mut command = Command.new(invocation.program.0)
     command.current_dir(invocation.cwd.0)
     command.args(invocation.arguments)
-    command.env_clear()
+    clear_environment(command)
     command.env("LC_ALL", "C")
     command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
     argv = json_text(JsonValue.array([JsonValue.string(arg) for arg in invocation.arguments]))?

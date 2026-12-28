@@ -1,0 +1,14 @@
+"""The place of an absolute host path below a mirror root, as the driver and Oven both read it."""
+
+from rust::std::path import Path as RustPath
+from rust::incan_platform_clock import mirror_relative as native_mirror_relative
+
+
+pub def mirror_relative(path: str) -> Result[str, str]:
+    """
+    The place of the absolute host path `path` below any mirror root, its components joined with `/`: Unix drops the
+    leading `/`; Windows gives `C:\\a\\b` as `C/a/b` and a share as `UNC/server/share/...`. A relative, device or root
+    path and one with a `..` component are refused, the refusal naming the path.
+    """
+    relative = native_mirror_relative(RustPath.new(path)).map_err((error) => str(error))?
+    return Ok(str(relative.to_string_lossy()))

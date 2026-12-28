@@ -1,0 +1,11 @@
+"""A toolchain manifest's paths are joined to the toolchain folder as this host joins paths."""
+
+from std.fs import Path
+from home_paths import located
+
+
+def test_a_manifest_path_is_joined_lexically_and_an_absolute_one_is_kept() -> None:
+    """`.` and `..` collapse below the toolchain folder, and a path that is absolute on this host is kept as written."""
+    assert located(Path("/home/toolchains/a"), "../b/./bin/rustc") == "/home/toolchains/b/bin/rustc"
+    assert located(Path("/home/toolchains/a"), "sysroot//lib") == "/home/toolchains/a/sysroot/lib"
+    assert located(Path("/home/toolchains/a"), "/opt/rust") == "/opt/rust"

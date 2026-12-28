@@ -4,9 +4,9 @@
 //! name for an existing folder makes a junction there. A junction holds an absolute path on a disk of this computer:
 //! moving the folder breaks it, and a network folder cannot be its target.
 
-use crate::environment_names::same_environment_name;
 use crate::file_status::FileStatus;
 use crate::path_spelling::check_new_name;
+use crate::same_environment_name;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;

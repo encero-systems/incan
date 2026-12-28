@@ -2,10 +2,11 @@
 Submit each compilation to an idle driver in the home's pool for its immutable compiler launch identity.
 """
 
-from rust::std::io import Error as IoError, Write, pipe, stderr, stdout
+from rust::std::env::consts import OS
+from rust::std::fs import File
+from rust::std::io import Error as IoError, Read, Seek, SeekFrom, Write, pipe, stderr, stdout
 from rust::std::mem import drop
 from rust::std::ops import Deref
-from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio, id
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
@@ -16,6 +17,7 @@ from std.fs import Path
 from std.fs.locking import FileLock
 from std.json import JsonValue
 from pub::incan_platform.children import retain_child, spawn_detached
+from pub::incan_platform.program_name import named_program
 from pub::incan_platform.ipc import Connection, Listener, listen
 from pub::incan_platform.probes import DeploymentMemory, deployment_memory, usable_physical_memory
 from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
@@ -32,7 +34,7 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import issuing_oven, resident_directory, set_environment, wait_for_command
+from core_process import issuing_oven, owner_scope_argument, resident_directory, set_environment, wait_for_command
 from exit_status import status_code
 from native_macro_handoff import capture_native_macro_handoff, prepare_detached_native_handoff
 from pub::incan_platform.children import ChildTerminal
@@ -62,9 +64,12 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 from trace_adapter import worker_retired, worker_waited
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
 
 # The engine's working budget takes three of the four shares of effective memory.
 const MEMORY_SHARES: int = 4
+# How much of the end of a worker's error stream a failed request shows.
+const ERROR_TAIL_BYTES: u64 = 8192
 const RETENTION_LIMIT: str = "INCAN_WORKER_RETENTION_BYTES"
 const ACTIVATION_SCHEMA: str = "incan.compiler-activation/1"
 # Where the unit and the output sit in a driver invocation `--unit UNIT CRATE OUTPUT SYSROOT [OPTION...]`, as
@@ -226,7 +231,7 @@ pub def activate_record(toolchain: Toolchain, request: RecordMessage, snapshot_a
     clock = begin()
     connected.watch_peer("compiler worker")?
     connected.send(activation_frame(record_frame(request, generation)?, "", "", snapshot_authority.0, {})?)?
-    received = connected.receive()
+    received = connected.receive().map_err((reason) => ended_unexpectedly(reason, endpoint))
     observe_retirements(retirements)?
     payload = received?
     reply = decode_record_message(payload, generation)?
@@ -403,7 +408,7 @@ def submit_compilation(
     connected.watch_peer("compiler worker")?
     connected.send(activation_frame(frame, issuing_oven()?, temporary_root()?, "", context)?)?
     observe_plan_module_dispatch(arguments, "worker", generation)
-    received = connected.receive()
+    received = connected.receive().map_err((reason) => ended_unexpectedly(reason, endpoint))
     observe_retirements(retirement_receipts(endpoint))?
     reply = read_completion(received?, generation)?
     record(Operation.DriverRequest, invocation_key(arguments), clock)
@@ -602,6 +607,44 @@ def start_connection(
         None => return Err("the compiler worker disappeared after readiness")
 
 
+def error_file(endpoint: Endpoint) -> Path:
+    """
+    The slot's error stream where the host gives a worker one, beside its lock file: Windows writes a compiler's fatal
+    errors there, which no request can capture. Like the lock it stays with the slot, and the next start replaces it.
+    """
+    return Path(f"{endpoint.lock}.errors")
+
+
+def ended_unexpectedly(reason: str, endpoint: Endpoint) -> str:
+    """
+    A worker connection that ended without a reply, with the end of the slot's error stream under one line that says
+    the compiler ended unexpectedly. Where the slot has no error stream, or it is empty, the reason stays as it is.
+    """
+    tail = error_tail(error_file(endpoint))
+    if tail == "":
+        return reason
+    return f"{reason}\nthe compiler ended unexpectedly; the end of its error output:\n{tail}"
+
+
+pub def error_tail(path: Path) -> str:
+    """The last `ERROR_TAIL_BYTES` of an error stream as text, each line ended by `\\n`; empty when it is unreadable."""
+    mut file = match File.open(path.0):
+        Ok(opened) => opened
+        Err(_) => return ""
+    length = match file.metadata():
+        Ok(found) => found.len()
+        Err(_) => return ""
+    mut start: u64 = 0
+    if length > ERROR_TAIL_BYTES:
+        start = length - ERROR_TAIL_BYTES
+    if file.seek(SeekFrom.Start(start)).is_err():
+        return ""
+    mut text: bytes = b""
+    if file.read_to_end(text).is_err():
+        return ""
+    return str(RustString.from_utf8_lossy(text)).replace("\r\n", "\n").strip()
+
+
 def retirement_receipts(endpoint: Endpoint) -> Path:
     """The slot carries retirement reasons separately from the closed compiler reply protocols."""
     return Path(f"{endpoint.lock}.retirements")
@@ -690,12 +733,16 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
     with only its immutable launch environment.
     """
     mut listener = listen(f"{endpoint.ready}", false)?
+    mut scoped = ""
     mut command = Command.new(toolchain.driver)
-    set_environment(command, environment)
     if let Some(scope) = environment_value(OWNER_SCOPE)?:
         if scope != "":
             lock = Path(endpoint.lock).name()
-            command.arg0(scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}"))
+            scoped = owner_scope_argument(scope, f"{endpoint.generation}/{lock}")
+            if OS != "windows":
+                name = scoped_program(toolchain.driver, scope, f"{endpoint.generation}/{lock}")
+                command = named_program(toolchain.driver, name)
+    set_environment(command, environment)
     command.arg("--resident").arg(f"{endpoint.socket}").arg(f"{endpoint.generation}")
     command.arg(f"{endpoint.ready}").arg(f"{endpoint.directory}")
     # A worker returns to its own directory after each request, so it must start where nothing deletes it.
@@ -710,7 +757,10 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, environment: dict[str, str]
         JsonValue.string(retirement_receipts(endpoint).0),
     ]))?)?
     clock = begin()
-    started_child = spawn_detached(command, None).map_err((error) => f"cannot start compiler worker: {error}")
+    if scoped != "" and OS == "windows":
+        command.arg(scoped)
+    errors = error_file(endpoint)
+    started_child = spawn_detached(command, Some(errors.0)).map_err((error) => f"cannot start compiler worker: {error}")
     if started_child.is_err():
         discard_file(settings)
     mut child = started_child?

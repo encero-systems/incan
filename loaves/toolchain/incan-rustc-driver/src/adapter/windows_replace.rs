@@ -143,4 +143,31 @@ mod tests {
         assert_eq!(fs::read_to_string(&damaged)?, "damaged");
         Ok(())
     }
+
+    /// A store whose names are longer than 260 characters takes an object, repairs its damaged copy and gives a staged
+    /// object a second name, as a store near the drive's root does.
+    #[test]
+    fn a_store_works_at_a_long_path() -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::{mirror_admitted_object, stable_input_from};
+
+        let folder = tempfile::tempdir()?;
+        let deep = folder.path().join("d".repeat(120)).join("e".repeat(120));
+        let (staging, store, object) = (deep.join("staging"), deep.join("store"), folder.path().join("unit.o"));
+        fs::write(&object, "object bytes")?;
+        let published = stable_input_from(&store, None, &object, "o")?;
+        assert!(published.as_os_str().len() > 260);
+        assert_eq!(fs::read_to_string(&published)?, "object bytes");
+
+        fs::remove_file(&published)?;
+        fs::write(&published, "Object bytes")?;
+        assert_eq!(stable_input_from(&store, None, &object, "o")?, published);
+        assert_eq!(fs::read_to_string(&published)?, "object bytes");
+        assert!(fs::metadata(&published)?.permissions().readonly());
+
+        fs::remove_file(&published)?;
+        let staged = stable_input_from(&staging, None, &object, "o")?;
+        assert_eq!(mirror_admitted_object(&store, &staged, Some(&staging))?, published);
+        assert_eq!(fs::read_to_string(&published)?, "object bytes");
+        Ok(())
+    }
 }

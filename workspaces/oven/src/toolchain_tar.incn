@@ -3,11 +3,15 @@ Stream a deterministic toolchain tar with explicit links to previously written m
 a packed tree.
 """
 
-from rust::std::fs import File as NativeFile, Permissions, copy as copy_file, create_dir, hard_link, set_permissions
+from rust::std::fs import File as NativeFile, copy as copy_file, create_dir, hard_link
 from rust::std::io import Write, copy, pipe
 from rust::std::mem import drop
 from rust::std::os::fd import AsRawFd, OwnedFd
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::env::consts import OS
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_status import FileStatus
+from rust::incan_std_primitives::file_mode import set_file_mode
+from program_files import program_name
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration, UNIX_EPOCH
 from std.compression.gzip import compress_stream as gzip
@@ -146,14 +150,27 @@ def write_file(source: Path, path: str, shared: bool, mut output: BorrowedMut[Na
     if not metadata.is_file():
         return Err(f"{source.0}: toolchain archive expected a regular file")
     size = metadata.len().saturating_resize[int]()
-    bits = metadata.permissions().mode()
-    mode = file_mode(bits & 73u32 != 0u32, shared or bits & 128u32 == 0u32)
+    executable, readonly = member_flags(input, source)?
+    mode = file_mode(executable, shared or readonly)
     output.write_all(member_header(path, mode, size, "0", modified_seconds=PACKED_MTIME)?)
         .map_err((error) => f"{path}: {error}")?
     if copy(input, output).map_err((error) => f"{path}: {error}")? != metadata.len():
         return Err(f"{source.0}: file length changed while packing")
     padding = (BLOCK - size % BLOCK) % BLOCK
     return output.write_all([0u8 for _ in range(padding)]).map_err((error) => f"{path}: {error}")
+
+
+def member_flags(input: Borrowed[NativeFile], source: Path) -> Result[tuple[bool, bool], str]:
+    """
+    Whether a staged member is a program and whether it is read-only. Unix reads both from the mode bits of the open
+    file: any execute bit, and no owner write bit. Windows has no mode bits, so there a program is named `.exe` and a
+    read-only file carries the read-only attribute.
+    """
+    if OS == "windows":
+        info = input.metadata().map_err((error) => f"{source.0}: {error}")?
+        return Ok((program_name(source.name()), info.permissions().readonly()))
+    bits = int(FileStatus.of_file(input).map_err((error) => f"{source.0}: {error}")?.mode)
+    return Ok((bits & 73 != 0, bits & 128 == 0))
 
 
 def file_mode(executable: bool, readonly: bool) -> str:
@@ -213,8 +230,8 @@ def tree_file(source: Path, destination: Path, path: str, shared: bool) -> Resul
     copied = copy_file(source.0, destination.0).map_err((error) => f"cannot pack {path}: {error}")?
     if copied != metadata.len():
         return Err(f"{source.0}: file length changed while packing")
-    bits = metadata.permissions().mode()
-    return pack_metadata(destination, packed_file_mode(bits & 73u32 != 0u32, shared or bits & 128u32 == 0u32))
+    executable, readonly = member_flags(input, source)?
+    return pack_metadata(destination, packed_file_mode(executable, shared or readonly))
 
 
 def pack_metadata(member: Path, mode: int) -> Result[None, str]:
@@ -224,6 +241,6 @@ def pack_metadata(member: Path, mode: int) -> Result[None, str]:
     )?
     opened = NativeFile.open(member.0).map_err((error) => f"{member.0}: {error}")?
     opened.set_modified(packed).map_err((error) => f"{member.0}: {error}")?
-    return set_permissions(member.0, Permissions.from_mode(mode.saturating_resize[u32]())).map_err(
+    return set_file_mode(RustPath.new(member.0), mode.saturating_resize[u32]()).map_err(
         (error) => f"{member.0}: {error}",
     )

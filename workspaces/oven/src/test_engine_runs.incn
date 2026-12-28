@@ -1,7 +1,8 @@
 """Exercise the handoff from a settled build to a running program through the installed Oven."""
 
 from rust::std::process import Command, Stdio
-from rust::std::os::unix::process import CommandExt
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from rust::std::str import from_utf8
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
@@ -181,8 +182,8 @@ class RunFixture:
 
     def call(self, arguments: list[str], invoked: str = "incan") -> Result[None, str]:
         """Run a bounded child of the test with its real exit status."""
-        mut command = self.command(arguments)
-        _ = command.arg0(invoked)
+        mut command = named_program(self.binary, host_program(invoked))
+        command.args(arguments).env("INCAN_BAKERY", self.store.0).env("OVEN_OWNER", "off")
         command.stdout(Stdio.null())
         child = command.spawn().map_err((error) => str(error))?
         return wait_for_exit(Process.from_child(child), START_MS, str(arguments))

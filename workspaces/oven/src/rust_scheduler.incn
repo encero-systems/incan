@@ -10,6 +10,7 @@ from request_environment import get_or
 from observation import trace
 from std.fs import Path
 from loaf_local_graph import LocalFacet
+from pub::incan_platform.probes import usable_physical_memory
 
 
 # An unreadable host memory probe admits only one ordinary compiler at a time.
@@ -181,9 +182,13 @@ def scheduler_jobs() -> int:
 
 def scheduler_memory() -> int:
     """
-    Read physical memory from Darwin's `sysctl hw.memsize` or Linux's `/proc/meminfo`; an unavailable probe fails closed
-    to one 2 GiB unit at a time.
+    Read physical memory from Darwin's `sysctl hw.memsize`, Linux's `/proc/meminfo` or, on Windows, the Platform's
+    `usable_physical_memory`; an unavailable probe fails closed to one 2 GiB unit at a time.
     """
+    if OS == "windows":
+        if let Ok(found) = usable_physical_memory():
+            return found
+        return UNIT_RESERVATION_BYTES
     if OS == "macos":
         match Command.new("/usr/sbin/sysctl").arg("-n").arg("hw.memsize").stderr(Stdio.null()).output():
             Err(_) => pass

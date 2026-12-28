@@ -11,15 +11,17 @@ mode and time. Everything after the unpack is the archive route's own. The tree 
 installer that stops leaves it whole for the next one.
 """
 
-from rust::std::fs import File as NativeFile, Metadata, Permissions, copy as copy_file, create_dir, hard_link
-from rust::std::fs import set_permissions, symlink_metadata
-from rust::std::os::unix::fs import MetadataExt, PermissionsExt
+from rust::std::fs import Metadata, copy as copy_file, create_dir, hard_link, symlink_metadata
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::incan_std_primitives::filesystem import open_to_set_times
+from program_files import program_name, unix_mode
 from rust::incan_std_primitives::file_status import FileStatus
 from pub::incan_platform.store.backing import file_id_text
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from release_trust import Carried
-from toolchain_members import admit_archive_member, admit_packed_links, admit_packed_mode
+from toolchain_members import PACKED_DIRECTORY_MODE, admit_archive_member, admit_packed_links, admit_packed_mode, packed_file_mode
 from pub::incan_platform.archive_entries import ArchiveNames
 
 
@@ -67,7 +69,7 @@ pub def stage_packed_tree(tree: Path, stage: Path) -> Result[None, str]:
     if not root.is_dir():
         return Err(f"packed toolchain {tree.0} is not a directory")
     admit_archive_member("./")?
-    admit_packed_mode("./", int(root.permissions().mode() & 511u32), true)?
+    admit_packed_mode("./", packed_mode(tree, root)?, true)?
     mut staged = StagedTree()
     staged.directories.append((tree, stage))
     stage_members(tree, stage, "./", staged)?
@@ -76,7 +78,7 @@ pub def stage_packed_tree(tree: Path, stage: Path) -> Result[None, str]:
     for index in range(len(staged.directories)):
         source, destination = staged.directories[len(staged.directories) - 1 - index]
         metadata = symlink_metadata(source.0).map_err((error) => f"{source.0}: {error}")?
-        place_metadata(destination, metadata)?
+        place_metadata(destination, metadata, packed_mode(source, metadata)?)?
     return Ok(None)
 
 
@@ -89,7 +91,7 @@ def stage_members(
         target = destination.joinpath(name)
         path = prefix + name
         metadata = symlink_metadata(entry.0).map_err((error) => f"{entry.0}: {error}")?
-        mode = int(metadata.permissions().mode() & 511u32)
+        mode = packed_mode(entry, metadata)?
         if metadata.is_dir():
             admit_archive_member(path + "/")?
             admit_packed_mode(path + "/", mode, true)?
@@ -101,18 +103,18 @@ def stage_members(
             admit_archive_member(path)?
             admit_packed_mode(path, mode, false)?
             staged.names.admit(path[2:], false).map_err((reason) => f"packed toolchain {directory.0}: {reason}")?
-            stage_file(entry, target, path, metadata, staged)?
+            stage_file(entry, target, path, metadata, mode, staged)?
         else:
             return Err(f"unsafe packed toolchain member: {path} is neither a directory nor a regular file")
     return Ok(None)
 
 
 def stage_file(
-    source: Path, destination: Path, path: str, metadata: Metadata, mut staged: BorrowedMut[StagedTree],
+    source: Path, destination: Path, path: str, metadata: Metadata, mode: int, mut staged: BorrowedMut[StagedTree],
 ) -> Result[None, str]:
     """Clone one packed file, or link it to its first staged placement when the tree links it several times."""
-    if metadata.nlink() > 1u64:
-        observed = FileStatus.of_metadata(metadata).map_err((error) => str(error))?
+    observed = FileStatus.of_metadata(metadata).map_err((error) => str(error))?
+    if observed.links > 1:
         object_id = file_id_text(observed.file_id, observed.file_id_high, observed.created)
         key = f"{observed.volume}:{object_id}"
         if let Some(found) = staged.linked.get(key):
@@ -120,7 +122,7 @@ def stage_file(
             linked.placed += 1
             staged.linked[key] = linked
             return hard_link(found.first.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")
-        links = int(metadata.nlink())
+        links = int(observed.links)
         staged.linked[key] = LinkedFile(first=destination, member=path, placed=1, links=links)
     # The stage is private and the copy replaces a file it finds, so a name the stage already holds is refused first.
     if let Ok(_) = symlink_metadata(destination.0):
@@ -128,13 +130,26 @@ def stage_file(
     copied = copy_file(source.0, destination.0).map_err((error) => f"cannot stage {path}: {error}")?
     if copied != metadata.len():
         return Err(f"packed toolchain member {path} changed while it was staged")
-    return place_metadata(destination, metadata)
+    return place_metadata(destination, metadata, mode)
 
 
-def place_metadata(member: Path, metadata: Metadata) -> Result[None, str]:
+pub def packed_mode(path: Path, metadata: Metadata) -> Result[int, str]:
+    """
+    A packed member's mode: its own permission bits on Unix. Windows has none, so there a folder has the mode a pack
+    writes for one, and a file the mode a pack writes for its name (a program ends in `.exe`) and read-only attribute.
+    """
+    match unix_mode(path.0, false)?:
+        Some(bits) => return Ok(bits & 511)
+        None =>
+            if metadata.is_dir():
+                return Ok(PACKED_DIRECTORY_MODE)
+            return Ok(packed_file_mode(program_name(path.name()), metadata.permissions().readonly()))
+
+
+def place_metadata(member: Path, metadata: Metadata, mode: int) -> Result[None, str]:
     """Give a staged member the packed member's modification time, then its mode; only the owner sets either."""
     modified = metadata.modified().map_err((error) => f"{member.0}: {error}")?
-    opened = NativeFile.open(member.0).map_err((error) => f"{member.0}: {error}")?
+    opened = open_to_set_times(member.0).map_err((error) => f"{member.0}: {error}")?
     opened.set_modified(modified).map_err((error) => f"{member.0}: {error}")?
-    mode = metadata.permissions().mode() & 511u32
-    return set_permissions(member.0, Permissions.from_mode(mode)).map_err((error) => f"{member.0}: {error}")
+    bits: u32 = mode.wrapping_resize()
+    return set_file_mode(RustPath.new(member.0), bits).map_err((error) => f"{member.0}: {error}")

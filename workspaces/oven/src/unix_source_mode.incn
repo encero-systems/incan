@@ -1,13 +1,13 @@
 """Apply the RFC 125 executable bit in the already selected Unix source archive stage."""
 
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
 from std.fs import Path
 
 
 pub def set_unix_source_mode(path: Path, executable: bool) -> Result[None, str]:
     """Use the exact regular-file modes of the verified source archive."""
-    mut mode = Permissions.from_mode(420)
+    mut mode: u32 = 420
     if executable:
-        mode = Permissions.from_mode(493)
-    return set_permissions(path.0, mode).map_err((error) => f"{path.0}: {error.to_string()}")
+        mode = 493
+    return set_file_mode(RustPath.new(path.0), mode).map_err((error) => f"{path.0}: {error.to_string()}")

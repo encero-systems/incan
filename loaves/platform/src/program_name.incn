@@ -1,0 +1,14 @@
+"""A program started under another name, as a multi-call executable reads its role from the name it was started by."""
+
+from rust::std::path import Path as RustPath
+from rust::std::process import Command
+from rust::incan_platform_clock import named_program as native_named_program
+
+
+pub def named_program(program: str, name: str) -> Command:
+    """
+    A command that runs `program` as the program called `name`. On Unix the executable at `program` starts with `name`
+    as its first argument. Windows passes no separate first argument, so there it runs the file called `name` beside
+    `program`, such as the hard link `oven.exe` beside `incan.exe`; `name` is then that full file name.
+    """
+    return native_named_program(RustPath.new(program), name)
