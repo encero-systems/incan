@@ -29,6 +29,7 @@ mod rust_module;
 mod syntax;
 mod types;
 
+pub use types::capability_reserved_namespace;
 pub use types::{
     bare_callable_signature, duplicate_callable_adoption, invalid_callable_signature, removed_callable_trait,
 };

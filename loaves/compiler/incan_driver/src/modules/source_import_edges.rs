@@ -4,9 +4,9 @@ use super::{
     BTreeSet, HashMap, ImportKind, ImportPath, ParsedModule, StandardPackageNamespacePolicy,
     canonicalize_source_module_segments, logical_source_import_candidates, stdlib,
 };
-use incan_frontend::module::stdlib_namespace_items;
+use incan_frontend::module::{capability_requirement_modules, stdlib_namespace_items};
 
-/// Collect the source providers each import reads, using the same standard-child classifier as source discovery.
+/// Collect imported and capability-required providers through the same module projection as source discovery.
 /// The owning closure walk supplies the collected-module index and filters its own back edges.
 pub(super) fn direct_local_dep_indexes(
     modules: &[ParsedModule],
@@ -73,6 +73,17 @@ pub(super) fn direct_local_dep_indexes(
                 }
             }
             _ => {}
+        }
+    }
+    for (path, _) in capability_requirement_modules(&modules[module_index].ast) {
+        if let Some(dep_idx) = resolve_local_dep_index(
+            &modules[module_index].path_segments,
+            &path,
+            module_idx_by_key,
+            own_standard_package,
+        ) && dep_idx != module_index
+        {
+            dep_indexes.insert(dep_idx);
         }
     }
     dep_indexes

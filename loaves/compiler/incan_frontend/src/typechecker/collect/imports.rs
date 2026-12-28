@@ -612,7 +612,8 @@ impl TypeChecker {
     ///
     /// `from M import X` and `import M::X` of a declaration `X` (a path that names no module) bind the same item, so
     /// both require `M` to export it (#1561). A name `M` itself imports without `pub` is no export of `M` (RFC 176);
-    /// the module's source and its published namespace alike list only its exports.
+    /// the module's source and its published namespace alike list only its exports. Standard prelude aliases use the
+    /// same canonical namespace here as they do during binding collection.
     pub(super) fn validate_import_visibility(
         &mut self,
         import: &ImportDecl,
@@ -640,13 +641,14 @@ impl TypeChecker {
             }
             _ => return refused,
         };
-        let module = &module;
+        let prelude_namespace = Self::stdlib_prelude_import_namespace(&module);
+        let selected_module = prelude_namespace.as_ref().unwrap_or(&module);
 
         // Only source modules of this unit are checked here; a compiled Loaf's imports are checked against its
         // manifest. The module resolves the way the module graph resolved it, so a standard package's `std.*`
         // spelling of its own module and a sibling-relative path are checked too (#2595).
         let Some(exports) = self
-            .dependency_module_entry_for_path(module, &self.dependency_exports)
+            .dependency_module_entry_for_path(selected_module, &self.dependency_exports)
             .cloned()
         else {
             return refused;
@@ -654,7 +656,7 @@ impl TypeChecker {
         let exported_names = exported_symbol_names(&exports);
         let written = module.to_incan_path();
         for item_name in &item_names {
-            if exported_names.contains(item_name) || self.source_submodule_path(module, item_name).is_some() {
+            if exported_names.contains(item_name) || self.source_submodule_path(selected_module, item_name).is_some() {
                 continue;
             }
             let exporters = self.dependency_modules_exporting(item_name, &exports);

@@ -4,14 +4,10 @@
 use std::path::PathBuf;
 
 use incan_frontend::module::{canonicalize_source_module_segments, resolve_standard_source_module};
-use incan_lang::lang::stdlib::{HOST_AUTHORITY_PACKAGE, STDLIB_NAMESPACES, STDLIB_RUNTIME};
+use incan_lang::lang::stdlib::{HOST_AUTHORITY_PACKAGE, HOST_CAPABILITY_NAMESPACE, STDLIB_NAMESPACES, STDLIB_RUNTIME};
 
 use crate::session::CompilationSession;
 use crate::unit::UnitKind;
-
-/// The submodule of the runtime namespace that holds the host capability declarations, and the prefix of its own
-/// submodules.
-const HOST_MODULE: &str = "host";
 
 /// The collection seeds of the host capability declaration modules, when `session` compiles an executable of the
 /// host-authority package from that package's own sources; no seeds otherwise.
@@ -39,9 +35,9 @@ pub(super) fn host_declaration_seeds(
         return Ok(Vec::new());
     };
     let host_modules = runtime.submodules.iter().filter(|submodule| {
-        **submodule == HOST_MODULE
+        **submodule == HOST_CAPABILITY_NAMESPACE
             || submodule
-                .strip_prefix(HOST_MODULE)
+                .strip_prefix(HOST_CAPABILITY_NAMESPACE)
                 .is_some_and(|rest| rest.starts_with('.'))
     });
     let mut seeds = Vec::new();

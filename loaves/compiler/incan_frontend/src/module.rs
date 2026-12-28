@@ -11,6 +11,7 @@ use incan_lang::lang::stdlib;
 
 mod exports;
 mod source_imports;
+mod source_requirements;
 
 pub use exports::{exported_symbols, exported_type_like_docs};
 pub use source_imports::{
@@ -20,6 +21,7 @@ pub use source_imports::{
     resolve_source_module_import_probing, resolve_standard_source_module, self_import_diagnostic_message,
     stdlib_namespace_items,
 };
+pub use source_requirements::capability_requirement_modules;
 
 /// A resolved local source module import.
 ///
@@ -87,7 +89,8 @@ pub enum SourceModuleImportResolution {
     /// file's own only in case. `message` names the component and why. Source-graph consumers refuse this at the
     /// import.
     Unaddressable { message: String },
-    /// Import is not a source-backed Incan module: a `rust::`, `pub::` or `python` import, or `import this`.
+    /// No source module is selected: a `rust::`, `pub::` or `python` import, `import this`, or a requirement namespace
+    /// candidate that names no source file. A missing requirement retains its probes and is diagnosed by the checker.
     External,
 }
 
@@ -104,10 +107,10 @@ pub struct MissingSourceModule {
     pub module_files: Vec<PathBuf>,
 }
 
-/// One resolved import declaration inside a parsed program.
+/// One resolved source-module request inside a parsed program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProgramSourceImport {
-    /// The import declaration's span.
+    /// The import declaration's or capability requirement's span.
     pub span: Span,
     /// What the import names.
     pub resolution: SourceModuleImportResolution,

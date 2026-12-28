@@ -1,5 +1,8 @@
 //! Module identities, symbol namespaces and origins, and canonical symbol identities.
 
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+
 use super::{Deserialize, SemanticSourceTargetKind, Serialize, fmt};
 
 /// Render a module path into the identity string used by HIR, Body IR, and declaration identities.
@@ -71,10 +74,11 @@ pub struct ScopeDiscriminant(pub usize);
 /// identity for the thing they name.
 ///
 /// Two properties are load-bearing. Equality is decidable structurally, without comparing source spellings or emitted
-/// names — no phase may recover what a reference means from a native symbol name. And identity is stable across the
-/// stages of *one* compilation, not across edits: [`Self::declaration_span`] moves when the file does, so a consumer
-/// needing cross-edit continuity must re-resolve rather than cache.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// names — no phase may recover what a reference means from a native symbol name. Capabilities are identified by their
+/// owner and declaration name, independent of source location: a checkout and an installed copy authorize the same
+/// declaration even when an edit moves it. Other symbols retain positional identity within one compilation and must
+/// be re-resolved across edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalSymbolId {
     /// Which namespace the binding lives in.
     pub namespace: SymbolNamespace,
@@ -86,8 +90,52 @@ pub struct CanonicalSymbolId {
     pub kind: SemanticSourceTargetKind,
     /// Present only for bindings that are not unique within their origin.
     pub scope_discriminant: Option<ScopeDiscriminant>,
-    /// Provenance anchor: the one declaration site.
+    /// Provenance anchor for diagnostics; excluded from capability equality, ordering and hashing.
     pub declaration_span: crate::HirSourceSpan,
+}
+
+/// Borrowed comparison components; capability locations are provenance rather than identity.
+type CanonicalComparisonKey<'a> = (
+    SymbolNamespace,
+    &'a SymbolOrigin,
+    &'a str,
+    &'a SemanticSourceTargetKind,
+    Option<ScopeDiscriminant>,
+    Option<&'a crate::HirSourceSpan>,
+);
+
+impl PartialEq for CanonicalSymbolId {
+    /// Compare the same components used by ordered and hashed authority lookups.
+    fn eq(&self, other: &Self) -> bool {
+        self.comparison_key() == other.comparison_key()
+    }
+}
+
+impl Eq for CanonicalSymbolId {}
+
+impl PartialOrd for CanonicalSymbolId {
+    /// Canonical identities have a total order, with capability provenance excluded.
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CanonicalSymbolId {
+    /// Keep a relocated capability in the same ordered grant-set slot.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.comparison_key().cmp(&other.comparison_key())
+    }
+}
+
+impl Hash for CanonicalSymbolId {
+    /// Hash exactly the components compared for equality, retaining positional identity for other symbols.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (namespace, origin, name, kind, scope, position) = self.comparison_key();
+        (namespace, origin, name, kind, scope).hash(state);
+        if let Some(position) = position {
+            position.hash(state);
+        }
+    }
 }
 
 /// Checked, non-positional context needed to project a nested canonical identity across edits.
@@ -111,6 +159,18 @@ impl fmt::Display for CanonicalStableDeclarationContext {
 }
 
 impl CanonicalSymbolId {
+    /// One structural identity definition for equality, order and hashing; source spans remain serialized unchanged.
+    fn comparison_key(&self) -> CanonicalComparisonKey<'_> {
+        (
+            self.namespace,
+            &self.origin,
+            &self.declaration_name,
+            &self.kind,
+            self.scope_discriminant,
+            (self.kind != SemanticSourceTargetKind::Capability).then_some(&self.declaration_span),
+        )
+    }
+
     /// Render the declaration's dotted source path, for resolving user policy and displaying diagnostics.
     ///
     /// Distinct declarations can have the same spelling. A resolver must report ambiguity and retain the resolved ID.
