@@ -55,6 +55,7 @@ from bakery import (
 )
 from bakery_records import Fact
 from bakery_registration import Registration, lease_unit
+from native_body_reads import body_base, body_reads_match, certify_body_reads
 from unit_registration import registration_label
 from loaf.unit_publication import verified_payload
 from compiler_body_values import SelectedBodyPage
@@ -479,8 +480,10 @@ pub def obtain_executable(
     if key.compiler != "" and ordinary_compilation():
         warnings = warning_identity(key)?
         retained.append(warnings)
-    registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
-    admission = obtain_registered_executable(store, identity, output, unit, retry, recompile, documentation)?
+    mut registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
+    admission = obtain_registered_executable(
+        store, identity, output, unit, retry, recompile, documentation, body_base(key, shared)?, registration,
+    )?
     # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
     runner = runner_store(unit.kind, for_execution)
     let admitted: Borrowed[ExecutableAdmission] = admission
@@ -507,6 +510,7 @@ pub def obtain_executable(
         if defer_publication:
             made.registration = Some(Rc.new(registration))
         else:
+            retained[0] = made.identity
             registration.commit(retained)?
     return Ok(made)
 
@@ -522,17 +526,37 @@ enum ExecutableAdmission:
 
 def obtain_registered_executable(
     store: Path, identity: str, output: Path, unit: UnitDescription, retry: Option[NativeUnit],
-    recompile: bool, documentation: SignatureDocSelection,
+    recompile: bool, documentation: SignatureDocSelection, base: str, mut registration: BorrowedMut[Registration],
 ) -> Result[ExecutableAdmission, str]:
-    """Resolve reuse before and after the producer claim, while the pending registration leases the unit."""
+    """
+    1. Replay an exact conservative identity with its existing payload and documentation checks.
+    2. Validate the registered previous result under leases when only its body envelope differs.
+    3. Claim a miss, repeat the exact lookup, and otherwise admit one compiler activation.
+    """
     label = f"unit {crate_name(unit)} {unit.kind}"
     payload = retry_payload(retry, identity, output.name())?
     foreign_retry = retry is not None and payload is None
+    # 1. An exact envelope covers every body the compiler could read.
     if let Some(fact) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation,
     )?:
         trace(f"{label}: reused")
         return Ok(ExecutableAdmission.Reused(fact))
+    # 2. A previous envelope is reusable only under its compiler-certified narrower reads.
+    if not recompile:
+        candidates = registration.previous_units()?
+        for previous in candidates:
+            if previous == identity:
+                continue
+            previous_payload = retry_payload(retry, previous, output.name())?
+            previous_foreign = retry is not None and previous_payload is None
+            if let Some(fact) = reusable_executable(
+                store, previous, output, previous_payload, false, previous_foreign, unit, documentation,
+            )?:
+                if fact.kind == unit.kind and body_reads_match(store, fact, unit, base)?:
+                    trace(f"{label}: reused (body reads still current)")
+                    return Ok(ExecutableAdmission.Reused(fact))
+    # 3. Equal completed claims still bake once.
     sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
     if let Some(fact) = reusable_executable(
@@ -651,6 +675,7 @@ def bake_executable(
     if not documentation.matches(unit, proof)?:
         _ = staged.remove_tree()
         return Err("published signature documentation changed while the native producer ran")
+    certify_body_reads(staged, body_base(key, shared)?)?
     record_program_origin(unit, staged, key.digest)?
     prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_file, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.

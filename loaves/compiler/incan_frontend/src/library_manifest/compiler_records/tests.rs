@@ -311,6 +311,7 @@ fn check_schema_refusals(records: &[super::CompilerRecord]) -> Result<(), Box<dy
     Ok(())
 }
 
+/// Documentation changes record content without changing the declarations a consumer checks.
 #[test]
 fn a_documentation_only_change_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
@@ -342,6 +343,7 @@ fn republishing_under_another_version_keeps_the_semantic_facts_digest() -> Resul
     Ok(())
 }
 
+/// A changed signature changes both the exact publication and its checking meaning.
 #[test]
 fn a_signature_change_changes_both_digests() -> Result<(), String> {
     let before = digests(PRICE, "0.1.0", FIRST_FILE)?;
@@ -354,6 +356,7 @@ fn a_signature_change_changes_both_digests() -> Result<(), String> {
     Ok(())
 }
 
+/// Publishing equal inputs produces identical record bytes and fact identities.
 #[test]
 fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
     let first = manifest(PRICE, "0.1.0")?
@@ -418,6 +421,7 @@ fn check_typed_signature_transport() -> Result<(), Box<dyn std::error::Error>> {
         record_directory: directory,
         record_content: set.digests.record_content,
         semantic_facts: set.digests.semantic_facts,
+        codegen_facts: set.digests.codegen_facts,
         signature_atlas: String::new(),
     };
     fs::write(&receipt_path, receipt.encode()?)?;
@@ -899,6 +903,7 @@ const PRICES: &str = "pub def price() -> int:\n    \"\"\"The list price.\"\"\"\n
 // A longer docstring moves every later declaration's source span.
 const PRICES_LONGER_DOCUMENTATION: &str = "pub def price() -> int:\n    \"\"\"The list price before any discount.\"\"\"\n    return 1999\n\npub def discount() -> int:\n    return 10\n";
 
+/// Moving later declarations through a longer docstring preserves checking meaning.
 #[test]
 fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let with_default_docs = |source: &str, digest| {
@@ -934,6 +939,7 @@ fn a_longer_docstring_keeps_the_semantic_facts_digest() -> Result<(), String> {
 const ALIASED_RESULT: &str = "pub type Cents = int\n\npub def price() -> Cents:\n    return 1999\n";
 const DIRECT_RESULT: &str = "pub type Cents = int\n\npub def price() -> int  :\n    return 1999\n";
 
+/// Equivalent checked return types preserve facts independently of authored spelling.
 #[test]
 fn a_return_type_spelling_keeps_the_semantic_facts_digest() -> Result<(), String> {
     let aliased = digests(ALIASED_RESULT, "0.1.0", FIRST_FILE)?;
@@ -989,6 +995,7 @@ fn digests_with_bodies(version: u32, content_digest: &str) -> Result<FactDigests
         .digests)
 }
 
+/// Body positions and generic implementations remain separate from consumer checking facts.
 #[test]
 fn moved_governed_bodies_keep_the_semantic_facts_digest() -> Result<(), String> {
     // A longer docstring in Oven's `incan_platform` moved the spans its Body IR carries, so its `.incnbody` bytes, and
@@ -1251,6 +1258,15 @@ fn a_compiled_body_digest_is_not_a_compile_fact() -> Result<(), String> {
     assert_ne!(
         before.record_content, after.record_content,
         "the record still binds the body it names"
+    );
+    assert_ne!(
+        before.codegen_facts, after.codegen_facts,
+        "consumer code changes without rechecking"
+    );
+    let moved = digests_with_compiled_body(&format!("# moved\n{TWICE}"), 1)?;
+    assert_eq!(
+        before.codegen_facts, moved.codegen_facts,
+        "positions are not code-generation inputs"
     );
     let retyped = digests_with_compiled_body(TWICE_OF_TEXT, 1)?;
     assert_ne!(

@@ -6,7 +6,9 @@ use super::{
     PublicationSource, PublishedSource, SurfaceIndex,
     checked_bodies::CheckedBodies,
     crumb_projection::{self, Kind},
-    linked_layout_codec, publication, source_locations, trait_fields,
+    linked_layout_codec, publication, source_locations,
+    surface_facts::declaration_facts,
+    trait_fields,
 };
 use crate::{HirSourceSpan, canonical_module_identity};
 
@@ -55,7 +57,7 @@ pub struct PreparedSurface {
 }
 
 /// Semantic evidence collected before a consumer-visible implementation is separated into an addressed body.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExecutableDeclarationFacts {
     /// Direct declarations required to check or execute this fragment.
     pub requirements: BTreeSet<CanonicalSymbolId>,
@@ -83,6 +85,8 @@ pub struct SurfaceFragments {
     refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
     receivers: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     receiver_context: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
+    /// Per-method evidence owned only until this producer encodes its fragments.
+    receiver_facts: BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>,
     /// The statics the plan must define before the fragments may be published.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
@@ -131,7 +135,7 @@ impl SurfaceFragments {
             .map(|modules| CheckedBodies::collect(modules, library, checked_archive))
             .transpose()?;
         let declaration_facts = if bodies.is_some() {
-            declaration_facts(&mut self.admitted)?
+            declaration_facts(&mut self.admitted, &self.receiver_facts)?
         } else {
             BTreeMap::new()
         };
@@ -180,38 +184,6 @@ impl SurfaceFragments {
             uncovered,
         })
     }
-}
-
-/// Take the existing portable closure as authority and bind its authored bodies without retaining a second frame.
-fn declaration_facts(
-    admitted: &mut BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
-) -> Result<BTreeMap<CanonicalSymbolId, ExecutableDeclarationFacts>, ExecutableRepresentationError> {
-    admitted
-        .iter_mut()
-        .map(|(identity, entry)| {
-            let body_digest = entry
-                .declaration
-                .portable_body_mut()
-                .map(|body| {
-                    let value = crate::semantic_digest::body_semantic_digest(body)
-                        .map_err(|error| malformed(error.to_string()))?;
-                    let value = value
-                        .strip_prefix("sha256:")
-                        .ok_or_else(|| malformed("invalid checked body digest"))?;
-                    let mut digest = [0; 32];
-                    hex::decode_to_slice(value, &mut digest).map_err(|error| malformed(error.to_string()))?;
-                    Ok::<_, ExecutableRepresentationError>(digest)
-                })
-                .transpose()?;
-            Ok((
-                identity.clone(),
-                ExecutableDeclarationFacts {
-                    requirements: entry.requirements.clone(),
-                    body_digest,
-                },
-            ))
-        })
-        .collect()
 }
 
 /// Prepare one producer surface. Source-only interfaces cannot promise native storage and keep the original
@@ -267,17 +239,28 @@ pub fn prepare_surface_fragments(
         );
     }
     retain_only_satisfiable(library, &mut admitted, &mut declarations);
-    let mut receivers = if native_storage {
+    let (mut receivers, mut receiver_facts) = if native_storage {
         let classes = public
             .iter()
             .filter(|owner| owner.kind == crate::SemanticSourceTargetKind::Class && admitted.contains_key(*owner))
             .cloned()
             .collect();
-        super::class_receivers::project_receivers(modules, library, &classes, &candidates, unrepresentable)
+        super::class_receivers::project_receivers(modules, library, &classes, &candidates, unrepresentable)?
     } else {
-        BTreeMap::new()
+        (BTreeMap::new(), BTreeMap::new())
     };
     let receiver_context = retain_reachable(library, public, &mut admitted, &mut declarations, &mut receivers);
+    let retained_members: BTreeSet<_> = receivers
+        .values()
+        .filter_map(|entry| {
+            let ExecutableDeclaration::ClassReceiverBodies(bundle) = &entry.declaration else {
+                return None;
+            };
+            Some(bundle.bodies.iter().filter_map(|body| body.canonical.as_ref()))
+        })
+        .flatten()
+        .collect();
+    receiver_facts.retain(|member, _| retained_members.contains(member));
     for coverage in declarations.values_mut() {
         if matches!(coverage, DeclarationCoverage::TypeContext { owner } if !admitted.contains_key(owner)) {
             *coverage = DeclarationCoverage::Uncovered(CoverageReason::RequiredDeclarationUnavailable);
@@ -303,6 +286,7 @@ pub fn prepare_surface_fragments(
         refusal_sites,
         receivers,
         receiver_context,
+        receiver_facts,
         linked_statics,
     })
 }

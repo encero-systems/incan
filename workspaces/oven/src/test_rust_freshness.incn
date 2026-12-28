@@ -725,7 +725,8 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
     )?
     stamp = installed.joinpath("library.oven-inputs")
     record(stamp, key, [artifact, graph, dependencies])?
-    record(installed.joinpath("library.graph-inputs"), rust_library_graph_key(key, toolchain.driver)?, [graph])?
+    observer = rust_library_graph_key(key, toolchain.driver)?
+    record(installed.joinpath("library.graph-inputs"), observer, [graph])?
     record_portable(installed, key, [artifact, graph, dependencies])?
     verify_installed_producer_preflight(facet, declared, request, built, artifact)?
     # 2. The selected producer is returned, rather than creating a consumer-local library with the same identity.
@@ -864,8 +865,9 @@ def verify_relocated_rust_producer(
         None => return Err("relocation fixture has no selected toolchain")
 
     driver = Path(toolchain.driver)
+    attempts = artifact.parent().parent().joinpath("relocated-graph-attempts")
     script = "#!/bin/sh\nset -eu\n[ \"$1\" = --rust-codegraph ] || exit 2\n"
-    write(driver, script + "printf 'relocated checked graph' > \"$2\"\n")?
+    write(driver, script + f"printf x >> '{attempts.0}'\n" + "printf 'relocated checked graph' > \"$2\"\n")?
     make_executable(driver)?
     _ = compile_rust_library(facet, declared, output, selected, built, [])?
     # 2. A fresh installation changes paths, inodes and status-change times, while preserving complete bytes.
@@ -903,6 +905,13 @@ def verify_relocated_rust_producer(
     assert retained.reused and retained.artifact == moved.0
     assert read(moved)? == "one installed library"
     assert not output.is_dir()
+    # The copied native proof covers the old graph's bytes but cannot name its observer anew. A changed observer
+    # refreshes those declarations once, and the next request retains that refresh without another native compile.
+    refreshed_graph = installed_native_state(directory)?.joinpath("data.incngraph")
+    assert read(refreshed_graph)? == "relocated checked graph", "relocation relabeled the shipped observer"
+    assert read(attempts)? == "xx", "relocation did not refresh the changed observer exactly once"
+    _ = compile_rust_library(facet, declared, output, moved_request, relocated, [])?
+    assert read(attempts)? == "xx", "equal-observer relocation lost graph reuse"
     # A compiler with other content refuses, though the relocated proof covers every other input.
     moved_request.native_compiler = "another compiler installed elsewhere"
     require_installed_refusal(facet, declared, output, moved_request, relocated, "compiler")?

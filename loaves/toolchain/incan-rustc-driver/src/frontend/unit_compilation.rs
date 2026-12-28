@@ -506,6 +506,7 @@ impl<'a> UnitIntake<'a> {
 /// Borrow the same authenticated dependency index after releasing the checker's owned projections.
 #[derive(Debug)]
 struct PlanDependencies {
+    bodies: super::native_body_reads::BodyReads,
     loaves: Arc<incan_frontend::loaf_index::LoafIndex>,
     definitions: Mutex<BTreeMap<String, Option<RustDefinition>>>,
     generations: Mutex<BTreeMap<String, Option<Arc<str>>>>,
@@ -517,6 +518,7 @@ impl PlanDependencies {
     /// Retain the checked dependency producer and memoize only demanded key components.
     fn new(loaves: &Arc<incan_frontend::loaf_index::LoafIndex>) -> Self {
         Self {
+            bodies: super::native_body_reads::BodyReads::default(),
             loaves: Arc::clone(loaves),
             definitions: Mutex::default(),
             generations: Mutex::default(),
@@ -525,6 +527,11 @@ impl PlanDependencies {
 }
 
 impl incan_lowering::PlanDependencySource for PlanDependencies {
+    /// Add the body selected by native lowering to this request's certificate.
+    fn record_body(&self, identity: &incan_semantics_core::CanonicalSymbolId) -> Result<(), String> {
+        self.bodies.record(&self.loaves, identity)
+    }
+
     /// Follow the admitted Rust path lookup to the defining declaration.
     fn definition(&self, path: &str) -> Option<RustDefinition> {
         let mut definitions = self.definitions.lock().ok()?;

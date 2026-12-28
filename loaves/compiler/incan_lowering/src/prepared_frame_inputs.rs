@@ -160,6 +160,7 @@ impl<'a> FrameScope<'a> {
         role: CheckedBodyRole,
         source: usize,
     ) -> Result<Option<NativeExecutableInput<'a>>, String> {
+        self.program.recorded.record_body(body)?;
         if let Some(meaning) = callable.and_then(|position| self.inherited.get(&position)) {
             return Ok(Some(NativeExecutableInput::Inherited(meaning)));
         }

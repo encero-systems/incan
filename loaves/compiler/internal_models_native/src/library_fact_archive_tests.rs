@@ -145,7 +145,8 @@ fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
 }
 
 /// A fact set reopened by one process at the same file generation keeps its directory digest without hashing it;
-/// another path, a rewrite in place and a replacement are each hashed again.
+/// another path, a rewrite in place and a replacement are each hashed again. Body readers admit both manifest digest
+/// spellings but refuse a different manifest.
 #[test]
 fn a_reopened_fact_set_hashes_its_directory_once_per_file_generation() -> Result<(), String> {
     let root = std::env::temp_dir().join(format!("fact-directory-digests-{}", std::process::id()));
@@ -159,8 +160,10 @@ fn a_reopened_fact_set_hashes_its_directory_once_per_file_generation() -> Result
 fn reopened_directories(root: &Path) -> Result<(), String> {
     let manifest = root.join("first.incnlib");
     let records = manifest.with_extension(super::FACT_SET_EXTENSION);
-    std::fs::write(&records, fact_set_bytes("first")?).map_err(|why| why.to_string())?;
+    let bytes = fact_set_bytes("first")?;
+    std::fs::write(&records, &bytes).map_err(|why| why.to_string())?;
     let first = PublishedFactSet::open(&manifest)?.directory_digest;
+    body_archive_identities(&manifest, &bytes, &first)?;
     let marker = "0".repeat(64);
 
     // The same generation: the recorded digest is returned.
@@ -184,6 +187,39 @@ fn reopened_directories(root: &Path) -> Result<(), String> {
     std::fs::copy(&records, &staged).map_err(|why| why.to_string())?;
     std::fs::rename(&staged, &records).map_err(|why| why.to_string())?;
     assert_eq!(PublishedFactSet::open(&manifest)?.directory_digest, rewritten);
+    Ok(())
+}
+
+/// A body reader accepts the compiler's qualified identity and Oven's raw digest for one exact receipt, while a
+/// different manifest still prints both identities and refuses admission.
+fn body_archive_identities(manifest: &Path, records: &[u8], directory: &str) -> Result<(), String> {
+    use crate::native_body_reads::NativeBodyArchive;
+
+    let marker = b"published manifest";
+    std::fs::write(manifest, marker).map_err(|why| why.to_string())?;
+    let digest = format!("{:x}", Sha256::digest(marker));
+    let receipt = super::FactSetReceipt {
+        manifest_digest: digest.clone(),
+        record_set_payload: format!("{:x}", Sha256::digest(records)),
+        record_directory: directory.to_owned(),
+        record_content: directory.to_owned(),
+        semantic_facts: String::new(),
+        codegen_facts: String::new(),
+        signature_atlas: String::new(),
+    };
+    std::fs::write(manifest.with_extension("incnfacts"), receipt.encode()?).map_err(|why| why.to_string())?;
+    let path = manifest.to_str().ok_or("test manifest path is not UTF-8")?;
+    let qualified = format!("sha256:{digest}");
+    for identity in [&digest, &qualified] {
+        let _ = NativeBodyArchive::open(path, identity)?;
+    }
+    let another = "0".repeat(64);
+    let Err(reason) = NativeBodyArchive::open(path, &format!("sha256:{another}")) else {
+        return Err("a body reader admitted a receipt of another manifest".into());
+    };
+    assert!(reason.contains("receipt names another manifest"), "{reason}");
+    assert!(reason.contains(&format!("selected {another}")), "{reason}");
+    assert!(reason.contains(&format!("receipt {digest}")), "{reason}");
     Ok(())
 }
 

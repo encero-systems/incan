@@ -486,7 +486,9 @@ def manifest_facts(path: Path, payload: str) -> Result[Option[str], str]:
     published = facts_path(path)
     if not published.is_file():
         return Ok(None)
-    return published_archive_semantic_facts(published.0, payload)
+    match published_archive_semantic_facts(published.0, payload):
+        Ok(facts) => return Ok(facts)
+        Err(_) => return Ok(None)
 
 
 pub def published_facts(path: Path) -> Result[Option[str], str]:

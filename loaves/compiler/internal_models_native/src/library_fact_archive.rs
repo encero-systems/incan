@@ -46,7 +46,10 @@ mod directories;
 mod source;
 use source::{RecordSource, read_directory, read_payload, read_range};
 
-pub use receipt::{FactSetReceipt, published_archive_semantic_facts};
+pub use receipt::{
+    ARCHIVE_RECEIPT_MODEL, FactSetReceipt, MAX_RECEIPT_BYTES, published_archive_codegen_facts,
+    published_archive_semantic_facts,
+};
 
 /// Extension of a baked compiler record set next to the library artifact.
 pub const FACT_SET_EXTENSION: &str = "incnrecords";
@@ -736,7 +739,13 @@ impl FactSetReceipt {
         let path = manifest.with_extension("incnfacts");
         let receipt = Self::read_path(&path).map_err(|error| invalid(&path, &error))?;
         if receipt.manifest_digest != manifest_digest {
-            return Err(invalid(&path, "receipt names another manifest"));
+            return Err(invalid(
+                &path,
+                &format!(
+                    "receipt names another manifest: selected {manifest_digest}, receipt {}",
+                    receipt.manifest_digest
+                ),
+            ));
         }
         Ok(receipt)
     }

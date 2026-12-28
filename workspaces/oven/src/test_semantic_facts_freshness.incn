@@ -13,7 +13,7 @@ from pub::incan_platform.error_text import io_result
 from observation import file_digest
 from unit import UnitDescription
 from unit_publication import facts_path, record_payload
-from unit_freshness import fingerprint
+from unit_freshness import fingerprint, loaf_identities
 from freshness_fixtures import fixture, unit_key, write
 
 
@@ -84,6 +84,12 @@ pub def test_a_documentation_edit_in_a_dependency_keeps_its_consumers_identities
     publish(manifest, "{\"fixture\":\"dependency, redocumented\"}", "redocumented dependency", "facts one")?
     assert unit_key(library, setup.toolchain)?.digest == first_library, "a library consumer is not rekeyed"
     assert unit_key(setup.unit, setup.toolchain)?.digest == first_program, "the program is not rekeyed"
+    # Body aggregates conservatively change native keys; a slot certificate authorizes narrower executable reuse.
+    checked = loaf_identities(setup.unit)?
+    publish(manifest, "generic body changed", "changed body", "facts one", bodies="edited bodies")?
+    assert loaf_identities(setup.unit)? == checked, "a body edit changed checking facts"
+    assert unit_key(library, setup.toolchain)?.digest == first_library, "unused bodies changed library checking inputs"
+    assert unit_key(setup.unit, setup.toolchain)?.digest != first_program, "body envelope did not change native identity"
     # 4. A change to what consumers compile against.
     publish(manifest, "{\"fixture\":\"dependency, new signature\"}", "changed dependency", "facts two")?
     assert unit_key(library, setup.toolchain)?.digest != first_library, "a facts change rekeys a library consumer"
@@ -97,13 +103,16 @@ def library_consumer(program: UnitDescription) -> UnitDescription:
     return library
 
 
-def publish(manifest: Path, text: str, producer: str, facts: str) -> Result[None, str]:
+def publish(
+    manifest: Path, text: str, producer: str, facts: str, bodies: str = "unchanged bodies",
+) -> Result[None, str]:
     """Write a manifest and the compiler's semantic facts for its exact bytes, then record its publication."""
     write(manifest, text)?
     digest = file_digest(manifest)?
     receipt = FactSetReceipt(
         manifest_digest=digest, semantic_facts=fingerprint([facts])?,
-        record_content=digest, record_directory=digest, record_set_payload=digest, signature_atlas="",
+        codegen_facts=fingerprint([bodies])?, record_content=digest, record_directory=digest,
+        record_set_payload=digest, signature_atlas="",
     )
     publish_binary(facts_path(manifest), receipt.encode()?)?
     return record_payload(manifest, fingerprint([producer])?)

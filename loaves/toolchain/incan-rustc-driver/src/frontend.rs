@@ -52,6 +52,7 @@ mod namespace_executable;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
 mod namespace_preparation;
+mod native_body_reads;
 mod native_loaf_receipt;
 mod signature_documentation;
 pub(crate) mod source_keys;

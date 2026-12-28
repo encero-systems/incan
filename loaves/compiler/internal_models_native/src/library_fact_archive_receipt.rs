@@ -3,18 +3,20 @@
 use std::{fs::File, io::Read, path::Path};
 
 use internal_models_bindings::{RowRecord, Value, binary_message, read_field_at, row_key};
-use serde::Deserialize;
 
 use crate::crumb_rows::{ModelField, decode_rows, encode_rows, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::admit_graph_row;
 
 const SELECTOR: &[u8] = b"libarc\0";
-const MODEL: &str = "compiler.library.archive-receipt/2";
-const LEGACY_SCHEMA: &str = "incan.loaf-facts/1";
-const MAX_RECEIPT_BYTES: i64 = 16 * 1024;
+/// The required receipt contract; publication keys bind this beside their record layout.
+pub const ARCHIVE_RECEIPT_MODEL: &str = "compiler.library.archive-receipt/3";
+/// The maximum encoded receipt size, shared by bounded freshness reads and the codec.
+pub const MAX_RECEIPT_BYTES: i64 = 16 * 1024;
 const MANIFEST: &[u8] = b"manife";
 const SEMANTIC: &[u8] = b"semant";
-const FIELDS: [(&[u8], &str); 6] = [
+const CODEGEN: &[u8] = b"codege";
+const FIELDS: [(&[u8], &str); 7] = [
+    (CODEGEN, "codegen_facts"),
     (b"conten", "record_content"),
     (b"direct", "record_directory"),
     (MANIFEST, "manifest_digest"),
@@ -24,7 +26,7 @@ const FIELDS: [(&[u8], &str); 6] = [
 ];
 
 /// The publication envelope, physical archive and logical compiler records each have their own digest.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FactSetReceipt {
     /// Digest of the library publication envelope that selected this archive.
     pub manifest_digest: String,
@@ -36,23 +38,17 @@ pub struct FactSetReceipt {
     pub record_content: String,
     /// Compilation meaning of the published records.
     pub semantic_facts: String,
+    /// Stable bodies the consumer compiles, independently of checking facts and archive positions.
+    pub codegen_facts: String,
     /// Relative shared signature transport selected by a packed archive, or empty for inline cells.
-    #[serde(default)]
     pub signature_atlas: String,
-}
-
-/// The predecessor format is read at admission for already installed toolchains.
-#[derive(Deserialize)]
-struct LegacyReceipt {
-    schema: String,
-    #[serde(flatten)]
-    receipt: FactSetReceipt,
 }
 
 impl FactSetReceipt {
     /// Store the exact publication and archive evidence as independent required Crumb fields.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let values = [
+            &self.codegen_facts,
             &self.record_content,
             &self.record_directory,
             &self.manifest_digest,
@@ -75,17 +71,10 @@ impl FactSetReceipt {
         )
     }
 
-    /// Admit one typed receipt, or the JSON receipt format of an already published Loaf.
+    /// Decode only the current typed receipt. Freshness callers treat a refused decode as absent evidence.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if i64::try_from(bytes.len()).map_or(true, |length| length > MAX_RECEIPT_BYTES) {
             return Err("library archive receipt exceeds its byte limit".into());
-        }
-        if bytes.starts_with(b"{") {
-            let legacy: LegacyReceipt = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-            if legacy.schema != LEGACY_SCHEMA {
-                return Err("invalid predecessor library archive receipt schema".into());
-            }
-            return Ok(legacy.receipt);
         }
         let mut rows = decode_rows(bytes, &vec![description()], MAX_RECEIPT_BYTES)?;
         let Some(row) = rows.pop().filter(|row| row.key == SELECTOR && rows.is_empty()) else {
@@ -106,19 +95,21 @@ impl FactSetReceipt {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let [
+            codegen_facts,
             record_content,
             record_directory,
             manifest_digest,
             record_set_payload,
             semantic_facts,
             signature_atlas,
-        ] = <[String; 6]>::try_from(values).map_err(|_| "incomplete library archive receipt")?;
+        ] = <[String; 7]>::try_from(values).map_err(|_| "incomplete library archive receipt")?;
         Ok(Self {
             manifest_digest,
             record_set_payload,
             record_directory,
             record_content,
             semantic_facts,
+            codegen_facts,
             signature_atlas,
         })
     }
@@ -133,7 +124,7 @@ impl FactSetReceipt {
 pub fn published_archive_semantic_facts(path: &str, manifest_digest: &str) -> Result<Option<String>, String> {
     let path = Path::new(path);
     read_receipt_bytes(path)
-        .and_then(|bytes| select_semantic_facts(&bytes, manifest_digest))
+        .and_then(|bytes| select_fact(&bytes, manifest_digest, SEMANTIC))
         .map_err(|reason| format!("{}: {reason}", path.display()))
 }
 
@@ -147,14 +138,20 @@ fn read_receipt_bytes(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Bind the manifest before materializing the selected semantic evidence.
-fn select_semantic_facts(bytes: &[u8], manifest_digest: &str) -> Result<Option<String>, String> {
-    if bytes.starts_with(b"{") {
-        let receipt = FactSetReceipt::decode(bytes)?;
-        return Ok((receipt.manifest_digest == manifest_digest).then_some(receipt.semantic_facts));
-    }
+/// Select the body evidence only from the required current receipt bound to this manifest.
+pub fn published_archive_codegen_facts(path: &str, manifest_digest: &str) -> Result<Option<String>, String> {
+    read_receipt_bytes(Path::new(path))
+        .and_then(|bytes| select_fact(&bytes, manifest_digest, CODEGEN))
+        .map_err(|reason| format!("{path}: {reason}"))
+}
+
+/// Bind the manifest before materializing the selected evidence, without decoding other receipt fields.
+fn select_fact(bytes: &[u8], manifest_digest: &str, selected: &[u8]) -> Result<Option<String>, String> {
     let mut budget = operation_budget(MAX_RECEIPT_BYTES * 4)?;
-    let rows = admit_graph_row(bytes, &description(), &mut budget, MAX_RECEIPT_BYTES)?;
+    let Ok(rows) = admit_graph_row(bytes, &description(), &mut budget, MAX_RECEIPT_BYTES) else {
+        // An unknown receipt is absent evidence. The producer must publish the current contract.
+        return Ok(None);
+    };
     if row_key(&rows, 0) != SELECTOR {
         return Err("unexpected library archive receipt selector".into());
     }
@@ -168,11 +165,15 @@ fn select_semantic_facts(bytes: &[u8], manifest_digest: &str) -> Result<Option<S
     if field(MANIFEST)? != manifest_digest {
         return Ok(None);
     }
-    field(SEMANTIC).map(Some)
+    field(selected).map(Some)
 }
 
 /// Describe the named fields in canonical identity order for both writer and reader.
 fn description() -> internal_models_bindings::Description {
     let fields = FIELDS.map(|(identity, name)| ModelField::new(identity, name, "string"));
-    model_description(SELECTOR, MODEL, &fields)
+    model_description(SELECTOR, ARCHIVE_RECEIPT_MODEL, &fields)
 }
+
+#[cfg(test)]
+#[path = "library_fact_archive_receipt_tests.rs"]
+mod tests;

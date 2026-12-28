@@ -85,6 +85,8 @@ impl CheckedUnit<'_> {
             (Some(pages), Some(output)) => pages.prepare_layouts(program, &self.project_root, output)?,
             _ => Arc::default(),
         };
+        let body_reads = Arc::new(PlanDependencies::new(&program.dependencies.loaves));
+        Arc::make_mut(&mut recorded).select_dependencies(body_reads.clone());
         let file = program
             .files
             .get(program.entry)
@@ -146,7 +148,14 @@ impl CheckedUnit<'_> {
                 }
             }
         }
-        self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)
+        let prepared = self.prepare_settled_native(arguments, recorded, bodies.as_deref(), fragments)?;
+        let directory = self.output.parent().ok_or("native output has no staging directory")?;
+        let certificate = body_reads.bodies.certificate()?;
+        std::fs::write(
+            directory.join(internal_models_native::native_body_reads::NATIVE_BODY_READS_FILE),
+            certificate.encode()?,
+        )?;
+        Ok(prepared)
     }
 
     /// Settle the checked declarations and every native frame, then give up the checked program they came from.
@@ -290,10 +299,6 @@ impl CheckedUnit<'_> {
             self.dependencies.open_native_callables = activation.select(manifest, self.mixed_name.is_some())?;
         }
         let program = &mut self.program;
-        if self.native_products.is_some() {
-            let dependencies = Arc::new(PlanDependencies::new(&program.dependencies.loaves));
-            Arc::make_mut(&mut recorded).select_dependencies(dependencies);
-        }
         let file = program
             .files
             .get(program.entry)

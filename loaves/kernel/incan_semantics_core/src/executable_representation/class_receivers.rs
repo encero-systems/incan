@@ -55,6 +55,12 @@ impl ClassReceiverMembers {
     }
 }
 
+/// The receiver fragments and their producer-only per-method facts; neither repeats executable bodies.
+pub(super) type ReceiverProjection = (
+    BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
+    BTreeMap<CanonicalSymbolId, super::ExecutableDeclarationFacts>,
+);
+
 /// Project the class's receiver members with the same checked publication audit as other caller-instantiable bodies.
 /// A compiled declaration frame does not authorize reconstruction when its original body cannot be projected. An
 /// ancestor of another package has its receiver members in that package's own section.
@@ -64,7 +70,7 @@ pub(super) fn project_receivers(
     public: &BTreeSet<CanonicalSymbolId>,
     candidates: &BTreeSet<CanonicalSymbolId>,
     unrepresentable: &BTreeSet<CanonicalSymbolId>,
-) -> BTreeMap<CanonicalSymbolId, AdmittedDeclaration> {
+) -> Result<ReceiverProjection, super::ExecutableRepresentationError> {
     let parents: BTreeMap<_, _> = modules
         .iter()
         .flat_map(|module| &module.nominal_declarations)
@@ -86,6 +92,7 @@ pub(super) fn project_receivers(
         }
     }
     let mut admitted = BTreeMap::new();
+    let mut body_facts = BTreeMap::new();
     for module in modules {
         let native_callables = module.loaf_callables.iter().collect::<Vec<_>>();
         for owner in &module.nominal_declarations {
@@ -107,11 +114,25 @@ pub(super) fn project_receivers(
                 if unrepresentable.contains(identity) {
                     continue;
                 }
-                let Ok((projected, required)) =
+                let Ok((mut projected, required)) =
                     publication::project_callable(source, module, library, candidates, &native_callables, &mut None)
                 else {
                     continue;
                 };
+                if !matches!(
+                    &projected,
+                    ExecutableDeclaration::Body(_) | ExecutableDeclaration::NativeBody { .. }
+                ) {
+                    continue;
+                }
+                let body_digest = super::surface_facts::declaration_digest(&mut projected)?;
+                body_facts.insert(
+                    identity.clone(),
+                    super::ExecutableDeclarationFacts {
+                        requirements: required.clone(),
+                        body_digest,
+                    },
+                );
                 match projected {
                     ExecutableDeclaration::Body(body) => collected.bodies.push(*body),
                     ExecutableDeclaration::NativeBody { body, callables } => {
@@ -142,7 +163,7 @@ pub(super) fn project_receivers(
             );
         }
     }
-    admitted
+    Ok((admitted, body_facts))
 }
 
 /// A getter or instance method is in the physical declaration of the owner whose receiver its frame takes.

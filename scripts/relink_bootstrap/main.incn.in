@@ -9,7 +9,7 @@ from relink import Relink, relink_arguments, run_bootstrap
 from relink_install_mode import DriverInstall, driver_install, installs
 from relink_support_check import (
     CHECK_BEFORE_OPTION, CHECK_COMPILER_OPTION, CHECK_RUST_OPTION, SINCE_OPTION, SUPPORT_OPTION, batch_loaves,
-    check_manifests, run_support_check,
+    check_manifests, compiler_support_helper, run_support_check,
 )
 from toolchain_native import run_native_support
 
@@ -65,7 +65,7 @@ def check_compiler(arguments: list[str], options: list[str]) -> Result[None, str
         return Err(f"{CHECK_COMPILER_OPTION} checks with the Oven route's builds: set INCAN_DRIVER_INSTALL=oven")
     selected, helper = selected_relink(arguments, profile, false)?
     built = run_bootstrap(selected, helper, arguments[7] == "true")?
-    return run_support_check(selected, helper, [], compiler=Some(built))
+    return run_support_check(selected, compiler_support_helper(built)?, [], compiler=Some(built))
 
 
 def check_support(arguments: list[str], profile: str, loaves: list[str]) -> Result[None, str]:

@@ -102,8 +102,16 @@ model Steps:
     pub collect: bool = false
     # Whether each run's tests pass; every run passes when this is empty.
     pub passes: list[bool] = []
+    # The runtime failure an expected failing step must report, so a compile error cannot satisfy it.
+    pub failure_message: str = ""
     # How many bodies of the test module each run lowers; not counted when this is empty.
     pub lowered: list[int] = []
+    # Native compiler activations for the consumer, independent of check or lowering reuse.
+    pub compiled: list[int] = []
+    # The final source version is also built independently in an empty Bakery.
+    pub fresh_last: bool = false
+    # Edits written before each selected source, without a build between them.
+    pub intervening: list[list[str]] = []
 
 
 pub def test_a_library_edit_that_moves_a_declaration_keeps_the_stored_check() -> Result[None, str]:
@@ -122,13 +130,17 @@ pub def test_a_library_edit_that_moves_a_declaration_keeps_the_stored_check() ->
         "    return values[index - 0]\n",
         "    # the same element\n    return values[index - 0]\n",
     ]
-    return run_steps(Steps(
+    run_steps(Steps(
         manifest=LIBRARY,
         sources=[("tests/test_cells.incn", PLAIN_TEST)],
         command=["test"],
         libraries=[f"{header}{body}" for body in bodies],
         expected=[1, 0, 0, 0],
-    ))
+    ))?
+    run_steps(generic_body_steps())?
+    run_steps(generic_reuse_steps())?
+    generic_escape_steps()?
+    return Ok(None)
 
 
 pub def test_a_library_edit_that_moves_overloads_keeps_the_stored_check() -> Result[None, str]:
@@ -214,6 +226,46 @@ pub def test_a_body_edit_of_a_library_generic_is_observed_by_a_warm_test_run() -
     ))
 
 
+def generic_body_steps() -> Steps:
+    """Edit a used body, return to its original identity, then build independently without a target view."""
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
+    return Steps(
+        manifest=PROGRAM,
+        sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", GENERIC_TEST)],
+        command=["test", "src/test_cells.incn"],
+        libraries=[
+            f"{header}    return 1\n", f"{header}    return 2\n",
+            f"{header}    return 1\n", f"{header}    return 1\n",
+        ],
+        expected=[1, 0, 0, 1], compiled=[1, 1, 0, 1], passes=[true, false, true, true],
+        failure_message='Error: "pick returned another value"', fresh_last=true,
+        intervening=[[], [], [f"{header}    return 3\n", f"{header}    return 2\n"], []],
+    )
+
+
+def generic_reuse_steps() -> Steps:
+    """Documentation, positions and unused generic bodies keep the consumer's check, lowering and native unit."""
+    header = "\"\"\"Helpers.\"\"\"\n\n\npub def pick[T](value: T) -> int:\n"
+    body = "    return 1\n"
+    documented = f"{header}    \"\"\"Pick a value.\"\"\"\n{body}"
+    unused = "\n\npub def unused[T](value: T) -> int:\n    return 7\n"
+    return Steps(
+        manifest=PROGRAM,
+        sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", GENERIC_TEST)],
+        command=["test", "src/test_cells.incn"],
+        libraries=[
+            documented + unused,
+            "# positions moved\n" + documented + unused,
+            documented.replace("Pick a value.", "The same result with longer documentation.") + unused,
+            f"{header}    # an implementation comment\n{body}" + unused,
+            f"{header}    # an implementation comment\n{body}" + unused.replace("return 7", "return 8"),
+        ],
+        expected=[1, 0, 0, 0, 0],
+        lowered=[-1, 0, 0, 0, 0],
+        compiled=[1, 0, 0, 0, 0],
+    )
+
+
 pub def test_a_scope_value_the_view_holds_is_not_staged_again() -> Result[None, str]:
     """Staging the same namespaces twice writes their one value once: the second stage finds it in the view."""
     scratch = scratch_directory()?
@@ -246,7 +298,7 @@ def scoped_steps(expected: list[int], collect: bool) -> Steps:
 
 
 def run_steps(steps: Steps) -> Result[None, str]:
-    """Run the test command once per library text in one Bakery; count the checks of the test module on each run."""
+    """Run provider versions with warm reuse and an optional fresh final build; count each consumer activation."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("cells")
     store = scratch.path().joinpath("bakery")
@@ -260,6 +312,9 @@ def run_steps(steps: Steps) -> Result[None, str]:
         write(root.joinpath(path), text)?
     mut outcome = run_libraries(binary, root, store, observations, steps)
     stopped = stop_example_engine(binary, store)
+    fresh_store = root.parent().joinpath("fresh-bakery")
+    if fresh_store.is_dir():
+        stop_example_engine(binary, fresh_store)?
     if outcome.is_ok() and steps.collect:
         outcome = collect_after_the_project(root, store)
     outcome?
@@ -267,12 +322,17 @@ def run_steps(steps: Steps) -> Result[None, str]:
 
 
 def run_libraries(binary: str, root: Path, store: Path, observations: Path, steps: Steps) -> Result[None, str]:
-    """Write each library text, test, and compare the test module's new checks with the expected count."""
-    mut before = 0
-    mut lowered_before = 0
+    """Write each provider version and compare the consumer's checking, lowering and native work with its contract."""
+    mut before = TestWork()
     for step, library in enumerate(steps.libraries):
+        if len(steps.intervening) > 0:
+            for edited in steps.intervening[step]:
+                write(root.joinpath("src/helpers.incn"), edited)?
         write(root.joinpath("src/helpers.incn"), library)?
-        ran = Command.new(binary).args(steps.command).current_dir(root.0).env("INCAN_BAKERY", store.0)
+        mut selected_store = store.clone()
+        if steps.fresh_last and step == len(steps.libraries) - 1:
+            selected_store = root.parent().joinpath("fresh-bakery")
+        ran = Command.new(binary).args(steps.command).current_dir(root.0).env("INCAN_BAKERY", selected_store.0)
             .env("INCAN_ENGINE_TRACE", observations.0).output().map_err((error) => str(error))?
         stdout = str(from_utf8(ran.stdout).map_err((error) => str(error))?)
         stderr = str(from_utf8(ran.stderr).map_err((error) => str(error))?)
@@ -281,44 +341,49 @@ def run_libraries(binary: str, root: Path, store: Path, observations: Path, step
             assert ran.status.success(), f"run {step}: {stdout}{stderr}"
         else:
             assert not ran.status.success(), f"run {step} passed with the old library body: {stdout}{stderr}"
-        after = checks_of_the_test_module(observations)?
-        checked = after - before
+            if steps.failure_message != "":
+                assert steps.failure_message in stdout + stderr, f"run {step} did not reach its test: {stdout}{stderr}"
+        after = consumer_module_work(observations)?
+        checked = after.checked - before.checked
         wanted = steps.expected[step]
-        assert checked == wanted, f"run {step} checked the test module {checked} times, not {wanted}"
-        before = after
+        assert wanted < 0 or checked == wanted, f"run {step} checked the test module {checked} times, not {wanted}"
         if len(steps.lowered) > 0:
-            lowered_now = lowerings_of_the_test_module(observations)?
-            fresh = lowered_now - lowered_before
+            fresh = after.lowered - before.lowered
             # A negative count asks only that the run lowered some body.
             wanted_lowered = steps.lowered[step]
             matched = fresh == wanted_lowered or (wanted_lowered < 0 and fresh > 0)
             assert matched, f"run {step} lowered {fresh} test module bodies, not {wanted_lowered}"
-            lowered_before = lowered_now
+        if len(steps.compiled) > 0:
+            fresh = after.compiled - before.compiled
+            wanted_native = steps.compiled[step]
+            assert fresh == wanted_native, f"run {step} compiled the test unit {fresh} times, not {wanted_native}"
+        before = after
     return Ok(None)
 
 
-def checks_of_the_test_module(observations: Path) -> Result[int, str]:
-    """How many times the traced compilers have checked the test module `test_cells.incn`."""
-    mut count = 0
+model TestWork:
+    """The consumer's independent checking, lowering and native compilation work at one observation point."""
+
+    pub checked: int = 0
+    pub lowered: int = 0
+    pub compiled: int = 0
+
+
+def consumer_module_work(observations: Path) -> Result[TestWork, str]:
+    """Read each trace file once and count consumer checking, lowering and native compiler invocations separately."""
+    mut work = TestWork()
     for entry in observations.iterdir().map_err((error) => error.message())?:
         text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
         for line in text.split("\n"):
-            if "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::typecheck_module\"" in line:
-                if "test_cells.incn\"" in line:
-                    count += 1
-    return Ok(count)
-
-
-def lowerings_of_the_test_module(observations: Path) -> Result[int, str]:
-    """How many bodies of the test module `test_cells` the traced compilers have lowered."""
-    mut count = 0
-    for entry in observations.iterdir().map_err((error) => error.message())?:
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
-        for line in text.split("\n"):
+            if "\"kind\":\"begin\"" in line and "test_cells.incn\"" in line:
+                if "\"function\":\"incan_driver::typecheck_module\"" in line:
+                    work.checked += 1
+                if "\"function\":\"incan_rustc_driver::compile_unit\"" in line:
+                    work.compiled += 1
             parts = line.split("\"key\":\"lowering: body ")
             if len(parts) > 1 and parts[1].split(" ")[0].endswith("test_cells"):
-                count += 1
-    return Ok(count)
+                work.lowered += 1
+    return Ok(work)
 
 
 def collect_after_the_project(root: Path, store: Path) -> Result[None, str]:
@@ -351,3 +416,29 @@ def collected_scopes(directory: Path, store: Path) -> Result[tuple[int, int], st
 def fixture_oven() -> str:
     """Use one selected build tool for the fixture's producers and private-store collector."""
     return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
+
+
+def generic_escape_steps() -> Result[None, str]:
+    """Require new behavior through a trait default, a field default, and an ordinary release-linked function."""
+    sources = [
+        (
+            "pub trait Value:\n    def read(self) -> int:\n        return 1\n",
+            "from helpers import Value\n\nmodel Item with Value:\n    pub marker: int", "Item(marker=0).read()",
+        ),
+        ("pub model Item:\n    pub value: int = 1\n", "from helpers import Item", "Item().value"),
+        ("pub def value() -> int:\n    return 1\n", "from helpers import value", "value()"),
+    ]
+    for library, imports, expression in sources:
+        consumer = (
+            f"{imports}\n\ndef test_pick() -> Result[None, str]:\n    if {expression} != 1:\n"
+            + "        return Err(\"edited library body\")\n    return Ok(None)\n"
+        )
+        run_steps(Steps(
+            manifest=PROGRAM,
+            sources=[("src/main.incn", "def main() -> None:\n    pass\n"), ("src/test_cells.incn", consumer)],
+            command=["test", "src/test_cells.incn", "--profile", "release"],
+            libraries=[library, library.replace("1", "2")],
+            expected=[1, -1], compiled=[1, 1], passes=[true, false],
+            failure_message='Error: "edited library body"',
+        ))?
+    return Ok(None)

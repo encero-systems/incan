@@ -396,7 +396,7 @@ def compile_relink(
     mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
     println(f"{relink.profile} driver built: {compiled.built.executable.0}")
     if driver_install()? == DriverInstall.Oven:
-        compiled.tools = build_relink_tools(tools, false)?
+        compiled.tools = build_relink_tools(tools, true)?
         if let Some(oven) = compiled.tools.conductor:
             println(f"this tree's Oven built: {oven.0}")
     if not installs()?:
