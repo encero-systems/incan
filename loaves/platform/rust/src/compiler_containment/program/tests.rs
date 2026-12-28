@@ -9,7 +9,7 @@ use std::{
     os::unix::process::CommandExt,
 };
 
-use super::{ProgramContainment, contained_program};
+use super::{ProgramContainment, contained_program, loader_environment, refuse_writable_startup};
 
 /// A fixture directory or file owned by one test invocation.
 struct Fixture(PathBuf);
@@ -524,6 +524,8 @@ fn a_granted_executable_inside_a_write_grant_is_refused() -> io::Result<()> {
     fs::create_dir(&written)?;
     let other_name = written.join("tool-link");
     fs::hard_link(&tool, &other_name)?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555))?;
     let spellings = [
         PathBuf::from(format!("{}/", folder.0.display())),
         folder.0.join("written").join(".."),
@@ -563,12 +565,54 @@ fn a_granted_executable_beside_a_write_grant_is_admitted() -> io::Result<()> {
     admitted(vec![folder.0.join("tool")], vec![folder.0.join("notes")])
 }
 
-/// The launched executable is no grant's executable: a write grant on its own folder does not refuse the launch.
+/// The program itself is a startup file: a write grant on its folder, the file, another name, or the root refuses it,
+/// with and without a spawn grant. Every file here is a copy in this test's scratch, never the running harness.
 #[test]
-fn the_launched_executable_inside_a_write_grant_is_not_refused() -> io::Result<()> {
-    let program = std::env::current_exe()?.canonicalize()?;
-    let folder = program.parent().ok_or(io::ErrorKind::InvalidData)?.to_path_buf();
-    admitted(vec![PathBuf::from(GRANTED)], vec![folder])
+fn the_launched_executable_inside_a_write_grant_is_refused() -> io::Result<()> {
+    let folder = tool_folder("written-program")?;
+    let program = folder.0.join("tool");
+    let linked = folder.0.join("linked");
+    fs::create_dir(&linked)?;
+    fs::hard_link(&program, linked.join("tool"))?;
+    for execute in [vec![GRANTED.to_owned()], Vec::new()] {
+        let mut writes = vec![folder.0.clone(), program.clone(), linked.clone()];
+        writes.push(PathBuf::from("/"));
+        for write in writes {
+            let mut command = Command::new(&program);
+            let result = contained_program(
+                &mut command,
+                program.to_string_lossy().into_owned(),
+                ProgramContainment {
+                    read: Vec::new(),
+                    write: vec![write.to_string_lossy().into_owned()],
+                    execute: execute.clone(),
+                    startup: Vec::new(),
+                    environment: Vec::new(),
+                },
+                Stdio::null(),
+                Stdio::piped(),
+                Stdio::piped(),
+            );
+            let message = match result {
+                Ok(child) => {
+                    let output = child.wait_with_output()?;
+                    return Err(io::Error::other(format!(
+                        "the writable program started: {}",
+                        output.status
+                    )));
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                message.contains(&format!("loads {} to start", program.display()))
+                    && message.contains(&format!("host.fs.write for {}", write.display()))
+                    && message.contains("Narrow the write grant")
+                    && message.contains("host.fs.write:path=..."),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A launcher's private temporary folder, made fresh for the launch, is a write grant no granted executable lies in.
@@ -612,6 +656,9 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
     let written = folder.0.join("written");
     fs::create_dir(&written)?;
     fs::hard_link(&library, written.join("notes-link"))?;
+    // The owner can change these permissions even though a write is currently refused.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o444))?;
     for execute in [vec![PathBuf::from(GRANTED)], Vec::new()] {
         for (write, named) in [(&folder.0, &folder.0), (&written, &written.join("notes-link"))] {
             let refused = startup_refusal(execute.clone(), vec![write.clone()], vec![library.clone()])
@@ -624,6 +671,63 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
             );
         }
     }
+    // Loader-selected files use the same path check; no library bytes are executed by this fixture.
+    let mut command = Command::new("unused");
+    command.current_dir(&folder.0);
+    for (key, value) in [
+        ("LD_PRELOAD", "./notes"),
+        ("LD_AUDIT", "./notes"),
+        ("LD_LIBRARY_PATH", "."),
+    ] {
+        let environment = vec![(key.into(), value.into())];
+        let locations = loader_environment::locations(&command, &environment)?;
+        let refused =
+            super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&[written.clone()]));
+        let message = refused
+            .err()
+            .ok_or_else(|| io::Error::other(format!("{key} admitted a writable startup location")))?
+            .to_string();
+        assert!(
+            message.contains(&format!("host.fs.write for {}", written.display())),
+            "{message}"
+        );
+        assert!(message.contains("Narrow the write grant"), "{message}");
+    }
+    let search = folder.0.join("search");
+    fs::create_dir(&search)?;
+    fs::hard_link(&library, search.join("library"))?;
+    let environment = vec![("LD_LIBRARY_PATH".into(), search.as_os_str().to_os_string())];
+    let locations = loader_environment::locations(&command, &environment)?;
+    let message =
+        super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&[written.clone()]))
+            .err()
+            .ok_or_else(|| io::Error::other("a search directory's writable library alias was admitted"))?
+            .to_string();
+    assert!(
+        message.contains(&format!("host.fs.write for {}", written.display())),
+        "{message}"
+    );
+    loader_search_scope(&command, &folder.0, &library, &written, &search)?;
+    let named = folder.0.join("notes").to_string_lossy().into_owned();
+    let environment = vec![("LD_PRELOAD".into(), format!("{named}:./notes ./notes").into())];
+    assert_eq!(loader_environment::locations(&command, &environment)?.len(), 3);
+    let environment = vec![("LD_LIBRARY_PATH".into(), "written;:written".into())];
+    let locations = loader_environment::locations(&command, &environment)?;
+    assert_eq!(locations.len(), 3);
+    assert_eq!(locations[1].path.as_path(), folder.0.as_path());
+    for (key, value) in [
+        ("LD_PRELOAD", "notes"),
+        ("LD_AUDIT", "$ORIGIN/notes"),
+        ("LD_LIBRARY_PATH", "$LIB"),
+    ] {
+        let environment = vec![(key.into(), value.into())];
+        assert!(
+            loader_environment::locations(&command, &environment).is_err(),
+            "{key} admitted an unresolved path"
+        );
+    }
+    let environment = vec![("LD_PRELOAD".into(), "".into()), ("PATH".into(), "ignored".into())];
+    assert!(loader_environment::locations(&command, &environment)?.is_empty());
     Ok(())
 }
 
@@ -644,6 +748,223 @@ fn a_startup_file_through_a_link_inside_a_write_grant_is_refused() -> io::Result
             && refused.contains(&format!("host.fs.write for {}", written.display())),
         "{refused}"
     );
+    Ok(())
+}
+
+/// Loader searches cover direct files, capability files, legacy subtrees, and missing link targets with the same
+/// per-launch evidence.
+fn loader_search_scope(
+    command: &Command,
+    folder: &std::path::Path,
+    library: &std::path::Path,
+    written: &std::path::Path,
+    search: &std::path::Path,
+) -> io::Result<()> {
+    let environment = vec![("LD_LIBRARY_PATH".into(), search.as_os_str().to_os_string())];
+    let locations = loader_environment::locations(command, &environment)?;
+    // Other search-root subfolders remain data folders, even when they hold writable library aliases.
+    fs::remove_file(search.join("library"))?;
+    let unrelated = search.join("unrelated");
+    fs::create_dir(&unrelated)?;
+    fs::hard_link(library, unrelated.join("library"))?;
+    let grants = [written.to_path_buf(), unrelated.clone()];
+    super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&grants))?;
+    let capabilities = search.join("glibc-hwcaps").join("some-capability");
+    fs::create_dir_all(&capabilities)?;
+    fs::hard_link(library, capabilities.join("library"))?;
+    assert!(
+        super::startup::check_loader(
+            &locations,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )
+        .is_err()
+    );
+    // A directory listed first as a search root still serves as the parent's capability-directory container.
+    let environment = vec![("LD_LIBRARY_PATH".into(), "search/glibc-hwcaps:search".into())];
+    let ordered = loader_environment::locations(command, &environment)?;
+    assert!(
+        super::startup::check_loader(
+            &ordered,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )
+        .is_err()
+    );
+    fs::remove_file(capabilities.join("library"))?;
+    let deeper = capabilities.join("unrelated");
+    fs::create_dir(&deeper)?;
+    fs::hard_link(library, deeper.join("library"))?;
+    super::startup::check_loader(
+        &locations,
+        &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+    )?;
+
+    // Missing targets outside write grants are harmless, including a missing target's parent directories.
+    for directory in [search.to_path_buf(), search.join("glibc-hwcaps")] {
+        let dangling = directory.join("dangling");
+        std::os::unix::fs::symlink(folder.join("absent/target"), &dangling)?;
+        super::startup::check_loader(
+            &locations,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )?;
+        fs::remove_file(&dangling)?;
+        std::os::unix::fs::symlink(written.join("absent/target"), &dangling)?;
+        assert!(
+            super::startup::check_loader(
+                &locations,
+                &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+            )
+            .is_err()
+        );
+        fs::remove_file(&dangling)?;
+    }
+
+    legacy_loader_search_scope(command, folder, library, written, search)?;
+
+    // A trailing empty search entry names the working directory, not every descendant under it.
+    let environment = vec![("LD_LIBRARY_PATH".into(), "search:".into())];
+    let trailing = loader_environment::locations(command, &environment)?;
+    assert_eq!(trailing.len(), 2);
+    assert_eq!(trailing[1].path, folder.join(""));
+    let nested = folder.join("project-scratch/nested");
+    fs::create_dir_all(&nested)?;
+    super::startup::check_loader(&trailing, &mut super::write_names::WriteNames::new(&[nested]))?;
+    assert!(
+        super::startup::check_loader(
+            &trailing,
+            &mut super::write_names::WriteNames::new(&[folder.to_path_buf()]),
+        )
+        .is_err()
+    );
+
+    // One launch retains the same alias index across several multiply named files and different path checks.
+    let second = folder.join("second");
+    fs::write(&second, "second")?;
+    let second_alias = search.join("second-alias");
+    fs::hard_link(&second, &second_alias)?;
+    let grants = [written.to_path_buf()];
+    let mut names = super::write_names::WriteNames::new(&grants);
+    assert!(names.get(&second)?.is_none());
+    assert!(names.get(&second_alias)?.is_none());
+    assert!(names.get(library)?.is_some());
+
+    Ok(())
+}
+
+/// Legacy loader folders cover all depths, empty writable descendants, aliases, and missing targets. The existing
+/// search case also retains its unrelated-data assertions; no additional native test entry point is introduced.
+fn legacy_loader_search_scope(
+    command: &Command,
+    folder: &std::path::Path,
+    library: &std::path::Path,
+    written: &std::path::Path,
+    search: &std::path::Path,
+) -> io::Result<()> {
+    let environment = vec![("LD_LIBRARY_PATH".into(), search.as_os_str().to_os_string())];
+    let locations = loader_environment::locations(command, &environment)?;
+
+    // ---- Legacy names: the folder itself and every descendant are searched ----
+    for name in super::startup::LEGACY_LOADER_FOLDERS {
+        let legacy = search.join(name);
+        super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&[]))?;
+        fs::create_dir(&legacy)?;
+        let nested = legacy.join("tls/haswell/data/deep");
+        fs::create_dir_all(&nested)?;
+        for grant in [&legacy, &nested] {
+            let message = super::startup::check_loader(
+                &locations,
+                &mut super::write_names::WriteNames::new(&[grant.to_path_buf()]),
+            )
+            .err()
+            .ok_or_else(|| io::Error::other(format!("a writable legacy folder was admitted: {}", grant.display())))?
+            .to_string();
+            assert!(
+                message.contains(&format!("host.fs.write for {}", grant.display())),
+                "{message}"
+            );
+            assert!(message.contains("Narrow the write grant"), "{message}");
+        }
+        fs::hard_link(library, nested.join("library"))?;
+        assert!(
+            super::startup::check_loader(
+                &locations,
+                &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+            )
+            .is_err(),
+            "{name} admitted a writable library alias at depth"
+        );
+        fs::remove_file(nested.join("library"))?;
+
+        // A missing target is refused only when a grant can create it.
+        let dangling = nested.join("dangling");
+        std::os::unix::fs::symlink(folder.join("absent/target"), &dangling)?;
+        super::startup::check_loader(
+            &locations,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )?;
+        fs::remove_file(&dangling)?;
+        std::os::unix::fs::symlink(written.join("absent/target"), &dangling)?;
+        assert!(
+            super::startup::check_loader(
+                &locations,
+                &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+            )
+            .is_err(),
+            "{name} admitted a writable dangling target at depth"
+        );
+        fs::remove_file(&dangling)?;
+        std::os::unix::fs::symlink(&legacy, legacy.join("again"))?;
+        super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&[]))?;
+    }
+
+    // ---- Shared roles: a directory listed first still receives its parent's recursive legacy check ----
+    let library_alias = search.join("tls/tls/haswell/data/deep/library");
+    fs::hard_link(library, &library_alias)?;
+    let environment = vec![("LD_LIBRARY_PATH".into(), "search/tls:search".into())];
+    let ordered = loader_environment::locations(command, &environment)?;
+    assert!(
+        super::startup::check_loader(
+            &ordered,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )
+        .is_err()
+    );
+    fs::remove_file(library_alias)?;
+    legacy_loader_links(command, folder, written)?;
+    Ok(())
+}
+
+/// A legacy root can itself name an absent or external directory; writable descendants of its resolved target still
+/// refuse, while a missing target outside every write grant remains admissible.
+fn legacy_loader_links(command: &Command, folder: &std::path::Path, written: &std::path::Path) -> io::Result<()> {
+    let search = folder.join("legacy-links");
+    fs::create_dir(&search)?;
+    let environment = vec![("LD_LIBRARY_PATH".into(), search.as_os_str().to_os_string())];
+    let locations = loader_environment::locations(command, &environment)?;
+    let legacy = search.join("tls");
+    super::startup::check_loader(
+        &locations,
+        &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+    )?;
+    std::os::unix::fs::symlink(written.join("absent/root"), &legacy)?;
+    assert!(
+        super::startup::check_loader(
+            &locations,
+            &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+        )
+        .is_err()
+    );
+    fs::remove_file(&legacy)?;
+    std::os::unix::fs::symlink(folder.join("absent/root"), &legacy)?;
+    super::startup::check_loader(
+        &locations,
+        &mut super::write_names::WriteNames::new(&[written.to_path_buf()]),
+    )?;
+    fs::remove_file(&legacy)?;
+    let target = folder.join("legacy-target");
+    let nested = target.join("data/deep");
+    fs::create_dir_all(&nested)?;
+    std::os::unix::fs::symlink(&target, &legacy)?;
+    assert!(super::startup::check_loader(&locations, &mut super::write_names::WriteNames::new(&[nested])).is_err());
     Ok(())
 }
 

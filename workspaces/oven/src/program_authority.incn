@@ -24,6 +24,10 @@ from error_text import intake_result
 from pub::incan_platform.error_text import io_result
 
 
+# Loader paths need explicit environment-key grants before the startup boundary checks their locations.
+const LOADER_VARIABLES: FrozenList[str] = ["LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"]
+
+
 pub model ProgramPolicy:
     """Launch-only grants with their physical policy directories and the independent host ceiling."""
 
@@ -59,8 +63,8 @@ pub model ProgramPolicy:
         launch can read; what it runs inherits the launch's containment. The terms join as one more source, so a
         ceiling or a contained launcher bounds them as any grant; where they are withheld, the launch starts without
         them. A term whose capability the executable does not declare is left out, as is a file name the grant syntax
-        cannot spell. A program or loader inside one of the launch's write grants gets no term, since starting it would
-        refuse the launch.
+        cannot spell. A program or loader inside one of the launch's write grants gets no extra term. The common
+        startup check still refuses a writable program, with or without these extra terms.
         """
         selected = self.resolve(catalog, digest)?
         if not selected.contained:
@@ -258,11 +262,11 @@ def commanded_environment(command: Borrowed[Command]) -> list[tuple[OsString, Os
 pub def admitted_key(key: Borrowed[OsString], keys: Option[list[str]]) -> bool:
     """
     Match granted Unicode names as the host finds variables, exactly on Unix and in any letter case on Windows, and
-    preserve native bytes under an unscoped environment grant.
+    preserve native bytes under an unscoped environment grant, withholding loader variables unless named explicitly.
     """
     if let Some(text) = key.to_str():
         name = str(text)
-        if launcher_reserved(name):
+        if launcher_reserved(name) or (keys is None and name in LOADER_VARIABLES):
             return false
         if let Some(selected) = keys:
             for granted in selected:

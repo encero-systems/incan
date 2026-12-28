@@ -102,8 +102,9 @@ A launch in `governed` mode, or under a host ceiling, is contained: the operatin
 
 | Capability | A contained program |
 | --- | --- |
-| `host.env.read` | Sees only the granted keys in its environment, or the whole environment under a grant without dimensions. |
-| `host.fs.read`, `host.fs.write` | Reads or writes only below the granted paths, or anywhere under a grant without dimensions. |
+| `host.env.read` | Sees only the granted keys in its environment. A grant without dimensions passes other keys but withholds `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `LD_AUDIT`. |
+| `host.fs.read` | Reads only below the granted paths, or anywhere under a grant without dimensions. |
+| `host.fs.write` | Writes only below the granted paths. A grant without dimensions refuses a contained launch; replace it with `host.fs.write:path=...` for the data directory the program needs to change. |
 | `host.process.spawn` | Starts only the granted executable files; code the checks cannot see runs with the launch's OS containment and no more. A grant without dimensions, or one that names a directory, or one that names a file inside a `host.fs.write` grant of the launch, refuses the launch. |
 | `host.http.request` | Any effective grant refuses the launch. |
 | `host.model.invoke`, `host.tool.invoke`, `host.clock.read`, `host.random` | Needs no host limit. |
@@ -113,18 +114,20 @@ The launcher passes a contained program its policy in `INCAN_PROGRAM_AUTHORITY`.
 On Linux, two routes run code that is not a granted executable, inside the same containment:
 
 - A launch that may start a program is also granted the host's ELF loader, which can run any program file the launch can read.
-- The loader honors `LD_PRELOAD` and `LD_LIBRARY_PATH`, so a started program can load a library the launch can read.
+- The loader honors `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `LD_AUDIT`, so a started program can load a library the launch can read.
 
 Neither route reaches beyond the launch's own grants.
 
 The loader variables reach a contained program differently on each host:
 
-- On Linux, the launcher passes an `LD_*` variable like any other variable, only under a `host.env.read` grant that covers its name, and the loader honors it.
-- On macOS, the launcher starts a contained program through `/usr/bin/sandbox-exec`, a protected system program, and the system loader removes every `DYLD_*` variable when it starts that program. A contained macOS program therefore never receives a `DYLD_*` variable from its launcher, whatever its grants. An `LD_*` variable passes under a covering grant, as on Linux, and the macOS loader does not read it.
+- On Linux, the launcher passes `LD_PRELOAD`, `LD_LIBRARY_PATH`, and `LD_AUDIT` only under a selection of named `host.env.read:key=...` grants. Any unscoped environment grant withholds those three variables. Other `LD_*` variables pass under an environment grant that covers their names.
+- On macOS, the launcher starts a contained program through `/usr/bin/sandbox-exec`, a protected system program, and the system loader removes every `DYLD_*` variable when it starts that program. A contained macOS program therefore never receives a `DYLD_*` variable from its launcher, whatever its grants. The same environment selection applies to `LD_*` variables; the macOS loader does not read them.
 
-A child the program starts through `std.process` receives a variable from the program's own environment only under a `host.env.read` grant that covers its name, on both hosts. The launcher and `std.process` add, remove, and check no loader variable beyond that rule.
+A child the program starts through `std.process` receives a variable from the program's own environment only under a `host.env.read` grant that covers its name, on both hosts.
 
-A launch is refused when a file its program loads to start, such as a shared library, lies inside one of its `host.fs.write` grants, with or without a `host.process.spawn` grant. The check covers the file where it resolves and each folder or link its recorded path passes through, found without following it. A `host.fs.write` grant that names such a link is enough to refuse the launch, wherever the link points.
+For the initial Linux launch, each path in a passed `LD_PRELOAD` or `LD_AUDIT`, and each search directory in `LD_LIBRARY_PATH`, is subject to the startup-path refusal below. `LD_PRELOAD` separates paths by colons or whitespace; `LD_AUDIT` uses colons; `LD_LIBRARY_PATH` uses colons or semicolons. Relative paths and empty search entries are relative to the child's working directory. An empty variable value names no startup location. A library name without a path, loader token expansion, a non-Unicode value, or a path that cannot be checked refuses the launch. For a search directory, these checks cover its direct file entries and files in `glibc-hwcaps/*`, including link targets, and every descendant of its legacy `tls`, `x86_64`, `haswell`, `xeon_phi`, `avx512_1`, `i686`, `i586`, `sse2`, and `aarch64` folders, but no other descendants. A write grant on or inside a legacy folder, a grant holding a link into it, or a grant that can create a missing legacy folder refuses the launch; narrow the grant to a data directory outside those folders. A dangling search entry is checked against its target; absence alone does not refuse it. Naming a location grants no filesystem read of it.
+
+A launch is refused when its program file or another file it loads to start, such as a shared library, lies inside one of its `host.fs.write` grants, with or without a `host.process.spawn` grant; narrow the write grant to a data directory outside those startup locations. The check covers the file where it resolves and each folder or link its recorded path passes through, found without following it. A `host.fs.write` grant that names such a link is enough to refuse the launch, wherever the link points. A startup file with multiple hard links is also refused when a write grant holds another name for it. Each write-overlap refusal names the startup file or directory, the write grant, and the change required to exclude that location.
 
 A contained `test` launch may also start its own program file and read it, so a test can run its executable again to check what a process does when it ends. On Linux, a dynamically linked program starts through the ELF loader its header names, so the launch may also start that loader, which can run any program file the launch can read. A program started that way inherits the launch's containment and holds nothing its starter does not. A ceiling or a contained starter bounds these grants as any grant, and a program or loader inside one of the launch's `host.fs.write` grants does not get them.
 
