@@ -131,19 +131,21 @@ def checked_output(binary: str, project: Path, source: Path, store: Path) -> Res
 
 
 def checked_census(greeting: str) -> str:
-    """An accepted census source that calls into its sibling module, greeting with `greeting`."""
+    """An accepted program whose greeting helper calls its sibling module with `greeting`."""
     return (
         "# behavior: a model with typed fields, one with a default, checks beside a function\n# expect-accepted:\n\n"
         + "from helper import shout\n\nmodel User:\n    name: str\n    age: int = 0\n    email: str\n\n"
         + f"def greet(name: str) -> str:\n    return shout(\"{greeting}\")\n"
+        + "\n\ndef main() -> None:\n    println(greet(\"reader\"))\n"
     )
 
 
 def refused_census() -> str:
-    """A refused census source: a function declared to return int returns a str."""
+    """A program with a main entry whose helper is refused for returning a str instead of int."""
     return (
         "# behavior: returning a str from a function declared to return int is refused\n"
         + "# expect-diagnostic: INCAN-T0001\n\ndef foo() -> int:\n    return \"not an int\"\n"
+        + "\n\ndef main() -> None:\n    println(foo())\n"
     )
 
 
@@ -226,7 +228,8 @@ def accepted_check(binary: str, source: Path, store: Path, project: Path, trace:
     """Check `source` through the engine and require an accepted report and no native binary directory."""
     accepted = records_check(binary, source, store, trace)?
     assert accepted.status.success() and accepted.stdout == accepted_report() and accepted.stderr == b"", (
-        "a check was not accepted"
+        f"a check was not accepted: status={accepted.status.code():?}; stdout={lossy(accepted.stdout)}; "
+        + f"stderr={lossy(accepted.stderr)}"
     )
     assert not project.joinpath("target/incan/debug/bin").exists(), "records check generated a native binary directory"
     return Ok(None)

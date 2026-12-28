@@ -5,7 +5,7 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.store import get
+from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from bakery import find
 from compiler_body_keys import namespace_key
@@ -78,13 +78,15 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     trace = attempt_trace(trace_root, "trace")?
 
     _seed_report, seed = run_fanout_probe(binary, app, store, trace, "seed", "9\n5\n7\n")?
-    seed_handle, _seed_unit = selected_fanout_program(store, settlement_window(trace, seed)?)?
-    control = control_namespace(store)?
+    seed_graph = FanoutGraph.open(store, settlement_window(trace, seed)?)?
+    seed_handle, _seed_unit = seed_graph.program()?
+    control = seed_graph.control_namespace()?
 
     borrowed_body = BORROWED_RUST.replace("as i64 + 0", "as i64 + 10")
     write(native, borrowed_body)?
     _edited_report, earlier = run_fanout_probe(binary, app, store, trace, "borrowed edit", "19\n15\n7\n")?
-    earlier_handle, earlier_unit = selected_fanout_program(store, settlement_window(trace, earlier)?)?
+    earlier_graph = FanoutGraph.open(store, settlement_window(trace, earlier)?)?
+    earlier_handle, earlier_unit = earlier_graph.program()?
     if earlier_handle == seed_handle:
         return Err("10.3 Rust body edit did not advance the application capture")
 
@@ -92,14 +94,16 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     write(native, owned_body)?
     _owned_report, owned = run_fanout_probe(binary, app, store, trace, "owned", "19\n15\n7\n")?
     owned_window = settlement_window(trace, owned)?
-    owned_handle, owned_unit = selected_fanout_program(store, owned_window)?
+    owned_graph = FanoutGraph.open(store, owned_window)?
+    owned_handle, owned_unit = owned_graph.program()?
     if owned_handle == earlier_handle or owned_unit.identity == earlier_unit.identity:
         return Err("10.3 owned argument did not select a new native unit")
 
     write(native, borrowed_body)?
     report, request = run_fanout_probe(binary, app, store, trace, "borrow return", "19\n15\n7\n")?
     window = settlement_window(trace, request)?
-    handle, unit = selected_fanout_program(store, window)?
+    returned_graph = FanoutGraph.open(store, window)?
+    handle, unit = returned_graph.program()?
     if handle != earlier_handle or unit != earlier_unit or proof_count(report, "native_bakes")? != 0:
         return Err("10.3 borrow return: the app did not reuse its earlier native descriptor with zero new bakes")
     _ = require_returned_app_checks(app, window, compiler_activations(trace, request)?).map_err(
@@ -108,7 +112,7 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     _ = require_returned_app_checks(app, owned_window, compiler_activations(trace, owned)?).map_err(
         (reason) => "ordinary owned edit: " + reason,
     )?
-    if control_namespace(store)? != control:
+    if returned_graph.control_namespace()? != control:
         return Err("10.3 independent control no longer has its original checked namespace")
     write(native, owned_body)?
     return verify_diagnostic_return(binary, app, store, trace, owned_unit)
@@ -125,7 +129,8 @@ def verify_diagnostic_return(
         binary, app, store, trace, "diagnostic return", "19\n15\n7\n", trace.joinpath("semantic-report.json").0,
     )?
     window = settlement_window(trace, request)?
-    _diagnostic_handle, diagnostic = selected_fanout_program(store, window)?
+    diagnostic_graph = FanoutGraph.open(store, window)?
+    _diagnostic_handle, diagnostic = diagnostic_graph.program()?
     if (
         diagnostic.identity != owned.identity or diagnostic.payload != owned.payload or diagnostic.binary != owned.binary
         or proof_count(report, "native_bakes")? != 0
@@ -155,14 +160,39 @@ def stop_fanout_engine(binary: str, store: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def control_namespace(store: Path) -> Result[str, str]:
-    """Read the existing reusable namespace record for the independent unchanged owner."""
-    graph = store_result(snapshot(store))?
-    selected = reusable_evaluation(graph, namespace_key("rustapp", "src/control.incn"), CHECKER_PROFILE)?
-    if let Some(record) = selected:
-        if record.value_digest != "":
-            return Ok(record.value_digest)
-    return Err("10.3 independent control has no selected checked namespace")
+model FanoutGraph:
+    """One waited request's project view, shared by its native descriptor and unchanged namespace control."""
+
+    view: str
+    selected: Snapshot
+
+    @staticmethod
+    pub def open(store: Path, window: list[JsonValue]) -> Result[FanoutGraph, str]:
+        """Open only the project view named by the unique completed execution lease."""
+        leases = [row for row in window if json_text_is(row, "operation", "engine_lease") and done_span(row, "oven")]
+        if len(leases) != 1:
+            return Err("10.3: no unique execution lease for the selected app")
+        view = required_text(leases[0], "key")?
+        selected = store_result(snapshot(store, view))?
+        return Ok(FanoutGraph(view=view, selected=selected))
+
+    pub def program(self) -> Result[tuple[str, NativeUnit], str]:
+        """Read the selected native descriptor from this request's exact project view."""
+        pointer = match store_result(get(self.selected, SELECTION_KEY))?:
+            Some(value) => value
+            None => return Err("10.3: the app view has no selected program handle")
+        handle = decode_selection(self.view, pointer)?
+        match selected_program(self.selected, handle)?:
+            Some(unit) => return Ok((handle, unit))
+            None => return Err("10.3: the selected app handle has no native descriptor")
+
+    pub def control_namespace(self) -> Result[str, str]:
+        """Read the independent owner from the same project graph; no checked fact belongs to the home view."""
+        selected = reusable_evaluation(self.selected, namespace_key("rustapp", "src/control.incn"), CHECKER_PROFILE)?
+        if let Some(record) = selected:
+            if record.value_digest != "":
+                return Ok(record.value_digest)
+        return Err("10.3 independent control has no selected checked namespace")
 
 
 model Activation:
@@ -436,22 +466,6 @@ def require_returned_app_checks(
     if sorted(owners.keys()) != ["main", "read_second"]:
         return Err(f"10.3 borrow return: fresh app caller checks differ: {owners}")
     return Ok(owners)
-
-
-def selected_fanout_program(store: Path, window: list[JsonValue]) -> Result[tuple[str, NativeUnit], str]:
-    """Read the program through the existing selected-descriptor record for the waited request's view."""
-    leases = [row for row in window if json_text_is(row, "operation", "engine_lease") and done_span(row, "oven")]
-    if len(leases) != 1:
-        return Err("10.3: no unique execution lease for the selected app")
-    view = required_text(leases[0], "key")?
-    selected = store_result(snapshot(store, view))?
-    pointer = match store_result(get(selected, SELECTION_KEY))?:
-        Some(value) => value
-        None => return Err("10.3: the app view has no selected program handle")
-    handle = decode_selection(view, pointer)?
-    match selected_program(selected, handle)?:
-        Some(unit) => return Ok((handle, unit))
-        None => return Err("10.3: the selected app handle has no native descriptor")
 
 
 def run_fanout_probe(
