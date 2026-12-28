@@ -97,7 +97,8 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     | Scalar::ExclusiveClosureRef(signature)
     | Scalar::LendingClosure(signature)
     | Scalar::LendingClosureRef(signature)
-    | Scalar::NativeClosure(signature, _, _) = ty
+    | Scalar::NativeClosure(signature, _, _)
+    | Scalar::NativeClosureOnce(signature, _, _) = ty
     {
         return callable_object_signature(signature);
     }

@@ -83,7 +83,7 @@ impl LiftedClosure {
     ) -> Self {
         let consumes = matches!(
             frame.return_type,
-            PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+            PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_)
         );
         let exclusive = matches!(
             frame.return_type,

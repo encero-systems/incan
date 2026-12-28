@@ -5,9 +5,9 @@
 //! together.
 
 use super::schema_function_records::{
-    CALL_BORROWING_CLOSURE_ONCE, CALL_EXCLUSIVE_CLOSURE, CALL_LENDING_CLOSURE, COLLECT_GENERATOR, FIELD_METADATA,
-    INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED, SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA,
-    SPAWN_GENERATOR, YIELD_GENERATOR,
+    CALL_BORROWING_CLOSURE_ONCE, CALL_EXCLUSIVE_CLOSURE, CALL_LENDING_CLOSURE, CALL_NATIVE_CLOSURE_ONCE,
+    COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED,
+    SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
 };
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
 use super::wire_shape_metadata::{read_shape, wire_shape};
@@ -412,6 +412,8 @@ pub(crate) enum StoredTarget {
     CollectGenerator(ListLeaf, i64),
     FieldMetadata(i64, i64),
     ShapeMetadata(String, i64, SharedShape),
+    /// A native FnOnce call retains both auto traits in its exact receiver contract.
+    CallNativeClosureOnce(Vec<StoredType>, bool, bool),
 }
 
 /// Project one `StoredTarget` alternative onto its identity and positional payload.
@@ -435,6 +437,14 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         StoredTarget::CallClosure(field0) => {
             alternative(b"\xb7i\xac\x8f\xcd\xa0", vec![list(field0, wire_stored_type)?])
         }
+        StoredTarget::CallNativeClosureOnce(signature, send, sync) => alternative(
+            CALL_NATIVE_CLOSURE_ONCE,
+            vec![
+                list(signature, wire_stored_type)?,
+                Wire::Boolean(*send),
+                Wire::Boolean(*sync),
+            ],
+        ),
         StoredTarget::CallBorrowingClosureOnce(signature) => {
             alternative(CALL_BORROWING_CLOSURE_ONCE, vec![list(signature, wire_stored_type)?])
         }
@@ -536,6 +546,11 @@ fn read_stored_target_alternative(
         CALL_EXCLUSIVE_CLOSURE if fields.len() == 1 => {
             StoredTarget::CallExclusiveClosure(read_list(&fields[0].value, |item| read_stored_type(item, positions))?)
         }
+        CALL_NATIVE_CLOSURE_ONCE if fields.len() == 3 => StoredTarget::CallNativeClosureOnce(
+            read_list(&fields[0].value, |item| read_stored_type(item, positions))?,
+            boolean_value(&fields[1].value)?,
+            boolean_value(&fields[2].value)?,
+        ),
         CALL_BORROWING_CLOSURE_ONCE if fields.len() == 1 => {
             StoredTarget::CallBorrowingClosureOnce(read_list(&fields[0].value, |item| {
                 read_stored_type(item, positions)

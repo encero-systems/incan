@@ -78,27 +78,49 @@ impl NativeResultDependencies {
     }
 }
 
-/// Retain each native call inside the body at `body`, or every native call when the facts are one body's own, as an
-/// input call of `owner`, unless the call already has one.
+/// Retain native calls for this invocation frame from their checked signatures. Calls already owned by this frame
+/// or by a nested callable stay with that owner. A released closure's calls may belong to its parent, so checking
+/// that closure again must rebuild those facts under its new frame rather than reuse the parent's facts.
 /// A call whose signature gives a slot no access the source flow can check is left without one, and the source flow
-/// refuses it. The body proof runs this before building its flow, and record restoration runs it again, since native
-/// input calls are not recorded.
+/// refuses it. `body` selects the source extent; without it the checked native calls are this body's own.
 pub(in crate::typechecker) fn retain_native_input_calls(
     protocols: &mut ProtocolArtifacts,
     rust: &RustInteropArtifacts,
     owner: &CanonicalSymbolId,
     body: Option<Span>,
 ) {
-    let calls: Vec<_> = rust
-        .checked_calls
-        .iter()
-        .filter(|(span, _)| {
-            body.is_none_or(|body| span.start >= body.start && span.end <= body.end)
-                && !protocols.explicit_input_calls.contains_key(*span)
-        })
-        .filter_map(|(span, checked)| native_input_call(owner, *span, checked).map(|call| (*span, call)))
-        .collect();
-    for (span, (call, contract)) in calls {
+    for (&span, checked) in &rust.checked_calls {
+        // ---- Calls executed by this frame rather than a nested callable ----
+        if body.is_some_and(|body| span.start < body.start || span.end > body.end) {
+            continue;
+        }
+        if let Some(previous) = protocols
+            .explicit_input_calls
+            .get(&span)
+            .and_then(|call| call.owner.as_ref())
+        {
+            if previous == owner {
+                continue;
+            }
+            // A nested declaration and its call share this source origin. Its deferred body keeps its own proof
+            // when the enclosing body admits native calls over the larger source extent.
+            let frame = previous.declaration_span;
+            if previous.origin == owner.origin
+                && body.is_some_and(|body| {
+                    body.start <= frame.start
+                        && frame.start <= span.start
+                        && span.end <= frame.end
+                        && frame.end <= body.end
+                })
+            {
+                continue;
+            }
+        }
+
+        // ---- Rebuild a missing or foreign-frame fact from the selected native signature ----
+        let Some((call, contract)) = native_input_call(owner, span, checked) else {
+            continue;
+        };
         protocols.native_input_contracts.insert(call.callee.clone(), contract);
         protocols.explicit_input_calls.insert(span, call);
     }

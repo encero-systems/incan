@@ -19,8 +19,7 @@ fn earlier_module_revisions_keep_their_digests() -> Result<(), String> {
     Ok(())
 }
 
-/// The borrowing-once alternatives are admitted by their own revision, after the callable one and before the external
-/// item, and each revision names a distinct digest.
+/// Borrowing and native consuming alternatives each have their own revision, and every revision has a distinct digest.
 #[test]
 fn the_borrowing_once_alternatives_have_their_own_revision() -> Result<(), String> {
     use super::super::schema_function_records::CALL_BORROWING_CLOSURE_ONCE;
@@ -42,6 +41,20 @@ fn the_borrowing_once_alternatives_have_their_own_revision() -> Result<(), Strin
         revisions.iter().all(|revision| *revision == Revision::BorrowingOnce),
         "{revisions:?}"
     );
+    use super::super::schema_function_records::CALL_NATIVE_CLOSURE_ONCE;
+    use super::super::schema_layout_type_records::NATIVE_CLOSURE_ONCE;
+    let native: Vec<_> = profile
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.body {
+            super::Body::Enum(variants) => Some(variants),
+            super::Body::Record(_) => None,
+        })
+        .flatten()
+        .filter(|variant| [CALL_NATIVE_CLOSURE_ONCE, NATIVE_CLOSURE_ONCE].contains(&variant.identity))
+        .collect();
+    assert_eq!(native.len(), 2);
+    assert!(native.iter().all(|variant| variant.revision == Revision::NativeOnce));
     let digests = Revision::ALL.map(|revision| *profile.digest(revision));
     for (index, digest) in digests.iter().enumerate() {
         assert!(!digests[..index].contains(digest), "revision {index} repeats a digest");

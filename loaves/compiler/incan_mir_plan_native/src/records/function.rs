@@ -1156,6 +1156,9 @@ fn store_closure_target(target: &CalleeKind, remap: &mut NominalRemap) -> Result
             StoredTarget::CallBorrowingClosureOnce(store_types(signature, remap)?)
         }
         CalleeKind::CallClosureOnce(signature) => StoredTarget::CallClosureOnce(store_types(signature, remap)?),
+        CalleeKind::CallNativeClosureOnce(signature, send, sync) => {
+            StoredTarget::CallNativeClosureOnce(store_types(signature, remap)?, *send, *sync)
+        }
         CalleeKind::CallBorrowingClosure(signature) => {
             StoredTarget::CallBorrowingClosure(store_types(signature, remap)?)
         }
@@ -1204,6 +1207,9 @@ pub(super) fn restore_target(target: &StoredTarget, remap: &mut NominalRemap) ->
             CalleeKind::CallBorrowingClosureOnce(restore_types(signature, remap)?)
         }
         StoredTarget::CallClosureOnce(signature) => CalleeKind::CallClosureOnce(restore_types(signature, remap)?),
+        StoredTarget::CallNativeClosureOnce(signature, send, sync) => {
+            CalleeKind::CallNativeClosureOnce(restore_types(signature, remap)?, *send, *sync)
+        }
         StoredTarget::CallBorrowingClosure(signature) => {
             CalleeKind::CallBorrowingClosure(restore_types(signature, remap)?)
         }

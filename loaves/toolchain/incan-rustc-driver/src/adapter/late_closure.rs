@@ -92,7 +92,7 @@ pub(super) fn construct<'tcx>(
     let params = parameters(owner, definition.local_id, inputs.len());
     let consumes = matches!(
         function.return_type,
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_)
     );
     let value = environment_body(owner, definition.local_id, captures, consumes);
     let tcx = owner.tcx;

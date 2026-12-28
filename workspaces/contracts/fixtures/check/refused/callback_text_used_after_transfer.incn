@@ -1,11 +1,37 @@
-# behavior: a checked callback consumes whole local text at its immutable value slot (#3531)
+# behavior: a checked callback consumes whole local text at its immutable value slot, and a native thread takes bound and inline consuming captures (#3531)
 # expect-diagnostic: INCAN-T0126
 
+"""Refuse access to text after a checked callback or native thread takes ownership."""
+
+from rust::std::thread import spawn
+
 def call_with(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
+    """Keep the moved local unavailable after its callback invocation."""
     selected = base + "/x"
     result = select(selected)
     println(selected)
     return result
 
 def main() -> None:
+    """Leave the refused source bodies to the checker."""
     pass
+
+
+def consume_text(value: Owned[str]) -> int:
+    """Take ownership of text from a consuming callback."""
+    return len(value)
+
+
+def bound_thread() -> None:
+    """Refuse the caller's later use of the text transferred with a bound callback."""
+    text = "owned"
+    callback = () => consume_text(text)
+    worker = spawn(callback)
+    println(text)
+
+
+def inline_thread() -> None:
+    """Refuse the caller's later use of an inline callback's moved capture."""
+    text = "owned"
+    worker = spawn(() => consume_text(text))
+    println(text)

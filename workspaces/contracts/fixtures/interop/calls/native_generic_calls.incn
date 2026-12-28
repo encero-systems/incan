@@ -214,7 +214,7 @@ def show_typed_factory() -> None:
 def retained_callback() -> Callable[() -> str]:
     """Return an owned callback whose captured string outlives its creating frame."""
     text = "retained"
-    return () => text
+    return () => text.clone()
 
 
 def retained_entry_count(entries: Arc[Mutex[list[Entry]]]) -> int:

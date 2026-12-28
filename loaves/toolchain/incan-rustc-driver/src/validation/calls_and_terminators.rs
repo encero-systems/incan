@@ -45,6 +45,7 @@ pub(super) fn signature(
         )),
         CalleeKind::CallClosure(_)
         | CalleeKind::CallClosureOnce(_)
+        | CalleeKind::CallNativeClosureOnce(..)
         | CalleeKind::CallBorrowingClosureOnce(_)
         | CalleeKind::CallBorrowingClosure(_)
         | CalleeKind::CallExclusiveClosure(_)
@@ -165,6 +166,11 @@ fn callable_signature(
     match &callee.kind {
         CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
         CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
+        CalleeKind::CallNativeClosureOnce(signature, send, sync) => {
+            let (mut inputs, result) = closure_call_signature(function, signature, true)?;
+            inputs[0] = Scalar::NativeClosureOnce(signature.iter().map(scalar).collect(), *send, *sync);
+            Ok((inputs, result))
+        }
         CalleeKind::CallBorrowingClosureOnce(signature) => {
             let (mut inputs, result) = closure_call_signature(function, signature, true)?;
             inputs[0] = Scalar::BorrowingClosureOnce(signature.iter().map(scalar).collect());
@@ -351,7 +357,9 @@ pub(super) fn lifted_closure_signature(
         .collect();
     object.push(scalar(lifted.return_type));
     let result = if matches!(callee.kind, CalleeKind::ClosureBodyOnce(..)) {
-        if matches!(function.return_type, PlanType::BorrowingClosureOnce(_)) {
+        if let PlanType::NativeClosureOnce(_, send, sync) = &function.return_type {
+            Scalar::NativeClosureOnce(object, *send, *sync)
+        } else if matches!(function.return_type, PlanType::BorrowingClosureOnce(_)) {
             Scalar::BorrowingClosureOnce(object)
         } else {
             Scalar::ClosureOnce(object)
@@ -376,7 +384,9 @@ pub(super) fn lifted_closure_signature(
                     crate::closures::capture_transfer(
                         matches!(
                             function.return_type,
-                            PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+                            PlanType::ClosureOnce(_)
+                                | PlanType::NativeClosureOnce(..)
+                                | PlanType::BorrowingClosureOnce(_)
                         ),
                         matches!(function.return_type, PlanType::ExclusiveClosure(_)),
                         &capture.ty,

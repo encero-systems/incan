@@ -157,6 +157,7 @@ pub fn declaration_body(
     | PlanType::ClosureOnce(signature)
     | PlanType::BorrowingClosureOnce(signature)
     | PlanType::NativeClosure(signature, _, _)
+    | PlanType::NativeClosureOnce(signature, ..)
     | PlanType::BorrowingClosure(signature)
     | PlanType::ExclusiveClosure(signature)
     | PlanType::LendingClosure(signature)) = function.return_type

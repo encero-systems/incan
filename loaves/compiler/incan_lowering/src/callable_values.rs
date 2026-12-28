@@ -293,7 +293,7 @@ fn call_callable_place(
         None => temporary(builder, result.clone(), span),
     };
     match place_type(&builder.locals, &callable) {
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_) => {
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_) => {
             if held.fact != OwnershipFact::Move || !held.last_use {
                 return Err("unsupported Body IR consuming callable requires a moved last-use invocation".into());
             }
@@ -340,13 +340,10 @@ pub(crate) fn call_closure_once(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let packed = packed_arguments(builder, signature, operands, span)?;
-    let callee = if matches!(
-        place_type(&builder.locals, &callable),
-        PlanType::BorrowingClosureOnce(_)
-    ) {
-        CalleeKind::CallBorrowingClosureOnce(signature.to_vec())
-    } else {
-        CalleeKind::CallClosureOnce(signature.to_vec())
+    let callee = match place_type(&builder.locals, &callable) {
+        PlanType::BorrowingClosureOnce(_) => CalleeKind::CallBorrowingClosureOnce(signature.to_vec()),
+        PlanType::NativeClosureOnce(_, send, sync) => CalleeKind::CallNativeClosureOnce(signature.to_vec(), send, sync),
+        _ => CalleeKind::CallClosureOnce(signature.to_vec()),
     };
     forget_owned(builder, callable.local);
     lower_callable_result(

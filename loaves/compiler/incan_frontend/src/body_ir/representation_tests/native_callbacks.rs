@@ -2,8 +2,8 @@
 
 use super::{BodyIrContext, ProviderOperationCatalog, TypeChecker, bir};
 use incan_lang::interop::{
-    RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustTraitBound,
-    RustVisibility,
+    RustAssociatedTypeBinding, RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustParam,
+    RustTraitBound, RustTypeInfo, RustVisibility,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -75,14 +75,19 @@ fn callback_checker(
     source: &str,
     metadata: RustItemMetadata,
 ) -> Result<(crate::ast::Program, TypeChecker), Box<dyn std::error::Error>> {
+    callback_checker_with_facts(source, BTreeMap::from([("callbacks::invoke".into(), metadata)]))
+}
+
+/// Check a callback with the complete native surface its source actually reads.
+fn callback_checker_with_facts(
+    source: &str,
+    native: BTreeMap<String, RustItemMetadata>,
+) -> Result<(crate::ast::Program, TypeChecker), Box<dyn std::error::Error>> {
     // ---- Native declaration and standard Callable surface ----
     let directory = tempfile::tempdir()?;
     let prelude = crate::typechecker::diagnostic_test_support::callable_prelude(directory.path())?;
     let mut loaves = Arc::try_unwrap(prelude).map_err(|_| "shared callable prelude")?;
-    loaves.add_rust_facts(
-        &Default::default(),
-        BTreeMap::from([("callbacks::invoke".into(), metadata)]),
-    );
+    loaves.add_rust_facts(&Default::default(), native);
 
     // ---- Source checking ----
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -258,6 +263,7 @@ fn rust_generic_callbacks_keep_every_checked_form() -> Result<(), Box<dyn std::e
             }
         }
     }
+    consuming_callback_source_proofs()?;
     consuming_callback_transfers(&mut failures);
     if let Err(error) = consuming_capture_reinitialized_before_pass() {
         failures.push(format!("reinitialized capture: {error}"));
@@ -270,6 +276,9 @@ fn rust_generic_callbacks_keep_every_checked_form() -> Result<(), Box<dyn std::e
     }
     if let Err(error) = retained_native_callback_keeps_checked_ownership() {
         failures.push(format!("retained callback ownership: {error}"));
+    }
+    if let Err(error) = consuming_native_callback_storage() {
+        failures.push(format!("consuming native storage: {error}"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
@@ -363,6 +372,7 @@ fn require_callback_transfer_diagnostic(
     if checker.errors.iter().any(|error| {
         error.stable_code() == Some("INCAN-T0126")
             && error.message.contains("may already have been moved")
+            && error.hints().iter().any(|hint| hint.contains(".clone()"))
             && source.get(error.span.start..error.span.end) == Some(used)
             && error.related_spans().iter().any(|related| {
                 related.label.contains("ownership transferred here")
@@ -522,5 +532,154 @@ fn consuming_capture_reinitialized_before_pass() -> Result<(), Box<dyn std::erro
     let source = "from rust::callbacks import invoke\n\ndef consume(value: Owned[str]) -> int:\n    return len(value)\n\ndef call() -> int:\n    mut text = \"payload\"\n    callback = () => consume(text)\n    text = \"replacement\"\n    result = invoke(callback)\n    print(text)\n    return result\n";
     let module = callback_module(source, callback_metadata("FnOnce", false))?;
     super::borrowed_plans::lower_modules(source, &[module])?;
+    Ok(())
+}
+
+/// A consuming native callback retains an exact source proof before and after ownership-record replay.
+fn consuming_callback_source_proofs() -> Result<(), Box<dyn std::error::Error>> {
+    for (setup, callback) in [
+        ("    callback = () => consume(text)\n", "callback"),
+        ("", "(() => consume(text))"),
+    ] {
+        let source = format!(
+            r#"from rust::callbacks import invoke, Token
+
+def consume(value: Owned[str]) -> int:
+    return len(value)
+
+def call() -> int:
+    text = "payload"
+{setup}    empty = () => 3
+    empty_result = invoke(empty)
+    number = 7
+    scalar = () => number
+    scalar_result = invoke(scalar)
+    assert number == 7
+    token = Token.new()
+    result = invoke({callback})
+    return token.finish() + result + empty_result + scalar_result
+"#
+        );
+        let mut metadata = callback_metadata("FnOnce", false);
+        let RustItemKind::Function(signature) = &mut metadata.kind else {
+            return Err("missing native signature".into());
+        };
+        signature.bounds.push(RustTraitBound {
+            self_type: "F".into(),
+            path: "core::marker::Send".into(),
+            type_arguments: Vec::new(),
+            associated_type_bindings: Vec::new(),
+        });
+        let (program, checker) = callback_checker_with_facts(
+            &source,
+            BTreeMap::from([
+                ("callbacks::invoke".into(), metadata),
+                ("callbacks::Token".into(), owned_receiver_metadata()),
+            ]),
+        )?;
+        assert!(checker.errors.is_empty(), "{source}\n{:?}", checker.errors);
+        for declaration in &program.declarations {
+            let crate::ast::Declaration::Function(function) = &declaration.node else {
+                continue;
+            };
+            let owner = checker
+                .type_info
+                .declarations
+                .function_bindings_by_span
+                .get(&declaration.span)
+                .and_then(|binding| binding.identity.as_ref())
+                .ok_or("missing source owner")?;
+            checker.type_info.executable_function_input(owner, function)?;
+        }
+        crate::typechecker::body_check::records::verify_input_fixture_with_loaves(
+            &source,
+            "call",
+            Arc::clone(&checker.loaves),
+        )?;
+    }
+    Ok(())
+}
+
+/// A native owner constructed locally and consumed by its method, as a thread handle is by `join`.
+fn owned_receiver_metadata() -> RustItemMetadata {
+    let method = |name: &str, receiver: bool, result: &str| RustMethodSig {
+        name: name.into(),
+        impl_type_params: Vec::new(),
+        impl_self_type: Some("callbacks::Token".into()),
+        signature: RustFunctionSig {
+            receiver_contract: None,
+            type_params: Vec::new(),
+            bounds: Vec::new(),
+            params: if receiver {
+                vec![RustParam {
+                    name: Some("self".into()),
+                    type_display: "Self".into(),
+                }]
+            } else {
+                Vec::new()
+            },
+            return_type: result.into(),
+            is_async: false,
+            is_unsafe: false,
+        },
+    };
+    RustItemMetadata {
+        canonical_path: "callbacks::Token".into(),
+        definition_path: None,
+        visibility: RustVisibility::Public,
+        kind: RustItemKind::Type(RustTypeInfo {
+            methods: vec![method("new", false, "callbacks::Token"), method("finish", true, "i64")],
+            ..RustTypeInfo::default()
+        }),
+    }
+}
+
+/// Consuming environments retain their native auto traits through construction and generic projection.
+fn consuming_native_callback_storage() -> Result<(), Box<dyn std::error::Error>> {
+    for anonymous in [false, true] {
+        for (send, sync) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (setup, callback) in [
+                ("    callback = () => consume(text)\n", "callback"),
+                ("", "(() => consume(text))"),
+            ] {
+                let source = format!(
+                    "from rust::callbacks import invoke\n\ndef consume(value: Owned[str]) -> int:\n    return len(value)\n\n\
+                     def call() -> int:\n    text = \"payload\"\n{setup}    return invoke({callback})\n"
+                );
+                let mut metadata = callback_metadata("FnOnce", anonymous);
+                let RustItemKind::Function(signature) = &mut metadata.kind else {
+                    return Err("missing callback signature".into());
+                };
+                for (required, path) in [(send, "Send"), (sync, "Sync")] {
+                    if required {
+                        signature.bounds.push(RustTraitBound {
+                            self_type: signature.type_params[1].clone(),
+                            path: format!("core::marker::{path}"),
+                            type_arguments: Vec::new(),
+                            associated_type_bindings: Vec::new(),
+                        });
+                    }
+                }
+                let module = callback_module(&source, metadata)?;
+                let plan = super::borrowed_plans::lower_modules(&source, &[module])?;
+                native_callback_frame(&plan)?;
+                if send || sync {
+                    let native = plan
+                        .externals
+                        .iter()
+                        .find(|item| item.path == "callbacks::invoke")
+                        .ok_or("missing consuming native declaration")?;
+                    let expected = incan_mir_plan_native::PlanType::NativeClosureOnce(
+                        vec![incan_mir_plan_native::PlanType::Int],
+                        send,
+                        sync,
+                    );
+                    assert_eq!(native.type_arguments.get(1), Some(&expected));
+                    assert_eq!(native.parameters.first(), Some(&expected));
+                    assert!(plan.functions.iter().any(|frame| frame.return_type == expected));
+                }
+            }
+        }
+    }
     Ok(())
 }

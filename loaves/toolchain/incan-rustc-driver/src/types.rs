@@ -153,6 +153,7 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         | PlanType::ClosureOnce(_)
         | PlanType::BorrowingClosureOnce(_)
         | PlanType::NativeClosure(..)
+        | PlanType::NativeClosureOnce(..)
         | PlanType::SharedCallable(_)
         | PlanType::BorrowingClosure(_)
         | PlanType::BorrowingClosureRef(_)
@@ -206,6 +207,9 @@ fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tc
             Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
         }
         PlanType::SharedCallable(signature) => model_type(tcx, &crate::shared_callables::name(signature))?,
+        PlanType::NativeClosureOnce(signature, send, sync) => {
+            Ty::new_box(tcx, native_once_object_type(tcx, signature, *send, *sync)?)
+        }
         PlanType::ClosureOnce(signature) => Ty::new_box(tcx, consuming_callable_object_type(tcx, signature)?),
         PlanType::BorrowingClosureOnce(signature) => Ty::new_box(tcx, borrowing_once_object_type(tcx, signature)?),
         PlanType::ClosureRef(signature) => {
@@ -642,6 +646,23 @@ fn native_callable_object_type<'tcx>(
         tcx,
         signature,
         CallablePrincipal::Shared,
+        send,
+        sync,
+        tcx.lifetimes.re_static,
+    )
+}
+
+/// Build the native consuming object without erasing any of the constructor's checked auto traits.
+pub(crate) fn native_once_object_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+    send: bool,
+    sync: bool,
+) -> Result<Ty<'tcx>, PlanError> {
+    bounded_callable_object_type(
+        tcx,
+        signature,
+        CallablePrincipal::Once,
         send,
         sync,
         tcx.lifetimes.re_static,

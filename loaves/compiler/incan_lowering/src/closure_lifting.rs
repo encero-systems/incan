@@ -122,7 +122,10 @@ pub fn move_closure(
         return Err("unsupported Body IR consuming closure assignment without a move".into());
     }
     let object_type = match value_type(builder, &value)? {
-        ty @ (PlanType::ExclusiveClosure(_) | PlanType::LendingClosure(_) | PlanType::BorrowingClosureOnce(_)) => ty,
+        ty @ (PlanType::ExclusiveClosure(_)
+        | PlanType::LendingClosure(_)
+        | PlanType::BorrowingClosureOnce(_)
+        | PlanType::NativeClosureOnce(..)) => ty,
         _ if borrowing && consumes_environment => PlanType::BorrowingClosureOnce(signature.clone()),
         _ if borrowing => PlanType::BorrowingClosure(signature.clone()),
         _ if consumes_environment => PlanType::ClosureOnce(signature.clone()),
@@ -165,7 +168,7 @@ fn hold_closure(
 ) -> Result<(), String> {
     let consumes_environment = matches!(
         &object_type,
-        PlanType::ClosureOnce(_) | PlanType::BorrowingClosureOnce(_)
+        PlanType::ClosureOnce(_) | PlanType::NativeClosureOnce(..) | PlanType::BorrowingClosureOnce(_)
     );
     if local <= builder.parameter_count || builder.materialized_closures.contains(&local) {
         match &builder.locals[table_position(local)].ty {
@@ -183,6 +186,9 @@ fn hold_closure(
                 if !consumes_environment || held != signature =>
             {
                 return Err("unsupported Body IR binding changing callable consumption or signature".into());
+            }
+            held @ PlanType::NativeClosureOnce(..) if *held != object_type => {
+                return Err("unsupported Body IR binding changing native consuming callable storage".into());
             }
             held @ PlanType::ExclusiveClosure(_) if *held != object_type => {
                 return Err("unsupported Body IR binding changing exclusive callable storage".into());

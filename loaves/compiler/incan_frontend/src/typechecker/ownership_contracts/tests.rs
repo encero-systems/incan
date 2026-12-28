@@ -21,6 +21,7 @@ mod later_clause_lists;
 mod lazy_exits;
 mod lazy_reader_control_flow;
 mod live_holder_copies;
+mod native_call_owners;
 pub(in crate::typechecker) mod one_type;
 mod owned_field_transfer;
 mod parameter_views;

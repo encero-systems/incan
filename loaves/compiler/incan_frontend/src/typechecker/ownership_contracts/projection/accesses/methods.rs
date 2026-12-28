@@ -93,6 +93,11 @@ impl SourceAccesses<'_, '_> {
             .get(&expression.span)
             .ok_or("source access method call has no checked invocation")?;
         if invocation.receiver_owned {
+            // A native value receiver constrains its source just as an owned argument does. Replay the move the
+            // producer retained even when this local had no earlier ownership annotation.
+            if let Some((place, _)) = self.place(receiver)? {
+                self.constrained.insert(place.root);
+            }
             self.expression(receiver, true)?;
             return self.invocation_arguments(expression.span, Some(receiver), invocation, arguments);
         }

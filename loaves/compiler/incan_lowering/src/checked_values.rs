@@ -357,7 +357,7 @@ pub fn target_read(
             OwnershipFact::MutBorrow => Err("unsupported Body IR mutable callable-object borrow".into()),
             _ => Ok(read_place(target, false, span)),
         },
-        PlanType::NativeClosure(..) => {
+        PlanType::NativeClosure(..) | PlanType::NativeClosureOnce(..) => {
             if fact != OwnershipFact::Move || target.projection != Projection::Whole {
                 return Err("unsupported Body IR native callback read without owned transfer".into());
             }

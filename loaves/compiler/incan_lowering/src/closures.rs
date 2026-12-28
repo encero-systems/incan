@@ -339,7 +339,7 @@ pub fn closure_value_type(ty: &PlanType) -> bool {
 /// owners into the lifted body once; a returned non-Copy capture never gains reusable invocation through this guard.
 pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     match ty {
-        PlanType::ZipIterator(..) | PlanType::Generator(..) => consumes_environment,
+        PlanType::ZipIterator(..) | PlanType::Generator(..) | PlanType::NativeClosureOnce(..) => consumes_environment,
         _ => {
             owned_capture(ty)
                 || matches!(
@@ -405,6 +405,7 @@ pub fn owned_capture(ty: &PlanType) -> bool {
         | PlanType::Closure(_)
         | PlanType::BorrowingClosure(_)
         | PlanType::NativeClosure(..)
+        | PlanType::NativeClosureOnce(..)
         | PlanType::ZipIterator(..)
         | PlanType::Generator(..) => true,
         _ => owned_nominal_value(ty),
@@ -489,6 +490,7 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::FunctionItem(_, signature)
         | PlanType::Closure(signature)
         | PlanType::NativeClosure(signature, ..)
+        | PlanType::NativeClosureOnce(signature, ..)
         | PlanType::ClosureOnce(signature)
         | PlanType::BorrowingClosureOnce(signature)
         | PlanType::ClosureRef(signature)

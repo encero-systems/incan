@@ -950,7 +950,7 @@ fn moved_storage_diagnostic<'a>(
     };
     error
         .with_related_span(graph.nodes[origin].span, label)
-        .with_hint("Use the value before transferring it, or reinitialize the moved place before using it")
+        .with_hint("Use the value before transferring it, or reinitialize the moved place before using it. To keep independent values when cloning is supported, write an explicit `.clone()` before the transfer")
 }
 
 /// Label an already validated construction move through its exact closure record. The access event establishes

@@ -184,7 +184,7 @@ def project_program(entry: Path, input: FixtureInput) -> Result[Path, str]:
     """Find the exact project entry in its source directory and pass that listing to staging."""
     directory = entry.joinpath("src")
     missing = f"{entry.0}: a project fixture's program is `src/main.incn`, which it does not have"
-    entries = listed(directory).map_err((_) => missing)?
+    entries = listed(directory).map_err((_) => missing.clone())?
     mut program: Option[Path] = None
     for child in entries:
         if checked_fixture_name(child)? == MAIN_SOURCE:
