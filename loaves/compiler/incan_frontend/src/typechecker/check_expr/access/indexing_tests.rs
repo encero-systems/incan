@@ -1,7 +1,9 @@
 //! Indexing or slicing a value that cannot be indexed or sliced is refused by the checker at the expression, so a
 //! check that passes has given every index and slice a type (#3885).
 
+use crate::ast::Span;
 use crate::diagnostics::CompileError;
+use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;
 
 /// Check `source` and return its one error, which must be at the expression `at`.
@@ -70,8 +72,10 @@ fn slicing_a_value_without_slicing_is_refused() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Literal and bound byte receivers share their closed element type; missing receivers are refused once.
 #[test]
 fn an_untyped_indexed_value_is_refused_once() -> Result<(), Box<dyn std::error::Error>> {
+    check_literal_index_carriers()?;
     for expression in ["missing[0]", "missing[0:1]"] {
         let source = format!("def main() -> None:\n    y = {expression}\n");
         let error = refusal_at(&source, "missing")?;
@@ -376,5 +380,32 @@ fn a_mutating_index_hook_is_refused_where_a_mutating_method_call_is() -> Result<
         errors.is_empty(),
         "a mut binding may be changed through the hook: {errors:?}"
     );
+    Ok(())
+}
+
+/// Direct and bound byte literals have the same closed byte and element carriers.
+fn check_literal_index_carriers() -> Result<(), Box<dyn std::error::Error>> {
+    let source =
+        "def read() -> u8:\n    return b\"\\0\"[0]\n\ndef bound() -> u8:\n    value = b\"\\0\"\n    return value[0]\n";
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(
+            &crate::parser::parse(&crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?)
+                .map_err(|errors| format!("{errors:?}"))?,
+        )
+        .map_err(|errors| format!("{errors:?}"))?;
+    for (expression, expected) in [
+        (
+            r#"b"\0"[0]"#,
+            ResolvedType::Numeric(incan_lang::lang::types::numerics::NumericTypeId::U8),
+        ),
+        (r#"b"\0""#, ResolvedType::Bytes),
+    ] {
+        let start = source.find(expression).ok_or("missing bytes expression")?;
+        assert_eq!(
+            checker.body_ir_checked_value_type(Span::new(start, start + expression.len())),
+            Some(&expected)
+        );
+    }
     Ok(())
 }

@@ -450,7 +450,7 @@ impl TypeChecker {
         for (type_param, ty) in literal_bindings {
             let open = closed
                 .get(&type_param)
-                .is_none_or(|bound| Self::is_open_binding(bound, type_params));
+                .is_none_or(|bound| crate::typechecker::check_expr::binding_requires_context(bound, type_params));
             if open {
                 closed.insert(type_param, ty);
             }

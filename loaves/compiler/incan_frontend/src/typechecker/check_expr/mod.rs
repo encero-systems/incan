@@ -49,12 +49,14 @@ mod match_coverage;
 mod never_operands;
 mod numeric_literals;
 mod ops;
+mod settled_result_callbacks;
 pub(super) use ops::binary_operator_dunder;
 mod partial_presets;
 mod partials;
 mod printed_form;
 mod uncallable_values;
 
+pub(in crate::typechecker) use calls::binding_requires_context;
 pub(in crate::typechecker) use collections::fill_open_result_parts;
 
 /// The generic callable a local partial names as its target, with what instantiating it needs (RFC 084).

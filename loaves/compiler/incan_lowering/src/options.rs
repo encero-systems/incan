@@ -438,8 +438,12 @@ impl<'a> CarrierPass<'a> {
         self.retain(&body.return_type)
             .map_err(|reason| format!("{reason} in {} return carrier", body.name))?;
         for (index, local) in body.locals.iter().enumerate() {
-            self.retain(&local.ty)
-                .map_err(|reason| format!("{reason} in {} local {index} carrier", body.name))?;
+            self.retain(&local.ty).map_err(|reason| {
+                format!(
+                    "{reason} in {} local {index} carrier at source span {}..{} for {:?}",
+                    body.name, local.span.start, local.span.end, body.canonical
+                )
+            })?;
         }
         self.retain_body_reads(body, template, arguments, recorded, role)
             .map_err(|reason| format!("{reason} in {} iteration carriers", body.name))

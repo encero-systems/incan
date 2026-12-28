@@ -311,7 +311,7 @@ impl TypeChecker {
     /// display as the metadata binder name; matching that whole type preserves the same inference contract as named
     /// parameters without rewriting identifiers inside the trait bound. Every other display goes through the one
     /// tokenizer, [`TypeChecker::substitute_rust_binders`], with `Self` replaced by the receiver.
-    pub(super) fn substitute_rust_owner_display(
+    pub(in crate::typechecker) fn substitute_rust_owner_display(
         display: &str,
         substitutions: &HashMap<&str, String>,
         receiver_display: &str,

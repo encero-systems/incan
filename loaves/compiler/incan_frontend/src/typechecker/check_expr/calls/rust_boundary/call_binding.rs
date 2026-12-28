@@ -7,6 +7,9 @@ use super::{
     Span, Spanned, Type, TypeChecker, errors,
 };
 
+use crate::typechecker::check_expr::calls::RustFunctionCallInputs;
+use std::borrow::Cow;
+
 impl TypeChecker {
     /// Contextualize Rust arguments from inspected signatures, including noncapturing boxed callbacks. Executable
     /// boxing still requires its separately retained boundary operation.
@@ -321,25 +324,36 @@ impl TypeChecker {
         if arg_ty == target_ty {
             return false;
         }
-        if let (ResolvedType::Generic(actual, _), ResolvedType::Generic(expected, _)) = (arg_ty, target_ty) {
-            return actual == expected;
+
+        // ---- References: infer the same source value without changing its borrow mode ----
+        if let (
+            ResolvedType::Ref(actual) | ResolvedType::RefMut(actual),
+            ResolvedType::Ref(expected) | ResolvedType::RefMut(expected),
+        ) = (arg_ty, target_ty)
+        {
+            return Self::rust_call_arg_wants_owner_expectation(actual, expected);
         }
         if Self::rust_call_arg_wants_fixed_array_expectation(arg_ty, target_ty) {
             return true;
         }
-        // The uncontextual type may already carry the owner's own unresolved parameters (`RefCell<T>` from a
-        // `RefCell<T>`-returning `new`), so compare owners by base, not whole display.
-        let arg_owner = match arg_ty {
-            ResolvedType::RustPath(path) | ResolvedType::Named(path) => path.split('<').next().unwrap_or(path),
+
+        // ---- Owners: structural and rendered forms denote the same checked native declaration ----
+        let expected = match target_ty {
+            ResolvedType::Generic(owner, arguments) if !arguments.is_empty() => owner.as_str(),
+            ResolvedType::RustPath(display) => match display.split_once('<') {
+                Some((owner, _)) => owner,
+                None => return false,
+            },
             _ => return false,
         };
-        let ResolvedType::RustPath(target) = target_ty else {
-            return false;
+        let actual = match arg_ty {
+            ResolvedType::Generic(owner, _) => owner.as_str(),
+            ResolvedType::RustPath(display) | ResolvedType::Named(display) => {
+                display.split('<').next().unwrap_or(display)
+            }
+            _ => return false,
         };
-        let Some((base, _)) = target.split_once('<') else {
-            return false;
-        };
-        incan_lang::interop::ancestral_rust_path(base) == incan_lang::interop::ancestral_rust_path(arg_owner)
+        incan_lang::interop::ancestral_rust_path(actual) == incan_lang::interop::ancestral_rust_path(expected)
     }
 
     /// Return whether an open fixed-array call result needs the enclosing Rust parameter's exact array expectation.
@@ -435,8 +449,35 @@ impl TypeChecker {
         span: Span,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
+        self.validate_rust_function_call_with_inputs(
+            path,
+            sig,
+            args,
+            span,
+            expected_return_ty,
+            RustFunctionCallInputs {
+                written_type_arguments: explicit_type_args,
+                owner_type_arguments: HashMap::new(),
+                argument_types: None,
+            },
+        )
+    }
+
+    /// Validate one native function without discarding a selected variant's owner bindings or repeating initial
+    /// payload intake. The same scalar, borrow, callable, predicate and retained-signature checks apply to both entry
+    /// routes.
+    pub(in crate::typechecker) fn validate_rust_function_call_with_inputs(
+        &mut self,
+        path: &str,
+        sig: &RustFunctionSig,
+        args: &[CallArg],
+        span: Span,
+        expected_return_ty: Option<&ResolvedType>,
+        inputs: RustFunctionCallInputs<'_>,
+    ) -> ResolvedType {
         let errors_before = self.errors.len();
-        let mut explicit_bindings = HashMap::new();
+        let explicit_type_args = inputs.written_type_arguments;
+        let mut explicit_bindings = inputs.owner_type_arguments;
         if !explicit_type_args.is_empty() {
             if explicit_type_args.len() != sig.type_params.len() {
                 self.errors.push(errors::explicit_type_arg_arity(
@@ -466,8 +507,13 @@ impl TypeChecker {
         if sig.is_async {
             self.record_async_call_use(path, span);
         }
-        let expected_params = self.rust_params_as_callable_params(&sig.params, path);
-        let arg_types = self.check_rust_call_argument_types(sig, args, &expected_params);
+        let arg_types = match inputs.argument_types {
+            Some(checked) => Cow::Borrowed(checked),
+            None => {
+                let expected_params = self.rust_params_as_callable_params(&sig.params, path);
+                Cow::Owned(self.check_rust_call_argument_types(sig, args, &expected_params))
+            }
+        };
         // A closure passed to a callable-bounded binder takes its parameter types from the bound, as for a method.
         let arg_types = self.contextualize_rust_bound_closures(sig, path, args, &arg_types, expected_return_ty);
         self.record_rust_call_site_params(span, &sig.params, path);
@@ -515,16 +561,7 @@ impl TypeChecker {
             }
             let target_ty =
                 self.resolved_rust_boundary_target_from_param_display_for_owner_path(param.type_display.as_str(), path);
-            // This path had no general second-pass argument check before const-array inference. Limit the new
-            // contextual pass to the open array relation that requires it: rechecking arbitrary nested calls can
-            // consume their retained native selection twice.
-            let contextual_arg_ty = if matches!(arg_expr.node, Expr::Call(..) | Expr::MethodCall(..))
-                && Self::rust_call_arg_wants_fixed_array_expectation(binding.arg_ty, &target_ty)
-            {
-                Some(self.check_expr_with_expected(arg_expr, Some(&target_ty)))
-            } else {
-                None
-            };
+            let contextual_arg_ty = self.contextual_rust_function_argument_type(arg_expr, binding.arg_ty, &target_ty);
             let arg_ty = contextual_arg_ty.as_ref().unwrap_or(binding.arg_ty);
             let instantiated = sig.params.get(binding.parameter_index).map(|declared| {
                 self.instantiate_rust_signature_type(
@@ -560,6 +597,30 @@ impl TypeChecker {
         self.native_borrowed_source_result(span, ret)
     }
 
+    /// Retain the finalized free-function parameter at open literal carriers. A nested call to the same native owner
+    /// receives its specialized parameter just as a method argument does; this closes its own retained signature and
+    /// literal descendants. Computed elements of aggregate arguments receive the same context through ordinary
+    /// expression checking. Other calls retain their independently checked signatures. Explicit arguments or peer
+    /// values can supply this context.
+    fn contextual_rust_function_argument_type(
+        &mut self,
+        argument: &Spanned<Expr>,
+        provisional: &ResolvedType,
+        target: &ResolvedType,
+    ) -> Option<ResolvedType> {
+        // ---- Context: producers receive the specialized parameter before literal facts close ----
+        if Self::rust_call_arg_is_call(argument)
+            || (self.rust_inference_value_has_open_native_binder(provisional)
+                && self.rust_call_arg_has_contextual_elements(argument))
+        {
+            return self.contextual_rust_argument_type(argument, provisional, target);
+        }
+
+        // ---- Storage: pure source carriers need no producer recheck ----
+        let projected = self.rust_inference_type(target, &[]);
+        self.retain_rust_argument_carrier(argument, provisional, &projected)
+    }
+
     /// Resolve the selected Rust return signature while preserving the original byte carrier when no binder uses its
     /// inference-list representation.
     fn resolve_instantiated_rust_function_result(
@@ -585,7 +646,7 @@ impl TypeChecker {
 }
 
 /// The inference reading of a source type: each Incan `bytes` leaf as the `list[u8]` its native buffer holds.
-fn byte_buffers_as_element_lists(ty: &ResolvedType) -> ResolvedType {
+pub(super) fn byte_buffers_as_element_lists(ty: &ResolvedType) -> ResolvedType {
     crate::resolved_type_subst::map_resolved_type_leaves(ty, &|leaf| {
         (*leaf == ResolvedType::Bytes).then(|| {
             ResolvedType::Generic(

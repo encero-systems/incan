@@ -1,13 +1,51 @@
-# behavior: Appending a fresh native enum variant may compute its payload from a named input (#2251)
+# behavior: Appending a fresh native enum variant may compute its payload from a named input (#2251); declared native variant payloads and annotated native owners settle empty collections
 # expect-stdout:
 #   node
 
 from rust::defect_probe import Attribute, describe
+from rust::std::task import Poll
 
 def copy_text(text: str) -> str:
     return f"{text}"
 
+def empty_ready() -> Poll[list[int]]:
+    """Use the declared native result to determine the empty payload."""
+    return Poll.Ready([])
+
+
+def optional_ready() -> Option[Poll[list[int]]]:
+    """Determine the native owner through the declared optional destination."""
+    return Poll.Ready([])
+
+
+def union_ready() -> Poll[list[int]] | str:
+    """Determine the native owner from the union's one matching member."""
+    return Poll.Ready([])
+
+
+def ready_count(value: Poll[list[int]]) -> int:
+    """Read the typed native payload, preserving the pending alternative."""
+    match value:
+        Poll.Ready(items) => return len(items)
+        Poll.Pending => return -1
+
+
 def main() -> None:
+    """
+    1. Check declared native payloads and wrapped destinations with empty collections.
+    2. Render computed payloads collected from owned names.
+    """
+    # 1. Declared payloads and native destinations determine empty collections.
+    assert describe(Attribute.List([])) == ""
+    declared: Poll[list[int]] = Poll.Ready([])
+    assert ready_count(declared) == 0
+    assert ready_count(empty_ready()) == 0
+    match optional_ready():
+        Some(value) => assert ready_count(value) == 0
+        None => assert false
+    choice = union_ready()
+    assert not isinstance(choice, str)
+    # 2. Computed payloads retain the existing owned construction behavior.
     names = ["node"]
     mut values: list[Attribute] = []
     for name in names:

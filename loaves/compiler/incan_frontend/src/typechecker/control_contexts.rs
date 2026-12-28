@@ -6,7 +6,8 @@ impl TypeChecker {
     /// Check one branch value of a match or a value `loop`. A destination the construct is written to is every
     /// branch's expected type. Without one, a branch value takes its type from itself and the other branches: an
     /// `Ok(...)`, `Err(...)` or `None` written as the whole value leaves its open side to them, never to the enclosing
-    /// function's return type, so the arms of a bound match agree with each other.
+    /// function's return type, so the arms of a bound match agree with each other. A discarded branch uses the
+    /// statement discard boundary while preserving this absence of a destination.
     pub(in crate::typechecker) fn check_branch_value(
         &mut self,
         value: &crate::ast::Spanned<crate::ast::Expr>,
@@ -16,7 +17,11 @@ impl TypeChecker {
             return self.check_expr_with_expected(value, expected);
         }
         let enclosing = self.branch_value_without_destination.replace(value.span);
-        let ty = self.check_expr(value);
+        let ty = if self.discarded_value == Some(value.span) {
+            self.check_discarded_expr(value)
+        } else {
+            self.check_expr(value)
+        };
         self.branch_value_without_destination = enclosing;
         ty
     }

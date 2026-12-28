@@ -3,32 +3,36 @@
 //! This rule follows a `return` within one statement block. The if-chain checker handles branches
 //! after a covering let pattern. Nested blocks each run the block-local return check.
 
+use std::collections::HashSet;
+
 use crate::ast::{Expr, MatchBody, Span, Spanned, Statement};
 use crate::ast_walk::{any_expr_in_body, any_expr_in_condition, any_expr_in_expr};
 use crate::diagnostics::lints;
 
 use super::TypeChecker;
 
-/// The matches that are a value-returning body's trailing value (#2025): the body's last statement when it is a match
-/// with a value arm, and the same at the end of each branch of a trailing `if` that has an `else`, as Body IR returns
-/// them. A trailing match whose arms are all blocks stays a statement: its arms give no value.
-pub(super) fn trailing_value_matches(body: &[Spanned<Statement>]) -> Vec<Span> {
-    let mut matches = Vec::new();
-    collect_trailing_value_matches(body, &mut matches);
-    matches
+/// Collect expressions that supply a value-returning body's implicit result, matching Body IR's tail returns.
+/// A match of statement blocks has no value and remains a statement. Conditional tails inherit the destination
+/// in each branch; a missing path is still refused by the separate fall-through check.
+pub(super) fn trailing_value_expressions(body: &[Spanned<Statement>]) -> HashSet<Span> {
+    let mut values = HashSet::new();
+    collect_trailing_value_expressions(body, &mut values);
+    values
 }
 
-/// Add the trailing value matches of one block to `matches`.
-fn collect_trailing_value_matches(body: &[Spanned<Statement>], matches: &mut Vec<Span>) {
+/// Record each trailing expression once without visiting nontrailing statements or expression descendants.
+fn collect_trailing_value_expressions(body: &[Spanned<Statement>], values: &mut HashSet<Span>) {
     match body.last().map(|statement| &statement.node) {
-        Some(Statement::Expr(expr)) if has_value_arm(expr) => matches.push(expr.span),
-        Some(Statement::If(branch)) if !branch.with_context => {
+        Some(Statement::Expr(expr)) if !matches!(expr.node, Expr::Match(..)) || has_value_arm(expr) => {
+            values.insert(expr.span);
+        }
+        Some(Statement::If(branch)) => {
+            collect_trailing_value_expressions(&branch.then_body, values);
+            for (_, body) in &branch.elif_branches {
+                collect_trailing_value_expressions(body, values);
+            }
             if let Some(otherwise) = &branch.else_body {
-                collect_trailing_value_matches(&branch.then_body, matches);
-                for (_, body) in &branch.elif_branches {
-                    collect_trailing_value_matches(body, matches);
-                }
-                collect_trailing_value_matches(otherwise, matches);
+                collect_trailing_value_expressions(otherwise, values);
             }
         }
         _ => {}

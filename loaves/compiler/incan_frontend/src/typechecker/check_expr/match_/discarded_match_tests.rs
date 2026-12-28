@@ -2,6 +2,7 @@
 //! A match whose value is used, bound, returned or written in an expression, still unifies its arms and refuses arms
 //! that share no type, and so does a value-returning body's trailing match, which is the body's result.
 
+use crate::symbols::ResolvedType;
 use crate::typechecker::diagnostic_test_support::checked_source;
 
 /// The rendered errors of `source`.
@@ -10,12 +11,96 @@ fn errors(source: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(errors.iter().map(|error| error.message.clone()).collect())
 }
 
+/// Discarded None values have unit storage, including parentheses and nested branch statements.
 #[test]
 fn a_statement_match_with_pass_beside_a_value_returning_call_is_accepted() -> Result<(), Box<dyn std::error::Error>> {
     let found = errors(
         "def count(values: list[int], chosen: Option[int]) -> None:\n    match chosen:\n        None => pass\n        Some(value) => len(values) + value\n",
     )?;
     assert!(found.is_empty(), "{found:?}");
+    for source in [
+        "def main() -> None:\n    values = [Ok(value * 2) for value in [1, 2]]\n",
+        "def main() -> None:\n    values = [Err(str(value)) for value in [1, 2]]\n",
+        "def main() -> None:\n    values = [(Ok(value)) for value in [1, 2]]\n",
+        "def main() -> None:\n    values = [Some(Ok(value)) for value in [1, 2]]\n",
+        "def main() -> None:\n    action = () => Ok(1)\n    println(action().unwrap_or(0))\n",
+        "def main() -> None:\n    action = () => Err(\"no\")\n    match action():\n        Ok(_) => pass\n        Err(_) => pass\n",
+        "def main() -> None:\n    offset = 1\n    known: Result[int, str] = Err(\"no\")\n    value = known.or_else((message) => Ok(len(message) + offset))\n    println(value.unwrap_or(0))\n",
+        "def main() -> None:\n    known: Result[int, str] = Ok(1)\n    value = known.and_then((number) => Err(\"no\"))\n    match value:\n        Ok(_) => pass\n        Err(_) => pass\n",
+        "def consume[T](value: Result[T, str]) -> Result[T, str]:\n    return value\n\ndef report() -> Result[None, str]:\n    value = consume(Ok((None)))\n    return value\n",
+        "def idle() -> None:\n    pass\n\ndef report(flag: bool) -> None:\n    value = match flag:\n        true => None\n        false => idle()\n",
+        "def idle() -> None:\n    pass\n\ndef report(flag: bool) -> None:\n    value = match flag:\n        true => idle()\n        false => (None)\n",
+        "def report(outcome: Result[None, str]) -> None:\n    mut failures: list[str] = []\n    match outcome:\n        Ok(_) => None\n        Err(message) => failures.append(message)\n",
+        "def report(outcome: Result[None, str]) -> None:\n    mut failures: list[str] = []\n    match outcome:\n        Err(message) => failures.append(message)\n        Ok(_) => ((None))\n",
+        "def report(flag: bool) -> None:\n    None\n    ((None))\n    if flag:\n        None\n    else:\n        (None)\n",
+        "def report(flag: bool) -> None:\n    match flag:\n        true =>\n            if flag:\n                None\n            else:\n                (None)\n        false => None\n",
+        "def report(flag: bool) -> None:\n    match flag:\n        true => match flag:\n            true => None\n            false => 1\n        false => (None)\n",
+        "def finish() -> None:\n    return (None)\n\ndef report() -> None:\n    action: Callable[() -> None] = () => (None)\n    action()\n",
+    ] {
+        let (checker, found) = checked_source(source, true)?;
+        assert!(found.is_empty(), "{source}\n{found:?}");
+        for (span, ty) in &checker.type_info.expressions.expr_types {
+            if matches!(source.get(span.start..span.end), Some("None" | "(None)" | "((None))")) {
+                assert_eq!(*ty, ResolvedType::Unit, "{source}\n{span:?}");
+                assert_eq!(checker.body_ir_checked_value_type(*span), Some(&ResolvedType::Unit));
+            }
+        }
+    }
+    // Discarding a call preserves its argument and callback destinations.
+    let source = "def consume(value: Option[int]) -> None:\n    pass\n\ndef report() -> None:\n    consume(None)\n    action: Callable[() -> Option[int]] = () => None\n    action()\n";
+    let (checker, found) = checked_source(source, true)?;
+    assert!(found.is_empty(), "{found:?}");
+    for (span, ty) in &checker.type_info.expressions.expr_types {
+        if source.get(span.start..span.end) == Some("None") {
+            assert_eq!(ty.option_inner_type(), Some(&ResolvedType::Int));
+        }
+    }
+    // A discarded arm still has no destination; its open Result side cannot come from the function's return type.
+    let (_, found) = checked_source(
+        "def report(flag: bool) -> Result[int, str]:\n    match flag:\n        true => Ok(1)\n        false => None\n    return Ok(2)\n",
+        true,
+    )?;
+    assert!(
+        found.iter().any(|error| error.stable_code() == Some("INCAN-T0156")),
+        "{found:?}"
+    );
+    // A determined unit value still cannot fill an arbitrary generic return type.
+    let (_, found) = checked_source(
+        "def idle() -> None:\n    pass\n\ndef wrong[T](flag: bool) -> T:\n    match flag:\n        true => None\n        false => idle()\n",
+        true,
+    )?;
+    assert!(
+        found
+            .iter()
+            .any(|error| error.message.starts_with("Return type mismatch:")),
+        "{found:?}"
+    );
+    // Implicit returns use their declared destination, including each conditional tail.
+    let source = "def absent() -> Option[int]:\n    None\n\ndef nested() -> Option[int]:\n    ((None))\n\ndef empty() -> list[int]:\n    []\n\ndef choose(flag: bool) -> Option[int]:\n    if flag:\n        None\n    else:\n        (None)\n";
+    let (checker, found) = checked_source(source, true)?;
+    assert!(found.is_empty(), "{found:?}");
+    for (span, ty) in &checker.type_info.expressions.expr_types {
+        match source.get(span.start..span.end) {
+            Some("None" | "(None)" | "((None))") => {
+                assert_eq!(ty.option_inner_type(), Some(&ResolvedType::Int));
+            }
+            Some("[]") => assert_eq!(*ty, crate::typechecker::helpers::list_ty(ResolvedType::Int)),
+            _ => {}
+        }
+    }
+    // JSON observes an absent payload or empty elements; its closed carriers retain their optional/list shape.
+    let source = "def report() -> None:\n    absent = json_stringify((None))\n    empty = json_stringify([])\n";
+    let (checker, found) = checked_source(source, true)?;
+    assert!(found.is_empty(), "{found:?}");
+    for (span, ty) in &checker.type_info.expressions.expr_types {
+        match source.get(span.start..span.end) {
+            Some("None" | "(None)") => assert_eq!(ty.option_inner_type(), Some(&ResolvedType::Never)),
+            Some("[]") => assert_eq!(*ty, crate::typechecker::helpers::list_ty(ResolvedType::Never)),
+            _ => continue,
+        }
+        assert_eq!(checker.body_ir_checked_value_type(*span), Some(ty));
+    }
+
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::ast::Span;
-use crate::diagnostics::{ErrorKind, errors};
+use crate::diagnostics::{CompileError, ErrorKind, errors};
 use crate::symbols::ResolvedType;
 use incan_semantics_core::CanonicalSymbolId;
 
@@ -20,23 +20,30 @@ impl TypeChecker {
         {
             return;
         }
+
+        // ---- Settlement: effective expression and binding facts ----
         let expressions = &self.type_info.expressions;
-        let unknown = SourceRanges::new(
-            expressions
-                .expr_types
-                .iter()
-                .filter(|(span, ty)| {
-                    matches!(ty, ResolvedType::Unknown)
-                        && !expressions.namespace_name_spans.contains(*span)
-                        && !expressions.unchecked_vocabulary_spans.contains(*span)
-                })
-                .map(|(span, _)| *span)
-                .chain(self.open_match_values.iter().copied().filter(|span| {
-                    self.body_ir_checked_value_type(*span)
-                        .is_some_and(|ty| !matches!(ty, ResolvedType::Unknown) && ty.has_inference_hole())
-                }))
-                .collect(),
-        );
+        // The executable fact can close a provisional source type or retain a hole its source snapshot no longer
+        // shows. Inspect each effective expression once, after all body destinations have settled.
+        let spans: HashSet<_> = expressions
+            .expr_types
+            .keys()
+            .chain(expressions.body_ir_expr_types.keys())
+            .chain(self.type_info.calls.body_ir_constructor_types.keys())
+            .chain(self.type_info.calls.body_ir_call_result_types.keys())
+            .chain(self.type_info.rust.checked_calls.keys())
+            .copied()
+            .collect();
+        let mut unknown: Vec<_> = spans
+            .into_iter()
+            .filter(|span| {
+                !expressions.namespace_name_spans.contains(span)
+                    && !expressions.unchecked_vocabulary_spans.contains(span)
+                    && self.unsettled_expression_type(*span).is_some()
+            })
+            .collect();
+        self.coalesce_open_match_values(&mut unknown);
+        let unknown = SourceRanges::new(unknown);
         let bindings = untyped_value_bindings(&self.type_info, &unknown);
         let binding_writes = if bindings.is_empty() || unknown.spans.is_empty() {
             SourceRanges::default()
@@ -51,6 +58,8 @@ impl TypeChecker {
                     .collect(),
             )
         };
+
+        // ---- Diagnostics: independent causes in source order ----
         // A read inherits its binding's type. A containing expression inherits its untyped child's refusal.
         let mut refusals: Vec<_> = unknown
             .spans
@@ -71,9 +80,65 @@ impl TypeChecker {
         for (span, binding) in refusals {
             self.errors.push(match binding {
                 Some(name) => errors::binding_without_type(name, span),
-                None => errors::expression_without_type(span),
+                None => self.expression_inference_refusal(span),
             });
         }
+    }
+
+    /// A native call emits its selected signature's result, even when a contextual source snapshot is closed.
+    /// Both are expression facts; neither may conceal an unresolved carrier in the other at publication.
+    fn unsettled_expression_type(&self, span: Span) -> Option<&ResolvedType> {
+        self.body_ir_checked_value_type(span)
+            .filter(|ty| ty.has_inference_hole())
+            .or_else(|| {
+                self.type_info
+                    .rust
+                    .checked_calls
+                    .get(&span)
+                    .map(|call| &call.return_type)
+                    .filter(|ty| ty.has_inference_hole())
+            })
+    }
+
+    /// One unresolved match is one annotation site, even when several empty arms supply the same open channel.
+    /// A source-ordered sweep groups its descendants without comparing each expression with every match.
+    fn coalesce_open_match_values(&self, spans: &mut Vec<Span>) {
+        if self.open_match_values.is_empty() {
+            return;
+        }
+        spans.sort_unstable_by_key(|span| (span.expansion, span.start, std::cmp::Reverse(span.end)));
+        let mut containing: Option<Span> = None;
+        spans.retain(|span| {
+            if containing.is_some_and(|outer| {
+                outer.expansion == span.expansion && outer.start <= span.start && outer.end >= span.end
+            }) {
+                return false;
+            }
+            if self.open_match_values.contains(span) {
+                containing = Some(*span);
+            }
+            true
+        });
+    }
+
+    /// A structural value with a missing payload needs an annotation, rather than a backend failure. A naked unknown
+    /// keeps the existing compiler-gap refusal; both identify the innermost source expression that supplied the hole.
+    fn expression_inference_refusal(&self, span: Span) -> CompileError {
+        let Some(ty) = self
+            .unsettled_expression_type(span)
+            .filter(|ty| !matches!(ty, ResolvedType::Unknown))
+        else {
+            return errors::expression_without_type(span);
+        };
+        let example = if ty.option_inner_type().is_some() {
+            "value: Option[T] = None"
+        } else if matches!(ty, ResolvedType::Generic(name, _) if super::helpers::collection_type_id(name) == Some(incan_lang::lang::types::collections::CollectionTypeId::List))
+        {
+            "values: list[T] = []"
+        } else {
+            "value: T = expression"
+        };
+        errors::expression_type_not_inferred(&ty.to_string(), example, span)
     }
 }
 

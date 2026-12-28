@@ -1,5 +1,7 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
+mod inference;
+
 use incan_semantics_core::body_ir::NominalLookup;
 
 use super::{
@@ -256,6 +258,7 @@ impl ResolvedType {
         match self {
             Self::Unknown | Self::CallSiteInfer => true,
             Self::TypeVar(name) => name == "_",
+            Self::RustPath(path) => inference::display_has_placeholder(path),
             Self::Generic(_, items) | Self::Tuple(items) => items.iter().any(Self::has_inference_hole),
             Self::FrozenList(inner)
             | Self::FrozenSet(inner)

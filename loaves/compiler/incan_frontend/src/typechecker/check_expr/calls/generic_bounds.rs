@@ -75,6 +75,12 @@ fn is_open_binding(ty: &ResolvedType, type_params: &[String]) -> bool {
         || first_open_type_param(ty, type_params).is_some()
 }
 
+/// A literal's instantiation needs both settled carrier slots and closed callee-owned placeholders. Keep this
+/// storage requirement separate from the open-parameter diagnostic, which leaves structural holes to T0156.
+pub(in crate::typechecker) fn binding_requires_context(ty: &ResolvedType, type_params: &[String]) -> bool {
+    ty.has_inference_hole() || is_open_binding(ty, type_params)
+}
+
 impl TypeChecker {
     /// Retain contextual literal types from the settled call parameters and the selected declaration's own templates.
     /// The two views share the checked argument-slot order.

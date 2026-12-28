@@ -435,8 +435,13 @@ pub enum YieldContext {
     /// `yield` is not valid in the current body.
     #[default]
     Disallowed,
-    /// `yield` belongs to `std.testing.fixture` lifecycle semantics.
-    Fixture,
+    /// `yield` supplies the fixture's declared injected value before teardown.
+    Fixture {
+        /// The declared injected value type.
+        value_ty: ResolvedType,
+        /// Whether preparation found a yield, so teardown has no implicit return value.
+        has_yield: bool,
+    },
     /// `yield value` produces one item of the active generator's element type.
     Generator { element_ty: ResolvedType },
 }
@@ -719,11 +724,12 @@ pub struct TypeChecker {
     /// The match written as a statement that is being checked: its value is discarded, so its arms do not unify.
     discarded_match: Option<Span>,
     /// The expression written as a statement, or as an arm of a match written as one, that is being checked: its
-    /// value is discarded, so a generic call there takes `None` for a type parameter nothing else fixes.
+    /// value is discarded: a bare `None` is unit, and a generic call takes `None` for a type parameter nothing else
+    /// fixes.
     discarded_value: Option<Span>,
-    /// The matches that are a value-returning body's trailing value (#2025): their value is the body's result, so
-    /// they are not discarded as a match written as a statement is.
-    trailing_value_matches: Vec<Span>,
+    /// Expressions that supply a value-returning body's implicit result, including conditional branch tails. They
+    /// keep the declared result destination instead of the statement discard context.
+    trailing_value_expressions: HashSet<Span>,
     /// Statement-block identities used to scope pending generic-call bindings.
     statement_blocks: StatementBlockState,
     /// Slot identities currently readable in the active control-flow path.

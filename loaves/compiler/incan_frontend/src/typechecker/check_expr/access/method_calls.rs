@@ -10,6 +10,8 @@ use crate::diagnostics::errors::HookUse;
 use crate::typechecker::check_expr::calls::ResolvedCallSite;
 use crate::typechecker::receiver_change::ReceiverUse;
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
+use incan_lang::lang::builtins::BuiltinMethodId;
+use incan_lang::lang::surface::result_methods::ResultMethodId;
 
 impl TypeChecker {
     /// Validate the RFC 006 `Generator[T].map(fn)` helper and return the mapped element type.
@@ -740,7 +742,51 @@ impl TypeChecker {
             self.errors.push(error);
             return ResolvedType::Unknown;
         }
-        self.check_method_on_receiver(&call, base_ty, receiver_surface)
+        let returned = self.check_method_on_receiver(&call, base_ty, receiver_surface);
+        self.settle_terminal_result_receiver(&call, returned)
+    }
+
+    /// Close an intrinsic Result constructor consumed directly by unwrap or unwrap_or. The checked output and the
+    /// default argument determine its success channel; an unspelled opposite side uses the existing constructor
+    /// default. Other receivers and user-defined methods keep their independently checked types.
+    fn settle_terminal_result_receiver(&mut self, call: &MethodCallSite<'_>, returned: ResolvedType) -> ResolvedType {
+        let Some(BuiltinMethodId::Result(method @ (ResultMethodId::Unwrap | ResultMethodId::UnwrapOr))) =
+            self.type_info.resolved_builtin_method_call(call.span)
+        else {
+            return returned;
+        };
+        if self.returned_result_constructor(call.base).is_none() {
+            return returned;
+        }
+        let Some(mut receiver) = self.body_ir_checked_value_type(call.base.span).cloned() else {
+            return returned;
+        };
+        let ResolvedType::Generic(name, parts) = &mut receiver else {
+            return returned;
+        };
+        if collection_type_id(name) != Some(CollectionTypeId::Result) {
+            return returned;
+        }
+        let [payload, _] = parts.as_mut_slice() else {
+            return returned;
+        };
+
+        // ---- Context: the checked output and default describe the success slot ----
+        super::super::fill_open_result_parts(payload, &returned, true);
+        if method == ResultMethodId::UnwrapOr
+            && let Some(CallArg::Positional(default) | CallArg::Named(_, default)) = call.args.first()
+            && let Some(default_type) = self.body_ir_checked_value_type(default.span)
+        {
+            super::super::fill_open_result_parts(payload, default_type, true);
+        }
+
+        // ---- Carrier: settle an unwritten side, then publish its source descendants once ----
+        let settled = self.settle_open_constructor_side(call.base, receiver);
+        self.record_settled_branch_values(call.base, &settled);
+        match settled.result_ok_type() {
+            Some(payload) => self.body_ir_close_value_parts(&returned, payload),
+            None => returned,
+        }
     }
 
     /// Bind and validate arguments after bracket selection has established an ordinary method invocation.
@@ -835,6 +881,7 @@ impl TypeChecker {
             rust_receiver_path,
             enum_variant_construction,
             enum_variant_parameters,
+            rust_variant_construction,
             ..
         } = argument_context;
 
@@ -842,7 +889,9 @@ impl TypeChecker {
             return result;
         }
 
-        if let Some(result) = self.check_native_method_receiver(call, &arg_types, rust_receiver_path) {
+        if let Some(result) =
+            self.check_native_method_receiver(call, &arg_types, rust_receiver_path, rust_variant_construction)
+        {
             return result;
         }
 

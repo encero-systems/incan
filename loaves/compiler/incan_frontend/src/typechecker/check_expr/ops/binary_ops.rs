@@ -197,18 +197,38 @@ impl TypeChecker {
     }
 
     /// Retain the matching concrete collection type of a comparison partner at an empty literal's own span.
-    /// Compatibility alone admits an unknown element but cannot supply its native storage. Only an empty literal or
-    /// a checker-selected empty collection constructor receives this context; user calls and populated values keep
-    /// their checked types. No element representation is invented when both operands are still open.
+    /// Compatibility alone admits an unknown element but cannot supply its native storage. Literal descendants
+    /// retain a determining partner through the shared carrier boundary; concrete leaves and ordinary calls keep
+    /// their checked types. A written None observes only an absence tag, so an otherwise unwritten payload is
+    /// uninhabited. Other collection elements still need a determining partner.
     pub(super) fn adopt_partner_type_for_empty_collection_operand(
         &mut self,
         operand: &Spanned<Expr>,
         operand_ty: ResolvedType,
         partner_ty: &ResolvedType,
     ) -> ResolvedType {
-        let kind = self.empty_collection_operand_kind(operand);
+        if operand_ty.has_inference_hole()
+            && self.collection_operand_context_is_determined(partner_ty)
+            && self.types_compatible(&operand_ty, partner_ty)
+        {
+            self.retain_literal_carrier_types(operand, partner_ty);
+            if let Some(retained) = self
+                .body_ir_checked_value_type(operand.span)
+                .filter(|ty| !ty.has_inference_hole())
+            {
+                return retained.clone();
+            }
+        }
+        let absent = is_none_literal(&operand.node);
+        let kind = self
+            .empty_collection_operand_kind(operand)
+            .or_else(|| absent.then_some(CollectionTypeId::Option));
         let ResolvedType::Generic(name, arguments) = partner_ty else {
-            return operand_ty;
+            return if absent {
+                self.settle_observed_literal(operand, operand_ty)
+            } else {
+                operand_ty
+            };
         };
         if kind.is_some()
             && kind == collection_type_id(name)
@@ -217,6 +237,9 @@ impl TypeChecker {
                 .all(|ty| self.collection_operand_context_is_determined(ty))
         {
             self.check_expr_with_expected(operand, Some(partner_ty))
+        } else if absent {
+            // An absence comparison observes a tag only; its unwritten payload is uninhabited, never guessed.
+            self.settle_observed_literal(operand, operand_ty)
         } else {
             operand_ty
         }
@@ -379,7 +402,12 @@ impl TypeChecker {
             BinaryOp::In | BinaryOp::NotIn => {
                 self.check_membership_binary((left, left_ty, probe_is_shared_borrow), op, (right, right_ty), span)
             }
-            BinaryOp::And | BinaryOp::Or | BinaryOp::Is | BinaryOp::IsNot => ResolvedType::Bool,
+            BinaryOp::Is | BinaryOp::IsNot => {
+                let left_ty = self.adopt_partner_type_for_empty_collection_operand(left, left_ty, &right_ty);
+                self.adopt_partner_type_for_empty_collection_operand(right, right_ty, &left_ty);
+                ResolvedType::Bool
+            }
+            BinaryOp::And | BinaryOp::Or => ResolvedType::Bool,
         }
     }
 

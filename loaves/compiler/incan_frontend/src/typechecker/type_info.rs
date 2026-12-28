@@ -122,7 +122,9 @@ pub use rust_interop_facts::{
     RustCheckedCall, RustCheckedEnum, RustCheckedFieldValue, RustCheckedLayout, RustCheckedSignature,
     RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
 };
-pub(crate) use semantic_artifacts::{BodyIrEmptyCollectionRequirement, BodyIrOpenCall, BodyIrOpenValue};
+pub(crate) use semantic_artifacts::{
+    BodyIrEmptyCollectionRequirement, BodyIrLiteralProjection, BodyIrOpenCall, BodyIrOpenLiteralInput, BodyIrOpenValue,
+};
 pub use semantic_artifacts::{
     BoundMethodValue, ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, PresetHold, ReferenceArtifacts,
     TraitArtifacts,

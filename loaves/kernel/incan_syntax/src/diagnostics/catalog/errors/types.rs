@@ -68,8 +68,8 @@ pub use fields_and_aliases::{
 };
 pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
-    CallableDefaultRemedy, binding_without_type, expression_without_type, local_type_not_inferred,
-    trait_used_as_type_argument, with_callable_default_remedy,
+    CallableDefaultRemedy, binding_without_type, expression_type_not_inferred, expression_without_type,
+    local_type_not_inferred, trait_used_as_type_argument, with_callable_default_remedy,
 };
 pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,

@@ -40,10 +40,14 @@ fn assert_in_order(rendered: &str, labels: &[&str]) {
     }
 }
 
+/// A receiver is evaluated before its index, and a byte literal retains the same native carrier as a local.
 #[test]
 fn an_index_evaluates_the_indexed_value_before_the_index() -> Result<(), Box<dyn std::error::Error>> {
     let rendered = run_body("    value = items(\"a-indexed\")[note(\"b-index\", 0)]\n    println(value)")?;
     assert_in_order(&rendered, &["a-indexed", "b-index"]);
+    super::borrowed_plans::lowered(
+        "def literal() -> u8:\n    return b\"\\0\"[0]\n\ndef bound() -> u8:\n    value = b\"\\0\"\n    return value[0]\n",
+    )?;
     Ok(())
 }
 

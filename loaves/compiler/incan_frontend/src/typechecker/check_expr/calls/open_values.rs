@@ -1,4 +1,4 @@
-//! Close a source factory's unbounded binders from checked uses of its exact result bindings.
+//! Close a selected factory's unbounded binders from checked uses of its exact result bindings.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,7 @@ use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::symbols::{FunctionInfo, MethodInfo, ResolvedType, TypeInfo};
-use crate::typechecker::type_info::{BodyIrOpenCall, BodyIrOpenValue};
+use crate::typechecker::type_info::{BodyIrOpenCall, BodyIrOpenLiteralInput, BodyIrOpenValue};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};
 
 impl TypeChecker {
@@ -82,6 +82,44 @@ impl TypeChecker {
         self.retain_open_call_group(identity, &result, names, bindings, checked_bindings, span);
     }
 
+    /// Reuse lexical result inference for an intrinsic whose checked literal value still has open storage slots.
+    /// Each selected call owns a fresh scope; only exact lexical aliases can supply its later destination.
+    pub(in crate::typechecker::check_expr) fn retain_open_list_repeat(
+        &mut self,
+        value: &Spanned<Expr>,
+        value_ty: &ResolvedType,
+        span: Span,
+    ) {
+        if self.factory_type_is_bound(value_ty) || self.type_info.expressions.body_ir_open_values.contains_key(&span) {
+            return;
+        }
+        let projections = self.literal_carrier_projections(value, value_ty);
+        if projections.is_empty() {
+            return;
+        }
+        let name = incan_lang::lang::surface::collection_helpers::full_name(
+            incan_lang::lang::surface::collection_helpers::BuiltinCollectionHelperId::ListRepeat,
+        )
+        .to_owned();
+        let result = crate::typechecker::helpers::list_ty(ResolvedType::TypeVar(name.clone()));
+        let bindings = HashMap::from([(name.clone(), value_ty.clone())]);
+        self.retain_open_call_group(
+            &Self::list_repeat_identity(),
+            &result,
+            &[name],
+            &bindings,
+            &HashMap::new(),
+            span,
+        );
+        let group = self.type_info.expressions.body_ir_open_values[&span].group;
+        self.candidate_index_write(|checker| &mut checker.type_info.expressions.body_ir_open_calls, group);
+        self.type_info.expressions.body_ir_open_calls[group].literal_input =
+            Some(std::sync::Arc::new(BodyIrOpenLiteralInput {
+                observed: value_ty.clone(),
+                projections,
+            }));
+    }
+
     /// Allocate one independent binder scope for the exact selected call and its checked result template.
     fn retain_open_call_group(
         &mut self,
@@ -121,6 +159,7 @@ impl TypeChecker {
                 checked_parameters,
                 invalidated: false,
                 settled: false,
+                literal_input: None,
             },
         );
         self.candidate_map_write(|checker| &mut checker.type_info.expressions.body_ir_open_values, &span);
@@ -343,7 +382,7 @@ impl TypeChecker {
     /// Report the first binder the existing lexical destinations and uses could not fix at the originating call.
     fn refuse_unsettled_open_value(&mut self, group: usize) {
         let call = &self.type_info.expressions.body_ir_open_calls[group];
-        if call.invalidated {
+        if call.invalidated || call.literal_input.is_some() {
             return;
         }
         let Some(parameter) = call.parameters.iter().enumerate().find_map(|(slot, name)| {
@@ -376,15 +415,16 @@ impl TypeChecker {
             return;
         }
         let mut bindings = self.type_info.expressions.body_ir_open_calls[group].bindings.clone();
-        let expected = substitute_resolved_type(expected, &bindings);
+        let fixed_expected = substitute_resolved_type(expected, &bindings);
         let actual = normalized(actual, &[], self);
-        if concrete(&expected) && !self.types_compatible(&expected, &actual) {
-            self.errors.push(self.type_mismatch(&expected, &actual, span));
+        let actual = self.literal_storage_template(expected, &actual).unwrap_or(&actual);
+        if concrete(&fixed_expected) && !self.types_compatible(&fixed_expected, actual) {
+            self.errors.push(self.type_mismatch(&fixed_expected, actual, span));
             self.candidate_index_write(|checker| &mut checker.type_info.expressions.body_ir_open_calls, group);
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
         }
-        self.infer_type_param_bindings(&expected, &actual, &mut bindings);
+        self.infer_type_param_bindings(expected, actual, &mut bindings);
         let call = &self.type_info.expressions.body_ir_open_calls[group];
         let checked = call
             .parameters
@@ -408,6 +448,11 @@ impl TypeChecker {
     fn publish_open_value_group(&mut self, group: usize) {
         let call = self.type_info.expressions.body_ir_open_calls[group].clone();
         if call.invalidated {
+            if let Some(input) = &call.literal_input {
+                for projection in &input.projections {
+                    self.type_info.expressions.body_ir_expr_types.remove(&projection.span);
+                }
+            }
             for (span, value) in &self.type_info.expressions.body_ir_open_values {
                 if value.group == group {
                     self.type_info.expressions.body_ir_expr_types.remove(span);
@@ -471,10 +516,55 @@ impl TypeChecker {
             }
         }
         let span = call.span;
-        self.type_info.calls.body_ir_call_type_arguments.insert(span, arguments);
+        if let Some(input) = &call.literal_input {
+            if let Some(value) = arguments.first() {
+                self.publish_open_literal_input(input, value);
+                self.validate_list_repeat_result(span, &crate::typechecker::helpers::list_ty(value.clone()));
+            }
+        } else {
+            self.type_info.calls.body_ir_call_type_arguments.insert(span, arguments);
+        }
         self.type_info
             .calls
             .body_ir_call_result_types
             .insert(span, substitute_resolved_type(&call.result, &call.bindings));
+    }
+
+    /// Resolve a checked literal spine once from its complete value type. Validate every parent and slot before
+    /// publishing any descendant; partial or incompatible evidence grants no executable literal storage.
+    fn publish_open_literal_input(&mut self, input: &BodyIrOpenLiteralInput, value: &ResolvedType) {
+        let mut storage = input.observed.clone();
+        fill_open_result_parts(&mut storage, value, true);
+        if !self.factory_type_is_bound(&storage) || !self.types_compatible(&storage, value) {
+            return;
+        }
+        let mut types: Vec<&ResolvedType> = Vec::with_capacity(input.projections.len());
+        for projection in &input.projections {
+            let parent = match projection.parent {
+                Some(index) => match types.get(index) {
+                    Some(ty) => *ty,
+                    None => return,
+                },
+                None => &storage,
+            };
+            let ty = match projection.slot {
+                Some(slot) => {
+                    let parts = parent.tuple_elements().or_else(|| match parent {
+                        ResolvedType::Generic(_, parts) => Some(parts.as_slice()),
+                        _ => None,
+                    });
+                    let Some(ty) = parts.and_then(|parts| parts.get(slot)) else {
+                        return;
+                    };
+                    ty
+                }
+                None => parent,
+            };
+            types.push(ty);
+        }
+        for (projection, ty) in input.projections.iter().zip(types) {
+            self.retain_body_ir_value_type(projection.span, ty.clone());
+            self.validate_list_repeat_result(projection.span, ty);
+        }
     }
 }
