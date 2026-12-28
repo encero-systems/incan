@@ -2,6 +2,7 @@
 
 use super::graph_actions;
 use super::graph_navigation::GraphRequest;
+use super::live_documents::file_path;
 use super::{
     ADD_TRUST_COMMAND, Arc, CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
     CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
@@ -242,7 +243,7 @@ impl LanguageServer for IncanLanguageServer {
         if params.text_document.uri.path().ends_with(".rs") {
             return;
         }
-        let Ok(path) = params.text_document.uri.to_file_path() else {
+        let Some(path) = file_path(&params.text_document.uri) else {
             return;
         };
         let overlay = Arc::clone(&self.overlay);
@@ -745,7 +746,7 @@ impl IncanLanguageServer {
     async fn caller_completions(&self, uri: &Url, position: Position) -> Option<CompletionResponse> {
         let line = line_text_before_cursor(self.caller_documents.read().await.get(uri)?, position);
         let (library, prefix) = rust_caller_prefix(&line)?;
-        let path = uri.to_file_path().ok()?;
+        let path = file_path(uri)?;
         let overlay = Arc::clone(&self.overlay);
         let library = library.to_owned();
         let names = tokio::task::spawn_blocking(move || overlay.caller(&path, &library))
@@ -907,7 +908,7 @@ impl IncanLanguageServer {
         source: Arc<str>,
         occurrence: CheckedIdentityOccurrence,
     ) -> Option<Hover> {
-        let path = uri.to_file_path().ok()?;
+        let path = file_path(uri)?;
         let overlay = Arc::clone(&self.overlay);
         let span = occurrence.span;
         let (source, signature) = tokio::task::spawn_blocking(move || {

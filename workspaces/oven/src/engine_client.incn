@@ -83,13 +83,13 @@ pub model CheckAnswer:
     pub settlement: str
 
 
-pub def build_overlay(editor: str, target: Path, profile: str) -> Result[i32, str]:
-    """Build a saved overlay in its editor view, collecting the compiler's console instead of relaying it."""
+pub def build_overlay(editor: str, target: Path, profile: str) -> Result[tuple[i32, str, str], str]:
+    """Build a saved overlay and retain its exit code, output and errors for the editor's answer."""
     begin_console_capture()
     mut admission = ClientStoreAdmission()
     built = execute_in("build", target, profile, [], None, "", false, editor, None, admission)
-    _ = end_console_capture()
-    return built
+    output, errors = end_console_capture()
+    return Ok((built?, output, errors))
 
 
 def begin_console_capture() -> None:
