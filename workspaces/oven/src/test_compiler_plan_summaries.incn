@@ -17,6 +17,7 @@ from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, encode_plan
 from compiler_graph_record_fixtures import key, record_request
 from compiler_graph_records import EditCutoff, output_index_key, prepare_staged_evaluation, publish_evaluation
 from compiler_plan_modules import plan_module_key
+from plan_restore_fixtures import publish_fixture_plan_member
 from compiler_plan_summaries import (
     SelectedPlanFunction, SelectedPlanModule, plan_summary_key, recorded_plan_summary, stage_produced_summary,
     stage_selected_summaries,
@@ -65,11 +66,15 @@ def plan(name: str, event: bytes) -> PlanModuleValue:
 
 def produce(graph: Snapshot, name: str, value: PlanModuleValue, dependency: RecordRequest) -> Result[Snapshot, str]:
     """Publish one plan-module evaluation and its summary as the lowering producer does, in one commit."""
+    # Snapshot clones share the immutable view; local rebinding must not make the caller writable.
+    mut current = graph.clone()
+    for member in value.functions:
+        current = publish_fixture_plan_member(current, ORIGIN, member)?
     rank = ProducerRank(namespace=0, stage=ProducerStage.PlanFunction, dependency=1)
     encoded = encode_plan_module(value).map_err((_) => "plan")?
     output = plan_module_key(ORIGIN, f"src/{name}.incn", encoded)
     receipt = lowering_receipt(graph, output, dependency)?
-    mut writing = begin(graph)
+    mut writing = begin(current)
     evaluation = prepare_staged_evaluation(writing, "plan-" + name, rank, StagedValue.create(encoded), receipt.clone())?
     stage_produced_summary(writing, ORIGIN, evaluation, output, value, rank.namespace, receipt)?
     return store_result(commit(writing))

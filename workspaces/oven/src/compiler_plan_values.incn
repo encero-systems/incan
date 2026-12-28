@@ -23,6 +23,7 @@ from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
 from record_pages import PageLane, encode_pages
 from compiler_plan_summaries import recorded_plan_summary, summarized_module
+from compiler_plan_restore import module_evaluations_current
 pub from compiler_plan_summaries import SelectedPlanModule
 
 
@@ -351,7 +352,8 @@ pub def select_plan_modules(
     alone: the module is not among `invalid_modules`, whose namespace this edit reaches, and none of its plan
     functions is keyed by one of `invalid_owners`, the owners this request checks again or whose signature witnesses
     changed. The compiler restores an admitted module's functions from the record's page and lowers none of its
-    bodies.
+    bodies. A module whose member evaluation is absent or stale lends no page; scalar selection still reuses its
+    valid members and plans only unusable functions again.
 
     Under an edit cutoff, a slot whose summary is current and which the cutoff leaves valid is taken from its summary:
     its evaluation, receipt and plan are not read. A slot read afresh for want of a current summary is summarized.
@@ -388,6 +390,8 @@ pub def select_plan_modules(
                     None => continue
         key = decode_record_key(entry.output)?
         if not reusable_members(entry, refused):
+            continue
+        if not module_evaluations_current(selected, origin, entry, cutoff, plan_reads)?:
             continue
         mut suffix = REPOSITION_MODULE_PAGE
         if entry.bound and key.identity not in changed_positions:

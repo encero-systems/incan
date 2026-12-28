@@ -25,8 +25,8 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_staged_evaluation,
-    retire_output,
+    EditCutoff, OutputSlots, decode_record_key, evaluation_record_key, family_outputs, matching_plan_evaluation,
+    prepare_staged_evaluation, retire_output,
 )
 from compiler_plan_frames import canonical_digest, positioned_admission_at
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan
@@ -289,15 +289,18 @@ def restored_plans(
     Rebind only the functions restored in this compile to their selected scalar products and rank evidence. A
     function the edit's `cutoff` leaves valid by the snapshot is not validated again.
     """
-    page = admitted_plan(graph, module, plan_reads)?
+    page = admitted_plan(graph, module, plan_reads).map_err(
+        (reason) => module_restore_refusal(module, reason),
+    )?
     if page.module != module.plan.module:
-        return Err("admitted module differs from its selected plan page")
+        return Err(module_restore_refusal(module, "the selected page names another module"))
     reported = set([plan.function.function for plan in keyed])
     mut stored: Dict[str, int] = {}
     for index in range(len(page.functions)):
         name = page.functions[index].function
         if name in stored:
-            return Err("two module functions have the same native name")
+            return Err(restored_plan_refusal(page.module, page.functions[index].identity,
+                "two selected functions have the same native name"))
         stored[name] = index
     compact = note is None
     mut scalar: list[AdmittedFunction] = []
@@ -314,42 +317,89 @@ def restored_plans(
             if name in reported:
                 continue
             if name not in stored:
-                return Err("admitted function has no selected module event")
+                return Err(restored_plan_refusal(
+                    page.module, scalar[position].identity, "the admission names no selected module event",
+                ))
             members.append((stored[name], Some(position)))
     owners = [page.functions[index].identity for index, _ in members]
     slots = OutputSlots(origin=module.key.origin, identity_profile=IDENTITY_PROFILE, included=Some(owners))
-    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots), plan_reads)?)
+    current = set(family_outputs(graph, "plan-function", LOWERING_PROFILE, Some(slots), plan_reads).map_err(
+        (reason) => module_restore_refusal(module, reason),
+    )?)
     mut result: list[StagedPlan] = []
     for index, placement in members:
         function = page.functions[index]
-        mut event = decode_lowering_event(function.event)?
+        mut event = decode_lowering_event(function.event).map_err(
+            (reason) => restored_plan_refusal(page.module, function.identity, reason),
+        )?
         key = body_key("plan-function", module.key.origin, function.identity, "body:" + function.function, function.key)
-        output = encode_record_key(key)?
-        if output not in current or event.key != function.key or event.module != page.module or event.function != function.function:
-            return Err("restored function differs from its current graph slot or selected module event")
+        output = encode_record_key(key).map_err(
+            (reason) => restored_plan_refusal(page.module, function.identity, reason),
+        )?
+        if output not in current:
+            return Err(restored_plan_refusal(
+                page.module, function.identity, "the graph slot names another function product",
+            ))
+        if event.key != function.key or event.module != page.module or event.function != function.function:
+            return Err(restored_plan_refusal(page.module, function.identity,
+                "the product key, module or function name differs from the selected module event"))
         if event.identity != function.symbol:
-            return Err("restored function changed an uncertified canonical identity")
+            return Err(restored_plan_refusal(
+                page.module, function.identity, "the canonical identity has no matching certificate",
+            ))
         if let Some(position) = placement:
             admitted = scalar[position]
             if function.symbol != admitted.identity and (function.identity == function.symbol or admitted.placement is None):
-                return Err("restored function changed an uncertified canonical identity")
-            event = placed_admission(event, page.module, admitted)?
+                return Err(restored_plan_refusal(
+                    page.module, function.identity, "the canonical identity has no matching certificate",
+                ))
+            event = placed_admission(event, page.module, admitted).map_err(
+                (reason) => restored_plan_refusal(page.module, function.identity, reason),
+            )?
         evaluation, receipt = match matching_plan_evaluation(
             graph, key, LOWERING_PROFILE, event.product, cutoff, plan_reads,
-        )?:
+        ).map_err((reason) => restored_plan_refusal(page.module, function.identity, reason))?:
             Some(authority) => authority
-            None => return Err("restored function lost its selected evaluation")
+            None =>
+                evaluation_key = evaluation_record_key(LOWERING_PROFILE, output)
+                mut reason = "the function has no selected evaluation"
+                indexed = plan_reads.location(graph, evaluation_key).map_err(
+                    (reason) => restored_plan_refusal(page.module, function.identity, reason),
+                )?
+                if let Some(location) = indexed:
+                    if not location.tombstone:
+                        reason = "the selected evaluation's recorded inputs no longer match the graph"
+                record = evaluation_key.replace("\t", " | ")
+                named_output = output.replace("\t", " | ")
+                return Err(restored_plan_refusal(page.module, function.identity,
+                    f"{reason}; output key {named_output}; record {record}; snapshot {graph.digest}"))
         order = orders.selected_order(graph, module.key.identity, receipt.preparation.output.origin,
-            evaluation.namespace, receipt.preparation.rank_certificate)?
+            evaluation.namespace, receipt.preparation.rank_certificate).map_err(
+                (reason) => restored_plan_refusal(page.module, function.identity, reason),
+            )?
         event.reused = true
         symbol = event.identity.clone()
         plan = describe_staged_plan(
             module.key.identity, event, function.identity, symbol, function.function, function.key, key, order,
-        )?
+        ).map_err((reason) => restored_plan_refusal(page.module, function.identity, reason))?
         product = take(event.product)
         source.add(output, product)
         result.append(plan)
     return Ok(result)
+
+
+def module_restore_refusal(module: Borrowed[AdmittedPlanModule], reason: str) -> str:
+    """Name the selected functions only when a page-wide refusal cannot single out one member."""
+    mut functions = ", ".join([member.identity.split("|")[0] for member in module.plan.functions])
+    if functions == "":
+        functions = "<no selected functions>"
+    return restored_plan_refusal(module.plan.module, functions, reason)
+
+
+def restored_plan_refusal(module: str, function: str, reason: str) -> str:
+    """Name the logical source owner rather than its encoded native symbol on every restore refusal."""
+    name = function.split("|")[0]
+    return f"cannot restore plan for {name} in module {module}: {reason}"
 
 
 def bind_source_position(source: PreparedBodyRecordSource, origin: str, file: str, mut requests: list[RecordRequest]) -> Result[None, str]:

@@ -75,6 +75,7 @@ from compiler_source_staging import stage_editable_dependency
 from compiler_ranked_build import RankedBuildInputs, contextual_ranked_pages
 from compiler_body_keys import body_key, namespace_header_key, namespace_key
 from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
+from plan_restore_fixtures import publish_fixture_plan_member
 from compiler_plan_summaries import stage_selected_summaries
 from compiler_plan_modules import plan_module_key
 from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, decode_plan_module_selection, encode_plan_module
@@ -227,9 +228,10 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     for product in [function, member]:
         key = body_key("plan-function", origin, product.identity, "body:" + product.function, token)
         encoded = encode_record_key(key)?
-        graph = store_result(commit(put(begin(graph), encoded, b"product")))?
+        graph = publish_fixture_plan_member(graph, origin, product)?
         staged_source.add(encoded, b"product")
         reads.append(prepared_product_request(key))
+    graph = publish_fixture_plan_member(graph, origin, extra)?
     receipt = staged_source.receipt(scope, plan_module_key(origin, left, value), reads)?
     graph = publish_evaluation(graph, "plan", rank, value, receipt)?.snapshot
     unchanged_positions: set[str] = set()
@@ -367,6 +369,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     dependency = record_request(seeded)
     for name in ["left", "right"]:
         function = PlanModuleFunction(identity=f"function:{name}::read|signature", symbol=f"native-{name}", function="read", key=token, event=b"event")
+        graph = publish_fixture_plan_member(graph, origin, function)?
         value = encode_plan_module(PlanModuleValue(module=name, functions=[function])).map_err((_) => "plan")?
         receipt = lowering_receipt(graph, plan_module_key(origin, f"src/{name}.incn", value), dependency)?
         graph = publish_evaluation(graph, "plan-" + name, rank, value, receipt)?.snapshot
