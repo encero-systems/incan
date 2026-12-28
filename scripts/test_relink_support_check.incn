@@ -1,6 +1,9 @@
 """The `--support` form reports each Loaf's test outcomes from the console lines of its `incan test` report."""
 
-from relink_support_check import outcome_counts, support_profiles
+from relink_support_check import compiler_support_helper, outcome_counts, support_profiles
+from relink import DriverBuild
+from relink_home import RelinkTools
+from std.fs import Path
 from native_build import StandardProfile
 from relink_graph_check import compare_origins
 from std.json import JsonValue
@@ -95,6 +98,11 @@ def test_libtest_lines_of_every_outcome_add_nothing() -> None:
 
 def test_support_builds_only_the_standard_profiles_its_requested_tests_read() -> Result[None, str]:
     """Support checks select only needed profiles and qualify installed graph origins outside Loaf tests."""
+    helper = Path("current-source-reader")
+    mut built = DriverBuild(executable=Path("driver"), companion=Path("companion"), compiler_home=Path("home"))
+    assert compiler_support_helper(built).is_err()
+    built.tools = RelinkTools(support=Some(helper))
+    assert compiler_support_helper(built)? == helper
     assert support_profiles([]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/platform"]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/toolchain/incan-rustc-driver"]) == [StandardProfile.Debug, StandardProfile.Release]

@@ -118,6 +118,7 @@ pub fn write_crate_table_fixture(marker: &str, table: RustCrateTable) -> Result<
         record_content: directory.clone(),
         record_directory: directory,
         semantic_facts: String::new(),
+        codegen_facts: String::new(),
         signature_atlas: String::new(),
     }
     .encode()?;
@@ -189,6 +190,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Metadata>, String> {
 mod tests {
     use super::*;
 
+    /// A published crate table preserves both its owned crates and its linked crate identities.
     #[test]
     fn a_crate_table_reads_back_as_written() -> Result<(), String> {
         let table = RustCrateTable {

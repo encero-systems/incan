@@ -1,0 +1,86 @@
+"""Validate the previous native result's observed library bodies after its conservative envelope changes."""
+
+from rust::incan_loaf_names import artifact_stem
+from std.fs import Path
+from pub::internal_models.native_body_reads import (
+    NATIVE_BODY_READS_FILE, NATIVE_BODY_READS_PROFILE, NativeBodyArchive, NativeBodyRead, NativeBodyReads,
+)
+from bakery import fact_file
+from bakery_records import Fact
+from files import read_bytes
+from publication import publish_binary
+from shared_link import linkage_key
+from unit import UnitDescription
+from unit_freshness import Key, fingerprint
+from unit_publication import verified_payload
+
+
+pub def body_base(key: Key, shared: bool) -> Result[str, str]:
+    """Bind every existing native input and linkage fact while leaving the separately validated body envelope out."""
+    selected = linkage_key(key, shared)?
+    base = match selected.body_base == "":
+        true => selected.digest
+        false => selected.body_base
+    return fingerprint([NATIVE_BODY_READS_PROFILE, base])
+
+
+pub def body_reads_match(
+    store: Path, fact: Fact, unit: Borrowed[UnitDescription], base: str,
+) -> Result[bool, str]:
+    """
+    1. Admit the candidate's typed compiler certificate and its unchanged non-body inputs.
+    2. Open each demanded provider once and compare only the authenticated declaration rows it read.
+
+    Missing, older or unreadable evidence is a miss. The request owns its readers until this validation returns.
+    """
+    # 1. A prior generation without a readable certificate compiles once.
+    path = match fact_file(store, fact, NATIVE_BODY_READS_FILE):
+        Some(selected) => selected
+        None => return Ok(false)
+    proof = match read_bytes(path).and_then((bytes) => NativeBodyReads.decode(bytes)):
+        Ok(selected) => selected
+        Err(_) => return Ok(false)
+    if proof.base != base:
+        return Ok(false)
+    # 2. Group by provider so every directory is admitted only once.
+    mut providers: Dict[str, Path] = {}
+    for loaf in unit.loaves:
+        manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
+        if loaf.name in providers and providers[loaf.name] != manifest:
+            return Ok(false)
+        providers[loaf.name] = manifest
+    mut grouped: Dict[str, list[int]] = {}
+    for index, read in enumerate(proof.reads):
+        if read.library not in grouped:
+            grouped[read.library] = []
+        grouped[read.library].append(index)
+    for library in grouped.keys():
+        if library not in providers:
+            return Ok(false)
+        manifest = providers[library]
+        mut reader = match verified_payload(manifest).and_then(
+            (payload) => NativeBodyArchive.open(manifest.0, payload.payload),
+        ):
+            Ok(selected) => selected
+            Err(_) => return Ok(false)
+        for index in grouped[library]:
+            let read: Borrowed[NativeBodyRead] = proof.reads[index]
+            match reader.body(read.kind, read.identity, read.selector):
+                Ok(Some(digest)) =>
+                    if digest != read.digest:
+                        return Ok(false)
+                _ => return Ok(false)
+    return Ok(true)
+
+
+pub def certify_body_reads(staged: Path, base: str) -> Result[None, str]:
+    """Bind the compiler's staging certificate to the reconciled native inputs before sealing the Fact."""
+    path = staged.joinpath(NATIVE_BODY_READS_FILE)
+    # An older compiler may still serve an exact conservative key, but supplies no narrower reuse evidence.
+    if not path.is_file():
+        return Ok(None)
+    mut proof = match read_bytes(path).and_then((bytes) => NativeBodyReads.decode(bytes)):
+        Ok(selected) => selected
+        Err(_) => return Ok(None)
+    proof.base = base
+    return publish_binary(path, proof.encode()?)

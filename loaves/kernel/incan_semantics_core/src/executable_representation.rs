@@ -26,6 +26,7 @@ mod publication;
 mod source_locations;
 mod source_records;
 mod surface_build;
+mod surface_facts;
 mod surface_reading;
 
 pub use checked_bodies::{CheckedBodyRole, PublishedBodyRange};
@@ -380,18 +381,6 @@ pub struct PublishedDeclaration {
 impl ExecutableDeclaration {
     /// The authored callable whose executable statements a consumer may compile.
     fn portable_body(&self) -> Option<&Body> {
-        match self {
-            Self::Body(body)
-            | Self::NativeBody { body, .. }
-            | Self::DecoratedBody { body, .. }
-            | Self::GenericDecoratedBody { body, .. }
-            | Self::InvocationDecoratedBody { body, .. } => Some(body),
-            _ => None,
-        }
-    }
-
-    /// Borrow the authored consumer-visible frame for a semantic digest without duplicating its checked values.
-    fn portable_body_mut(&mut self) -> Option<&mut Body> {
         match self {
             Self::Body(body)
             | Self::NativeBody { body, .. }

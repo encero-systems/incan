@@ -380,6 +380,9 @@ fn read_requests(
             template_position(context, program, &declaration)?
         };
         let body = &context.bodies[position];
+        if let Some(program) = program {
+            program.recorded.record_body(body).ok()?;
+        }
         if !defaults.is_empty() {
             let fresh_indices;
             let indices = if let Some(program) = program {
@@ -586,6 +589,7 @@ pub fn instance_key<'a>(
 
 /// Select installed runtime authority or the exact dependency manifest already admitted by the frontend.
 fn dependency_witness(body: &Body, program: &ProgramContext) -> Result<Option<std::sync::Arc<str>>, String> {
+    program.recorded.record_body(body)?;
     let Some(CanonicalSymbolId {
         origin: SymbolOrigin::Package { library, .. },
         ..

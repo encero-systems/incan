@@ -622,7 +622,7 @@ fn projected_body_digest(body: &crate::body_ir::Body) -> Result<String, DigestEr
 /// Hash `value`'s meaning under `profile`, with nominals and type parameters bound through `context`, as
 /// `sha256:<hex>`. With `layout`, an unbound nominal carrier is refused and the fields a layout witness digests
 /// separately are skipped.
-fn scoped_digest<T: ?Sized + Serialize>(
+pub(crate) fn scoped_digest<T: ?Sized + Serialize>(
     value: &T,
     context: &SourceSignatureContext<'_>,
     profile: &[u8],

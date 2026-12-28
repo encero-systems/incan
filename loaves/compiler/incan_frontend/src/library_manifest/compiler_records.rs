@@ -1,4 +1,4 @@
-//! The installed compiler records of one Loaf and their two digests (RFC 179).
+//! The installed compiler records of one Loaf and their independent digests (RFC 179).
 //!
 //! The toolchain's driver exports these records once at installation: one record per exported declaration and
 //! per made-private type, vocabulary and soft-keyword activation, the Loaf's contract metadata, its documentation, its
@@ -17,7 +17,10 @@
 //!   Republishing a Loaf under another version, or changing only its documentation, whatever its length, keeps its
 //!   semantic facts digest.
 //!
-//! The digest fields themselves are left out of the metadata value both digests cover.
+//! - The **code-generation facts digest** covers stable declaration addresses and semantic body digests for every
+//!   implementation consumers compile. It is independent of checking facts, positions and documentation.
+//!
+//! The digest fields themselves are left out of the metadata value the digests cover.
 
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 use std::borrow::Cow;
@@ -135,7 +138,7 @@ pub(crate) fn scoped_record_address(key: &LibraryDeclarationKey) -> String {
     address(key.kind.name(), REACHABLE_DECLARATION_ORDINAL, &key.identity)
 }
 
-/// The two digests of one Loaf's compiler records.
+/// Independent content, checking and consumer-code digests of one Loaf's compiler records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FactDigests {
     /// Every record's key, model description hash and object hash.
@@ -143,6 +146,8 @@ pub struct FactDigests {
     /// Every record's key, kind, model description hash and canonical hash, without documentation and publication
     /// fields.
     pub semantic_facts: String,
+    /// Stable declaration addresses and bodies compiled by consumers, excluding positions and documentation.
+    pub codegen_facts: String,
 }
 
 /// One Loaf's installed compiler records, the metadata record first, and their digests.
@@ -658,6 +663,7 @@ fn seal_loaf_facts(set: CompilerRecordSet, manifest_digest: String) -> Result<Pr
     let receipt = FactSetReceipt {
         manifest_digest,
         semantic_facts: set.digests.semantic_facts,
+        codegen_facts: set.digests.codegen_facts,
         record_content: set.digests.record_content,
         record_directory: directory,
         record_set_payload: sha256_hex(&records),
@@ -1014,31 +1020,33 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
     Ok([key, family.model_description_hash(), sha256_hex(value)])
 }
 
-/// The declaration as a consumer's check reads it, without the digest of a body the consumer compiles. A generic
-/// owner is checked once, against its own binders, and each instance is closed later by lowering; so the body is an
-/// input to lowering the instances a consumer makes, and never to a check.
-/// The record keeps the digest, and the record-content digest still binds it.
+/// Split a declaration into the consumer's checking projection and its optional consumer-compiled body digest. A
+/// generic owner is checked against its own binders and closed later by lowering, so body changes must affect native
+/// reuse without changing checking facts. The removed digest is returned from the same decode, while the original
+/// record-content digest still binds it.
 fn checked_declaration<'v>(
     kind: LibraryDeclarationKind,
     key: &str,
     value: &'v [u8],
-) -> Result<Cow<'v, [u8]>, LibraryManifestError> {
+) -> Result<(Cow<'v, [u8]>, Option<(String, Vec<u8>)>), LibraryManifestError> {
     let (identity, mut row) = decode_library_declaration_kind(kind, key, value).map_err(LibraryManifestError::Parse)?;
-    if row.body_digest.take().is_none() {
-        return Ok(Cow::Borrowed(value));
+    let body = row.body_digest.take();
+    if body.is_none() {
+        return Ok((Cow::Borrowed(value), None));
     }
-    encode_library_declaration(&LibraryDeclarationKey { kind, identity }, row)
-        .map(Cow::Owned)
-        .map_err(LibraryManifestError::Parse)
+    let declaration = LibraryDeclarationKey { kind, identity };
+    let checked = encode_library_declaration(&declaration, row).map_err(LibraryManifestError::Parse)?;
+    Ok((Cow::Owned(checked), body.map(|digest| (declaration.identity, digest))))
 }
 
-/// The record-content and semantic facts digests of the library's complete set. The semantic facts leave out the digest
-/// of a body consumers compile (`checked_declaration`): a consumer's check reads a generic declaration's signature and
-/// bounds only. Lowering reads the body itself, from the executable range the record-content digest binds, so an edited
-/// body reaches the instances a consumer lowers without checking the consumer again.
+/// Compute content, checking and consumer-code digests in one record pass. Checking reads generic signatures and bounds
+/// without their bodies. A native consumer must separately select the body digests it instantiates before reusing an
+/// executable; this aggregate records the producer's complete projection. Record content authenticates implementation
+/// ranges for lowering.
 fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestError> {
     let mut content = Vec::with_capacity(records.len());
     let mut semantic = Vec::new();
+    let mut codegen = Vec::new();
     for record in records {
         content.push(content_member(record.key(), record.family, &record.value)?);
         if matches!(
@@ -1059,7 +1067,10 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
         }
         if let Some(kind) = LibraryDeclarationKind::from_name(record.family.as_str()) {
             let key = record.key();
-            let checked = checked_declaration(kind, &key, &record.value)?;
+            let (checked, body) = checked_declaration(kind, &key, &record.value)?;
+            if let Some((identity, body)) = body {
+                codegen.push([format!("{}/{}", kind.name(), identity), hex::encode(body)]);
+            }
             let (schema, hash) = library_declaration_hash_with_projection(
                 kind,
                 &key,
@@ -1075,9 +1086,12 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
     }
     content.sort();
     semantic.sort();
+    codegen.sort();
+    codegen.dedup();
     Ok(FactDigests {
         record_content: facts_digest(b"incan.library.record-content/1", &content)?,
         semantic_facts: facts_digest(b"incan.library.semantic-facts/1", &semantic)?,
+        codegen_facts: facts_digest(b"incan.library.codegen-facts/1", &codegen)?,
     })
 }
 
@@ -1173,7 +1187,7 @@ fn semantic_entry(record: &CompilerRecord, canonical: &[u8]) -> [String; 3] {
 }
 
 /// Bind the sorted keys and their model and value hashes under an independent domain for each projection.
-fn facts_digest(domain: &[u8], entries: &[[String; 3]]) -> Result<String, LibraryManifestError> {
+fn facts_digest<const N: usize>(domain: &[u8], entries: &[[String; N]]) -> Result<String, LibraryManifestError> {
     let mut digest = Sha256::new();
     digest.update(domain);
     digest.update([0]);

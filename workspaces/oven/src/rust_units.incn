@@ -50,7 +50,11 @@ from rust_freshness import (
 from rust_graph_refresh import retain_rust_library_graph
 from rust_library_identity import installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
-from rust_library_items import graph_members, publish_rust_graph, record_graph_observation, registry_crates
+from rust_library_items import (
+    graph_members, publish_rust_graph, record_graph_observation, registry_crates,
+)
+from rust_library_item_paths import declaration_set
+from unit_freshness import archive_receipt_current
 from registry_units import RegistryUnits
 from rust_portable import portable_reusable, portable_staleness, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
@@ -811,8 +815,7 @@ def installed_rust_library(
         )?
         if current.digest != key.digest:
             return Err(f"installed native {declared.crate_name} inputs changed while verifying relocation")
-        # Keep the relocated proof and graph observation together before authorizing subsequent reuse.
-        record_graph_observation(graph_stamp, rust_library_graph_key(key, toolchain.driver)?, graph)?
+        # Native byte evidence does not certify the graph's writer. An absent local graph witness is refreshed below.
         record(stamp, key, outputs, borrowed=outputs)?
         trace(f"unit {declared.crate_name} rust: validated installed producer relocation")
     _ = retain_rust_library_graph(
@@ -1021,6 +1024,9 @@ def view_baked_library(
         store, identity, directory, facet.project, name, toolchain.sysroot,
         private_test_view=request.private_rust_test_views, requires_macro_receipt=has_macro_grant(native),
     )?:
+        return Ok(None)
+    marker = declaration_set(directory.joinpath(f"{declared.crate_name}.incngraph"))
+    if marker.is_file() and not archive_receipt_current(marker.parent().joinpath(marker.stem() + ".incnfacts"))?:
         return Ok(None)
     context = artifact_context(facet, declared, request.profile)?
     match library_artifact(directory, declared.crate_name, context, declared.kind)?:

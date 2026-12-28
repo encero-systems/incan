@@ -103,7 +103,7 @@ pub def run_support_check(
 
     Args:
         relink: The relink whose home is read and whose builder runs every step.
-        helper: The support helper the launcher built from the installation's sources.
+        helper: The support reader matched to the selected compiler; compiler checks use this tree's reader.
         loaves: Checkout-relative Loaf directories whose Rust tests run; none compiles the closure only.
         standard_checks: Whether each standard Loaf of the checkout is checked against the published closure first.
         compiler: This tree's driver and Oven, which then build and check everything in the private home.
@@ -426,3 +426,10 @@ pub def support_profiles(loaves: list[str]) -> list[StandardProfile]:
     if "loaves/toolchain/incan-rustc-driver" in loaves:
         return [StandardProfile.Debug, StandardProfile.Release]
     return [StandardProfile.Debug]
+
+
+pub def compiler_support_helper(built: DriverBuild) -> Result[Path, str]:
+    """Use the support reader built with this tree's compiler; a seed reader cannot admit its new stored forms."""
+    match built.tools.support:
+        Some(helper) => return Ok(helper)
+        None => return Err("the compiler check requires this tree's support reader beside its Oven")

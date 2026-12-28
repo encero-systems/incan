@@ -309,7 +309,7 @@ pub class RegistrationIndex:
         READS.note(self.selected, key)
         return get(self.selected, key)
 
-    def slot(self, project: str, label: str) -> Result[RegistrationSlot, StoreError]:
+    pub def slot(self, project: str, label: str) -> Result[RegistrationSlot, StoreError]:
         """Read this exact slot or construct its unallocated initial state."""
         key = slot_key(project, label)
         if let Some(data) = self.read(key)?:

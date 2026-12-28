@@ -48,9 +48,13 @@ pub def linkage_key(key: Key, shared: bool) -> Result[Key, str]:
 
 pub def linked_in(key: Key, linking: Path) -> Result[Key, str]:
     """The shared linkage identity of `key` for a link that writes the home `linking` into the executable."""
+    mut base = ""
+    if key.body_base != "":
+        base = "sha256:" + fingerprint([LINKAGE_SCHEMA, key.body_base, linking.0])?
     return Ok(
         Key(
             digest="sha256:" + fingerprint([LINKAGE_SCHEMA, key.digest, linking.0])?,
+            body_base=base,
             parts=key.parts + [f"linkage {LINKAGE_SCHEMA}", f"installed-home {fingerprint([linking.0])?}"],
             codegen=key.codegen,
             provenance=key.provenance,

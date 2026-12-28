@@ -91,6 +91,11 @@ pub trait PlanDependencySource: std::fmt::Debug + Send + Sync {
     /// Resolve a checked lookup spelling to the defining library and declaration key. A re-export selects its target.
     fn definition(&self, path: &str) -> Option<(String, LibraryDeclarationKey)>;
 
+    /// Record the original declaration whose body a native product selects, including a restored product.
+    fn record_body(&self, _identity: &CanonicalSymbolId) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Resolve a checked package owner to its exact admitted manifest generation.
     fn package_generation(&self, library: &str) -> Option<Arc<str>>;
 }
@@ -179,6 +184,18 @@ impl RecordedPlanFrames {
 }
 
 impl RecordedLayouts {
+    /// Observe a selected dependency body before its product can be restored or freshly lowered.
+    pub(crate) fn record_body(&self, body: &incan_semantics_core::body_ir::Body) -> Result<(), String> {
+        if let (Some(source), Some(identity)) = (&self.dependencies, &body.canonical) {
+            let module = body_module_identity(body)?;
+            if self.has_source_roster(&module) || self.authored_plan_frames.contains_key(&module) {
+                return Ok(());
+            }
+            source.record_body(identity)?;
+        }
+        Ok(())
+    }
+
     /// Bind Plan products to the same admitted declarations and provider generations the checker used.
     pub fn select_dependencies(&mut self, source: Arc<dyn PlanDependencySource>) {
         self.dependencies = Some(source);

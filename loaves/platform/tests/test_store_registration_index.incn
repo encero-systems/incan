@@ -83,6 +83,13 @@ def verify_memberships(root: StorePath) -> Result[None, str]:
     assert after.slots - before.slots == 0
     assert after.memberships - before.memberships == 0
     assert after.units - before.units == 1
+    slot_before = registration_work()
+    selected = store_result(index.slot("newer", "app"))?
+    assert selected.identities == ["shared"]
+    absent = store_result(index.slot("missing", "app"))?
+    assert not absent.published and absent.identities == []
+    slot_after = registration_work()
+    assert slot_after.slots - slot_before.slots == 1, "keyed lookup visited unrelated slots"
     println("registration lookup: 1750 legacy registrations, 0 slots, 0 memberships, 1 use row")
     sequence = store_result(index.allocate("newer", "app"))?
     store_result(index.replace("newer", "app", sequence, ["replacement"]))?

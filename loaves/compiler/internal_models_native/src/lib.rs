@@ -283,3 +283,6 @@ mod tests {
         let _: fn(&StoreRecordSource, &ReadScope, &RecordRequest) -> RecordRead = StoreRecordSource::read;
     }
 }
+
+/// Observed library bodies that authorize native consumer reuse.
+pub mod native_body_reads;

@@ -32,6 +32,7 @@ from unit_compiler import crate_name, described_by, graph_body_output_path, plan
 from unit_transport import read_unit_document
 from unit_publication import admit_payload, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, fingerprint, staleness
+from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL
 from freshness_fixtures import Fixture, fixture, make_executable, publish_manifest, reconcile, unit_key, write
 from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
@@ -73,9 +74,24 @@ pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None
     verify_record_identity()?
     verify_descriptor_selection(setup)?
     verify_clove_symbol_identity(setup)?
+    verify_library_publication_contract(setup)?
     verify_vocabulary_symbol_identity(scratch.path().joinpath("vocabulary-symbols"))?
     verify_generated_vocabulary_relocation(scratch.path().joinpath("generated-vocabulary"))?
     verify_published_identity(scratch.path().joinpath("publication"))?
+    return Ok(None)
+
+
+def verify_library_publication_contract(setup: Fixture) -> Result[None, str]:
+    """All library keys bind the receipt model; optional checked products do not alter native symbol identity."""
+    mut library = setup.unit.clone()
+    library.kind = "library"
+    ordinary = unit_key(library, setup.toolchain)?
+    assert f"library-publication  {ARCHIVE_RECEIPT_MODEL}" in ordinary.parts
+    library.library_publication = "fixture-checked-products/1"
+    profiled = unit_key(library, setup.toolchain)?
+    assert f"library-publication {library.library_publication} {ARCHIVE_RECEIPT_MODEL}" in profiled.parts
+    assert ordinary.digest != profiled.digest and ordinary.descriptor != profiled.descriptor
+    assert ordinary.codegen == profiled.codegen
     return Ok(None)
 
 
