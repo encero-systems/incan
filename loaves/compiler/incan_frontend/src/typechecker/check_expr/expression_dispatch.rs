@@ -351,6 +351,7 @@ impl TypeChecker {
                 ty = fixed;
             }
             self.constrain_open_value_destination(expr.span, expected);
+            self.refuse_uninhabited_payload_destination(&ty, expected, expr.span);
             // A typed destination can fix a watched local's open owner arguments (#2481).
             if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
                 ty = fixed;
@@ -381,6 +382,9 @@ impl TypeChecker {
         self.record_call_input_overlaps(expr);
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
+        if let Some(expected) = expected {
+            self.refuse_uninhabited_payload_destination(&ty, expected, expr.span);
+        }
         self.refuse_capturing_callables_held_in(expr);
         if self.errors.len() == errors_before
             && let Some(expected) = expected

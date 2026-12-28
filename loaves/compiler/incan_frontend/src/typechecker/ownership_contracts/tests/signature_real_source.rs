@@ -192,8 +192,8 @@ fn require_module_diagnostic_at(consumer: &str, code: &str, stop: &str) -> Resul
     Ok(())
 }
 
-/// A record can take an ordinary string parameter once. Both checked provider routes retain the move and prevent
-/// a second use or an attempt to move the contents of a borrowed parameter.
+/// A record takes a final ordinary parameter use by transfer and materializes an earlier use independently.
+/// Declared ownership still prevents a second transfer on both provider routes.
 #[test]
 fn constructor_records_single_transfer_of_plain_text_parameter() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = "from views import RowRecord\n\ndef collect(seed: Owned[int], text: str) -> RowRecord:\n    return RowRecord(value=text)\n";
@@ -213,18 +213,19 @@ fn constructor_records_single_transfer_of_plain_text_parameter() -> Result<(), B
         "return RowRecord",
         "first = RowRecord(value=text)\n    return RowRecord",
     );
-    require_module_diagnostic_at(&reused, "INCAN-T0126", "text")
+    require_module_bodies(&reused, &["collect"])?;
+    require_module_diagnostic_at(&reused.replace("text: str", "text: Owned[str]"), "INCAN-T0126", "text")
 }
 
-/// A constructor may move an exact imported enum Parameter once. Other imported nominals and field projections cannot
-/// borrow that authority, a borrowed value is stored as a copy, and reusing the enum remains a graph conflict.
+/// Imported nominal parameters use their exact field types. Final uses transfer, plain reuse materializes a value,
+/// and reusing a declared owner remains a conflict; field projections keep their separate transfer proof.
 #[test]
 fn imported_enum_parameter_constructor_move_is_exact_and_single_use() -> Result<(), Box<dyn std::error::Error>> {
     let accepted = "from views import Family\n\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    return Field(family=family)\n";
     require_module_bodies(accepted, &["collect"])?;
 
     let non_enum = "from views import Record\n\nmodel Envelope:\n    record: Record\ndef collect(seed: Owned[int], record: Record) -> Envelope:\n    return Envelope(record=record)\n";
-    require_module_diagnostic_at(non_enum, "INCAN-T0123", "record")?;
+    require_module_bodies(non_enum, &["collect"])?;
     let borrowed = "from views import Family\n\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Borrowed[Family]) -> Field:\n    return Field(family=family)\n";
     // A borrowed input is stored as a copy (RFC 164).
     require_module_bodies(borrowed, &["collect"])?;
@@ -232,7 +233,9 @@ fn imported_enum_parameter_constructor_move_is_exact_and_single_use() -> Result<
     require_module_diagnostic_at(projected, "INCAN-T0123", "holder.family")?;
 
     let reused = "from views import Family\n\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n";
-    for (route, checker) in super::one_type::consumer_checkers(PROVIDER, reused)? {
+    require_module_bodies(reused, &["collect"])?;
+    let owned_reuse = reused.replace("family: Family) -> Field", "family: Owned[Family]) -> Field");
+    for (route, checker) in super::one_type::consumer_checkers(PROVIDER, &owned_reuse)? {
         assert!(
             !checker.errors.is_empty()
                 && checker
@@ -411,7 +414,7 @@ const MODULE_DIAGNOSTIC_AT_CASES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "real_source_decode_owned_argument_keeps_move_boundaries_closed: post_move",
-        "from views import Description, Family, Record, decode_rows\n\nconst MAX_BYTES: int = 4096\nenum Fault:\n    Bad\ndef checker_description() -> Description:\n    return Description(profile=\"profile\")\ndef validate(record: Borrowed[Record], proof: Owned[int] = 0) -> Result[None, Fault]:\n    return Ok(None)\ndef decoded_record(encoded: bytes) -> Result[int, Fault]:\n    rows = decode_rows(encoded, [checker_description()], MAX_BYTES).map_err((_) => Fault.Bad)?\n    record = Record(profile=\"profile\", owner=\"owner\", root=\"root\", family=Family.Local, fields=[])\n    validate(record)?\n    return Ok(len(rows) + len(encoded))\n",
+        "from views import Description, Family, Record, decode_rows\n\nconst MAX_BYTES: int = 4096\nenum Fault:\n    Bad\ndef checker_description() -> Description:\n    return Description(profile=\"profile\")\ndef validate(record: Borrowed[Record], proof: Owned[int] = 0) -> Result[None, Fault]:\n    return Ok(None)\ndef consume(encoded: Owned[bytes]) -> None:\n    pass\ndef decoded_record(encoded: bytes) -> Result[int, Fault]:\n    rows = decode_rows(encoded, [checker_description()], MAX_BYTES).map_err((_) => Fault.Bad)?\n    consume(encoded)\n    record = Record(profile=\"profile\", owner=\"owner\", root=\"root\", family=Family.Local, fields=[])\n    validate(record)?\n    return Ok(len(rows) + len(encoded))\n",
         "INCAN-T0126",
         "encoded",
     ),

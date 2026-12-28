@@ -171,8 +171,10 @@ fn checked_as(source: &str, package: Option<&str>) -> Result<TypeChecker, Box<dy
 
 /// Closure results use ordinary move proofs before lowering; repeatability never grants a hidden capture clone,
 /// and a borrowed result needs a source contract that closure signatures cannot yet carry.
+/// A returned Callable owns its captures independently of whether invoking it consumes them.
 #[test]
 fn closure_result_ownership_is_checked_before_lowering() -> Result<(), Box<dyn std::error::Error>> {
+    let returned = "def exercise(name: str) -> Callable[(int) -> list[str]]:\n    run: Callable[(int) -> list[str]] = (count) => [name.clone() for _ in range(count)]\n    run(1)\n    run(2)\n    return run\n";
     let once = "def exercise() -> str:\n    text = \"owned\"\n    take = () => text\n    return take()\n";
     let borrowed_bytes =
         "def exercise(seed: bytes) -> None:\n    take: Callable[() -> bytes] = () => seed\n    println(len(take()))\n";
@@ -200,6 +202,7 @@ fn closure_result_ownership_is_checked_before_lowering() -> Result<(), Box<dyn s
     let constructed_field = "model Position:\n    line: int\nclass Token:\n    pub position: Position\nmodel Failure:\n    position: Position\n\ndef exercise() -> Failure:\n    token = Token(position=Position(line=1))\n    wrap = () => Failure(position=token.position)\n    return wrap()\n";
     let through_call = "model Field:\n    shape: str\n\ndef take_field(field: Field) -> Field:\n    return field\n\ndef through_owned(field: Field) -> str:\n    return take_field(field).shape\n\ndef exercise(field: Field) -> str:\n    take = () => through_owned(field)\n    return take()\n";
     for (source, refused) in [
+        (returned, false),
         (MAPPED_CAPTURE, false),
         (ordinary_observer, false),
         (snapshot, true),
@@ -240,6 +243,21 @@ fn closure_result_ownership_is_checked_before_lowering() -> Result<(), Box<dyn s
         }
     }
     mapped_match_edges_are_authenticated()?;
+    for source in [
+        returned.replace("    run(1)", "    println(name)\n    run(1)"),
+        returned.replace("name: str", "name: Borrowed[str]"),
+    ] {
+        let checker = super::checked(&source)?;
+        assert!(!checker.errors.is_empty(), "escaped capture was accepted: {source}");
+        assert!(
+            checker.errors.iter().any(|error| error
+                .hints()
+                .iter()
+                .any(|hint| hint.contains("before constructing the Callable"))),
+            "capture refusal did not explain independent construction storage: {:?}",
+            checker.errors
+        );
+    }
     let checker = super::checked(once)?;
     let closure = checker
         .type_info
@@ -395,7 +413,7 @@ fn closure_capture_transfers_precede_later_uses() -> Result<(), Box<dyn std::err
                         && error
                             .hints()
                             .iter()
-                            .any(|hint| hint.contains(".clone()") && hint.contains("inside the closure body"))
+                            .any(|hint| hint.contains(".clone()") && hint.contains("before constructing the Callable"))
                 })
             };
             if !valid {

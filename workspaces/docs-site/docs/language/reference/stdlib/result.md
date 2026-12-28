@@ -1,6 +1,6 @@
 # std.result (reference)
 
-`std.result` exposes Incan-authored helper functions for the `Result[T, E]` combinator surface.
+`std.result` exposes helper functions for the `Result[T, E]` combinator surface.
 
 Each helper has the same branch behavior and return type as the corresponding `Result` method.
 
@@ -15,7 +15,7 @@ Each helper has the same branch behavior and return type as the corresponding `R
 | `inspect` | `inspect[T, E](result: Result[T, E], f: Callable[T, None]) -> Result[T, E]` | Observe `Ok(T)` with `f`; preserve the original `Result`. |
 | `inspect_err` | `inspect_err[T, E](result: Result[T, E], f: Callable[E, None]) -> Result[T, E]` | Observe `Err(E)` with `f`; preserve the original `Result`. |
 
-For the corresponding `Result.map` and `Result.map_err` methods, an expected `Result` supplies the callback's result type through the transformed side. A peer `match` arm can also determine missing payload types in an inline callback's result. A payload that remains undetermined requires an annotation (`INCAN-T0156`), for example an absent value bound as `absent: Option[int] = None`.
+For the corresponding `Result.map` and `Result.map_err` methods, an expected `Result` supplies the callback's result type through the transformed side. A peer `match` arm can also determine missing payload types in an inline callback's result. An opposite payload left absent by an `Ok` or `Err` constructor completes to `Never` when no context determines it, including in an `and_then` or `or_else` callback result. Reading an occupied payload whose type remains undetermined through a pattern or callback requires an annotation (`INCAN-T0156`); see [assignment inference](../assignments.md#rules).
 
 ## Observer Borrowing
 

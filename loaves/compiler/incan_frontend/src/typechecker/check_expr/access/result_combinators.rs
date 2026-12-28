@@ -151,7 +151,7 @@ impl TypeChecker {
     ///
     /// The closure `(m) => Ok(1)` of `or_else` gives its result no error type, and one of `and_then` that returns only
     /// `Err(...)` no success type, unless the receiver or the call's expected `Result` type fixes that side. The
-    /// constructor is then built with the side the enclosing function's `Result` return type has, or with `None` when
+    /// constructor is then built with the side the enclosing function's `Result` return type has, or with `Never` when
     /// that function returns no `Result`, as an `Ok(...)` or `Err(...)` bound to a local is (see
     /// [`Self::settle_open_constructor_side`]). The call's result says so, so a later use of that side is checked
     /// against the type it is built with. A callback that is not a closure literal returning such a constructor is left
@@ -183,12 +183,12 @@ impl TypeChecker {
     /// with (#1561).
     ///
     /// `x = Ok(1)` gives `x` no error type unless the enclosing function's `Result` return type gives the constructor
-    /// one; the constructor is then built with `None` there, so the binding's type says so and a later use of that side
-    /// is checked against `None`. The same holds for such a constructor inside `Some` or a list, set, dict or tuple
-    /// literal: a side no member of the literal fixes is built with that type for every member (`[Ok(1)]` is a
-    /// `List[Result[int, None]]`), and for one that is the value of a `match` arm or of a `loop:` expression's `break`:
-    /// the arms and `break` values have already unified, so only a side none of them fixes is settled. Any other value,
-    /// and a side something fixed, is left as it is.
+    /// one. An otherwise absent side completes to `Never`; an occupied payload hole still needs a determining type. The
+    /// same holds for such a constructor inside `Some` or a list, set, dict or tuple literal: a side no member of
+    /// the literal fixes is built with that type for every member (`[Ok(1)]` is a `List[Result[int, Never]]`), and
+    /// for one that is the value of a `match` arm or of a `loop:` expression's `break`: the arms and `break` values
+    /// have already unified, so only a side none of them fixes is settled. Any other value, and a side something
+    /// fixed, is left as it is.
     pub(in crate::typechecker) fn settle_open_constructor_side(
         &self,
         value: &Spanned<Expr>,
@@ -269,9 +269,8 @@ impl TypeChecker {
     /// (#1561).
     ///
     /// Nothing binds such a value, so no annotation spells the side the constructor leaves open: it is settled as for a
-    /// constructor bound to a local (see [`Self::settle_open_constructor_side`]), so `Err(m) => println(m)` over
-    /// `match Ok(1):` in a function returning no `Result` is checked against `None`. Lowering spells the recorded type
-    /// on the constructor.
+    /// constructor bound to a local (see [`Self::settle_open_constructor_side`]). An uninhabited side holds no value;
+    /// occupied payload holes still need a determining source type. Lowering consumes the recorded constructor type.
     pub(in crate::typechecker) fn settle_open_constructor_sides_in_place(
         &mut self,
         value: &Spanned<Expr>,
@@ -301,7 +300,7 @@ impl TypeChecker {
     /// leaves open, and that its expected return type does not fix, the type that constructor is built with (#1561).
     ///
     /// `f = () => Ok(1)` gives `f` a result with no error type. As for an `Ok(...)` bound to a local (see
-    /// [`Self::settle_open_constructor_side`]), that side is the enclosing function's `Result` side, or `None` when
+    /// [`Self::settle_open_constructor_side`]), that side is the enclosing function's `Result` side, or `Never` when
     /// that function returns no `Result`, so a call of `f` has a complete `Result` type. A side the expected return
     /// type fixes, such as the error side of an `and_then` callback's `Ok(...)`, which is the receiver's, stays
     /// open for the call to fix; an unknown or still-to-be-inferred expected side fixes nothing. The body retains the
@@ -346,7 +345,7 @@ impl TypeChecker {
     }
 
     /// Fill side `side` (0 for success, 1 for error) of the `Result` type `ty` when it is open, with the type an open
-    /// constructor side is built with: that side of the enclosing function's `Result` return type, or `None` when the
+    /// constructor side is built with: that side of the enclosing function's `Result` return type, or `Never` when the
     /// function returns no `Result`.
     pub(super) fn settle_result_side(&self, ty: ResolvedType, side: usize) -> ResolvedType {
         match ty {
@@ -363,18 +362,22 @@ impl TypeChecker {
     }
 
     /// The type an open side `side` (0 for success, 1 for error) of an `Ok(...)` or `Err(...)` is built with when
-    /// nothing fixes it: that side of the enclosing function's `Result` return type, or `None` when the function
-    /// returns no `Result` (#1561).
+    /// nothing fixes it: the enclosing declared Result side when determined, otherwise the shared uninhabited
+    /// completion. A provisional closure result is context only for the parts it actually determines.
     pub(in crate::typechecker) fn open_result_side_type(&self, side: usize) -> ResolvedType {
-        match self.symbols.enclosing_declared_return_type() {
+        let mut payload = match self.symbols.enclosing_declared_return_type() {
             Some(ResolvedType::Generic(returned, returned_sides))
                 if collection_type_id(returned.as_str()) == Some(CollectionTypeId::Result)
                     && returned_sides.len() == 2 =>
             {
                 returned_sides[side].clone()
             }
-            _ => ResolvedType::Unit,
-        }
+            _ => ResolvedType::Unknown,
+        };
+        // A provisional callable result supplies no type for an unknown opposite side. Its absent payload uses the
+        // same uninhabited completion as literal observations, never a second default.
+        super::super::literal_carriers::seal_uninhabited_payload(&mut payload);
+        payload
     }
 
     /// Return the `Ok` or `Err` constructor `expr` produces: a call of it, in parentheses, or as the value of an `if`

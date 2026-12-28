@@ -305,6 +305,7 @@ impl TypeChecker {
             }
             Some(option_methods::OptionMethodId::Unwrap) => Some(inner),
             Some(option_methods::OptionMethodId::IsSome | option_methods::OptionMethodId::IsNone) => {
+                self.note_uninhabited_option_observation(call.base, base_ty);
                 Some(ResolvedType::Bool)
             }
             Some(option_methods::OptionMethodId::Clone) => None,

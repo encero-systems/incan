@@ -15,7 +15,7 @@ mod inputs;
 /// An invocation uses the closure's retained loans and transfers its environment when the body takes a capture.
 pub(super) struct BoundClosure {
     /// Exact lexical body whose checked deferred effects execute at invocation.
-    expression: Span,
+    pub(super) expression: Span,
     pub(super) borrowed: Vec<Path>,
     pub(super) consumes_environment: bool,
     /// A local bound method has a checked receiver loan to use at every invocation.
@@ -244,6 +244,7 @@ impl Builder<'_> {
             .closure_transfers(closure.span)
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
+        let owns_environment = self.returned_closures.contains(&closure.span);
         for capture in &captures {
             self.require_static_capture_effects(&capture.ty, closure.span)?;
             let identity = capture
@@ -292,11 +293,12 @@ impl Builder<'_> {
             let copies_value = !capture.writes
                 && (self.copy_value(&capture.ty)
                     || (!consumes_capture && !retained_place && project_owned_captures && can_snapshot));
-            let transfers_capture = !copies_value && consumes_capture;
+            let transfers_capture = !self.copy_value(&capture.ty) && (consumes_capture || owns_environment);
             if transfers_capture && retained_place {
-                return Err(refuse(
-                    "an owning closure capture cannot transfer from a borrowed place",
-                ));
+                return Err(refuse(&format!(
+                    "Callable capture '{}' borrows its source; take an Owned input or bind an independent .clone() before constructing the Callable",
+                    identity.declaration_name,
+                )));
             }
             if copies_value || transfers_capture {
                 let access = if transfers_capture {

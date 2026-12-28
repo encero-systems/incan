@@ -207,8 +207,8 @@ pub use types::{
 };
 pub use types::{CallableDefaultRemedy, with_callable_default_remedy};
 pub use types::{HookUse, ImmutableBinding, change_through_immutable_binding};
-pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};
 pub use types::{
-    binding_without_type, expression_type_not_inferred, expression_without_type, local_type_not_inferred,
-    trait_used_as_type_argument,
+    absent_payload_needs_context, binding_without_type, expression_type_not_inferred, expression_without_type,
+    local_type_not_inferred, trait_used_as_type_argument,
 };
+pub use types::{bare_generic_parent_arity, inherited_field_redeclaration, inherited_receiver_requires_parent};

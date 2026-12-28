@@ -24,6 +24,7 @@ impl CheckedInputBody<'_> {
             proof: self,
             by_span: BTreeMap::new(),
             closure_locals: BTreeMap::new(),
+            consuming_closures: BTreeSet::new(),
             claimed: BTreeSet::new(),
             last: None,
             known: BTreeSet::new(),
@@ -53,9 +54,20 @@ impl CheckedInputBody<'_> {
             }
         }
         // The capture walk also indexes local lookup; source replay never rescans every closure per call.
-        for closure in self.graph.closures.values() {
+        for (span, closure) in &self.graph.closures {
             if let Some(local) = &closure.local {
                 coverage.closure_locals.entry(local).or_insert(closure);
+                // Construction owns retained captures; only the deferred body's transfers consume an invocation.
+                // Index that distinction once per environment, rather than rescanning its body on every call.
+                let captures = closure.captures.iter().collect::<BTreeSet<_>>();
+                if !captures.is_empty()
+                    && self
+                        .facts
+                        .closure_transfers(*span)
+                        .any(|identity| captures.contains(identity))
+                {
+                    coverage.consuming_closures.insert(local);
+                }
             }
             for (_, index) in &closure.reads {
                 if !coverage.claimed.insert(*index) {
@@ -110,6 +122,8 @@ struct SourceAccesses<'a, 'facts> {
     by_span: BTreeMap<HirSourceSpan, Vec<usize>>,
     /// Lookup borrows the immutable graph only for this coverage operation.
     closure_locals: BTreeMap<&'a incan_semantics_core::CanonicalSymbolId, &'a flow::ClosureCaptures>,
+    /// Local environments whose deferred body consumes a captured owner, independently of construction moves.
+    consuming_closures: BTreeSet<&'a incan_semantics_core::CanonicalSymbolId>,
     claimed: BTreeSet<usize>,
     last: Option<usize>,
     known: BTreeSet<flow::Root>,
@@ -185,15 +199,10 @@ impl SourceAccesses<'_, '_> {
             return Ok(());
         };
         let loans: Vec<_> = closure.loans.iter().map(|(_, id)| *id).collect();
-        let consuming = closure.reads.iter().any(|(_, index)| {
-            matches!(
-                &self.proof.graph.nodes[*index].event,
-                flow::Event::Access {
-                    access: flow::Access::Move,
-                    ..
-                }
-            )
-        });
+        let consuming = closure
+            .local
+            .as_ref()
+            .is_some_and(|local| self.consuming_closures.contains(local));
         let local = closure.local.clone();
         self.closure_capture_accesses(span, &loans)?;
         if consuming {

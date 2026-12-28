@@ -242,7 +242,7 @@ impl TypeChecker {
 
     /// Check an Ok or Err payload before settling its open side from the destination or enclosing function. A declared
     /// unit payload settles an absent literal at its source span too, so Body IR never sees the constructor's unit
-    /// result beside an undetermined Option payload.
+    /// result beside an undetermined Option payload. A diverging payload prevents constructing any Result value.
     fn check_builtin_result_variant(
         &mut self,
         cid: ConstructorId,
@@ -274,6 +274,9 @@ impl TypeChecker {
             }
             _ => self.check_call_arg_types(args),
         };
+        if let Some(never) = Self::never_after_operands(&arg_types) {
+            return never;
+        }
         // A branch value without a destination leaves its open side to the other branches.
         let enclosing_return = if branch_value {
             None
@@ -339,7 +342,8 @@ impl TypeChecker {
         result_ty(ok_ty, err_ty)
     }
 
-    /// Retain a Some destination's union or frozen-string conversion before ordinary payload retention.
+    /// Retain a Some destination's union or frozen-string conversion before ordinary payload retention. A diverging
+    /// payload prevents constructing any Option value.
     fn check_builtin_some_variant(
         &mut self,
         args: &[CallArg],
@@ -384,6 +388,9 @@ impl TypeChecker {
                 arg_types.first().cloned().unwrap_or(ResolvedType::Unknown)
             }
         };
+        if let Some(never) = Self::never_after_operands([&inner]) {
+            return never;
+        }
         self.retain_body_ir_some_payload(call_span, args, &inner);
         option_ty(inner)
     }

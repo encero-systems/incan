@@ -214,9 +214,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Body IR must represent captures explicitly rather than deferring to a consuming backend's own closure syntax
     /// to auto-capture (see this module's docs and #1101's B4 pre-intake), so this: (1) statically determines every
-    /// free variable the closure body reads via [`free_vars_in_closure_body`]; (2) reads each one exactly once, at
-    /// this closure-creation site, through the same [`Self::ownership_fact_for_place`] path any other read in this
-    /// body uses, recording the result as this closure's `captured_operands`; (3) declares a fresh
+    /// free variable the closure body reads via [`free_vars_in_closure_body`]; (2) reads each one exactly once at this
+    /// creation site, using authenticated construction ownership in an explicit body and ordinary place ownership
+    /// otherwise, recording the result as this closure's `captured_operands`; (3) declares a fresh
     /// [`bir::LocalOrigin::Captured`] local per capture plus one [`bir::LocalOrigin::Parameter`] local per declared
     /// parameter, shadowing (and restoring afterward) any outer binding of the same name, so the closure body's own
     /// reads resolve to its own bound copy rather than silently reading through to the enclosing scope; then (4)
@@ -243,6 +243,14 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let mut saved_bindings: Vec<(String, Option<bir::LocalId>)> = Vec::new();
         let mut captured_aliases = Vec::new();
         let enclosing_identity_bindings = self.identity_bindings.clone();
+        let construction_moves = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(|proof| proof.as_ref())
+            .into_iter()
+            .flat_map(|proof| proof.closure_capture_moves(hir_span_value))
+            .collect::<std::collections::BTreeSet<_>>();
         let transfers = self
             .type_info
             .closure_transfers(expr_span)
@@ -261,7 +269,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             // Body IR cannot represent.
             // A captured local alias has no storage of its own. The closure evaluates its checked field directly.
             let Some((outer_place, outer_ty, mut fact, mut last_use, identity, previous)) =
-                self.closure_capture(name, expr_span)
+                self.closure_capture(name, expr_span, &construction_moves)
             else {
                 continue;
             };
@@ -397,6 +405,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         &mut self,
         name: &str,
         span: ast::Span,
+        construction_moves: &std::collections::BTreeSet<&CanonicalSymbolId>,
     ) -> Option<(
         bir::Place,
         IncanType,
@@ -419,7 +428,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 .and_then(|proof| proof.as_ref())
                 .is_some_and(|proof| proof.closure_capture_access(hir_span(span), identity).is_some())
         });
-        let (fact, last_use) = if checked_loan {
+        let checked_move = identity
+            .as_ref()
+            .is_some_and(|identity| construction_moves.contains(identity));
+        let (fact, last_use) = if checked_move {
+            self.moved_out.insert(outer_local);
+            (bir::OwnershipFact::Move, true)
+        } else if checked_loan {
             // The checked capture borrows the binding even on its final read, so its lexical drop remains due.
             (bir::OwnershipFact::Borrow, false)
         } else {

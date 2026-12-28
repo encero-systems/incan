@@ -761,8 +761,8 @@ fn signature_block_refuses_payload_variant_callback_fresh_ordinary_route() -> Re
     )
 }
 
-/// Constructor fields consume exact whole transferable values once. Borrowed inputs remain refused, and a second
-/// use after either an explicit or inferred move remains a checked T0126 conflict.
+/// Constructor fields transfer declared owners once and preserve ordinary parameter copy adaptation. A call
+/// temporary ends at invocation; escaping it or reusing an explicitly moved owner remains refused.
 #[test]
 fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<(), Box<dyn std::error::Error>> {
     let enum_value = checked(
@@ -784,10 +784,30 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
         "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    return Field(family=family)\n",
     )?;
     require_checked(&owned_value, "collect")?;
+    let owned_local = checked(
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    held: Owned[str] = value\n    return Field(value=held)\n",
+    )?;
+    require_checked(&owned_local, "collect")?;
+    let ordinary_parameter = checked(
+        "@derive(Clone)\nmodel Path:\n    value: str\nmodel Holder:\n    path: Path\ndef read(pending: Path) -> str:\n    return pending.value\ndef collect(seed: Owned[int], pending: Path) -> str:\n    first = read(pending)\n    holder = Holder(path=pending)\n    return first + pending.value\n",
+    )?;
+    require_checked(&ordinary_parameter, "collect")?;
+    let buffer = checked(
+        "def write(data: Borrowed[list[int]]) -> int:\n    return len(data)\ndef collect(seed: Owned[int]) -> int:\n    return write([0 for _ in range(2)])\n",
+    )?;
+    require_checked(&buffer, "collect")?;
+    let escaped_buffer = checked(
+        "def view(data: Borrowed[list[int]]) -> Borrowed[list[int]] from data:\n    return data\ndef collect(seed: Owned[int]) -> list[int]:\n    held = view([0 for _ in range(2)])\n    return held\n",
+    )?;
+    assert!(
+        !escaped_buffer.errors.is_empty(),
+        "a call temporary escaped its invocation"
+    );
 
     for source in [
-        "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Family) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
+        "enum Family:\n    Local\nmodel Field:\n    family: Family\ndef collect(seed: Owned[int], family: Owned[Family]) -> Field:\n    first = Field(family=family)\n    second = Field(family=family)\n    return second\n",
         "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    first = Field(value=value)\n    return Field(value=value)\n",
+        "model Field:\n    value: str\ndef collect(value: Owned[str]) -> Field:\n    held: Owned[str] = value\n    first = Field(value=held)\n    return Field(value=held)\n",
     ] {
         let checker = checked(source)?;
         assert!(
@@ -806,7 +826,8 @@ fn signature_block_classifies_enum_parameter_and_local_list_moves() -> Result<()
     require_checked(&mutable_final_value, "collect")
 }
 
-/// Matching a closed, nominal error from a direct call retains the evaluation of its argument and both arms.
+/// Matching a closed call retains its input evaluation and both arms. A fresh carrier can supply an owned match
+/// result while a terminating fallback preserves the error path.
 #[test]
 fn match_admits_a_closed_nominal_error_from_an_ordinary_call() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"model Fault:
@@ -817,8 +838,27 @@ def inspect(seed: Owned[int]) -> bool:
     match create(seed):
         Ok(_) => return true
         Err(_) => return false
+
+def produce(value: int) -> Result[str, Fault]:
+    return Ok("value")
+def unwrap(seed: Owned[int]) -> Result[str, Fault]:
+    text = match (produce(seed)):
+        Ok(value) => value
+        Err(_) => return Err(Fault(detail="failed"))
+    return Ok(text)
+
+def lifted(value: int) -> Result[Result[str, Fault], Fault]:
+    return Ok(produce(value))
+def unwrap_tried(seed: Owned[int]) -> Result[str, Fault]:
+    text = match (lifted(seed)?):
+        Ok(value) => value
+        Err(_) => return Err(Fault(detail="failed"))
+    return Ok(text)
 "#;
-    require_checked(&checked(source)?, "inspect")
+    let checker = checked(source)?;
+    require_checked(&checker, "inspect")?;
+    require_checked(&checker, "unwrap")?;
+    require_checked(&checker, "unwrap_tried")
 }
 
 /// A selected dependency-free `Result` call may provide an exact constructor field through `?`. Stored carriers,

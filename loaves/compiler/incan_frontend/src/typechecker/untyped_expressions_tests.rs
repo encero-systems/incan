@@ -302,7 +302,12 @@ fn match_carrier_inference_refuses_an_undetermined_match() -> Result<(), Box<dyn
         ("list()", "list[T]"),
         ("dict()", "dict[K, V]"),
     ] {
-        let source = format!("def main() -> None:\n    mut found = {initializer}\n");
+        let read = if initializer == "None" {
+            "    if found is not None:\n        println(found)\n"
+        } else {
+            ""
+        };
+        let source = format!("def main() -> None:\n    mut found = {initializer}\n{read}");
         let errors = TypeChecker::new()
             .check_test_program(&parse(&source)?)
             .err()
@@ -513,8 +518,9 @@ fn check_absence_comparison_carriers() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Intrinsic wrappers and direct terminal methods preserve the existing default for an unspelled Result side.
+/// Absent Result sides complete as uninhabited, while actual payload holes still need a determining use.
 fn check_nested_constructor_carriers() -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Carriers: nested literals and direct terminal methods ----
     for initializer in [
         "Some(Ok(1))",
         "Some(Err(\"x\"))",
@@ -524,18 +530,103 @@ fn check_nested_constructor_carriers() -> Result<(), Box<dyn std::error::Error>>
         "Err(\"x\").unwrap_or(0)",
     ] {
         let source = format!("def main() -> None:\n    value = {initializer}\n    println(value)\n");
-        let mut checker = TypeChecker::new();
-        checker
-            .check_test_program(&parse(&source)?)
-            .map_err(|errors| format!("{source}: {errors:?}"))?;
-        for (span, _) in &checker.type_info.expressions.expr_types {
-            let ty = checker
-                .body_ir_checked_value_type(*span)
-                .ok_or("missing constructor type")?;
-            assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+        check_complete_carrier(&source)?;
+    }
+
+    // ---- Recovery: either comparison order and transparent grouping ----
+    for (error, argument, body, expected) in [("int", "1", "value + 1", 2), ("str", "\"no\"", "value.len() + 1", 3)] {
+        for expression in [
+            format!("failure.or_else((value) => Ok({body})) == Ok({expected})"),
+            format!("Ok({expected}) == failure.or_else((value) => Ok({body}))"),
+            format!("(failure.or_else((value) => (Ok({body})))) == (Ok({expected}))"),
+        ] {
+            let source = format!(
+                "def main() -> None:\n    failure: Result[int, {error}] = Err({argument})\n    assert {expression}\n"
+            );
+            let checker = check_complete_carrier(&source)?;
+            let start = source.find("Ok(").ok_or("missing recovery constructor")?;
+            let error = checker
+                .type_info
+                .expressions
+                .expr_types
+                .keys()
+                .filter(|span| span.start == start)
+                .find_map(|span| {
+                    checker
+                        .body_ir_checked_value_type(*span)
+                        .and_then(ResolvedType::result_err_type)
+                })
+                .ok_or("missing recovery Result storage")?;
+            assert_eq!(error, &ResolvedType::Never);
         }
     }
+
+    // ---- Comparisons: share peer evidence before absent channels complete ----
+    for expression in [
+        "Ok(1) == Ok(1)",
+        "Some(Ok(1)) == Some(Ok(1))",
+        "Some(Err(\"x\")) == Some(Err(\"x\"))",
+        "(Some(Ok(1)), 2) == (Some(Ok(1)), 2)",
+        "Ok(1) != Err(\"x\")",
+        "Some(Ok(1)) != Some(Err(\"x\"))",
+        "[Some(Ok(1))] != [Some(Err(\"x\"))]",
+    ] {
+        check_complete_carrier(&format!("def main() -> None:\n    assert {expression}\n"))?;
+    }
+
+    // ---- Absence: unused channels and whole-Option observations ----
+    for body in [
+        "    result = Ok(1)\n    value = result.map_err((error) => 2)\n",
+        "    result = Ok(1)\n    match result:\n        case Ok(value):\n            pass\n        case Err(error):\n            pass\n",
+        "    value = None\n",
+        "    value = None\n    println(value)\n",
+        "    value = None\n    assert value.is_none()\n",
+        "    value = None\n    assert value == None\n",
+    ] {
+        check_complete_carrier(&format!("def main() -> None:\n{body}"))?;
+    }
+
+    // ---- Refusals: actual payload reads, declared storage, arguments and empty collections ----
+    for body in [
+        "    result = Ok(None)\n    match result:\n        case Ok(Some(value)):\n            println(value)\n        case _:\n            pass\n",
+        "    result = Ok(None)\n    value: Result[Option[int], str] = result\n",
+        "    result = Ok(1)\n    value: Result[int, str] = result\n",
+        "    result = Ok(1)\n    consume_result(result)\n",
+        "    callback = () => Ok(1)\n    stored: Callable[() -> Result[int, str]] = callback\n",
+        "    mut values = [Ok(1)]\n    values.append(Err(\"wrong\"))\n",
+        "    result = Ok([])\n    match result:\n        case Ok(value):\n            println(value[0])\n        case _:\n            pass\n",
+        "    values = []\n",
+        "    assert Some(Ok(None)) == Some(Ok(None))\n",
+        "    assert Ok([]) == Ok([])\n",
+        "    result = Ok(None)\n    match result:\n        case Ok(value):\n            consume_option(value)\n        case _:\n            pass\n",
+        "    result = Ok(None)\n    value = result.map((payload) => payload)\n",
+    ] {
+        let source = format!(
+            "def consume_option(value: Option[int]) -> None:\n    pass\n\ndef consume_result(value: Result[int, str]) -> None:\n    pass\n\ndef main() -> None:\n{body}"
+        );
+        let errors = crate::typechecker::diagnostic_test_support::source_errors(&source, body.contains("Callable["))?;
+        assert!(
+            errors.iter().any(|error| error.stable_code() == Some("INCAN-T0156")),
+            "missing-payload refusal for {source}: {errors:?}"
+        );
+    }
     Ok(())
+}
+
+/// Return the accepted checker after verifying every effective source fact, including closure signatures and
+/// literal descendants, is complete before lowering.
+fn check_complete_carrier(source: &str) -> Result<TypeChecker, Box<dyn std::error::Error>> {
+    let mut checker = TypeChecker::new();
+    checker
+        .check_test_program(&parse(source)?)
+        .map_err(|errors| format!("{source}: {errors:?}"))?;
+    for span in checker.type_info.expressions.expr_types.keys() {
+        let ty = checker
+            .body_ir_checked_value_type(*span)
+            .ok_or("missing constructor type")?;
+        assert!(!ty.has_inference_hole(), "{source}: {ty:?}");
+    }
+    Ok(checker)
 }
 
 /// Fixture yields retain the declared injected value at the literal, including the unit form of None.

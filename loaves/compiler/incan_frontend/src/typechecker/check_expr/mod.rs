@@ -55,6 +55,7 @@ mod partial_presets;
 mod partials;
 mod printed_form;
 mod uncallable_values;
+mod uninhabited_payloads;
 
 pub(in crate::typechecker) use calls::binding_requires_context;
 pub(in crate::typechecker) use collections::fill_open_result_parts;

@@ -1020,8 +1020,8 @@ impl Builder<'_> {
             span: expression.span,
             reason: "temporary argument has no checked type".into(),
         })?;
-        // A list literal's own evaluation admits only Copy scalar elements, so it retains no dependency either. A
-        // complete model or class constructor likewise produces fresh storage after its checked fields evaluate.
+        // A list literal evaluates each element through its checked store contract. A complete model or class
+        // constructor likewise produces fresh storage after its checked fields evaluate.
         let fresh_constructor = self
             .checker
             .type_info
@@ -1050,6 +1050,11 @@ impl Builder<'_> {
             _ => false,
         };
         let independent_native_result = self.checker.native_result_is_independent(expression.span);
+        // An eager comprehension owns its buffer. Its element evaluation is still projected below, and a buffer
+        // whose elements carry loans cannot use temporary independent storage.
+        let independent_comprehension = matches!(expression.node, Expr::ListComp(..))
+            && !self.checker.type_holds_borrow(ty)
+            && !self.checker.type_holds_native_loan(ty);
         if !plain_result(ty)
             && !matches!(expression.node, Expr::List(_))
             && !fresh_constructor
@@ -1058,6 +1063,7 @@ impl Builder<'_> {
             && !independent_callable_result
             && !standard_path_join_result
             && !independent_native_result
+            && !independent_comprehension
         {
             let stop = Unavailable {
                 span: expression.span,

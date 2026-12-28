@@ -459,12 +459,29 @@ impl TypeChecker {
         self.allow_body_ir_empty_collection_read(value);
     }
 
-    /// Publish the declaration, initializer and reads with their one checked executable type. An initializer with
-    /// no determining write receives a source diagnostic before an unknown storage type can reach lowering.
+    /// Publish the declaration, initializer and reads with their one checked executable type. An absent Option
+    /// observed only as a whole value completes through the shared uninhabited policy after all constraints settle.
+    /// A payload read or empty collection with no determining type receives a source diagnostic before lowering.
     pub(in crate::typechecker) fn publish_body_ir_empty_collections(&mut self) {
-        let candidates = std::mem::take(&mut self.type_info.expressions.body_ir_empty_collection_requirements);
+        let mut candidates = std::mem::take(&mut self.type_info.expressions.body_ir_empty_collection_requirements);
         if candidates.is_empty() {
             return;
+        }
+
+        // ---- Absence: complete only Option slots whose exact reads never extract their payload ----
+        for candidate in candidates.values_mut() {
+            if candidate.arguments.is_none()
+                && !candidate.invalidated
+                && collection_type_id(&candidate.collection_name) == Some(CollectionTypeId::Option)
+                && candidate.permitted_reads.iter().all(|span| {
+                    !self.type_info.references.resolved_identities.contains_key(span)
+                        || self.uninhabited_option_observations.contains(span)
+                })
+            {
+                let mut payload = ResolvedType::Unknown;
+                super::literal_carriers::seal_uninhabited_payload(&mut payload);
+                candidate.arguments = Some(vec![payload]);
+            }
         }
 
         // ---- Writes: one traversal for every candidate in this body ----

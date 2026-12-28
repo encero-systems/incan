@@ -230,6 +230,27 @@ impl<'a> CheckedInputBody<'a> {
             .map(|closure| closure.captures.as_slice())
     }
 
+    /// Captures that move into this environment at construction, read once to index the environment's inputs.
+    /// These transfers do not imply that calling the environment consumes it.
+    pub(crate) fn closure_capture_moves(
+        &self,
+        span: HirSourceSpan,
+    ) -> impl Iterator<Item = &'a CanonicalSymbolId> + '_ {
+        self.graph.closures.get(&span).into_iter().flat_map(|closure| {
+            closure.reads.iter().filter_map(|(identity, node)| {
+                matches!(
+                    self.graph.nodes.get(*node).map(|node| &node.event),
+                    Some(super::flow::Event::Access {
+                        access: super::flow::Access::Move,
+                        through: None,
+                        ..
+                    })
+                )
+                .then_some(identity)
+            })
+        })
+    }
+
     /// Access of the checked loan retained by this exact closure and capture, if the closure borrows it.
     pub(crate) fn closure_capture_access(
         &self,
