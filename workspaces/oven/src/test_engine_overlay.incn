@@ -72,7 +72,7 @@ pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Res
 pub def test_the_overlay_root_keeps_its_own_build_output() -> Result[None, str]:
     """
     Mirroring again leaves the overlay's own build output under `target/` as it is, whether or not the program has
-    build output of its own: a keystroke's check keeps what an earlier keystroke's check kept there.
+    build output of its own: a request keeps what an earlier request kept there.
     """
     scratch = scratch_directory()?
     program = scratch.path().joinpath("program")
@@ -82,7 +82,7 @@ pub def test_the_overlay_root_keeps_its_own_build_output() -> Result[None, str]:
     overlay = scratch.path().joinpath("overlay")
     buffer = "def main() -> None:\n    println(\"edited\")\n"
     _ = mirror_overlay(program, overlay, "main.incn", buffer)?
-    kept = overlay.joinpath("target/incan/check-pages/kept.selection")
+    kept = overlay.joinpath("target/incan/kept/output.bin")
     io_result(kept.parent().mkdir(true, true))?
     write(kept, "{}\n")?
     _ = mirror_overlay(program, overlay, "main.incn", buffer)?

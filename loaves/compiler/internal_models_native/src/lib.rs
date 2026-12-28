@@ -164,7 +164,8 @@ pub use checker_records::{
     decode_graph_namespace_value, decode_graph_namespace_view, decode_owned_namespace_view, decode_owned_record,
     decode_record, decoded_checker_fields, encode_graph_body_values, encode_graph_checking_pair,
     encode_graph_namespace_value, encode_record, from_checker_fields, from_native_fields, from_native_final_fields,
-    from_native_local_fields, record_root, semantic_digest, validate_package_roots,
+    from_native_local_fields, graph_body_checker_fields, graph_body_input, record_root, semantic_digest,
+    validate_package_roots,
 };
 pub use compiled_body_rows::{CompiledBodyOutput, decode_compiled_body_row, encode_compiled_body_rows};
 pub use compiler_contributors::{CompilerContributors, decode_compiler_contributors, encode_compiler_contributors};

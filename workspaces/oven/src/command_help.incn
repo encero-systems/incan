@@ -302,7 +302,10 @@ def unit_help(surface: str, command: str) -> str:
     if command == "check":
         return render(
             f"{surface} {CHECK_OPERANDS}",
-            options + ["  --format text|json    Report format (default text)."],
+            options + [
+                "  --format text|json    Report format (default text).",
+                "  --engine-report       Retain and print unit counters.",
+            ],
             f"{surface} check src/main.incn --format json",
         )
     if command == "lint":

@@ -55,6 +55,11 @@ pub struct ProgramEntryExport {
     pub invalid_exit_status: Option<i64>,
 }
 
+/// The refusal of a program whose selected entry module declares no `main`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("selected program has no main entrypoint")]
+pub struct MissingProgramEntry;
+
 /// One member partial, `capped = partial add(n=COUNT)` inside a class: the owner it belongs to, its name and identity,
 /// the method it presets, and the indices of that method's parameters it presets. A unit of the same package binds it
 /// as the target method with those parameters defaulted; each preset runs from the owner's retained partial frame.
@@ -100,6 +105,13 @@ impl PackageInternalExports {
         self.program_entries
             .iter()
             .find(|entry| entry.module_path == module_path)
+    }
+
+    /// The program entry of the library module `module_path`, or the refusal a program whose entry module declares no
+    /// `main` receives. A library check of a requested entry and the build of the program that links the library both
+    /// ask this, so both refuse with the same words, which carry no source position.
+    pub fn required_program_entry(&self, module_path: &[String]) -> Result<&ProgramEntryExport, MissingProgramEntry> {
+        self.program_entry(module_path).ok_or(MissingProgramEntry)
     }
 
     /// The checked identity of each listed program entry. The library's executable surface publishes each one's frame

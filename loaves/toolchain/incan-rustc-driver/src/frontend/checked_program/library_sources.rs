@@ -1,7 +1,7 @@
 //! Choose the library source set and matching checked publication for one attempt.
 
 use super::{
-    CompilationSession, ParsedModule, Path, PublicationFacts, RefusalReceipt, UnitKind,
+    CheckFailure, CompilationSession, ParsedModule, Path, PublicationFacts, RefusalReceipt, UnitKind,
     collect_modules_detailed_with_session,
 };
 use incan_driver::modules::collect_library_modules_detailed_with_vocabulary_source;
@@ -13,7 +13,7 @@ pub(super) fn collect_attempt(
     receipt: &RefusalReceipt,
     inspection: bool,
     checked_metadata: bool,
-) -> Result<(Vec<ParsedModule>, Option<PublicationFacts>), String> {
+) -> Result<(Vec<ParsedModule>, Option<PublicationFacts>), CheckFailure> {
     let unit = session.unit();
     if unit.kind != UnitKind::Library {
         let modules = collect_modules_detailed_with_session(path.to_path_buf(), session)

@@ -3,6 +3,31 @@
 use super::{Arc, BTreeMap, CompilerNodeId, GraphBodyOutput};
 
 impl GraphBodyOutput {
+    /// Keep only what the modules in `kept`, named by their source keys, contributed: a failed check publishes the
+    /// modules that neither failed nor read a failed one.
+    pub(in crate::frontend) fn retain_modules(&mut self, kept: &std::collections::BTreeSet<String>) {
+        self.values.retain(|value| kept.contains(&value.module));
+        self.namespaces.retain(|namespace| kept.contains(&namespace.module));
+        self.fallbacks.retain(|fallback| kept.contains(&fallback.module));
+        if let Some(closures) = &mut self.import_closures {
+            closures.retain(|module, _| kept.contains(module));
+        }
+    }
+
+    /// Keep declaration and checking pairs without preparing any executable owner or namespace. Restored pairs
+    /// remain in the selected store; publishing them again would replace their receipts needlessly.
+    pub(in crate::frontend) fn checking_only(mut self, modules: &[super::ParsedModule]) -> Result<Self, String> {
+        self.values.retain(|value| !value.restored);
+        self.namespaces.clear();
+        for value in &mut self.values {
+            value.body_ir.clear();
+            value.prepared_body_ir = None;
+            value.item = None;
+        }
+        self.attach_project_sources(modules)?;
+        Ok(self)
+    }
+
     /// Encode every projected source owner once, attaching only native proofs requested by physical owners. No
     /// statement payload is decoded or reprojected, and the invocation's projections are released as they encode.
     pub(super) fn complete_owner_projections(

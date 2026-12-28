@@ -19,6 +19,7 @@ use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSe
 use incan_driver::unit::{UnitDescription, UnitKind, UnitLoaf};
 use incan_frontend::ast::{DecoratorArg, DecoratorArgValue, Expr, Literal};
 use incan_frontend::library_manifest::LibraryManifest;
+use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_lang::lang::derives::{self, DeriveId};
@@ -35,6 +36,8 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod callable_crumb;
 mod callable_products;
+mod check_failure;
+mod check_observation;
 #[cfg(test)]
 pub(crate) mod checked_module_archive;
 pub(crate) mod checked_program;
@@ -54,6 +57,7 @@ mod signature_documentation;
 pub(crate) mod source_keys;
 mod unit_compilation;
 
+pub(crate) use check_failure::CheckFailure;
 use checked_program::{
     RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
     prepare_runtime_requirements, satisfy_runtime_requirements,
@@ -100,12 +104,13 @@ impl RefusalReceipt {
         }
     }
 
-    /// Keep resource and source-reading failures retryable; only source diagnostics authorize replay.
-    fn diagnostic(&self, failure: CliDiagnosticFailure) -> String {
+    /// Keep resource and source-reading failures retryable; only source diagnostics authorize replay. The failure
+    /// stays whole for the command that renders it.
+    fn diagnostic(&self, failure: CliDiagnosticFailure) -> CheckFailure {
         if failure.reproducible() {
             self.deterministic();
         }
-        failure.render_human()
+        CheckFailure::Diagnostics(Box::new(failure))
     }
 
     /// Report, certify and name the one refusal a program without a selected main receives on every lowering route. A
@@ -115,7 +120,7 @@ impl RefusalReceipt {
             return error;
         }
         self.deterministic();
-        SourceFailure::MissingEntrypoint.into()
+        SourceFailure::from(MissingProgramEntry).into()
     }
 
     /// Append the warnings of a successful stage to this invocation's private companion. An empty companion
@@ -146,9 +151,10 @@ impl RefusalReceipt {
 /// A checked program failure that occurs before an executable can exist.
 #[derive(Debug, thiserror::Error)]
 enum SourceFailure {
-    /// Feature projection and checked lowering completed, but the selected entry module declares no main.
-    #[error("selected program has no main entrypoint")]
-    MissingEntrypoint,
+    /// Feature projection and checked lowering completed, but the selected entry module declares no main. The words
+    /// are the library program-entry list's own refusal.
+    #[error(transparent)]
+    MissingEntrypoint(#[from] MissingProgramEntry),
 }
 
 /// Bind a genuine missing-entrypoint outcome to the exact input, keeping both program streams free of report bytes.
@@ -467,8 +473,10 @@ impl ParsedNativeOptions<'_> {
         }
         // A library is compiled with records as a whole or not at all: its graph output reads the body records, its
         // plan pages and incremental session the products, so the two name one fact. A report alone only observes.
+        // A check stops before planning, so it reads the body records alone.
         let recorded = plan_record_products.is_some();
         if (library || unit.kind == UnitKind::Library)
+            && !checking
             && (graph_body_directory.is_some() != recorded || recorded && plan_record_report.is_none())
         {
             return Err(
@@ -690,6 +698,8 @@ mod plan_record_option_tests {
 #[cfg(test)]
 mod checked_archive_count_tests;
 #[cfg(test)]
+mod library_check_tests;
+#[cfg(test)]
 mod library_record_tests;
 #[cfg(test)]
 mod provider_count_tests;
@@ -803,7 +813,9 @@ pub(crate) fn compile_resident(
 }
 
 /// Check owned invocation inputs on the compiler stack and preserve the source refusal report on failure. The
-/// returned program owns checked facts; no invocation descriptor is copied to bridge the stack boundary.
+/// returned program owns checked facts; no invocation descriptor is copied to bridge the stack boundary. This is the
+/// one checking route: a build lowers the program it returns, and a check command passes its `observation`, which
+/// comes back with what the check saw, and stops here.
 fn check_compilation_source(
     unit: UnitDescription,
     rust: RustFactsSetup,
@@ -814,11 +826,13 @@ fn check_compilation_source(
     collect_codegraph: bool,
     collected: Option<checked_program::CollectedAttempt>,
     test_layout: Option<crate::test_unit::TestLayout>,
-) -> Result<CheckedProgram, Box<dyn std::error::Error>> {
+    observation: Option<check_observation::CheckObservation>,
+) -> CheckedSource {
     let parent = tracing::Span::current();
     let check = incan_frontend::loaf_index::InstalledRecordReads::on_current_activation(move || {
         let _parent = parent.enter();
-        receipt.checked_warnings(|| {
+        let observation = observation.map(std::cell::RefCell::new);
+        let result = receipt.checked_warnings(|| {
             checked_program::check_collected_modules(
                 &unit,
                 &rust,
@@ -830,17 +844,27 @@ fn check_compilation_source(
                 false,
                 collected,
                 test_layout.as_ref(),
+                observation.as_ref(),
             )
-        })
+        });
+        (result, observation.map(std::cell::RefCell::into_inner))
     });
-    let checked = incan_frontend::compiler_stack::run_on_compiler_stack(check);
-    match checked {
+    let (result, observation) = incan_frontend::compiler_stack::run_on_compiler_stack(check);
+    let result = match result {
         Ok(program) => Ok(program),
-        Err(error) => {
-            write_refusal_report(std::slice::from_ref(&error))?;
-            Err(error.into())
-        }
-    }
+        Err(error) => match write_refusal_report(&[error.render()]) {
+            Ok(()) => Err(error),
+            Err(written) => Err(CheckFailure::Refused(written.to_string())),
+        },
+    };
+    CheckedSource { result, observation }
+}
+
+/// What the one checking route returns: the checked program or why checking stopped, and a check command's
+/// observation.
+struct CheckedSource {
+    result: Result<Option<CheckedProgram>, CheckFailure>,
+    observation: Option<check_observation::CheckObservation>,
 }
 
 /// Select the same executable publication for a library build and its dependency report.
@@ -1102,7 +1126,7 @@ fn lower_authored_modules(
     receipt: &RefusalReceipt,
     defer_executables: bool,
     keep_source_facts: bool,
-) -> Result<incan_driver::body_ir::CompilationNamespacePlan, String> {
+) -> Result<incan_driver::body_ir::CompilationNamespacePlan, CheckFailure> {
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::build_body_ir", modules = modules.len())
             .entered();
@@ -1118,7 +1142,7 @@ fn lower_authored_modules(
     .map_err(|error| match error {
         incan_driver::body_ir::BodyIrError::CallableInputs(failure)
         | incan_driver::body_ir::BodyIrError::NamespaceBody(failure) => receipt.diagnostic(*failure),
-        error => error.to_string(),
+        error => error.to_string().into(),
     })?;
     for (module, body_ir) in modules.iter().zip(&bodies[own..]) {
         validate_retained_storage(&module.ast, &body_ir)

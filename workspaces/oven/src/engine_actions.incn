@@ -609,6 +609,9 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
         published = published_check(
             admission, capture, projections, pending.proofs, run, pending.capture.counters, checked,
         )?
+        if published is None:
+            discard_console(console)
+            return settled_check(store, admission, pending, console)
     match published:
         Some(selected) =>
             if selected.view == captured.snapshot.view:

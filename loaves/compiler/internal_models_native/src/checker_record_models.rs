@@ -254,7 +254,7 @@ pub struct GraphNamespaceView {
     pub warnings: Option<MappedView>,
 }
 
-/// One compiler-produced checker triple and kernel-owned Body IR frame with its projected source owner.
+/// One compiler-produced declaration and checking pair with its projected source owner and optional executable bytes.
 ///
 /// Defaults: `dependency_reads` and `scope_names` empty, `admitted` absent. `scope_names` is nonempty only when the
 /// frontend proves that a scalar body can consult these project names alone. `admitted` is present only on a value
@@ -267,6 +267,7 @@ pub struct CompiledBodyValue {
     pub declaration: Vec<u8>,
     pub local: Vec<u8>,
     pub r#final: Vec<u8>,
+    /// Empty for a check; otherwise the kernel-owned executable owner frame a build prepared.
     pub body_ir: Vec<u8>,
     pub dependency_reads: Vec<CompiledBodyDependencyRead>,
     pub scope_names: Vec<String>,

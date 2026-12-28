@@ -216,6 +216,14 @@ pub def slot_index_key(profile: str, slot: str) -> str:
     return "incan.engine.output/2\t" + profile + "\t" + slot
 
 
+pub def outgoing_prefix(profile: str, slot: str) -> str:
+    """
+    Where an evaluation's outgoing edges are listed: under its profile and slot, not its evaluated context, so the next
+    evaluation of the slot writes its edges over the earlier one's instead of beside them.
+    """
+    return f"incan.engine.edge-out/3\t{profile}\t{slot}\t"
+
+
 pub def reverse_prefix(slot: str) -> str:
     """The range of reverse entries that read a record of `slot`, in any of its contexts."""
     return REVERSE_EDGE + "\t" + slot + "\t"

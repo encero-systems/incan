@@ -1,0 +1,292 @@
+//! A check that is the build's checking: a project's shared library is checked as its build checks it, publishes
+//! its checked owners, reports in either format with its body report, and answers for one requested entry.
+
+use std::fs;
+use std::path::PathBuf;
+
+use super::provider_count_tests::test_sysroot;
+
+type Failure = Box<dyn std::error::Error>;
+
+const NAME: &str = "checked_library";
+
+/// A project's shared library in its scratch project, described as Oven describes one.
+struct SharedLibrary {
+    scratch: tempfile::TempDir,
+    unit: PathBuf,
+    sysroot: String,
+}
+
+impl SharedLibrary {
+    /// A library root and `modules`, each a file name and its source, in one source root.
+    fn create(modules: &[(&str, &str)]) -> Result<Self, Failure> {
+        Self::create_unit(
+            "library",
+            ("lib.incn", "pub def library_root() -> int:\n    return 0\n"),
+            modules,
+        )
+    }
+
+    /// A unit of `kind` whose root module is `root`, a file name and its source, with `modules` beside it.
+    fn create_unit(kind: &str, root_module: (&str, &str), modules: &[(&str, &str)]) -> Result<Self, Failure> {
+        let scratch = tempfile::tempdir()?;
+        let root = fs::canonicalize(scratch.path())?;
+        fs::write(root.join(root_module.0), root_module.1)?;
+        for (file, source) in modules {
+            fs::write(root.join(file), source)?;
+        }
+        let unit = root.join("library.unit.crumb");
+        let document = internal_models_native::UnitRecord {
+            kind: kind.into(),
+            source: root.join(root_module.0).to_string_lossy().into_owned(),
+            project_root: root.to_string_lossy().into_owned(),
+            source_root: root.to_string_lossy().into_owned(),
+            package: NAME.into(),
+            version: "0.1.0".into(),
+            profile: "debug".into(),
+            program_checks: kind == "library",
+            ..Default::default()
+        };
+        fs::write(
+            &unit,
+            internal_models_native::encode_unit_document(&document).map_err(|error| format!("{error:?}"))?,
+        )?;
+        Ok(Self {
+            unit,
+            sysroot: test_sysroot()?,
+            scratch,
+        })
+    }
+
+    /// A folder of this fixture.
+    fn directory(&self, name: &str) -> Result<PathBuf, Failure> {
+        let directory = self.scratch.path().join(name);
+        fs::create_dir_all(&directory)?;
+        Ok(directory)
+    }
+
+    /// The arguments of a check that publishes its checked output under `name`, before `options`.
+    fn arguments(&self, name: &str, options: &[&str]) -> Result<Vec<String>, Failure> {
+        let records = self.directory(&format!("{name}-records"))?;
+        fs::write(records.join("producer-profile"), "library-check-tests")?;
+        let output = self.output(name)?;
+        let mut arguments = vec![self.unit.to_string_lossy().into_owned(), self.sysroot.clone()];
+        arguments.extend(options.iter().map(|option| (*option).to_owned()));
+        arguments.extend([
+            "--graph-body-records".to_owned(),
+            records.to_string_lossy().into_owned(),
+            "--graph-body-output".to_owned(),
+            output.to_string_lossy().into_owned(),
+        ]);
+        Ok(arguments)
+    }
+
+    /// Where check `name` publishes, under the name the ranked output requires.
+    fn output(&self, name: &str) -> Result<PathBuf, Failure> {
+        Ok(self.directory(name)?.join(format!(
+            "library.project-source-modules-v1{}",
+            super::graph_body_output::ranked_executable_suffix()
+        )))
+    }
+
+    /// Check through the build's checking, with `entry` when given, and return the check's presentation.
+    fn check(&self, name: &str, entry: Option<&str>) -> Result<incan_driver::check::CheckOutput, Failure> {
+        Ok(self.check_reporting(name, entry, false, None)?.0)
+    }
+
+    /// Check through the build's checking, with `entry` when given and with an editor document when `document`: the
+    /// root's, or `document_module`'s when given. Return its presentation and actual body observations.
+    fn check_reporting(
+        &self,
+        name: &str,
+        entry: Option<&str>,
+        document: bool,
+        document_module: Option<&str>,
+    ) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Failure> {
+        let arguments = self.arguments(name, &[])?;
+        let unit = incan_driver::unit::UnitDescription::read(&self.unit).map_err(|error| error.message)?;
+        let dependencies = super::dependencies_with_check_products(&unit, &arguments[2..], true)?;
+        let entry = entry.map(|file| self.scratch.path().join(file));
+        let root = fs::canonicalize(self.scratch.path())?;
+        let document_module = document_module.map(|file| root.join(file));
+        super::check_through_build(unit, dependencies, false, entry, document, document_module)
+    }
+}
+
+/// The source of a module whose one function returns text from an `-> int` function.
+const WRONG_RETURN: &str = "pub def wrong() -> int:\n    return \"text\"\n";
+
+/// A check publishes the three modules' checking pairs without a namespace or executable owner frame.
+/// Decoding every row exercises admission of an empty executable field in the existing codec.
+#[test]
+fn a_library_check_publishes_only_checking_pairs_per_module() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[
+        (
+            "steady.incn",
+            "pub def steady(value: int) -> int:\n    return value + 2\n",
+        ),
+        (
+            "edited.incn",
+            "from steady import steady\n\npub def edited(value: int) -> int:\n    return steady(value) + 1\n",
+        ),
+    ])?;
+    let status = crate::check(&library.arguments("first", &[])?, false)?;
+    assert_eq!(status, 0);
+    let mut published = 0;
+    for entry in fs::read_dir(library.output("first")?)? {
+        let entry = entry?;
+        if !super::graph_body_output::is_compiled_row_name(entry.file_name().as_encoded_bytes()) {
+            continue;
+        }
+        let row = internal_models_native::decode_compiled_body_row(&fs::read(entry.path())?)
+            .map_err(|error| format!("{error:?}"))?;
+        let internal_models_native::CompiledBodyOutput::Value(owner) = row else {
+            return Err("a check published an executable namespace or fallback".into());
+        };
+        assert!(owner.body_ir.is_empty(), "a check published an executable owner frame");
+        assert!(!owner.local.is_empty() && !owner.r#final.is_empty());
+        published += 1;
+    }
+    assert_eq!(published, 3);
+    let sources: serde_json::Value = serde_json::from_slice(&fs::read(
+        library.output("first")?.join("project-source-modules-v1.json"),
+    )?)?;
+    assert_eq!(sources["steady"], "steady.incn");
+    assert_eq!(sources["edited"], "edited.incn");
+    Ok(())
+}
+
+/// A check with graph output writes its body report: every top-level function of the library, checked afresh.
+#[test]
+fn a_library_check_reports_the_bodies_it_checked() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[(
+        "steady.incn",
+        "pub def steady(value: int) -> int:\n    return value + 2\n",
+    )])?;
+    let report = library.scratch.path().join("checked-bodies.json");
+    let arguments = library.arguments("bodies", &["--checked-bodies", &report.to_string_lossy()])?;
+    assert_eq!(crate::check(&arguments, false)?, 0);
+    let bodies: serde_json::Value = serde_json::from_slice(&fs::read(&report)?)?;
+    assert_eq!(
+        (bodies["checked"].as_u64(), bodies["reused"].as_u64()),
+        (Some(2), Some(0)),
+        "{bodies}"
+    );
+    Ok(())
+}
+
+/// A check with graph output gives the JSON report a check without it gives: the diagnostic and the failed status.
+#[test]
+fn a_library_check_gives_its_json_report() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[("wrong.incn", WRONG_RETURN)])?;
+    let arguments = library.arguments("json", &["--format", "json"])?;
+    assert_eq!(crate::check(&arguments, false)?, 1);
+    let output = library.check("json-report", None)?;
+    let json = output.json.ok_or("the check gave no JSON report")?;
+    let report: serde_json::Value = serde_json::from_str(&json)?;
+    assert_eq!(report["ok"], serde_json::Value::Bool(false), "{json}");
+    assert!(
+        json.contains("wrong.incn") && json.contains("Return type mismatch"),
+        "{json}"
+    );
+    assert_eq!(output.exit_code, 1);
+    Ok(())
+}
+
+/// Entry diagnostics stay in its reach, while the report preserves every body the library physically checked.
+#[test]
+fn an_entry_reports_only_the_modules_it_reaches() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[
+        ("first.incn", "pub def one() -> int:\n    return 1\n"),
+        (
+            "main.incn",
+            "from first import one\n\n\ndef main() -> None:\n    println(one())\n",
+        ),
+        ("wrong.incn", WRONG_RETURN),
+        (
+            "other.incn",
+            "from wrong import wrong\n\n\ndef main() -> None:\n    println(wrong())\n",
+        ),
+    ])?;
+    let (reached, bodies) = library.check_reporting("main", Some("main.incn"), false, None)?;
+    assert_eq!(
+        bodies.modules.len(),
+        5,
+        "cold checking outside the entry was hidden: {bodies:?}"
+    );
+    assert_eq!(
+        bodies.modules.iter().map(|module| module.checked.len()).sum::<usize>(),
+        5
+    );
+    assert!(bodies.modules.iter().all(|module| module.reused.is_empty()));
+    assert_eq!(reached.exit_code, 0, "{:?}", reached.human_message);
+    let other = library.check("other", Some("other.incn"))?;
+    assert_eq!(other.exit_code, 1);
+    let message = other.human_message.unwrap_or_default();
+    assert!(message.contains("wrong.incn:2:5"), "{message}");
+    Ok(())
+}
+
+/// An entry module without `main` is refused with the words its build refuses it with, and no position.
+#[test]
+fn an_entry_without_main_is_refused_as_its_build_is() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[("values.incn", "pub def value() -> int:\n    return 1\n")])?;
+    let output = library.check("values", Some("values.incn"))?;
+    assert_eq!(output.exit_code, 1);
+    assert_eq!(
+        output.human_message.as_deref(),
+        Some("selected program has no main entrypoint")
+    );
+    Ok(())
+}
+
+/// A program checked from its own sources whose entry module declares no `main` is refused with its build's words:
+/// the parity rule has no exception for the program route.
+#[test]
+fn a_program_check_without_main_is_refused_as_its_build_is() -> Result<(), Failure> {
+    let program = SharedLibrary::create_unit(
+        "program",
+        (
+            "main.incn",
+            "from values import value\n\n\ndef shown() -> int:\n    return value()\n",
+        ),
+        &[("values.incn", "pub def value() -> int:\n    return 1\n")],
+    )?;
+    let output = program.check("own", None)?;
+    assert_eq!(output.exit_code, 1, "{:?}", output.human_message);
+    assert_eq!(
+        output.human_message.as_deref(),
+        Some("selected program has no main entrypoint")
+    );
+    Ok(())
+}
+
+/// A check with graph output carries the editor document of the unit's root module in its JSON report, as a check
+/// without it does.
+#[test]
+fn a_library_check_carries_its_root_editor_document() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[])?;
+    let output = library.check_reporting("document", None, true, None)?.0;
+    assert_eq!(output.exit_code, 0, "{:?}", output.human_message);
+    let json = output.json.ok_or("the check gave no JSON report")?;
+    let report: serde_json::Value = serde_json::from_str(&json)?;
+    assert!(report["editor_document"].is_object(), "{json}");
+    Ok(())
+}
+
+/// A library checked whole for an editor that opened one of its modules carries that module's editor document, never
+/// the library root's: the editor pairs the document with the bytes of its buffer.
+#[test]
+fn a_library_check_carries_the_editor_document_of_the_opened_module() -> Result<(), Failure> {
+    use sha2::{Digest, Sha256};
+
+    let helper = "pub def helper_value() -> int:\n    return 2\n";
+    let library = SharedLibrary::create(&[("helper.incn", helper)])?;
+    let output = library.check_reporting("opened", None, true, Some("helper.incn"))?.0;
+    assert_eq!(output.exit_code, 0, "{:?}", output.human_message);
+    let json = output.json.ok_or("the check gave no JSON report")?;
+    let report: serde_json::Value = serde_json::from_str(&json)?;
+    let expected = format!("{:x}", Sha256::digest(helper.as_bytes()));
+    assert_eq!(report["editor_document"]["source_sha256"], expected, "{json}");
+    Ok(())
+}

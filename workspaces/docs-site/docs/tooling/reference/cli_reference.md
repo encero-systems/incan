@@ -260,7 +260,9 @@ Checks the source at `PATH` without producing an executable. A directory, or no 
 
 The JSON report has `schema_version: 2`, Boolean `ok`, and a `diagnostics` array. Diagnostic entries carry `code`, `severity`, `phase`, `origin`, `message`, `primary_span`, `notes`, `hints` and `explain`, with additional related or comparison fields when applicable. `explain` is always the string `incan explain CODE`, with the diagnostic's code. Message wording is not stable. A span carries its source file and positions, including byte offsets.
 
-`PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock.
+`--engine-report` retains and prints the request's [work report](#oven-inspect-run-id-proofs). With an editor buffer, the report is the response's `work` field.
+
+`PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock. Checking and building share declaration owners' checked records in the selected store view. A check publishes checking pairs and source projections; it prepares no executable body, except temporary bodies needed for callable-input diagnostics. A later build restores matching pairs, checks the changed modules' headers, and prepares their executable bodies. An editor buffer publishes in its editor view; a save builds in that view.
 
 ## `oven lint`
 
@@ -648,10 +650,10 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 | `run` | String | The run id. |
 | `granularity` | String | `unit-record`. |
 | `unit_evaluations` | Integer | Whole-unit producer evaluations performed for this request; a compiled-unit hit is zero. |
-| `body_evaluations` | Integer | Previously published body owners invalidated by this request's changed source records. |
+| `body_evaluations` | Integer | Body owners checked by this request rather than restored. |
 | `body_reuses` | Integer | Checked bodies restored from the request view's records instead of being checked. |
 | `body_page_writes`, `body_page_decodes` | Integers | Checked-body pages this request encoded and wrote, and restored pages the compiler decoded. |
-| `body_ir_evaluations` | Integer | Body owners whose Body IR this request evaluated. |
+| `body_ir_evaluations` | Integer | Fresh executable owner frames and fallback owners reported by compiler-output admission; checking-only pairs contribute zero. |
 | `native_bakes` | Integer | Successful native units published by this request. |
 | `reusable_declarations`, `all_declarations` | Integers | The declarations the checker could reuse, and all declarations it checked. |
 | `checker_reuse` | String | The checker's summary, `N/M reusable declarations`. |

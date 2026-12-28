@@ -4,12 +4,14 @@ view already holds, and each reverse edge a changed slot writes with the bytes i
 """
 
 from rust::std::rc import Rc
-from compiler_graph_readers import record_slot
+from compiler_graph_readers import outgoing_prefix, record_slot
 from compiler_graph_rows import IncomingEdge, OutgoingEdge, encode_incoming
 from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import Snapshot, Transaction, locate_value
 from pub::incan_platform.store.codec import KIND_VALUE, Write
+from pub::incan_platform.store.index import Entry
+from pub::incan_platform.store.view_layers import visible_entries_for_prefixes
 
 
 pub model SlotRenewal:
@@ -101,3 +103,24 @@ pub model SlotRenewal:
             return false
         let write: Borrowed[Write] = transaction.writes[self.positions[key]].as_ref()
         return write.kind == KIND_VALUE and write.copy_payload() == held
+
+
+pub def prior_slot_ranges(selected: Snapshot, slots: list[str]) -> Result[Dict[str, list[Entry]], str]:
+    """
+    Select the legacy output and outgoing-edge ranges of all renewed slots in one index walk. Each range has seven
+    key fields; grouping the live metadata by those fields preserves slot order without opening a frame. The caller
+    owns this inventory only for its supersession.
+    """
+    mut ranges: Dict[str, list[Entry]] = {}
+    if len(slots) == 0:
+        return Ok(ranges)
+    for slot in slots:
+        fields = slot.split("\t")
+        ranges[slot + "\t"] = []
+        ranges[outgoing_prefix(fields[1], "\t".join(fields[2:7]))] = []
+    for entry in store_result(visible_entries_for_prefixes(selected, [prefix for prefix in ranges.keys()]))?:
+        if let Some(location) = entry.location:
+            if not location.tombstone:
+                prefix = "\t".join(entry.key.split("\t")[:7]) + "\t"
+                ranges[prefix].append(entry)
+    return Ok(ranges)

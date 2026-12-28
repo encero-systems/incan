@@ -1,0 +1,488 @@
+"""A check is the build's checking: it keeps what it checked where the build keeps it, and the build restores it."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.testing import fixture as test_fixture
+from compiler_graph_records import reusable_family_records
+from files import make_directory, parse_json, read, write
+from lowering_record_fixtures import proof_count, stop_example_engine
+from pub::incan_platform.error_text import io_result, store_result
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from store_path_conversion import snapshot as store_snapshot
+
+const HELPER: str = """pub def twice(value: int) -> int:
+    return value * 2
+
+
+pub def thrice(value: int) -> int:
+    return value * 3
+"""
+
+const MAIN: str = """from helper import thrice, twice
+
+
+def main() -> None:
+    println(str(twice(2) + thrice(2)))
+"""
+
+const SECOND: str = """from helper import twice
+
+
+def main() -> None:
+    println(str(twice(5)))
+"""
+
+
+const STANDALONE: str = """pub def twice(value: int) -> int:
+    return value * 2
+
+
+def main() -> None:
+    println(str(twice(5)))
+"""
+
+
+model Work:
+    """What one engine request reported: the bodies it checked and restored, the functions it lowered, its bakes."""
+
+    checked: int
+    restored: int
+    lowered: int
+    baked: int
+
+    def shown(self) -> str:
+        """The counts, for a failure message."""
+        return f"checked {self.checked}, restored {self.restored}, lowered {self.lowered}, baked {self.baked}"
+
+
+pub def test_a_check_publishes_its_checking_and_a_build_after_it_rechecks_nothing() -> Result[None, str]:
+    """
+    A check checks every owner once and lowers and bakes nothing. The build after it restores every owner the check
+    published and lowers them, and a check after that build checks nothing again. A single-package project and a
+    project whose two scripts share a library behave alike; the shared one checks the library, `second.main` too.
+    """
+    for shared in [false, true]:
+        scratch = scratch_directory()?
+        project, bakery = shared_project(scratch.path(), shared)?
+        binary = engine_binary()
+        outcome = check_then_build(binary, project, bakery, shared)
+        if bakery.joinpath("CURRENT").is_file():
+            stop_example_engine(binary, bakery)?
+        outcome?
+    return Ok(None)
+
+
+def check_then_build(binary: str, project: Path, bakery: Path, shared: bool) -> Result[None, str]:
+    """Check cold, build, then check and build again, each after the other."""
+    mut owners = 3
+    if shared:
+        owners = 4
+    checked = counted(binary, project, bakery, "check")?
+    cold = checked.checked == owners and checked.lowered == 0 and checked.baked == 0
+    assert cold, f"cold check: {checked.shown()}"
+    built = counted(binary, project, bakery, "build")?
+    assert built.checked == 0 and built.lowered > 0, f"a build after a check: {built.shown()}"
+    rechecked = counted(binary, project, bakery, "check")?
+    assert rechecked.checked == 0 and rechecked.lowered == 0, f"a check after a build: {rechecked.shown()}"
+    return Ok(None)
+
+
+pub def test_a_check_rechecks_only_what_an_edit_reaches() -> Result[None, str]:
+    """
+    After a check, a body edit of one function checks that function alone and a docstring edit checks none; an
+    unchanged check after each checks nothing.
+    """
+    for shared in [false, true]:
+        scratch = scratch_directory()?
+        project, bakery = shared_project(scratch.path(), shared)?
+        binary = engine_binary()
+        outcome = check_across_edits(binary, project, bakery)
+        if bakery.joinpath("CURRENT").is_file():
+            stop_example_engine(binary, bakery)?
+        outcome?
+    return Ok(None)
+
+
+def check_across_edits(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """A body edit, then a docstring edit, each checked twice."""
+    helper = project.joinpath("src/helper.incn")
+    _ = counted(binary, project, bakery, "check")?
+    write(helper, HELPER.replace("value * 2", "value + value"))?
+    body = counted(binary, project, bakery, "check")?
+    assert body.checked == 1, f"a body edit: {body.shown()}"
+    again = counted(binary, project, bakery, "check")?
+    assert again.checked == 0, f"a check after the body edit's check: {again.shown()}"
+    documented = HELPER.replace("value * 2", "value + value").replace(
+        "-> int:\n    return value + value", "-> int:\n    \"\"\"Double `value`.\"\"\"\n    return value + value",
+    )
+    write(helper, documented)?
+    docstring = counted(binary, project, bakery, "check")?
+    assert docstring.checked == 0, f"a docstring edit: {docstring.shown()}"
+    return Ok(None)
+
+
+pub def test_a_check_after_a_body_edit_decodes_no_restored_namespace_body() -> Result[None, str]:
+    """
+    A check after a body edit lowers nothing, so the namespaces it restores give their interface alone: it decodes no
+    restored namespace's Body IR and restores no executable scope, in a program and in a shared library.
+    """
+    for shared in [false, true]:
+        scratch = scratch_directory()?
+        project, bakery = shared_project(scratch.path(), shared)?
+        binary = engine_binary()
+        trace = scratch.path().joinpath("trace")
+        outcome = restored_bodies_after_an_edit(binary, project, bakery, trace)
+        if bakery.joinpath("CURRENT").is_file():
+            stop_example_engine(binary, bakery)?
+        decoded = outcome?
+        assert len(decoded) == 0, f"shared={shared}: a body edit's check decoded restored bodies: {decoded}"
+    return Ok(None)
+
+
+def restored_bodies_after_an_edit(binary: str, project: Path, bakery: Path, trace: Path) -> Result[list[str], str]:
+    """Check, edit one body, check again with a trace, and name each restored body or scope the second check decoded."""
+    _ = counted(binary, project, bakery, "build")?
+    write(project.joinpath("src/helper.incn"), HELPER.replace("value * 2", "value + value"))?
+    make_directory(trace)?
+    edited = counted(binary, project, bakery, "check", trace=Some(trace))?
+    assert edited.checked == 1, f"a body edit: {edited.shown()}"
+    mut decoded: list[str] = []
+    for entry in io_result(trace.iterdir())?:
+        for line in read(entry)?.split("\n"):
+            for span in restored_body_decodes():
+                if f"\"function\":\"{span}\"" in line and "\"kind\":\"begin\"" in line:
+                    decoded.append(span)
+    built = counted(binary, project, bakery, "build")?
+    assert built.checked == 0 and built.lowered > 0, f"a build of newer pairs: {built.shown()}"
+    helper = project.joinpath("src/helper.incn")
+    panicking = HELPER.replace("return value * 2", "assert value != 2, \"placed\"\n    return value * 2")
+    write(helper, panicking)?
+    _ = counted(binary, project, bakery, "build")?
+    panic_at_line(binary, project, bakery, 2)?
+    write(helper, "\n" + panicking)?
+    moved = counted(binary, project, bakery, "check")?
+    assert moved.checked == 0, f"a position-only check: {moved.shown()}"
+    _ = counted(binary, project, bakery, "build")?
+    panic_at_line(binary, project, bakery, 3)?
+    return Ok(decoded)
+
+
+pub def test_a_build_failing_in_lowering_leaves_the_checks_record_usable() -> Result[None, str]:
+    """
+    A build that fails after checking, in lowering, leaves what a check published as it was: the next check and the
+    next build restore every owner.
+    """
+    scratch = scratch_directory()?
+    project, bakery = shared_project(scratch.path(), false)?
+    failure = scratch.path().joinpath("fail-native-plan-once")
+    binary = engine_binary()
+    outcome = fail_in_lowering(binary, project, bakery, failure)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def fail_in_lowering(binary: str, project: Path, bakery: Path, failure: Path) -> Result[None, str]:
+    """Check, build with a one-shot lowering failure, then check and build."""
+    _ = counted(binary, project, bakery, "check")?
+    write(failure, "fail once")?
+    failed = Command
+        .new(binary)
+        .args(["build", project.joinpath("src/main.incn").0])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", bakery.0)
+        .env("INCAN_TEST_PLAN_FAILURE_ONCE", failure.0)
+        .output()
+        .map_err((error) => str(error))?
+    assert not failed.status.success(), "the build with a forced lowering failure succeeded"
+    assert not failure.is_file(), "the driver did not consume the one-shot failure"
+    checked = counted(binary, project, bakery, "check")?
+    assert checked.checked == 0, f"a check after the failed build: {checked.shown()}"
+    built = counted(binary, project, bakery, "build")?
+    assert built.checked == 0 and built.lowered > 0, f"a build after the failed build: {built.shown()}"
+    return Ok(None)
+
+
+pub def test_a_build_after_a_check_and_an_edit_compiles() -> Result[None, str]:
+    """
+    A check publishes owner pairs. A build after a body edit restores unaffected pairs, rechecks the edited owner,
+    prepares executable bodies and compiles.
+    """
+    for shared in [false, true]:
+        scratch = scratch_directory()?
+        project, bakery = shared_project(scratch.path(), shared)?
+        binary = engine_binary()
+        outcome = build_after_check_and_edit(binary, project, bakery)
+        if bakery.joinpath("CURRENT").is_file():
+            stop_example_engine(binary, bakery)?
+        outcome?
+    return Ok(None)
+
+
+def build_after_check_and_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """Check, edit one body of the library, then build."""
+    _ = counted(binary, project, bakery, "check")?
+    write(project.joinpath("src/helper.incn"), HELPER.replace("value * 3", "value + value + value"))?
+    built = counted(binary, project, bakery, "build")?
+    # Only the edited owner is checked again; header analysis does not repeat body checking.
+    assert built.checked == 1 and built.lowered > 0, f"a build after a check and an edit: {built.shown()}"
+    # A check did not settle call reads. A later build observes changed defaults and partial presets itself.
+    helper = project.joinpath("src/helper.incn")
+    write(
+        helper,
+        "pub def twice(value: int = 2) -> int:\n    return value * 2\n\npub fixed = partial twice(value=3)\n",
+    )?
+    write(
+        project.joinpath("src/main.incn"),
+        "from helper import fixed, twice\n\ndef main() -> None:\n    println(str(twice() + fixed()))\n",
+    )?
+    _ = counted(binary, project, bakery, "check")?
+    write(
+        helper,
+        "pub def twice(value: int = 4) -> int:\n    return value * 2\n\npub fixed = partial twice(value=5)\n",
+    )?
+    _ = counted(binary, project, bakery, "build")?
+    ran = Command.new(binary).args(["run", project.joinpath("src/main.incn").0])
+        .current_dir(project.0).env("INCAN_BAKERY", bakery.0).output().map_err((error) => str(error))?
+    assert ran.status.success(), from_utf8(ran.stderr).map_err((error) => str(error))?
+    actual = from_utf8(ran.stdout).map_err((error) => str(error))?
+    assert actual.strip() == "18", actual
+    return Ok(None)
+
+
+pub def test_a_check_of_a_library_module_checks_it_as_the_library_is() -> Result[None, str]:
+    """
+    A check of a module that is no program of its project, as an editor opens it, checks the shared library's owners
+    and asks the module for no `main`.
+    """
+    scratch = scratch_directory()?
+    project, bakery = shared_project(scratch.path(), true)?
+    binary = engine_binary()
+    outcome = counted_at(binary, project, project.joinpath("src/helper.incn").0, bakery, "check")
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    checked = outcome?
+    assert checked.checked == 4 and checked.lowered == 0, f"a check of a library module: {checked.shown()}"
+    return Ok(None)
+
+
+pub def test_an_unchanged_check_replays_its_report_before_selecting_any_record() -> Result[None, str]:
+    """
+    A check of unchanged inputs shows the report its first check certified, before the engine selects the checked
+    records a check would read: it checks nothing and selects no body inventory.
+    """
+    scratch = scratch_directory()?
+    project, bakery = shared_project(scratch.path(), true)?
+    binary = engine_binary()
+    trace = scratch.path().joinpath("trace")
+    outcome = replayed_unselected(binary, project, bakery, trace)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    outcome?
+    return Ok(None)
+
+
+def replayed_unselected(binary: str, project: Path, bakery: Path, trace: Path) -> Result[None, str]:
+    """Check twice, tracing the second check's engine, which starts with the trace after the first one stops."""
+    _ = counted(binary, project, bakery, "check")?
+    stop_example_engine(binary, bakery)?
+    make_directory(trace)?
+    again = counted(binary, project, bakery, "check", trace=Some(trace))?
+    assert again.checked == 0, f"an unchanged check: {again.shown()}"
+    mut selections: list[str] = []
+    for entry in io_result(trace.iterdir())?:
+        for line in read(entry)?.split("\n"):
+            if "\"engine_select\"" in line and "\"body-inventory\"" in line:
+                selections.append(entry.name())
+    assert len(selections) == 0, f"an unchanged check selected its body inventory: {selections}"
+    return Ok(None)
+
+
+pub def test_a_library_and_its_program_built_in_one_request_write_each_owner_once() -> Result[None, str]:
+    """
+    One build of a program whose project shares a library checks the library and the program in one request. Each
+    owner's checked body record is written once, under one key, whichever of the two units reached it.
+    """
+    scratch = scratch_directory()?
+    project, bakery = shared_project(scratch.path(), true)?
+    binary = engine_binary()
+    outcome = owners_once(binary, project, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def owners_once(binary: str, project: Path, bakery: Path) -> Result[None, str]:
+    """Build cold, then count the checked body records by owner."""
+    _ = counted(binary, project, bakery, "build")?
+    keys = local_record_keys(bakery)?
+    for owner in ["helper::twice", "helper::thrice", "main::main", "second::main"]:
+        written = [key for key in keys if names_function(key.1, owner)]
+        assert len(written) == 1, f"{owner} has {len(written)} checked body records: {keys:?}"
+    return Ok(None)
+
+
+pub def test_a_standalone_file_checked_from_two_folders_names_one_record() -> Result[None, str]:
+    """
+    A file with no manifest is its own origin, named by its path. Checked from two working folders, each naming it
+    by a relative path, it names one record per owner: the second check restores what the first published.
+    """
+    scratch = scratch_directory()?
+    folder = scratch.path().joinpath("alone")
+    make_directory(folder.joinpath("inner"))?
+    write(folder.joinpath("tool.incn"), STANDALONE)?
+    bakery = scratch.path().joinpath("bakery")
+    binary = engine_binary()
+    outcome = standalone_from_two_folders(binary, folder, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def standalone_from_two_folders(binary: str, folder: Path, bakery: Path) -> Result[None, str]:
+    """Check the file from its folder, then from a folder below it, and count the records of `twice`."""
+    first = counted_at(binary, folder, "tool.incn", bakery, "check")?
+    assert first.checked == 2, f"the first check: {first.shown()}"
+    second = counted_at(binary, folder.joinpath("inner"), "../tool.incn", bakery, "check")?
+    assert second.checked == 0, f"the check from another folder: {second.shown()}"
+    written = [key for key in local_record_keys(bakery)? if names_function(key.1, "tool::twice")]
+    assert len(written) == 1, f"twice has {len(written)} checked body records: {written:?}"
+    return Ok(None)
+
+
+pub def test_two_packages_with_one_module_path_keep_two_records() -> Result[None, str]:
+    """
+    Two packages that each hold `src/helper.incn` with the same source, built against one store, keep one checked body
+    record of `twice` each, under each package's origin, never one shared record.
+    """
+    scratch = scratch_directory()?
+    first, bakery = shared_project(scratch.path(), false)?
+    second, _ = shared_project(scratch.path(), false, "other_check")?
+    binary = engine_binary()
+    outcome = two_packages(binary, first, second, bakery)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def two_packages(binary: str, first: Path, second: Path, bakery: Path) -> Result[None, str]:
+    """Build both packages, then read the origins of `twice`'s checked body records."""
+    _ = counted(binary, first, bakery, "build")?
+    _ = counted(binary, second, bakery, "build")?
+    origins = sorted([key.0 for key in local_record_keys(bakery)? if names_function(key.1, "helper::twice")])
+    assert origins == ["other_check", "shared_check"], f"the origins of twice: {origins:?}"
+    return Ok(None)
+
+
+def names_function(identity: str, path: str) -> bool:
+    """
+    Whether a checked body record's owner `identity` names the function at module `path`. The owner is the part before
+    its signature; a shared library's unit names it inside its package.
+    """
+    owner = identity.split("|")[0]
+    return owner == f"function:{path}" or owner.endswith(f"::{path}")
+
+
+def local_record_keys(bakery: Path) -> Result[list[tuple[str, str]], str]:
+    """The origin and owner of every checked body record the store's current graph holds."""
+    selected = store_result(store_snapshot(bakery))?
+    return Ok([
+        (record.key.origin, record.key.identity)
+        for record in reusable_family_records(selected, "local", CHECKER_PROFILE)?
+    ])
+
+
+def panic_at_line(binary: str, project: Path, bakery: Path, line: int) -> Result[None, str]:
+    """The executable's positioned panic follows its current helper source, including a pure line move."""
+    completed = Command.new(binary).args(["run", project.joinpath("src/main.incn").0])
+        .current_dir(project.0).env("INCAN_BAKERY", bakery.0).env("RUST_BACKTRACE", "1")
+        .output().map_err((error) => str(error))?
+    diagnostic = from_utf8(completed.stderr).map_err((error) => str(error))?
+    assert not completed.status.success(), "the positioned assertion unexpectedly passed"
+    assert f"helper.incn:{line}" in diagnostic, diagnostic
+    return Ok(None)
+
+
+def restored_body_decodes() -> list[str]:
+    """The compiler spans that decode a restored namespace's Body IR or restore one of its executable scopes."""
+    return [
+        "incan_rustc_driver::decode_namespace_body_ir",
+        "incan_rustc_driver::decode_resident_namespace_body_ir",
+        "incan_rustc_driver::restore_executable_scope",
+    ]
+
+
+def shared_project(root: Path, shared: bool, name: str = "shared_check") -> Result[tuple[Path, Path], str]:
+    """
+    A project named `name` whose `main` calls `twice` and `thrice`; when `shared`, a second script makes its library
+    shared.
+    """
+    project = root.joinpath(name)
+    make_directory(project.joinpath("src"))?
+    mut manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n"
+    manifest += "[project.scripts]\nmain = \"src/main.incn\"\n"
+    if shared:
+        manifest += "second = \"src/second.incn\"\n"
+        write(project.joinpath("src/second.incn"), SECOND)?
+    write(project.joinpath("loaf.toml"), manifest)?
+    write(project.joinpath("src/helper.incn"), HELPER)?
+    write(project.joinpath("src/main.incn"), MAIN)?
+    return Ok((project, root.joinpath("bakery")))
+
+
+def counted(
+    binary: str, project: Path, bakery: Path, action: str, trace: Option[Path] = None,
+) -> Result[Work, str]:
+    """Run one engine request of `action` for the project's `main` and read the work its report counts."""
+    return counted_at(binary, project, project.joinpath("src/main.incn").0, bakery, action, trace)
+
+
+def counted_at(
+    binary: str, folder: Path, source: str, bakery: Path, action: str, trace: Option[Path] = None,
+) -> Result[Work, str]:
+    """
+    Run one engine request of `action` for `source`, as named from `folder`, and read the work it counts; with
+    `trace`, the engine's processes write their trace records there.
+    """
+    mut command = Command.new(binary)
+    command.args([action, source, "--engine-report"]).current_dir(folder.0)
+    command.env("INCAN_BAKERY", bakery.0).env("OVEN_ENGINE_BINARY", binary)
+    if let Some(directory) = trace:
+        command.env("INCAN_ENGINE_TRACE", directory.0)
+    completed = command.output().map_err((error) => str(error))?
+    if not completed.status.success():
+        output = from_utf8(completed.stdout).unwrap_or("<non-UTF-8 output>")
+        diagnostic = completed.stderr.decode().unwrap_or("<non-UTF-8 diagnostics>")
+        return Err(f"{action} failed: {output}{diagnostic}")
+    proof = parse_json(report_line(completed.stdout)?)?
+    return Ok(Work(
+        checked=proof_count(proof, "body_evaluations")?,
+        restored=proof_count(proof, "body_reuses")?,
+        lowered=proof_count(proof, "plan_function_evaluations")?,
+        baked=proof_count(proof, "native_bakes")?,
+    ))
+
+
+def report_line(output: bytes) -> Result[str, str]:
+    """The engine report among a request's output: a check's own report text comes before it."""
+    text = from_utf8(output).map_err((error) => str(error))?
+    for line in text.split("\n"):
+        if line.startswith("{"):
+            return Ok(line)
+    return Err(f"the request printed no engine report: {text}")
+
+
+def engine_binary() -> str:
+    """The Oven the tests drive: the one the suite selected, else the home's."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retire the residents of each case before deleting its scratch."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

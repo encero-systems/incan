@@ -1,0 +1,25 @@
+"""The checking transaction and its already reached readers, carried into ordered publication."""
+
+from pub::incan_platform.store import Snapshot, Transaction
+from pub::internal_models.records import RecordKey
+from compiler_graph_records import InputReaders
+
+
+pub model GraphReconciliation:
+    """
+    How graph writes a request staged meet the evaluations they leave stale. Writes staged against the shared graph
+    keep the snapshot they were staged from and the direct readers of their changed records; the ordered publication
+    retires those readers against the graph it commits to, after any move. A request-owned view retires them first.
+    """
+
+    pub base: Option[Snapshot] = None
+    pub readers: list[InputReaders] = []
+    pub retired: int = 0
+
+
+pub model CheckProjections:
+    """The checking records and source projections a check staged, with their changes and reader reconciliation."""
+
+    pub transaction: Transaction
+    pub changed: list[RecordKey] = []
+    pub reconciliation: GraphReconciliation = GraphReconciliation()

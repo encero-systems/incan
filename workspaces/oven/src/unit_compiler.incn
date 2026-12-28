@@ -40,7 +40,9 @@ from c_interop import archive_arguments
 from mixed_rust_inputs import mixed_rust_arguments, verify_mixed_rust
 from darwin_executable import normalize_release_executable
 from bakery import bakery
-from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay_status, replay_checked_warnings
+from compiler_refusals import (
+    PreparedWarnings, check_for_warnings, check_or_replay, compile_or_replay_status, replay_checked_warnings,
+)
 from compiler_rust_records import bind_request_rust_records, rust_record_digest, supports_rust_records
 from rust::std::rc import Rc
 from compiler_worker import TestWorker, compile_resident, macro_handoff_status, served_resident
@@ -63,7 +65,7 @@ from unit_registration import registration_label
 from shared_link import shared_arguments
 from toolchain import Toolchain
 from native_references import anchor_arguments
-from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
+from unit_transport import captured_check_arguments, captured_source_arguments, descriptor_path, publish_unit_document
 from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, fingerprint, unit_key
 from compiler_body_values import SelectedBodyPage
@@ -457,6 +459,53 @@ pub def check_executable_records(
     if not output.is_dir() or not checker_record_report_path(output).is_file():
         return Err("the selected executable check did not publish its checked graph products")
     return Ok((output, warnings))
+
+
+pub model CheckedRecords:
+    """
+    A records check's exit code, the checked output it published when it checked rather than replayed, and the bodies
+    the compiler reported it checked, restored and decoded.
+    """
+
+    pub code: i32
+    pub output: Option[Path] = None
+    pub bodies: CheckedBodyCounts = CheckedBodyCounts()
+
+
+pub def check_records(
+    unit: UnitDescription, toolchain: Toolchain, key: Key, directory: Path,
+    format: str, report_options: list[str], products: list[str],
+) -> Result[CheckedRecords, str]:
+    """
+    Check a unit as its build checks it, stopped before code generation: with the build's selected checker pages, and
+    publishing its checking where the build's compile publishes it. `report_options` and `products` add to the report,
+    as the editor document does.
+
+    1. Publish the unit's description and use the request's kept checker pages.
+    2. Check, or replay the certified report of the same key: a replayed report checked nothing, so it has no output.
+    """
+    # 1. The caller already selected the checking pairs in its kept page directory.
+    path = write_unit(unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain))?
+    output = graph_body_output_path(unit, key)
+    discard_graph_body_output(output)?
+    discard_file(checker_record_report_path(output))
+    # 2. The compiler reads the body counts first, then the report options, the captured sources and the records.
+    mut counts = Path(f"{path.0}.checked-bodies")
+    mut flag = "--checked-bodies"
+    if toolchain.checked_body_counts_crumb:
+        counts = Path(f"{path.0}.checked-bodies.crumb")
+        flag = "--checked-body-counts"
+    discard_file(counts)
+    mut options = [flag, counts.0] + report_options + captured_check_arguments(toolchain)
+    options.extend(anchor_arguments(toolchain.closure_anchors)?)
+    options.extend([
+        "--graph-body-records", directory.0, "--graph-body-output", output.0,
+    ])
+    code = check_or_replay(unit, toolchain, path, format, bakery()?, key, options, products)?
+    bodies = checked_body_counts(counts)?
+    if output.is_dir() and checker_record_report_path(output).is_file():
+        return Ok(CheckedRecords(code=code, output=Some(output), bodies=bodies))
+    return Ok(CheckedRecords(code=code, bodies=bodies))
 
 
 pub def write_selected_records(

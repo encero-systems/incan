@@ -164,13 +164,7 @@ pub def check_prepared(
         false => Some(toolchain)
     path = write_unit(ready, crate_name(ready), None, described_by(key), reader, compiler=Some(toolchain))?
     # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
-    mut document: list[str] = []
-    mut products: list[str] = []
-    if ready.graph_rust_cache != "":
-        products.append(rust_record_digest(ready.graph_rust_cache))
-    if editor and toolchain.editor_document and format == "json":
-        document.append("--editor-document")
-        products.append(EDITOR_DOCUMENT_SCHEMA)
+    document, products = check_report_options(ready, toolchain, format, editor)
     # 2. The engine keeps a check's pages apart from a build's, which may be selected for the same unit.
     mut options: list[str] = []
     mut records: list[str] = []
@@ -183,11 +177,9 @@ pub def check_prepared(
             flag = "--checked-body-counts"
         discard_file(report)
         options = [flag, report.0]
-        if editor and toolchain.retain_checked_modules:
-            options.append("--retain-checked-modules")
         records = ["--graph-body-records", directory.0]
         sidecar = Some(report)
-    # The compiler reads its check options in this order: body report, retained modules, editor document, captured
+    # The compiler reads its check options in this order: body report, editor document, captured
     # sources, records.
     options.extend(document)
     options.extend(captured_check_arguments(toolchain))
@@ -198,6 +190,23 @@ pub def check_prepared(
     if let Some(report) = sidecar:
         bodies = checked_body_counts(report)?
     return Ok(CheckedUnit(code=code, bodies=bodies))
+
+
+pub def check_report_options(
+    unit: UnitDescription, toolchain: Toolchain, format: str, editor: bool,
+) -> tuple[list[str], list[str]]:
+    """
+    The options that add to a check's report, and the schemas of the products they add: an editor view's JSON check
+    reports the editor document of its root module. A unit with Rust declarations names their record's digest.
+    """
+    mut options: list[str] = []
+    mut products: list[str] = []
+    if unit.graph_rust_cache != "":
+        products.append(rust_record_digest(unit.graph_rust_cache))
+    if editor and toolchain.editor_document and format == "json":
+        options.append("--editor-document")
+        products.append(EDITOR_DOCUMENT_SCHEMA)
+    return (options, products)
 
 
 pub def report_dependencies(unit: UnitDescription, toolchain: Toolchain) -> Result[i32, str]:

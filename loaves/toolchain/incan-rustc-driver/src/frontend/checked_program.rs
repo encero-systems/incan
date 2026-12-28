@@ -2,14 +2,15 @@
 //! native layouts.
 
 use super::{
-    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
-    CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
-    PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
-    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_modules_detailed_with_session,
-    graph_body_output, load_loaf_modules, lower_authored_modules, required_loaf_identities,
-    validate_module_declarations,
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckFailure, CheckedProgram, CliDiagnosticFailure,
+    CompilationAnalysis, CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration,
+    ParsedModule, Path, PathBuf, PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup,
+    SemanticSourceTargetKind, SymbolOrigin, UnitDescription, UnitKind, callable_products,
+    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
+    required_loaf_identities, validate_module_declarations,
 };
 use incan_driver::diagnostics::{capture_warning_output, emit_warning_output};
+use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::stdlib::STDLIB_PRIMITIVES_LOAF;
 
@@ -370,7 +371,10 @@ pub(super) fn checked_modules(
         inspection,
         None,
         None,
+        None,
     )
+    .map_err(String::from)?
+    .ok_or_else(|| "a build stopped at checking without producing a program".into())
 }
 
 /// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
@@ -395,13 +399,15 @@ pub(super) fn collect_mixed_sources(
             inspection: false,
             checked_metadata: false,
             test_layout,
+            observation: None,
         },
         graph_body_records,
     )
 }
 
 /// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
-/// reopen a module, the next attempt keeps the same resolved Rust header set.
+/// reopen a module, the next attempt keeps the same resolved Rust header set. With a check observation, returns
+/// `None` after analysis and checking-pair publication; only a build receives an executable program.
 pub(super) fn check_collected_modules(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
@@ -413,7 +419,8 @@ pub(super) fn check_collected_modules(
     inspection: bool,
     collected: Option<CollectedAttempt>,
     test_layout: Option<&crate::test_unit::TestLayout>,
-) -> Result<CheckedProgram, String> {
+    observation: Option<&std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
+) -> Result<Option<CheckedProgram>, CheckFailure> {
     // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
     // program does.
     let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
@@ -430,6 +437,7 @@ pub(super) fn check_collected_modules(
         inspection,
         checked_metadata: false,
         test_layout,
+        observation,
     };
     let mut prior_body_evaluations = 0usize;
     // Modules sent back to be checked because their stored namespace refused lowering's restore. After that check their
@@ -448,13 +456,16 @@ pub(super) fn check_collected_modules(
             }
         }
         match attempt? {
+            CheckedAttempt::Checked => return Ok(None),
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
-                return Ok(program);
+                return Ok(Some(program));
             }
             CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
-                graph_body_records.reopen_namespace_headers(sources)?;
+                graph_body_records
+                    .reopen_namespace_headers(sources)
+                    .map_err(String::from)?;
             }
             CheckedAttempt::RestoreRefused(refused, body_evaluations) => {
                 if let Some((source, reason)) = refused
@@ -463,7 +474,8 @@ pub(super) fn check_collected_modules(
                 {
                     return Err(format!(
                         "internal error: the namespace of {source} refused its restore again after its module was checked: {reason}"
-                    ));
+                    )
+                    .into());
                 }
                 for (source, reason) in &refused {
                     tracing::debug!(target: "incan::invocation", module = %source, reason = %reason,
@@ -472,11 +484,13 @@ pub(super) fn check_collected_modules(
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
                 let sources = refused.into_keys().collect::<BTreeSet<_>>();
                 rechecked_for_refusal.extend(sources.iter().cloned());
-                graph_body_records.reopen_namespace_headers(sources)?;
+                graph_body_records
+                    .reopen_namespace_headers(sources)
+                    .map_err(String::from)?;
             }
             CheckedAttempt::Reopen(changes, current, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
-                graph_body_records.reopen_callers(changes)?;
+                graph_body_records.reopen_callers(changes).map_err(String::from)?;
                 graph_body_records.retain_current(current);
             }
         }
@@ -503,18 +517,22 @@ pub(super) fn take_captured_texts(program: &mut CheckedProgram) -> BTreeMap<Stri
 /// Resolve explicit program sources to checked main identities before joining module contexts. Ordinary imported
 /// functions named main remain ordinary calls; only these selected identities acquire program entry semantics.
 /// A program whose entry module its project library holds selects that module's `main` from the library, the identity
-/// its root bound from the library's program entries.
+/// its root bound from the library's program entries; a library that lists no entry for that module refuses the
+/// program with the list's own refusal, which `receipt` certifies.
 pub(super) fn program_entrypoints(
     unit: &UnitDescription,
     loaves: &LoafIndex,
     bodies: &[BodyIrModule],
     files: &[String],
+    receipt: &RefusalReceipt,
 ) -> Result<Vec<CanonicalSymbolId>, String> {
     if !unit.program_entries.is_empty() && unit.kind != UnitKind::Program {
         return Err("program entries require a program unit".into());
     }
-    if let Some(entry) = library_program_entry(unit, loaves) {
-        return Ok(vec![entry]);
+    match library_program_entry(unit, loaves) {
+        Ok(Some(entry)) => return Ok(vec![entry]),
+        Ok(None) => {}
+        Err(_) => return Err(receipt.missing_entrypoint(&unit.source).to_string()),
     }
     let mut entries = Vec::new();
     for source in &unit.program_entries {
@@ -548,18 +566,28 @@ pub(super) fn program_entrypoints(
     Ok(entries)
 }
 
-/// The library identity of this program's entry `main` when its project library holds the entry module and lists that
-/// module's program entry: the identity the program's generated root bound, which the program links rather than
-/// compiles. A library that lists none leaves the program without an entry, which is refused as such.
-pub(super) fn library_program_entry(unit: &UnitDescription, loaves: &LoafIndex) -> Option<CanonicalSymbolId> {
-    let module = unit.library_entry_module(&unit.source)?;
-    let manifest = loaves.manifest(unit.project_library.as_deref()?)?;
-    manifest
-        .package_internal
-        .as_ref()?
-        .program_entry(&module)?
-        .identity
-        .hydrate()
+/// The library identity of this program's entry `main` when its project library holds the entry module: the identity
+/// the program's generated root bound, which the program links rather than compiles. `None` when no project library
+/// holds the entry module or the library keeps no program-entry list. A list without the module's entry refuses the
+/// program, through the list's own refusal.
+pub(super) fn library_program_entry(
+    unit: &UnitDescription,
+    loaves: &LoafIndex,
+) -> Result<Option<CanonicalSymbolId>, MissingProgramEntry> {
+    let Some(module) = unit.library_entry_module(&unit.source) else {
+        return Ok(None);
+    };
+    let Some(manifest) = unit
+        .project_library
+        .as_deref()
+        .and_then(|library| loaves.manifest(library))
+    else {
+        return Ok(None);
+    };
+    let Some(entries) = manifest.package_internal.as_ref() else {
+        return Ok(None);
+    };
+    Ok(entries.required_program_entry(&module)?.identity.hydrate())
 }
 
 /// Retain the producer's checked public identities for returning dependency edges. A foreign artifact gains no

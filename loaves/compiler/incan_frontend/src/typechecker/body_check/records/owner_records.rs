@@ -25,9 +25,13 @@ impl TypeChecker {
         }
     }
 
-    /// Report whether this activation restored the selected local body instead of checking statements afresh.
+    /// Report whether this activation restored the local body instead of producing it afresh. A scalar header can
+    /// retain a predecessor's local facts before its body is checked; a fresh production or refusal wins over that
+    /// selection.
     pub fn restored_body_record(&self, owner: Span) -> bool {
         self.selected_local_records.contains_key(&owner)
+            && !self.produced_local_records.contains_key(&owner)
+            && !self.local_record_refusals.contains_key(&owner)
     }
 
     /// Publish the local record emitted by one just-completed callable producer. The index is returned by that exact

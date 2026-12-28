@@ -750,9 +750,9 @@ def describe_build_sources(arguments: list[str]) -> None:
 
 
 def records_validated(command: str, options: Options) -> Options:
-    """Validate a records command's options; the records engine produces the engine report run and build ask for."""
+    """Validate a records command's options; the engine produces the report for run, build and check."""
     mut shared = options.clone()
-    if command in ["run", "build"]:
+    if command in ["run", "build", "check"]:
         shared.engine_report = false
     _ = validated(command, shared)
     return options

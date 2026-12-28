@@ -17,7 +17,6 @@ from pub::incan_platform.store import (
     read_counts,
     measure_frame_reads,
     finish_frame_reads,
-    keys_with_prefix,
 )
 from pub::incan_platform.store import snapshot as placed_snapshot
 from pub::incan_platform.store.memory import root as memory_root
@@ -317,6 +316,11 @@ pub def test_a_family_s_listing_changes_with_each_evaluation_of_a_slot_and_with_
     joined = graph_key("body-ir", "function:other", "edit 0")
     publish_reader(store_result(snapshot(root))?, joined, [read])?
     assert body_listing(root)? != before, "a slot joined the family and the listing stayed the same"
+    latest = store_result(snapshot(root))?
+    main_only = family_listing(latest, "body-ir", "profile", excluded=["function:other"])?
+    other_only = family_listing(latest, "body-ir", "profile", excluded=["function:main"])?
+    assert len(main_only) == 1 and len(other_only) == 1 and main_only != other_only
+    assert family_listing(latest, "body-ir", "profile", excluded=["function:main", "function:other"])? == []
     return Ok(None)
 
 

@@ -6,8 +6,8 @@
 //! A stable file with a retained observation needs no new read or hash. Replacement is observed independently.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use incan_frontend::checker_records::GraphBodyRecord;
 use incan_frontend::package_paths::AdoptedTables;
@@ -24,6 +24,8 @@ const MAX_DECODED_WIRE_BYTES: u64 = 20 * 1024 * 1024;
 #[derive(Default)]
 struct DecodedPages {
     pages: HashMap<[u8; 32], CachedPage>,
+    /// A checking identity points into the same bounded pages; it owns no payload.
+    checking_pages: HashMap<[u8; 32], [u8; 32]>,
     page_order: VecDeque<[u8; 32]>,
     generations: HashMap<FileGeneration, [u8; 32]>,
     generation_order: VecDeque<FileGeneration>,
@@ -45,6 +47,33 @@ impl DecodedPages {
         (current && cached.page.record.identity == identity).then(|| cached.page.clone())
     }
 
+    /// Share a retained page's checking fields independently of its executable frame, while the checking fields' own
+    /// package-path bindings remain current. The index never outlives the complete page it names.
+    fn lookup_checking(&self, digest: [u8; 32], identity: &str, current: Current<'_>) -> Option<CheckingPair> {
+        let page = &self.pages.get(self.checking_pages.get(&digest)?)?.page;
+        let checking = page.checking.as_ref()?;
+        if page.record.identity != identity
+            || checking.digest != digest
+            || !checking.tables.as_ref().is_none_or(current)
+        {
+            return None;
+        }
+        Some(CheckingPair {
+            local: Arc::clone(&page.record.local),
+            final_value: Arc::clone(&page.record.final_value),
+            identity: checking.clone(),
+        })
+    }
+
+    /// Remove only an alias still pointing at the evicted page; a later page may retain the same checking pair.
+    fn forget_checking(&mut self, digest: [u8; 32], page: &DecodedBodyPage) {
+        if let Some(checking) = &page.checking
+            && self.checking_pages.get(&checking.digest) == Some(&digest)
+        {
+            self.checking_pages.remove(&checking.digest);
+        }
+    }
+
     /// Admit a digest and its optional file observation, retaining existing values when the digest is already cached
     /// with the same package path resolution; a page read again through tables that resolve otherwise replaces it.
     /// The page is charged its row's bytes and the bytes of the body item it holds.
@@ -60,6 +89,7 @@ impl DecodedPages {
             && let Some(replaced) = self.pages.remove(&digest)
         {
             self.bytes -= replaced.wire_bytes;
+            self.forget_checking(digest, &replaced.page);
             self.page_order.retain(|kept| *kept != digest);
         }
         if !self.pages.contains_key(&digest) {
@@ -74,6 +104,9 @@ impl DecodedPages {
             self.page_order.push_back(digest);
             self.bytes += wire_bytes;
         }
+        if let Some(checking) = &record.checking {
+            self.checking_pages.insert(checking.digest, digest);
+        }
         self.remember_generation(generation, digest);
     }
 
@@ -85,6 +118,7 @@ impl DecodedPages {
             };
             if let Some(evicted) = self.pages.remove(&oldest) {
                 self.bytes -= evicted.wire_bytes;
+                self.forget_checking(oldest, &evicted.page);
             }
         }
     }
@@ -107,6 +141,20 @@ impl DecodedPages {
 /// Whether a page's package path tables resolve now as they did when it was read.
 pub(super) type Current<'a> = &'a dyn Fn(&AdoptedTables) -> bool;
 
+/// The exact encoded checking pair and the package paths its own decoder adopted, independently of Body IR.
+#[derive(Clone)]
+pub(super) struct CheckingIdentity {
+    pub(super) digest: [u8; 32],
+    pub(super) tables: Option<AdoptedTables>,
+}
+
+/// Immutable admitted checking fields borrowed from an entry of the existing page cache.
+pub(super) struct CheckingPair {
+    pub(super) local: Arc<internal_models_native::CheckerFields>,
+    pub(super) final_value: Arc<internal_models_native::CheckerFields>,
+    pub(super) identity: CheckingIdentity,
+}
+
 /// A decoded checker page before this request resolves its typed executable scope against the pinned snapshot.
 #[derive(Clone)]
 pub(super) struct DecodedBodyPage {
@@ -120,11 +168,12 @@ pub(super) struct DecodedBodyPage {
     /// The package path tables the page was read through, and what they named then; none when read without a
     /// resolver.
     pub(super) tables: Option<AdoptedTables>,
+    pub(super) checking: Option<CheckingIdentity>,
 }
 
 static DECODED: Mutex<Option<DecodedPages>> = Mutex::new(None);
 
-/// Pages admitted through the codec, so each check reports exactly its own new decodes.
+/// Checking pairs admitted through the validating codec, so each check reports its own new checking decodes.
 static DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// Read a record from that exact file generation without opening, reading or hashing its payload.
@@ -149,9 +198,19 @@ pub(super) fn decoded(
     Some(record)
 }
 
-/// Keep one newly admitted record and the exact file generation that delivered it; `bytes` is the row's length.
-pub(super) fn remember(digest: [u8; 32], generation: Option<FileGeneration>, record: &DecodedBodyPage, bytes: usize) {
+/// Borrow a checking pair by its exact bytes while its declaring package paths still resolve identically.
+pub(super) fn checking(digest: [u8; 32], identity: &str, current: Current<'_>) -> Option<CheckingPair> {
+    let guard = DECODED.lock().ok()?;
+    guard.as_ref()?.lookup_checking(digest, identity, current)
+}
+
+/// Record a successful checking-codec evaluation at the decoder boundary, independently of page admission.
+pub(super) fn note_checking_decode() {
     DECODES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Keep one admitted complete page and the exact file generation that delivered it; `bytes` is its wire length.
+pub(super) fn remember(digest: [u8; 32], generation: Option<FileGeneration>, record: &DecodedBodyPage, bytes: usize) {
     let Ok(mut guard) = DECODED.lock() else {
         return;
     };
@@ -199,6 +258,7 @@ mod tests {
             scope_digest: None,
             item_bytes: 0,
             tables: None,
+            checking: Some(super::CheckingIdentity { digest, tables: None }),
         };
         cache.keep(digest, &page, bytes, None);
         digest
@@ -216,6 +276,16 @@ mod tests {
         assert_eq!(cache.pages.len(), MAX_DECODED_PAGES);
         assert!(cache.lookup(oldest, "owner-0", &|_| true).is_none());
         assert!(cache.lookup(warm, "owner-1", &|_| true).is_some());
+        assert!(cache.lookup_checking(oldest, "owner-0", &|_| true).is_none());
+        assert!(cache.lookup_checking(warm, "owner-1", &|_| true).is_some());
+        assert_eq!(cache.checking_pages.len(), cache.pages.len());
+        if let Some(page) = cache.lookup(warm, "owner-1", &|_| true) {
+            cache.keep([255; 32], &page, 10, None);
+        }
+        assert!(cache.lookup(warm, "owner-1", &|_| true).is_none());
+        assert!(cache.lookup_checking(warm, "owner-1", &|_| true).is_some());
+        assert_eq!(cache.checking_pages.get(&warm), Some(&[255; 32]));
+        assert_eq!(cache.checking_pages.len(), cache.pages.len());
 
         let mut cache = DecodedPages::default();
         let oldest = admit_page(&mut cache, 0, MAX_DECODED_WIRE_BYTES / 2);
@@ -253,6 +323,7 @@ mod tests {
                 scope_digest: None,
                 item_bytes,
                 tables: None,
+                checking: None,
             };
             (digest, page)
         };
@@ -291,12 +362,19 @@ mod tests {
             scope_digest: None,
             item_bytes: 0,
             tables: Some(tables(digest)),
+            checking: Some(super::CheckingIdentity {
+                digest: [9; 32],
+                tables: Some(tables(8)),
+            }),
         };
         let key = [7; 32];
         let mut cache = DecodedPages::default();
         cache.keep(key, &page(1), 10, None);
         let now = |digest: u8| move |held: &AdoptedTables| held.digest == [digest; 32];
         assert!(cache.lookup(key, "owner", &now(1)).is_some());
+        assert!(cache.lookup_checking([9; 32], "owner", &now(8)).is_some());
+        assert!(cache.lookup_checking([9; 32], "owner", &now(2)).is_none());
+        assert!(cache.lookup_checking([9; 32], "another-owner", &now(8)).is_none());
         assert!(
             cache.lookup(key, "owner", &now(2)).is_none(),
             "a moved declaration's page was lent"
