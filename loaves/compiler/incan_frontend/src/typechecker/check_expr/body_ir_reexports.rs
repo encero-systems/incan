@@ -266,7 +266,8 @@ mod tests {
     use crate::library_manifest::LibraryManifest;
     use crate::loaf_index::LoafIndex;
 
-    /// A finite chain can reach the same published callable regardless of its length. A loop supplies no callable.
+    /// A finite chain reaches the same published callable regardless of its length; a new graph whose links loop
+    /// supplies no callable. Each graph retains its own immutable link directory.
     #[test]
     fn published_call_through_long_source_facade() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
@@ -281,12 +282,13 @@ mod tests {
         let manifest = LibraryManifest::from_checked_exports("provider", "0.1.0", &exports);
         manifest.write_checked_interface(&directory.path().join("provider.incnlib"))?;
 
-        let mut checker = TypeChecker::new();
-        checker.set_loaves(Arc::new(LoafIndex::new([LoafIndex::dependency(
+        let loaves = Arc::new(LoafIndex::new([LoafIndex::dependency(
             "provider",
             "provider",
             directory.path(),
-        )?])?));
+        )?])?);
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::clone(&loaves));
         let terminal = program("pub from pub::provider import value\n")?;
         checker.cache_dependency_member_symbols("terminal", &terminal, true);
         let head = add_facade_chain(&mut checker, "terminal")?;
@@ -297,13 +299,13 @@ mod tests {
         assert_eq!(target.library, "provider");
         assert_eq!(target.member, "value");
 
-        // Each source graph owns immutable name links, so the cyclic graph uses its own checker.
-        let mut cyclic = TypeChecker::new();
-        cyclic.set_loaves(Arc::clone(&checker.loaves));
-        let head = add_facade_chain(&mut cyclic, "terminal")?;
+        let mut loop_checker = TypeChecker::new();
+        loop_checker.set_loaves(loaves);
         let loop_program = program(&format!("pub from {} import value\n", head.segments[0]))?;
-        cyclic.cache_dependency_member_symbols("terminal", &loop_program, true);
-        assert!(cyclic.body_ir_reexport_target(&[], &head, "value").is_none());
+        loop_checker.cache_dependency_member_symbols("terminal", &loop_program, true);
+        let loop_head = add_facade_chain(&mut loop_checker, "terminal")?;
+        assert!(loop_checker.body_ir_reexport_target(&[], &loop_head, "value").is_none());
+        assert!(checker.body_ir_reexport_target(&[], &head, "value").is_some());
         Ok(())
     }
 

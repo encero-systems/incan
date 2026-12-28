@@ -306,6 +306,19 @@ pub fn tuple_unpack_count_mismatch(expected: usize, found: usize, span: Span) ->
 
 // -- RFC 104 capabilities -----------------------------------------------------
 
+/// Refuse a non-runtime declaration whose canonical policy path claims the reserved host namespace.
+///
+/// Ordinary module paths such as `runtime.host.fs` are not under that policy root. The checker passes the resolved
+/// declaration path rather than an import spelling, so aliases cannot change the ownership decision.
+pub fn capability_reserved_namespace(path: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("Capability '{path}' claims the reserved `host.*` namespace"),
+        span,
+    )
+    .with_stable_code(crate::diagnostics::stable::RESERVED_HOST_CAPABILITY_CODE)
+    .with_hint("Declare this capability under your own package namespace instead of `host.*`")
+}
+
 /// Build the error emitted when a `capability` declaration omits its `description` clause.
 ///
 /// The grammar accepts the omission so that a missing description is reported here, against the declaration's own

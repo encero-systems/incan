@@ -2,6 +2,9 @@
 
 use super::{STDLIB_NAMESPACES, STDLIB_ROOT, STDLIB_RUNTIME};
 
+/// Reserved policy-path root for capabilities declared by the bundled runtime.
+pub const HOST_CAPABILITY_NAMESPACE: &str = "host";
+
 /// A checked declaration from the bundled host capability namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostCapability {
@@ -40,18 +43,22 @@ impl HostCapability {
             _ => module,
         };
         match module {
-            [runtime, host] if runtime == STDLIB_RUNTIME && host == "host" && name == "random" => Some(Self::Random),
-            [runtime, host, group] if runtime == STDLIB_RUNTIME && host == "host" => match (group.as_str(), name) {
-                ("env", "read") => Some(Self::EnvironmentRead),
-                ("fs", "read") => Some(Self::FileRead),
-                ("fs", "write") => Some(Self::FileWrite),
-                ("process", "spawn") => Some(Self::ProcessSpawn),
-                ("http", "request") => Some(Self::HttpRequest),
-                ("clock", "read") => Some(Self::ClockRead),
-                ("model", "invoke") => Some(Self::ModelInvoke),
-                ("tool", "invoke") => Some(Self::ToolInvoke),
-                _ => None,
-            },
+            [runtime, host] if runtime == STDLIB_RUNTIME && host == HOST_CAPABILITY_NAMESPACE && name == "random" => {
+                Some(Self::Random)
+            }
+            [runtime, host, group] if runtime == STDLIB_RUNTIME && host == HOST_CAPABILITY_NAMESPACE => {
+                match (group.as_str(), name) {
+                    ("env", "read") => Some(Self::EnvironmentRead),
+                    ("fs", "read") => Some(Self::FileRead),
+                    ("fs", "write") => Some(Self::FileWrite),
+                    ("process", "spawn") => Some(Self::ProcessSpawn),
+                    ("http", "request") => Some(Self::HttpRequest),
+                    ("clock", "read") => Some(Self::ClockRead),
+                    ("model", "invoke") => Some(Self::ModelInvoke),
+                    ("tool", "invoke") => Some(Self::ToolInvoke),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }

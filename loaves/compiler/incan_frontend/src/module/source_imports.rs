@@ -9,7 +9,7 @@ use super::{
     ResolvedProgramSourceImport, SourceModuleImportResolution, SourceModuleRef, stdlib,
 };
 
-/// Resolve every import declaration in `program` through the canonical source-module resolver.
+/// Resolve imports and source providers demanded by capability requirements through the canonical module resolver.
 ///
 /// `base_dir` is the directory of `program`'s source file. `source_root` is optional but should be supplied by CLI and
 /// test-runner flows that already resolved the project source root; when it is absent, manifest/layout discovery is
@@ -61,6 +61,11 @@ pub fn resolve_program_source_imports(
                 }))
                 .collect()
         })
+        .chain(super::source_requirements::resolve_requirement_modules(
+            program,
+            base_dir,
+            source_root,
+        ))
         .collect()
 }
 

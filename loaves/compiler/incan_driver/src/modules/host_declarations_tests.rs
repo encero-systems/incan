@@ -1,5 +1,5 @@
 //! An executable of the host-authority package compiled from its own sources checks the host declarations of those
-//! sources.
+//! sources. Declaration policy paths under the reserved host namespace are refused for other owners.
 
 use std::fs;
 use std::path::Path;
@@ -15,7 +15,7 @@ use crate::unit::{UnitDescription, UnitKind};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A test unit of `package` whose entry is `src/main.incn` under `project`.
-fn test_unit(project: &Path, package: &str) -> Result<UnitDescription, Box<dyn std::error::Error>> {
+fn host_unit(project: &Path, package: &str) -> Result<UnitDescription, Box<dyn std::error::Error>> {
     let text = |path: &Path| path.to_string_lossy().into_owned();
     let record = internal_models_native::UnitRecord {
         kind: "test".into(),
@@ -32,7 +32,7 @@ fn test_unit(project: &Path, package: &str) -> Result<UnitDescription, Box<dyn s
 
 /// The host declaration module the collection of `package`'s entry admitted, as module segments, if any.
 fn collected_host_module(project: &Path, package: &str) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
-    let unit = test_unit(project, package)?;
+    let unit = host_unit(project, package)?;
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     let (reads, collected) = collect_source_graph_reads(unit.source.clone(), &session);
     let modules = collected.map_err(|failure| failure.render_human())?;
@@ -72,17 +72,83 @@ fn a_host_package_test_checks_the_host_declarations_of_its_own_sources() -> Test
     assert_eq!(collected_host_module(root.path(), "app")?, None);
 
     // ---- Checked identities and imported references ----
+    fs::write(sources.join("runtime.incn"), "\"\"\"Runtime modules.\"\"\"\n")?;
+    fs::write(
+        sources.join("runtime/host.incn"),
+        "\"\"\"Host capability modules.\"\"\"\n",
+    )?;
     fs::write(
         sources.join("runtime/host/fs.incn"),
         "pub capability read:\n    description = \"Read files\"\n",
     )?;
-    for (package, import) in [
-        (HOST_AUTHORITY_PACKAGE, "from runtime.host.fs import read as file_read"),
+    check_reference_routes(root.path())?;
+    check_reference_shadow(root.path())?;
+    check_reserved_paths(root.path())?;
+    check_reference_refusals(root.path())?;
+    Ok(())
+}
+
+/// Imported namespace aliases and source re-export links all select the declaring capability for both executable units.
+fn check_reference_routes(project: &Path) -> TestResult {
+    let sources = project.join("src");
+    fs::write(
+        sources.join("runtime/bridge.incn"),
+        "pub from runtime.host.fs import read\n",
+    )?;
+    let mut reference_errors = Vec::new();
+    for (package, import, requirement) in [
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "from runtime.host.fs import read as file_read",
+            "file_read",
+        ),
         (
             HOST_AUTHORITY_PACKAGE,
             "from std.runtime.host.fs import read as file_read",
+            "file_read",
         ),
-        ("app", "from runtime.host.fs import read as file_read"),
+        ("app", "from runtime.host.fs import read as file_read", "file_read"),
+        ("std/web", "from runtime.host.fs import read as file_read", "file_read"),
+        (HOST_AUTHORITY_PACKAGE, "from runtime import host", "host.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "from std.runtime import host", "host.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "import runtime.host.fs", "runtime.host.fs.read"),
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "import std.runtime.host.fs",
+            "std.runtime.host.fs.read",
+        ),
+        (HOST_AUTHORITY_PACKAGE, "from runtime import host as h", "h.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "from std.runtime import host as h", "h.fs.read"),
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "from std.runtime.prelude import host as h",
+            "h.fs.read",
+        ),
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "import std.runtime.prelude as rt",
+            "rt.host.fs.read",
+        ),
+        ("app", "from runtime import host as h", "h.fs.read"),
+        ("std/web", "from runtime import host as h", "h.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "import runtime as rt", "rt.host.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "import std.runtime as rt", "rt.host.fs.read"),
+        ("app", "import runtime as rt", "rt.host.fs.read"),
+        (HOST_AUTHORITY_PACKAGE, "import runtime.host as h", "h.fs.read"),
+        ("app", "import runtime.host as h", "h.fs.read"),
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "from runtime.host import fs as files",
+            "files.read",
+        ),
+        ("app", "from runtime.host import fs as files", "files.read"),
+        (HOST_AUTHORITY_PACKAGE, "import runtime.host.fs as files", "files.read"),
+        (
+            HOST_AUTHORITY_PACKAGE,
+            "from runtime import bridge as files",
+            "files.read",
+        ),
+        ("app", "from runtime import bridge as files", "files.read"),
     ] {
         fs::write(
             sources.join("main.incn"),
@@ -91,7 +157,7 @@ fn a_host_package_test_checks_the_host_declarations_of_its_own_sources() -> Test
 
 capability inspect:
     description = "Inspect files"
-    requires = [file_read]
+    requires = [{requirement}]
 
 def main() -> None:
     pass
@@ -99,16 +165,122 @@ def main() -> None:
             ),
         )?;
         for kind in [UnitKind::Program, UnitKind::Test] {
-            check_host_identity(root.path(), package, kind)?;
+            if let Err(error) = check_host_identity(project, package, kind) {
+                reference_errors.push(format!("{import}; {requirement}; {package}; {kind:?}: {error}"));
+            }
+        }
+    }
+    if reference_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(reference_errors.join("\n").into())
+    }
+}
+
+/// A lexical module alias wins over another collected module with the same spelling.
+fn check_reference_shadow(project: &Path) -> TestResult {
+    let sources = project.join("src");
+    fs::create_dir(sources.join("h"))?;
+    fs::write(
+        sources.join("h/fs.incn"),
+        "pub capability read:\n    description = \"Another owner\"\n",
+    )?;
+    fs::write(
+        sources.join("main.incn"),
+        r#"from runtime import host as h
+import h.fs as other
+
+capability inspect:
+    description = "Inspect files"
+    requires = [h.fs.read]
+
+def main() -> None:
+    pass
+"#,
+    )?;
+    for kind in [UnitKind::Program, UnitKind::Test] {
+        check_host_identity(project, HOST_AUTHORITY_PACKAGE, kind)?;
+    }
+    Ok(())
+}
+
+/// The canonical policy prefix is reserved, while a folder named host within another owner is ordinary source.
+fn check_reserved_paths(project: &Path) -> TestResult {
+    let sources = project.join("src");
+    // ---- Only the actual policy namespace is reserved ----
+    fs::create_dir_all(sources.join("host"))?;
+    fs::write(
+        sources.join("host/fs.incn"),
+        "pub capability read:\n    description = \"Read files\"\n",
+    )?;
+    fs::write(
+        sources.join("main.incn"),
+        "from host.fs import read\n\ndef main() -> None:\n    pass\n",
+    )?;
+    for (kind, package, reserved_path) in [
+        (UnitKind::Program, "app", Some("host.fs.read")),
+        (UnitKind::Test, "app", Some("host.fs.read")),
+        (UnitKind::Library, "host", Some("host.host.fs.read")),
+        (UnitKind::Library, "foreign", None),
+        (UnitKind::Library, "hosted", None),
+    ] {
+        let mut unit = host_unit(project, package)?;
+        unit.kind = kind;
+        let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
+        let (_, modules) = collect_source_graph_reads(unit.source.clone(), &session);
+        let modules = modules.map_err(|failure| failure.render_human())?;
+        let owner = (kind == UnitKind::Library).then_some(package);
+        let result = session.analyze_unit(&modules, owner, &mut |_, _| {});
+        if let Some(path) = reserved_path {
+            let failure = match result {
+                Ok(_) => return Err("a foreign declaration under host.* was accepted".into()),
+                Err(failure) => failure.render_human(),
+            };
+            assert!(failure.contains(path), "{failure}");
+            assert!(failure.contains("reserved"), "{failure}");
+        } else {
+            result.map_err(|failure| failure.render_human())?;
         }
     }
     Ok(())
 }
 
-/// The selected source owner survives checking and an alias reference, while a foreign module spelling supplies no
+/// Missing modules, missing members and ordinary values fail closed at the checked requirement reference.
+fn check_reference_refusals(project: &Path) -> TestResult {
+    let sources = project.join("src");
+    fs::write(sources.join("runtime/host/fs.incn"), "pub const value: int = 1\n")?;
+    fs::write(
+        sources.join("h/fs.incn"),
+        "pub capability missing:\n    description = \"Another owner\"\n",
+    )?;
+    for requirement in ["h.missing.read", "h.fs.missing", "h.fs.value"] {
+        fs::write(
+            sources.join("main.incn"),
+            format!(
+                "from runtime import host as h\nimport h.fs as other\n\ncapability inspect:\n    description = \"Inspect files\"\n    requires = [{requirement}]\n\ndef main() -> None:\n    pass\n"
+            ),
+        )?;
+        for kind in [UnitKind::Program, UnitKind::Test] {
+            let mut unit = host_unit(project, HOST_AUTHORITY_PACKAGE)?;
+            unit.kind = kind;
+            let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
+            let (_, modules) = collect_source_graph_reads(unit.source.clone(), &session);
+            let modules = modules.map_err(|failure| failure.render_human())?;
+            let Err(failure) = session.analyze_unit(&modules, None, &mut |_, _| {}) else {
+                return Err(format!("{requirement}: an invalid capability reference was accepted").into());
+            };
+            let rendered = failure.render_human();
+            assert!(rendered.contains(requirement), "{rendered}");
+            assert!(rendered.contains("capability"), "{rendered}");
+        }
+    }
+    Ok(())
+}
+
+/// The selected source owner survives each reference route, while a foreign module spelling supplies no
 /// reserved host identity. Ordinary entry declarations keep executable-local origins in either package.
 fn check_host_identity(project: &Path, package: &str, kind: UnitKind) -> TestResult {
-    let mut unit = test_unit(project, package)?;
+    let mut unit = host_unit(project, package)?;
     unit.kind = kind;
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     let (_, modules) = collect_source_graph_reads(unit.source.clone(), &session);
@@ -116,10 +288,19 @@ fn check_host_identity(project: &Path, package: &str, kind: UnitKind) -> TestRes
     let mut read = None;
     let mut required = None;
     let mut main = None;
+    let mut namespace_context = String::new();
     session
-        .analyze_unit(&modules, None, &mut |_, checker| {
+        .analyze_unit(&modules, None, &mut |module, checker| {
+            if module.file_path == unit.source {
+                let host = checker.symbols.lookup("host").and_then(|id| checker.symbols.get(id));
+                namespace_context = format!(
+                    "host={host:?}; capability modules={:?}",
+                    checker.dependency_direct_member_identities.keys(),
+                );
+            }
             for capability in checker.type_info().declarations.capabilities.values() {
-                if capability.capability.declaration_name == "read" {
+                if capability.capability.declaration_name == "read" && module.path_segments == ["runtime", "host", "fs"]
+                {
                     read = Some(capability.capability.clone());
                 } else if capability.capability.declaration_name == "inspect" {
                     required = capability.requires.first().cloned();
@@ -131,14 +312,21 @@ fn check_host_identity(project: &Path, package: &str, kind: UnitKind) -> TestRes
                 }
             }
         })
-        .map_err(|failure| failure.render_human())?;
+        .map_err(|failure| format!("{}; {namespace_context}", failure.render_human()))?;
     let read = read.ok_or("the checked source has no read capability")?;
-    assert_eq!(Some(&read), required.as_ref(), "an alias lost its declaration owner");
+    assert_eq!(
+        Some(&read),
+        required.as_ref(),
+        "a capability reference lost its declaration owner"
+    );
     assert_eq!(
         host_capability(&read),
         (package == HOST_AUTHORITY_PACKAGE).then_some(HostCapability::FileRead),
         "only the standard source owner supplies the reserved capability",
     );
+    if package == "std/web" {
+        assert!(matches!(read.origin, SymbolOrigin::Package { ref library, .. } if library == package));
+    }
     assert!(matches!(
         main.ok_or("the entry lost its local main")?.origin,
         SymbolOrigin::Module(_)

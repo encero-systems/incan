@@ -516,11 +516,25 @@ fn assert_unselected_rust_callee_refusals() {
     );
 }
 
-/// Reserved compiler names retain an explainable code and a usable source-name suggestion.
+/// Reserved compiler names and capability namespaces retain explainable codes and source-level remedies.
 #[test]
 fn reserved_compiler_name_refusal_uses_its_own_stable_code() -> Result<(), Box<dyn std::error::Error>> {
     let function = errors::reserved_compiler_name("__incan_original_target", "function", Span::default());
     let bare_prefix = errors::reserved_compiler_name("__incan_", "binding", Span::default());
+
+    let capability = errors::capability_reserved_namespace("host.fs.read", Span::default());
+    assert_eq!(code_for_error(&capability, DiagnosticPhase::Typecheck), "INCAN-T0157");
+    let host_entry = explain("INCAN-T0157").ok_or("reserved capability namespace lacks an explanation")?;
+    assert_eq!(host_entry.severity, "error");
+    assert_eq!(host_entry.phase, "typecheck");
+    assert!(capability.message.contains("host.fs.read"));
+    assert!(capability.message.contains("host.*"));
+    assert!(
+        capability
+            .hints()
+            .iter()
+            .any(|hint| hint.contains("own package namespace"))
+    );
 
     assert_eq!(code_for_error(&function, DiagnosticPhase::Typecheck), "INCAN-T0111");
     let Some(entry) = explain("INCAN-T0111") else {

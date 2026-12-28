@@ -36,6 +36,7 @@ pub use constructors_and_collections::{
     taken_list_used_again, tuple_annotation_requires_element_types, tuple_index_out_of_bounds,
     tuple_index_requires_int_literal, unknown_match_constructor_pattern, value_clone_requires_clone,
 };
+pub use display_and_capabilities::capability_reserved_namespace;
 pub use display_and_capabilities::{
     DisplayPosition, UndebuggableValue, UnprintableValue, capability_description_must_be_text,
     capability_description_required, capability_requirement_not_a_capability, capability_requirement_not_a_reference,

@@ -1,7 +1,8 @@
 //! Namespace ownership derived from the compiler's single standard-library catalog.
 //!
-//! These immutable facts describe publication policy only. A matching package name does not select trusted source or
-//! issue an installed namespace grant. Publication retains genuine executable-relative source selection; installed use
+//! A matching package name selects publication policy and the owner of capabilities checked from that package's own
+//! sources, including executable units. Oven admits a reserved package name only from the selected standard tree;
+//! the driver consumes that unit selection. This identity grants no authority. Installed namespace admission still
 //! authenticates original checked package/generation associations.
 
 use std::collections::BTreeMap;
@@ -35,7 +36,7 @@ pub static STANDARD_PACKAGE_NAMESPACE_POLICIES: LazyLock<Vec<StandardPackageName
         .collect()
 });
 
-/// Look up immutable compiler policy by canonical package name; this pure query confers no source/namespace grant.
+/// Look up publication and source-capability ownership policy by canonical package name; this grants no authority.
 pub fn standard_package_namespace_policy(name: &str) -> Option<&'static StandardPackageNamespacePolicy> {
     STANDARD_PACKAGE_NAMESPACE_POLICIES
         .iter()

@@ -280,17 +280,23 @@ pub def test_missing_root_refuses() -> None:
 
 pub def test_a_standard_loaf_outside_the_selected_tree_says_how_to_select_it() -> Result[None, str]:
     """
-    A `std/` Loaf whose tree is not the selected standard library stays refused, and the refusal names the tree that
-    INCAN_STDLIB must select to read it from a toolchain checkout.
+    A `std/` executable outside the selected standard tree is refused by unit selection and manifest intake. The
+    refusal names the tree INCAN_STDLIB must select to read it from a toolchain checkout.
     """
     scratch = scratch_directory()?
     stdlib = scratch.path().joinpath("loaves/stdlib")
-    member = stdlib.joinpath("codecs")
+    member = stdlib.joinpath("primitives")
     make_directory(member)?
     manifest = member.joinpath("loaf.toml")
-    source = "[project]\nname = 'std/codecs'\nversion = '0.6.0'\n"
+    source = "[project]\nname = 'std/primitives'\nversion = '0.1.0'\n"
     write(manifest, source)?
+    make_directory(member.joinpath("src"))?
+    write(member.joinpath("src/main.incn"), "def main() -> None:\n    pass\n")?
     tree = io_result(stdlib.resolve())?
+    match describe(member.joinpath("src/main.incn"), "debug", FeatureRequest()):
+        Ok(_) => return Err("an executable standard Loaf outside the selected tree was admitted")
+        Err(reason) =>
+            assert "scope is reserved for the toolchain's standard library" in reason, reason
     match parse_intent(source, manifest.0):
         Ok(_) => return Err("a standard Loaf outside the selected standard library was admitted")
         Err(error) =>

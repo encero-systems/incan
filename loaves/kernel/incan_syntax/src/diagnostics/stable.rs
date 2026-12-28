@@ -14,7 +14,9 @@ use super::{CompileError, ErrorKind};
 
 mod catalog;
 
-pub(super) use catalog::{BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE, LOCAL_TYPE_NOT_INFERRED_CODE};
+pub(super) use catalog::{
+    BIDIRECTIONAL_CONTROL_IN_SOURCE_CODE, LOCAL_TYPE_NOT_INFERRED_CODE, RESERVED_HOST_CAPABILITY_CODE,
+};
 pub use catalog::{CONSTRAINED_SCALAR_VALUE_CODE, TYPECHECK_CODE, catalog_entries, explain};
 use catalog::{IMPORT, PARSER_SYNTAX, TOOLING, TYPECHECK};
 

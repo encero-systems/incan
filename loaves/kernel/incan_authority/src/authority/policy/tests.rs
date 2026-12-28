@@ -1,9 +1,11 @@
 use std::path::Path;
 
-use super::{CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeMatch, ScopeValueKind};
+use super::{
+    AuthorityGrantSet, CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeMatch, ScopeValueKind,
+};
 use crate::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind, SymbolOrigin};
 
-/// A checked declaration retains its exact source identity, even when two declarations display the same path.
+/// A module-owned capability with a diagnostic location and two declared scope dimensions.
 fn declare(name: &str, position: usize) -> CapabilityGrantDeclaration {
     CapabilityGrantDeclaration {
         identity: CanonicalSymbolId::module_declaration(
@@ -24,6 +26,7 @@ fn declare(name: &str, position: usize) -> CapabilityGrantDeclaration {
 /// Multi-capability policy retains checked identities and normalizes typed scopes.
 #[test]
 fn authority_policy_resolves_declared_scopes() -> Result<(), GrantPolicyError> {
+    // ---- Scoped policy values ----
     let mut catalog = GrantCatalog::default();
     let authorize = declare("authorize", 11);
     let log = declare("log", 25);
@@ -36,6 +39,43 @@ fn authority_policy_resolves_declared_scopes() -> Result<(), GrantPolicyError> {
     assert_eq!(grants[0].scope[1].matcher, ScopeMatch::Exact("review ".to_owned()));
     assert_eq!(grants[1].capability, log.identity);
     assert!(grants[1].scope.is_empty());
+
+    // ---- Relocated declarations and grant lookup ----
+    // A blank line in a checkout changes provenance, not the authority an installed copy requires.
+    let installed = host("fs", "read", "path", ScopeValueKind::PhysicalPath);
+    let mut checkout = installed.clone();
+    checkout.identity.declaration_span = HirSourceSpan::new(2, 3);
+    let mut hosts = GrantCatalog::default();
+    hosts.insert(installed.clone())?;
+    hosts.insert(checkout.clone())?;
+    let grants = hosts.resolve("host.fs.read", Path::new("."))?;
+    assert_eq!(grants[0].capability, checkout.identity);
+    let granted: AuthorityGrantSet = grants.into_iter().collect();
+    assert!(granted.contains(&checkout.identity));
+    assert_eq!(
+        std::collections::BTreeSet::from([installed.identity.clone(), checkout.identity.clone()]).len(),
+        1
+    );
+    assert_eq!(
+        std::collections::HashSet::from([installed.identity.clone(), checkout.identity.clone()]).len(),
+        1
+    );
+    // ---- Positional symbols and incompatible schemas ----
+    let mut function = installed.identity;
+    function.kind = SemanticSourceTargetKind::Function;
+    let mut moved_function = function.clone();
+    moved_function.declaration_span = checkout.identity.declaration_span;
+    assert_ne!(
+        function, moved_function,
+        "ordinary symbols still have positional identity"
+    );
+    let mut conflicting = checkout;
+    conflicting.scope.clear();
+    hosts.insert(conflicting)?;
+    assert!(matches!(
+        hosts.resolve("host.fs.read", Path::new(".")),
+        Err(GrantPolicyError::AmbiguousCapability(_))
+    ));
     Ok(())
 }
 
@@ -148,6 +188,7 @@ fn host_catalog() -> Result<GrantCatalog, GrantPolicyError> {
 /// Reject unknown, contradictory, ill-typed and ambiguous requests before returning a grant set.
 #[test]
 fn authority_policy_refuses_unchecked_scope() -> Result<(), GrantPolicyError> {
+    // ---- Invalid policy values ----
     let mut catalog = GrantCatalog::default();
     catalog.insert(declare("authorize", 11))?;
     for (policy, expected) in [
@@ -176,9 +217,32 @@ fn authority_policy_refuses_unchecked_scope() -> Result<(), GrantPolicyError> {
             Err(expected.into())
         );
     }
+    // ---- Repeated declarations and ambiguous policy spellings ----
     catalog.insert(declare("authorize", 11))?;
     assert!(catalog.resolve("app.authorize", Path::new(".")).is_ok());
     catalog.insert(declare("authorize", 12))?;
+    assert!(catalog.resolve("app.authorize", Path::new(".")).is_ok());
+
+    // A package literally named app and a source module named app share a policy spelling, never an identity.
+    let mut other = declare("authorize", 12);
+    other.identity.origin = SymbolOrigin::Package {
+        library: "app".into(),
+        module_path: vec![],
+    };
+    catalog.insert(other)?;
+    let mut hosts = GrantCatalog::default();
+    let bundled = host("fs", "read", "path", ScopeValueKind::PhysicalPath);
+    let mut foreign = bundled.clone();
+    foreign.identity.origin = SymbolOrigin::Package {
+        library: "host".into(),
+        module_path: vec!["fs".into()],
+    };
+    hosts.insert(bundled)?;
+    hosts.insert(foreign)?;
+    assert_eq!(
+        hosts.resolve("host.fs.read", Path::new(".")),
+        Err(GrantPolicyError::AmbiguousCapability("host.fs.read".into()))
+    );
     assert_eq!(
         catalog.resolve("app.authorize", Path::new(".")),
         Err(GrantPolicyError::AmbiguousCapability("app.authorize".into())),
