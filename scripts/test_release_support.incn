@@ -1191,7 +1191,11 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
             count += 1
     assert count > 0, f"{REGISTRY_CHECKSUMS} pins nothing"
     require_repacked_registry_archive(temporary.path())?
-    return assert_stage_registry_pin_transition(temporary.path().joinpath("pin-transition"))
+    assert_stage_registry_pin_transition(temporary.path().joinpath("pin-transition"))?
+    assert_stage_registry_pin_transition(temporary.path().joinpath("relink-pin-transition"), relink=true)?
+    return assert_stage_registry_pin_transition(
+        temporary.path().joinpath("target-pin-transition"), relink=true, host_only=true,
+    )
 
 
 def require_repacked_registry_archive(root: Path) -> Result[None, str]:

@@ -9,9 +9,11 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.ipc import ProcessWatch
 from pub::incan_platform.resident_processes import (
-    ENGINE_ROLE, OWNER_SCOPE, ResidentProcess, process_rows, remove_resident_scratch, resident_within, worker_home,
+    ENGINE_ROLE, OWNER_SCOPE, ResidentProcess, process_rows, remove_resident_scratch, resident_within, scoped_program,
+    worker_home,
 )
 from files import io_result, make_directory, write
+from owners import owned_launch
 
 
 pub def test_census_joins_its_residents_and_keeps_an_independent_engine() -> Result[None, str]:
@@ -20,6 +22,13 @@ pub def test_census_joins_its_residents_and_keeps_an_independent_engine() -> Res
     2. Run a small census beside an independently started engine in that home's Bakery.
     3. Check both lifetimes before retiring the test's remaining residents.
     """
+    scope = Path("/private/census with spaces")
+    engine = scoped_program("incan", scope.0) + ENGINE_ROLE + "bakery identity"
+    worker = scoped_program("driver", scope.0, "slot") + " --resident arguments"
+    assert owned_launch(engine, scope) and owned_launch(worker, scope)
+    assert not owned_launch(engine, Path("/private/another census"))
+    assert not owned_launch("incan" + ENGINE_ROLE + scope.0, scope)
+    assert not owned_launch(scoped_program("tool", scope.0) + " --build", scope)
     installed = Path(get_or("INCAN_HOME", ""))
     incan = Path(get_or("OVEN_ENGINE_BINARY", installed.joinpath("bin/incan").0))
     contracts = match Path("workspaces/contracts").is_dir():
@@ -66,7 +75,7 @@ def census_lifetimes(incan: Path, installed: Path, contracts: Path, root: Path) 
     mut census = Command.new(root.joinpath("contracts").0)
     census.args([
         incan.0, contracts.joinpath("fixtures").0, "--jobs", "2", "--timeout", "120",
-        "check/accepted/class_with_trait", "format/expressions/spacing",
+        "check/accepted/explicit_prelude_trait_import", "format/expressions/spacing",
     ])
     census.env("INCAN_HOME", home.0).env_remove("INCAN_BAKERY").env_remove(OWNER_SCOPE)
     census.env_remove("INCAN_ENGINE_TRACE").env("TMPDIR", root.0).current_dir(root.0)

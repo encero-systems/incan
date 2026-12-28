@@ -146,7 +146,7 @@ def check_support(
         context.builder = install_tree_compiler(candidate, built)?.0
         # The private home selects this tree's driver, not the installation's, as a relink's candidate home does.
         context.seed_driver_home = ""
-    supply = declare_tree_registry(candidate, context.repo)?
+    supply, _registry_index, _registry_scratch = declare_tree_registry(context, toolchain, seed)?
     mut failed: list[str] = []
     if check.standard_checks:
         failed += uncovered_registry_supply(candidate, supply)?

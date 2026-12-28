@@ -1,4 +1,4 @@
-"""Exercise a release registry handoff across a moved source archive pin."""
+"""Exercise release, relink and target-support registry handoffs across moved source archive pins."""
 
 from std.fs import Path
 from fixture_programs import fixture_program
@@ -10,7 +10,10 @@ from archive_registry_generation import (
 from check_support import make_directory, read, required_items, required_text, toml_result, write
 from native_build import NativeContext, common_environment, require_native_step, step
 from registry_checksums import PreparedRegistrySupply
-from registry_pin_transition import prepare_registry_transition, registry_pin_transition
+from registry_pin_transition import RegistryPinTransition, prepare_registry_transition, registry_pin_transition
+from relink_registry import declare_tree_registry, prepare_tree_registry, registry_sources_changed
+from relink_seed_search import record_installed_source
+from release_git import command_text
 from release_helpers import read_json
 from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
@@ -28,24 +31,35 @@ const LINKED: str = "crates-io/sha2"
 const UNCHANGED: str = "crates-io/hex"
 
 
-pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
+pub def assert_stage_registry_pin_transition(
+    root: Path, relink: bool = false, host_only: bool = false,
+) -> Result[None, str]:
     """
-    Admit an older stage, replace its affected graph and retain unchanged producers.
+    Admit an older stage through release or relink, replace its affected graph and retain unchanged producers.
 
     1. Check both profiles against their own pins and refuse a stage whose archive disagrees with that policy.
     2. Give the conductor's registry children the stage home that authenticated the driver.
     3. Carry only the unaffected bindings into the candidate and keep both stage documents byte-for-byte.
     """
-    # 1. The source archive moves at the same issuer, revision and upstream checksum.
+    # 1. Relinks also move the issued revision; the upstream package and issuer stay the same.
+    revision = match relink:
+        true => "2"
+        false => "1"
+    domain = match host_only:
+        true => "host"
+        false => "target"
     registry = root.joinpath("stage")
     candidate = root.joinpath("candidate")
     make_directory(candidate)?
-    unchanged = registry_row(UNCHANGED, "debug", "", "stage", [])?
+    unchanged = registry_row(UNCHANGED, "debug", "", "stage", [], domain=domain)?
     reused_entry = required_text(unchanged, "entry")?
-    old_debug = registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry)?
-    old_release = registry_rows("release", OLD_ARCHIVE, "stage", reused_entry)?
-    stage_rows = old_debug + old_release + [unchanged]
-    write_registry(registry, stage_rows, "release", selected_units=Some(old_release + [unchanged]))?
+    old_debug = registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry, domain=domain)?
+    old_release = registry_rows("release", OLD_ARCHIVE, "stage", reused_entry, domain=domain)?
+    mut stage_rows = old_debug + old_release + [unchanged]
+    if host_only:
+        stage_rows.append(registry_row(UNCHANGED, "release", "", "stage", [])?)
+    selected_rows = old_release + [row for row in stage_rows if required_text(row, "loaf")? == UNCHANGED]
+    write_registry(registry, stage_rows, "release", selected_units=Some(selected_rows))?
     stage_closure = registry.joinpath("closure.json")
     stage_bytes = read(stage_closure)?
     stage_selection = registry.joinpath("selected.json")
@@ -56,15 +70,18 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         "registry_lock": JsonValue.string("registry/selected.json"),
     }))?
     stage_pins = registry_policy(OLD_ARCHIVE)
-    candidate_pins = registry_policy(NEW_ARCHIVE)
+    candidate_pins = registry_policy(NEW_ARCHIVE, revision)
     supply = PreparedRegistrySupply(pins=candidate_pins, evidence=candidate_pins, offers=[])
-    match prepare_registry_transition(candidate, Some(candidate_pins), supply, TARGET):
+    match fixture_transition(candidate, candidate_pins, supply, relink, host_only):
         Ok(_) => return Err("the stage's old archive agreed with the moved pin")
         Err(reason) => assert MOVED in reason and OLD_ARCHIVE in reason and NEW_ARCHIVE in reason, reason
-    transition = prepare_registry_transition(candidate, Some(stage_pins), supply, TARGET)?
+    transition = fixture_transition(candidate, stage_pins, supply, relink, host_only)?
     stage = read_json(candidate.joinpath("registry/closure.json"))?
     assert not registry_pin_transition(stage, stage_pins)?.needed()
-    assert len(transition.entries) == 4 and len(transition.roots) == 4
+    roots = match host_only:
+        true => 2
+        false => 4
+    assert len(transition.entries) == 4 and len(transition.roots) == roots
     assert reused_entry not in transition.entries
 
     # 2. Observe the actual child environment supplied by the release's process runner.
@@ -79,9 +96,10 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         assert len(carriers) == 1
         carrier = toml_result(TomlValue.parse(carriers[0]))?
         assert toml_result(carrier.get[str]("dependencies.published_0.loaf"))? == LINKED
-        assert toml_result(carrier.get[str]("dependencies.published_1.loaf"))? == MOVED
+        if not host_only:
+            assert toml_result(carrier.get[str]("dependencies.published_1.loaf"))? == MOVED
         output = root.joinpath(profile)
-        rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry)?
+        rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry, revision, domain)?
         write_registry(output, rows, profile)?
         entries = [required_text(row, "entry")? for row in rows]
         expected_closure.extend(entries)
@@ -106,7 +124,100 @@ pub def assert_stage_registry_pin_transition(root: Path) -> Result[None, str]:
         assert not installed.joinpath(f"sha256-{entry[7:]}").exists(), entry
     assert read(stage_closure)? == stage_bytes
     assert read(stage_selection)? == stage_selection_bytes
-    return assert_registry_refresh(root, candidate, candidate_pins, reused_entry)
+    if not relink:
+        return assert_registry_refresh(root, candidate, candidate_pins, reused_entry)
+    assert_unchanged_relink(root, registry, stage_pins, stage_rows, host_only)?
+    if not host_only:
+        assert_relink_seed_policy(root, registry, stage_pins, candidate_pins)?
+    return Ok(None)
+
+
+def fixture_transition(
+    candidate: Path, pins: JsonValue, supply: PreparedRegistrySupply, relink: bool, host_only: bool,
+) -> Result[RegistryPinTransition, str]:
+    """Use each production route's admission boundary with the same fixture seed and candidate policies."""
+    if relink:
+        return prepare_tree_registry(candidate, Some(pins), supply, TARGET, host_only)
+    return prepare_registry_transition(candidate, Some(pins), supply, TARGET)
+
+
+def assert_unchanged_relink(
+    root: Path, registry: Path, pins: JsonValue, units: list[JsonValue], host_only: bool,
+) -> Result[None, str]:
+    """An unchanged pin policy schedules no publication and preserves each eligible compiled entry."""
+    candidate = root.joinpath("unchanged")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({
+        "registry_units": JsonValue.string(registry.joinpath("closure.json").0),
+    }))?
+    supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[])
+    transition = prepare_tree_registry(candidate, Some(pins), supply, TARGET, host_only)?
+    assert not transition.needed() and len(transition.roots) == 0
+    admitted = read_json(candidate.joinpath("registry/closure.json"))?
+    expected = [
+        required_text(row, "entry")? for row in units
+        if not host_only or required_text(row, "domain")? == "host"
+    ]
+    actual = [required_text(row, "entry")? for row in required_items(admitted, "units")?]
+    assert sorted(actual) == sorted(expected)
+    return Ok(None)
+
+
+def assert_relink_seed_policy(root: Path, registry: Path, old: JsonValue, moved: JsonValue) -> Result[None, str]:
+    """
+    Read the relink's seed pins from an explicit commit or its existing source record, never from its closure.
+
+    1. A pin-only edit selects private providers even when no native source changed.
+    2. Unchanged pins execute declaration without invoking a publisher.
+    3. A seed disagreeing with its own recorded policy is refused; an explicit source remains authoritative.
+    """
+    # 1. A minimal local source repository carries the same pin file the real entry reads.
+    repo = root.joinpath("source")
+    make_directory(repo.joinpath("scripts"))?
+    _ = command_text("git", ["-C", repo.0, "init", "--quiet", "--template=", "--object-format=sha1"])?
+    write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"projects/*\"]\n")?
+    pin_file = repo.joinpath("scripts/registry-checksums.json")
+    write_json(pin_file, old)?
+    _ = command_text("git", ["-C", repo.0, "add", "."])?
+    commit = [
+        "-C", repo.0, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
+        "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "-m", "seed pins",
+    ]
+    _ = command_text("git", commit)?
+    source = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    seed = root.joinpath("seed-toolchain")
+    make_directory(seed)?
+    manifest = JsonValue.object({"registry_units": JsonValue.string(registry.joinpath("closure.json").0)})
+    write_json(seed.joinpath("toolchain.json"), manifest)?
+    record_installed_source(seed, source)?
+    write_json(pin_file, moved)?
+    assert registry_sources_changed(repo, seed, manifest, "")?
+    assert registry_sources_changed(repo, seed, manifest, source)?
+
+    # 2. An unreachable builder proves an unchanged declaration starts no publication.
+    write_json(pin_file, old)?
+    assert not registry_sources_changed(repo, seed, manifest, "")?
+    context = NativeContext(
+        repo=repo, lane=root, home=root.joinpath("unchanged-home"), builder="must-not-run-a-publisher",
+        stdlib="", evidence=root, timings=root.joinpath("unused-timings.tsv"), jobs=1, memory=0, timeout_seconds=10,
+    )
+    candidate = context.toolchain_directory()
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), manifest)?
+    _ = declare_tree_registry(context, seed)?
+
+    # 3. Recording a policy that disagrees with the seed's closure cannot turn a corrupt seed into a transition.
+    write_json(pin_file, moved)?
+    _ = command_text("git", ["-C", repo.0, "add", "."])?
+    _ = command_text("git", commit)?
+    newer = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    record_installed_source(seed, newer)?
+    match registry_sources_changed(repo, seed, manifest, ""):
+        Ok(_) => return Err("a seed that disagrees with its own pins was admitted")
+        Err(reason) => assert "records revision 1" in reason and "pins 2" in reason, reason
+    assert registry_sources_changed(repo, seed, manifest, source)?
+    return Ok(None)
 
 
 def assert_registry_refresh(
@@ -150,24 +261,31 @@ def assert_registry_driver_home(root: Path, stage: Path, candidate: Path) -> Res
     return Ok(None)
 
 
-def registry_rows(profile: str, archive: str, source: str, reused: str) -> Result[list[JsonValue], str]:
+def registry_rows(
+    profile: str, archive: str, source: str, reused: str, revision: str = "1", domain: str = "target",
+) -> Result[list[JsonValue], str]:
     """Keep the parent archive unchanged while changing the exact compiled entry it links."""
-    child = registry_row(MOVED, profile, archive, source, [])?
-    parent = registry_row(LINKED, profile, OTHER_ARCHIVE, source, [required_text(child, "entry")?, reused])?
+    child = registry_row(MOVED, profile, archive, source, [], revision, domain)?
+    parent = registry_row(
+        LINKED, profile, OTHER_ARCHIVE, source, [required_text(child, "entry")?, reused], domain=domain,
+    )?
     return Ok([child, parent])
 
 
-def registry_row(loaf: str, profile: str, archive: str, source: str, dependencies: list[str]) -> Result[JsonValue, str]:
+def registry_row(
+    loaf: str, profile: str, archive: str, source: str, dependencies: list[str],
+    revision: str = "1", domain: str = "target",
+) -> Result[JsonValue, str]:
     """Build the portable registry row and derive a distinct fixture identity for its native generation."""
     label = loaf.split("/")[-1]
     entry = fixture_entry(label, profile, source)
     artifact = f"entries/sha256-{entry[7:]}/artifacts/lib{label}.rlib"
-    issuer, checksum, revision = match archive == "":
+    issuer, checksum, issued_revision = match archive == "":
         true => ("", str(UPSTREAM), "")
-        false => (str(ISSUER), archive, "1")
+        false => (str(ISSUER), archive, revision)
     mut fields = {key: JsonValue.string(value) for key, value in [
         ("loaf", loaf), ("version", VERSION), ("entry", entry), ("profile", profile), ("registry", issuer),
-        ("revision", revision), ("checksum", checksum), ("artifact", artifact), ("domain", "target"),
+        ("revision", issued_revision), ("checksum", checksum), ("artifact", artifact), ("domain", domain),
         ("target", TARGET), ("name", label), ("crate_hash", entry[7:]),
     ]}
     fields["features"] = JsonValue.array([])
@@ -185,14 +303,18 @@ def fixture_entry(label: str, profile: str, source: str) -> str:
     return "sha256:" + "".join(["0" for _ in range(61)]) + digits[label] + profiles[profile] + generations[source]
 
 
-def registry_policy(archive: str) -> JsonValue:
+def registry_policy(archive: str, moved_revision: str = "1") -> JsonValue:
     """Pin upstream packages and issued archives independently."""
     version = str(VERSION)
     versions = JsonValue.object({version: JsonValue.string(UPSTREAM)})
     mut archives: Dict[str, JsonValue] = {}
     for loaf, checksum in [(str(MOVED), archive), (str(LINKED), str(OTHER_ARCHIVE))]:
+        revision = match loaf == MOVED:
+            true => moved_revision
+            false => "1"
         archives[loaf] = JsonValue.object({version: JsonValue.object({
-            "registry": JsonValue.string(ISSUER), "revision": JsonValue.string("1"),
+            "registry": JsonValue.string(ISSUER),
+            "revision": JsonValue.string(revision),
             "checksum": JsonValue.string(checksum),
         })})
     return JsonValue.object({
@@ -216,7 +338,10 @@ def write_registry(
             "path": JsonValue.string(location), "payload_digest": JsonValue.string(digest(artifact)?),
         })
     selected = [
-        JsonValue.object({"entry": JsonValue.string(required_text(unit, "entry")?), "domain": JsonValue.string("target")})
+        JsonValue.object({
+            "entry": JsonValue.string(required_text(unit, "entry")?),
+            "domain": JsonValue.string(required_text(unit, "domain")?),
+        })
         for unit in selected_units.unwrap_or(units)
     ]
     schema = JsonValue.string(SCHEMA)

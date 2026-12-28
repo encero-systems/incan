@@ -1,0 +1,58 @@
+"""Describe the future home's bootstrap sources and check them with a newly built driver, installing nothing."""
+
+from host_programs import program_name
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from bootstrap_io import io_result, write, write_stderr
+from options import RelinkLocation
+from projection import prepare_bootstrap
+
+
+pub const BOOTSTRAP_CHECK_OPTION: str = "--home-bootstrap-check"
+
+
+pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> Result[i32, str]:
+    """
+    1. Project exactly the current bootstrap program and its current source providers in disposable scratch.
+    2. Describe it with the existing private provider home's Oven, without building an executable.
+    3. Check that description with the newly built driver, preserving its diagnostic and exit status.
+
+    Args:
+        location: The source checkout and the original seed home that compiled this launcher.
+        arguments: The new driver, its provider home, the describing Oven, the pinned Rust sysroot, the provider
+            toolchain directory, and parent-owned scratch. The explicit toolchain anchor also covers a version step's
+            private home, where both the seed's version and the candidate's can name the same toolchain.
+    """
+    if len(arguments) != 6:
+        return Err("bootstrap check expects DRIVER PROVIDER_HOME OVEN SYSROOT TOOLCHAIN SCRATCH")
+    driver = Path(arguments[0])
+    home = Path(arguments[1])
+    oven = Path(arguments[2]).parent().joinpath(program_name("oven"))
+    # 1. These are the sources a successful relink installs, without selecting the old seed's source commit.
+    # The parent owns this outer directory even when the helper is stopped by its phase timeout.
+    temporary = io_result(TemporaryDirectory.try_new_with(".bootstrap-check-", "", Some(Path(arguments[5]))))?
+    checking = RelinkLocation(
+        repo=location.repo, home=home, lane=temporary.path(), builder=oven, helper_home=home,
+    )
+    project = prepare_bootstrap(checking, location.repo.joinpath("loaves/platform"), "", check_only=true)?
+    # 2. The private home already holds this tree's native providers; description creates no bootstrap artifact.
+    mut describe = Command.new(oven.0)
+    describe.current_dir(location.repo.0).env("INCAN_HOME", home.0)
+    describe.env("INCAN_STDLIB", location.repo.joinpath("loaves/stdlib").0)
+    describe.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_HOME", home.0)
+    describe.args(["describe-unit", project.joinpath("src/main.incn").0, "--profile", "release"])
+    output = describe.output().map_err((error) => f"cannot describe the relink bootstrap: {error}")?
+    write_stderr(RustString.from_utf8_lossy(output.stderr).into_owned())
+    if not output.status.success():
+        return Ok(output.status.code().unwrap_or(1))
+    unit = checking.lane.joinpath("unit.comic")
+    write(unit, RustString.from_utf8_lossy(output.stdout).into_owned())?
+    # 3. Selecting the entry uses the build's semantic boundary, without preparing an executable or publishing it.
+    mut check = Command.new(driver.0)
+    check.current_dir(location.repo.0).env("INCAN_HOME", home.0)
+    check.args(["--check", unit.0, arguments[3], "--entry-module", project.joinpath("src/main.incn").0,
+                "--toolchain-root", arguments[4], "--bakery-root", home.joinpath("bakery").0])
+    status = check.status().map_err((error) => f"cannot check the relink bootstrap: {error}")?
+    return Ok(status.code().unwrap_or(1))

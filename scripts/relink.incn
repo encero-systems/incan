@@ -7,7 +7,7 @@ The stock entry builds this implementation together with its seed native support
 
 from host_programs import program_name
 from rust::std::fs import read_link
-from rust::std::process import Command, id
+from rust::std::process import Command
 from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.encoding.hex import hexlify
@@ -42,12 +42,13 @@ from release_registry_supply import clear_relink_registry_scratch, publish_regis
 from release_residents import ReleaseResidents
 from rust_std_dispatch import build_rust_std_dispatch
 from release_support import DEFAULT_STEP_TIMEOUT_SECONDS, TOOLCHAIN_DIRECTORY, TOOLCHAIN_VERSION, digest, installed_toolchain
-from relink_registry import declare_tree_registry
+from relink_registry import declare_tree_registry, registry_publication_context, registry_sources_changed
 from relink_home import (
     RelinkTools, build_relink_tools, candidate_tools, commit_candidate, install_release_archive, pack_release_home,
     place_tool, require_one_generation, stopped_before_commit,
 )
 from relink_install_mode import DriverInstall, driver_install, installs
+from relink_bootstrap_check import check_bootstrap
 from relink_seed import native_sources_changed, select_seed_source
 from relink_seed_search import clean_commit, record_installed_source
 from relink_seed_standard import (
@@ -56,7 +57,7 @@ from relink_seed_standard import (
 from relink_source import (
     OvenSourceDecision, ask_oven_sources, oven_source_decision, record_oven_source, require_oven_sources,
 )
-from relink_timing import record_step, relink_timing_lines, relink_timings
+from relink_timing import record_step, relink_timings, report_relink_timing
 from release_paths import place_in, placed_path
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
@@ -242,6 +243,8 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
     if relink.install and installs()?:
         answer = ask_oven_sources(context, relink.toolchain_home.joinpath(program_name("bin/incan")))?
         source = Some(oven_source_decision(manifest, answer))
+    if not rebuild_native and (relink.install or bootstrap is not None) and not relink.use_candidate_home:
+        rebuild_native = registry_sources_changed(relink.repo, toolchain, manifest, seed)?
     mut helper: Option[Path] = None
     # A tree that changes the installed native sources builds its driver against private providers on either form.
     if relink.standard or rebuild_native:
@@ -355,7 +358,7 @@ def publish_relink_providers(
     seed_candidate_toolchain(seed, toolchain, private=true)?
     bind_seed_version(toolchain, seed_version)?
     # The relinked driver builds in this home and resolves the registry crates this tree declares.
-    _ = declare_tree_registry(toolchain, context.repo)?
+    _supply, _registry_index, _registry_scratch = declare_tree_registry(context, seed, seed_source)?
     withdraw_seed_providers(context.home)?
     readmit_build_home(context, support, "relink-bootstrap-readmit")?
     publish_support(context, support)?
@@ -381,8 +384,8 @@ def compile_relink(
     support: bool,
 ) -> Result[CompiledRelink, str]:
     """
-    Build the driver, then any needed Oven and, beside it, the candidate's support reader (`support`) while their
-    selected providers are still available.
+    Build the driver and, for installing and Oven forms, check the bootstrap with it before building any needed Oven
+    and candidate support reader (`support`), while their selected providers are still available.
     """
     mut compiler_home = relink.compiler_home()
     if tools.home.0 != relink.toolchain_home.0:
@@ -395,6 +398,10 @@ def compile_relink(
     built = build_driver(selected, tools.builder, sysroot, compiler_home, relink.log, tools.private_home)?
     mut compiled = CompiledRelink(built=built, prepared=prepared, compiled=started.elapsed().as_secs_f64())
     println(f"{relink.profile} driver built: {compiled.built.executable.0}")
+    if installs()? or driver_install()? == DriverInstall.Oven:
+        mut checking = tools.clone()
+        checking.home = built.compiler_home
+        check_bootstrap(relink.repo, relink.toolchain_home, checking, built.executable, sysroot)?
     if driver_install()? == DriverInstall.Oven:
         compiled.tools = build_relink_tools(tools, true)?
         if let Some(oven) = compiled.tools.conductor:
@@ -493,9 +500,11 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
     archive (steps 3 to 5 of `run`); return the archive.
     """
     toolchain = building.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
-    target = host_target()?
-    supply = declare_tree_registry(toolchain, building.repo)?
-    timings = standard_context(building)?.timings
+    mut context = standard_context(building)?
+    context.seed_driver_home = seed_home
+    seed = installed_toolchain(Path(seed_home))?
+    supply, registry_index, registry_scratch = declare_tree_registry(context, seed, building.seed_source)?
+    context.seed_driver_home = ""
     driver = install_driver(
         toolchain,
         relinked.built.executable,
@@ -503,25 +512,25 @@ def build_candidate(building: Relink, relinked: InstalledRelink, seed_home: str)
         relinked.sysroot,
         DriverRustRecords(),
         relinked.schema,
-        timings,
+        context.timings,
     )?
     println(f"{building.profile} driver installed in the candidate: {driver.0}")
     # With a helper, `rebuild_standard` re-admits the candidate with the installed driver right after it withdraws the
     # seed's standard providers, before anything reads the admission. An admission here would verify those providers.
     if building.readmit and relinked.helper is None:
-        building.readmit_home(timings, "relink-driver-readmission")?
+        building.readmit_home(context.timings, "relink-driver-readmission")?
     if let Some(helper) = relinked.helper:
         # 4. The support crates and the standard Loaves, with the relinked compiler.
-        rebuild_standard(standard_context(building)?, helper)?
+        rebuild_standard(context, helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
         if building.readmit:
-            building.readmit_home(timings, "relink-standard-readmission")?
+            building.readmit_home(context.timings, "relink-standard-readmission")?
         # The candidate's Oven is of this tree's generation, so its readmission writes the page the candidate reads.
-        if publish_registry_supply(standard_context(building)?, target, supply)?:
-            building.readmit_home(timings, "registry-supply-readmit")?
+        publication = registry_publication_context(context, registry_scratch)
+        if publish_registry_supply(publication, host_target()?, supply, registry_index)?:
+            building.readmit_home(context.timings, "registry-supply-readmit")?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
-    context = standard_context(building)?
     identity = match relinked.source_identity:
         Some(found) => found
         None => require_oven_sources(context, Path(building.builder))?
@@ -1264,34 +1273,3 @@ pub def readmit(
         return record_step(timings, step, started)
     detail = RustString.from_utf8_lossy(output.stderr).into_owned()
     return Err(f"cannot re-admit {home.0} after the relink: {detail}")
-
-
-def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]]) -> None:
-    """
-    Print the relink's phase timings, and record them as `relink` records in the tracing channel
-    (`INCAN_ENGINE_TRACE`). A record that cannot be written is dropped.
-    """
-    lines = relink_timing_lines(timings)
-    mut directory = trace_directory.clone()
-    if directory == "":
-        directory = get_or("INCAN_ENGINE_TRACE", "")
-    if directory != "":
-        match Path(directory).joinpath(f"engine-relink-{id()}.jsonl").open("a"):
-            Err(_) => pass
-            Ok(opened) =>
-                mut sink = opened.clone()
-                for line in lines:
-                    record = JsonValue.object(
-                        {"schema": JsonValue.string("incan.engine.trace/1"), "kind": JsonValue.string("line"), "producer": JsonValue.string(
-                            "relink",
-                        ), "operation": JsonValue.string("relink"), "key": JsonValue.string(
-                            line,
-                        ), "process": JsonValue.int(int(id()))},
-                    )
-                    match record.to_json():
-                        Ok(text) => _ = sink.write(text + "\n")
-                        Err(_) => pass
-    if get_or("INCAN_RELINK_TRACE", "0") == "1":
-        println("relink: `INCAN_RELINK_TRACE` is no longer needed; every relink prints its phase timings")
-    for line in lines:
-        println(line)

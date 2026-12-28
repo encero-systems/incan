@@ -1,6 +1,9 @@
 """A relink's phase timings and the durations of the install steps that run no native child."""
 
+from rust::std::process import id
 from rust::std::time import Instant
+from std.environ import get_or
+from std.json import JsonValue
 from std.fs import Path
 from release_support import append_timing
 
@@ -30,3 +33,34 @@ pub def relink_timings(prepared: float, compiled: float, ended: float, installed
         timings.append(("install", ended - compiled))
     timings.append(("total", ended))
     return timings
+
+
+pub def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]]) -> None:
+    """
+    Print the relink's phase timings, and record them as `relink` records in the tracing channel
+    (`INCAN_ENGINE_TRACE`). A record that cannot be written is dropped.
+    """
+    lines = relink_timing_lines(timings)
+    mut directory = trace_directory.clone()
+    if directory == "":
+        directory = get_or("INCAN_ENGINE_TRACE", "")
+    if directory != "":
+        match Path(directory).joinpath(f"engine-relink-{id()}.jsonl").open("a"):
+            Err(_) => pass
+            Ok(opened) =>
+                mut sink = opened.clone()
+                for line in lines:
+                    record = JsonValue.object(
+                        {"schema": JsonValue.string("incan.engine.trace/1"), "kind": JsonValue.string("line"), "producer": JsonValue.string(
+                            "relink",
+                        ), "operation": JsonValue.string("relink"), "key": JsonValue.string(
+                            line,
+                        ), "process": JsonValue.int(int(id()))},
+                    )
+                    match record.to_json():
+                        Ok(text) => _ = sink.write(text + "\n")
+                        Err(_) => pass
+    if get_or("INCAN_RELINK_TRACE", "0") == "1":
+        println("relink: `INCAN_RELINK_TRACE` is no longer needed; every relink prints its phase timings")
+    for line in lines:
+        println(line)

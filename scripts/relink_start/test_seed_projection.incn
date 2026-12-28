@@ -3,6 +3,7 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
+from bootstrap_check import check_home_bootstrap
 from options import RelinkLocation
 from projection import platform_copy, prepare_bootstrap, prepare_seed_scripts
 from release_git import command_text
@@ -19,6 +20,7 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     for path in [
         "scripts/main.incn", "scripts/removed.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
         "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/oven/src/rust_release_pin.incn",
+        "workspaces/contracts/loaf.toml", "workspaces/contracts/src/main.incn",
     ]:
         fixture_file(repo.joinpath(path), path)?
     for selected in [platform, newer]:
@@ -36,11 +38,15 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
         projected = project.joinpath("scripts").joinpath(name)
         assert not projected.is_symlink(), f"the seed projection holds scripts/{name} as a link"
         assert read(projected)? == contents
-    assert not project.joinpath("workspaces").exists(), "the seed projection carried an Oven source"
+    assert not project.joinpath("workspaces/oven").exists(), "the seed projection carried an Oven source"
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "workspaces/contracts/src/main.incn"
     # The projected source Loaves form one workspace, so the seed builds each from its sources, not a copy it admitted
     # for an earlier projection.
     workspace = read(project.joinpath("loaf.toml"))?
-    for member in ["scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract"]:
+    for member in [
+        "scripts", "loaves/kernel/incan_loaf_names", "loaves/toolchain/incan_registry_contract",
+        "workspaces/contracts",
+    ]:
         assert f"    \"{member}\",\n" in workspace, workspace
     witness = project.joinpath("projection.comic")
     original = read(witness).unwrap_or("")
@@ -48,10 +54,19 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     target = project.joinpath("scripts/target/reused-unit")
     fixture_file(marker, "existing projection")?
     fixture_file(target, "reusable unit")?
+    runner_target = project.joinpath("workspaces/contracts/target/reused-runner")
+    fixture_file(runner_target, "reusable runner")?
     prepare_seed_scripts(repo, project, platform)?
     assert marker.is_file(), "identical input replaced the projected sources"
     assert read(marker)? == "existing projection"
     assert read(witness)? == original
+
+    # A runner-only edit is itself an input change, independently of any release-script change.
+    fixture_file(repo.joinpath("workspaces/contracts/src/main.incn"), "edited runner")?
+    prepare_seed_scripts(repo, project, platform)?
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "edited runner"
+    assert read(witness)? != original
+    assert read(target)? == "reusable unit" and read(runner_target)? == "reusable runner"
 
     fixture_file(repo.joinpath("scripts/main.incn"), "edited")?
     fixture_file(repo.joinpath("scripts/rust_release_pin.incn"), "edited pin")?
@@ -59,6 +74,8 @@ def test_seed_projection_reuses_the_locator_and_admits_changed_inputs() -> Resul
     io_result(repo.joinpath("scripts/removed.incn").unlink())?
     prepare_seed_scripts(repo, project, platform)?
     assert read(project.joinpath("scripts/main.incn"))? == "edited"
+    assert read(project.joinpath("workspaces/contracts/src/main.incn"))? == "edited runner"
+    assert read(runner_target)? == "reusable runner"
     assert read(project.joinpath("scripts/rust_release_pin.incn"))? == "edited pin"
     assert read(project.joinpath("scripts/new.incn"))? == "added"
     assert not project.joinpath("scripts/removed.incn").exists()
@@ -93,7 +110,7 @@ def test_seed_projection_links_a_loaf_the_installation_holds() -> Result[None, s
     platform = generation.joinpath("platform")
     for path in [
         "scripts/main.incn", "loaves/kernel/incan_loaf_names/loaf.toml",
-        "loaves/toolchain/incan_registry_contract/loaf.toml",
+        "loaves/toolchain/incan_registry_contract/loaf.toml", "workspaces/contracts/loaf.toml",
     ]:
         fixture_file(repo.joinpath(path), path)?
     fixture_file(platform.joinpath("loaf.toml"), "# installed Platform\n")?
@@ -180,6 +197,43 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     assert read(projected.joinpath("binding/src/lib.rs"))? == "live binding\n"
     assert read(projected.joinpath("new-binding/loaf.toml"))? == "# new binding\n"
     assert read(projected.joinpath("stdlib/primitives/loaf.toml"))? == "# installed primitives\n"
+    bootstrap_check_outcomes(location)?
+    return Ok(None)
+
+
+def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
+    """The check uses current sources, the private home's descriptor and the new driver, then removes all scratch."""
+    home = location.lane.joinpath("provider-home")
+    oven = home.joinpath("toolchains/.generation-check/bin/incan")
+    fixture_file(oven, "#!/bin/sh\n[ \"$1\" = describe-unit ] || exit 2\n"
+        + 'root=${2%/workspaces/oven/src/main.incn}\n'
+        + '[ "$(cat "$root/loaves/platform/loaf.toml")" = "# current Platform" ] || exit 2\n'
+        + '[ "$(cd "$root/loaves/platform" && pwd -P)" = "$(cd "$INCAN_STDLIB/../platform" && pwd -P)" ] || exit 2\n'
+        + '[ "$(cat "$INCAN_STDLIB/primitives/loaf.toml")" = "# checkout primitives" ] || exit 2\n'
+        + "printf 'described unit\\n'\n")?
+    _ = command_text("chmod", ["755", oven.0])?
+    io_result(oven.parent().joinpath("oven").symlink_to(Path("incan")))?
+    make_directory(home.joinpath("bin"))?
+    io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-check/bin/incan")))?
+    driver = location.lane.joinpath("new-driver")
+    observed = location.lane.joinpath("driver-arguments")
+    # The current Platform, rather than the old installation's copy, is projected on this route.
+    fixture_file(location.repo.joinpath("loaves/platform/loaf.toml"), "# current Platform\n")?
+    for code in [0, 1]:
+        fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --check ] || exit 2\n"
+            + f"printf '%s\\n' \"$@\" > '{observed.0}'\n"
+            + f"[ \"$(cat \"$2\")\" = 'described unit' ] || exit 2\nexit {code}\n")?
+        _ = command_text("chmod", ["755", driver.0])?
+        request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+        assert check_home_bootstrap(location, request)? == code
+        arguments = read(observed)?.strip().split("\n")
+        assert arguments[0] == "--check" and arguments[2] == "pinned-sysroot", str(arguments)
+        assert arguments[3] == "--entry-module", str(arguments)
+        assert arguments[4].endswith("/workspaces/oven/src/main.incn"), str(arguments)
+        assert arguments[5:] == ["--toolchain-root", oven.parent().parent().0,
+                                 "--bakery-root", home.joinpath("bakery").0], str(arguments)
+        assert not Path(arguments[1]).exists(), "the check retained its unit description"
+        assert not Path(arguments[1]).parent().exists(), "the check retained its projection"
     return Ok(None)
 
 

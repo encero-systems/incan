@@ -1,0 +1,142 @@
+"""Checked copy of `scripts/relink_start/support_closure.incn` for the release program.
+
+`scripts/check_launcher_copies.incn` keeps the imports and implementation equal to the original.
+"""
+
+from bootstrap_io import toml_result
+from rust::std::fs import read_to_string
+from rust::std::path import Path as RustPath
+from std.fs import Path
+from std.toml import TomlErrorKind, TomlKind, TomlValue
+from release_git import command_text
+
+
+const OVEN: str = "workspaces/oven"
+pub const PLATFORM: str = "loaves/platform"
+# The scope of the toolchain's standard Loaves, which only the installed standard library holds.
+pub const STANDARD_SCOPE: str = "std/"
+# Where a checkout holds the toolchain's Loaves; an installed generation holds them below its own directory.
+const CHECKOUT_LOAVES: str = "loaves/"
+
+
+pub model SupportClosure:
+    """
+    Local source paths with the live manifest bytes used to select them, and the Loaves the closure reaches by path
+    that the installed generation holds, each with the installed directory that holds it.
+    """
+
+    pub paths: list[str]
+    pub live_manifests: dict[str, str]
+    pub installed: list[(str, Path)] = []
+
+
+pub def support_paths(repo: Path, seed: str, generation: Path) -> Result[SupportClosure, str]:
+    """
+    Read each reachable manifest once and return the paths to archive from that source tree. The Platform is the
+    installation's, so its edges are not followed here: its copy carries them (`projection.platform_copy`).
+
+    A Loaf the installed `generation` holds is the installation's too: the installed standard library reaches the
+    installed copies of its own path dependencies, and the bootstrap builds from the sources the installed generation
+    was built from, so an archived second copy would name the same Loaf twice. It is not archived and its edges are not
+    followed. A standard Loaf the installation does not hold is refused: Oven reserves the `std` scope to the installed
+    standard library.
+    """
+    oven = str(OVEN)
+    mut seen: set[str] = {oven}
+    mut pending: list[str] = [oven]
+    mut paths: list[str] = ["loaf.toml", OVEN + "/loaf.toml", OVEN + "/src"]
+    mut manifests: dict[str, str] = {}
+    mut installed: list[(str, Path)] = []
+    while len(pending) > 0:
+        project = pending.pop()
+        if project == PLATFORM:
+            # The installed Platform's own path dependencies come from the installation, with its copy.
+            continue
+        if project != OVEN:
+            paths.append(project)
+        manifest = project + "/loaf.toml"
+        source = support_manifest(repo, seed, manifest)?
+        if seed == "":
+            manifests[manifest] = source
+        for edge in local_edges(source).map_err((error) => f"{manifest}: {error}")?:
+            child = local_project(project, edge.path)?
+            if child in seen:
+                continue
+            seen.add(child)
+            if child == PLATFORM:
+                continue
+            if let Some(holder) = installed_place(generation, child):
+                installed.append((child, holder))
+            elif edge.loaf.startswith(STANDARD_SCOPE):
+                return Err(
+                    f"{manifest}: the installed toolchain does not hold the standard Loaf `{edge.name}` at {child}"
+                )
+            else:
+                pending.append(child)
+    return Ok(SupportClosure(paths=sorted(paths), live_manifests=manifests, installed=installed))
+
+
+pub def installed_place(generation: Path, place: str) -> Option[Path]:
+    """The installed generation's directory of the checkout's Loaf at `place`, when the generation holds it."""
+    if not place.startswith(CHECKOUT_LOAVES):
+        return None
+    holder = generation.joinpath(place[len(CHECKOUT_LOAVES):])
+    if holder.joinpath("loaf.toml").is_file():
+        return Some(holder)
+    return None
+
+
+def support_manifest(repo: Path, seed: str, name: str) -> Result[str, str]:
+    """Read the binding manifest from the exact selected source placement."""
+    if seed == "":
+        return read_manifest(repo.joinpath(name))
+    return command_text("git", ["-C", repo.0, "show", f"{seed}:{name}"])
+
+
+pub def read_manifest(path: Path) -> Result[str, str]:
+    """Keep the original UTF-8 bytes for the source selection and the later projection."""
+    return read_to_string(path.0).map((text) => str(text)).map_err((error) => f"{path.0}: {error}")
+
+
+pub model LocalEdge:
+    """One path dependency a manifest declares: its name, its relative path and the Loaf identity it names, if any."""
+
+    pub name: str
+    pub path: str
+    pub loaf: str
+
+
+pub def local_edges(source: str) -> Result[list[LocalEdge], str]:
+    """Read each path dependency a manifest declares, by name, in the order of its dependency table."""
+    manifest = toml_result(TomlValue.parse(source))?
+    dependencies = match manifest.get_value("dependencies"):
+        Ok(table) => toml_result(table.as_table())?
+        Err(error) =>
+            if error.kind == TomlErrorKind.Missing:
+                return Ok([])
+            return Err(error.message())
+    mut edges: list[LocalEdge] = []
+    for name in dependencies.keys():
+        offer = dependencies[name]
+        if offer.kind() == TomlKind.Table:
+            if let Some(path) = toml_result(offer.get_optional[str]("path"))?:
+                loaf = toml_result(offer.get_optional[str]("loaf"))?.unwrap_or("")
+                edges.append(LocalEdge(name=name, path=path, loaf=loaf))
+    return Ok(edges)
+
+
+pub def local_project(project: str, dependency: str) -> Result[str, str]:
+    """Resolve a declared local edge within the archived Git tree without consulting the working filesystem."""
+    if dependency == "" or RustPath.new(dependency).has_root() or RustPath.new(dependency).is_absolute():
+        return Err(f"{project}: invalid local dependency {dependency}")
+    mut parts = project.split("/")
+    for component in dependency.split("/"):
+        if component == "..":
+            if len(parts) == 0:
+                return Err(f"{project}: local dependency {dependency} leaves the selected tree")
+            _ = parts.pop()
+        elif component != "." and component != "":
+            parts.append(component)
+    if len(parts) == 0:
+        return Err(f"{project}: local dependency {dependency} names the workspace root")
+    return Ok("/".join(parts))

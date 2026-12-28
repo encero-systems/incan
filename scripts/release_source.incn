@@ -18,6 +18,7 @@ from native_build import (
 )
 from oven_test_program import host_memory, shared_memory
 from release_archive_writer import require_archive_writer, verify_source_defaults
+from seed_scripts import prepare_seed_program
 from release_support import append_timing, digest, seed_toolchain_directory
 from registry_checksums import PreparedRegistrySupply, read_registry_supply, seed_registry_pins
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition
@@ -396,7 +397,10 @@ def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
     unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
     make_directory(unpacked)?
     program = bundle_programs().archive_unpack
-    arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
+    source, held = prepare_seed_program(
+        run.paths.source, run.seed_home, download.joinpath("seed-source"), program.source_path(),
+    )?
+    arguments = program.build_arguments("run", source.parent().parent())
     require_release_step(
         run,
         release_step(
@@ -408,6 +412,7 @@ def fetch_c_toolchain(run: ReleaseRun, pins: JsonValue) -> Result[Path, str]:
             seed_build_environment(run)?,
         ),
     )?
+    _ = held
     roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
     if len(roots) != 1 or not roots[0].joinpath(program_name("bin/clang")).is_file():
         return Err("pinned Clang archive has an unexpected root")
