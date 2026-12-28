@@ -76,7 +76,7 @@ def installed_home(scratch: Path) -> Result[AdmittedHome, str]:
     write(toolchain.joinpath("native/runtime-1/libruntime.rlib"), "rlib")?
     make_directory(root.joinpath("store").joinpath("sha256"))?
     write(root.joinpath("store").joinpath("sha256").joinpath("object"), "object")?
-    standard = scratch.joinpath("stdlib")
+    standard = toolchain.joinpath("stdlib")
     make_directory(standard.joinpath("core").joinpath("src"))?
     write(standard.joinpath("core").joinpath("src").joinpath("fs.incn"), "pub def f() -> None:\n    pass\n")?
     return Ok(
@@ -247,6 +247,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
         toolchain.joinpath("native/runtime-1/libruntime.rlib"),
         Path(admitted.home).joinpath("store/sha256/object"),
         Path(admitted.standard_library).joinpath("core/src/absent.incn"),
+        toolchain.joinpath("platform/src/store.incn"),
     ]
     witnesses = [LookupWitness(path=path.0, resolved=true) for path in frozen]
     mut result = capture(run_request(app.joinpath("src/main.incn"), witnesses), None, admitted)?
@@ -256,6 +257,7 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     assert result.counters.frozen.hashes == 0 and result.counters.frozen.listings == 0
     for path in frozen:
         assert not touched(epoch, path)
+    verify_selected_standard_capture(scratch.path(), admitted, app)?
     # The admitted page identity names them; its frozen pin is never an editable capture input.
     assert epoch.input(admitted.pin) is None
     assert f"installation:{admitted.admission}" in epoch.admitted
@@ -336,6 +338,52 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     assert json_result(proof.require("artifact_refusals"))?.equals(expected_refusals)
     assert required_int(proof, "frozen_stats")? == 1
     return verify_legacy_proof_expiry()
+
+
+def verify_selected_standard_capture(scratch: Path, admitted: AdmittedHome, app: Path) -> Result[None, str]:
+    """
+    Keep the installed observation unchanged under an override, but observe an external standard checkout by reach.
+
+    A symlinked spelling resolves before classification. A body edit changes the importing request, leaves an
+    independent request reusable, and reads only the edited file. Unreached siblings are never captured.
+    """
+    standard = scratch.joinpath("checkout/stdlib")
+    selected_app = project(standard.joinpath("core/tests/consumer"))?
+    alias = scratch.joinpath("selected-standard")
+    folder_name(standard.0, alias.0)?
+    mut selected = admitted.clone()
+    selected.standard_library = io_result(alias.resolve())?.0
+    assert selected.frozen_roots() == admitted.frozen_roots(), "source selection changed installation ownership"
+    request = run_request(app.joinpath("src/main.incn"), [])
+    baseline = capture(request, None, admitted)?
+    override = capture(request, None, selected)?
+    assert epoch_of(override)? == epoch_of(baseline)?, "an override changed an installed-only observation"
+    for kind in [InputClass.Frozen, InputClass.InReach, InputClass.OutOfReach]:
+        before = baseline.counters.of(kind)
+        after = override.counters.of(kind)
+        assert (after.inputs, after.stats, after.reads, after.hashes, after.listings) == (
+            before.inputs, before.stats, before.reads, before.hashes, before.listings,
+        ), "an override added work outside its reach"
+    assert override.counters.retries == baseline.counters.retries
+
+    helper = selected_app.joinpath("src/helper.incn")
+    reached = run_request(selected_app.joinpath("src/main.incn"), [LookupWitness(path=helper.0, resolved=true)])
+    cold = epoch_of(capture(reached, None, selected)?)?
+    assert touched(cold, helper) and touched(cold, selected_app.joinpath("loaf.toml"))
+    assert not touched(cold, selected_app.joinpath("tests/fixture.incn"))
+    unchanged = capture(reached, Some(cold), selected)?
+    assert unchanged.outcome == CaptureOutcome.Unchanged
+    assert unchanged.counters.in_reach.reads == 0 and unchanged.counters.in_reach.hashes == 0
+    wait_past_tick(helper)?
+    write(helper, "pub def greet() -> None:\n    println(\"changed standard source\")\n")?
+    edited = capture(reached, Some(cold), selected)?
+    assert edited.outcome == CaptureOutcome.Changed
+    assert edited.counters.in_reach.reads == 1 and edited.counters.in_reach.hashes == 1
+    assert digest_of(epoch_of(edited)?, helper) != digest_of(cold, helper)
+    independent = capture(request, Some(epoch_of(baseline)?), selected)?
+    assert independent.outcome == CaptureOutcome.Unchanged
+    assert independent.counters.in_reach.reads == 0 and independent.counters.in_reach.hashes == 0
+    return Ok(None)
 
 
 def verify_legacy_proof_expiry() -> Result[None, str]:
