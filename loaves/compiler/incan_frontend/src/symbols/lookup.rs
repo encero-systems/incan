@@ -58,7 +58,7 @@ impl SymbolTable {
                 let (origin, declaration_name) = rust_item_origin_and_name(info, &symbol.name);
                 (origin, declaration_name, HirSourceSpan::new(0, 0))
             }
-            _ => (self.declaration_origin(), symbol.name.clone(), symbol.span),
+            _ => (self.declaration_origin_for(&kind), symbol.name.clone(), symbol.span),
         };
         // A member is owned by its nominal type and distinguished by its declaration span, not by which table scope
         // its convenience binding happened to be defined in — so member identities never carry a scope discriminant
@@ -77,12 +77,12 @@ impl SymbolTable {
 
     /// Iterate the identities of module-scope declarations this module owns, paired with their declaration spans.
     ///
-    /// Yields only definitions whose identity origin is the current module and whose declaration span is real:
-    /// builtins carry the registry origin and zero spans, and cross-module import bindings carry the declaring
-    /// module's origin, so neither can masquerade as a local declaration. A binding to a *same-module* declaration
-    /// (an `alias` targeting a local symbol) does pass the filter and yields its binding site paired with the
-    /// target declaration's identity — which is the RFC 120 answer for that site: the alias is a second binding to
-    /// the existing declaration, not a second declaration.
+    /// Yields only definitions whose identity origin is the current module and selected owner for their kind, and whose
+    /// declaration span is real: builtins carry the registry origin and zero spans, and cross-module import
+    /// bindings carry the declaring module's origin, so neither can masquerade as a local declaration. A binding to
+    /// a *same-module* declaration (an `alias` targeting a local symbol) does pass the filter and yields its
+    /// binding site paired with the target declaration's identity — which is the RFC 120 answer for that site: the
+    /// alias is a second binding to the existing declaration, not a second declaration.
     pub fn local_declaration_identities(&self) -> impl Iterator<Item = (Span, &CanonicalSymbolId)> + '_ {
         self.symbols.iter().enumerate().filter_map(|(id, symbol)| {
             if symbol.scope != 0 || symbol.span == Span::default() || self.dependency_interface_symbol_ids.contains(&id)
@@ -90,7 +90,7 @@ impl SymbolTable {
                 return None;
             }
             let identity = self.identities.get(&id)?;
-            let owned_here = match (&identity.origin, self.package_identity.as_deref()) {
+            let owned_here = match (&identity.origin, self.declaration_package(&identity.kind)) {
                 (SymbolOrigin::Module(path), None) => path == &self.module_path,
                 (SymbolOrigin::Package { library, module_path }, Some(package)) => {
                     library == package && module_path == &self.module_path
@@ -129,7 +129,7 @@ impl SymbolTable {
             if identity.declaration_span != identity_span {
                 return None;
             }
-            let owned_here = match (&identity.origin, self.package_identity.as_deref()) {
+            let owned_here = match (&identity.origin, self.declaration_package(&identity.kind)) {
                 (SymbolOrigin::Module(path), None) => path == &self.module_path,
                 (SymbolOrigin::Package { library, module_path }, Some(package)) => {
                     library == package && module_path == &self.module_path
@@ -153,7 +153,7 @@ impl SymbolTable {
     ) -> CanonicalSymbolId {
         CanonicalSymbolId {
             namespace: identity_namespace_for_kind(&kind),
-            origin: self.declaration_origin(),
+            origin: self.declaration_origin_for(&kind),
             declaration_name: name.to_string(),
             kind,
             scope_discriminant: None,
@@ -198,7 +198,7 @@ impl SymbolTable {
     ) -> CanonicalSymbolId {
         CanonicalSymbolId {
             namespace: SymbolNamespace::Member,
-            origin: self.declaration_origin(),
+            origin: self.declaration_origin_for(&kind),
             declaration_name: name.to_string(),
             kind,
             scope_discriminant: None,

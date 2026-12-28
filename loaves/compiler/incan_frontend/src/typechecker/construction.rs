@@ -44,9 +44,11 @@ impl TypeChecker {
         self.not_prepared_loaves = names;
     }
 
-    /// Mark the program being checked as the standard package `policy` names.
+    /// Mark the program being checked as the selected standard source package. Its capabilities retain the
+    /// package owner in executables as well as libraries; ordinary executable declarations stay module-owned.
     pub fn set_own_standard_package(&mut self, policy: &'static StandardPackageNamespacePolicy) {
         self.own_standard_package = Some(policy);
+        self.symbols.set_capability_package_identity(policy.package_name);
     }
 
     /// Record the module path owning this checker's declarations.
