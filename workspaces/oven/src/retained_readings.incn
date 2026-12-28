@@ -70,14 +70,17 @@ pub def library_publication_reading(source: Path) -> Result[Reading, str]:
     return Ok(reading)
 
 
-pub def retain_content(source: Path, selection: str, identity: str, value: JsonValue) -> None:
+pub def retain_content(
+    source: Path, selection: str, identity: str, value: JsonValue, kind: ReadingKind = ReadingKind.ProjectLock,
+) -> None:
     """
     Retain `value` for `source` under a content `identity`, such as `sha256:<digest>` of its bytes, which the caller
-    computed from what its work read; no filesystem time enters it, so it needs no settling.
+    computed from what its work read; no filesystem time enters it, so it needs no settling. The selected family
+    validates its typed value; callers retaining facts other than a project lock supply their own family.
     """
     match reading_record(source, selection):
         None => return
-        Some(record) => _ = remember(record, source, selection, identity, value, ReadingKind.ProjectLock)
+        Some(record) => _ = remember(record, source, selection, identity, value, kind)
 
 
 pub def installed_digest(source: Path) -> Result[str, str]:
@@ -166,6 +169,10 @@ pub def recall(source: Path, selection: str, stamp: str, kind: ReadingKind = Rea
                 match record.read_bytes():
                     Err(_) => return None
                     Ok(encoded) => return kind.decode(encoded, source.0, selection, stamp).unwrap_or(None)
+            # Caller inventories have one typed form; earlier or untyped records are absent, never migrated.
+            match kind:
+                ReadingKind.CallerInventory => return None
+                _ => pass
             legacy = record.parent().joinpath(record.stem() + ".json")
             if not legacy.is_file():
                 return None

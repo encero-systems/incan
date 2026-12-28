@@ -22,6 +22,12 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
     assert ReadingKind.SearchPath.decode(scalar, "file", "selector", "stamp").is_err()
     lock = JsonValue.object({"manifest": JsonValue.string("/project/loaf.toml"), "digest": JsonValue.string("sha256:abc")})
     round_trip(ReadingKind.ProjectLock, lock)?
+    inventory = JsonValue.array([JsonValue.string("Box.open"), JsonValue.string("pick")])
+    round_trip(ReadingKind.CallerInventory, inventory)?
+    round_trip(ReadingKind.CallerInventory, JsonValue.array([]))?
+    assert ReadingKind.CallerInventory.encode("file", "selector", "stamp", lock).is_err()
+    locked = ReadingKind.ProjectLock.encode("file", "selector", "stamp", lock)?
+    assert ReadingKind.CallerInventory.decode(locked, "file", "selector", "stamp").is_err()
     for source in ["{}", "{\"artifact_kind\":\"NativeWorker\"}",
         "{\"unit_identity\":\"unit\",\"artifact_kind\":\"NativeWorker\",\"abi_version\":2,\"relative_path\":\"worker\",\"sha256\":\"bytes\"}"]:
         artifact = parse_json(source)?
@@ -66,6 +72,7 @@ pub def test_home_cache_reads_legacy_lock_and_publishes_typed_replacement() -> R
         "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
     })
     io_result(legacy.write_bytes(json_text(record)?.encode("utf-8")))?
+    assert recall(source, selected, stamp, ReadingKind.CallerInventory) is None
     assert recall(source, selected, stamp, ReadingKind.ProjectLock) is not None
     assert recall(source, selected, "changed", ReadingKind.ProjectLock) is None
     newer = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new")})

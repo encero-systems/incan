@@ -64,6 +64,8 @@ from target_selection import output_profile, targets_apple
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
 const CODEGEN_DOMAIN: str = "incan.oven.codegen/2"
+# The conservative envelope dimension; normalized library reuse uses the compiler's observed bodies instead.
+pub const NATIVE_BODY_INPUT: str = "native-bodies "
 
 
 pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
@@ -730,16 +732,16 @@ pub def unit_key_with(
     """
     # 1. An edit to any authored file the compilation reads changes the key; an untouched file costs no read.
     # A program or test unit's native code reads only positioned code, so comments that move no code are not its inputs.
-    native = unit.kind in ["program", "test"]
+    executable = unit.kind in ["program", "test"]
     project.retain_authored_sources = unit.kind == "library"
-    sources = source_contents(unit, project, graph, native)?
+    sources = source_contents(unit, project, graph, executable)?
     mut vocabulary: list[str] = []
     if let Some(vocab) = unit.vocab:
         vocabulary = ["vocabulary", vocabulary_facts(Path(vocab))?]
     # 2. A rebuilt library or native crate the unit links changes the key of the unit linking it. The selected
     # compiler identity already binds every admitted Rust ABI cache, so repeating those lookups here would reopen
     # frozen installation inputs after admission.
-    checking, bodies, linked = loaf_projections(unit, native=native)?
+    checking, bodies, linked = loaf_projections(unit, native=true, linking=executable)?
     native_dependencies = native_identities(linked_natives(unit))?
     artifacts = checking + linked + native_dependencies
     # 3. The compiler and the unit's description are part of the key beside its two kinds of input.
@@ -748,17 +750,12 @@ pub def unit_key_with(
         content_description = description_digest(unit, false)?
     mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary)?
     mut replay = ""
-    if native:
+    if executable:
         # Source outcomes read checking facts; a closed implementation edit changes linking, not those facts.
         replay = assembled(
             compiler, described, source_contents(unit, project, graph, false)?,
             checking + native_dependencies, content_description, vocabulary,
         )?.digest
-    if native:
-        envelope = fingerprint([NATIVE_BODY_READS_PROFILE] + bodies)?
-        key.body_base = key.digest
-        key.digest = "sha256:" + fingerprint([key.digest, envelope])?
-        key.parts.append(f"native-bodies {envelope}")
     mut descriptor = descriptor_digest(unit)?
     if unit.kind == "library":
         # Every library publishes receipts, including those without an optional checked-product profile.
@@ -766,6 +763,13 @@ pub def unit_key_with(
         key.digest = "sha256:" + fingerprint([key.digest, profile, ARCHIVE_RECEIPT_MODEL])?
         key.parts.append(f"library-publication {profile} {ARCHIVE_RECEIPT_MODEL}")
         descriptor = fingerprint([descriptor, profile, ARCHIVE_RECEIPT_MODEL])?
+    # Every native unit can instantiate a supplier's bodies. Publication facts remain in the certified base.
+    envelope = fingerprint([NATIVE_BODY_READS_PROFILE] + bodies)?
+    key.body_base = key.digest
+    if unit.kind == "library":
+        replay = key.digest
+    key.digest = "sha256:" + fingerprint([key.digest, envelope])?
+    key.parts.append(f"{NATIVE_BODY_INPUT}{envelope}")
     return Ok(
         Key(
             digest=key.digest,
@@ -868,12 +872,15 @@ pub def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:
     return Ok(checking)
 
 
-def loaf_projections(unit: UnitDescription, native: bool = true) -> Result[tuple[list[str], list[str], list[str]], str]:
+def loaf_projections(
+    unit: UnitDescription, native: bool = true, linking: bool = true,
+) -> Result[tuple[list[str], list[str], list[str]], str]:
     """
     Select checking facts, consumer-compiled bodies and linked native bytes once per bound supplier.
 
     Linked archive digests are non-body inputs: a body-read certificate cannot authorize an executable linked against
-    different native code. Checking-only requests do not read or depend on those archives.
+    different native code. Libraries consume bodies without linking supplier code into their archives; their existing
+    native extern inputs still bind the metadata rustc reads. Checking-only requests read neither native projection.
     """
     mut checking: list[str] = []
     mut bodies: list[str] = []
@@ -888,8 +895,9 @@ def loaf_projections(unit: UnitDescription, native: bool = true) -> Result[tuple
             identity = f"facts {payload.facts}"
         checking.append(f"{loaf.key}={loaf.name} {identity}")
         if native:
-            archive = Path(loaf.dir).joinpath(f"lib{native_crate_name(loaf.name)}.rlib")
-            linked.append(f"{loaf.key}={loaf.name} native {linked_archive_identity(archive)?}")
+            if linking:
+                archive = Path(loaf.dir).joinpath(f"lib{native_crate_name(loaf.name)}.rlib")
+                linked.append(f"{loaf.key}={loaf.name} native {linked_archive_identity(archive)?}")
             mut code = payload.payload.clone()
             match published_archive_codegen_facts(facts_path(path).0, payload.payload):
                 Ok(Some(selected)) => code = selected

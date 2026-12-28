@@ -527,7 +527,7 @@ def obtain_record_program(
         ask_installed_read_report(plan_report)?
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
-    recompile = projected.changes_plan_inputs(source_origin(ready))?
+    recompile = projected.changes_plan_inputs(source_origin(ready), selection.reached.cutoff)?
     drop(take(projected.moved))
     drop(take(projected.dependency_modules))
     mut produced = match library:
@@ -734,7 +734,7 @@ def index_settled_unit(
     request: Borrowed[RecordProgramRequest], produced: Borrowed[Made], key: Key, binary: Path,
     request_transaction: Transaction, native: Option[Transaction], shared_graph: bool,
 ) -> Result[IndexedUnit, str]:
-    """Place the compiler records in the views that own them, with a descriptor when the program is an executable."""
+    """Place records in their views and bind an executable descriptor to the selected Fact, including body reuse."""
     fact = produced_fact(produced.fact)?
     if request.unit.kind == "library":
         # A library selects no native descriptor. Its records commit with the request; its Fact is viewed after.
@@ -747,7 +747,7 @@ def index_settled_unit(
             sealed=Some(SealedProgram(fact=fact, binary=binary.0, shared=false)),
         ))
     program = NativeUnit(
-        identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0,
+        identity=fact.identity, payload=executable_payload(fact, binary.name())?, binary=binary.0,
         warnings=produced.warnings.clone(), views=program_views(request.unit)?,
         position_sources=library_position_sources(request.unit, request.toolchain),
     )
@@ -1020,8 +1020,8 @@ def whole_unit_program(
         )
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
-        identity=identity, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
-        position_sources=position_sources, views=program_views(ready)?,
+        identity=fact.identity, payload=executable_payload(fact, binary.name())?, binary=binary.0,
+        warnings=produced.warnings, position_sources=position_sources, views=program_views(ready)?,
     )
     mut sealed: Option[SealedProgram] = None
     if produced.transaction is not None:

@@ -39,7 +39,8 @@ from pub::internal_models_bindings.unit_admission import PayloadAdmission, decod
 from unit_freshness import ArtifactIdentities, artifact_files, published_artifact_files, record, fingerprint
 from lowering_record_fixtures import stop_example_engine
 from freshness_fixtures import (
-    fixture, make_executable, publish_manifest, reconcile, unit_key, verify_compiled_dependency, write,
+    fixture, make_executable, publish_manifest, reconcile, unit_key, verify_compiled_dependency,
+    verify_library_consumers, write,
 )
 from dependency_freshness_archive import verify_archive_members
 from error_text import json_result
@@ -67,6 +68,7 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     assert rebuilt.key != first.key
     assert rebuilt.hashed == 0
     verify_compiled_dependency(scratch.path().joinpath("rebuilt-dependency"))?
+    verify_library_consumers(scratch.path().joinpath("library-consumers"))?
     standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
     publish_manifest(standard_artifacts[1], "std", "standard package recompiled")?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
