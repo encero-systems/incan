@@ -3,8 +3,9 @@ Discover Incan test modules, then select, run and report the tests compiled Inca
 test in its own process, every invocation afresh, under the runner options of one invocation.
 """
 
+from rust::std::env::consts import OS
 from rust::std::cell import RefCell
-from rust::std::env import var_os
+from rust::std::env import join_paths, split_paths, var_os
 from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::ops import DerefMut
@@ -12,8 +13,6 @@ from rust::std::process import Child, Command, Stdio
 from rust::std::io import BufRead, BufReader, Write, stderr, stdout
 from rust::std::rc import Rc
 from rust::std::string import String as RustString
-from rust::std::os::unix::ffi import OsStringExt
-from rust::std::os::unix::process import CommandExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
@@ -26,7 +25,8 @@ from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
 from library_preparation import PreparedLibrary
 from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
-from exit_status import signal_text
+from core_process import minimal_search_path
+from exit_status import crash_text, crashed, signal_text
 from program_authority import ProgramPolicy, rust_harness_catalog
 from runner_scratch import private_directory, runner_scratch_directory
 from rust::incan_authority::authority import TEST_CASES_CHANNEL
@@ -45,6 +45,7 @@ from toolchain import Toolchain
 from unit import UnitDescription
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
 
 
 pub def test_sources(project: Path) -> Result[list[Path], str]:
@@ -313,6 +314,9 @@ pub model TestCase:
             finished.outcome.status = Status.Failed
             if let ChildTerminal.Signaled(signal) = terminal:
                 finished.outcome.reason = f"ended by {signal_text(signal)}"
+            if let ChildTerminal.Exited(code) = terminal:
+                if let Some(crash) = crash_text(code, OS):
+                    finished.outcome.reason = f"crashed with {crash}"
         return Ok(finished)
 
     pub def timed_out(self, item: Running, elapsed: int, limit: int) -> Result[Finished, str]:
@@ -420,6 +424,9 @@ pub model TestCase:
             mut ending = "ended"
             if let ChildTerminal.Signaled(signal) = terminal:
                 ending = f"was ended by {signal_text(signal)}"
+            if let ChildTerminal.Exited(code) = terminal:
+                if let Some(crash) = crash_text(code, OS):
+                    ending = f"crashed with {crash}"
             finished.note = f"{self.binary} {ending} before {self.member} finished\n"
             return Ok(finished)
         # 2. An expected failure inverts the observed outcome.
@@ -596,17 +603,20 @@ def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
     Keep the harness's logical name and give Rust tests the compiler that built them. The runner's executable store
     belongs to this invocation alone, so the commands a test starts keep the Bakery's reuse.
     """
-    mut command = Command.new(program)
-    command.arg0(logical)
+    # Windows gives a program no first argument of its own, so there the harness reads its file name.
+    mut command = match OS == "windows":
+        true => Command.new(program)
+        false => named_program(program, logical)
     command.env_remove(str(EXECUTABLE_STORE))
     if let Some(compiler) = rustc:
-        # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name.
-        mut search = OsString.from_vec(Path(compiler).parent().0.encode())
-        search.push(":")
-        match var_os("PATH"):
-            Some(inherited) => _ = search.push(inherited)
-            None => _ = search.push("/usr/bin:/bin")
-        command.env("RUSTC", compiler).env("PATH", search)
+        # RUSTC covers explicit lookup. PATH covers subprocesses that invoke rustc by name, joined as the host joins it.
+        mut entries: list[OsString] = [OsString.from(Path(compiler).parent().0)]
+        inherited = var_os("PATH").unwrap_or(OsString.from(minimal_search_path()))
+        for entry in split_paths(inherited):
+            entries.append(entry.into_os_string())
+        command.env("RUSTC", compiler)
+        if let Ok(search) = join_paths(entries):
+            command.env("PATH", search)
     return command
 
 

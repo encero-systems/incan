@@ -1,10 +1,10 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
-from rust::std::env import VarError, current_exe, var as launch_variable
+from rust::std::env import VarError, current_exe, var as launch_variable, var_os
 from rust::std::env::consts import OS
+from rust::std::ffi import OsString
 from rust::std::fs import File
 from rust::std::io import Error, Read
-from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, ExitStatus, Output, Stdio
 from std.io import BytesIO
 from std.fs import Path
@@ -19,8 +19,11 @@ from pub::incan_platform.children import (
     spawn_detached as start_service, spawn_unmasked, terminal_from_status,
 )
 from pub::incan_platform.resident_processes import OWNER_SCOPE, scoped_program
-from pub::incan_platform.toolchain_location import OVEN_MEMBER, executable_generation
+from pub::incan_platform.toolchain_location import executable_generation
+from pub::incan_platform.path_components import same_place
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program, oven_program
 
 
 pub model CompilerGrant:
@@ -75,9 +78,7 @@ pub def capture_compiler(
             Some(taken) => capture_with_jobs(command, selected, taken)
             None => capture_contained(command, selected.read, selected.directories, selected.write, selected.execute)
         pid, output, denied = started?
-        mut mechanism = "Landlock/seccomp"
-        if OS == "macos":
-            mechanism = "sandbox-exec"
+        mechanism = containment_mechanism(OS)
         return Ok(CompilerOutput(
             terminal=terminal_from_status(output.status),
             stdout=output.stdout,
@@ -90,6 +91,18 @@ pub def capture_compiler(
     return Ok(
         CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
     )
+
+
+pub def containment_mechanism(host: str) -> str:
+    """
+    The mechanism that contains a governed compiler on `host` (the Platform's `OS` value), as its evidence names it:
+    `none` where the host has none, as Windows has none yet.
+    """
+    if host == "macos":
+        return "sandbox-exec"
+    if host == "linux":
+        return "Landlock/seccomp"
+    return "none"
 
 
 def capture_with_jobs(
@@ -161,10 +174,13 @@ pub def executable() -> Result[str, str]:
     """Keep internal children on the selected executable when the OS reports the home's public entry point."""
     running = str(current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned())
     if let Ok(carrier) = home():
-        if running in [carrier.joinpath(OVEN_MEMBER).0, carrier.joinpath("bin/oven").0]:
-            physical = release_directory()?.joinpath(OVEN_MEMBER).0
-            if executable_generation(carrier.0, physical).is_some():
-                return Ok(physical)
+        programs = carrier.joinpath("bin")
+        entries = [programs.joinpath(host_program(name)).0 for name in ["incan", "oven"]]
+        for entry in entries:
+            if same_place(running, entry):
+                physical = release_directory()?.joinpath(oven_program()).0
+                if executable_generation(carrier.0, physical).is_some():
+                    return Ok(physical)
     return Ok(running)
 
 
@@ -182,11 +198,13 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
     console streams, in the resident directory. The starter's console interrupts do not reach the service, which
     outlives its starter, whose working directory may be deleted before its next request.
     """
-    mut command = Command.new(executable)
-    if OWNER_SCOPE in environment:
-        command.arg0(scoped_program(executable, environment[OWNER_SCOPE]))
+    mut command = match OWNER_SCOPE in environment and OS != "windows":
+        true => named_program(executable, scoped_program(executable, environment[OWNER_SCOPE]))
+        false => Command.new(executable)
     for argument in arguments:
         command.arg(argument)
+    if OWNER_SCOPE in environment and OS == "windows":
+        command.arg(owner_scope_argument(environment[OWNER_SCOPE], ""))
     set_environment(command, environment)
     if "INCAN_HOME" not in environment:
         command.env("INCAN_HOME", home()?.0)
@@ -195,9 +213,117 @@ pub def spawn_detached(executable: str, arguments: list[str], environment: dict[
     return Ok(Process.from_child(child))
 
 
+# The option that carries a resident's owner scope as its last argument.
+const OWNER_SCOPE_OPTION: str = "--owner-scope="
+# What a Windows child keeps from the process that starts it, whatever else its environment holds. `SystemRoot`: without
+# it a child cannot load system DLLs, make a socket or look up a name, so rustc, the linker and a build script fail.
+# `TEMP` and `TMP`: rustc and the linker write temporary files, and a temporary file needs both. A Unix child keeps
+# nothing. Each name is one variable here, so a twin in another case is never kept beside it.
+const WINDOWS_KEPT_VARIABLES: FrozenList[str] = ["SystemRoot", "TEMP", "TMP"]
+
+
+pub def kept_variables(host: str) -> list[str]:
+    """The names a child on `host` (the Platform's `OS` value) keeps from its starter when its environment is set."""
+    if host == "windows":
+        return [str(name) for name in WINDOWS_KEPT_VARIABLES]
+    return []
+
+
+pub def temporary_variables(host: str) -> list[str]:
+    """
+    The names that point a child at its temporary directory on `host`: `TMPDIR`, and on Windows also `TMP` and `TEMP`,
+    which Windows programs read instead (without them they write in the Windows folder).
+    """
+    if host == "windows":
+        return ["TMPDIR", "TMP", "TEMP"]
+    return ["TMPDIR"]
+
+
+pub def search_path_minimum(host: str, system_root: str) -> str:
+    """
+    The executable search path a compiler child gets on `host`: the system's own program folders, `/usr/bin:/bin` on
+    Unix and, on Windows, `System32` and the Windows folder `system_root` names.
+    """
+    if host == "windows":
+        return f"{system_root}\\System32;{system_root}"
+    return "/usr/bin:/bin"
+
+
+pub def minimal_search_path() -> str:
+    """`search_path_minimum` for this host, with this process's `SystemRoot`."""
+    mut root = ""
+    if let Some(value) = var_os("SystemRoot"):
+        root = str(value.to_string_lossy())
+    return search_path_minimum(OS, root)
+
+
+pub def kept_environment() -> list[tuple[OsString, OsString]]:
+    """This host's kept names with this process's values, in the list's order; a name this process lacks is left out."""
+    mut kept: list[tuple[OsString, OsString]] = []
+    for name in kept_variables(OS):
+        if let Some(value) = var_os(name):
+            kept.append((OsString.from(name), value))
+    return kept
+
+
+pub def clear_environment(mut command: BorrowedMut[Command]) -> None:
+    """
+    Start a child from an empty environment plus the names its host requires, taken from this process. Every program
+    Oven starts with a chosen environment begins here; values the caller sets afterwards replace a kept one.
+    """
+    command.env_clear()
+    for name, value in kept_environment():
+        command.env(name, value)
+
+
+pub def owner_scope_argument(scope: str, slot: str) -> str:
+    """
+    The last argument of a resident started in an owner's scope where the host gives a program no name of its own to
+    carry the scope's label, as Windows does not: `--owner-scope=<scope folder>:<slot>`, the slot empty for an engine.
+
+    Windows passes a program one command line, on which an argument with a space or a quote is quoted. So the folder's
+    and the slot's `%`, space, tab and `"` are written as `%25`, `%20`, `%09` and `%22`: the argument is never quoted,
+    and the text from the last ` --owner-scope=` to the end of the line, decoded, gives them back.
+    """
+    return f"{OWNER_SCOPE_OPTION}{scope_text(Path(scope).name())}:{scope_text(slot)}"
+
+
+pub def without_owner_scope(arguments: list[str]) -> list[str]:
+    """A resident's arguments without the owner-scope argument its starter may have put last."""
+    if len(arguments) > 0 and arguments[len(arguments) - 1].startswith(OWNER_SCOPE_OPTION):
+        return arguments[:len(arguments) - 1]
+    return arguments
+
+
+def scope_text(text: str) -> str:
+    """`text` with each character a Windows command line would quote written as `%` and its two hex digits."""
+    return text.replace("%", "%25").replace(" ", "%20").replace("\t", "%09").replace("\"", "%22")
+
+
+pub def owner_scope_of(line: str) -> Option[tuple[str, str]]:
+    """
+    The scope folder's name and the slot a resident's command line carries: the text after its last
+    ` --owner-scope=`, split at its first `:` and decoded as `owner_scope_argument` encodes it. A line without the
+    argument carries none.
+    """
+    marker = f" {OWNER_SCOPE_OPTION}"
+    if marker not in line:
+        return None
+    pieces = line.split(marker)
+    fields = pieces[len(pieces) - 1].split(":")
+    if len(fields) < 2:
+        return None
+    return Some((scope_value(fields[0]), scope_value(":".join(fields[1:]))))
+
+
+def scope_value(text: str) -> str:
+    """The text `scope_text` encoded, given back; `%25` last, so an encoded `%` is never read twice."""
+    return text.replace("%20", " ").replace("%09", "\t").replace("%22", "\"").replace("%25", "%")
+
+
 pub def set_environment(mut command: BorrowedMut[Command], environment: dict[str, str]) -> None:
     """Apply the complete launch configuration without carrying the process's own environment into the child."""
-    command.env_clear()
+    clear_environment(command)
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
 

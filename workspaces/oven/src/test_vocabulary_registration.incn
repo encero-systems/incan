@@ -1,7 +1,6 @@
 """Publication, checking and documentation use the provider's recorded registration."""
 
 from rust::std::process import Command
-from rust::std::os::unix::process import CommandExt
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
@@ -15,6 +14,8 @@ from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 
 pub def test_vocabulary_registration_is_shared_and_reused() -> Result[None, str]:
@@ -59,8 +60,8 @@ pub def test_unattended_description_keeps_the_refusal_and_excludes_the_native_lo
     copy_vocabulary_case(unattended, project, [
         "loaf.toml", "src/main.incn", "deps/words/loaf.toml", "deps/words/src/lib.incn", "deps/words/src/vocab.incn",
     ])?
-    mut command = Command.new(engine_binary())
-    command.arg0("oven").current_dir(project.0).args(["describe-unit", "--unattended", "src/main.incn"])
+    mut command = named_program(engine_binary(), host_program("oven"))
+    command.current_dir(project.0).args(["describe-unit", "--unattended", "src/main.incn"])
     described = run(command, store)?
     assert described.succeeded, described.errors
     # 2. The diagnostic remains visible both to the terminal and to the descriptor's reader.

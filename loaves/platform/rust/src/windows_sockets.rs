@@ -3,6 +3,7 @@
 //! The types carry the methods of the standard library's Unix types that Incan's local connections use, with the same
 //! meaning, so one caller serves every host.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -11,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{
     AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::windows_host::{poll_socket, start_winsock};
@@ -303,6 +304,87 @@ fn clear_meeting_points(folder: &str) {
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddress;
 
+/// Weak references to this process's own connections, by number; a pending wait upgrades one to retain its socket.
+static CONNECTIONS: Mutex<BTreeMap<usize, Weak<Connection>>> = Mutex::new(BTreeMap::new());
+
+/// A number in [`CONNECTIONS`], which goes with this value.
+#[derive(Debug)]
+struct Listed(usize);
+
+impl Drop for Listed {
+    /// Take the number off the list.
+    fn drop(&mut self) {
+        CONNECTIONS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// The socket of a connection that this module made or accepted, so it takes overlapped requests. Its number is listed
+/// while it is open: the fields are dropped in this order, and Windows gives a closed number to the next socket.
+#[derive(Debug)]
+struct Connection {
+    _listed: Option<Listed>,
+    socket: OwnedSocket,
+}
+
+impl Connection {
+    /// List the new `socket` without making the registry retain it after its last stream or pending wait ends.
+    fn new(socket: OwnedSocket) -> Arc<Self> {
+        let number = number(&socket).ok();
+        let connection = Arc::new(Self {
+            _listed: number.map(Listed),
+            socket,
+        });
+        if let Some(number) = number {
+            CONNECTIONS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(number, Arc::downgrade(&connection));
+        }
+        connection
+    }
+}
+
+impl std::ops::Deref for Connection {
+    type Target = OwnedSocket;
+
+    /// The socket itself.
+    fn deref(&self) -> &OwnedSocket {
+        &self.socket
+    }
+}
+
+/// Retain a socket while an overlapped request may still write to its request storage.
+pub(crate) struct ConnectionLease {
+    _connection: Arc<Connection>,
+}
+
+/// Borrow an owned connection for one pending wait. Upgrading under the registry lock prevents the socket from
+/// closing or its number being reused between admission, receive submission and cancellation.
+pub(crate) fn connection_lease(socket: usize) -> Option<ConnectionLease> {
+    CONNECTIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&socket)
+        .and_then(Weak::upgrade)
+        .map(|connection| ConnectionLease {
+            _connection: connection,
+        })
+}
+
+/// Connect a socket that takes no overlapped request, as only code outside this module makes one.
+#[cfg(test)]
+pub(crate) fn connect_without_overlap(path: &str) -> io::Result<OwnedSocket> {
+    let (address, size) = address(path)?;
+    // SAFETY: as in `open`, without the flag.
+    let socket = owned(unsafe { WSASocketW(i32::from(FAMILY), STREAM, 0, std::ptr::null(), 0, 0x80) })?;
+    // SAFETY: the socket is open and the address is complete and lives for the call.
+    check(unsafe { connect(number(&socket)?, &raw const address, size) })?;
+    Ok(socket)
+}
+
 /// One end of a connection between two processes of this computer. Beside its socket it keeps which directions it shut
 /// down itself. Its clones share both: a second handle of a socket is one that Windows lets a child inherit, and a
 /// child that has it keeps the connection open.
@@ -310,12 +392,12 @@ pub struct PeerAddress;
 /// A clone that the standard library makes of a socket, such as `TcpStream::try_clone`, is such a second handle, and
 /// every program started on Windows while it exists inherits it; [`LocalStream::try_clone`] is the one to use.
 #[derive(Debug)]
-pub struct LocalStream(Arc<OwnedSocket>, Arc<Ending>);
+pub struct LocalStream(Arc<Connection>, Arc<Ending>);
 
 impl LocalStream {
     /// The end that a new connection's socket is.
     fn new(socket: OwnedSocket) -> Self {
-        Self(Arc::new(socket), Arc::default())
+        Self(Connection::new(socket), Arc::default())
     }
 
     /// Make two connected ends. They meet at a socket file with a random name in the user's private endpoint folder,

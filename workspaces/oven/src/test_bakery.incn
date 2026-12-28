@@ -1,8 +1,7 @@
 """Bakery contracts: one bake per identity across projects and processes, views that cost nothing to lose, collection."""
 
 from pub::incan_platform.names import name_leads_to
-from rust::std::fs import OpenOptions, Permissions, metadata, remove_dir_all, rename, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::fs import OpenOptions, metadata, remove_dir_all, rename
 from rust::std::process import Command
 from rust::std::thread import sleep, spawn
 from rust::std::mem import drop
@@ -420,8 +419,8 @@ pub def test_private_rust_test_dependencies_share_only_immutable_products() -> R
     nested = project.joinpath("fixture")
     begin_environment(
         Some([
-            EnvironmentEntry(name=str(TEST_EXECUTION_ROOT).encode("utf-8"), value=root.0.encode("utf-8")),
-            EnvironmentEntry(name=str(TEST_DEPENDENCY_VIEW_PROJECT).encode("utf-8"), value=project.0.encode("utf-8")),
+            EnvironmentEntry.text(str(TEST_EXECUTION_ROOT), root.0),
+            EnvironmentEntry.text(str(TEST_DEPENDENCY_VIEW_PROJECT), project.0),
         ]),
     )
     assigned = verification_library_view(dependency_artifact_dir(project.0, "dep", "release"))
@@ -1187,7 +1186,7 @@ def locked(lock: Option[FileLock]) -> bool:
 
 def damage(path: Path, text: str) -> Result[None, str]:
     """Overwrite a stored payload file, as a stray tool would, past its read-only permissions."""
-    set_permissions(path.0, Permissions.from_mode(420)).map_err((error) => str(error))?
+    io_result(path.chmod(false))?
     return io_result(path.write_text(text, "utf-8", "strict", None))
 
 

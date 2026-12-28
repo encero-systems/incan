@@ -4,6 +4,7 @@ from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom, copy as copy_stream
 from rust::std::mem import drop, take
+from rust::std::path import Path as RustPath
 from rust::std::process import Command
 from rust::std::sync import Arc, Mutex
 from std.encoding.hex import hexlify
@@ -19,7 +20,10 @@ from compiler_environment_inputs import NATIVE_FINGERPRINT_REPORT, NATIVE_PLAN_R
 from apple_sdk_receipt import SdkCapture, SdkReceipt, compiler_dependency_paths
 from compiler_plan_frames import stage_checked_ranges, stage_native_plan_frames
 from compiler_runtime import compiler_executables
-from core_process import CompilerContainment, CompilerGrant, CompilerOutput, set_environment
+from core_process import (
+    CompilerContainment, CompilerGrant, CompilerOutput, containment_mechanism, minimal_search_path, set_environment,
+    temporary_variables,
+)
 from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
 from frozen_inputs import observation as frozen_observation, registry_selection
 from home_paths import bakery
@@ -36,6 +40,7 @@ from observation import file_digest, query_status, trace
 from pub::incan_platform.children import ChildTerminal, CompilerPipe
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.entropy import fresh_identity
+from pub::incan_platform.path_components import path_below
 from pub::incan_platform.probes import process_tree_usage
 from pub::incan_platform.trace import Operation
 from pub::incan_worker_host import FOOTPRINT_SETTING, footprint_ceiling
@@ -46,7 +51,7 @@ from retained_readings import installed_digest_observation
 from macro_compiler_support import link_tool_libraries, macro_host_linker, selected_reads, write_macro_receipt
 from rust_macro_inputs import MacroArtifacts
 from rust_macro_files import macro_receipt_name
-from target_selection import build_host, targets_apple
+from target_selection import build_host, host_program, targets_apple
 from toolchain import Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
 
@@ -212,9 +217,7 @@ model Worker:
         stderr = diagnostics(outputs.joinpath("compiler.stderr"))?
         mut containment: Option[CompilerContainment] = None
         if handoff.artifacts.authority.mode == MacroMode.Governed:
-            mut mechanism = "Landlock/seccomp"
-            if OS == "macos":
-                mechanism = "sandbox-exec"
+            mechanism = containment_mechanism(OS)
             containment = Some(CompilerContainment(pid=self.pid, mechanism=mechanism, grant=self.grant, denied_reads=[]))
             trace(f"native macro compiler settled: pid={self.pid} mechanism={mechanism} packet={handoff.digest}")
         result = CompilerOutput(terminal=ChildTerminal.Exited(int(status)), stdout=stdout, stderr=stderr, containment=containment)
@@ -288,7 +291,7 @@ model GrantInputs:
         installation = Path(toolchain.driver).parent().parent().0
         mut selection = ("", "", "")
         mut frozen_installation = ""
-        if registry == toolchain.registry_units and observed != "" and registry.startswith(installation + "/"):
+        if registry == toolchain.registry_units and observed != "" and path_below(registry, installation):
             selection = (toolchain.driver, observed, compiler)
             frozen_installation = installation
         if self.selection != selection or self.sysroot != toolchain.sysroot:
@@ -301,7 +304,7 @@ model GrantInputs:
     def installed(self, path: str) -> bool:
         """Scope reusable observations to a selected frozen installation and its pinned sysroot."""
         return self.installation != "" and (
-            path.startswith(self.installation + "/") or (self.sysroot != "" and path.startswith(self.sysroot + "/"))
+            path_below(path, self.installation) or (self.sysroot != "" and path_below(path, self.sysroot))
         )
 
     def digest(mut self, path: Path) -> Result[tuple[str, str], str]:
@@ -556,21 +559,23 @@ model WorkerGrant:
 def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[str]) -> Result[WorkerGrant, str]:
     """Join the native reach to the same declared inputs and host tools a direct Rust compiler can use."""
     mut reads = selected_reads(handoff.project, handoff.args, handoff.artifacts.native_reads, {}, toolchain)? + handoff.reads
-    mut executable = [toolchain.driver, Path(toolchain.sysroot).joinpath("bin/rustc").0] + handoff.tools
+    rustc = Path(toolchain.sysroot).joinpath("bin").joinpath(host_program("rustc"))
+    mut executable = [toolchain.driver, rustc.0] + handoff.tools
     mut options: list[str] = []
     if not handoff.library:
         if len(handoff.tools) == 0 or OS == "linux":
             linker, selected = macro_host_linker(toolchain.sysroot)?
             executable.extend(linker)
             options = selected
-        objcopy = Path(toolchain.sysroot).joinpath(f"lib/rustlib/{build_host()}/bin/rust-objcopy")
+        tools = Path(toolchain.sysroot).joinpath(f"lib/rustlib/{build_host()}/bin")
+        objcopy = tools.joinpath(host_program("rust-objcopy"))
         if objcopy.is_file():
             executable.append(objcopy.0)
     reads.extend(driver_identity_reads(toolchain))
     for argument in handoff.args:
-        if argument.startswith("-Clink-arg=/"):
+        if argument.startswith("-Clink-arg="):
             path = Path(argument[len("-Clink-arg="):])
-            if path.is_file():
+            if RustPath.new(path.0).is_absolute() and path.is_file():
                 reads.append(path.0)
     sdk = match sdk_selection:
         Some(selected) => selected
@@ -704,7 +709,9 @@ def launch_worker(
         options.append(f"-Clink-arg=-Wl,-oso_prefix,{outputs.0}/")
     command.args(["--rustc-handoff-worker", root.0, toolchain.sysroot] + options)
     command.current_dir(handoff.project.0)
-    mut environment = {"PATH": "/usr/bin:/bin", "TMPDIR": outputs.joinpath("tmp").0, "CARGO_MANIFEST_DIR": handoff.project.0}
+    mut environment = {"PATH": minimal_search_path(), "CARGO_MANIFEST_DIR": handoff.project.0}
+    for name in temporary_variables(OS):
+        environment[name] = outputs.joinpath("tmp").0
     if plan.sdk != "":
         environment["SDKROOT"] = plan.sdk
     if OS == "macos":

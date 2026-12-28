@@ -1,0 +1,24 @@
+"""A worker that dies during a request shows the end of its error stream, its lines as this host reads them."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from compiler_worker import error_tail
+from files import write
+
+
+pub def test_the_end_of_an_error_stream_is_shown_with_plain_line_ends() -> Result[None, str]:
+    """
+    1. A long stream shows only its end, and Windows line ends read as plain ones.
+    2. A missing or empty stream shows nothing.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    stream = scratch.path().joinpath("1.lock.errors")
+    write(stream, "".join(list.repeat("x", 20000)) + "\r\nLLVM ERROR: out of memory\r\n")?
+    tail = error_tail(stream)
+    assert tail.endswith("x\nLLVM ERROR: out of memory"), tail[len(tail) - 40:]
+    assert len(tail) < 9000, f"{len(tail)}"
+    assert error_tail(scratch.path().joinpath("missing")) == ""
+    write(stream, "")?
+    assert error_tail(stream) == ""
+    return Ok(None)

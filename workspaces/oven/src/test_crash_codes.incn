@@ -1,0 +1,18 @@
+"""A Windows program that crashed is reported by its exception code, not as an ordinary failure."""
+
+from exit_status import crash_text
+
+
+def test_a_windows_exception_code_is_named_and_an_ordinary_exit_is_not() -> None:
+    """
+    1. An access violation, read signed as Windows reports it or unsigned, is named with its code.
+    2. A code of the exception range that has no name is named by its number.
+    3. An ordinary exit is no crash, and no other host reads an exit code as one.
+    """
+    assert crash_text(-1073741819, "windows") == Some("exception 0xC0000005 (access violation)")
+    assert crash_text(3221225477, "windows") == Some("exception 0xC0000005 (access violation)")
+    assert crash_text(-1073740791, "windows") == Some("exception 0xC0000409 (stack buffer overrun)")
+    assert crash_text(-1073741510, "windows") == Some("exception 0xC000013A")
+    assert crash_text(1, "windows") is None
+    assert crash_text(255, "windows") is None
+    assert crash_text(-1073741819, "linux") is None

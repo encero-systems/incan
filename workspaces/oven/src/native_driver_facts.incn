@@ -11,6 +11,7 @@ from files import json_text, parse_json
 from home_paths import select_bakery
 from observation import FileMetadata, file_metadata, matches_recorded_digest
 from payload_types import PayloadAdmission
+from program_files import program_name, unix_mode
 from rust_bakery import rust_unit_name
 from rust_macro_files import macro_receipt_name, macro_sdk_receipt
 from unit_publication import verified_payload
@@ -93,10 +94,11 @@ def selected_binary_fact(store: Path, binary: Path) -> Result[Option[JsonValue],
         or len(fact.files) != expected_members
     ):
         return Err(f"the producing Bakery names another native binary Fact: {binary.0}")
-    require_member(fact, binary.name(), executable, executable_info, true)?
-    require_member(fact, scan.name(), dependencies, dependency_info, false)?
+    mode = member_mode(binary)?
+    require_member(fact, binary.name(), executable, executable_info, mode, true)?
+    require_member(fact, scan.name(), dependencies, dependency_info, member_mode(scan)?, false)?
     document = parse_json(layout_fact_text(fact, "rust binary")?)?
-    return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)})))
+    return Ok(Some(JsonValue.object({"fact": document, "mode": JsonValue.int(mode)})))
 
 
 def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], str]:
@@ -116,14 +118,27 @@ def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], s
     return Ok((admission, info))
 
 
+def member_mode(path: Path) -> Result[int, str]:
+    """
+    The permission bits of a selected member: its own on Unix. Windows has no mode bits, so there a member named as a
+    program has the mode a pack gives a program, and any other member that of a plain file.
+    """
+    match unix_mode(path.0, false)?:
+        Some(mode) => return Ok(mode % 4096)
+        None =>
+            if program_name(path.name()):
+                return Ok(493)
+            return Ok(420)
+
+
 def require_member(
-    fact: Fact, name: str, view: PayloadAdmission, info: FileMetadata, executable: bool,
+    fact: Fact, name: str, view: PayloadAdmission, info: FileMetadata, mode: int, executable: bool,
 ) -> Result[None, str]:
     """Require the selected view, stored payload and member role to agree exactly."""
     member = match fact_member(fact, name):
         Some(found) => found
         None => return Err(f"native binary Fact lacks its selected member: {name}")
-    owner_may_execute = info.mode // 64 % 2 == 1
+    owner_may_execute = mode // 64 % 2 == 1
     if member.digest != view.payload or member.size != info.size or member.program != executable or owner_may_execute != executable:
         return Err(f"native binary Fact disagrees with its selected member: {name}")
     return Ok(None)

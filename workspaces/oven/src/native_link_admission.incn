@@ -10,6 +10,7 @@ from observation import file_digest, observed_metadata, trace
 from pub::incan_platform.error_text import io_result
 from publication import place, publish
 from retained_readings import installed_digest, retain_placed_digest
+from pub::incan_platform.mirror_path import mirror_relative
 
 const PREDECESSOR: str = "native-link-predecessor.json"
 const CONTENT: str = "link-inputs/sha256"
@@ -88,15 +89,15 @@ def legacy_objects(witness: JsonValue, store: Path) -> Result[list[JsonValue], s
 
 
 pub def link_object_mirror(outputs: Path, store: Path) -> Result[Path, str]:
-    """Resolve the private mirror that lets Darwin ld name the final published paths in its debug map."""
-    if not store.0.startswith("/"):
-        return Err("native link object store must be absolute")
+    """
+    Resolve the private mirror that lets Darwin ld name the final published paths in its debug map: the store's place
+    below a mirror root, as the driver also reads it, under `cache/objects`. A store the mirror refuses is the error.
+    """
+    relative = mirror_relative(store.0)?
     mut current = outputs.joinpath("cache")
     if current.is_symlink():
         return Err(f"native link output directory is a symbolic link: {current.0}")
-    for component in ["objects"] + store.0[1:].split("/"):
-        if component in ["", ".", ".."]:
-            return Err("invalid native link object store component")
+    for component in ["objects"] + relative.split("/"):
         current = current.joinpath(component)
         if current.is_symlink():
             return Err(f"native link output directory is a symbolic link: {current.0}")

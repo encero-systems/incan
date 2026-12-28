@@ -1,7 +1,7 @@
 """Collection reclaims the Bakery's dead frames, unread native link inputs and the selectors used longest ago."""
 
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
 from rust::std::mem import drop
 from rust::std::thread import sleep
 from rust::std::time import Duration
@@ -274,7 +274,7 @@ def bake_files(store: Path, identity: str, files: list[tuple[str, str, bool]], n
         path = staged.joinpath(relative)
         write(path, content)?
         if program:
-            set_permissions(path.0, Permissions.from_mode(493)).map_err((error) => str(error))?
+            set_file_mode(RustPath.new(path.0), 493).map_err((error) => str(error))?
     return Ok(seal(store, identity, staged, "program", name, [], "test")?.identity == identity)
 
 

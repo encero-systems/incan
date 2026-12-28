@@ -18,6 +18,9 @@ from unit import UnitDescription, UnitLoaf
 from unit_publication import facts_path, record_payload
 from pub::internal_models.library_fact_archive import FactSetReceipt
 from publication import publish_binary
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
+from program_files import unix_mode
 from unit_freshness import (
     Key,
     artifact_files,
@@ -69,9 +72,13 @@ pub def write(path: Path, text: str) -> Result[None, str]:
 
 
 pub def make_executable(path: Path) -> Result[None, str]:
-    """Complete a synthetic compiler publication, including the executable mode in its admission guard."""
-    mut chmod = Command.new("/bin/chmod")
-    assert chmod.arg("+x").arg(path.0).status().map_err((error) => str(error))?.success()
+    """
+    Complete a synthetic compiler publication, including the executable mode in its admission guard: every execute bit
+    on Unix. Windows has no mode bits and knows a program by its name, so there the mode is left as it is.
+    """
+    if let Some(mode) = unix_mode(path.0, true)?:
+        executable = (mode | 73).saturating_resize[u32]()
+        set_file_mode(RustPath.new(path.0), executable).map_err((error) => f"{path.0}: {error}")?
     return admit_fact(path)
 
 

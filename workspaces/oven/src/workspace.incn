@@ -24,8 +24,8 @@ from lock_format import LOCK_NAME, read_lock
 from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
-from rust::std::os::unix::process import CommandExt
-from rust::std::process import Command
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 from error_text import intake_result, json_result, toml_result
 from exit_status import waited_status
 
@@ -542,6 +542,9 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
     if command == "run" and len(members) != 1:
         return Err(ONE_MEMBER)
     executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
+    program = match executable.to_str():
+        Some(text) => str(text)
+        None => return Err("the running Oven's path is not UTF-8 text")
     mut own: list[str] = []
     mut passed: list[str] = []
     mut after = false
@@ -555,8 +558,8 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
     for member in members:
         operand = member_operand(command, member)?
         println(f"workspace member {member.name}: {member.relative}")
-        mut child = Command.new(executable.as_os_str())
-        _ = child.arg0(surface)
+        # Each member runs as this program under the surface's name: on Windows, the file of that name beside it.
+        mut child = named_program(program, host_program(surface))
         for argument in [command] + own + [operand] + passed:
             child.arg(argument)
         outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")?

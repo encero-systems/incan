@@ -18,6 +18,9 @@ from pub::incan_platform.path_components import path_below
 from pub::incan_platform.store import FORMAT_GENERATION
 from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
+from rust::std::env::consts import OS
+from rust::std::path import Path as RustPath
+from pub::incan_platform.path_components import path_below
 from generation_folders import generation_folder, provision_generation
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
@@ -268,16 +271,21 @@ pub def installed_home(executable: Path) -> Result[Option[Path], str]:
     return Ok(Some(candidate))
 
 
-def resolved_location(path: Path) -> Result[Path, str]:
+pub def resolved_location(path: Path) -> Result[Path, str]:
     """
     The one spelling of a home or Bakery: every symbolic link in the part of `path` that exists is resolved, without
-    creating the rest, which a first installation or build has yet to populate.
+    creating the rest, which a first installation or build has yet to populate. Permission and traversal failures
+    are returned to the caller.
     """
     absolute = path.absolute().map_err((error) => f"cannot {error.message()}")?
-    if absolute.exists():
-        return absolute.resolve().map_err((error) => f"cannot {error.message()}")
-    parent = resolved_location(absolute.parent())?
-    return Ok(parent.joinpath(absolute.name()))
+    match absolute.resolve():
+        Ok(resolved) => return Ok(resolved)
+        Err(error) =>
+            ancestor = absolute.parent()
+            if error.kind != "not_found" or ancestor.0 == absolute.0:
+                return Err(f"cannot {error.message()}")
+            parent = resolved_location(ancestor)?
+            return Ok(parent.joinpath(absolute.name()))
 
 
 pub def storage_policy() -> Result[StoragePolicy, str]:
@@ -476,18 +484,29 @@ pub def located(directory: Path, path: str) -> str:
     A manifest path as a usable one: relative to the toolchain `directory`, or as written when absolute.
 
     A relative path is joined lexically with `.` and `..` collapsed, so one artifact named from different documents has
-    one spelling and equal artifacts compare equal.
+    one spelling and equal artifacts compare equal. On Windows a manifest's `/` and the host's `\\` both separate, the
+    joined path is spelled with `\\`, and a drive or network path is absolute.
     """
-    if path.startswith("/"):
+    if RustPath.new(path).is_absolute():
         return path
-    mut parts = directory.0.split("/")
-    for part in path.split("/"):
+    mut separator = "/"
+    if OS == "windows":
+        separator = "\\"
+    mut parts = host_parts(directory.0)
+    for part in host_parts(path):
         if part == "..":
             if len(parts) > 1:
                 parts = parts[:len(parts) - 1]
         elif part != "." and part != "":
             parts.append(part)
-    return "/".join(parts)
+    return separator.join(parts)
+
+
+def host_parts(path: str) -> list[str]:
+    """The text between this host's separators: `/` everywhere, and on Windows also `\\`."""
+    if OS == "windows":
+        return path.replace("\\", "/").split("/")
+    return path.split("/")
 
 
 pub def installed_native_state(producer: Path) -> Result[Path, str]:
@@ -506,6 +525,6 @@ pub def installed(directory: Path) -> bool:
             if let Ok(resolved) = toolchains.resolve():
                 spelled.append(resolved.0)
             for prefix in spelled:
-                if directory.0.startswith(prefix + "/"):
+                if path_below(directory.0, prefix):
                     return true
             return false

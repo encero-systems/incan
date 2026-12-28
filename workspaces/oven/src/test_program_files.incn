@@ -1,0 +1,27 @@
+"""A file's program mark and its count of names are read the same way on every host."""
+
+from rust::std::env::consts import OS
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from files import write
+from program_files import name_count, program_name, unix_mode
+
+
+pub def test_a_second_name_is_counted_and_a_program_is_known_by_its_host_mark() -> Result[None, str]:
+    """
+    1. A file with a second name has two names, through the same route on every host.
+    2. On Unix a program carries an execute bit; on Windows there are no mode bits and `.exe` names a program, in any
+       case.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    first = scratch.path().joinpath("product")
+    write(first, "bytes")?
+    assert name_count(first.0)? == 1
+    io_result(scratch.path().joinpath("second").hardlink_to(first))?
+    assert name_count(first.0)? == 2
+    assert program_name("incan.EXE") and not program_name("incan")
+    match unix_mode("/bin/sh", true)?:
+        Some(mode) => assert OS != "windows" and mode // 64 % 2 == 1, f"{mode}"
+        None => assert OS == "windows"
+    return Ok(None)

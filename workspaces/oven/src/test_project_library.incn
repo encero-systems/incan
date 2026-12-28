@@ -1,7 +1,6 @@
 """A project's test and program units link its shared library, which each of them describes the same way."""
 
 from rust::std::process import Command
-from rust::std::os::unix::process import CommandExt
 from std.environ import get_or
 from std.fs import Path
 from engine_library_records import library_archive
@@ -26,6 +25,8 @@ from scratch import scratch_directory
 from unit import UnitDescription
 from unit_freshness import description_digest
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 const MODULES: FrozenList[str] = [
     "main.incn",
@@ -208,8 +209,7 @@ pub def test_a_program_unit_links_the_shared_library_its_projects_tests_link() -
 
 def described_executable(root: Path, entry: str) -> Result[str, str]:
     """The executable path `oven describe-unit --executable` prints for the program `src/<entry>` of `root`."""
-    result = Command.new(engine_binary())
-        .arg0("oven")
+    result = named_program(engine_binary(), host_program("oven"))
         .args(["describe-unit", f"src/{entry}", "--executable"])
         .current_dir(root.0)
         .env("INCAN_BAKERY", root.joinpath("bakery").0)

@@ -196,7 +196,39 @@ pub fn main_executable_path() -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(all(test, windows, target_pointer_width = "64"))]
 mod tests {
-    use super::{main_executable_base, main_executable_headers};
+    use super::{main_executable_base, main_executable_headers, main_executable_path};
+
+    /// Names the file a copy of this test program moves itself to.
+    const MOVE_TO: &str = "INCAN_IMAGE_LOAD_TEST_MOVE_TO";
+
+    /// A running program that is moved, with another file put in its old place, still finds its own file. The test
+    /// starts a copy of its own program, which moves itself.
+    #[test]
+    fn a_moved_program_finds_its_own_file() -> Result<(), Box<dyn std::error::Error>> {
+        let started = std::env::current_exe()?;
+        if let Some(target) = std::env::var_os(MOVE_TO) {
+            assert_eq!(main_executable_path()?.canonicalize()?, started.canonicalize()?);
+            std::fs::rename(&started, &target)?;
+            std::fs::write(&started, b"another program")?;
+            assert_eq!(
+                main_executable_path()?.canonicalize()?,
+                std::path::Path::new(&target).canonicalize()?
+            );
+            return Ok(());
+        }
+        let directory = incan_stdlib_tempfile::tempdir()?;
+        let copy = directory.path().join("moving_program.exe");
+        std::fs::copy(&started, &copy)?;
+        let moved = directory.path().join("moved_program.exe");
+        let output = std::process::Command::new(&copy)
+            .args(["--exact", "image_load::tests::a_moved_program_finds_its_own_file"])
+            .env(MOVE_TO, &moved)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert!(moved.is_file(), "the copy did not run this test");
+        assert_eq!(std::fs::read(&copy)?, b"another program");
+        Ok(())
+    }
 
     /// The section named `.text` in the mapped headers holds the address of a function of this program.
     #[test]

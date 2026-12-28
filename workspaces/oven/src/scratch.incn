@@ -1,5 +1,6 @@
 """Temporary directories for the contracts that write files."""
 
+from rust::std::path import Path as RustPath
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
@@ -9,6 +10,7 @@ from pub::incan_platform.resident_processes import remove_resident_scratch
 from observation import FileMetadata, ObservationClock, file_metadata
 from request_directory import working_directory
 from request_environment import STEP_SCRATCH, environment_value, temporary_root
+from target_selection import host_program
 from pub::incan_platform.error_text import io_result
 
 
@@ -57,7 +59,7 @@ def scratch_root() -> Result[Path, str]:
     match environment_value(STEP_SCRATCH)?:
         None => return Ok(Path(temporary_root()?))
         Some(root) =>
-            if root.startswith("/"):
+            if RustPath.new(root).is_absolute():
                 return Ok(Path(root))
             return Ok(Path(working_directory()?).joinpath(root))
 
@@ -68,7 +70,7 @@ pub def close_resident_scratch() -> None:
         return
     directory = Path(RESIDENT_SCRATCH.directory)
     RESIDENT_SCRATCH.select("")
-    launcher = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
+    launcher = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/{host_program("incan")}"))
     if let Err(message) = remove_resident_scratch(launcher, directory):
         assert false, message
 

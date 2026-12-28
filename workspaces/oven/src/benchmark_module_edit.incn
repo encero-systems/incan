@@ -15,6 +15,8 @@ from engine_messages import Message, Stop
 from engine_wire import zero_id
 from home_paths import release_directory_at
 from toolchain import located
+from archive_tools import tar_program
+from target_selection import host_program
 from error_text import hash_result, json_result
 from files import parse_json
 from json_fields import required_int, required_text
@@ -80,14 +82,14 @@ model Bench:
         io_result(checkout.mkdir(true, false))?
         mut target = checkout.joinpath("hello.incn")
         mut edited = target.clone()
-        mut binary = checkout.joinpath("target/incan/release/bin/hello")
+        mut binary = checkout.joinpath("target/incan/release/bin").joinpath(host_program("hello"))
         mut before = "code == 0 or code == 1"
         mut after = "code in [0, 1]"
         if subject == "oven":
-            _ = run_command("tar", ["-xf", archive.0, "-C", checkout.0])?
+            _ = run_command(tar_program(), ["-xf", archive.0, "-C", checkout.0])?
             target = checkout.joinpath("workspaces/oven")
             edited = target.joinpath("src/compiler_refusals.incn")
-            binary = target.joinpath("target/incan/release/bin/oven")
+            binary = target.joinpath("target/incan/release/bin").joinpath(host_program("oven"))
             before = "report.code == 0 or report.code == 1"
             after = "report.code in [0, 1]"
         else:
@@ -123,7 +125,7 @@ model Bench:
         _ = io_result(checkout.rename(root.joinpath("warm-src")))?
         io_result(checkout.mkdir(true, false))?
         if subject == "oven":
-            _ = run_command("tar", ["-xf", archive.0, "-C", checkout.0])?
+            _ = run_command(tar_program(), ["-xf", archive.0, "-C", checkout.0])?
         save(edited, replacement)?
         cold_trace = root.joinpath("cold-trace")
         cold = self.sample(root, target, cold_trace, root.joinpath("cold-store"), "cold")?

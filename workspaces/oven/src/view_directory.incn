@@ -1,8 +1,11 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
+from rust::std::path import Path as RustPath
+from rust::std::env::consts import OS
 from pub::incan_platform.names import immutable_file_name, name_leads_to
-from rust::std::fs import OpenOptions, Permissions, copy as copy_file, metadata, rename, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::fs import OpenOptions, copy as copy_file, metadata, rename
+from rust::incan_std_primitives::file_mode import set_file_mode
+from pub::incan_platform.owner_only import restrict_to_owner
 from rust::std::process import id
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -17,7 +20,7 @@ from home_paths import installed
 from jec import begin as begin_work, record as record_work
 from json_fields import required_text
 from observation import FileMetadata, PROVEN_STAMP_PREFIX, ObservationClock, file_metadata, observe, query_status
-from publication import place
+from publication import place, replace_entry
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.directory_moves import rename_directory
 from pub::incan_platform.store.failure_kind import StoreFailure
@@ -95,7 +98,11 @@ def view_unit_directory(
     # 2. Only the publisher can write the copies before their receipts are bound.
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
     private = scratch.path()
-    set_permissions(private.0, Permissions.from_mode(PRIVATE_DIRECTORY)).map_err((error) => f"{private.0}: {error}")?
+    # Windows has no mode bits; there the folder's access list names only its owner.
+    if OS == "windows":
+        restrict_to_owner(private.0)?
+    else:
+        set_file_mode(RustPath.new(private.0), PRIVATE_DIRECTORY).map_err((error) => f"{private.0}: {error}")?
     staged = private.joinpath("view")
     io_result(staged.mkdir(false, false))?
     for file in files:
@@ -254,8 +261,9 @@ def swap_in(staged: Path, destination: Path) -> Result[None, str]:
     """Replace the exclusively held view, waiting for held files on each move and restoring it if placement fails."""
     if not destination.is_dir() and not destination.is_symlink():
         return rename_directory(staged.0, destination.0)
+    sweep_retired(destination)
     retired = Path(f"{destination.0}.retired-{id()}")
-    rename_directory(destination.0, retired.0)?
+    rename_directory(destination.0, retired.0).map_err((error) => f"{error}{open_member_hint()}")?
     match rename_directory(staged.0, destination.0):
         Ok(_) =>
             if retired.is_symlink():
@@ -268,6 +276,27 @@ def swap_in(staged: Path, destination: Path) -> Result[None, str]:
                 (rollback) => f"{destination.0}: {error}; restoring view: {rollback}",
             )?
             return Err(f"{destination.0}: {error}")
+
+
+def sweep_retired(destination: Path) -> None:
+    """
+    Remove earlier views of `destination` that a swap renamed aside but could not remove, as Windows refuses while a
+    file in one is open; one that is still held stays for a later swap.
+    """
+    prefix = f"{destination.name()}.retired-"
+    match destination.parent().iterdir():
+        Ok(entries) =>
+            for entry in entries:
+                if entry.name().startswith(prefix) and entry.is_dir() and not entry.is_symlink():
+                    _ = entry.remove_tree()
+        Err(_) => pass
+
+
+def open_member_hint() -> str:
+    """What a refused view swap says on Windows, which refuses to rename a folder while a file in it is open."""
+    if OS == "windows":
+        return "; a file in the view may be open in another program, such as an editor or a virus scan"
+    return ""
 
 
 def same_file(source: Path, view: Path, digest: str) -> bool:
@@ -423,7 +452,7 @@ def publish_file_view(source: Path, destination: Path, digest: str, program: boo
     make_directory(destination.parent())?
     staged = Path(f"{destination.0}.view-{id()}")
     clone(source, staged, program)?
-    rename(staged.0, destination.0).map_err((error) => f"{destination.0}: {error}")?
+    replace_entry(staged, destination).map_err((error) => f"{destination.0}: {error}")?
     # Certify the bytes and metadata at the published path once, while making the changed view.
     if let Some(stamp) = matched_view_stamp(source, destination, digest, just_published=true):
         return Ok(stamp)
@@ -436,7 +465,7 @@ pub def clone(source: Path, destination: Path, program: bool) -> Result[None, st
     mut mode = OPEN_FILE
     if program:
         mode = OPEN_PROGRAM
-    set_permissions(destination.0, Permissions.from_mode(mode)).map_err((error) => f"{destination.0}: {error}")?
+    set_file_mode(RustPath.new(destination.0), mode).map_err((error) => f"{destination.0}: {error}")?
     # A clone keeps the payload's modification time, so an unchanged view is recognized without reading it.
     modified = metadata(source.0).map_err((error) => f"{source.0}: {error}")?.modified().map_err(
         (error) => f"{source.0}: {error}",

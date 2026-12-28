@@ -1,7 +1,8 @@
 """Reuse contracts: an unchanged unit is keyed from metadata alone, and any relevant change is a different key."""
 
-from rust::std::fs import Permissions, metadata, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::std::fs import metadata
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
@@ -1069,7 +1070,7 @@ def verify_relative_dependency_evidence(
 
 def damage(path: Path, text: str) -> Result[None, str]:
     """Overwrite a sealed payload file, as a stray tool would, past its read-only permissions."""
-    set_permissions(path.0, Permissions.from_mode(420)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(path.0), 420u32).map_err((error) => str(error))?
     return io_result(path.write_text(text, "utf-8", "strict", None))
 
 

@@ -1,7 +1,9 @@
 """A packed tree holds what its archive unpacks to, and an installation stages it as it stages that archive."""
 
-from rust::std::fs import Permissions, hard_link, set_permissions, symlink_metadata
-from rust::std::os::unix::fs import PermissionsExt, symlink
+from rust::std::fs import hard_link, symlink_metadata
+from rust::std::path import Path as RustPath
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::incan_std_primitives::filesystem import create_symlink
 from rust::incan_std_primitives::file_status import FileStatus
 from pub::incan_platform.store.backing import file_id_text
 from rust::std::process import Command
@@ -18,7 +20,7 @@ from observation import observed_metadata
 from release_signature_fixtures import ISSUER, WORKFLOW, trusted_root
 from release_trust import stamp_of
 from scratch import scratch_directory
-from toolchain_adopt import admit_packed_tree, stage_packed_tree
+from toolchain_adopt import admit_packed_tree, packed_mode, stage_packed_tree
 from toolchain_tar import ArchivePayloads
 
 
@@ -56,7 +58,8 @@ pub def test_staging_a_packed_tree_refuses_what_the_archive_route_refuses() -> R
     root = scratch.path()
     linked = root.joinpath("linked.toolchain")
     fixture(linked.joinpath("toolchain.json"), "{}\n")?
-    symlink(linked.joinpath("toolchain.json").0, linked.joinpath("alias.json").0).map_err((error) => str(error))?
+    alias = create_symlink(RustPath.new(linked.joinpath("toolchain.json").0), RustPath.new(linked.joinpath("alias.json").0))
+    alias.map_err((error) => str(error))?
     refused(linked, root.joinpath("linked-stage"), "is neither a directory nor a regular file")?
     reserved = root.joinpath("reserved.toolchain")
     fixture(reserved.joinpath("sysroot/lib/librustc.so"), "runtime\n")?
@@ -65,7 +68,7 @@ pub def test_staging_a_packed_tree_refuses_what_the_archive_route_refuses() -> R
     writable = root.joinpath("writable.toolchain")
     fixture(writable.joinpath("toolchain.json"), "{}\n")?
     manifest = writable.joinpath("toolchain.json")
-    set_permissions(manifest.0, Permissions.from_mode(438u32)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(manifest.0), 438u32).map_err((error) => str(error))?
     refused(writable, root.joinpath("writable-stage"), "./toolchain.json has mode 0000666, which no pack writes")?
     # A file linked from outside the tree is refused: an archive's hard links name only its own members.
     shared = root.joinpath("shared.toolchain")
@@ -98,10 +101,10 @@ def staged_pack(root: Path, stage: Path) -> Result[ArchivePayloads, str]:
     links to its payload outside the stage. Each is retained as the pack retains it.
     """
     fixture(stage.joinpath("bin/tool"), "#!/bin/sh\n")?
-    set_permissions(stage.joinpath("bin/tool").0, Permissions.from_mode(493u32)).map_err((error) => str(error))?
+    set_file_mode(RustPath.new(stage.joinpath("bin/tool").0), 493u32).map_err((error) => str(error))?
     for name in ["lib/a.rlib", "lib/b.rlib"]:
         fixture(stage.joinpath(name), "library bytes\n")?
-        set_permissions(stage.joinpath(name).0, Permissions.from_mode(292u32)).map_err((error) => str(error))?
+        set_file_mode(RustPath.new(stage.joinpath(name).0), 292u32).map_err((error) => str(error))?
     payload = root.joinpath("payload/native.rlib")
     fixture(payload, "native bytes\n")?
     io_result(payload.chmod(true))?
@@ -145,7 +148,7 @@ def member_lines(
         entry = directory.joinpath(name)
         path = prefix + name
         metadata = symlink_metadata(entry.0).map_err((error) => str(error))?
-        mode = int(metadata.permissions().mode() & 511u32)
+        mode = packed_mode(entry, metadata)?
         seconds = metadata.modified().map_err((error) => str(error))?.duration_since(UNIX_EPOCH).map_err(
             (error) => str(error),
         )?.as_secs()

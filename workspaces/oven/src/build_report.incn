@@ -5,8 +5,6 @@ took. The build itself is the ordinary `build` of the same arguments; the report
 """
 
 from rust::std::env import current_exe
-from rust::std::os::unix::process import CommandExt
-from rust::std::process import Command
 from rust::std::time import Instant
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -19,6 +17,8 @@ from home_paths import TOOLCHAIN
 from error_text import hash_result, json_result
 from pub::incan_platform.error_text import io_result
 from exit_status import waited_status
+from pub::incan_platform.program_name import named_program
+from target_selection import host_program
 
 
 pub model ReportRequest:
@@ -67,8 +67,8 @@ pub def reported_build(surface: str, request: ReportRequest, expected: list[str]
     `binary:` lines become its artifacts; otherwise `expected` names the Incan artifacts the build writes.
     """
     executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
-    mut child = Command.new(executable.as_os_str())
-    _ = child.arg0(surface)
+    # On Windows the surface is the program file of that name beside this one, `oven.exe` beside `incan.exe`.
+    mut child = named_program(str(executable.to_string_lossy()), host_program(surface))
     child.arg("build")
     for argument in request.remaining:
         child.arg(argument)

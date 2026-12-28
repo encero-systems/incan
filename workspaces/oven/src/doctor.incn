@@ -5,16 +5,17 @@ The report names the running program, the home and its toolchains, where `incan`
 on `PATH` and in the home's `bin`, and the editor settings that use them. 0.5.1's Cargo sections are gone with Cargo.
 """
 
-from rust::std::env import current_exe
+from rust::std::env import current_exe, split_paths, var_os
 from rust::std::fs import metadata, read_link
-from rust::std::os::unix::fs import PermissionsExt
-from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.target_names import TargetNames
 from cli_help import render
 from home_paths import TOOLCHAIN, home
+from target_selection import build_host
 from toolchain import installed_versions
 from error_text import json_result
+from program_files import program_name, unix_mode
 
 pub const DOCTOR_USAGE: str = "incan tools doctor [--format text|json]"
 const PROGRAMS: FrozenList[str] = ["incan", "oven", "incan-lsp"]
@@ -72,7 +73,7 @@ pub def doctor(format: str) -> Result[i32, str]:
                 Ok(found) => installed = found
                 Err(reason) => home_text = f"{directory.0} (toolchains unavailable: {reason})"
             for program in PROGRAMS:
-                bin[program] = entry(directory.joinpath("bin").joinpath(program).0)
+                bin[program] = entry(directory.joinpath("bin").joinpath(program_file(program)).0)
     mut resolved: Dict[str, Option[Entry]] = {}
     for program in PROGRAMS:
         resolved[program] = on_path(program)
@@ -112,20 +113,32 @@ def entry(path: str) -> Entry:
         Ok(target) => found.symlink_target = Some(str(target.display()))
         Err(_) => pass
     match metadata(path):
-        Ok(info) => found.executable = info.is_file() and int(info.permissions().mode()) // 64 % 2 == 1
+        Ok(info) =>
+            if info.is_file():
+                found.executable = match unix_mode(path, true):
+                    Ok(Some(mode)) => mode // 64 % 2 == 1
+                    Ok(None) => program_name(Path(path).name())
+                    Err(_) => false
         Err(_) => pass
     return found
 
 
 def on_path(program: str) -> Option[Entry]:
-    """The first `PATH` directory that holds an executable `program`."""
-    for directory in get_or("PATH", "").split(":"):
-        if directory == "":
-            continue
-        candidate = entry(Path(directory).joinpath(program).0)
-        if candidate.exists and candidate.executable:
-            return Some(candidate)
+    """The first `PATH` directory that holds an executable `program`, split as this host separates `PATH`."""
+    if let Some(search) = var_os("PATH"):
+        name = program_file(program)
+        for directory in split_paths(search):
+            if directory.as_os_str().is_empty():
+                continue
+            candidate = entry(str(directory.join(name).to_string_lossy()))
+            if candidate.exists and candidate.executable:
+                return Some(candidate)
     return None
+
+
+def program_file(program: str) -> str:
+    """The file name of the program `program` on this host, such as `incan.exe` on Windows."""
+    return TargetNames(triple=build_host()).executable(program)
 
 
 def described(found: Entry, label: str) -> list[str]:

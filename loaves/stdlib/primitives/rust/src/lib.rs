@@ -17,7 +17,6 @@ pub mod channel;
 pub mod collections;
 pub mod crumb;
 pub mod directory;
-mod environment_names;
 pub mod errors;
 pub mod file;
 pub mod file_mode;
@@ -50,7 +49,8 @@ pub mod tree_removal;
 pub use incan_crumb_codec::unicode_names;
 pub mod validation;
 
-pub use environment_names::{environment_name_key, same_environment_name};
+// The one comparison of environment names lives with the grants that decide by it.
+pub use incan_authority::environment_names::{environment_name_key, same_environment_name};
 pub use os_text::{os_string_bytes, os_string_from_bytes};
 pub use reflection::{HasClassName, HasFieldInfo, HasFieldValueReflection, HasTypeClassName};
 

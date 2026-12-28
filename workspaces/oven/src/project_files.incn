@@ -56,6 +56,12 @@ pub def project_file(file: Path) -> Result[bool, str]:
     an exactly named link needs its target checked. Elsewhere the directory's listing, which holds the stored
     spelling, is read when the volume may have found the file under another spelling.
     """
+    if OS == "windows":
+        # A Windows volume finds the file under any case; its directory's listing holds the stored spelling.
+        if not file.is_file():
+            return Ok(false)
+        inspect_directory(file)?
+        return Ok(true)
     if OS != "macos":
         if not file.is_file():
             return Ok(false)

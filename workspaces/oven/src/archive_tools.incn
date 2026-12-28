@@ -1,0 +1,17 @@
+"""Select the host archive program used by toolchain installation."""
+
+from rust::std::env import var_os
+from rust::std::env::consts import OS
+
+
+pub def tar_program() -> str:
+    """
+    The `tar` that lists and unpacks an archive: the one on `PATH`, and on Windows the system's own `tar.exe` in
+    `System32`, since another `tar` found first (Git's GNU tar) reads a drive letter as a remote host.
+    """
+    if OS != "windows":
+        return "tar"
+    mut root = "C:\\Windows"
+    if let Some(value) = var_os("SystemRoot"):
+        root = str(value.to_string_lossy())
+    return f"{root}\\System32\\tar.exe"

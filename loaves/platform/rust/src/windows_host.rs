@@ -6,7 +6,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod readable_wait;
 
 /// Create a process whose first thread waits to be resumed.
 const CREATE_SUSPENDED: u32 = 0x4;
@@ -28,6 +30,8 @@ const POLL_READABLE: i16 = 0x300;
 const ERROR_ACCESS_DENIED: i32 = 5;
 /// `POLLWRNORM`: what `POLLOUT` means to `WSAPoll`.
 const POLL_WRITABLE: i16 = 0x10;
+/// `WSAEINTR`: another thread ended every request on the socket.
+const INTERRUPTED: i32 = 10004;
 /// Winsock 2.2, the version every supported Windows has.
 const WINSOCK_VERSION: u16 = 0x202;
 
@@ -365,14 +369,10 @@ pub fn set_nofile(_soft: u64, _hard: u64) -> io::Result<()> {
     ))
 }
 
-/// Wait until one of the sockets `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms`
-/// passes; a negative timeout waits without bound. Whether one did. A negative descriptor is ignored, as a closed
-/// connection's is. Nothing is read or consumed. The descriptors are socket handles: `WSAPoll` waits on nothing else.
-/// A connection that this process itself shuts down does not end the wait, as it ends that of `wait_socket`.
-///
-/// The bound ends at a tick of the system's clock, about every 16 milliseconds. So a wait can end about that long after
-/// its bound, and one with a bound shorter than a tick can end before it; a caller that needs at least that time
-/// compares the clock itself.
+/// Wait until a socket can be read, closes or fails, or the timeout passes; negative timeouts wait without bound.
+/// Nothing is consumed. Closed negative descriptors are ignored. Bounded waits on at most 63 connections owned by
+/// this Platform use an overlapped receive and a precise timer. Other sockets and listeners use the system poll,
+/// whose timeout ends at a clock tick. A connection shut down locally does not necessarily end the wait.
 pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
     start_winsock()?;
     // `WSAPoll` reports an ignored entry as an invalid one, so closed descriptors are left out.
@@ -395,13 +395,31 @@ pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
         std::thread::sleep(Duration::from_millis(milliseconds));
         return Ok(false);
     }
-    poll(&mut polled, timeout_ms)
+    let started = Instant::now();
+    loop {
+        let passed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let rest = if timeout_ms < 0 {
+            -1
+        } else {
+            timeout_ms.saturating_sub(passed).max(0)
+        };
+        let found = match u64::try_from(rest) {
+            Ok(milliseconds @ 1..) => readable_wait::input_within(&mut polled, Duration::from_millis(milliseconds)),
+            _ => system_poll(&mut polled, rest),
+        };
+        match found {
+            // Another thread ended what this process had waiting on a socket, to shut one direction down.
+            Err(error) if error.raw_os_error() == Some(INTERRUPTED) => {}
+            result => return result,
+        }
+    }
 }
 
-/// Wait on one socket until it can be read or written, has hung up or failed, or `timeout_ms` passes.
+/// Wait on one socket until it can be read or written, has hung up or failed, or `timeout_ms` passes,
+/// which ends at a clock tick, some milliseconds early or late.
 pub(crate) fn poll_socket(socket: usize, writing: bool, timeout_ms: i64) -> io::Result<bool> {
     let events = if writing { POLL_WRITABLE } else { POLL_READABLE };
-    poll(
+    system_poll(
         &mut [PollSocket {
             socket,
             events,
@@ -411,8 +429,9 @@ pub(crate) fn poll_socket(socket: usize, writing: bool, timeout_ms: i64) -> io::
     )
 }
 
-/// Wait on the sockets of `polled`, which names at least one; a negative timeout waits without bound.
-fn poll(polled: &mut [PollSocket], timeout_ms: i64) -> io::Result<bool> {
+/// Ask `WSAPoll` about the sockets of `polled`, which names at least one. A negative timeout waits without bound, and
+/// another one ends at a tick of the system's clock, some milliseconds early or late.
+fn system_poll(polled: &mut [PollSocket], timeout_ms: i64) -> io::Result<bool> {
     let timeout = i32::try_from(timeout_ms.max(-1)).unwrap_or(i32::MAX);
     let count = u32::try_from(polled.len()).map_err(|_| io::Error::other("too many sockets to wait on"))?;
     // SAFETY: `polled` holds `count` initialized records that live for the call; it writes only their `returned`.
@@ -446,7 +465,8 @@ mod tests {
         CREATE_SUSPENDED, GetCurrentProcess, NOFILE_UNLIMITED, first_captured_thread, first_listed_thread, read_nofile,
         resume, set_nofile, spawn_in_job, wait_readable,
     };
-    use crate::{LocalStream, stream_descriptor};
+    use crate::windows_sockets::connect_without_overlap;
+    use crate::{LocalListener, LocalStream, stream_descriptor};
     use std::io::{self, Read, Write};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -645,6 +665,49 @@ mod tests {
         assert!(!wait_readable(&waited, 20)?);
         let _caller = std::net::TcpStream::connect(listener.local_addr()?)?;
         assert!(wait_readable(&waited, 10_000)?);
+        Ok(())
+    }
+
+    /// A socket of other code that takes no overlapped request, on which a receive would wait until input comes, still
+    /// ends a wait at its bound, alone and beside a connection of the Platform.
+    #[test]
+    fn a_socket_of_other_code_keeps_the_bound() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = crate::test_folder::TestFolder::new("foreign-socket-wait")?;
+        let path = folder.path().join("s");
+        let path = path.to_str().ok_or("not Unicode")?;
+        let listener = LocalListener::bind(path)?;
+        let other = connect_without_overlap(path)?;
+        let (far, _) = listener.accept()?;
+        let (near, _far) = LocalStream::pair()?;
+        let read = i64::try_from(std::os::windows::io::AsRawSocket::as_raw_socket(&other))?;
+        std::thread::scope(|threads| {
+            // Ends a wait that would not end by itself, so a failure is no endless test.
+            let writer = threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                (&far).write_all(b"a")
+            });
+            let started = Instant::now();
+            let found = [
+                wait_readable(&[read], 20)?,
+                wait_readable(&[stream_descriptor(&near), read], 20)?,
+            ];
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "two waits of 20 ms took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(found, [false, false]);
+            writer.join().map_err(|_| io::Error::other("the writer panicked"))??;
+            assert!(wait_readable(&[read], 1_000)?);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        // A pending receive owns a lease even if its caller drops the stream before cancellation completes.
+        let number = usize::try_from(stream_descriptor(&near))?;
+        let lease = crate::windows_sockets::connection_lease(number).ok_or("connection was not registered")?;
+        drop(near);
+        assert!(crate::windows_sockets::connection_lease(number).is_some());
+        drop(lease);
+        assert!(crate::windows_sockets::connection_lease(number).is_none());
         Ok(())
     }
 }

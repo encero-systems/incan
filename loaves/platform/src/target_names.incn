@@ -76,6 +76,21 @@ pub model TargetNames:
         """Whether `name` is one of the target's dynamic libraries; a Windows import library or debug file is not."""
         return name.startswith(self.dynamic_prefix()) and name.endswith(self.dynamic_suffix())
 
+    pub def static_library(self, stem: str) -> str:
+        """The file name of the static library `stem`: `<stem>.lib` on an MSVC target, `lib<stem>.a` elsewhere."""
+        if self.triple.endswith("-windows-msvc"):
+            return f"{stem}.lib"
+        return f"lib{stem}.a"
+
+    pub def is_static_library(self, name: str) -> bool:
+        """
+        Whether `name` is one of the target's static libraries: `<stem>.lib` on an MSVC target, where a dynamic
+        library's import library `<stem>.dll.lib` is not one, and `lib<stem>.a` elsewhere.
+        """
+        if self.triple.endswith("-windows-msvc"):
+            return name.endswith(".lib") and not name.endswith(".dll.lib") and name != ".lib"
+        return name.startswith("lib") and name.endswith(".a") and len(name) > 5
+
     pub def is_compiler_library(self, name: str) -> bool:
         """
         Whether `name` is the Rust compiler library of a rustc-dev component: `rustc_driver-<hash>.dll` on Windows,

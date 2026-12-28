@@ -139,8 +139,8 @@ def test_a_pool_path_from_a_caller_or_a_regular_file_is_never_used() -> Result[N
     text = "a user's own notes\n"
     io_result(notes.write_text(text, "utf-8", "strict", None))?
     begin_environment(Some([
-        EnvironmentEntry(name="INCAN_JOB_POOL".encode(), value=f"4:{notes.0}".encode()),
-        EnvironmentEntry(name="INCAN_JOB_SHARE".encode(), value="512".encode()),
+        EnvironmentEntry.text("INCAN_JOB_POOL", f"4:{notes.0}"),
+        EnvironmentEntry.text("INCAN_JOB_SHARE", "512"),
     ]))
     flags = request_job_flags()
     spare = WorkerJobs.for_request().held_tokens() - 1

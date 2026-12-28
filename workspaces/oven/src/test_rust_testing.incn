@@ -275,7 +275,7 @@ def verify_debug_information_policy() -> Result[None, str]:
             c_headers=[],
         )
         default = description_digest(unit)?
-        begin_environment(Some([EnvironmentEntry(name=DEBUG_INFO_SETTING.encode(), value="full".encode())]))
+        begin_environment(Some([EnvironmentEntry.text(str(DEBUG_INFO_SETTING), "full")]))
         full = description_digest(unit)
         full_flags = native_arguments("debug")
         end_environment()

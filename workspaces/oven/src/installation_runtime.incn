@@ -14,8 +14,8 @@ from pub::incan_platform.directory_retention import (
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
 from pub::incan_platform.trace import Operation
 from rust::std::env::consts import OS
-from rust::std::fs import Permissions, set_permissions
-from rust::std::os::unix::fs import PermissionsExt
+from rust::incan_std_primitives::file_mode import set_file_mode
+from rust::std::path import Path as RustPath
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.path_components import is_portable_relative_path
@@ -91,7 +91,7 @@ def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, st
         library = destination.joinpath(member)
         # A release's source runtime is read-only. Only this privately copied directory needs to be writable.
         directory = library.parent()
-        set_permissions(directory.0, Permissions.from_mode(493)).map_err((error) => f"{directory.0}: {error}")?
+        set_file_mode(RustPath.new(directory.0), 493).map_err((error) => f"{directory.0}: {error}")?
         io_result(library.unlink())?
         _ = io_result(asset.copy(library, true, true))?
     return Ok(None)
@@ -185,6 +185,13 @@ pub def installed_runtime(
     return Ok(selected)
 
 
+def slashed(path: str) -> str:
+    """A host path with each of its separators spelled `/`: on Windows `\\` is one too."""
+    if OS == "windows":
+        return path.replace("\\", "/")
+    return path
+
+
 def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str) -> Result[InstalledRuntime, str]:
     """Decode normalized placement fields without reopening the installation or its selected tree."""
     root = required_text(document.value, "root")?
@@ -193,13 +200,13 @@ def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str
     scope = required_text(document.value, "install_scope")?
     if schema != PROFILE or len(document.value.keys()) != 5 or document.path != toolchain.sysroot or document.stamp == "":
         return Err(f"{document.path}: invalid installed Rust runtime document")
-    if scope != Path(toolchain.sysroot).parent().0 or not root.startswith("/") or len(digest) != 64:
+    if scope != Path(toolchain.sysroot).parent().0 or not RustPath.new(root).is_absolute() or len(digest) != 64:
         return Err(f"{document.path}: invalid retained Rust runtime scope or identity")
     for character in digest:
         if character not in "0123456789abcdef":
             return Err(f"{document.path}: invalid retained Rust runtime digest")
     if not is_portable_relative_path(member):
         return Err(f"{document.path}: invalid retained Rust runtime member")
-    if not root.endswith(f"/{digest}/{member}"):
+    if not slashed(root).endswith(f"/{digest}/{member}"):
         return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")
     return Ok(InstalledRuntime(root=root, member=member, digest=digest, install_scope=scope))

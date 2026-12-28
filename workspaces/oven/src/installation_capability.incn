@@ -10,6 +10,7 @@ from frozen_inputs import Document
 from json_fields import required_text
 from observation import observe
 from rust_target import decoded, host_triple
+from target_selection import host_program
 from toolchain_types import InstalledCompiler
 
 const PLAN_ONLY: str = "incan.driver-capabilities/1"
@@ -173,7 +174,7 @@ pub def probe_driver_capability(
     """Prove the driver against the current contract or its exact previously admitted seed contract."""
     path = Path(driver)
     before = verified_fact(path)?
-    rustc = Path(sysroot).joinpath("bin/rustc")
+    rustc = Path(sysroot).joinpath("bin").joinpath(host_program("rustc"))
     rustc_stamp = observe(rustc)?.stamp
     host = host_triple(rustc.0)?
     checker = match seed:
