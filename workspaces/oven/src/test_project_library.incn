@@ -66,7 +66,13 @@ def demo_project(root: Path) -> Result[None, str]:
 
 
 pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str]:
-    """A project's test module names the shared library and leaves out every test module of the source root."""
+    """
+    A project's tests share its ordinary modules and leave out the other test modules.
+
+    1. Share ordinary modules and program entries, excluding test modules.
+    2. Select an authored library root through ordinary layout precedence, even when it is the only module.
+    3. Leave a source root of tests alone without a shared library.
+    """
     scratch = scratch_directory()?
     root = scratch.path()
     demo_project(root)?
@@ -87,8 +93,28 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
         io_result(root.joinpath("src").joinpath(name).unlink())?
     entry_only = with_project_library(project_unit(root, "test_reader.incn"))?
     assert entry_only.project_library == Some("demo_app" + LIBRARY_SUFFIX)
-    # A source root of tests alone has nothing to share.
+    # The library root is also an ordinary module, and becomes the shared library's authored entry.
+    library_root = root.joinpath("src/lib.incn")
+    write(library_root, "pub def answer() -> int:\n    return 42\n")?
+    _, provided = source_modules(src)?
+    assert library_root.0 in provided
+    authored = shared_library(entry_only, "demo_app" + LIBRARY_SUFFIX)?
+    assert authored.source == library_root.0
+    # A source root with only a library and tests still shares the library root.
     io_result(root.joinpath("src/main.incn").unlink())?
+    assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == entry_only.project_library
+    # The same import search order chooses the root's alternate layouts without a generated competing module.
+    io_result(library_root.unlink())?
+    make_directory(root.joinpath("src/lib"))?
+    layouts = ["lib.incan", "lib/mod.incn", "lib/mod.incan", "lib/__init__.incn", "lib/__init__.incan"]
+    for layout in layouts:
+        candidate = src.joinpath(layout)
+        write(candidate, "pub def answer() -> int:\n    return 42\n")?
+    for layout in layouts:
+        candidate = src.joinpath(layout)
+        assert shared_library(entry_only, "demo_app" + LIBRARY_SUFFIX)?.source == candidate.0
+        io_result(candidate.unlink())?
+    # A source root of tests alone has nothing to share.
     assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == None
     return Ok(None)
 

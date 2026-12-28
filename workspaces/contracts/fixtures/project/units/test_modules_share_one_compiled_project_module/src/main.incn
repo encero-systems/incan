@@ -1,4 +1,4 @@
-# behavior: two test modules that import one project module compile the project's modules once, then reuse them
+# behavior: tests share compiled project modules, including a library root imported by the program and tests
 # environment:
 #   INCAN_BAKERY=target/case-bakery
 # cli-commands:
@@ -9,9 +9,11 @@
 #   unit test_modules_share_one_compiled_project_module_project_library library:
 # expect-trace-at-most-once:
 #   unit test_modules_share_one_compiled_project_module_project_library library: compiled
+from lib import answer
 from shapes import Square, area
 
 
 def main() -> None:
-    """Print the area of a square of side 3."""
+    """Print the square's area and the shared library's answer."""
     println(str(area(Square(side=3))))
+    println(answer())
