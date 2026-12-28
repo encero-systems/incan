@@ -265,11 +265,8 @@ impl TypeChecker {
             return true;
         }
         if !self.types_compatible(&actual_storage, &expected_storage) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&actual),
-                expression.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&expected, &actual, expression.span));
         }
         true
     }

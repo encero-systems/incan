@@ -164,6 +164,8 @@ mod canonical_remapping_tests;
 #[cfg(test)]
 mod foreign_parent_tests;
 #[cfg(test)]
+mod import_scope_tests;
+#[cfg(test)]
 pub(in crate::typechecker) mod lazy_layout_tests;
 #[cfg(test)]
 mod nominal_origin_tests;

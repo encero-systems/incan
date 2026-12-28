@@ -65,9 +65,7 @@ mod tests {
             reference.cache_transitive_pub_export_semantics(library);
         }
         for (name, identity) in interface.public_library_type_identities.iter() {
-            reference
-                .public_library_type_identities
-                .install(name.clone(), identity.clone());
+            reference.public_library_type_identities.install_scoped(name, identity);
         }
         let mut actual = TypeChecker::new();
         actual.set_loaves(Arc::clone(&loaves));
@@ -107,6 +105,7 @@ mod tests {
 
     /// The reverse directory visits only matching qualified routes and follows local overrides, mutation and reuse.
     fn canonical_binding_index_tracks_its_owners() {
+        lexical_rows_restore_their_owners();
         use crate::typechecker::public_library_types::{LibraryTypeRows, PublicLibraryTypeIdentity};
         let identity = PublicLibraryTypeIdentity::new("provider", &["Value".into()]);
         let other = PublicLibraryTypeIdentity::new("other", &["Value".into()]);
@@ -147,6 +146,57 @@ mod tests {
         assert_eq!(names(&copy, &identity), ["pub::alias::Value"]);
         rows.install_base(base);
         assert_eq!(names(&rows, &identity), ["pub::provider::Value"]);
+    }
+
+    /// Provider collection restores displaced aliases and their publication ownership, including repeated writes,
+    /// removals and in-place mutation; declaration-qualified evidence remains available afterwards.
+    fn lexical_rows_restore_their_owners() {
+        use crate::typechecker::public_library_types::{LibraryTypeRows, PublicLibraryTypeIdentity};
+        scoped_admission_keeps_aliases_out();
+        let original = PublicLibraryTypeIdentity::new("original", &["Value".into()]);
+        let foreign = PublicLibraryTypeIdentity::new("foreign", &["Value".into()]);
+        let mut rows = LibraryTypeRows::default();
+        rows.insert("Own".into(), original.clone());
+        rows.install("Installed".into(), original.clone());
+        rows.install("Mutated".into(), original.clone());
+        let before = rows.published();
+        rows.begin_lexical_scope();
+        rows.insert("Own".into(), foreign.clone());
+        rows.insert("Own".into(), foreign.clone());
+        rows.remove("Installed");
+        rows.insert("New".into(), foreign.clone());
+        if let Some(row) = rows.get_mut("Own") {
+            *row = foreign.clone();
+        }
+        if let Some(row) = rows.get_mut("Mutated") {
+            *row = foreign.clone();
+        }
+        rows.install("pub::foreign::Value".into(), foreign.clone());
+        rows.finish_lexical_scope();
+        assert_eq!(rows.get("Own"), Some(&original));
+        assert_eq!(rows.get("Installed"), Some(&original));
+        assert_eq!(rows.get("Mutated"), Some(&original));
+        assert!(rows.get("New").is_none());
+        assert_eq!(rows.get("pub::foreign::Value"), Some(&foreign));
+        assert_eq!(rows.published(), before);
+    }
+
+    /// A declaration scope owns lexical aliases; copying one must not create a global public-artifact carrier row.
+    fn scoped_admission_keeps_aliases_out() {
+        use crate::typechecker::public_library_types::{LibraryTypeRows, PublicLibraryTypeIdentity};
+        let canonical = incan_semantics_core::CanonicalSymbolId::module_declaration(
+            vec!["provider".into()],
+            "Value",
+            incan_semantics_core::SemanticSourceTargetKind::Model,
+            incan_semantics_core::HirSourceSpan::new(0, 4),
+        );
+        let identity = PublicLibraryTypeIdentity::new("provider", &["Value".into()]).with_canonical(Some(canonical));
+        let mut rows = LibraryTypeRows::default();
+        rows.install_scoped("LocalAlias", &identity);
+        assert!(rows.is_empty(), "a lexical contribution became an artifact binding");
+        rows.install_scoped("pub::provider::Value", &identity);
+        assert_eq!(rows.get("pub::provider::Value"), Some(&identity));
+        assert_eq!(rows.len(), 1);
     }
 }
 

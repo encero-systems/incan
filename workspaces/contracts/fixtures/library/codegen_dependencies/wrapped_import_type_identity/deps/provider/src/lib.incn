@@ -1,3 +1,5 @@
-"""Publish the listener and error through their declared namespace."""
+"""Publish the listener namespace and independent declarations for import identity checks."""
 
 import ipc
+
+pub from collisions import Envelope, Channel, Choice, Measure, Describe, Count, LIMIT, value, entry, ForeignReader

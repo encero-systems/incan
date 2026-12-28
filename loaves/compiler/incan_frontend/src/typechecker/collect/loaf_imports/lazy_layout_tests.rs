@@ -496,13 +496,14 @@ fn an_interface_publishes_only_the_compiled_types_its_module_binds() -> TestResu
         reader
             .check_test_program_with_imports(&consumer, &dependencies)
             .map_err(|errors| format!("consumer: {errors:?}"))?;
-        for name in [
-            "pub::shapes::Outer",
-            "pub::shapes::Unused",
-            "pub::base::Inner",
-            "Shape0",
-        ] {
+        for name in ["pub::shapes::Outer", "pub::shapes::Unused", "pub::base::Inner"] {
             assert!(reader.public_library_type_identities.contains_key(name), "{name}");
+        }
+        for name in ["Shape0", "Shape1", "Shape2"] {
+            assert!(
+                !reader.public_library_type_identities.contains_key(name),
+                "provider alias leaked: {name}"
+            );
         }
     }
     Ok(())

@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use incan_lang::lang::surface::types as surface_types;
-#[cfg(test)]
-use incan_semantics_core::CanonicalSymbolId;
-use incan_semantics_core::write_rust_type_with_nominal_names;
+use incan_semantics_core::{
+    CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin, write_rust_type_with_nominal_names,
+};
 
 use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_type_name};
+use crate::diagnostics::CompileError;
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
@@ -21,6 +22,7 @@ impl TypeChecker {
             &self.type_info.declarations.named_type_identities,
             &|name| self.diagnostic_provider_type_name(name),
             &|name| self.diagnostic_shadowed_module(name),
+            None,
             false,
         )
         .to_string()
@@ -35,8 +37,8 @@ impl TypeChecker {
     /// The module of the declaration behind the nominal key `key`, where the declaration's name binds another
     /// declaration in the module being checked, or `None` where it names this one or nothing here.
     ///
-    /// A diagnostic then writes the type as `module.Name`: a consumer that declares its own `Meters` and binds a
-    /// `Meters` of `parts` reads "expected 'Meters', found 'parts.Meters'", never two types that print alike.
+    /// A stand-alone type reference writes `module.Name` when its short name selects another declaration here.
+    /// Comparison diagnostics qualify both owners through [`Self::diagnostic_comparison_origin`].
     fn diagnostic_shadowed_module(&self, key: &str) -> Option<String> {
         use incan_semantics_core::body_ir::NominalLookup;
         let declaration = self.type_info.declarations.named_type_identities.binding(key)?;
@@ -55,35 +57,46 @@ impl TypeChecker {
     /// Render a call argument mismatch with enough provider qualification to distinguish two declarations.
     ///
     /// Short declaration names normally identify the types, including private names inside composite types.
-    /// When both sides render alike, show their retained provider paths if the paths distinguish them, and else the
-    /// parameter names, kinds and defaults of a Callable shape, which its types alone do not show.
+    /// Equal-spelled nominal leaves from different origins retain both declaring paths, including inside composite
+    /// types with different arguments. Callable shapes whose type names agree show their parameter names, kinds and
+    /// defaults.
     pub(super) fn diagnostic_argument_types(
         &self,
         expected: &ResolvedType,
         actual: &ResolvedType,
         expected_display: Option<&str>,
     ) -> (String, String) {
-        let names = (
-            expected_display.map_or_else(|| self.diagnostic_type(expected), str::to_owned),
-            self.diagnostic_type(actual),
-        );
-        if names.0 == names.1 && expected != actual {
-            let identities = &self.type_info.declarations.named_type_identities;
-            let qualified = (
-                expected.for_diagnostic(identities, None).to_string(),
-                actual.for_diagnostic(identities, None).to_string(),
-            );
+        if expected != actual && self.comparison_needs_origins(expected, actual) {
+            let qualified = |ty: &ResolvedType| {
+                ty.for_module_diagnostic(
+                    &self.type_info.declarations.named_type_identities,
+                    &|name| {
+                        self.diagnostic_nominal_identity(name)
+                            .map(|identity| identity.declaration_name.as_str())
+                            .or_else(|| self.diagnostic_provider_type_name(name))
+                    },
+                    &|name| self.diagnostic_comparison_origin(name),
+                    Some(&|identity| self.diagnostic_declaration_origin(identity)),
+                    false,
+                )
+                .to_string()
+            };
+            let qualified = (qualified(expected), qualified(actual));
             if qualified.0 != qualified.1 {
                 return qualified;
             }
         }
+        let names = (
+            expected_display.map_or_else(|| self.diagnostic_type(expected), str::to_owned),
+            self.diagnostic_type(actual),
+        );
         // Two Callable shapes whose types print alike differ in their parameter names, kinds or defaults.
-        let signature = |ty: &'_ ResolvedType| ty.stored_callable_signature().unwrap_or(ty).clone();
-        let (expected_signature, actual_signature) = (signature(expected), signature(actual));
+        let expected_signature = expected.stored_callable_signature().unwrap_or(expected);
+        let actual_signature = actual.stored_callable_signature().unwrap_or(actual);
         if matches!(expected_signature, ResolvedType::Function(..))
             && matches!(actual_signature, ResolvedType::Function(..))
             && expected_signature != actual_signature
-            && self.diagnostic_type(&expected_signature) == self.diagnostic_type(&actual_signature)
+            && self.diagnostic_type(expected_signature) == self.diagnostic_type(actual_signature)
         {
             return (
                 self.diagnostic_callable_argument(expected, true),
@@ -93,6 +106,131 @@ impl TypeChecker {
         names
     }
 
+    /// Find equal-spelled nominal leaves owned by different modules or packages, even when their enclosing types or
+    /// arguments differ. Each type is visited once; the borrowed owner directory lives only for this diagnostic.
+    fn comparison_needs_origins(&self, expected: &ResolvedType, actual: &ResolvedType) -> bool {
+        let mut owners = std::collections::HashMap::new();
+        let mut ambiguous = false;
+        self.visit_diagnostic_nominals(expected, &mut |identity| {
+            let previous = owners.insert(identity.declaration_name.as_str(), &identity.origin);
+            ambiguous |= previous.is_some_and(|origin| origin != &identity.origin);
+        });
+        self.visit_diagnostic_nominals(actual, &mut |identity| {
+            ambiguous |= owners
+                .get(identity.declaration_name.as_str())
+                .is_some_and(|origin| *origin != &identity.origin);
+        });
+        ambiguous
+    }
+
+    /// Lend the retained declarations at every nominal leaf, including trait tokens and frozen containers. This
+    /// visits the checked type directly rather than copying it into another compiler stage's type vocabulary.
+    fn visit_diagnostic_nominals<'a>(&'a self, ty: &'a ResolvedType, visit: &mut impl FnMut(&'a CanonicalSymbolId)) {
+        match ty {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => {
+                if let Some(identity) = self.diagnostic_nominal_identity(name) {
+                    visit(identity);
+                }
+                if let ResolvedType::Generic(_, arguments) = ty {
+                    for argument in arguments {
+                        self.visit_diagnostic_nominals(argument, visit);
+                    }
+                }
+            }
+            ResolvedType::Trait(identity) => visit(identity),
+            ResolvedType::Tuple(items) => {
+                for item in items {
+                    self.visit_diagnostic_nominals(item, visit);
+                }
+            }
+            ResolvedType::Function(parameters, result) => {
+                for parameter in parameters {
+                    self.visit_diagnostic_nominals(&parameter.ty, visit);
+                }
+                self.visit_diagnostic_nominals(result, visit);
+            }
+            ResolvedType::TypeToken(inner)
+            | ResolvedType::Ref(inner)
+            | ResolvedType::RefMut(inner)
+            | ResolvedType::FrozenList(inner)
+            | ResolvedType::FrozenSet(inner) => self.visit_diagnostic_nominals(inner, visit),
+            ResolvedType::FrozenDict(key, value) => {
+                self.visit_diagnostic_nominals(key, visit);
+                self.visit_diagnostic_nominals(value, visit);
+            }
+            _ => {}
+        }
+    }
+
+    /// Borrow the declaration already retained for a checked nominal key, without resolving source spelling again.
+    fn diagnostic_nominal_identity(&self, key: &str) -> Option<&CanonicalSymbolId> {
+        self.type_info
+            .declarations
+            .named_type_identities
+            .get(key)
+            .or_else(|| self.public_library_type_identities.get(key)?.canonical.as_ref())
+            .or_else(|| self.symbols.module_type_identity(key))
+    }
+
+    /// Qualify both sides of an equal-spelled nominal mismatch by their declaring package and module. Unpackaged
+    /// source declarations retain their logical module path; no origin is inferred from a key.
+    fn diagnostic_comparison_origin(&self, key: &str) -> Option<String> {
+        self.diagnostic_declaration_origin(self.diagnostic_nominal_identity(key)?)
+    }
+
+    /// Name a declaration's admitted owning package and module. Program symbols keep module ownership, while the
+    /// independent diagnostic context supplies the manifest name without requiring a persistent-record namespace.
+    pub(super) fn diagnostic_declaration_origin(&self, identity: &CanonicalSymbolId) -> Option<String> {
+        diagnostic_declaring_module(identity, self.diagnostic_package_name.as_deref())
+    }
+
+    /// Explain an unresolved short name when multiple reached declarations could have supplied an explicit import.
+    /// This reads retained identity evidence only on refusal; candidates never become bindings or select a winner.
+    pub(super) fn explain_unbound_name(&self, mut error: CompileError, name: &str) -> CompileError {
+        let candidates = self
+            .symbols
+            .all_symbols()
+            .iter()
+            .enumerate()
+            .filter_map(|(id, _)| self.symbols.identity_of(id))
+            .chain(
+                self.dependency_direct_member_identities
+                    .values()
+                    .flat_map(|module| module.values()),
+            )
+            .chain(
+                self.public_library_type_identities
+                    .values()
+                    .filter_map(|row| row.canonical.as_ref()),
+            )
+            .filter(|identity| identity.declaration_name == name && identity.scope_discriminant.is_none())
+            .filter(|identity| {
+                matches!(
+                    identity.kind,
+                    SemanticSourceTargetKind::Model
+                        | SemanticSourceTargetKind::Class
+                        | SemanticSourceTargetKind::Enum
+                        | SemanticSourceTargetKind::Trait
+                        | SemanticSourceTargetKind::Newtype
+                        | SemanticSourceTargetKind::TypeAlias
+                        | SemanticSourceTargetKind::Function
+                        | SemanticSourceTargetKind::Const
+                )
+            })
+            .filter_map(|identity| {
+                self.diagnostic_declaration_origin(identity)
+                    .map(|origin| format!("{origin}.{name}"))
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if candidates.len() > 1 {
+            for candidate in candidates {
+                error = error.with_note(format!("Candidate declaration: {candidate}"));
+            }
+            error = error.with_hint("Import the intended declaration explicitly, using an alias when necessary");
+        }
+        error
+    }
+
     /// Render a checked type as the program spells it, for a diagnostic that names it in code to write or in a trait
     /// instantiation (`Tag[int]`), with carriers named by their declarations.
     pub(super) fn diagnostic_source_type(&self, ty: &ResolvedType) -> String {
@@ -100,6 +238,7 @@ impl TypeChecker {
             &self.type_info.declarations.named_type_identities,
             &|name| self.diagnostic_provider_type_name(name),
             &|name| self.diagnostic_shadowed_module(name),
+            None,
             true,
         )
         .to_string()
@@ -165,6 +304,22 @@ impl TypeChecker {
     }
 }
 
+/// Render a declaration's checked source owner without a span, consumer alias or backend key.
+fn diagnostic_declaring_module(identity: &CanonicalSymbolId, package: Option<&str>) -> Option<String> {
+    let (mut origin, module) = match &identity.origin {
+        SymbolOrigin::Module(module) => (package.unwrap_or_default().to_owned(), module),
+        SymbolOrigin::Package { library, module_path } => (library.to_owned(), module_path),
+        _ => return None,
+    };
+    for segment in module {
+        if !origin.is_empty() {
+            origin.push('.');
+        }
+        origin.push_str(segment);
+    }
+    Some(if origin.is_empty() { "<root>".into() } else { origin })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Arc, BTreeMap, CanonicalSymbolId, TypeChecker};
@@ -177,6 +332,7 @@ mod tests {
     /// Keep a private provider key out of nested bound arguments while retaining builtin descriptor spelling.
     #[test]
     fn diagnostics_name_nested_provider_types() {
+        assert_package_qualified_mismatches();
         let mut checker = TypeChecker::new();
         let key = "pub::paths::internal::Path";
         let declaration = CanonicalSymbolId::module_declaration(
@@ -203,6 +359,83 @@ mod tests {
         );
         assert_eq!(checker.diagnostic_type(&ty), "List[(Path, Int)]");
         assert_eq!(checker.diagnostic_source_type(&ty), "list[(Path, int)]");
+    }
+
+    /// Two packages may use the same module path and short declaration name; both origins must remain visible.
+    fn assert_package_qualified_mismatches() {
+        let mut checker = TypeChecker::new();
+        let mut types = Vec::new();
+        for package in ["first", "second"] {
+            let mut identity = CanonicalSymbolId::module_declaration(
+                vec!["feed".into()],
+                "Envelope",
+                SemanticSourceTargetKind::Model,
+                HirSourceSpan::new(0, 4),
+            );
+            identity.origin = incan_semantics_core::SymbolOrigin::Package {
+                library: package.into(),
+                module_path: vec!["feed".into()],
+            };
+            let key = format!("pub::{package}::Envelope");
+            checker
+                .type_info
+                .declarations
+                .named_type_identities
+                .insert(key.clone(), identity);
+            types.push(ResolvedType::Generic("List".into(), vec![ResolvedType::Named(key)]));
+        }
+        assert_eq!(
+            checker.diagnostic_argument_types(&types[0], &types[1], None),
+            ("List[first.feed.Envelope]".into(), "List[second.feed.Envelope]".into(),)
+        );
+        let expected = ResolvedType::Tuple(vec![types[0].clone(), ResolvedType::Int]);
+        let actual = ResolvedType::Tuple(vec![types[1].clone(), ResolvedType::Str]);
+        assert_eq!(
+            checker.diagnostic_argument_types(&expected, &actual, None),
+            (
+                "(List[first.feed.Envelope], Int)".into(),
+                "(List[second.feed.Envelope], Str)".into(),
+            )
+        );
+        let tokens = ["first", "second"].map(|package| {
+            let mut identity = CanonicalSymbolId::module_declaration(
+                vec!["feed".into()],
+                "Envelope",
+                SemanticSourceTargetKind::Trait,
+                HirSourceSpan::new(0, 4),
+            );
+            identity.origin = incan_semantics_core::SymbolOrigin::Package {
+                library: package.into(),
+                module_path: vec!["feed".into()],
+            };
+            ResolvedType::TypeToken(Box::new(ResolvedType::Trait(identity.into())))
+        });
+        assert_eq!(
+            checker.diagnostic_argument_types(&tokens[0], &tokens[1], None),
+            ("Type[first.feed.Envelope]".into(), "Type[second.feed.Envelope]".into(),)
+        );
+        checker.set_diagnostic_package_name(Some("project/application".into()));
+        assert!(checker.record_package_identity.is_none());
+        checker.type_info.declarations.named_type_identities.insert(
+            "Local".into(),
+            CanonicalSymbolId::module_declaration(
+                vec!["channel".into()],
+                "Envelope",
+                SemanticSourceTargetKind::Model,
+                HirSourceSpan::new(0, 4),
+            ),
+        );
+        assert_eq!(
+            checker.diagnostic_argument_types(
+                &ResolvedType::Named("Local".into()),
+                &ResolvedType::Named("pub::first::Envelope".into()),
+                None,
+            ),
+            (
+                "project/application.channel.Envelope".into(),
+                "first.feed.Envelope".into(),
+            )
+        );
     }
 
     /// Parse the same source form accepted by an ordinary multi-module check.

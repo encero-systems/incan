@@ -338,11 +338,7 @@ impl TypeChecker {
             if let Some(param) = info.params.iter().find(|param| param.name() == Some(arg.name.as_str()))
                 && !self.types_compatible(&actual, &param.ty)
             {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&param.ty),
-                    &self.diagnostic_type(&actual),
-                    arg.value.span,
-                ));
+                self.errors.push(self.type_mismatch(&param.ty, &actual, arg.value.span));
             }
         }
     }
@@ -478,11 +474,8 @@ impl TypeChecker {
                 if let Some(expected_ty) = expected
                     && !self.types_compatible(&actual, &expected_ty)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&expected_ty),
-                        &self.diagnostic_type(&actual),
-                        arg.value.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&expected_ty, &actual, arg.value.span));
                 }
             }
         }

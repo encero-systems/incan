@@ -174,11 +174,8 @@ impl TypeChecker {
                 && !self.types_compatible(actual, self.preset_value_type(&param.ty))
                 && !self.types_compatible(actual, &param.ty)
             {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(self.preset_value_type(&param.ty)),
-                    &self.diagnostic_type(&actual),
-                    arg.value.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(self.preset_value_type(&param.ty), &actual, arg.value.span));
             }
         }
     }

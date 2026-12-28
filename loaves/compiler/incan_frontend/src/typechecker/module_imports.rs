@@ -22,6 +22,7 @@ impl TypeChecker {
         let previous_module_path = self.current_module_path.clone();
         debug_assert!(self.dependency_import_type_alias_transaction.is_none());
         self.dependency_import_type_alias_transaction = Some(HashMap::new());
+        self.public_library_type_identities.begin_lexical_scope();
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -85,6 +86,7 @@ impl TypeChecker {
             .collect::<HashSet<_>>();
         self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
         self.restore_dependency_type_aliases();
+        self.public_library_type_identities.finish_lexical_scope();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
@@ -103,6 +105,7 @@ impl TypeChecker {
         let previous_module_path = self.current_module_path.clone();
         debug_assert!(self.dependency_import_type_alias_transaction.is_none());
         self.dependency_import_type_alias_transaction = Some(HashMap::new());
+        self.public_library_type_identities.begin_lexical_scope();
         let dependency_module_path = self
             .dependency_module_path_segments
             .get(module_name)
@@ -160,6 +163,7 @@ impl TypeChecker {
             .collect::<HashSet<_>>();
         self.restore_dependency_import_bindings(imported_symbol_bindings, &owned_names);
         self.restore_dependency_type_aliases();
+        self.public_library_type_identities.finish_lexical_scope();
         self.dependency_semantics_pending = true;
         self.surface_context = previous_surface_context;
         self.current_module_function_symbols = previous_module_function_symbols;
@@ -229,7 +233,8 @@ impl TypeChecker {
     /// interfaces such as `session -> dataset -> session`. Shells live in the module-keyed import-resolution cache,
     /// never in the consumer's lexical symbol table, so sibling modules may export the same spelling safely. Their
     /// declaration identities are already known from the parsed graph: an early signature must not lose a nominal's
-    /// owner merely because its module's full layout is collected later.
+    /// owner merely because its module's full layout is collected later. Retain source name links alongside those
+    /// shells so signatures can reach a declaration through a facade that has not been collected yet.
     pub(super) fn predeclare_dependency_interfaces(&mut self, dependencies: &[(&str, &Program)], public_only: bool) {
         let previous_module_path = self.current_module_path.clone();
         for (module_name, dep_ast) in dependencies {
@@ -260,6 +265,7 @@ impl TypeChecker {
                     members.entry(symbol.name).or_insert(symbol.kind);
                 }
             }
+            let _ = self.shared_dependency_reexport_links(module_name, dep_ast);
         }
         self.set_current_module_path(previous_module_path);
     }
@@ -514,7 +520,6 @@ impl TypeChecker {
         }
 
         // Then check the main program
-        self.forget_dependency_type_rows_declared_by(program);
         let _trace = tracing::trace_span!(
             target: "incan::invocation",
             "incan_frontend::check_program",
@@ -627,7 +632,6 @@ impl TypeChecker {
                 self.refresh_dependency_member_symbols(dependencies, false);
             }
         }
-        self.forget_dependency_type_rows_declared_by(program);
         let _trace = tracing::trace_span!(
             target: "incan::invocation",
             "incan_frontend::check_program",
@@ -635,21 +639,5 @@ impl TypeChecker {
         )
         .entered();
         self.check_program_with_dependency_semantics(program)
-    }
-
-    /// Drop the compiled-library type rows that a dependency left under a name this module declares itself.
-    ///
-    /// A dependency module's imports are its own lexical scope, but its interface carries the rows its imports bound
-    /// by their spelling (`Metadata` for `from std.primitives.crumb.values import Metadata`), and every lookup of a
-    /// module-level name reads such a row before the module's own declarations. The module's own `model Metadata` then
-    /// resolved to the dependency's import. Rows under a provider-qualified key never equal a declared name and stay.
-    fn forget_dependency_type_rows_declared_by(&mut self, program: &Program) {
-        for declaration in &program.declarations {
-            if let Some(name) = declaration_name(declaration)
-                && self.public_library_type_identities.contains_key(name)
-            {
-                self.public_library_type_identities.remove(name);
-            }
-        }
     }
 }

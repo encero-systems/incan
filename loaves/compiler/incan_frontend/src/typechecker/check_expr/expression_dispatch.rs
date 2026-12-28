@@ -132,11 +132,7 @@ impl TypeChecker {
                     // A yield writes to the declared element type, including numeric widening (RFC 009).
                     self.record_value_destination_if_compatible(inner.span, &ty, &element_ty);
                 } else {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&element_ty),
-                        &self.diagnostic_type(&ty),
-                        inner.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&element_ty, &ty, inner.span));
                 }
                 ty
             }

@@ -47,15 +47,10 @@ impl TypeChecker {
             && !self.types_compatible(&return_ty, &expected)
             && !self.record_native_usize_return(expr, &return_ty, &expected)
         {
-            let expected_display = self
-                .symbols
-                .current_return_display()
-                .map_or_else(|| self.diagnostic_type(&expected), str::to_owned);
-            self.errors.push(errors::return_type_mismatch(
-                &expected_display,
-                &self.diagnostic_type(&return_ty),
-                span,
-            ));
+            let (expected_display, actual_display) =
+                self.diagnostic_argument_types(&expected, &return_ty, self.symbols.current_return_display());
+            self.errors
+                .push(errors::return_type_mismatch(&expected_display, &actual_display, span));
         }
         if let (Some(e), Some(expected)) = (expr, self.symbols.current_return_type().cloned()) {
             if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {

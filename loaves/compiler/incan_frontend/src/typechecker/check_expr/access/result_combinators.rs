@@ -78,20 +78,12 @@ impl TypeChecker {
         if let Some(param) = params.first()
             && !self.types_compatible(input_ty, &param.ty)
         {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&param.ty),
-                &self.diagnostic_type(input_ty),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&param.ty, input_ty, span));
         }
         if let Some(expected) = expected_ret
             && !self.types_compatible(&ret, expected)
         {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(expected),
-                &self.diagnostic_type(&ret),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(expected, &ret, span));
         }
         ret
     }

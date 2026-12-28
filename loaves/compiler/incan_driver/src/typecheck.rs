@@ -119,6 +119,7 @@ pub(crate) fn typecheck_modules(
         own_standard_package,
         vocabulary_package: vocabulary_package(unit, modules, own_standard_package),
         package,
+        diagnostic_package_name: (!unit.standalone_script).then(|| Arc::from(unit.package.as_str())),
         graph_body_records,
         body_reuse,
         cycle_peers: imports.cycle_peers(),
@@ -367,6 +368,8 @@ struct CheckContext<'a> {
     own_standard_package: Option<&'static StandardPackageNamespacePolicy>,
     vocabulary_package: Option<Arc<VocabularyPackage>>,
     package: Option<&'a str>,
+    /// One manifest label shared by this pass's checkers without granting their symbols package ownership.
+    diagnostic_package_name: Option<Arc<str>>,
     graph_body_records: &'a incan_frontend::checker_records::GraphBodyRecords,
     /// The request's one resolver of package paths, which every stored namespace's table is resolved through.
     package_paths: Arc<incan_frontend::package_paths::PackagePathResolver>,
@@ -450,6 +453,7 @@ impl CheckContext<'_> {
         checker.set_declared_crate_names(self.declared.clone());
         checker.set_current_module_path(Some(module.path_segments.clone()));
         checker.set_current_package_identity(self.package.map(str::to_owned));
+        checker.set_diagnostic_package_name(self.diagnostic_package_name.clone());
         checker.set_record_package_identity(self.unit.record_package_identity());
         checker.set_record_identity_absence(self.unit.record_identity_absence());
         checker.set_project_library(self.unit.project_library.clone());

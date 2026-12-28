@@ -79,6 +79,7 @@ fn check_graph(
 /// with a private evaluation per checker.
 #[test]
 fn a_loafs_canonical_type_remapping_is_evaluated_once_per_module_graph() -> TestResult {
+    super::import_scope_tests::dependency_imports_are_lexical()?;
     let root = tempfile::tempdir()?;
     let loaves = Arc::new(LoafIndex::new(reexport_chain(root.path())?)?);
     let shared = DependencyInterfacePreparationCache::default();

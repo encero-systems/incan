@@ -760,6 +760,7 @@ impl TypeChecker {
             }
             None => errors::unknown_symbol(name, span),
         };
+        let error = self.explain_unbound_name(error, name);
         self.errors.push(error);
     }
 

@@ -863,9 +863,10 @@ impl TypeChecker {
             } else if left_ty == right_ty || self.types_compatible(&left_ty, &right_ty) {
                 ResolvedType::Bool
             } else {
+                let (expected, actual) = self.diagnostic_argument_types(&left_ty, &right_ty, None);
                 self.errors.push(errors::type_mismatch(
-                    &format!("comparable to {}", self.diagnostic_type(&left_ty)),
-                    &self.diagnostic_type(&right_ty),
+                    &format!("comparable to {expected}"),
+                    &actual,
                     span,
                 ));
                 ResolvedType::Bool
@@ -879,9 +880,10 @@ impl TypeChecker {
             ResolvedType::Bool
         } else {
             // Different non-numeric types
+            let (expected, actual) = self.diagnostic_argument_types(&left_ty, &right_ty, None);
             self.errors.push(errors::type_mismatch(
-                &format!("comparable to {}", self.diagnostic_type(&left_ty)),
-                &self.diagnostic_type(&right_ty),
+                &format!("comparable to {expected}"),
+                &actual,
                 span,
             ));
             ResolvedType::Bool
@@ -942,11 +944,7 @@ impl TypeChecker {
                 );
                 self.note_membership_operand(member_ty, span);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(member_ty),
-                    &self.diagnostic_type(&left_ty),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(member_ty, &left_ty, span));
             }
             return ResolvedType::Bool;
         }
@@ -974,11 +972,7 @@ impl TypeChecker {
                         }
                         return ResolvedType::Bool;
                     }
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(elem_ty),
-                        &self.diagnostic_type(&left_ty),
-                        span,
-                    ));
+                    self.errors.push(self.type_mismatch(elem_ty, &left_ty, span));
                     return ResolvedType::Bool;
                 }
                 Some(CollectionTypeId::Dict) if args.len() >= 2 => {
@@ -987,11 +981,7 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, key_ty);
                         return ResolvedType::Bool;
                     }
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(key_ty),
-                        &self.diagnostic_type(&left_ty),
-                        span,
-                    ));
+                    self.errors.push(self.type_mismatch(key_ty, &left_ty, span));
                     return ResolvedType::Bool;
                 }
                 _ => {}

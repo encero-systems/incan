@@ -50,7 +50,7 @@ impl TypeChecker {
                 continue;
             }
             self.validate_root_namespace(&local_name, span);
-            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name, span) {
+            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name) {
                 continue;
             }
             let mut child = import.module.clone();
@@ -115,7 +115,7 @@ impl TypeChecker {
                 continue;
             }
             self.validate_root_namespace(&local_name, span);
-            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name, span) {
+            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name) {
                 continue;
             }
             let mut binding_path = source_module.clone();
@@ -158,7 +158,7 @@ impl TypeChecker {
                 continue;
             }
             self.validate_root_namespace(&local_name, span);
-            if !self.loaf_import_needs_binding(&local_name, root, &item.name, span) {
+            if !self.loaf_import_needs_binding(&local_name, root, &item.name) {
                 continue;
             }
             let mut binding_path = root.to_vec();

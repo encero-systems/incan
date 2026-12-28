@@ -3,7 +3,7 @@
 use super::{
     ApiDeclaration, CanonicalSymbolId, DecoratorArgMetadata, DecoratorId, DecoratorValue, HashSet, ImportItem,
     ImportPath, LoafImport, MethodInfo, SafeMetadataValue, Span, SymbolKind, SymbolOrigin, SymbolTable, TraitInfo,
-    TypeChecker, TypeInfo, core_decorators, errors, stdlib,
+    TypeChecker, TypeInfo, core_decorators, stdlib,
 };
 use crate::api_metadata::{is_package_root_module, resolve_api_alias_target};
 
@@ -251,29 +251,15 @@ impl TypeChecker {
 
     /// Keep real imports idempotent while replacing a compatible builtin placeholder with checked Loaf metadata.
     /// A bare spelling is never sufficient: only the builtin registry's declaring module can supply its contract.
-    pub(super) fn loaf_import_needs_binding(
-        &mut self,
-        local_name: &str,
-        module: &[String],
-        item: &str,
-        span: Span,
-    ) -> bool {
-        let Some(existing_kind) = self.existing_local_symbol_kind(local_name) else {
-            return true;
-        };
-        if self.rebinds_same_declaration(local_name, module, item) {
-            return self
+    /// Different declarations continue to the shared symbol registrar, which refuses collisions once and retains
+    /// both canonical identities for the diagnostic.
+    pub(super) fn loaf_import_needs_binding(&self, local_name: &str, module: &[String], item: &str) -> bool {
+        !self.rebinds_same_declaration(local_name, module, item)
+            || self
                 .symbols
                 .lookup_local(local_name)
                 .and_then(|symbol| self.symbols.identity_of(symbol))
-                .is_some_and(|identity| matches!(identity.origin, SymbolOrigin::Builtin));
-        }
-        self.errors.push(errors::pub_library_import_name_collision(
-            local_name,
-            existing_kind,
-            span,
-        ));
-        false
+                .is_some_and(|identity| matches!(identity.origin, SymbolOrigin::Builtin))
     }
 
     /// The standard `Registry` declarations of the package that declares `std.registry`: its own checked modules.

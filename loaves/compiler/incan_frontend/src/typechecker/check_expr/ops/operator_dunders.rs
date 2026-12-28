@@ -94,11 +94,7 @@ impl TypeChecker {
             Some(&expected_return_ty),
         )?;
         if !self.types_compatible(&ret, &expected_return_ty) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected_return_ty),
-                &self.diagnostic_type(&ret),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&expected_return_ty, &ret, span));
         }
         self.type_info
             .record_resolved_operator_call(span, method, ResolvedOperatorKind::IndexAssign);

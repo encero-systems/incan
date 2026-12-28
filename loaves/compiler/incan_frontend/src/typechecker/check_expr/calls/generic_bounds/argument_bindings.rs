@@ -416,11 +416,11 @@ impl TypeChecker {
                 .iter()
                 .find(|(_, ty)| !self.types_compatible(ty, &call_binding))
             {
-                self.errors.push(errors::conflicting_type_argument_bindings(
+                self.errors.push(self.conflicting_type_argument_bindings(
                     callee,
                     type_param,
-                    &self.diagnostic_type(&call_binding),
-                    &self.diagnostic_type(&found),
+                    &call_binding,
+                    &found,
                     expr.span,
                 ));
             }

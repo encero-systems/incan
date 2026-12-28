@@ -1,0 +1,16 @@
+# behavior: A local module and a dependency cannot bind different declarations under one short import name; the refusal names both packages and modules.
+# expect-exit: 1
+# expect-stderr-contains:
+#   Ambiguous import binding 'Envelope'
+#   repro/typeid-refused
+#   channel
+#   repro/typeid-provider
+#   lib
+
+from channel import Envelope
+from pub::provider import Envelope
+
+
+def main() -> None:
+    """Importing two different envelopes under one name is refused."""
+    pass

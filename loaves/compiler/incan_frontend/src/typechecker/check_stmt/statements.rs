@@ -73,20 +73,14 @@ impl TypeChecker {
                 return;
             };
             if !self.types_compatible(&result_ty, var_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&var_ty),
-                    &self.diagnostic_type(&result_ty),
-                    compound.value.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&var_ty, &result_ty, compound.value.span));
             }
         } else if self.is_user_operator_receiver(var_ty) {
             match self.resolve_compound_assignment_operator(var_ty, compound.op, &compound.value, value_ty, stmt_span) {
                 Some(result_ty) if !self.types_compatible(&result_ty, var_ty) => {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&var_ty),
-                        &self.diagnostic_type(&result_ty),
-                        compound.value.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&var_ty, &result_ty, compound.value.span));
                 }
                 Some(_) => {}
                 None => self.errors.push(errors::missing_method(
@@ -96,11 +90,8 @@ impl TypeChecker {
                 )),
             }
         } else if !self.types_compatible(value_ty, var_ty) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&var_ty),
-                &self.diagnostic_type(&value_ty),
-                compound.value.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&var_ty, &value_ty, compound.value.span));
         }
     }
 
@@ -392,11 +383,8 @@ impl TypeChecker {
                 _ => self.errors.push(errors::invalid_tuple_assignment_target(target.span)),
             }
             if !self.types_compatible(&expected_ty, &target_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&target_ty),
-                    &self.diagnostic_type(&expected_ty),
-                    target.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&target_ty, &expected_ty, target.span));
             }
         }
     }

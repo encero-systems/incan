@@ -7,7 +7,7 @@ use super::{
     FunctionDecl, HashSet, ImportPath, ListEntry, Literal, ProviderOperationDeclarationInfo, RegistryDefinitionInfo,
     RegistryDescriptionInfo, RegistryDescriptionRegistry, ResolvedType, SemanticRegistrySubjectKind,
     SemanticRegistryValue, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeChecker, TypeInfo, constructors,
-    dotted_path_segments, errors,
+    dotted_path_segments,
 };
 
 impl TypeChecker {
@@ -127,11 +127,7 @@ impl TypeChecker {
         if self.types_compatible(&actual, expected) {
             return true;
         }
-        self.errors.push(errors::type_mismatch(
-            &self.diagnostic_type(expected),
-            &self.diagnostic_type(&actual),
-            value.span,
-        ));
+        self.errors.push(self.type_mismatch(expected, &actual, value.span));
         false
     }
 

@@ -129,7 +129,7 @@ const CONSUMERS: [Consumer; 17] = [
         "a provider's newtype bound to the consumer's own newtype of the same name",
         "from parts import meters\n\ntype Meters = newtype str\n\ndef main() -> None:\n    value: Meters = meters()\n    println(value.0)\n",
         true,
-        &["expected 'Meters', found 'parts.Meters'"],
+        &["expected 'main.Meters', found 'parts.Meters'"],
     ),
     (
         "a provider's type alias bound to the consumer's own alias of the same name",

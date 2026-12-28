@@ -183,11 +183,11 @@ impl TypeChecker {
             if let CallArg::Positional(expr) = arg
                 && !self.types_compatible(actual, &ResolvedType::Int)
             {
-                self.errors.push(errors::call_argument_type_mismatch(
+                self.errors.push(self.call_argument_type_mismatch(
                     callee.as_str(),
                     None,
-                    &self.diagnostic_type(&ResolvedType::Int),
-                    &self.diagnostic_type(actual),
+                    &ResolvedType::Int,
+                    actual,
                     expr.span,
                 ));
             }
@@ -256,13 +256,8 @@ impl TypeChecker {
                 continue;
             };
             if !self.types_compatible(actual, &expected) {
-                self.errors.push(errors::call_argument_type_mismatch(
-                    callee.as_str(),
-                    None,
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(actual),
-                    expr.span,
-                ));
+                self.errors
+                    .push(self.call_argument_type_mismatch(callee.as_str(), None, &expected, actual, expr.span));
                 valid = false;
             }
         }
@@ -300,13 +295,8 @@ impl TypeChecker {
             // A numeric probe of a narrower type is widened to the member type where it is lowered (RFC 009).
             self.record_read_destination_if_compatible(expr.span, actual, member_ty);
         } else {
-            self.errors.push(errors::call_argument_type_mismatch(
-                callee,
-                None,
-                &self.diagnostic_type(member_ty),
-                &self.diagnostic_type(actual),
-                expr.span,
-            ));
+            self.errors
+                .push(self.call_argument_type_mismatch(callee, None, member_ty, actual, expr.span));
         }
     }
 
@@ -346,13 +336,8 @@ impl TypeChecker {
             if self.types_compatible(actual, expected) {
                 self.record_value_destination_if_compatible(expr.span, actual, expected);
             } else {
-                self.errors.push(errors::call_argument_type_mismatch(
-                    callee,
-                    None,
-                    &self.diagnostic_type(expected),
-                    &self.diagnostic_type(actual),
-                    expr.span,
-                ));
+                self.errors
+                    .push(self.call_argument_type_mismatch(callee, None, expected, actual, expr.span));
             }
         }
     }

@@ -412,11 +412,8 @@ impl TypeChecker {
             let static_ty = static_info.ty.clone();
             let value_ty = self.check_expr_with_expected(&assign.value, Some(&static_ty));
             if !self.types_compatible(&value_ty, &static_ty) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&static_ty),
-                    &self.diagnostic_type(&value_ty),
-                    assign.value.span,
-                ));
+                self.errors
+                    .push(self.type_mismatch(&static_ty, &value_ty, assign.value.span));
             }
             return true;
         }
@@ -836,11 +833,7 @@ impl TypeChecker {
                 }
                 let static_ty = static_info.ty.clone();
                 if !self.types_compatible(&value_ty, &static_ty) {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&static_ty),
-                        &self.diagnostic_type(&value_ty),
-                        value_span,
-                    ));
+                    self.errors.push(self.type_mismatch(&static_ty, &value_ty, value_span));
                 }
                 return;
             }
@@ -925,12 +918,7 @@ impl TypeChecker {
                     span,
                 )
             }
-            _ => errors::assignment_type_mismatch(
-                name,
-                &self.diagnostic_type(declared),
-                &self.diagnostic_type(value),
-                span,
-            ),
+            _ => self.assignment_type_mismatch(name, declared, value, span),
         }
     }
 

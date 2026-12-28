@@ -116,12 +116,10 @@ impl TypeChecker {
             && !self.types_compatible(&expected, actual)
         {
             self.errors.push(
-                errors::type_mismatch(
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(actual),
-                    Self::call_arg_expr(argument).span,
-                )
-                .with_hint("Use an i32 exponent for powi (for example 3i32), or the receiver's float type for powf."),
+                self.type_mismatch(&expected, actual, Self::call_arg_expr(argument).span)
+                    .with_hint(
+                        "Use an i32 exponent for powi (for example 3i32), or the receiver's float type for powf.",
+                    ),
             );
         }
     }
@@ -301,11 +299,7 @@ impl TypeChecker {
                 if let Some(default) = arg_types.first()
                     && !self.unwrap_or_default_fits_payload(default, &inner)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&inner),
-                        &self.diagnostic_type(default),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&inner, default, call.span));
                 }
                 Some(inner)
             }
@@ -347,11 +341,7 @@ impl TypeChecker {
                 if let Some(default) = arg_types.first()
                     && !self.unwrap_or_default_fits_payload(default, &ok_ty)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&ok_ty),
-                        &self.diagnostic_type(default),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&ok_ty, default, call.span));
                 }
                 if call.args.len() != 1 {
                     self.errors.push(errors::type_mismatch(
@@ -471,11 +461,7 @@ impl TypeChecker {
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &element)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&element),
-                        &self.diagnostic_type(argument),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&element, argument, call.span));
                 } else if let (Some(argument), Some(CallArg::Positional(value))) =
                     (arg_types.first(), call.args.first())
                 {
@@ -505,11 +491,7 @@ impl TypeChecker {
                 if let Some(argument) = arg_types.first()
                     && !self.types_compatible(argument, &other_list)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&other_list),
-                        &self.diagnostic_type(argument),
-                        call.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&other_list, argument, call.span));
                 }
                 if !self.is_copy_type(&element) && !self.is_clone_type(&element) {
                     self.errors.push(errors::list_extend_requires_clone(
@@ -590,11 +572,7 @@ impl TypeChecker {
                     && !self.check_stored_collection_write(call.base, entry, actual, &value, "dict value")
                     && !self.types_compatible(actual, &value)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&value),
-                        &self.diagnostic_type(actual),
-                        entry.span,
-                    ));
+                    self.errors.push(self.type_mismatch(&value, actual, entry.span));
                 }
                 ResolvedType::Unit
             }

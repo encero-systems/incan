@@ -79,6 +79,7 @@ mod dependency_members;
 mod dependency_registry;
 mod derive_contract;
 mod derive_requirements;
+mod diagnostic_comparisons;
 mod diagnostic_values;
 mod generator_inputs;
 mod hash_key_inference;
@@ -504,6 +505,8 @@ pub struct TypeChecker {
     vocabulary_package: Option<Arc<vocabulary_helpers::VocabularyPackage>>,
     /// The invocation being checked while a closure's deferred expression has its own declaration.
     deferred_callable: Option<CanonicalSymbolId>,
+    /// Manifest package name shared by a unit's checkers only for diagnostic qualification of module declarations.
+    diagnostic_package_name: Option<Arc<str>>,
     /// The active source package's declared persistent-record namespace; compiler ownership remains separate.
     record_package_identity: Option<incan_semantics_core::record_identity::RecordPackageIdentity>,
     record_identity_absence: Option<incan_semantics_core::record_identity::RecordIdentityAbsence>,

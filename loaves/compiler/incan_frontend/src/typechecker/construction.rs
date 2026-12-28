@@ -75,6 +75,12 @@ impl TypeChecker {
         self.program_entry_module = module;
     }
 
+    /// Share the manifest name for diagnostic qualification of module-owned declarations. This grants no package
+    /// ownership or persistent-record namespace and does not change canonical identities or source name lookup.
+    pub fn set_diagnostic_package_name(&mut self, package: Option<Arc<str>>) {
+        self.diagnostic_package_name = package;
+    }
+
     /// Install the already admitted owning package fact without changing symbol ownership or asking a registry.
     pub fn set_record_package_identity(
         &mut self,

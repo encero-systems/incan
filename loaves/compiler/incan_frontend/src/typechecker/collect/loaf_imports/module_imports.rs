@@ -234,7 +234,7 @@ impl TypeChecker {
                 continue;
             }
             self.validate_root_namespace(&local_name, span);
-            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name, span) {
+            if !self.loaf_import_needs_binding(&local_name, &source_module, &item.name) {
                 continue;
             }
             let imported_type_aliases = self.public_library_type_import_remapping(library, &manifest);

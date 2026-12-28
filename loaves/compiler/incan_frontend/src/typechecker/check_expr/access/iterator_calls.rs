@@ -289,11 +289,7 @@ impl TypeChecker {
         }
         let expected = Self::iterator_callback_ty(params, ret);
         if !self.types_compatible(actual, &expected) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&actual),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&expected, &actual, span));
         }
         if !matches!(
             actual.stored_callable_signature().unwrap_or(actual),
@@ -317,21 +313,13 @@ impl TypeChecker {
         let ResolvedType::Function(_, ret) = actual.stored_callable_signature().unwrap_or(actual) else {
             if !matches!(actual, ResolvedType::Unknown) {
                 let expected = Self::iterator_callback_ty(vec![param_ty], ResolvedType::Unknown);
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(&actual),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(&expected, &actual, span));
             }
             return ResolvedType::Unknown;
         };
         let expected = Self::iterator_callback_ty(vec![param_ty], (**ret).clone());
         if !self.types_compatible(actual, &expected) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&actual),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&expected, &actual, span));
         }
         (**ret).clone()
     }
@@ -443,11 +431,7 @@ impl TypeChecker {
                 {
                     let expected = Self::iterator_protocol_ty(iterator_elem.clone());
                     if !self.types_compatible(arg_ty, &expected) {
-                        self.errors.push(errors::type_mismatch(
-                            &self.diagnostic_type(&expected),
-                            &self.diagnostic_type(&arg_ty),
-                            span,
-                        ));
+                        self.errors.push(self.type_mismatch(&expected, &arg_ty, span));
                     }
                 }
                 Some(Self::iterator_protocol_ty(iterator_elem))
@@ -504,11 +488,7 @@ impl TypeChecker {
                 {
                     let expected =
                         ResolvedType::Generic(Self::iterator_protocol_name().to_string(), vec![ResolvedType::Unknown]);
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&expected),
-                        &self.diagnostic_type(&arg_ty),
-                        span,
-                    ));
+                    self.errors.push(self.type_mismatch(&expected, &arg_ty, span));
                 }
                 ResolvedType::Unknown
             });
@@ -536,11 +516,7 @@ impl TypeChecker {
             if !matches!(returned, ResolvedType::Unknown) {
                 let expected =
                     ResolvedType::Generic(Self::iterable_protocol_name().to_string(), vec![ResolvedType::Unknown]);
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(&returned),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(&expected, &returned, span));
             }
             return Self::iterator_protocol_ty(ResolvedType::Unknown);
         };

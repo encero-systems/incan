@@ -379,11 +379,7 @@ impl TypeChecker {
         let expected = substitute_resolved_type(expected, &bindings);
         let actual = normalized(actual, &[], self);
         if concrete(&expected) && !self.types_compatible(&expected, &actual) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected),
-                &self.diagnostic_type(&actual),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&expected, &actual, span));
             self.candidate_index_write(|checker| &mut checker.type_info.expressions.body_ir_open_calls, group);
             self.type_info.expressions.body_ir_open_calls[group].invalidated = true;
             return;
