@@ -42,7 +42,6 @@ impl TypeChecker {
             Expr::Call(callee, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_call(callee, type_args, args, expr.span);
-                self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
                 self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_collection_use(expr, errors_before);
@@ -426,7 +425,6 @@ impl TypeChecker {
     ) -> ResolvedType {
         let errors_before = self.errors.len();
         let ty = self.check_call_with_expected(callee, type_args, args, expr.span, Some(expected));
-        self.retain_body_ir_reexport_call(expr, errors_before, &ty);
         self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
         self.retain_body_ir_empty_collection_use(expr, errors_before);
         ty

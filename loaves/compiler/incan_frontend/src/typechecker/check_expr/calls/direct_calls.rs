@@ -96,9 +96,7 @@ impl TypeChecker {
         {
             return result;
         }
-        if let Some(result) =
-            self.check_source_reexport_overload_call(callee, type_args, args, span, expected_return_ty)
-        {
+        if let Some(result) = self.check_source_reexport_call(callee, type_args, args, span, expected_return_ty) {
             return result;
         }
         self.check_remaining_direct_call(&call)
