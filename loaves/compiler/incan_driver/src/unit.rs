@@ -64,7 +64,7 @@ pub struct UnitDescription {
     /// session-scoped `conftest.incn` fixture with it, whose tests run in one process so the fixture is set up once.
     pub test_batch: Vec<PathBuf>,
     /// The dependency key under which a test or program unit's `loaves` bind its project's shared library unit. That
-    /// library holds every module of the source root but `excluded_sources` and a root `lib.incn`, entry modules
+    /// library holds every module of the source root but `excluded_sources`, library and program entry modules
     /// included, so a project-local import of any of them names the library: the unit compiles only its own
     /// modules, and the rest compile once.
     pub project_library: Option<String>,

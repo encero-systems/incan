@@ -1,11 +1,11 @@
 """
-A project's shared library unit: every module of its source root but its test modules and its root `lib.incn`, program
-entry modules included, compiled once per project and profile. Each test unit and each program unit of the project
+A project's shared library unit: every module of its source root but its test modules, library and program entries
+included, compiled once per project and profile. Each test unit and each program unit of the project
 links it, and the compiler reads the unit's project-local imports of those modules as imports of the library, so the
 unit compiles only its own modules.
 """
 
-from rust::incan_semantics_core::source_modules import is_incan_source_name
+from rust::incan_semantics_core::source_modules import is_incan_source_name, source_module_candidate_names
 from std.fs import Path
 from pub::incan_platform.path_components import place_below
 from files import make_directory, read
@@ -23,7 +23,7 @@ pub const LIBRARY_SUFFIX: str = "_project_library"
 # The generated root of a shared library, its root module `lib`. It imports nothing: a library unit holds every module
 # of its source root, `main` among them.
 const ROOT_TEXT: str = "\"\"\"A project's shared library: its source-root modules but its tests.\"\"\"\n"
-# A source root's library root, which only its package's own library holds, as that library's root module.
+# The conventional library entry, selected under the unit's already resolved source root.
 const LIBRARY_ROOT: str = "lib.incn"
 
 
@@ -45,8 +45,7 @@ pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] 
     Both leave out the same test modules, so the programs and tests of one project and profile link one library unit.
     A test unit whose entry batches further modules keeps compiling its whole source graph, as does a program with
     further program entries, each of which must stay a module of the program, a unit that registers a vocabulary, one
-    of a standard package, and one whose source root holds no module beside its tests, its root `lib.incn` and its
-    own entry.
+    of a standard package, and one whose source root holds no module beside its tests and its own entry.
     """
     if unit.vocab_entry != None:
         return Ok(unit)
@@ -223,7 +222,12 @@ pub def library_loaf(unit: UnitDescription, key: str, output: Path) -> UnitLoaf:
 
 
 def library_root(unit: UnitDescription, key: str) -> Result[Path, str]:
-    """The shared library's generated root, written only when it is absent or differs."""
+    """Use the authored library entry when present; otherwise publish an empty root for the project's modules."""
+    module = Path(unit.source_root).joinpath(Path(LIBRARY_ROOT).stem())
+    for candidate in source_module_candidate_names(module.0):
+        authored = Path(candidate)
+        if authored.is_file():
+            return Ok(authored)
     directory = unit.build_directory().joinpath("project-library").joinpath(key)
     root = directory.joinpath("lib.incn")
     if root.is_file() and read(root)? == ROOT_TEXT:
@@ -257,9 +261,9 @@ pub def source_modules(
     source_root: Path, captured: Option[list[str]] = None,
 ) -> Result[tuple[list[str], list[str]], str]:
     """
-    The test modules under a source root and the modules its shared library provides, each in byte order. A root
-    `lib.incn` is neither, and a program's entry module is a module like any other. The walk enters what every source
-    walk enters (see `entered`): no hidden directory, build output or vendored packages, and no nested project.
+    The test modules under a source root and the modules its shared library provides, each in byte order. Program
+    entries and the library root are modules like any other. The walk enters what every source walk enters (see
+    `entered`): no hidden directory, build output or vendored packages, and no nested project.
     """
     if let Some(files) = captured:
         return Ok(partition_sources(source_root, files))
@@ -300,7 +304,7 @@ def partition_sources(root: Path, files: list[str]) -> tuple[list[str], list[str
 
 pub def provides_source(relative: str) -> bool:
     """Whether a source-root relative module is eligible for ownership by the project's shared library."""
-    if relative == LIBRARY_ROOT or not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
+    if not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
         return false
     for part in relative.split("/"):
         if skipped_directory(part):

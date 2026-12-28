@@ -12,8 +12,6 @@ use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
 use crate::sources::collect_incan_source_files;
 
-use super::is_unselected_library_root;
-
 /// Build the single validated source set used by checked and unprojected library publication.
 ///
 /// A standard package publishes only the modules under the `std.*` roots its policy assigns it.
@@ -43,9 +41,9 @@ pub fn library_source_seeds(
         .iter()
         .map(|source| physical_or_unresolved(source).map_err(refused_seed))
         .collect::<CliResult<BTreeSet<_>>>()?;
-    let mut logical_sources = BTreeMap::<Vec<String>, usize>::new();
     // The library's root is the package's root module, `lib`, whatever file holds it; `main` is an ordinary module.
     let root = LIBRARY_REGISTRY_ENTRY_MODULE.to_owned();
+    let mut logical_sources = BTreeMap::from([(vec![root.clone()], 0)]);
     let mut seeds = vec![(path.to_path_buf(), root.clone(), vec![root])];
     for source_file in source_files {
         let canonical = physical_or_unresolved(&source_file).map_err(refused_seed)?;
@@ -55,9 +53,6 @@ pub fn library_source_seeds(
         let Some(path_segments) = logical_module_segments_from_file(&session.source_root, &source_file) else {
             continue;
         };
-        if is_unselected_library_root(&session.source_root, &source_file, &entry_path).map_err(refused_seed)? {
-            continue;
-        }
         if own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str()))) {
             continue;
         }
@@ -146,9 +141,16 @@ fn refused_seed(error: std::io::Error) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use super::prefer_library_source;
+    use super::{library_source_seeds, prefer_library_source};
+    use crate::modules::source_surface_tests::unit;
+    use crate::modules::{collect_source_graph_reads, project_library_entry};
+    use crate::session::CompilationSession;
+    use crate::unit::UnitKind;
+    use incan_frontend::ast::{Declaration, ImportKind};
+    use incan_frontend::registry_metadata::LIBRARY_REGISTRY_ENTRY_MODULE;
+    use std::fs;
 
-    /// A library seed is replaced only by the earlier of two ordinary source layouts.
+    /// Library seeds, the selected root and linked imports all use ordinary source-layout precedence.
     #[test]
     fn published_library_seeds_follow_import_precedence() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
@@ -161,6 +163,51 @@ mod tests {
         assert!(prefer_library_source(&root, &module, &directory_entry, &direct_long)?);
         assert!(!prefer_library_source(&root, &module, &direct_short, &direct_long)?);
         assert!(prefer_library_source(&root, &module, &direct_short, &root.join("helper/prelude.incn")).is_err());
+
+        // The authored root competes in the same seed index as every other logical module.
+        let sources = root.join("src");
+        fs::create_dir(&sources)?;
+        let entry = sources.join("lib.incn");
+        fs::write(&entry, "pub def answer() -> int:\n    return 42\n")?;
+        fs::write(sources.join("lib.incan"), "pub def other() -> int:\n    return 1\n")?;
+        let test = sources.join("test_main.incn");
+        fs::write(&test, "from lib import answer\nimport lib\nimport lib as answers\n")?;
+        let mut library = unit(&root)?;
+        library.kind = UnitKind::Library;
+        library.source = entry.clone();
+        library.excluded_sources = vec![test.clone()];
+        let session = CompilationSession::for_formatting(&library).map_err(|error| error.message)?;
+        let seeds = library_source_seeds(&entry, &session, None).map_err(|error| error.message)?;
+        assert_eq!(seeds.len(), 1, "competing root layouts created a second root");
+        assert_eq!(seeds[0].0, entry);
+        assert_eq!(seeds[0].2, [LIBRARY_REGISTRY_ENTRY_MODULE]);
+
+        // Linked imports target the entry's published package namespace and never compile its source again.
+        library.kind = UnitKind::Test;
+        library.source = test;
+        library.project_library = Some("app_project_library".to_owned());
+        let session = CompilationSession::for_formatting(&library).map_err(|error| error.message)?;
+        assert_eq!(project_library_entry(&session)?, Some(entry.clone()));
+        let (reads, collected) = collect_source_graph_reads(library.source.clone(), &session);
+        let collected = collected.map_err(|error| error.render_human())?;
+        assert_eq!(collected.len(), 1);
+        assert!(
+            !reads.read.contains(&entry),
+            "the test compiled its provider's root again"
+        );
+        assert_eq!(collected[0].ast.declarations.len(), 3);
+        let mut aliases = Vec::new();
+        for declaration in &collected[0].ast.declarations {
+            let Declaration::Import(import) = &declaration.node else {
+                return Err("the linked root fixture acquired a non-import declaration".into());
+            };
+            aliases.push(import.alias.as_deref());
+            match &import.kind {
+                ImportKind::PubFrom { path, .. } | ImportKind::PubLibrary { path, .. } => assert!(path.is_empty()),
+                _ => return Err("the provider entry import was not linked".into()),
+            }
+        }
+        assert_eq!(aliases, [None, Some("lib"), Some("answers")]);
         Ok(())
     }
 }

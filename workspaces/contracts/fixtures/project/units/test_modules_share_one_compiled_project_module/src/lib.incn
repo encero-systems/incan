@@ -1,0 +1,6 @@
+"""The library root is a project module shared by the entry and tests."""
+
+
+pub def answer() -> int:
+    """The same answer for the program and its tests."""
+    return 42

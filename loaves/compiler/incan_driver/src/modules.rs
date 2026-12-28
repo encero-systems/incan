@@ -23,8 +23,10 @@ use incan_frontend::module::{
     resolve_source_module_import_from_source_file, resolve_standard_source_module, self_import_diagnostic_message,
 };
 use incan_frontend::parsed_module::ParsedModule;
+use incan_frontend::registry_metadata::LIBRARY_REGISTRY_ENTRY_MODULE;
 use incan_frontend::{diagnostics, typechecker};
 use incan_loaf_names::{is_unaddressable, physical, physical_or_unresolved, portable};
+use incan_semantics_core::source_modules::source_module_candidates;
 
 mod host_declarations;
 mod library_seeds;
@@ -195,6 +197,7 @@ pub fn source_file_surface(
     let module_name = path_segments.join("_");
     let file_path = path.to_string_lossy().to_string();
     let base_dir = path.parent().unwrap_or(Path::new("."));
+    let provider_entry = project_library_entry(session).map_err(|error| unaddressable_source(&path, &error))?;
     let collected = collect_file(
         &file_path,
         module_name,
@@ -202,6 +205,7 @@ pub fn source_file_surface(
         session,
         base_dir,
         &HashMap::new(),
+        provider_entry.as_deref(),
         None,
     )?;
     Ok((collected.surface, collected.module))
@@ -280,22 +284,19 @@ fn entry_last(mut modules: Vec<ParsedModule>, entry_path: &Path) -> std::io::Res
     Ok(modules)
 }
 
-/// Return whether a root `lib.incn` is the package's library root and not the entry this build selected. Only the
-/// package's library unit holds it, as its root; a program's entry module, `main.incn` included, is an ordinary module.
-fn is_unselected_library_root(
-    source_root: &Path,
-    source_file: &Path,
-    selected_entrypoint: &Path,
-) -> std::io::Result<bool> {
-    let canonical_source_root = physical_or_unresolved(source_root)?;
-    let canonical_source_file = physical_or_unresolved(source_file)?;
-    if canonical_source_file == selected_entrypoint || canonical_source_file.parent() != Some(&canonical_source_root) {
-        return Ok(false);
+/// Locate the shared provider's authored entry through the same candidate order Oven uses to select it.
+///
+/// Publication puts that physical entry in the package namespace, while other files keep their source-module paths.
+/// Resolve it once per collection so every importing module borrows the same file identity, never an import spelling.
+fn project_library_entry(session: &CompilationSession) -> std::io::Result<Option<PathBuf>> {
+    if session.unit().project_library.is_none() {
+        return Ok(None);
     }
-    Ok(canonical_source_file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem == "lib"))
+    source_module_candidates(&session.source_root.join(LIBRARY_REGISTRY_ENTRY_MODULE))
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|entry| physical_or_unresolved(&entry))
+        .transpose()
 }
 
 /// Key one source file by identity rather than by the spelling used to reach it.
@@ -358,6 +359,7 @@ fn collect_modules_detailed_from_seeds(
     reads: &mut SourceGraphReads,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
     let base_dir = path.parent().unwrap_or(Path::new("."));
+    let provider_entry = project_library_entry(session).map_err(|error| unaddressable_source(&path, &error))?;
     let mut modules = Vec::new();
     let mut observed_identities = HashMap::new();
     let mut absent = AbsentSourcePaths::new(&mut reads.absent);
@@ -392,6 +394,7 @@ fn collect_modules_detailed_from_seeds(
             session,
             base_dir,
             open_sources,
+            provider_entry.as_deref(),
             Some(&mut absent),
         )?;
         collected.module.physical_import_path = physical_import_path;
@@ -461,6 +464,7 @@ fn collect_file(
     session: &CompilationSession,
     base_dir: &Path,
     open_sources: &HashMap<PathBuf, String>,
+    provider_entry: Option<&Path>,
     mut absent: Option<&mut AbsentSourcePaths<'_>>,
 ) -> Result<CollectedFile, CliDiagnosticFailure> {
     let ParsedSource {
@@ -473,7 +477,7 @@ fn collect_file(
     let file_path_obj = Path::new(&file_path);
 
     let current_base = file_path_obj.parent().unwrap_or(base_dir);
-    respell_project_library_imports(&mut ast, current_base, session)
+    respell_project_library_imports(&mut ast, current_base, session, provider_entry)
         .map_err(|error| unaddressable_source(file_path_obj, &error))?;
     let mut surface = SourceFileSurface {
         path: PathBuf::from(file_path),
@@ -681,20 +685,20 @@ fn library_entry_root(
 
 /// Respell each project-local import of a module the project's shared library provides as an import of that
 /// library, so the module is linked rather than compiled again. The library provides every source-root module but
-/// the excluded ones and a root `lib.incn`, entry modules included, as [`library_source_seeds`] selects them. Only
-/// the import's kind changes: its span, alias and items stay, so diagnostics and panic locations still name the
-/// authored file and line.
+/// the excluded ones, library and program entries included, as [`library_source_seeds`] selects them. The items and
+/// authored span stay. An entry-module import retains its written binding name when the published package-root path
+/// would otherwise use the dependency key.
 fn respell_project_library_imports(
     ast: &mut Program,
     base_dir: &Path,
     session: &CompilationSession,
+    provider_entry: Option<&Path>,
 ) -> std::io::Result<()> {
     let unit = session.unit();
     let Some(library) = &unit.project_library else {
         return Ok(());
     };
     let root = physical_or_unresolved(&session.source_root)?;
-    let entry = physical_or_unresolved(&unit.source)?;
     let excluded = unit
         .excluded_sources
         .iter()
@@ -717,12 +721,21 @@ fn respell_project_library_imports(
             continue;
         };
         let file = module_ref.physical_path;
-        if !file.starts_with(&root) || excluded.contains(&file) || is_unselected_library_root(&root, &file, &entry)? {
+        if !file.starts_with(&root) || excluded.contains(&file) {
             continue;
         }
-        let Some(path) = logical_module_segments_from_file(&root, &file) else {
+        let Some(mut path) = logical_module_segments_from_file(&root, &file) else {
             continue;
         };
+        // The provider publishes its entry at the package root, regardless of the authored file layout.
+        if provider_entry == Some(file.as_path()) {
+            if import.alias.is_none() {
+                if let ImportKind::Module(imported) = &import.kind {
+                    import.alias = imported.segments.last().cloned();
+                }
+            }
+            path.clear();
+        }
         let kind = std::mem::replace(&mut import.kind, ImportKind::Python(String::new()));
         import.kind = match kind {
             ImportKind::From { items, .. } => ImportKind::PubFrom {
