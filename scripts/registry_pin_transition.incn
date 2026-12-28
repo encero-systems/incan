@@ -8,6 +8,7 @@ from std.fs import Path
 from std.json import JsonValue
 from check_support import io_result, json_result, required_items, required_text
 from registry_checksums import PreparedRegistrySupply, moved_registry_source, prepare_seed_registry
+from release_helpers import optional_string
 from relocation_host_paths import HostPath, host_scan, learned_host_paths
 
 
@@ -66,6 +67,8 @@ pub def relocating_entries(closure: JsonValue, directory: Path, hosts: list[Host
     mut found: list[str] = []
     scan = host_scan(hosts)?
     for row in required_items(closure, "units")?:
+        if refused_slot(row)?:
+            continue
         library = directory.joinpath(required_text(row, "artifact")?)
         text = RustString.from_utf8_lossy(io_result(library.read_bytes())?).into_owned()
         if len(scan.occurrences(text, [])) > 0:
@@ -108,7 +111,10 @@ def planned_transition(units: list[JsonValue], seeds: list[str]) -> Result[Regis
         entry = pending.pop()
         if entry in affected:
             continue
-        affected[entry] = by_entry[entry]
+        row = by_entry[entry]
+        if refused_slot(row)?:
+            continue
+        affected[entry] = row
         pending.extend(parents.get(entry, []))
     mut roots: list[JsonValue] = []
     for entry in sorted(list(affected.keys())):
@@ -118,11 +124,21 @@ def planned_transition(units: list[JsonValue], seeds: list[str]) -> Result[Regis
     return Ok(RegistryPinTransition(entries=affected, roots=roots))
 
 
+def refused_slot(row: JsonValue) -> Result[bool, str]:
+    """An explicitly unrecorded refusal supplies no reusable compiled binding for a pin or path transition."""
+    return Ok(row.get("dependencies") is None and optional_string(row, "refusal")? != "")
+
+
 def reverse_edges(units: Dict[str, JsonValue]) -> Result[Dict[str, list[str]], str]:
-    """Index the recorded compiled links and refuse dangling stage entries."""
+    """Index admitted compiled links; refused slots have no outgoing graph, while unexplained missing links refuse."""
     mut parents: Dict[str, list[str]] = {}
     for entry in units.keys():
-        for link in required_items(units[entry], "dependencies")?:
+        row = units[entry]
+        if row.get("dependencies") is None:
+            if refused_slot(row)?:
+                continue
+            return Err(f"installed registry producer {entry} has no recorded dependencies or refusal")
+        for link in required_items(row, "dependencies")?:
             child = required_text(link, "entry")?
             if child not in units:
                 return Err(f"installed registry producer {entry} names absent entry {child}")

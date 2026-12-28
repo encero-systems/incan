@@ -7,7 +7,7 @@ from std.toml import TomlValue
 from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
-from check_support import make_directory, read, required_items, required_text, toml_result, write
+from check_support import json_result, make_directory, read, required_items, required_text, toml_result, write
 from native_build import NativeContext, common_environment, require_native_step, step
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import RegistryPinTransition, prepare_registry_transition, registry_pin_transition
@@ -83,6 +83,7 @@ pub def assert_stage_registry_pin_transition(
         false => 4
     assert len(transition.entries) == 4 and len(transition.roots) == roots
     assert reused_entry not in transition.entries
+    assert_refused_registry_slot(stage, stage_pins, candidate_pins, transition)?
 
     # 2. Observe the actual child environment supplied by the release's process runner.
     assert_registry_driver_home(root, registry, candidate)?
@@ -129,6 +130,32 @@ pub def assert_stage_registry_pin_transition(
     assert_unchanged_relink(root, registry, stage_pins, stage_rows, host_only)?
     if not host_only:
         assert_relink_seed_policy(root, registry, stage_pins, candidate_pins)?
+    return Ok(None)
+
+
+def assert_refused_registry_slot(
+    stage: JsonValue, unchanged: JsonValue, moved: JsonValue, expected: RegistryPinTransition,
+) -> Result[None, str]:
+    """An unrelated refused slot is not a recorded leaf; unexplained absent graph metadata remains a refusal."""
+    original = registry_row(UNCHANGED, "release", "", "refresh", [])?
+    fields = json_result(original.expect_object())?
+    mut slot = {key: fields[key] for key in fields.keys() if key != "dependencies"}
+    entry = required_text(original, "entry")?
+    mut closure = json_result(stage.expect_object())?.clone()
+    slot["refusal"] = JsonValue.string("native dependency is absent")
+    closure["units"] = JsonValue.array(required_items(stage, "units")? + [JsonValue.object(slot)])
+    with_refusal = JsonValue.object(closure)
+    assert not registry_pin_transition(with_refusal, unchanged)?.needed()
+    assert not registry_pin_transition(with_refusal, unchanged, [entry])?.needed()
+    selected = registry_pin_transition(with_refusal, moved)?
+    assert sorted(list(selected.entries.keys())) == sorted(list(expected.entries.keys()))
+    assert entry not in [required_text(row, "entry")? for row in selected.roots]
+    mut unexplained = json_result(with_refusal.expect_object())?.clone()
+    bare = {key: fields[key] for key in fields.keys() if key != "dependencies"}
+    unexplained["units"] = JsonValue.array(required_items(stage, "units")? + [JsonValue.object(bare)])
+    match registry_pin_transition(JsonValue.object(unexplained), moved):
+        Ok(_) => return Err("a producer without recorded dependencies or a refusal was accepted")
+        Err(reason) => assert entry in reason and "no recorded dependencies or refusal" in reason, reason
     return Ok(None)
 
 

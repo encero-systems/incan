@@ -3,8 +3,13 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, json_result, make_directory, write
-from release_registry_index import RegistryIndex
+from check_support import io_result, json_result, make_directory, read, write
+from registry_index_reader import index_root_member
+from release_registry_index import RegistryIndex, RegistryIndexPins, enroll_index, reopen_index
+from release_archive_writer import ArchiveUnit, ArchiveWriterPlan, read_index_root, require_index_members
+from pub::incan_registry_contract import (
+    AdoptedProvenance, IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot,
+)
 
 const ISSUED: str = "sha256:739d61914760698da196897b332a2e77024f66424cdd21ba22149c8419db12d8"
 const WITHDRAWN: str = "sha256:220fa57c20f81fa0018e0f4a6f45f5ff4170d53e24e70281e9ec4b91ca0e5b5d"
@@ -14,8 +19,47 @@ def staged(root: Path, pins: str) -> Result[RegistryIndex, str]:
     """An index projection whose one package file issues tower 0.5.3 at revision 1, and the release pins `pins`."""
     folder = root.joinpath("index/crates-io")
     make_directory(folder)?
-    write(folder.joinpath("tower"), '{"vers":"0.5.3","cksum":"' + ISSUED + '","adopted":{"revision":1}}\n')?
-    return Ok(RegistryIndex(root=root, issuer="issuer", archives=json_result(JsonValue.parse(pins))?, alternatives={}))
+    io_result(folder.joinpath("tower").write_bytes(PackageIndex.comic([
+        index_version("crates-io/tower", "0.5.3", ISSUED, 1),
+    ])?))?
+    make_directory(root.joinpath("keys"))?
+    io_result(root.joinpath(ROOT_FILE).write_bytes(RegistryRoot(registry="issuer", root="fixture-key").comic()?))?
+    document = JsonValue.object({
+        "source_archives": json_result(JsonValue.parse(pins))?,
+        "checksums": JsonValue.object({}),
+    })
+    index, _ = RegistryIndexPins.read(document)?.select(root, "sha256:issuer", read_index_root(root, "sha256:issuer")?)?
+    return Ok(index)
+
+
+pub def index_version(
+    name: str, version: str, checksum: str, revision: int, yanked: bool = false, deps: list[IndexDependency] = [],
+) -> IndexVersion:
+    """One typed adopted package record for release index admission tests."""
+    return IndexVersion(
+        name=name, version=version, cksum=checksum, facets=["rust"], rust_facet=None, deps=deps, features={},
+        adopted=Some(AdoptedProvenance(
+            registry="crates.io", package=name.split("/")[-1], version=version, checksum="upstream", revision=revision,
+        )),
+        clove=None, requires=None, yanked=yanked, publisher="fixture", manifest=f"{name}/{version}/loaf.toml",
+        assets=0, facts=[], advisories=0,
+    )
+
+
+def staged_json(root: Path, pins: str) -> Result[RegistryIndex, str]:
+    """The JSON-era fixture retained until the reader-only release has been rebuilt."""
+    make_directory(root.joinpath("index/crates-io"))?
+    make_directory(root.joinpath("keys"))?
+    write(root.joinpath("keys/root.json"), '{"registry":"issuer","root":"fixture-key"}')?
+    write(root.joinpath("index/crates-io/tower"),
+        '{"vers":"0.5.3","cksum":"' + ISSUED + '","adopted":{"revision":1},"yanked":false,"deps":[]}\n')?
+    document = JsonValue.object({
+        "source_archives": json_result(JsonValue.parse(pins))?, "checksums": JsonValue.object({}),
+    })
+    selected, _ = RegistryIndexPins.read(document)?.select(
+        root, "sha256:issuer", read_index_root(root, "sha256:issuer")?,
+    )?
+    return Ok(selected)
 
 
 def pin(checksum: str, revision: str) -> str:
@@ -30,6 +74,15 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     3. A pin of a revision the index does not issue is refused by name.
     """
     scratch = io_result(TemporaryDirectory.try_new())?
+    assert index_root_member([ROOT_FILE])? == ROOT_FILE
+    assert index_root_member(["keys/root.json"])? == "keys/root.json"
+    assert index_root_member([]).is_err()
+    assert index_root_member([ROOT_FILE, "keys/root.json"]).is_err()
+    legacy = staged_json(scratch.path().joinpath("json"), pin(ISSUED, "1"))?
+    legacy.refuse_stale_pins()?
+    match staged_json(scratch.path().joinpath("json-withdrawn"), pin(WITHDRAWN, "1"))?.refuse_stale_pins():
+        Ok(_) => return Err("a JSON-era withdrawn pin was accepted")
+        Err(message) => assert f"pinned {WITHDRAWN}, issued {ISSUED}" in message, message
     # 1. The issued archive.
     staged(scratch.path().joinpath("same"), pin(ISSUED, "1"))?.refuse_stale_pins()?
     # 2. The archive the registry withdrew when it reissued the version in place.
@@ -41,4 +94,34 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     match staged(scratch.path().joinpath("unissued"), pin(ISSUED, "2"))?.refuse_stale_pins():
         Ok(_) => return Err("an unissued revision was accepted")
         Err(message) => assert "crates-io/tower 0.5.3 revision 2: not issued" in message, message
+    # The retained contract root supplies enrollment without reopening an index file.
+    admitted = staged(scratch.path().joinpath("enrolled"), pin(ISSUED, "1"))?
+    home = scratch.path().joinpath("home")
+    make_directory(home)?
+    enroll_index(home, admitted)?
+    assert 'root-keys = ["fixture-key"]' in read(home.joinpath("config.toml"))?
+    match read_index_root(admitted.root, "sha256:another"):
+        Ok(_) => return Err("a different root identity was accepted")
+        Err(message) => assert "another registry root" in message, message
+    listing = "100644 blob abc\tkeys/root\n100644 blob def\tindex/crates-io/tower\n"
+    require_index_members(listing, [ROOT_FILE, "index/crates-io"])?
+    match require_index_members(listing, [ROOT_FILE, "index/crates-io/absent"]):
+        Ok(_) => return Err("an absent index member was accepted")
+        Err(message) => assert "index/crates-io/absent" in message, message
+    assert require_index_members("120000 blob abc\tkeys/root", [ROOT_FILE]).is_err()
+    writer_unit = ArchiveUnit(loaf="crates-io/tower", version="0.5.3", revision="1", checksum=ISSUED)
+    writer = ArchiveWriterPlan(
+        policy=admitted.root, registry=admitted.issuer, index_commit="commit", index_tree="tree",
+        target="target", profile="release", units=[writer_unit], installed=writer_unit,
+    )
+    assert writer.index_members()[0] == "keys"
+    continued = staged(scratch.path().joinpath("continued/index"), pin(ISSUED, "1"))?
+    policy = JsonValue.object({
+        "archive_writer_bootstrap": JsonValue.object({"registry": JsonValue.string(continued.issuer)}),
+        "source_archives": continued.archives,
+        "checksums": JsonValue.object({}),
+    })
+    reopened = reopen_index(continued.root.parent(), policy)?
+    reopened.refuse_stale_pins()?
+    assert reopened.root_key == "fixture-key"
     return Ok(None)

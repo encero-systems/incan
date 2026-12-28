@@ -151,6 +151,8 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
         + 'platform = { path = "../../loaves/platform" }\n')?
     fixture_file(repo.joinpath("workspaces/oven/src/toolchain_native.incn"), "def main() -> Result[None, str]:\n")?
     fixture_file(repo.joinpath("scripts/relink_bootstrap/main.incn.in"), "bootstrap entry\n")?
+    fixture_file(repo.joinpath("workspaces/oven/src/registry_index_reader.incn"), "seed index reader\n")?
+    fixture_file(repo.joinpath("scripts/registry_index_reader.incn"), "current index reader\n")?
     installed_edges = (
         'primitives = { loaf = "std/primitives", path = "../stdlib/primitives" }\n'
         + 'authority = { path = "../kernel/authority" }\n'
@@ -172,6 +174,7 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     fixture_file(installed.joinpath("target/stale"), "build output\n")?
     location = RelinkLocation(repo=repo, home=root, lane=lane, builder=root, helper_home=root)
     project = prepare_bootstrap(location, installed, "HEAD")?
+    assert read(project.joinpath("src/registry_index_reader.incn"))? == "current index reader\n"
     manifest = read(project.joinpath("loaf.toml"))?
     one_program = '[project]\nname = "incan_relink_bootstrap"\n[project.scripts]\nmain = "src/main.incn"\n['
     assert manifest.startswith(one_program), manifest

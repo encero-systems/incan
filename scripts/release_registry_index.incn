@@ -3,9 +3,10 @@
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import RegistryRequest
+from registry_index_reader import IndexPackage, IndexReader, IndexRow
 from check_support import json_result, read, required_items, write
 from native_build import NativeContext
-from release_archive_writer import ArchiveUnit, archive_unit, stage_registry_index
+from release_archive_writer import ArchiveUnit, archive_unit, read_index_root, stage_registry_index
 from release_helpers import manifest_string, read_json
 from release_support import write_json
 
@@ -17,6 +18,8 @@ pub model RegistryIndex:
     pub issuer: str
     pub archives: JsonValue
     pub alternatives: Dict[str, list[RegistryRequest]]
+    pub packages: Dict[str, IndexPackage]
+    pub root_key: str
 
     pub def locked_archives(self, resolution: Path) -> Result[list[ArchiveUnit], str]:
         """Bind the ordinary lock's selected sources to committed archive pins before any fetch."""
@@ -30,26 +33,21 @@ pub model RegistryIndex:
 
     pub def refuse_stale_pins(self) -> Result[None, str]:
         """
-        Compare every pinned source archive with the line the staged, authenticated index issues for its crate,
-        version and revision, reading only, before any compiled supply is reused or any archive is fetched. A pin
+        Compare every pinned source archive with the typed record the authenticated index issues for its crate,
+        version and revision, before any compiled supply is reused or any archive is fetched. A pin
         the index does not carry, or whose archive differs from the issued one, is refused by name, every such pin
         at once; a stale pin is then refused on every host, not only where a missing closure reaches a fetch.
         """
         mut stale: list[str] = []
         packages = json_result(self.archives.expect_object())?
         for loaf in sorted(packages.keys()):
-            mut issued: Dict[str, str] = {}
-            for line in read(self.root.joinpath(f"index/{loaf}"))?.split("\n"):
-                if line == "":
-                    continue
-                row = json_result(JsonValue.parse(line))?
-                adopted = json_result(row.require("adopted"))?
-                revision = json_result(adopted.require("revision").and_then((value) => value.expect_int()))?
-                issued[f"{manifest_string(row, "vers")?}/{revision}"] = manifest_string(row, "cksum")?
+            mut issued: Dict[tuple[str, str], str] = {}
+            for record in self.packages[loaf].records:
+                issued[(record.version()?, str(record.revision()?))] = record.checksum()?
             versions = json_result(packages[loaf].expect_object())?
             for version in sorted(versions.keys()):
                 pin = versions[version]
-                key = f"{version}/{manifest_string(pin, "revision")?}"
+                key = (version, manifest_string(pin, "revision")?)
                 checksum = manifest_string(pin, "checksum")?
                 match issued.get(key):
                     None => stale.append(f"{loaf} {version} revision {manifest_string(pin, "revision")?}: not issued")
@@ -59,13 +57,6 @@ pub model RegistryIndex:
         if len(stale) > 0:
             return Err("registry pins differ from the issued index:\n  " + "\n  ".join(stale))
         return Ok(None)
-
-
-model RegistryIndexRow:
-    """One exact pinned version from the verified staged package file."""
-
-    version: str
-    document: JsonValue
 
 
 pub class RegistryIndexPins:
@@ -94,7 +85,7 @@ pub class RegistryIndexPins:
 
     pub def members(self) -> Result[list[str], str]:
         """Name the files this release must authenticate in the pinned index commit."""
-        mut members = ["keys/root.json"]
+        mut members: list[str] = ["keys"]
         for loaf in self.names:
             members.append(f"index/{loaf}")
         for loaf in sorted(self.packages.keys()):
@@ -102,12 +93,26 @@ pub class RegistryIndexPins:
                 members.append(f"{loaf}/{version}")
         return Ok(members)
 
-    pub def select(self, projection: Path, issuer: str) -> Result[tuple[RegistryIndex, JsonValue], str]:
-        """Select release alternatives and sources from one admission of an already authenticated projection."""
-        rows = admitted_rows(projection, self.pinned, self.packages, self.names)?
+    pub def select(
+        self, projection: Path, issuer: str, root: IndexReader,
+    ) -> Result[tuple[RegistryIndex, JsonValue], str]:
+        """
+        1. Bind the admitted root to the pinned issuer.
+        2. Decode each package once for this stage.
+        3. Select alternatives and target sources from those same typed packages.
+        """
+        # 1. A supplied root cannot change the caller's authority.
+        if "sha256:" + root.authority.registry != issuer:
+            return Err("the pinned registry index names another registry root")
+        # 2. The index retains these packages through later stale-pin checks.
+        rows = root.packages(self.names)?
+        # 3. Both selections borrow the retained records.
         alternatives = declared_alternatives(rows, self.pinned)?
-        index = RegistryIndex(root=projection, issuer=issuer, archives=self.archives, alternatives=alternatives)
         sources = source_plan(projection, rows, self.packages, self.checksums)?
+        index = RegistryIndex(
+            root=projection, issuer=issuer, archives=self.archives, alternatives=alternatives,
+            packages=rows, root_key=root.authority.root,
+        )
         return Ok((index, sources))
 
 
@@ -116,11 +121,11 @@ pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Re
     snapshot = json_result(pins.require("archive_writer_bootstrap"))?
     issuer = manifest_string(snapshot, "registry")?
     pinned = RegistryIndexPins.read(pins)?
-    stage_registry_index(
+    admitted_root = stage_registry_index(
         context, root, issuer, manifest_string(snapshot, "index_commit")?, manifest_string(snapshot, "index_tree")?,
         pinned.members()?, "registry-supply",
     )?
-    index, sources = pinned.select(root.joinpath("index"), issuer)?
+    index, sources = pinned.select(root.joinpath("index"), issuer, admitted_root)?
     write_json(root.joinpath("target-sources.json"), sources)?
     return Ok(index)
 
@@ -131,55 +136,41 @@ pub def reopen_index(root: Path, pins: JsonValue) -> Result[RegistryIndex, str]:
     release reads the source providers' index this way.
     """
     snapshot = json_result(pins.require("archive_writer_bootstrap"))?
-    index, _ = RegistryIndexPins.read(pins)?.select(root.joinpath("index"), manifest_string(snapshot, "registry")?)?
+    issuer = manifest_string(snapshot, "registry")?
+    projection = root.joinpath("index")
+    index, _ = RegistryIndexPins.read(pins)?.select(projection, issuer, read_index_root(projection, issuer)?)?
     return Ok(index)
 
 
-def admitted_rows(
-    root: Path, pins: Dict[str, JsonValue], archives: Dict[str, JsonValue], names: list[str],
-) -> Result[Dict[str, list[RegistryIndexRow]], str]:
-    """Read each staged package file once and retain only versions named by either exact pin set."""
-    mut admitted: Dict[str, list[RegistryIndexRow]] = {}
-    for loaf in names:
-        mut selected: list[RegistryIndexRow] = []
-        pinned = pins.get(loaf, JsonValue.object({}))
-        archived = archives.get(loaf, JsonValue.object({}))
-        for line in read(root.joinpath(f"index/{loaf}"))?.split("\n"):
-            if line == "":
-                continue
-            row = json_result(JsonValue.parse(line))?
-            version = manifest_string(row, "vers")?
-            if pinned.get(version) is not None or archived.get(version) is not None:
-                selected.append(RegistryIndexRow(version=version, document=row))
-        admitted[loaf] = selected
-    return Ok(admitted)
-
-
 def declared_alternatives(
-    rows: Borrowed[Dict[str, list[RegistryIndexRow]]], pins: Dict[str, JsonValue],
+    rows: Borrowed[Dict[str, IndexPackage]], pins: Dict[str, JsonValue],
 ) -> Result[Dict[str, list[RegistryRequest]], str]:
     """Use only the pinned declarations and non-yanked versions to identify requirements with a choice."""
-    mut selected: Dict[str, JsonValue] = {}
+    mut selected: Dict[str, IndexRow] = {}
     mut versions: Dict[str, list[str]] = {}
     for loaf in pins.keys():
-        for entry in rows[loaf]:
-            version = entry.version
+        for row in rows[loaf].records:
+            version = row.version()?
             if pins[loaf].get(version) is None:
                 continue
-            row = entry.document
-            selected[f"{loaf}@{version}"] = row
-            if not json_result(row.require("yanked").and_then((value) => value.expect_bool()))?:
-                if loaf not in versions:
-                    versions[loaf] = []
-                versions[loaf].append(version)
+            key = f"{loaf}@{version}"
+            if key in selected and selected[key].revision()? >= row.revision()?:
+                continue
+            selected[key] = row
+    for key in selected.keys():
+        row = selected[key]
+        if not row.yanked()?:
+            loaf = key.split("@")[0]
+            if loaf not in versions:
+                versions[loaf] = []
+            versions[loaf].append(row.version()?)
     mut choices: Dict[str, list[RegistryRequest]] = {}
     for key in selected.keys():
-        for edge in required_items(selected[key], "deps")?:
-            loaf = manifest_string(edge, "loaf")?
+        for request in selected[key].requests()?:
+            loaf = request.loaf
             candidates = versions.get(loaf, [])
             if len(candidates) < 2:
                 continue
-            request = RegistryRequest(loaf=loaf, requirement=manifest_string(edge, "req")?, features=[])
             if len([version for version in candidates if request.accepts_version(version)?]) > 1:
                 if key not in choices:
                     choices[key] = []
@@ -189,8 +180,7 @@ def declared_alternatives(
 
 pub def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
     """Name the committed issuer in the ordinary publisher's private operator configuration."""
-    root = read_json(index.root.joinpath("keys/root.json"))?
-    key = manifest_string(root, "root")?
+    key = index.root_key
     config = home.joinpath("config.toml")
     expected = (
         "[registries.release]\n"
@@ -208,26 +198,24 @@ pub def enroll_index(home: Path, index: RegistryIndex) -> Result[None, str]:
 
 
 def source_plan(
-    index: Path, rows: Borrowed[Dict[str, list[RegistryIndexRow]]], packages: Dict[str, JsonValue], checksums: JsonValue,
+    index: Path, rows: Borrowed[Dict[str, IndexPackage]], packages: Dict[str, JsonValue], checksums: JsonValue,
 ) -> Result[JsonValue, str]:
     """Expose the pinned versions at the verified index revision and leave selection to ordinary activation."""
     mut candidates: list[JsonValue] = []
     for loaf in sorted(packages.keys()):
         versions = json_result(packages[loaf].expect_object())?
-        for entry in rows[loaf]:
-            row = entry.document
-            version = entry.version
-            if version not in versions or json_result(row.require("yanked").and_then((value) => value.expect_bool()))?:
+        for row in rows[loaf].records:
+            version = row.version()?
+            if version not in versions or row.yanked()?:
                 continue
-            adopted = json_result(row.require("adopted"))?
-            revision = json_result(adopted.require("revision").and_then((value) => value.expect_int()))?
+            revision = row.revision()?
             if str(revision) != manifest_string(versions[version], "revision")?:
                 continue
             candidates.append(JsonValue.object({
                 "loaf": JsonValue.string(loaf),
                 "version": JsonValue.string(version),
                 "revision": JsonValue.string(str(revision)),
-                "checksum": JsonValue.string(manifest_string(row, "cksum")?),
+                "checksum": JsonValue.string(row.checksum()?),
             }))
     return Ok(JsonValue.object({
         "schema": JsonValue.string("incan.target-sources/1"),
