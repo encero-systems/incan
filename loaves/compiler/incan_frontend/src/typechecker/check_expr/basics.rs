@@ -344,8 +344,9 @@ impl TypeChecker {
         self.finish_identifier_read(span, IdentKind::TypeName, ty, source_target)
     }
 
-    /// Resolve a Rust item through the same stable symbol ID, retaining canonical constants before signature
-    /// resolution and publishing function-value metadata only after immutable symbol inspection has finished.
+    /// Resolve a Rust item through its stable symbol and checked canonical provider, including a facade collected
+    /// before native metadata was demanded. Retain constant reads and publish function-value metadata only after
+    /// immutable symbol inspection has finished.
     fn check_rust_identifier(
         &mut self,
         name: &str,
@@ -361,8 +362,14 @@ impl TypeChecker {
             self.errors.push(errors::unknown_symbol(name, span));
             return ResolvedType::Unknown;
         };
+        // A source facade can bind the path before its native declaration has been requested. Read the same
+        // canonical provider now, as constant evaluation does; cloning this Arc shares the immutable metadata.
+        let metadata = info
+            .metadata
+            .clone()
+            .or_else(|| self.rust_item_metadata_for_path(&info.path));
         let mut native_function_value = None;
-        if let Some(meta) = &info.metadata
+        if let Some(meta) = &metadata
             && meta.visibility == incan_lang::interop::RustVisibility::Restricted
         {
             self.errors
@@ -373,13 +380,13 @@ impl TypeChecker {
                 .insert(span, IdentKind::RustImport);
             return ResolvedType::Unknown;
         }
-        let kind = match &info.metadata {
+        let kind = match &metadata {
             Some(meta) if matches!(meta.kind, incan_lang::interop::RustItemKind::Constant { .. }) => {
                 IdentKind::RustValue
             }
             _ => IdentKind::RustImport,
         };
-        let ty = match &info.metadata {
+        let ty = match &metadata {
             Some(meta) => match &meta.kind {
                 incan_lang::interop::RustItemKind::Function(sig) => {
                     native_function_value = Some((info.path.clone(), sig.clone()));

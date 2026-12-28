@@ -191,7 +191,7 @@ impl TypeChecker {
     }
 
     /// Validate one selected function regardless of how its declaration was found.
-    pub(super) fn check_selected_function_call(
+    pub(in crate::typechecker::check_expr) fn check_selected_function_call(
         &mut self,
         name: &str,
         func_info: &FunctionInfo,

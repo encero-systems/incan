@@ -1,4 +1,5 @@
 pub from facade import facade_calculate as exported_calculate
+pub from facade import retain, Holder
 
 
 pub enum Shape:

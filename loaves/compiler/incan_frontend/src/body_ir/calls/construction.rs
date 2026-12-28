@@ -16,7 +16,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// selected at the callee token, using that method's checked parameter surface.
     /// A module-qualified async call consumes the private validated target fact to retain its lazy future carrier;
     /// the existing checked call parameters supply its slots without inferring a signature from its spelling.
-    /// A fixed scalar re-export call consumes the private manifest target and validated parameters; its unresolved
+    /// A re-export call consumes the selected declaration target and ordinary checked parameters; its unresolved
     /// legacy binding does not supply the executable identity.
     pub(super) fn external_call_declaration(
         &self,

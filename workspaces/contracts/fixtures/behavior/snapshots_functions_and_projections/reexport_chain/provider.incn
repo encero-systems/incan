@@ -8,3 +8,19 @@ pub def calculate(value: int) -> int:
     """Construct and match this module's owner before returning the re-exported calculation."""
     match Shape.Item(value):
         Shape.Item(number) => return number + 1
+
+
+pub def retain[T](mut values: list[int], item: T, count: int = 1) -> T:
+    """Record the requested count and return the generic item."""
+    values.append(count)
+    return item
+
+
+pub model Holder:
+    """A re-exported type whose method has its own generic parameter."""
+
+    pub number: int
+
+    pub def keep[T](self, item: T) -> T:
+        """Return the checked generic method argument."""
+        return item
