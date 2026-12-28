@@ -8,9 +8,8 @@ starts all compile for the same target. A target other than the host compiles wi
 installed in the release directory under `targets/TRIPLE`.
 """
 
+from pub::incan_platform.host_conventions import host_triple, invocation_name as native_invocation_name
 from rust::std::env import current_exe
-from rust::std::env::consts import ARCH, OS
-from rust::std::path import Path as RustPath
 from request_environment import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -32,13 +31,7 @@ const TARGETED_COMMANDS: FrozenList[str] = ["build", "check", "lock", "compile-c
 
 pub def build_host() -> str:
     """The triple this Oven runs on: Oven is a host artifact, so it is the platform Oven was compiled for."""
-    if OS == "macos":
-        return f"{ARCH}-apple-darwin"
-    if OS == "linux":
-        return f"{ARCH}-unknown-linux-gnu"
-    if OS == "windows":
-        return f"{ARCH}-pc-windows-msvc"
-    return f"{ARCH}-unknown-{OS}"
+    return host_triple()
 
 
 pub def host_program(stem: str) -> str:
@@ -260,10 +253,7 @@ pub def run_for_target(request: TargetRequest) -> Result[i32, str]:
 
 def invocation_name(argument: str) -> str:
     """The invocation's program name, with the executable suffix its host requires."""
-    if OS == "windows":
-        if let Some(stem) = RustPath.new(argument).file_stem():
-            return host_program(str(stem.to_string_lossy()))
-    return argument
+    return native_invocation_name(argument)
 
 
 pub def baked_selection(context: str, version: str, host_domain: bool) -> str:

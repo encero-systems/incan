@@ -5,7 +5,6 @@ A file whose name differs from the expected one only by case is refused with its
 case-insensitive volume would otherwise find it under the expected name, and a case-sensitive one would not find it.
 """
 
-from rust::std::env::consts import OS
 from std.fs import Path
 from trace_adapter import reason
 from pub::incan_platform.named_entries import named_entry
@@ -56,24 +55,17 @@ pub def project_file(file: Path) -> Result[bool, str]:
     an exactly named link needs its target checked. Elsewhere the directory's listing, which holds the stored
     spelling, is read when the volume may have found the file under another spelling.
     """
-    if OS == "windows":
-        # A Windows volume finds the file under any case; its directory's listing holds the stored spelling.
-        if not file.is_file():
-            return Ok(false)
-        inspect_directory(file)?
-        return Ok(true)
-    if OS != "macos":
-        if not file.is_file():
-            return Ok(false)
-        if OS == "windows" or found_in_upper_case(file):
-            inspect_directory(file)?
-        return Ok(true)
     match named_entry(file.0):
         Ok(Some(entry)) =>
             name, regular, link = entry
             require_spelling(file.parent().joinpath(str(name)), file.name())?
             return Ok(regular or (link and file.is_file()))
-        Ok(None) => return Ok(false)
+        Ok(None) =>
+            if not file.is_file():
+                return Ok(false)
+            if found_in_upper_case(file):
+                inspect_directory(file)?
+            return Ok(true)
         Err(error) => return Err(f"{file.0}: cannot read the directory entry: {error}")
 
 

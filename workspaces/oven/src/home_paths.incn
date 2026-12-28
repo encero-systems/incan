@@ -6,6 +6,7 @@ The bakery is resolved here and only here: `INCAN_BAKERY`, then `[storage] root`
 command reaches the bakery through `bakery()` or `bakery_location()`.
 """
 
+from pub::incan_platform.path_places import folded_path
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.hash import sha256
@@ -18,9 +19,7 @@ from pub::incan_platform.path_components import path_below
 from pub::incan_platform.store import FORMAT_GENERATION
 from rust::incan_loaf_names import TOOLCHAIN_VERSION
 from rust::std::env import current_exe
-from rust::std::env::consts import OS
 from rust::std::path import Path as RustPath
-from pub::incan_platform.path_components import path_below
 from generation_folders import generation_folder, provision_generation
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
@@ -489,24 +488,7 @@ pub def located(directory: Path, path: str) -> str:
     """
     if RustPath.new(path).is_absolute():
         return path
-    mut separator = "/"
-    if OS == "windows":
-        separator = "\\"
-    mut parts = host_parts(directory.0)
-    for part in host_parts(path):
-        if part == "..":
-            if len(parts) > 1:
-                parts = parts[:len(parts) - 1]
-        elif part != "." and part != "":
-            parts.append(part)
-    return separator.join(parts)
-
-
-def host_parts(path: str) -> list[str]:
-    """The text between this host's separators: `/` everywhere, and on Windows also `\\`."""
-    if OS == "windows":
-        return path.replace("\\", "/").split("/")
-    return path.split("/")
+    return folded_path(directory.0, path)
 
 
 pub def installed_native_state(producer: Path) -> Result[Path, str]:

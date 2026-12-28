@@ -1,15 +1,16 @@
 """Select invocation environment for the lifetime of a settlement."""
 
+from pub::incan_platform.host_conventions import compiler_environment_names
 from pub::incan_platform.error_text import io_result
 from rust::std::env import VarError, temp_dir, var as env_var, var_os, vars_os
-from rust::std::env::consts import OS
 from rust::std::ffi import OsString
-from rust::incan_std_primitives import os_string_bytes, os_string_from_bytes
+from rust::incan_std_primitives import (
+    environment_bytes_named, environment_bytes_text, os_string_bytes, os_string_from_bytes, validate_os_bytes,
+)
 from rust::std::process import Command
 from std.fs import Path
 from pub::incan_platform.resident_processes import OWNER_SCOPE
 from compiler_environment_inputs import COMPILER_REQUEST_INPUTS, RUSTC_INPUTS
-from pub::incan_platform.environment_names import same_environment_name
 
 # The request's scratch directory selection, separate from the resident's own storage.
 pub const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
@@ -38,11 +39,6 @@ const OVEN_INPUTS: FrozenList[str] = [
     "OVEN_ENGINE_BINARY", "INCAN_OVEN_LINK_OWNERS", "INCAN_OVEN_LINK_OWNER_SUBSTITUTE", "INCAN_VOCAB_POLICY",
     "INCAN_HOME", "INCAN_BAKERY", "RUSTUP_HOME",
 ]
-# What a Windows request also reads: the system folder its programs start from, the program suffixes a search tries,
-# and the Visual Studio and SDK folders the C compiler and linker search, so a change of SDK is seen.
-const WINDOWS_INPUTS: FrozenList[str] = [
-    "SystemRoot", "PATHEXT", "INCLUDE", "LIB", "LIBPATH",
-]
 
 
 pub model EnvironmentEntry:
@@ -68,10 +64,11 @@ pub model EnvironmentEntry:
         Windows an odd count of bytes. A refused entry refuses the request; it is never left out.
         """
         entry = EnvironmentEntry(name=name, value=value)
-        found = entry.os_name().map_err((error) => f"an environment variable's name cannot be read: {error}")?
-        _ = entry.os_value().map_err(
-            (error) => f"environment variable {found.to_string_lossy()} cannot be read: {error}",
-        )?
+        if let Err(error) = validate_os_bytes(entry.name):
+            return Err(f"an environment variable's name cannot be read: {error}")
+        if let Err(error) = validate_os_bytes(entry.value):
+            found = entry.os_name()?
+            return Err(f"environment variable {found.to_string_lossy()} cannot be read: {error}")
         return Ok(entry)
 
     pub def os_name(self) -> Result[OsString, str]:
@@ -84,14 +81,7 @@ pub model EnvironmentEntry:
 
     pub def named(self, name: str) -> bool:
         """Whether this entry is the variable `name`, as this host compares names: on Windows without case."""
-        if OS != "windows":
-            return self.name == name.encode("utf-8")
-        match self.os_name():
-            Ok(found) =>
-                if let Some(text) = found.to_str():
-                    return same_environment_name(str(text), name)
-                return false
-            Err(_) => return false
+        return environment_bytes_named(self.name, name)
 
 
 model RequestEnvironment:
@@ -141,12 +131,7 @@ model RequestEnvironment:
         if let Some(entries) = context:
             for entry in entries:
                 if entry.named(name):
-                    if OS != "windows":
-                        return entry.value.decode("utf-8", "strict").map((value) => Some(value)).map_err(
-                            (_) => "Rust environment dependency is not Unicode",
-                        )
-                    found = entry.os_value()?
-                    return found.into_string().map((value) => Some(str(value))).map_err(
+                    return environment_bytes_text(entry.value).map((value) => Some(str(value))).map_err(
                         (_) => "Rust environment dependency is not Unicode",
                     )
             return Ok(None)
@@ -169,14 +154,12 @@ pub def caller_environment() -> list[EnvironmentEntry]:
 pub def oven_environment() -> list[EnvironmentEntry]:
     """Capture the small Oven selection with Submit, without an extra exchange on an Incan-only edit."""
     mut entries: list[EnvironmentEntry] = []
-    mut selections = [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]
-    if OS == "windows":
-        selections.append(WINDOWS_INPUTS)
-    for names in selections:
-        for selected in names:
-            name = str(selected)
-            if let Some(value) = var_os(name):
-                entries.append(EnvironmentEntry.of(OsString.from(name), value))
+    mut selected = compiler_environment_names()
+    for names in [OVEN_INPUTS, RUSTC_INPUTS, COMPILER_REQUEST_INPUTS, GIT_CONFIG_INPUTS]:
+        selected.extend([str(name) for name in names])
+    for name in selected:
+        if let Some(value) = var_os(name):
+            entries.append(EnvironmentEntry.of(OsString.from(name), value))
     if let Some(scope) = var_os(str(OWNER_SCOPE)):
         entries.append(EnvironmentEntry.of(OsString.from(str(OWNER_SCOPE)), scope))
     return entries

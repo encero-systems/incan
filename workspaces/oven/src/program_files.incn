@@ -1,6 +1,7 @@
 """Whether a file is a program and how many names it has, read the same way on every host."""
 
-from rust::std::env::consts import OS
+pub from pub::incan_platform.host_conventions import unix_metadata_mode
+from pub::incan_platform.host_conventions import unix_mode as native_unix_mode
 from rust::std::path import Path as RustPath
 from rust::incan_std_primitives::file_status import FileStatus
 
@@ -10,10 +11,7 @@ pub def unix_mode(path: str, follow: bool) -> Result[Option[int], str]:
     The Unix mode bits of `path`, of a final link's target when `follow` is set, else of the link itself. Windows has
     no mode bits and marks a program by its file name instead (`program_name`), so there this is `None`.
     """
-    if OS == "windows":
-        return Ok(None)
-    status = FileStatus.of_path(RustPath.new(path), follow).map_err((error) => f"{path}: {error}")?
-    return Ok(Some(int(status.mode)))
+    return native_unix_mode(RustPath.new(path), follow).map_err((error) => f"{path}: {error}")
 
 
 pub def program_name(name: str) -> bool:

@@ -1,0 +1,128 @@
+"""Host conventions for build tools, supplied by the Platform Loaf's native implementation."""
+
+from rust::std::fs import Metadata
+from rust::std::io import Error
+from rust::std::path import Path as RustPath
+from rust::std::process import Command
+from rust::incan_platform_clock import (
+    host_triple as native_host_triple,
+    invocation_name as native_invocation_name,
+    same_program_name as native_same_program_name,
+    archive_program as native_archive_program,
+    null_device as native_null_device,
+    kept_variables as native_kept_variables,
+    temporary_variables as native_temporary_variables,
+    search_path_minimum as native_search_path_minimum,
+    compiler_environment_names as native_compiler_environment_names,
+    containment_mechanism as native_containment_mechanism,
+    exception_text as native_exception_text,
+    resident_program as native_resident_program,
+    finish_resident_arguments as native_finish_resident_arguments,
+    harness_program as native_harness_program,
+    unix_status_mode as native_unix_status_mode,
+    unix_metadata_mode as native_unix_metadata_mode,
+    unix_mode as native_unix_mode,
+    member_attributes as native_member_attributes,
+    open_member_hint as native_open_member_hint,
+    default_link_program as native_default_link_program,
+)
+
+
+pub def host_triple() -> str:
+    """The running tool's host triple, independently of its selected deliverable target."""
+    return str(native_host_triple())
+
+
+pub def invocation_name(argument: str) -> str:
+    """The reentered program name, including the executable suffix its host requires."""
+    return str(native_invocation_name(argument))
+
+
+pub def same_program_name(program: str, stem: str, host: str) -> bool:
+    """Whether a multi-call program names the given stem under the named host's conventions."""
+    return native_same_program_name(program, stem, host)
+
+
+pub def archive_program() -> str:
+    """The host archive program, selecting the system tar on Windows."""
+    return str(native_archive_program())
+
+
+pub def null_device() -> str:
+    """The host's empty file for commands that must read no global configuration."""
+    return str(native_null_device())
+
+
+pub def kept_variables(host: str) -> list[str]:
+    """Environment names a child on the named host must retain from its starter."""
+    return [str(name) for name in native_kept_variables(host)]
+
+
+pub def temporary_variables(host: str) -> list[str]:
+    """Environment names that select a child's temporary folder on the named host."""
+    return [str(name) for name in native_temporary_variables(host)]
+
+
+pub def search_path_minimum(host: str, system_root: str) -> str:
+    """The system program folders required by a compiler child on the named host."""
+    return str(native_search_path_minimum(host, system_root))
+
+
+pub def compiler_environment_names() -> list[str]:
+    """Additional environment names the running host's compiler and linker consult."""
+    return [str(name) for name in native_compiler_environment_names()]
+
+
+pub def containment_mechanism(host: str) -> str:
+    """The compiler containment mechanism implemented on the named host, or none."""
+    return str(native_containment_mechanism(host))
+
+
+pub def exception_text(code: int, host: str) -> Option[str]:
+    """The Windows exception described by an exit code; none for ordinary exits or other hosts."""
+    return native_exception_text(code, host).map((text) => str(text))
+
+
+pub def resident_program(program: str, label: str) -> Command:
+    """A resident command with its logical name where the host permits a separate first argument."""
+    return native_resident_program(RustPath.new(program), label)
+
+
+pub def finish_resident_arguments(mut command: BorrowedMut[Command], scope: str) -> None:
+    """Append an encoded resident scope only where the host cannot carry it in the first argument."""
+    return native_finish_resident_arguments(command, scope)
+
+
+pub def harness_program(program: str, logical: str) -> Command:
+    """A test harness command carrying its logical name under the host's invocation conventions."""
+    return native_harness_program(RustPath.new(program), logical)
+
+
+pub def unix_status_mode(mode: int) -> Option[int]:
+    """Unix permission bits from an observed status word; none when the host has no mode bits."""
+    return native_unix_status_mode(mode)
+
+
+pub def unix_metadata_mode(info: Borrowed[Metadata]) -> Option[int]:
+    """Unix permission bits from held metadata, with no second observation; none on Windows."""
+    return native_unix_metadata_mode(info)
+
+
+pub def unix_mode(path: Borrowed[RustPath], follow: bool) -> Result[Option[int], Error]:
+    """Unix permission bits of the named file or link, or its native read error; none on Windows."""
+    return native_unix_mode(path, follow)
+
+
+pub def member_attributes(info: Borrowed[Metadata], name: str) -> tuple[bool, bool]:
+    """Executable and read-only flags from held metadata and its member name, without another read."""
+    return native_member_attributes(info, name)
+
+
+pub def open_member_hint() -> str:
+    """The host's explanation of a directory swap refused while a member remains open."""
+    return str(native_open_member_hint())
+
+
+pub def default_link_program() -> Option[str]:
+    """The default system link program; none when the Darwin driver selects its SDK link route."""
+    return native_default_link_program().map((program) => str(program))

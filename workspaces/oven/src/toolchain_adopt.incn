@@ -15,7 +15,7 @@ from rust::std::fs import Metadata, copy as copy_file, create_dir, hard_link, sy
 from rust::std::path import Path as RustPath
 from rust::incan_std_primitives::file_mode import set_file_mode
 from rust::incan_std_primitives::filesystem import open_to_set_times
-from program_files import program_name, unix_mode
+from program_files import program_name, unix_metadata_mode
 from rust::incan_std_primitives::file_status import FileStatus
 from pub::incan_platform.store.backing import file_id_text
 from std.fs import Path
@@ -113,7 +113,8 @@ def stage_file(
     source: Path, destination: Path, path: str, metadata: Metadata, mode: int, mut staged: BorrowedMut[StagedTree],
 ) -> Result[None, str]:
     """Clone one packed file, or link it to its first staged placement when the tree links it several times."""
-    observed = FileStatus.of_metadata(metadata).map_err((error) => str(error))?
+    observed = FileStatus.of_path_metadata(RustPath.new(source.0), false, metadata)
+        .map_err((error) => str(error))?
     if observed.links > 1:
         object_id = file_id_text(observed.file_id, observed.file_id_high, observed.created)
         key = f"{observed.volume}:{object_id}"
@@ -138,7 +139,7 @@ pub def packed_mode(path: Path, metadata: Metadata) -> Result[int, str]:
     A packed member's mode: its own permission bits on Unix. Windows has none, so there a folder has the mode a pack
     writes for one, and a file the mode a pack writes for its name (a program ends in `.exe`) and read-only attribute.
     """
-    match unix_mode(path.0, false)?:
+    match unix_metadata_mode(metadata):
         Some(bits) => return Ok(bits & 511)
         None =>
             if metadata.is_dir():

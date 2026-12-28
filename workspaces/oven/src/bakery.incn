@@ -19,7 +19,6 @@ Explicit collection reclaims superseded layouts and unreachable payloads under l
 the store has no size ceiling.
 """
 
-from rust::std::env::consts import OS
 from pub::incan_platform.names import immutable_file_name, name_leads_to
 from rust::std::fs import metadata
 from rust::std::process import id
@@ -75,7 +74,7 @@ from store_path_conversion import (
 )
 from unit import UnitDescription
 from unit_freshness import Key
-from program_files import program_name, unix_mode
+from program_files import program_name, unix_metadata_mode
 from bakery_records import (
     Fact,
     FactFile,
@@ -604,7 +603,7 @@ def staged_file(staged: Path, relative: str) -> Result[FactFile, str]:
     """Describe one staged file before it moves into the store, which names its content."""
     path = staged.joinpath(relative)
     info = metadata(path.0).map_err((error) => f"{path.0}: {error}")?
-    program = match unix_mode(path.0, true)?:
+    program = match unix_metadata_mode(info):
         Some(mode) => mode // 64 % 2 == 1
         None => program_name(path.name())
     return Ok(FactFile(path=relative, digest="", size=int(info.len()), program=program))

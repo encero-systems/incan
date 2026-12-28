@@ -8,10 +8,10 @@ use std::process::Command;
 /// A command that runs `program` as the program whose name is `stem`.
 ///
 /// On Unix the executable at `program` starts with `stem` as its `argv[0]`. Windows passes no separate first argument,
-/// so there the command runs the file beside `program` named `stem` with the host's executable suffix, such as the hard
-/// link `oven.exe` beside `incan.exe` for the stem `oven`. Pass `program` as a full path: a bare `incan.exe` gives a
-/// bare `oven.exe`, which Windows then searches for. A Windows path of 260 or more characters starts too
-/// ([`startable_program`]).
+/// so there the command runs the file beside `program` named `stem`, adding the executable suffix only when absent,
+/// such as the hard link `oven.exe` beside `incan.exe` for either `oven` or `oven.exe`. Pass `program` as a full path:
+/// a bare `incan.exe` gives a bare `oven.exe`, which Windows then searches for. A Windows path of 260 or more
+/// characters starts too ([`startable_program`]).
 pub fn named_program(program: &Path, stem: &str) -> Command {
     #[cfg(unix)]
     {
@@ -23,7 +23,16 @@ pub fn named_program(program: &Path, stem: &str) -> Command {
     }
     #[cfg(windows)]
     {
-        let named = program.with_file_name(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
+        let has_suffix = Path::new(stem)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+        let name = if has_suffix {
+            stem.to_owned()
+        } else {
+            format!("{stem}{}", std::env::consts::EXE_SUFFIX)
+        };
+        let named = program.with_file_name(name);
         Command::new(startable_program(&named))
     }
 }
@@ -116,13 +125,17 @@ mod tests {
     fn a_windows_child_runs_the_file_of_its_name() {
         let command = named_program(Path::new(r"C:\home\bin\incan.exe"), "oven");
         assert_eq!(command.get_program(), r"C:\home\bin\oven.exe");
+        for name in ["oven.exe", "OVEN.EXE"] {
+            let command = named_program(Path::new(r"C:\home\bin\incan.exe"), name);
+            assert_eq!(command.get_program(), Path::new(r"C:\home\bin").join(name));
+        }
     }
 
     /// A program starts from folders with awkward names and from a path that Windows starts only when it is verbatim.
     #[cfg(windows)]
     #[test]
     fn a_program_starts_from_an_awkward_folder() -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
+        let root = crate::test_folder::TestFolder::new("named-program")?;
         let long = ["x"; 3].map(|part| part.repeat(100)).join(r"\");
         for folder in ["a b  c", "\u{e9} \u{65e5}", "50% & (x)^!;,=", "CON", long.as_str()] {
             let folder = root.path().join(folder);

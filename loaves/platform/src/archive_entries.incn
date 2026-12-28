@@ -7,6 +7,7 @@ entries are one name where a host folds letter case, at the whole path or at any
 After writing, `verify_written` checks that the folder holds exactly the admitted files.
 """
 
+from rust::incan_platform_clock import listed_member as native_listed_member
 from rust::std::env::consts import OS
 from std.fs import Path
 from loaf.error_text import io_result
@@ -142,9 +143,8 @@ def listing_lines(text: str) -> list[str]:
 
 pub def listed_member(line: str, host: str) -> str:
     """A member name of a `tar -t` listing line on `host`: Windows's `tar` ends each line with `\\r\\n`."""
-    if host == "windows" and line.endswith("\r"):
-        return line[:len(line) - 1]
-    return line
+    return str(native_listed_member(line, host))
+
 
 pub def verify_written(root: Path, paths: list[str]) -> Result[None, str]:
     """

@@ -1,20 +1,16 @@
 """The test runner's scratch folder and the private temporary directory of each contained test launch."""
 
 from rust::std::env import temp_dir
-from rust::std::fs import DirBuilder, File, metadata, remove_file, symlink_metadata
-from rust::std::os::unix::fs import DirBuilderExt, MetadataExt, PermissionsExt
+from rust::std::fs import symlink_metadata
+from pub::incan_platform.owner_only import (
+    create_private_folder, entry_status, private_directory_permissions, own_owner, temporary_entries_stable,
+)
+from pub::incan_platform.entropy import fresh_identity
 from rust::std::process import id as process_id
 from std.encoding.hex import hexlify
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.path_components import portable_path_problem
-
-# Only the user may enter the scratch: on a shared temporary folder no other user can reach into it.
-const PRIVATE_SCRATCH: u32 = 448
-# The permission bits that let a group or other users add, remove and rename entries of a folder.
-const SHARED_WRITE: u32 = 18
-# The sticky bit: only an entry's owner may remove or rename it.
-const STICKY: u32 = 512
 
 
 pub def runner_scratch_directory() -> Result[Path, str]:
@@ -32,13 +28,14 @@ pub def runner_scratch_directory() -> Result[Path, str]:
     # 2. The name is new to this run.
     directory = temporary.joinpath(f"incan-test-{process_id()}-{random_text()?}")
     # 3. An existing folder at the name is refused, and the new one is never open to others.
-    mut builder = DirBuilder.new()
-    builder.mode(PRIVATE_SCRATCH)
-    match builder.create(directory.0):
-        Ok(_) => pass
-        Err(error) => return Err(f"test output directory: cannot create {directory.0}: {error}")
+    create_private_folder(directory.0).map_err(
+        (error) => f"test output directory: cannot create {directory.0}: {error}",
+    )?
     # 4. What the name holds now is the folder this run made.
-    check_private_folder(directory)?
+    if let Err(error) = check_private_folder(directory):
+        match directory.rmdir():
+            Ok(_) => return Err(error)
+            Err(cleanup) => return Err(f"{error}; cannot remove {directory.0}: {cleanup.message()}")
     return Ok(directory)
 
 
@@ -48,12 +45,10 @@ pub def stable_temporary_folder(folder: Path) -> Result[Path, str]:
     sticky bit: there another user may rename the run's folder or put a link at its name.
     """
     temporary = io_result(folder.resolve())?
-    found = metadata(temporary.0).map_err((error) => f"TMPDIR {temporary.0}: {error}")?
-    mode = found.permissions().mode()
-    if mode & SHARED_WRITE != 0 and mode & STICKY == 0:
+    if not temporary_entries_stable(temporary.0).map_err((error) => f"TMPDIR {temporary.0}: {error}")?:
         return Err(
-            f"TMPDIR {temporary.0} lets other users rename its entries (writable by a group or others without the "
-            + "sticky bit), so no test folder in it is stable; set TMPDIR to a folder only you may write",
+            f"TMPDIR {temporary.0} lets other users rename its entries, so no test folder in it is stable; "
+            + "set TMPDIR to a folder only you may write",
         )
     return Ok(temporary)
 
@@ -61,18 +56,14 @@ pub def stable_temporary_folder(folder: Path) -> Result[Path, str]:
 pub def check_private_folder(directory: Path) -> Result[None, str]:
     """
     Require that `directory`, read without following a link, is a directory open only to the user and owned by this
-    user: the owner of a file this process makes in it.
+    user, identified by the process's own native owner.
     """
-    found = symlink_metadata(directory.0).map_err((error) => f"{directory.0}: {error}")?
-    if found.file_type().is_symlink() or not found.is_dir():
+    found = entry_status(directory.0).map_err((error) => f"{directory.0}: {error}")?
+    if found.status.link or not found.status.directory:
         return Err(f"{directory.0}: the test output directory is not the directory this run made")
-    if found.permissions().mode() & 4095 != PRIVATE_SCRATCH:
+    if not private_directory_permissions(directory.0, found.status.mode).map_err((error) => f"{directory.0}: {error}")?:
         return Err(f"{directory.0}: the test output directory is open to other users")
-    probe = directory.joinpath(".owner")
-    _ = File.create_new(probe.0).map_err((error) => f"{probe.0}: {error}")?
-    owner = symlink_metadata(probe.0).map((made) => made.uid()).map_err((error) => f"{probe.0}: {error}")
-    _ = remove_file(probe.0)
-    if owner? != found.uid():
+    if found.owner != own_owner().map_err((error) => f"cannot read this process's owner: {error}")?:
         return Err(f"{directory.0}: the test output directory belongs to another user")
     return Ok(None)
 
@@ -107,5 +98,4 @@ pub def private_directory(scratch: Path, name: str) -> Result[Path, str]:
 
 def random_text() -> Result[str, str]:
     """Sixteen bytes from the host's random source, as lowercase hexadecimal text."""
-    source = io_result(Path("/dev/urandom").open("rb"))?
-    return Ok(hexlify(io_result(source.read_exact(16))?))
+    return Ok(hexlify(fresh_identity()?))

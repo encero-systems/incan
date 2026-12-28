@@ -1,6 +1,16 @@
 """Let only a file's or folder's owner reach it, on every host."""
 
-from rust::incan_platform_clock import restrict_to_owner as native_restrict_to_owner
+from rust::std::io import Error
+from rust::std::string import String as RustString
+pub from rust::incan_platform_clock import EntryStatus
+from rust::incan_platform_clock import (
+    restrict_to_owner as native_restrict_to_owner,
+    create_private_folder as native_create_private_folder,
+    entry_status as native_entry_status,
+    private_directory_permissions as native_private_directory_permissions,
+    own_owner as native_own_owner,
+    temporary_entries_stable as native_temporary_entries_stable,
+)
 
 
 pub def restrict_to_owner(path: str) -> Result[None, str]:
@@ -10,3 +20,28 @@ pub def restrict_to_owner(path: str) -> Result[None, str]:
     path that belongs to another user is refused, the refusal naming the path.
     """
     return native_restrict_to_owner(path).map_err((error) => f"{path}: {error}")
+
+
+pub def create_private_folder(path: str) -> Result[None, Error]:
+    """Create an exclusively new folder private to this user from its creating call."""
+    return native_create_private_folder(path)
+
+
+pub def entry_status(path: str) -> Result[EntryStatus, Error]:
+    """Observe an entry and its owner once without following a link, or return the native read error."""
+    return native_entry_status(path)
+
+
+pub def private_directory_permissions(path: str, observed_mode: int) -> Result[bool, Error]:
+    """Check private scratch rights, using the observed mode or the host's access list."""
+    return native_private_directory_permissions(path, observed_mode)
+
+
+pub def own_owner() -> Result[RustString, Error]:
+    """The current process's native owner identity, compared as opaque text."""
+    return native_own_owner()
+
+
+pub def temporary_entries_stable(path: str) -> Result[bool, Error]:
+    """Whether the temporary folder prevents other users from replacing this user's entries."""
+    return native_temporary_entries_stable(path)

@@ -1,7 +1,7 @@
 """Assemble, admit, and repair a Bakery directory view under its filesystem lock."""
 
+from pub::incan_platform.host_conventions import open_member_hint as native_open_member_hint
 from rust::std::path import Path as RustPath
-from rust::std::env::consts import OS
 from pub::incan_platform.names import immutable_file_name, name_leads_to
 from rust::std::fs import OpenOptions, copy as copy_file, metadata, rename
 from rust::incan_std_primitives::file_mode import set_file_mode
@@ -33,7 +33,6 @@ from view_lock import read_view_lock, write_view_lock
 
 const OPEN_FILE: u32 = 420
 const OPEN_PROGRAM: u32 = 493
-const PRIVATE_DIRECTORY: u32 = 448
 const RECORD_SUFFIX: str = ".oven-unit"
 # The authored archive one library layout publishes for every consumer view, beside its filename bindings.
 const AUTHORED_BINDINGS: str = ".authored-archive"
@@ -99,10 +98,7 @@ def view_unit_directory(
     scratch = io_result(TemporaryDirectory.try_new_with(".oven-view-", "", Some(destination.parent())))?
     private = scratch.path()
     # Windows has no mode bits; there the folder's access list names only its owner.
-    if OS == "windows":
-        restrict_to_owner(private.0)?
-    else:
-        set_file_mode(RustPath.new(private.0), PRIVATE_DIRECTORY).map_err((error) => f"{private.0}: {error}")?
+    restrict_to_owner(private.0)?
     staged = private.joinpath("view")
     io_result(staged.mkdir(false, false))?
     for file in files:
@@ -294,9 +290,7 @@ def sweep_retired(destination: Path) -> None:
 
 def open_member_hint() -> str:
     """What a refused view swap says on Windows, which refuses to rename a folder while a file in it is open."""
-    if OS == "windows":
-        return "; a file in the view may be open in another program, such as an editor or a virus scan"
-    return ""
+    return native_open_member_hint()
 
 
 def same_file(source: Path, view: Path, digest: str) -> bool:
