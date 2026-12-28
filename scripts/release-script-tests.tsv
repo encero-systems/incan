@@ -62,3 +62,4 @@ test_verify_installation.incn	file:scripts/oven_test_program.incn	rustup-dispatc
 test_verification_bakery_storage.incn	installed-incan	-	-	-
 test_verification_gate_records.incn	tool:git	-	-	-
 test_check_tracked_links.incn	tool:git	-	-	-
+test_target_support.incn	tool:tar	-	-	-

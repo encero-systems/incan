@@ -18,6 +18,7 @@ from std.environ import args
 from std.fs import Path
 from check_support import io_result, write_stderr
 from native_build import NativeContext, StandardProfile, build_standard_packages
+from pub::incan_platform.toolchain_location import selected_generation
 from oven_test_program import host_memory, shared_memory
 
 
@@ -33,12 +34,13 @@ model TargetBuild:
     target: str
     link_owner: str
 
-    def context(self) -> NativeContext:
+    def context(self) -> Result[NativeContext, str]:
         """The native production context of the candidate home, selecting the target."""
-        return NativeContext(
+        return Ok(NativeContext(
             repo=self.source,
             lane=self.output.joinpath("lane"),
             home=self.home,
+            generation=selected_generation(self.home.0, "")?,
             builder=self.oven.0,
             stdlib=self.source.joinpath("loaves/stdlib").0,
             evidence=self.output,
@@ -48,7 +50,7 @@ model TargetBuild:
             timeout_seconds=7200,
             target=self.target,
             link_owner=self.link_owner,
-        )
+        ))
 
 
 const USAGE: str = "usage: release_target.incn -- standard SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]"
@@ -93,7 +95,7 @@ def parse(arguments: list[str]) -> Result[TargetBuild, str]:
 def run(build: TargetBuild) -> Result[None, str]:
     """Run the selected stage."""
     io_result(build.output.mkdir(true, true))?
-    context = build.context()
+    context = build.context()?
     if not context.toolchain_directory().joinpath("toolchain.json").is_file():
         return Err(f"the candidate home has no support for {build.target}: {context.toolchain_directory().0}")
     return build_standard_packages(context, build.helper, "target-", [StandardProfile.Release, StandardProfile.Debug])
