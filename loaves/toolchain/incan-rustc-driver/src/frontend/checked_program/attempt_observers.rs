@@ -16,6 +16,26 @@ struct AttemptObservers {
     body_evaluations: usize,
 }
 
+/// An analysis that failed: its failure, and the products of the modules the pass checked, when it checked them.
+struct FailedAnalysis {
+    failure: CheckFailure,
+    partial: Option<Box<incan_driver::typecheck::TypecheckedModules>>,
+}
+
+impl From<CheckFailure> for FailedAnalysis {
+    /// A failure with no products.
+    fn from(failure: CheckFailure) -> Self {
+        Self { failure, partial: None }
+    }
+}
+
+impl From<String> for FailedAnalysis {
+    /// A refusal with no products.
+    fn from(message: String) -> Self {
+        CheckFailure::from(message).into()
+    }
+}
+
 impl AttemptObservers {
     /// Analyze the unit, letting every observer see each checked module and its dependency interface.
     fn analyze(
@@ -25,7 +45,8 @@ impl AttemptObservers {
         graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
         collect_codegraph: bool,
         receipt: &RefusalReceipt,
-    ) -> Result<CompilationAnalysis, String> {
+        observation: Option<&std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
+    ) -> Result<CompilationAnalysis, FailedAnalysis> {
         let library = sources.unit.kind == UnitKind::Library;
         let package_identity = sources.unit.package.as_str();
         let namespace_indexes = self.graph_body_output.enabled().then(|| {
@@ -39,61 +60,85 @@ impl AttemptObservers {
         let contextual_rank = graph_body_records.has_contextual_rank();
         let analysis = {
             let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::analyze_modules", modules = sources.modules.len()).entered();
-            session
-                .analyze_unit_with_imports(
-                    sources.modules,
-                    library.then_some(package_identity),
-                    std::sync::Arc::clone(sources.imports),
-                    collect_codegraph,
-                    &mut |module, checker, provider| {
-                        let checked_bodies = checker.check_work().body_local_checks;
-                        self.body_evaluations = self.body_evaluations.saturating_add(checked_bodies);
-                        if contextual_rank {
-                            graph_body_records.count_contextual_statements(checked_bodies);
-                        }
-                        self.callable_products.observe(module, checker);
-                        self.native_meanings.extend(
-                            checker
-                                .type_info()
-                                .selected_native_meanings()
-                                .map(|(owner, proof)| (owner.clone(), std::sync::Arc::clone(proof))),
-                        );
-                        self.retained_meanings.extend(
-                            checker
-                                .type_info()
-                                .selected_callable_meanings()
-                                .map(|(owner, meaning)| (owner.clone(), format!("namespace-body:{meaning}"))),
-                        );
-                        super::super::signature_documentation::observe(
-                            &mut self.signature_documentation,
+            let analysis = session.analyze_unit_keeping_checks(
+                sources.modules,
+                library.then_some(package_identity),
+                std::sync::Arc::clone(sources.imports),
+                collect_codegraph,
+                &mut |module, checker, provider| {
+                    let checked_bodies = checker.check_work().body_local_checks;
+                    self.body_evaluations = self.body_evaluations.saturating_add(checked_bodies);
+                    if contextual_rank {
+                        graph_body_records.count_contextual_statements(checked_bodies);
+                    }
+                    self.callable_products.observe(module, checker);
+                    self.native_meanings.extend(
+                        checker
+                            .type_info()
+                            .selected_native_meanings()
+                            .map(|(owner, proof)| (owner.clone(), std::sync::Arc::clone(proof))),
+                    );
+
+                    if let Some(observation) = observation {
+                        observation.borrow_mut().observe_module(
                             &sources.unit.project_root,
-                            &module.file_path,
-                            checker.type_info(),
+                            &sources.unit.source,
+                            module,
+                            checker,
                         );
-                        let publication = self.publication.as_mut().and_then(|facts| {
-                            if self.graph_body_output.requests_contracts() {
-                                Some(facts.visit_namespace(module, checker, module.file_path == *sources.path))
-                            } else {
-                                facts.visit(module, checker, module.file_path == *sources.path);
-                                None
-                            }
-                        });
-                        if let Some(indexes) = &namespace_indexes
-                            && let Some(&index) = indexes.get(module.file_path.as_path())
-                        {
-                            let dependencies = sources.project_dependencies(index);
-                            self.graph_body_output.observe_publication(
-                                module,
-                                checker,
-                                provider,
-                                &dependencies,
-                                package_identity,
-                                publication,
-                            );
+                    }
+                    self.retained_meanings.extend(
+                        checker
+                            .type_info()
+                            .selected_callable_meanings()
+                            .map(|(owner, meaning)| (owner.clone(), format!("namespace-body:{meaning}"))),
+                    );
+                    super::super::signature_documentation::observe(
+                        &mut self.signature_documentation,
+                        &sources.unit.project_root,
+                        &module.file_path,
+                        checker.type_info(),
+                    );
+                    let publication = self.publication.as_mut().and_then(|facts| {
+                        if self.graph_body_output.requests_contracts() {
+                            Some(facts.visit_namespace(module, checker, module.file_path == *sources.path))
+                        } else {
+                            facts.visit(module, checker, module.file_path == *sources.path);
+                            None
                         }
-                    },
-                )
-                .map_err(|failure| receipt.diagnostic(failure))?
+                    });
+                    if let Some(indexes) = &namespace_indexes
+                        && let Some(&index) = indexes.get(module.file_path.as_path())
+                    {
+                        let dependencies = sources.project_dependencies(index);
+                        self.graph_body_output.observe_publication(
+                            module,
+                            checker,
+                            provider,
+                            &dependencies,
+                            package_identity,
+                            publication,
+                        );
+                    }
+                },
+            );
+            if let Some(observation) = observation {
+                observation.borrow_mut().complete_attempt(
+                    &sources.unit.project_root,
+                    session,
+                    sources.modules,
+                    &analysis,
+                );
+            }
+            match analysis {
+                Ok(analysis) => analysis,
+                Err(failed) => {
+                    return Err(FailedAnalysis {
+                        failure: receipt.diagnostic(failed.failure),
+                        partial: failed.partial,
+                    });
+                }
+            }
         };
         if let Some(publication) = self.publication.as_mut() {
             let mut reader = incan_frontend::typechecker::TypeChecker::new();
@@ -113,7 +158,8 @@ impl AttemptObservers {
                 if contribution.package != package_identity || contribution.module_path != module.path_segments {
                     return Err(format!(
                         "library namespace `{source}` publication belongs to another package or module"
-                    ));
+                    )
+                    .into());
                 }
                 self.native_meanings.extend(
                     contribution
@@ -154,6 +200,17 @@ impl AttemptObservers {
                     .map_err(|error| error.to_string())
             })
             .transpose()
+    }
+
+    /// Publish only owner checking pairs. A check never completes executable projections or namespace frames.
+    fn publish_checking(
+        self,
+        records: &incan_frontend::checker_records::GraphBodyRecords,
+        modules: &[incan_frontend::ParsedModule],
+    ) -> Result<(), String> {
+        self.graph_body_output
+            .checking_only(modules)?
+            .publish(records, None, None)
     }
 
     /// Publish documentation from this attempt and the matching settled declaration and body records.

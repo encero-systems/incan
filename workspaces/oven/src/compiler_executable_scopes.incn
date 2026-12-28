@@ -50,6 +50,8 @@ pub def compiled_executable_scopes(output: Path, origin: str, records: Borrowed[
     mut wanted: Dict[str, RecordKey] = {}
     mut items: Dict[str, list[str]] = {}
     for value in records.values:
+        if len(value.body_ir) == 0:
+            continue
         header = typed_owner_metadata(owner_reader, value.body_ir)?
         if header.identity != value.identity or header.source != value.module or header.name != value.name:
             return Err("executable owner disagrees with its compiled checker row")

@@ -39,6 +39,7 @@ pub(in crate::frontend) fn checked_source_metadata(
         inspection,
         checked_metadata: true,
         test_layout: None,
+        observation: None,
     };
     source_metadata_attempt(&request)
 }

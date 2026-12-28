@@ -126,23 +126,24 @@ pub def stage_compiled_body_values(
             prepared, scope, final_key, "compiled-final-" + value.identity, value.final,
             final_reads, position, 1, independent,
         )?
-        body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
-        body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
-        mut frame_reads = [prepared_product_request(final_key), placement_read]
-        frame_reads.extend([prepared_product_request(key) for key in offered])
-        if value.identity in declaration_spans:
-            frame_reads.extend([prepared_product_request(key) for key in declaration_spans[value.identity]])
-        if value.identity in executable.owners:
-            frame_reads.extend([prepared_product_request(key) for key in executable.owners[value.identity]])
-        if value.identity in scopes.owners:
-            if let Some(digest) = scopes.owners[value.identity].scope:
-                frame_reads.append(prepared_product_request(executable_scope_key(origin, value.module, digest)?))
-            if let Some(digest) = scopes.owners[value.identity].item:
-                frame_reads.append(prepared_product_request(executable_item_key(origin, value.module, digest)?))
-        source.stage_body_ir_value(
-            prepared, scope, body_ir_key, "compiled-body-ir-" + value.identity, body_frame,
-            frame_reads, position, value.identity in body_roots.restored,
-        )?
-        body_roots.published(body_ir_key, value.name)
+        if len(value.body_ir) > 0:
+            body_ir_key = body_key("body-ir", origin, value.identity, "checked", final_key.context)
+            body_frame = encode_body_frame(body_ir_key, scope.profile, value.body_ir)?
+            mut frame_reads = [prepared_product_request(final_key), placement_read]
+            frame_reads.extend([prepared_product_request(key) for key in offered])
+            if value.identity in declaration_spans:
+                frame_reads.extend([prepared_product_request(key) for key in declaration_spans[value.identity]])
+            if value.identity in executable.owners:
+                frame_reads.extend([prepared_product_request(key) for key in executable.owners[value.identity]])
+            if value.identity in scopes.owners:
+                if let Some(digest) = scopes.owners[value.identity].scope:
+                    frame_reads.append(prepared_product_request(executable_scope_key(origin, value.module, digest)?))
+                if let Some(digest) = scopes.owners[value.identity].item:
+                    frame_reads.append(prepared_product_request(executable_item_key(origin, value.module, digest)?))
+            source.stage_body_ir_value(
+                prepared, scope, body_ir_key, "compiled-body-ir-" + value.identity, body_frame,
+                frame_reads, position, value.identity in body_roots.restored,
+            )?
+            body_roots.published(body_ir_key, value.name)
         published += 1
     return Ok(Ok(published))

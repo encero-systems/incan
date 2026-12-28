@@ -1,5 +1,5 @@
 //! The editor document a check returns: only on request, checked or authored by the root module's own check, absent
-//! when the module never reached its checker, and the same for the same bytes, retained checks included.
+//! when the module never reached its checker, and the same for the same bytes.
 
 use std::fs;
 use std::path::Path;
@@ -8,7 +8,7 @@ use incan_frontend::checker_records::GraphBodyRecords;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{RetainedModuleChecks, check_unit_with_retained_modules};
+use super::check_unit_with_document;
 use crate::session::RustFactsSetup;
 use crate::unit::UnitDescription;
 
@@ -40,15 +40,11 @@ fn program(dir: &Path, main: &str, editor: bool) -> Result<UnitDescription, Stri
     UnitDescription::from_record(unit, &dir.join("main.unit")).map_err(|error| error.message)
 }
 
-/// The check's JSON report, asking for the document or not, through the editor's retained checks when given.
-fn report(
-    unit: &UnitDescription,
-    document: bool,
-    retained: Option<&mut RetainedModuleChecks>,
-) -> Result<Value, String> {
+/// The check's JSON report, asking for the document or not.
+fn report(unit: &UnitDescription, document: bool) -> Result<Value, String> {
     let rust = RustFactsSetup::default();
-    let (output, _) = check_unit_with_retained_modules(unit, &rust, GraphBodyRecords::default(), retained, document)
-        .map_err(|error| error.message)?;
+    let (output, _) =
+        check_unit_with_document(unit, &rust, GraphBodyRecords::default(), document).map_err(|error| error.message)?;
     let json = output.json.ok_or("the check produced no report")?;
     serde_json::from_str(&json).map_err(|error| error.to_string())
 }
@@ -74,7 +70,7 @@ fn the_root_check_decides_the_document() -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
     let dir = scratch.path();
 
-    let checked = report(&program(dir, CHECKED, false)?, true, None)?;
+    let checked = report(&program(dir, CHECKED, false)?, true)?;
     assert_eq!(checked["ok"], json!(true));
     let document = &checked["editor_document"];
     assert_eq!(document["schema"], json!("incan.editor-document/1"));
@@ -101,14 +97,14 @@ fn the_root_check_decides_the_document() -> Result<(), String> {
         })
     }));
 
-    let mut plain = report(&program(dir, CHECKED, false)?, false, None)?;
+    let mut plain = report(&program(dir, CHECKED, false)?, false)?;
     assert!(plain.get("editor_document").is_none());
     let mut requested = checked.clone();
     requested.as_object_mut().map(|report| report.remove("editor_document"));
     plain.as_object_mut().map(|report| report.remove("editor_document"));
     assert_eq!(plain, requested);
 
-    let authored = report(&program(dir, AUTHORED, false)?, true, None)?;
+    let authored = report(&program(dir, AUTHORED, false)?, true)?;
     assert_eq!(authored["ok"], json!(false));
     let document = &authored["editor_document"];
     assert_eq!(document["state"], json!("authored"));
@@ -116,28 +112,26 @@ fn the_root_check_decides_the_document() -> Result<(), String> {
     assert!(binds(document, AUTHORED, "overlay_wrong_type", 0, "overlay_wrong_type"));
     assert!(binds(document, AUTHORED, "helper", 1, "helper"));
 
-    let broken = report(&program(dir, "def broken(:\n", false)?, true, None)?;
+    let broken = report(&program(dir, "def broken(:\n", false)?, true)?;
     assert_eq!(broken["ok"], json!(false));
     assert!(broken.get("editor_document").is_none());
     Ok(())
 }
 
-/// The same bytes give the same document: from two fresh checks, and from an editor's second check, whose retained
-/// checks would otherwise stand in for the root module.
+/// The same bytes give the same document: from two fresh checks, and from an editor's checks of the same bytes.
 #[test]
 fn the_same_bytes_give_the_same_document() -> Result<(), String> {
     let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
     let dir = scratch.path();
-    let fresh = report(&program(dir, CHECKED, false)?, true, None)?["editor_document"].to_string();
+    let fresh = report(&program(dir, CHECKED, false)?, true)?["editor_document"].to_string();
     assert_eq!(
         fresh,
-        report(&program(dir, CHECKED, false)?, true, None)?["editor_document"].to_string()
+        report(&program(dir, CHECKED, false)?, true)?["editor_document"].to_string()
     );
 
     let editor = program(dir, CHECKED, true)?;
-    let mut retained = RetainedModuleChecks::default();
     for _ in 0..2 {
-        let document = report(&editor, true, Some(&mut retained))?["editor_document"].to_string();
+        let document = report(&editor, true)?["editor_document"].to_string();
         assert_eq!(document, fresh);
     }
     Ok(())

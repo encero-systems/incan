@@ -6,7 +6,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue, parse
 from engine_protocol_fixtures import linked_home, owner_stop
-from files import json_text, parse_json, write
+from files import json_text, parse_json, read, write
 from lowering_record_fixtures import stop_example_engine
 from json_fields import required_flag, required_int, required_items, required_text
 from rust_target import decoded
@@ -50,6 +50,7 @@ pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
     replayed = repeated?
     again = replayed.require("document").map_err((error) => f"{error.message()}: {text}")?
     assert json_text(again)? == json_text(document)?, text
+    changed_buffer_receipts(scratch.path().joinpath("receipts"), binary)?
     return Ok(None)
 
 
@@ -221,33 +222,64 @@ def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_a_keystroke_writes_no_page_an_earlier_keystroke_wrote() -> Result[None, str]:
+pub def test_typing_in_one_module_while_another_is_unsaved_rechecks_neither_it_nor_its_readers() -> Result[None, str]:
     """
-    After a build, the first keystroke's check writes every checked-body page once. The next keystroke, which edits
-    another function, offers the same pages again without selecting, encoding or writing any of them.
+    In a served editor session with two unsaved modules, a keystroke in the second checks its edited function alone:
+    the first module's unsaved function, which the keystroke before it checked, is restored, and so is `main`, which
+    reads both.
     """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source, helper, original = keystroke_package(scratch.path())?
-    first_buffer = scratch.path().joinpath("first.incn")
-    write(first_buffer, original.replace("value * 2", "value + value"))?
-    second_buffer = scratch.path().joinpath("second.incn")
-    write(second_buffer, original.replace("value * 3", "value + value + value"))?
+    other = source.parent().joinpath("other.incn")
+    once = "pub def once(value: int) -> int:\n    return value\n"
+    write(other, once)?
+    mut entry = "from helper import thrice, twice\nfrom other import once\n\n\n"
+    entry += "def main() -> None:\n    println(str(twice(2) + thrice(2) + once(2)))\n"
+    write(source, entry)?
     store = scratch.path().joinpath("store")
     ran = records_run(binary, source, store)
-    first = overlay(binary, helper, first_buffer, store)
-    second = overlay(binary, helper, second_buffer, store)
+    unsaved = {
+        source.0: JsonValue.string(entry),
+        helper.0: JsonValue.string(original.replace("value * 2", "value + value")),
+        other.0: JsonValue.string(once),
+    }
+    no_updates: Dict[str, JsonValue] = {}
+    requests = [
+        JsonValue.object({
+            "documents_base": JsonValue.int(0), "updates": JsonValue.object(unsaved), "removals": JsonValue.array([]),
+        }),
+        served_query(source, 1),
+        JsonValue.object({
+            "documents_base": JsonValue.int(1),
+            "updates": JsonValue.object({other.0: JsonValue.string(once.replace("return value", "return value + 0"))}),
+            "removals": JsonValue.array([]),
+        }),
+        served_query(source, 2),
+        JsonValue.object({
+            "documents_base": JsonValue.int(2), "updates": JsonValue.object(no_updates),
+            "removals": JsonValue.array([JsonValue.string(helper.0)]),
+        }),
+        served_query(source, 3),
+    ]
+    answered = served_session(binary, source.parent().parent(), requests, store)
     if store.exists():
         stop_example_engine(binary, store)?
     _ = ran?
-    first_text = json_text(first?)?
-    answer = second?
+    answers = answered?
+    assert len(answers) == 6, f"{len(answers)} answers"
+    first_text = json_text(answers[1])?
+    answer = answers[3]
     text = json_text(answer)?
     assert required_flag(answer, "ok")?, text
     work = answer.require("work").map_err((error) => f"{error.message()}: {text}")?
-    assert count(work, "body_evaluations")? == 1, text
-    assert count(work, "body_reuses")? == 2, text
-    assert count(work, "body_page_writes")? == 0, f"first: {first_text}\nsecond: {text}"
+    assert count(work, "body_evaluations")? == 1, f"first: {first_text}\nsecond: {text}"
+    assert count(work, "body_reuses")? == 3, f"first: {first_text}\nsecond: {text}"
+    closed = answers[5]
+    closed_text = json_text(closed)?
+    closed_work = json_result(closed.require("work"))?
+    assert count(closed_work, "body_evaluations")? == 1, closed_text
+    assert count(closed_work, "body_reuses")? == 3, closed_text
     return Ok(None)
 
 
@@ -267,8 +299,11 @@ pub def test_a_keystroke_decodes_no_page_an_earlier_keystroke_decoded() -> Resul
     write(second_buffer, original.replace("value * 2", "2 * value"))?
     store = scratch.path().joinpath("store")
     ran = records_run(binary, source, store, home=Some(home))
-    first = overlay_with(binary, helper, first_buffer, store, ["--engine-report"], home=Some(home))
-    second = overlay_with(binary, helper, second_buffer, store, ["--engine-report"], home=Some(home))
+    trace = scratch.path().joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    # Trace settings select the worker's launch identity, so both checks must use the same settings.
+    first = overlay_with(binary, helper, first_buffer, store, ["--engine-report"], home=Some(home), trace=Some(trace))
+    second = overlay_with(binary, helper, second_buffer, store, ["--engine-report"], home=Some(home), trace=Some(trace))
     if store.exists():
         owner_stop(binary, home, store)?
     _ = ran?
@@ -283,20 +318,29 @@ pub def test_a_keystroke_decodes_no_page_an_earlier_keystroke_decoded() -> Resul
     assert count(work, "body_evaluations")? == 1, text
     assert count(work, "body_reuses")? == 2, text
     assert count(work, "body_page_decodes")? == 0, f"first: {first_text}\nsecond: {text}"
+    assert count(work, "body_page_writes")? == 0, text
+    assert count(work, "body_ir_evaluations")? == 0, text
+    mut observed_check = false
+    for entry in io_result(trace.iterdir())?:
+        emitted = read(entry)?
+        if "incan_driver::check_pipeline" in emitted:
+            observed_check = true
+        for forbidden in ["incan_rustc_driver::build_body_ir", "checked_planning_companions"]:
+            assert forbidden not in emitted, f"a keystroke prepared an executable: {forbidden} in {emitted}"
+    assert observed_check, "the compiler trace did not observe this check"
     return Ok(None)
 
 
-pub def test_a_keystroke_after_a_save_writes_only_the_pages_the_save_changed() -> Result[None, str]:
+pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     """
-    After a build and a first keystroke, a save that edits one function in place, moving no other declaration, changes
-    the checked values of that function alone. The next keystroke, which edits another function, writes the saved
-    function's page again and keeps every other one.
+    After a build and a first keystroke, a save that edits one function in place builds the editor view. The next
+    keystroke, which edits another function, checks that function alone and restores the saved one and `main`.
     """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source, helper, original = keystroke_package(scratch.path())?
     first_buffer = scratch.path().joinpath("first.incn")
-    write(first_buffer, original.replace("value * 3", "value + value + value"))?
+    write(first_buffer, original.replace("value * 2", "value + value"))?
     saved = original.replace("value * 2", "2 * value")
     second_buffer = scratch.path().joinpath("second.incn")
     write(second_buffer, saved.replace("value * 3", "3 * value"))?
@@ -311,14 +355,39 @@ pub def test_a_keystroke_after_a_save_writes_only_the_pages_the_save_changed() -
     _ = ran?
     _ = wrote?
     first_text = json_text(first?)?
-    built_text = json_text(built?)?
+    built_answer = built?
+    built_text = json_text(built_answer)?
+    assert required_flag(built_answer, "ok")?, built_text
     answer = second?
     text = json_text(answer)?
     assert required_flag(answer, "ok")?, text
     work = answer.require("work").map_err((error) => f"{error.message()}: {text}")?
+    assert count(work, "body_evaluations")? == 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
+    assert count(work, "body_reuses")? == 2, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
+    return Ok(None)
+
+
+def changed_buffer_receipts(root: Path, binary: str) -> Result[None, str]:
+    """A save with different disk bytes refuses the unsaved pair and reports the disk body's own error."""
+    source, helper, original = keystroke_package(root)?
+    buffer = root.joinpath("buffer.incn")
+    write(buffer, original.replace("value * 2", "value + value"))?
+    store = root.joinpath("store")
+    _ = records_run(binary, source, store)?
+    _ = overlay(binary, helper, buffer, store)?
+    write(helper, original.replace("return value * 2", "return \"disk error\""))?
+    saved = overlay_with(binary, helper, helper, store, ["--build"])
+    diagnosed = overlay(binary, helper, helper, store)
+    if store.exists():
+        stop_example_engine(binary, store)?
+    saved_answer = saved?
+    assert not required_flag(saved_answer, "ok")?, json_text(saved_answer)?
+    answer = diagnosed?
+    text = json_text(answer)?
+    assert not required_flag(answer, "ok")?, text
+    work = json_result(answer.require("work"))?
     assert count(work, "body_evaluations")? == 1, text
-    assert count(work, "body_reuses")? == 2, text
-    assert count(work, "body_page_writes")? == 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
+    assert len(required_items(answer, "diagnostics")?) > 0, text
     return Ok(None)
 
 
@@ -343,6 +412,7 @@ def overlay(binary: str, source: Path, buffer: Path, store: Path) -> Result[Json
 
 def overlay_with(
     binary: str, source: Path, buffer: Path, store: Path, options: list[str], home: Option[Path] = None,
+    trace: Option[Path] = None,
 ) -> Result[JsonValue, str]:
     """Ask the installed Oven for one overlay answer with extra request options, against a private store."""
     # The installed standard library, as a developer's editor uses it; these tests run with the checkout's.
@@ -356,9 +426,42 @@ def overlay_with(
         .env_remove("INCAN_STDLIB")
     if let Some(selected) = home:
         command.env("INCAN_HOME", selected.0)
+    if let Some(directory) = trace:
+        command.env("INCAN_ENGINE_TRACE", directory.0)
     outcome = command.output().map_err((error) => str(error))?
     text = decoded(outcome.stdout)
     return parse(text).map_err((error) => f"{error.message()}: stdout={text} stderr={decoded(outcome.stderr)}")
+
+
+def served_query(source: Path, generation: int) -> JsonValue:
+    """A served check of `source` in the acknowledged document `generation`, with its engine work."""
+    return JsonValue.object({
+        "source": JsonValue.string(source.0),
+        "documents_generation": JsonValue.int(generation),
+        "version": JsonValue.int(generation),
+        "report": JsonValue.bool(true),
+    })
+
+
+def served_session(binary: str, root: Path, requests: list[JsonValue], store: Path) -> Result[list[JsonValue], str]:
+    """Send `requests` to one served editor connection in `root`, in order, and read one JSON reply to each."""
+    mut lines = ""
+    for request in requests:
+        lines += json_text(request)? + "\n"
+    input = root.joinpath("session.jsonl")
+    write(input, lines)?
+    stream = File.open(input.0).map_err((error) => str(error))?
+    outcome = Command.new(binary).current_dir(root.0).args(["check", "--overlay-serve", "--profile", "debug"])
+        .env("INCAN_BAKERY", store.0).env_remove("INCAN_STDLIB").stdin(Stdio.from(stream)).output()
+        .map_err((error) => str(error))?
+    text = decoded(outcome.stdout)
+    if not outcome.status.success():
+        return Err(f"served session: stdout={text} stderr={decoded(outcome.stderr)}")
+    mut answers: list[JsonValue] = []
+    for line in text.split("\n"):
+        if line.strip() != "":
+            answers.append(parse_json(line)?)
+    return Ok(answers)
 
 
 def workspace_overlay(binary: str, root: Path, source: Path, store: Path) -> Result[JsonValue, str]:

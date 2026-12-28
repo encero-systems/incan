@@ -6,6 +6,7 @@
 //! A check reuses checked bodies per owner exactly as a build does: the engine's graph-selected records are installed
 //! in the session, and the check reports which top-level function bodies it restored and which it checked afresh.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,11 +31,8 @@ pub use editor_document::{editor_callable_signature, editor_loaves};
 mod editor_document_tests;
 #[cfg(test)]
 mod library_reach_tests;
-mod retained_modules;
 #[cfg(test)]
 mod rust_record_tests;
-pub(crate) use retained_modules::RetainedModule;
-pub use retained_modules::RetainedModuleChecks;
 
 /// Schema of the check's body report, the sidecar an engine reads to count a check's body work.
 pub const CHECKED_BODIES_SCHEMA: &str = "incan.checked-bodies/1";
@@ -42,8 +40,17 @@ pub const CHECKED_BODIES_SCHEMA: &str = "incan.checked-bodies/1";
 /// The top-level function bodies of one check's project modules: restored from a selected record, or checked afresh.
 #[derive(Debug, Clone, Default)]
 pub struct CheckedBodies {
-    /// Each checked project module, in check order. A module refused before checking contributes nothing.
+    /// Each project module, in first-observation order. A module refused before checking contributes nothing.
     pub modules: Vec<ModuleBodies>,
+    /// The request's module positions and checked ordinals, preserving distinct overloads without rescanning modules.
+    observed_modules: BTreeMap<String, ModuleBodyWork>,
+}
+
+/// One immutable module's observation slot and the declarations this request checked in any attempt.
+#[derive(Debug, Clone)]
+struct ModuleBodyWork {
+    position: usize,
+    checked: BTreeSet<usize>,
 }
 
 /// One project module's top-level function bodies, by name.
@@ -58,28 +65,61 @@ pub struct ModuleBodies {
 }
 
 impl CheckedBodies {
-    /// Record one checked module's top-level functions; modules outside the project are dependencies, not owners.
-    fn observe(&mut self, project_roots: &[&Path], module: &ParsedModule, checker: &TypeChecker) {
+    /// Record one checked module's top-level functions. An owner checked by any attempt of this request remains checked
+    /// even if a later attempt restores the record the earlier attempt produced.
+    pub fn observe(&mut self, project_roots: &[&Path], module: &ParsedModule, checker: &TypeChecker) {
+        self.record_module(project_roots, module, |span| checker.restored_body_record(span));
+    }
+
+    /// Record the top-level functions of a namespace the compiler actually admitted whole. Offered pages alone do not
+    /// authorize this observation, and an earlier fresh check in this request still wins over restoration.
+    pub fn observe_restored(&mut self, project_roots: &[&Path], module: &ParsedModule) {
+        self.record_module(project_roots, module, |_| true);
+    }
+
+    /// Classify the immutable request's declarations once per observation, retaining earlier checked work by ordinal.
+    /// Project-relative module identities keep dependencies out of the report and merge repeated attempts.
+    fn record_module(
+        &mut self,
+        project_roots: &[&Path],
+        module: &ParsedModule,
+        mut restored: impl FnMut(incan_frontend::ast::Span) -> bool,
+    ) {
         let Some(relative) = project_roots
             .iter()
             .find_map(|root| module.file_path.strip_prefix(root).ok())
         else {
             return;
         };
+        let name = portable(relative);
+        let position = self.modules.len();
+        let work = self
+            .observed_modules
+            .entry(name.clone())
+            .or_insert_with(|| ModuleBodyWork {
+                position,
+                checked: BTreeSet::new(),
+            });
         let mut bodies = ModuleBodies {
-            module: portable(relative),
+            module: name,
             ..ModuleBodies::default()
         };
-        for declaration in &module.ast.declarations {
+        for (ordinal, declaration) in module.ast.declarations.iter().enumerate() {
             if let incan_frontend::ast::Declaration::Function(function) = &declaration.node {
-                if checker.restored_body_record(declaration.span) {
-                    bodies.reused.push(function.name.clone());
-                } else {
+                if !restored(declaration.span) {
+                    work.checked.insert(ordinal);
+                }
+                if work.checked.contains(&ordinal) {
                     bodies.checked.push(function.name.clone());
+                } else {
+                    bodies.reused.push(function.name.clone());
                 }
             }
         }
-        self.modules.push(bodies);
+        match self.modules.get_mut(work.position) {
+            Some(known) => *known = bodies,
+            None => self.modules.push(bodies),
+        }
     }
 
     /// The `incan.checked-bodies/1` report: totals, then each module's functions.
@@ -120,49 +160,52 @@ pub fn check_unit(
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
 ) -> CliResult<(CheckOutput, CheckedBodies)> {
-    check_unit_with_retained_modules(unit, rust, records, None, false)
+    check_unit_with_document(unit, rust, records, false)
 }
 
-/// Check an ordinary editor project while retaining successful module diagnostics and interfaces in its worker.
-/// The caller supplies the unit's authenticated checked context and may drop the retained state at any time.
-///
-/// With `document`, the report also carries the editor document of the unit's root module, which is then checked
-/// by its own checker even where a namespace header or a retained check could stand for it.
-pub fn check_unit_with_retained_modules(
+/// Check one unit as [`check_unit`] does. With `document`, the report also carries the editor document of the unit's
+/// root module, which is then checked by its own checker even where a namespace header could stand for it.
+pub fn check_unit_with_document(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
-    retained: Option<&mut RetainedModuleChecks>,
     document: bool,
 ) -> CliResult<(CheckOutput, CheckedBodies)> {
     let (result, warnings) = crate::diagnostics::capture_warning_output(|| {
-        check_report_observed(unit, rust, records, &mut |_, _| {}, retained, document)
+        check_report_observed(unit, rust, records, &mut |_, _| {}, document)
     });
     match result {
-        Ok(mut report) => {
-            let bodies = std::mem::take(&mut report.bodies);
-            let output = CheckOutput {
-                json: Some(
-                    serde_json::to_string_pretty(&report).map_err(|error| CliError::failure(error.to_string()))?,
-                ),
-                human_message: report.human_message,
-                exit_code: if report.ok { 0 } else { 1 },
-                warnings,
-                reproducible: report.reproducible,
-            };
-            Ok((output, bodies))
-        }
+        Ok(report) => Ok((report.presentation(warnings)?, report.bodies)),
         Err(error) => Ok((
-            CheckOutput {
-                json: None,
-                human_message: Some(error.message),
-                exit_code: error.exit_code.0,
-                warnings,
-                reproducible: false,
-            },
+            CheckOutput::refused(error.message, error.exit_code.0, warnings),
             CheckedBodies::default(),
         )),
     }
+}
+
+impl CheckOutput {
+    /// The presentation of a check that ended before any diagnostic report existed: its message and status, never
+    /// reproducible.
+    pub fn refused(message: String, exit_code: i32, warnings: Vec<String>) -> Self {
+        Self {
+            json: None,
+            human_message: Some(message),
+            exit_code,
+            warnings,
+            reproducible: false,
+        }
+    }
+}
+
+/// Complete the editor document captured from the root module's checker with what the session that checked it knows;
+/// `failed` says the module's own check reported an error, so the document is the authored one.
+pub fn complete_editor_document(
+    document: EditorDocument,
+    session: &CompilationSession,
+    modules: &[ParsedModule],
+    failed: bool,
+) -> EditorDocument {
+    editor_document::complete(document, session, modules, failed)
 }
 
 /// Schema version for the `incan check` report envelope.
@@ -205,7 +248,7 @@ pub fn check_report(
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
 ) -> CliResult<DiagnosticReport> {
-    check_report_observed(unit, rust, records, &mut |_, _| {}, None, false)
+    check_report_observed(unit, rust, records, &mut |_, _| {}, false)
 }
 
 /// Inspect completed semantic products in the same project and provider environment that performed the check.
@@ -215,7 +258,6 @@ fn check_report_observed(
     rust: &RustFactsSetup,
     records: GraphBodyRecords,
     observe: &mut dyn FnMut(&ParsedModule, &TypeChecker),
-    retained: Option<&mut RetainedModuleChecks>,
     document: bool,
 ) -> CliResult<DiagnosticReport> {
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
@@ -263,22 +305,6 @@ fn check_report_observed(
     roots.extend(resolved_root.as_deref());
     let mut bodies = CheckedBodies::default();
     let imports = Arc::new(SourceModuleImports::new(&modules, session.own_standard_package()));
-    let mut retained = retained.filter(|_| {
-        unit.kind == UnitKind::Program
-            && unit.vocab.is_none()
-            && unit.vocab_admissions.is_empty()
-            && !unit.vocabulary
-            && !unit.vocab_desugarer
-            && unit.c_headers.is_empty()
-            && unit.c_abi_target.is_none()
-            && unit.cloves.is_empty()
-            && unit.contract_models.is_empty()
-    });
-    if let Some(cache) = retained.as_deref_mut()
-        && !cache.prepare(unit, &modules, &imports, rust_paths)
-    {
-        retained = None;
-    }
     let observed = document
         .then(|| modules.iter().position(|module| module.file_path == unit.source))
         .flatten();
@@ -297,12 +323,14 @@ fn check_report_observed(
                     captured = Some(checked_document::editor_document(module, checker, tokens));
                 }
             },
-            crate::typecheck::TypecheckOutput::Diagnostics {
-                retained: retained.as_deref_mut(),
-                observed,
-            },
+            crate::typecheck::TypecheckOutput::Diagnostics { observed },
         )
         .and_then(|mut checked| {
+            for (module, header) in modules.iter().zip(&checked.header_admitted) {
+                if header.is_some() {
+                    bodies.observe_restored(&roots, module);
+                }
+            }
             if let Some(index) = observed
                 && let Some(document) = &mut captured
             {
@@ -332,7 +360,6 @@ fn check_report_observed(
         });
     Ok(finish_observed_report(
         typecheck,
-        retained,
         captured.zip(observed),
         &session,
         &modules,
@@ -340,10 +367,9 @@ fn check_report_observed(
     ))
 }
 
-/// Settle editor reuse and attach observations only after callable and receiver validation end.
+/// Attach observations only after callable and receiver validation end.
 fn finish_observed_report(
     typecheck: Result<Vec<CliDiagnostic>, CliDiagnosticFailure>,
-    retained: Option<&mut RetainedModuleChecks>,
     captured: Option<(EditorDocument, usize)>,
     session: &CompilationSession,
     modules: &[ParsedModule],
@@ -362,9 +388,6 @@ fn finish_observed_report(
             &warning.source,
             std::slice::from_ref(&warning.error),
         );
-    }
-    if let Some(cache) = retained {
-        cache.settle(typecheck.is_ok());
     }
     let editor_document = captured.map(|(captured, index)| {
         let root = modules[index].file_path.as_path();
@@ -422,7 +445,6 @@ pub fn ranked_reader(
                 ));
             }
         },
-        None,
         false,
     )?;
     let admission = exact.ranked_admission();
@@ -470,6 +492,54 @@ pub(crate) fn stable_diagnostics_from(collected: &[CliDiagnostic]) -> Vec<Stable
             )
         })
         .collect()
+}
+
+impl DiagnosticReport {
+    /// The report of a check that passed, with the warnings it gathered and the bodies it observed.
+    pub fn passed(warnings: &[CliDiagnostic], bodies: CheckedBodies) -> Self {
+        Self {
+            schema_version: CHECK_REPORT_SCHEMA_VERSION,
+            ok: true,
+            diagnostics: stable_diagnostics_from(warnings),
+            human_message: None,
+            reproducible: true,
+            bodies,
+            editor_document: None,
+        }
+    }
+
+    /// The report of a check refused by source diagnostics, with the bodies it observed before the refusal.
+    pub fn refused(failure: CliDiagnosticFailure, bodies: CheckedBodies) -> Self {
+        Self {
+            bodies,
+            ..diagnostic_report_from_failure(failure)
+        }
+    }
+
+    /// This report with the editor document of the unit's root module.
+    pub fn with_editor_document(self, editor_document: Option<EditorDocument>) -> Self {
+        Self {
+            editor_document,
+            ..self
+        }
+    }
+
+    /// The bodies this check restored or checked, which its sidecar reports.
+    pub fn into_bodies(self) -> CheckedBodies {
+        self.bodies
+    }
+
+    /// The command presentation of this report: its JSON text, its human message, its status and `warnings`, the
+    /// formatted warnings the check printed.
+    pub fn presentation(&self, warnings: Vec<String>) -> CliResult<CheckOutput> {
+        Ok(CheckOutput {
+            json: Some(serde_json::to_string_pretty(self).map_err(|error| CliError::failure(error.to_string()))?),
+            human_message: self.human_message.clone(),
+            exit_code: if self.ok { 0 } else { 1 },
+            warnings,
+            reproducible: self.reproducible,
+        })
+    }
 }
 
 /// Build the machine-readable check report for a failed collection or typecheck pass.

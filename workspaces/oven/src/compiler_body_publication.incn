@@ -366,6 +366,63 @@ pub def prepare_selected_bodies(
 
 
 
+pub def stage_checking_pairs(
+    transaction: Transaction, unit: UnitDescription, output: Path, mut inputs: CompiledBodyInputs, selected: Snapshot,
+) -> Result[Result[Transaction, StaleRetention], str]:
+    """
+    Stage fresh owner pairs with the same source and dependency witnesses as a build.
+
+    1. Authenticate the compiler's checking rows and import order.
+    2. Stage source projections and declaration records through the shared publication boundary.
+    3. Stage local and final evaluations; an absent executable frame stays absent.
+    """
+    # 1. A check has no executable, namespace or lowering inventory to authenticate.
+    methods: Dict[str, list[MethodLookup]] = {}
+    authenticated = authenticate_compiled_bodies(
+        unit, output, [], [], [], CoveredBodyOwners(), methods, Some(selected),
+    )?
+    # 2. Every receipt reads the same compiler, source and declaration authority as a build.
+    mut staged = prepare_publication_sources(transaction, unit, authenticated, inputs, Some(selected))?
+    mut module_reads: Dict[str, list[RecordKey]] = {}
+    if staged.source.rust_records:
+        stage_namespace_rust_reads(
+            staged.transaction, staged.source, authenticated, [], authenticated.origin, module_reads,
+        )?
+    # 3. The common owner producer stages only the families the output actually carries.
+    stage_checked_order(staged.transaction, authenticated.outputs, authenticated.order)
+    mut roots = BodyRootSelection()
+    result = stage_compiled_body_values(
+        staged.transaction, staged.source, staged.scope, staged.projections, authenticated.outputs.values,
+        authenticated.methods, Some(selected), unit, authenticated.origin, staged.editable_packages,
+        set([value.module for value in authenticated.outputs.values]), authenticated.order,
+        ExecutableCallInputs(), authenticated.scopes, roots, inputs.provider_shapes, authenticated.project_sources,
+        staged.declaration_spans.owners, authenticated.reuse.owners,
+    )?
+    match result:
+        Err(stale) => return Ok(Err(stale))
+        Ok(_) => return Ok(Ok(staged.transaction))
+
+
+def stage_checked_order(
+    mut transaction: BorrowedMut[Transaction], outputs: Borrowed[CompiledBodyOutputs],
+    order: Borrowed[Dict[str, NamespaceOrder]],
+) -> None:
+    """Publish the checking rank certificates that a later standalone owner preparation reads."""
+    mut staged_certificates: set[str] = set()
+    modules = set(
+        [namespace.module for namespace in outputs.namespaces]
+        + [value.module for value in outputs.values]
+        + [fallback.module for fallback in outputs.fallbacks],
+    )
+    for module in modules:
+        if module not in order:
+            continue
+        position = order[module]
+        if position.evidence not in staged_certificates:
+            stage_put(transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
+            staged_certificates.add(position.evidence)
+
+
 def prepare_publication_sources(
     transaction: Transaction, unit: UnitDescription, authenticated: Borrowed[AuthenticatedCompiledBodies],
     mut inputs: BorrowedMut[CompiledBodyInputs], selected: Option[Snapshot],
@@ -408,20 +465,7 @@ def stage_compiled_scope_and_namespaces(
     stage_executable_scopes(staged.transaction, staged.source, authenticated.scopes)?
 
     # A cold whole check stages the same graph values later edited activations replace independently.
-    let order: Borrowed[Dict[str, NamespaceOrder]] = authenticated.order
-    mut staged_certificates: set[str] = set()
-    modules = set(
-        [namespace.module for namespace in authenticated.outputs.namespaces]
-        + [value.module for value in authenticated.outputs.values]
-        + [fallback.module for fallback in authenticated.outputs.fallbacks],
-    )
-    for module in modules:
-        if module not in order:
-            continue
-        position = order[module]
-        if position.evidence not in staged_certificates:
-            stage_put(staged.transaction, "incan.compiler.namespace-order\t" + position.evidence, position.certificate)
-            staged_certificates.add(position.evidence)
+    stage_checked_order(staged.transaction, authenticated.outputs, authenticated.order)
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     rechecked_modules = set([namespace.module for namespace in authenticated.outputs.namespaces])
     namespace_retained = [
@@ -448,7 +492,7 @@ def stage_compiled_scope_and_namespaces(
     namespaces_from = len(staged.transaction.writes)
     stage_compiled_namespaces(
         staged.transaction, staged.source, staged.scope, staged.projections, authenticated.outputs.namespaces, origin,
-        order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
+        authenticated.order, executable, dependencies.modules, authenticated.layouts, authenticated.scopes,
     )?
     record_staged(
         Operation.EngineGraphStaging, "compiled-namespace-staging", staging_namespaces, staged.transaction,

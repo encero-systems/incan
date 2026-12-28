@@ -158,6 +158,67 @@ def release_diagnostics(binary: str, app: Path, store: Path, expected: str) -> R
     return Ok((outcome.stderr, command_proof(outcome.stdout)?))
 
 
+pub def test_a_shared_librarys_provider_warning_shows_once_in_a_test_run() -> Result[None, str]:
+    """
+    A test context's shared library reads a provider with a warning. Asking whether the library is sealed prepares the
+    provider, and the test unit's compile links the library from that preparation: one `incan test` shows the
+    provider's warning exactly once.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("bakery")
+    write_tested_provider_workspace(root)?
+    result = tested_provider_output(binary, root.joinpath("app"), store)
+    stopped = stop_example_engine(binary, store)
+    output = result?
+    stopped?
+    shown = len(output.split("provider/src/lib.incn:3:9")) - 1
+    assert shown == 1, f"the provider's warning was shown {shown} times:\n{output}"
+    return Ok(None)
+
+
+def write_tested_provider_workspace(root: Path) -> Result[None, str]:
+    """A program whose module reads a provider with a warning, and a test module that links that module."""
+    for member in ["app", "provider"]:
+        io_result(root.joinpath(f"{member}/src").mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
+    write(
+        root.joinpath("app/loaf.toml"),
+        "[project]\nname = \"tested_app\"\nversion = \"0.1.0\"\n"
+        + "[project.scripts]\nmain = \"src/main.incn\"\n"
+        + "[dependencies]\nprovider = { path = \"../provider\" }\n",
+    )?
+    write(root.joinpath("provider/loaf.toml"), "[project]\nname = \"provider\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("provider/src/lib.incn"), shadowing_function("provided", "provider"))?
+    write(
+        root.joinpath("app/src/reader.incn"),
+        "from pub::provider import provided\n\n\npub def read() -> str:\n    return provided()\n",
+    )?
+    write(
+        root.joinpath("app/src/main.incn"),
+        "from reader import read\n\n\ndef main() -> None:\n    println(read())\n",
+    )?
+    return write(
+        root.joinpath("app/src/test_reader.incn"),
+        "from reader import read\n\n\ndef test_read() -> None:\n    assert read() == \"provider\"\n",
+    )
+
+
+def tested_provider_output(binary: str, app: Path, store: Path) -> Result[str, str]:
+    """Run the app's one test in a fresh Bakery and return what the command printed on both streams."""
+    mut command = Command.new(binary)
+    command.args(["test", "src/test_reader.incn", "--fail-on-empty"]).current_dir(app.0)
+    command.env("OVEN_ENGINE_BINARY", binary).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE").env_remove("INCAN_NATIVE_TIMING").env_remove("OVEN_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    printed = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"the test run failed:\n{printed}\n{errors}")
+    return Ok(f"{printed}\n{errors}")
+
+
 @test_fixture(autouse=true)
 def private_resident_scratch() -> None:
     """Retire the residents of each case before deleting its scratch."""

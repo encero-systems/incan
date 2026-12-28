@@ -43,6 +43,10 @@ mod native_layouts;
 const CHECKER_SELECTOR: &[u8] = b"chkat2\x00";
 const CHECKER_REFLECTION_SELECTOR: &[u8] = b"chkar2\x00";
 const SIGNATURE_REFLECTION_FIELD: &[u8] = b"sigref";
+#[path = "checker_graph_inputs.rs"]
+mod graph_inputs;
+pub use graph_inputs::{graph_body_checker_fields, graph_body_input};
+
 const GRAPH_BODY_SELECTOR: &[u8] = b"grbody\x00";
 const GRAPH_CHECKING_SELECTOR: &[u8] = b"grchec\x00";
 const PRIOR_GRAPH_NAMESPACE_SELECTOR: &[u8] = b"grnam2\x00";

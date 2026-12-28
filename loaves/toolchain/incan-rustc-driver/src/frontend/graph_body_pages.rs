@@ -38,24 +38,105 @@ enum PeerReopenError {
     },
 }
 
-/// Decode exactly the selected owner's authenticated checker records before attaching its snapshot scope.
+/// Admit exactly one owner's transport before a retained checking pair can supply its fields.
+fn body_input(
+    encoded: &[u8],
+    identity: &str,
+) -> Result<internal_models_native::GraphBodyValue, incan_frontend::checker_records::RecordAdapterFault> {
+    let input = internal_models_native::graph_body_input(encoded).map_err(|error| {
+        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!("graph body page refused: {error:?}"))
+    })?;
+    if input.identity != identity {
+        return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
+            "graph body page disagrees with its requested identity".into(),
+        ));
+    }
+    Ok(input)
+}
+
+/// Name only the exact checking inputs, including owner and profile. Executable positions do not affect this key.
+fn checking_digest(input: &internal_models_native::GraphBodyValue) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(internal_models_native::CHECKER_PROFILE.as_bytes());
+    for value in [
+        input.identity.as_bytes(),
+        input.local.as_slice(),
+        input.r#final.as_slice(),
+    ] {
+        digest.update(recorded_length(value.len()).to_le_bytes());
+        digest.update(value);
+    }
+    digest.finalize().into()
+}
+
+/// Authenticate a new checking pair through the existing codec, preserving its independently adopted package paths.
+fn checking_fields(
+    input: &internal_models_native::GraphBodyValue,
+    resolver: Option<&Arc<incan_frontend::package_paths::PackagePathResolver>>,
+    digest: [u8; 32],
+) -> Result<decoded_pages::CheckingPair, incan_frontend::checker_records::RecordAdapterFault> {
+    use incan_frontend::checker_records::RecordAdapterFault;
+    let read = || internal_models_native::graph_body_checker_fields(input);
+    let (fields, tables) = match resolver {
+        None => (read(), None),
+        Some(resolver) => {
+            let (fields, tables) = resolver
+                .read(read)
+                .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+            (fields, Some(tables))
+        }
+    };
+    let (local, final_value) =
+        fields.map_err(|error| RecordAdapterFault::InvalidField(format!("graph body page refused: {error:?}")))?;
+    decoded_pages::note_checking_decode();
+    Ok(decoded_pages::CheckingPair {
+        local: Arc::new(local),
+        final_value: Arc::new(final_value),
+        identity: decoded_pages::CheckingIdentity { digest, tables },
+    })
+}
+
+/// Decode a complete page for an independent fixture, without consulting the resident worker's cache.
+#[cfg(test)]
 pub(super) fn decode_body_page(
     encoded: &[u8],
     identity: &str,
 ) -> Result<decoded_pages::DecodedBodyPage, incan_frontend::checker_records::RecordAdapterFault> {
-    // Oven writes each page as one owner's Crumb row (`encode_graph_body_values`); the shared codec decodes and
-    // authenticates it, both checker records included.
-    let mut records = internal_models::decode_graph_checking_inputs(encoded).map_err(|error| {
-        incan_frontend::checker_records::RecordAdapterFault::InvalidField(format!("graph body page refused: {error:?}"))
-    })?;
-    let record = match (records.pop(), records.is_empty()) {
-        (Some(record), true) if record.identity == identity => record,
-        _ => {
-            return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
-                "graph body page disagrees with its requested identity".into(),
-            ));
-        }
+    let input = body_input(encoded, identity)?;
+    let checking = checking_fields(&input, None, checking_digest(&input))?;
+    executable_body_page(input, checking)
+}
+
+/// Reuse admitted checking fields from the existing page cache while reading this transport's current executable frame.
+/// The enclosing resolver read records both the reused checking paths and newly decoded executable paths.
+fn decode_retained_body_page(
+    encoded: &[u8],
+    identity: &str,
+    resolver: Option<&Arc<incan_frontend::package_paths::PackagePathResolver>>,
+) -> Result<decoded_pages::DecodedBodyPage, incan_frontend::checker_records::RecordAdapterFault> {
+    let input = body_input(encoded, identity)?;
+    let current = |tables: &incan_frontend::package_paths::AdoptedTables| {
+        resolver.map_or(tables.paths.is_empty(), |resolver| resolver.current(tables))
     };
+    let digest = checking_digest(&input);
+    let checking = match decoded_pages::checking(digest, identity, &current) {
+        Some(kept) => {
+            if let Some(tables) = &kept.identity.tables {
+                incan_frontend::package_paths::join_read(Ok(tables));
+            }
+            kept
+        }
+        None => checking_fields(&input, resolver, digest)?,
+    };
+    executable_body_page(input, checking)
+}
+
+/// Attach the opaque kernel frame to already admitted checking fields. A changed positioned frame cannot cause those
+/// fields to be decoded again, and the frame still undergoes its ordinary owner and scope validation.
+fn executable_body_page(
+    record: internal_models_native::GraphBodyValue,
+    checking: decoded_pages::CheckingPair,
+) -> Result<decoded_pages::DecodedBodyPage, incan_frontend::checker_records::RecordAdapterFault> {
     let invalid = |error: String| incan_frontend::checker_records::RecordAdapterFault::InvalidField(error);
     let (frame, stored, scope_digest) = if record.body_ir.is_empty() {
         (None, None, None)
@@ -83,8 +164,8 @@ pub(super) fn decode_body_page(
     };
     let record = incan_frontend::checker_records::GraphBodyRecord {
         identity: record.identity,
-        local: record.local.into(),
-        final_value: record.final_fields.into(),
+        local: checking.local,
+        final_value: checking.final_value,
         body_ir: frame,
     };
     Ok(decoded_pages::DecodedBodyPage {
@@ -93,6 +174,7 @@ pub(super) fn decode_body_page(
         scope_digest,
         item_bytes: 0,
         tables: None,
+        checking: Some(checking.identity),
     })
 }
 
@@ -185,6 +267,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.namespaces.scope_access.bind_resolver(resolver);
     }
 
+    /// Probe the selected owner page; an inaccessible path stays eligible so the ordinary read reports its error.
     fn has_owner(&self, identity: &str) -> bool {
         self.owner_page(identity).try_exists().unwrap_or(true)
     }
@@ -232,7 +315,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         if let Some(record) = decoded_pages::decoded(digest, identity, generation, &current) {
             return self.bind_executable_scope(record).map(Some);
         }
-        let read = || self.open_named_body(decode_body_page(&encoded, identity)?);
+        let read = || self.open_named_body(decode_retained_body_page(&encoded, identity, resolver)?);
         let (page, bound) = match resolver {
             None => read()?,
             Some(resolver) => match resolver.read(read) {
@@ -261,6 +344,8 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         }
     }
 
+    /// Ask the selected Oven to stage peers affected by a reopened namespace. Missing peer-selection input needs no
+    /// work; process and staging failures propagate.
     fn reopen_namespace_peers(
         &self,
         source: &str,
@@ -344,6 +429,8 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.namespaces.publishes_planning()
     }
 
+    /// Pass one authenticated namespace and its executable witnesses to this request's namespace transport for
+    /// publication.
     fn publish_namespace(
         &self,
         header: std::sync::Arc<incan_frontend::checker_records::GraphNamespaceHeader>,
@@ -357,14 +444,17 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             .publish(header, value, body_ir, executable_scopes, tables, preparation);
     }
 
+    /// Report whether this transport already retains the selected namespace for executable reuse.
     fn retains_namespace(&self, source: &str) -> bool {
         self.namespaces.retains(source)
     }
 
+    /// Transfer reusable executable products from this body to the request's existing namespace retention state.
     fn retain_namespace(&self, source: &str, body: &mut BodyIrModule) {
         self.namespaces.retain(source, body);
     }
 
+    /// Finish the request's namespace-retention phase through its existing transport owner.
     fn settle_namespace_retention(&self) {
         self.namespaces.settle();
     }

@@ -343,11 +343,9 @@ pub def check_or_replay(
     identity = fingerprint([CHECK_DOMAIN, key.replayed(), format] + products)?
     arguments = ["--check", description.0, toolchain.sysroot, "--format", format]
     # 1. A stored report of this identity is shown as the compiler printed it, in this project's paths.
+    if let Some(code) = replayed_check(unit, toolchain, format, store, key, products)?:
+        return Ok(code)
     cacheable = key.refusal == "" and ordinary_compilation() and complete_artifacts(unit)?
-    if cacheable:
-        if let Some(report) = load_outcome(store, identity, unit.project_root, unit.source)?:
-            trace(f"{label}: replayed")
-            return show(report, toolchain.console)
     # 2. The compiler certifies only a pass or a refusal by source diagnostics.
     trace(f"{label}: checked ({check_reason(store, outcome_name(unit, format))})")
     certificate = fresh_certificate(store.joinpath("receipts"), identity)?
@@ -370,6 +368,24 @@ pub def completed(
     match captured_resident(toolchain, arguments, test_worker)?:
         Some(found) => return Ok(found)
         None => return cold_completion(toolchain, arguments)
+
+
+pub def replayed_check(
+    unit: UnitDescription, toolchain: Toolchain, format: str, store: Path, key: Key, products: list[str] = [],
+) -> Result[Option[i32], str]:
+    """
+    Show the certified report of an unchanged check, as the compiler printed it in this project's paths, and return
+    its exit code; `None` when no report of this identity is stored. The identity is the one `check_or_replay`
+    retains under, so a caller can replay before it selects anything a check would read.
+    """
+    if key.refusal != "" or not ordinary_compilation() or not complete_artifacts(unit)?:
+        return Ok(None)
+    identity = fingerprint([CHECK_DOMAIN, key.replayed(), format] + products)?
+    match load_outcome(store, identity, unit.project_root, unit.source)?:
+        Some(report) =>
+            trace(f"unit {unit.package} check: replayed")
+            return Ok(Some(show(report, toolchain.console)?))
+        None => return Ok(None)
 
 
 def reported(report: Completion) -> bool:

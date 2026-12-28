@@ -39,9 +39,7 @@ impl GraphBodyOutput {
         if modules.len() != body_ir.len() {
             return Err("graph Body IR output is not aligned with authored modules".into());
         }
-        if self.project_source_modules.is_some() && !self.has_project_source_reads() {
-            self.project_source_modules = None;
-        }
+        self.attach_project_sources(modules)?;
         let lowering: LoweringWitnesses<'_> = lowering_inputs
             .iter()
             .map(|(owner, witness)| (owner, witness))
@@ -70,12 +68,6 @@ impl GraphBodyOutput {
             else {
                 continue;
             };
-            if let Some(sources) = &mut self.project_source_modules {
-                let identity = super::dependency_module(&module.path_segments, true);
-                if sources.insert(identity.clone(), module_path.clone()).is_some() {
-                    return Err(format!("multiple project sources for checked module {identity}"));
-                }
-            }
             let owners = owners.get(&module_path);
             let mut namespace = namespaces.remove(&module_path);
             if namespace.is_none() && owners.is_none() {
@@ -133,6 +125,27 @@ impl GraphBodyOutput {
                 "compiled graph output has no Body IR namespace row for {}",
                 value.module
             ));
+        }
+        Ok(())
+    }
+
+    /// Bind checked declaration reads to the collected project sources before either checking-only or executable
+    /// publication. Source checking must not depend on constructing a Body IR namespace to obtain these bindings.
+    pub(super) fn attach_project_sources(&mut self, modules: &[ParsedModule]) -> Result<(), String> {
+        if self.project_source_modules.is_some() && !self.has_project_source_reads() {
+            self.project_source_modules = None;
+        }
+        let Some(sources) = &mut self.project_source_modules else {
+            return Ok(());
+        };
+        for module in modules {
+            let Some(source) = crate::frontend::source_keys::source_key(&self.project_root, &module.file_path) else {
+                continue;
+            };
+            let identity = super::dependency_module(&module.path_segments, true);
+            if sources.insert(identity.clone(), source).is_some() {
+                return Err(format!("multiple project sources for checked module {identity}"));
+            }
         }
         Ok(())
     }

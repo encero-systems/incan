@@ -33,6 +33,24 @@ impl CallableInputChecks {
         }
     }
 
+    /// The checks of the modules `kept` selects, renumbered to their positions among the kept modules.
+    pub(crate) fn retain_modules(self, kept: &[bool]) -> Self {
+        let positions = kept_positions(kept);
+        let renumber = |module: usize| positions.get(module).copied().flatten();
+        Self {
+            required: self
+                .required
+                .into_iter()
+                .filter_map(|(module, checks)| Some((renumber(module)?, checks)))
+                .collect(),
+            place_aliases: self
+                .place_aliases
+                .into_iter()
+                .filter_map(|(module, info)| Some((renumber(module)?, info)))
+                .collect(),
+        }
+    }
+
     /// Diagnostic-only requests can skip source Body IR when no use requires further input checking.
     pub(crate) fn is_empty(&self) -> bool {
         self.required.is_empty() && self.place_aliases.is_empty()
@@ -136,4 +154,17 @@ fn inferred_lending_destinations(
         }
     }
     lending
+}
+
+/// The position of each module among the modules `kept` selects; `None` for a module left out.
+pub(crate) fn kept_positions(kept: &[bool]) -> Vec<Option<usize>> {
+    let mut next = 0;
+    kept.iter()
+        .map(|&keep| {
+            keep.then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
 }

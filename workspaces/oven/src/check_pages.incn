@@ -3,9 +3,9 @@ A check's selected checked-body pages, kept between keystrokes.
 
 Each program an editor view checks keeps one page directory. Its pages are selected, encoded and written when the view's
 checked-body records first appear; a later keystroke only parks the pages of the owners its edit reaches and returns the
-pages of those it no longer reaches. When the view's records change, as on a save, only the owners whose evaluations
-changed are selected and written again; another compiler context selects every owner again. The compiler reads the
-directory exactly as a build's.
+pages of those it no longer reaches. An invalid owner's replacement is selected only when a request can offer it again.
+When the other owners' records change, as on a save, only their changed evaluations are selected and written again;
+another compiler context selects every owner again. The compiler reads the directory exactly as a build's.
 
 The directory's selection is recorded beside it, so every request finds it, whichever engine process serves it.
 """
@@ -91,7 +91,7 @@ pub def keep_check_pages(
     """
     Offer the compiler every selected owner's page except those of the owners `invalid` names.
 
-    1. Name what the pages are selected from: the compiler context and the view's checked-body outputs.
+    1. Name the compiler context, invalid owners and the checked-body outputs this request can offer.
     2. When that changed, write again only the pages of the owners whose evaluations changed; under another compiler
        context, or without a directory, select, encode and write every owner's page.
     3. Park the page of each owner this request invalidates, and return each page it no longer does.
@@ -104,13 +104,14 @@ pub def keep_check_pages(
     parked = parked_directory(directory)
     directories_ready = directory.is_dir() and parked.is_dir()
     selected_revision = revision(graph)
-    if state.index != selected_revision or state.context != context or not directories_ready:
-        source = selection_source(graph, context, origin)?
+    parking_changed = state.parked != sorted([owner for owner in invalid if owner in state.pages])
+    if state.index != selected_revision or state.context != context or not directories_ready or parking_changed:
+        source = selection_source(graph, context, origin, invalid)?
         updated = true
         # 2. A different view root may contain unrelated publications. Compare only the families a check consumes.
         if state.source != source or not directories_ready:
             if state.context == context and directories_ready:
-                refreshed = refresh_pages(graph, origin, directory, state, source)?
+                refreshed = refresh_pages(graph, origin, directory, state, source, invalid)?
                 state = refreshed.state
                 written = refreshed.written
             else:
@@ -143,25 +144,35 @@ def refresh_pages(
     directory: Path,
     state: KeptPages,
     source: str,
+    invalid: list[str],
 ) -> Result[RefreshedPages, str]:
     """
     Keep the page of every owner whose evaluations are unchanged, remove the pages of owners whose evaluations changed
-    or left the view, and select, encode and write pages for the changed owners alone.
+    or left the view, and select, encode and write changed owners that can be offered. Invalid owners keep their old
+    page and digest until a later request can select their replacement.
     """
-    current = owner_evaluations(graph, [family for family in PAGE_FAMILIES], CHECKER_PROFILE, origin, IDENTITY_PROFILE)?
+    mut current = owner_evaluations(
+        graph, [family for family in PAGE_FAMILIES], CHECKER_PROFILE, origin, IDENTITY_PROFILE, excluded=invalid,
+    )?
     mut changed: list[str] = []
     for identity in sorted([owner for owner in current.keys()]):
         if state.owners.get(identity, "") != current[identity]:
             changed.append(identity)
     parked = parked_directory(directory)
+    ignored = set(invalid)
+    changing = set(changed)
+    previously_parked = set(state.parked)
     mut pages: Dict[str, str] = {}
     mut resting: list[str] = []
     for identity in state.pages.keys():
         key = state.pages[identity]
-        if identity in current and identity not in changed:
+        if identity in ignored or (identity in current and identity not in changing):
             pages[identity] = key
-            if identity in state.parked:
+            if identity in previously_parked:
                 resting.append(identity)
+            if identity in ignored:
+                if let Some(digest) = state.owners.get(identity):
+                    current[identity] = digest
         else:
             discard_file(directory.joinpath(key))
             discard_file(parked.joinpath(key))
@@ -272,11 +283,12 @@ def checked_context(unit: UnitDescription) -> Result[str, str]:
         None => return Err("checked-body pages require the complete compiler context")
 
 
-def selection_source(graph: Snapshot, context: str, origin: str) -> Result[str, str]:
-    """The compiler context and the checked-body family revisions in the view, as one digest."""
+def selection_source(graph: Snapshot, context: str, origin: str, invalid: list[str]) -> Result[str, str]:
+    """Bind offered families and invalid owners so deferred or removed owners refresh before returning."""
     mut parts = [context]
+    parts.extend([f"invalid\t{owner}" for owner in sorted(invalid)])
     for family in PAGE_FAMILIES:
-        parts.extend(family_listing(graph, family, CHECKER_PROFILE, IDENTITY_PROFILE, origin)?)
+        parts.extend(family_listing(graph, family, CHECKER_PROFILE, IDENTITY_PROFILE, origin, excluded=invalid)?)
     return Ok(hexlify(sha256.digest("\n".join(parts).encode("utf-8"))))
 
 

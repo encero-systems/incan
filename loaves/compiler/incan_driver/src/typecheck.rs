@@ -64,18 +64,59 @@ pub struct TypecheckedModules {
     pub warnings: Vec<CliDiagnostic>,
 }
 
+/// A pass that ended with diagnostics, and the products of every module it checked or restored. A module whose
+/// check failed holds an empty type record; a caller keeps only modules that neither failed nor read a failed one.
+pub struct TypecheckFailure {
+    /// The diagnostics, as a pass without products reports them.
+    pub failure: CliDiagnosticFailure,
+    /// The products of the pass, aligned with its modules; absent when the pass stopped before checking them.
+    pub partial: Option<Box<TypecheckedModules>>,
+}
+
+impl From<CliDiagnosticFailure> for TypecheckFailure {
+    /// A failure with no products: the pass stopped before checking its modules.
+    fn from(failure: CliDiagnosticFailure) -> Self {
+        Self { failure, partial: None }
+    }
+}
+
+impl TypecheckedModules {
+    /// The products of the modules `kept` selects, in their order. A kept module reads only kept modules, so its
+    /// facts are unchanged; settled storage guarantees and admitted namespaces stay as the whole pass settled them.
+    pub fn retain_modules(self, kept: &[bool]) -> Self {
+        /// Move the retained products from a module-aligned list in their original module order.
+        fn kept_items<T>(items: Vec<T>, kept: &[bool]) -> Vec<T> {
+            items
+                .into_iter()
+                .zip(kept)
+                .filter(|(_, keep)| **keep)
+                .map(|(item, _)| item)
+                .collect()
+        }
+        Self {
+            type_infos: kept_items(self.type_infos, kept),
+            callable_inputs: self.callable_inputs.retain_modules(kept),
+            stored_callable_contracts: self.stored_callable_contracts,
+            source_receivers: kept_items(self.source_receivers, kept),
+            namespace_bodies: kept_items(self.namespace_bodies, kept),
+            namespace_package_roots: self.namespace_package_roots,
+            lowering_namespaces: self.lowering_namespaces,
+            header_admitted: kept_items(self.header_admitted, kept),
+            warnings: self.warnings,
+        }
+    }
+}
+
 /// Which products the caller consumes after checking each module.
-pub(crate) enum TypecheckOutput<'a> {
-    /// Preserve the full checked facts for compilation and interactive source analysis.
-    Full,
+pub(crate) enum TypecheckOutput {
+    /// Preserve the full checked facts for compilation and interactive source analysis. `observed` names the module
+    /// whose own checker the observer must see, for its editor document: no namespace header stands in for it.
+    Full { observed: Option<usize> },
     /// Preserve checked source facts without verifying C bindings against the native toolchain.
     SourceMetadata,
-    /// Retain the editor's checked interfaces and optionally observe a specific source module.
+    /// Report diagnostics and optionally observe a specific source module.
     Diagnostics {
-        /// The editor's retained module checks, when it keeps them.
-        retained: Option<&'a mut crate::check::RetainedModuleChecks>,
-        /// The module whose own checker the observer must see: neither its namespace header nor a retained check
-        /// stands in for it.
+        /// The module whose own checker the observer must see: no namespace header stands in for it.
         observed: Option<usize>,
     },
 }
@@ -99,13 +140,13 @@ pub(crate) fn typecheck_modules(
     visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
     body_reuse: &dyn crate::session::CallableBodySource,
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-    output: TypecheckOutput<'_>,
-) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+    output: TypecheckOutput,
+) -> Result<TypecheckedModules, TypecheckFailure> {
     let defer_warnings = matches!(&output, TypecheckOutput::Diagnostics { .. });
-    let (verify_c_bindings, mut retained, observed) = match output {
-        TypecheckOutput::Full => (true, None, None),
-        TypecheckOutput::SourceMetadata => (false, None, None),
-        TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
+    let (verify_c_bindings, observed) = match output {
+        TypecheckOutput::Full { observed } => (true, observed),
+        TypecheckOutput::SourceMetadata => (false, None),
+        TypecheckOutput::Diagnostics { observed } => (true, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
     // A stored value names package declarations by path, resolved against these Loaves, before any namespace is read.
@@ -141,17 +182,10 @@ pub(crate) fn typecheck_modules(
     // another reused namespace read; each round only shrinks the set, so this ends.
     let (restored, checked_dependencies, last_readers) = loop {
         let restored = restored_components(&namespace_records, context.cycle_peers);
-        let mut skipped = restored.clone();
-        for (index, interface) in products.dependency_interfaces.iter_mut().enumerate() {
+        for interface in products.dependency_interfaces.iter_mut() {
             *interface = None;
-            if Some(index) != observed
-                && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(index))
-            {
-                *interface = Some(Arc::clone(&entry.interface));
-                skipped[index] = true;
-            }
         }
-        let (checked_dependencies, last_readers) = imports.checker_dependencies(&skipped);
+        let (checked_dependencies, last_readers) = imports.checker_dependencies(&restored);
         // Only a namespace a checked module reads, or a library publishes, is restored before checking. Lowering
         // restores the rest when it reads them, and sends a module whose restore it refuses back to be checked.
         let selected = namespace_records
@@ -220,13 +254,8 @@ pub(crate) fn typecheck_modules(
                 None
             };
             products.admit_namespace(idx, module, admitted, publication_info.unwrap_or_default());
-        } else if Some(idx) != observed
-            && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
-        {
-            tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
-            products.reuse_retained(idx, module, entry);
         } else {
-            context.check_module(&mut products, idx, dep_indexes, visit, retained.as_deref_mut());
+            context.check_module(&mut products, idx, dep_indexes, visit);
         }
         if !restored[idx] && context.program_entries.contains(module.file_path.as_path()) {
             products.diagnostics.extend(
@@ -312,7 +341,6 @@ fn release_checked_interfaces(
 }
 
 /// Keep each pass-owned interface through its observer, its import cycle, and its last transitive reader.
-/// The editor owns any independently retained interface. Releasing the pass's reference preserves that reuse.
 fn interface_release_points(last_readers: &[Option<usize>], cycle_peers: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut releases = vec![Vec::new(); last_readers.len()];
     for (provider, (reader, peers)) in last_readers.iter().zip(cycle_peers).enumerate() {
@@ -434,12 +462,8 @@ struct CheckProducts {
     dependency_interfaces: Vec<Option<Arc<ModuleDependencyInterface>>>,
 }
 
-/// A checked module's checker, its newly sealed interface, and the warnings an editor retains.
-type CheckedModule = (
-    typechecker::TypeChecker,
-    Option<Arc<ModuleDependencyInterface>>,
-    Option<Vec<diagnostics::CompileError>>,
-);
+/// A checked module's checker and its newly sealed interface.
+type CheckedModule = (typechecker::TypeChecker, Option<Arc<ModuleDependencyInterface>>);
 
 impl CheckContext<'_> {
     /// The exported symbols of one module, computed on first use.
@@ -551,7 +575,6 @@ impl CheckContext<'_> {
         idx: usize,
         dep_indexes: &[usize],
         visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
-        retained: Option<&mut crate::check::RetainedModuleChecks>,
     ) {
         let module = &self.modules[idx];
         let deps_for_module = dep_indexes
@@ -574,29 +597,23 @@ impl CheckContext<'_> {
         if !self.cycle_peers[idx].is_empty() && products.dependency_interfaces[idx].is_none() {
             self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
         }
-        let checked = self.checked_module(products, idx, dep_indexes, &deps_for_module, visit, retained.is_some());
+        let checked = self.checked_module(products, idx, dep_indexes, &deps_for_module, visit);
         match checked {
-            Ok((checker, interface, warnings)) => {
+            Ok((checker, interface)) => {
                 if let Some(interface) = interface {
                     products.dependency_interfaces[idx] = Some(interface);
                 }
                 visit(module, &checker, products.dependency_interfaces[idx].as_deref());
                 let mut input_checks = checker.callable_input_checks();
-                let receivers = (self.check_receivers || retained.is_some())
+                let receivers = self
+                    .check_receivers
                     .then(|| SourceReceivers::checked(module, &checker))
                     .flatten();
-                products.source_receivers.push(receivers.clone());
+                products.source_receivers.push(receivers);
                 let info = Arc::new(checker.into_type_info());
                 input_checks.extend(info.call_overlap_checks());
                 products.callable_inputs.record(idx, input_checks);
                 products.callable_inputs.record_place_aliases(idx, &info);
-                if products.defer_warnings {}
-                if info.c_abi.bindings.is_empty()
-                    && let (Some(cache), Some(interface), Some(warnings)) =
-                        (retained, products.dependency_interfaces[idx].as_ref(), warnings)
-                {
-                    cache.stage(idx, interface, warnings, receivers, Arc::clone(&info));
-                }
                 products.type_infos.push(info);
                 products.namespace_bodies.push(None);
             }
@@ -607,6 +624,7 @@ impl CheckContext<'_> {
                     self.build_component_interfaces(products, idx, dep_indexes, &deps_for_module);
                 }
                 products.type_infos.push(Arc::default());
+                products.source_receivers.push(None);
                 products.namespace_bodies.push(None);
                 products.diagnostics.extend(errs.into_iter().map(|error| {
                     let phase = typecheck_diagnostic_phase(module, &error);
@@ -624,7 +642,6 @@ impl CheckContext<'_> {
         dep_indexes: &[usize],
         deps_for_module: &[(&str, &incan_frontend::ast::Program)],
         visit: &mut dyn FnMut(&ParsedModule, &typechecker::TypeChecker, Option<&ModuleDependencyInterface>),
-        retain_warnings: bool,
     ) -> Result<CheckedModule, Vec<diagnostics::CompileError>> {
         let module = &self.modules[idx];
         let exports_for_module = dep_indexes
@@ -675,8 +692,7 @@ impl CheckContext<'_> {
                         self.own_standard_package.is_none(),
                     )
                 });
-            let warnings = retain_warnings.then(|| checker.warnings().to_vec());
-            (checker, interface, warnings)
+            (checker, interface)
         })
     }
 
@@ -776,19 +792,6 @@ impl CheckProducts {
         }
     }
 
-    /// A module an editor already checked: its retained warnings and facts for readers that need an input proof.
-    fn reuse_retained(&mut self, index: usize, module: &ParsedModule, entry: &crate::check::RetainedModule) {
-        let warnings = &entry.warnings;
-        self.source_receivers.push(entry.receivers.clone());
-        self.warnings.extend(parser_warning_diagnostics(module));
-        self.record_typecheck_warnings(module, warnings);
-        self.type_infos.push(Arc::clone(&entry.type_info));
-        self.callable_inputs
-            .record(index, entry.type_info.call_overlap_checks().collect());
-        self.callable_inputs.record_place_aliases(index, &entry.type_info);
-        self.namespace_bodies.push(None);
-    }
-
     /// Deliver the selected module warnings to the console and structured report using the current source path.
     fn record_typecheck_warnings(&mut self, module: &ParsedModule, warnings: &[diagnostics::CompileError]) {
         if !self.defer_warnings {
@@ -797,12 +800,13 @@ impl CheckProducts {
         self.warnings.extend(typecheck_warning_diagnostics(module, warnings));
     }
 
-    /// The pass's products, or its diagnostics with every module's source for rendering them.
+    /// The pass's products, or its diagnostics with every module's source for rendering them, and the products
+    /// beside them.
     fn finish(
         mut self,
         modules: &[ParsedModule],
         package: Option<&str>,
-    ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+    ) -> Result<TypecheckedModules, TypecheckFailure> {
         let evidence = self
             .type_infos
             .iter()
@@ -820,21 +824,24 @@ impl CheckProducts {
             let phase = typecheck_diagnostic_phase(module, &error);
             CliDiagnostic::in_module(module, error, phase)
         }));
-        if self.diagnostics.is_empty() {
-            return Ok(TypecheckedModules {
-                type_infos: self.type_infos,
-                callable_inputs: self.callable_inputs,
-                stored_callable_contracts,
-                source_receivers: self.source_receivers,
-                namespace_bodies: self.namespace_bodies,
-                lowering_namespaces: self.lowering_namespaces,
-                namespace_package_roots: self.namespace_package_roots,
-                header_admitted: self.header_admitted,
-                warnings: self.warnings,
-            });
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        let warnings = std::mem::take(&mut self.warnings);
+        let checked = TypecheckedModules {
+            type_infos: self.type_infos,
+            callable_inputs: self.callable_inputs,
+            stored_callable_contracts,
+            source_receivers: self.source_receivers,
+            namespace_bodies: self.namespace_bodies,
+            lowering_namespaces: self.lowering_namespaces,
+            namespace_package_roots: self.namespace_package_roots,
+            header_admitted: self.header_admitted,
+            warnings: Vec::new(),
+        };
+        if diagnostics.is_empty() {
+            return Ok(TypecheckedModules { warnings, ..checked });
         }
-        Err(CliDiagnosticFailure {
-            diagnostics: self.diagnostics,
+        let failure = CliDiagnosticFailure {
+            diagnostics,
             related_sources: modules
                 .iter()
                 .map(|module| {
@@ -847,7 +854,11 @@ impl CheckProducts {
                     (origin, CliDiagnosticSource::of_module(module))
                 })
                 .collect(),
-            warnings: self.warnings,
+            warnings,
+        };
+        Err(TypecheckFailure {
+            failure,
+            partial: Some(Box::new(checked)),
         })
     }
 }

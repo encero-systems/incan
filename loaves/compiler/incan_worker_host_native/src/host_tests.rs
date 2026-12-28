@@ -348,7 +348,7 @@ fn an_idle_worker_retires_and_withdraws_its_socket() -> Outcome {
     Ok(())
 }
 
-/// Editor checks that retain their checked modules keep the worker past its ordinary idle period, until the
+/// Editor checks, which ask for the editor document, keep the worker past its ordinary idle period, until the
 /// retained-work idle period after the last of them has also passed.
 #[test]
 fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
@@ -362,7 +362,7 @@ fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     let sysroot = host_absolute("/p/sysroot");
     let editor = check_text(GENERATION).replace(
         &format!("\"{sysroot}\"]"),
-        &format!("\"{sysroot}\",\"--retain-checked-modules\"]"),
+        &format!("\"{sysroot}\",\"--editor-document\"]"),
     );
     let mut initial = caller(&socket, &editor)?;
     check_is(&served(&mut host)?, WorkerCommand::Check)?;

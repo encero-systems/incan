@@ -27,14 +27,13 @@ from pub::incan_platform.store import (
     lookup,
     owned,
     read_frame,
-    revisions_with_prefix,
     stage_delete,
     stage_put,
 )
 from pub::incan_platform.store.segment_data import StagedValue, payload_hash_work
 from pub::incan_platform.store.staged_values import stage_value
-from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, matches_value_frame
-from pub::incan_platform.store.index import Location
+from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, matches_value_frame
+from pub::incan_platform.store.index import Entry, Location
 from pub::incan_platform.store.view_layers import visible_entries_for_prefixes, visible_prefix_entries
 from pub::internal_models import ProducerRank, decode_read_receipt_view, encode_read_receipt
 from pub::internal_models.records import (
@@ -53,7 +52,7 @@ from compiler_namespace_certificates import (
     CertificateHealing, certified_family, recorded_certificate, stage_namespace_certificate,
 )
 from compiler_evaluation_history import SupersededOutput, retained_evaluation, stage_superseded
-from compiler_slot_renewal import SlotRenewal
+from compiler_slot_renewal import SlotRenewal, prior_slot_ranges
 from compiler_graph_rows import (
     Evaluation,
     IncomingEdge,
@@ -68,7 +67,9 @@ from compiler_graph_rows import (
     read_pointer,
 )
 from pub::incan_platform.error_text import store_result
-from compiler_graph_readers import index_components, record_slot, required_value, reverse_prefix, slot_index_key
+from compiler_graph_readers import (
+    index_components, outgoing_prefix, record_slot, required_value, reverse_prefix, slot_index_key,
+)
 from pub::incan_platform.store.record_rows import StoreRow
 from std.primitives.crumb.values import Value
 pub from compiler_graph_readers import (
@@ -721,14 +722,15 @@ pub def owner_evaluations(
     profile: str,
     origin: str,
     identity_profile: str = "",
+    excluded: list[str] = [],
 ) -> Result[Dict[str, str], str]:
     """
     Each owner of `origin` with current outputs in `families`, and one digest of its outputs' keys and the value
     digests their evaluations record. Another output, or another value under an output's old key, changes the owner's
-    digest; evaluating the same value again does not. No value is read or validated.
+    digest; evaluating the same value again does not. Excluded owners are not read. Checked-body values are not opened.
     """
     mut parts: Dict[str, list[str]] = {}
-    slots = OutputSlots(origin=origin, identity_profile=identity_profile)
+    slots = OutputSlots(origin=origin, identity_profile=identity_profile, excluded=excluded)
     for family in families:
         for value_key in family_outputs(selected, family, profile, Some(slots))?:
             key = decode_record_key(value_key)?
@@ -902,14 +904,25 @@ pub def select_slot_record(
 
 pub def family_listing(
     selected: Snapshot, family: str, profile: str, identity_profile: str = "", origin: str = "",
+    excluded: list[str] = [],
 ) -> Result[list[str], str]:
-    """The ordered output index revisions for one family, optionally restricted to the program's origin."""
-    prefix = family_range(family, profile)?
-    if identity_profile == "":
-        return store_result(revisions_with_prefix(selected, prefix))
-    if "\t" in identity_profile or "\t" in origin:
-        return Err(f"invalid compiler output range for family {family} origin {origin}")
-    return store_result(revisions_with_prefix(selected, prefix + identity_profile + "\t" + origin + "\t"))
+    """The ordered output index revisions of the included owners, without opening their pointer frames."""
+    mut prefix = family_range(family, profile)?
+    if identity_profile != "":
+        if "\t" in identity_profile or "\t" in origin:
+            return Err(f"invalid compiler output range for family {family} origin {origin}")
+        prefix = prefix + identity_profile + "\t" + origin + "\t"
+    ignored = set(excluded)
+    mut revisions: list[str] = []
+    for entry in store_result(visible_prefix_entries(selected, prefix))?:
+        if let Some(location) = entry.location:
+            if location.tombstone:
+                continue
+            fields = entry.key.split("\t")
+            if len(fields) > OUTPUT_IDENTITY_FIELD and fields[OUTPUT_IDENTITY_FIELD] in ignored:
+                continue
+            revisions.append(binding_revision(entry.key, location))
+    return Ok(revisions)
 
 
 def family_range(family: str, profile: str) -> Result[str, str]:
@@ -1023,11 +1036,17 @@ pub def supersede_outputs(
     mut renewal = SlotRenewal.open(transaction.writes)
     mut removed_scope_edges: set[str] = set()
     mut superseded: list[SupersededOutput] = []
-    for slot in sorted([key for key in slots]):
+    ordered = sorted([key for key in slots])
+    ranges = prior_slot_ranges(selected, ordered)?
+    for slot in ordered:
         # An earlier Oven keyed a slot's outputs by their context as well; the slot's own entry replaces them.
-        for old in store_result(keys_with_prefix(selected, slot + "\t"))?:
-            stage_delete(transaction, old)
-        retiring = retire_edges(selected, transaction, slot, writing, removed_scope_edges, plan_reads, renewal)?
+        for old in ranges[slot + "\t"]:
+            stage_delete(transaction, old.key)
+        fields = slot.split("\t")
+        outgoing = outgoing_prefix(fields[1], "\t".join(fields[2:7]))
+        retiring = retire_edges(
+            selected, transaction, slot, writing, removed_scope_edges, plan_reads, renewal, ranges[outgoing],
+        )?
         if let Some(prior) = retiring:
             superseded.append(prior)
     # Independently addressed scope and Rust facts stay while the active graph has a reader.
@@ -1084,7 +1103,7 @@ def retire_edges(
     writing: Dict[str, int],
     mut removed_scope_edges: set[str],
     plan_reads: PlanReads,
-    mut renewal: SlotRenewal,
+    mut renewal: SlotRenewal, entries: list[Entry],
 ) -> Result[Option[SupersededOutput], str]:
     """
     Remove the incoming entries of an output slot's earlier evaluation that this transaction does not write again, and
@@ -1093,18 +1112,17 @@ def retire_edges(
     The earlier evaluation is the one the selected output index names for `slot`. Its reads are its receipt's
     witnesses, normalized exactly as `prepare_evaluation` normalized them, so its reverse entries are found without a
     forward copy of each read. An earlier Oven also kept that copy as outgoing edges under the slot; they are read
-    the same way and leave with the slot's renewal.
+    the same way and leave with the slot's renewal. `entries` carries the already selected live outgoing range.
     """
     fields = slot.split("\t")
     profile = fields[1]
-    outgoing = outgoing_prefix(profile, "\t".join(fields[2:7]))
     mut earlier: list[OutgoingEdge] = []
-    for entry in store_result(visible_prefix_entries(selected, outgoing))?:
+    for entry in entries:
         if let Some(location) = entry.location:
-            if location.tombstone:
-                continue
-            note_graph_demand("retired-outgoing-edge", selected, entry.key)
-            earlier.append(read_outgoing(required_value(selected, entry.key)?)?)
+            value = match plan_reads.value(selected, entry.key, "retired-outgoing-edge", Some(location))?:
+                Some(found) => found
+                None => return Err("selected compiler evaluation is incomplete")
+            earlier.append(read_outgoing(value)?)
             stage_delete(transaction, entry.key)
     mut prior_pointer: Option[bytes] = None
     if profile == LOWERING_PROFILE:
@@ -1162,14 +1180,6 @@ def forward_reads(reader: str, profile: str, edges: list[EdgeFact]) -> list[Outg
             OutgoingEdge(reader=reader, profile=profile, kind=fact.kind, request=fact.request, evidence=fact.evidence),
         )
     return forward
-
-
-def outgoing_prefix(profile: str, slot: str) -> str:
-    """
-    Where an evaluation's outgoing edges are listed: under its profile and slot, not its evaluated context, so the next
-    evaluation of the slot writes its edges over the earlier one's instead of beside them.
-    """
-    return f"incan.engine.edge-out/3\t{profile}\t{slot}\t"
 
 
 def incoming_keys(edges: list[OutgoingEdge]) -> Result[list[str], str]:

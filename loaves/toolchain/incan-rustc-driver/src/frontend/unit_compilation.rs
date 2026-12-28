@@ -474,7 +474,10 @@ impl<'a> UnitIntake<'a> {
             dependencies.collect_codegraph,
             collected,
             test_layout,
-        )?;
+            None,
+        )
+        .result?
+        .ok_or("a build stopped before executable preparation")?;
         dependencies.graph_body_records.report_contextual_ranked_owner();
         Ok(CheckedUnit {
             timing,

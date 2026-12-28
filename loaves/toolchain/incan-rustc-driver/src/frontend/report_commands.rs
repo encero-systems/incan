@@ -1,31 +1,72 @@
 // Report commands for checked graph products, settled dependency closures, and source interfaces.
 // Included by `frontend.rs`.
 
-/// Publish the ordinary program checker's products without planning or compiling the executable again.
-pub(crate) fn publish_checked_program(
-    unit: UnitDescription,
+/// Check a unit through the build's checking, publishing the checked output a build's checking publishes when the
+/// dependencies ask for it, and stop before lowering. Returns the check's presentation and the bodies it restored or
+/// checked. A library check publishes its checking output when checking ends.
+///
+/// With `entry`, a module of the unit, the check reports and fails only on diagnostics in the modules that entry
+/// reaches, and refuses an entry its library lists no program entry for, as the build of that program does. Every
+/// module is still checked. With `document`, the report carries the editor document of the unit's root module.
+pub(crate) fn check_through_build(
+    mut unit: UnitDescription,
     dependencies: Dependencies,
     resident: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if unit.kind != UnitKind::Program || dependencies.library {
-        return Err("checked graph output requires a program unit".into());
-    }
+    entry: Option<PathBuf>,
+    document: bool,
+    document_module: Option<PathBuf>,
+) -> Result<(incan_driver::check::CheckOutput, incan_driver::check::CheckedBodies), Box<dyn std::error::Error>> {
+    use incan_driver::check::{CheckOutput, DiagnosticReport};
+
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::check_pipeline").entered();
+    if dependencies.library {
+        unit.kind = UnitKind::Library;
+    }
     let rust = dependencies.rust_facts();
-    let mut program = check_compilation_source(
+    let checked = check_compilation_source(
         unit,
         rust,
         resident,
         RefusalReceipt(None),
         dependencies.graph_body_records(),
-        dependencies.graph_body_output,
+        dependencies.graph_body_output.clone(),
         false,
         None,
         None,
-    )?;
-    checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
-    dependencies.graph_body_records.settle_namespace_retention();
-    Ok(())
+        Some(check_observation::CheckObservation::new(
+            entry,
+            document,
+            document_module,
+        )),
+    );
+    let mut observation = checked.observation.unwrap_or_default();
+    let bodies = std::mem::take(&mut observation.bodies);
+    let report = match checked.result {
+        Ok(None) => {
+            if observation.missing_entry {
+                let mut refused = CheckOutput::refused(MissingProgramEntry.to_string(), 1, Vec::new());
+                refused.reproducible = true;
+                return Ok((refused, bodies));
+            }
+            let mut warnings = std::mem::take(&mut observation.warnings);
+            observation.retain_reported(&mut warnings);
+            DiagnosticReport::passed(&warnings, bodies)
+        }
+        Ok(Some(_)) => return Err("a check prepared an executable program".into()),
+        Err(CheckFailure::Diagnostics(mut failure)) => {
+            observation.retain_reported(&mut failure.diagnostics);
+            observation.retain_reported(&mut failure.warnings);
+            if failure.diagnostics.is_empty() {
+                DiagnosticReport::passed(&failure.warnings, bodies)
+            } else {
+                DiagnosticReport::refused(*failure, bodies)
+            }
+        }
+        Err(CheckFailure::Refused(message)) => return Ok((CheckOutput::refused(message, 1, Vec::new()), bodies)),
+    };
+    let report = report.with_editor_document(observation.editor_document.take());
+    let output = report.presentation(Vec::new())?;
+    Ok((output, report.into_bodies()))
 }
 
 /// Print the unit's settled dependency closure. Checking and planning run exactly as for compilation, so the report
@@ -55,7 +96,10 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         dependencies.collect_codegraph,
         None,
         None,
-    )?;
+        None,
+    )
+    .result?
+    .ok_or("a build stopped before executable preparation")?;
     let linked_static_exports = prepare_native_executable_surface(&program)?
         .map_or_else(Arc::default, |surface| Arc::new(surface.fragments.linked_statics));
     let plan = lower_compilation_plan(

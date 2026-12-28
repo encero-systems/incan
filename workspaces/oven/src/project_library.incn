@@ -133,6 +133,70 @@ pub def program_executable_name(unit: UnitDescription) -> Result[Option[str], st
     return Ok(Some(sorted(names)[0]))
 
 
+pub def reports_entry(unit: UnitDescription, source: str) -> Result[bool, str]:
+    """
+    Whether a check of `source` through its project's shared library reports what that source's own run reports: a
+    test module, the project's `main.incn`, or a program a script declaration names. Any other module of the library,
+    as an editor opens it, is checked as the library is.
+    """
+    path = Path(source)
+    if is_test_module(path.name()) or path.name() == "main.incn":
+        return Ok(true)
+    root = Path(unit.project_root)
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(false)
+    resolved = match path.resolve():
+        Ok(found) => found
+        Err(_) => return Ok(false)
+    project = intake_result(read_project(root, unit.manifests))?
+    for script in project.intent.scripts.values():
+        if declared_program(root, script) == Some(resolved.0):
+            return Ok(true)
+    return Ok(false)
+
+
+pub def checked_in_library(unit: UnitDescription, captured: Option[list[str]] = None) -> Result[UnitDescription, str]:
+    """
+    A program unit for a module that no script of its project names, in a project whose scripts share a library: a
+    check of that module, as an editor opens it, describes it as linking that library, which holds it. Every other
+    unit as it was.
+    """
+    if unit.kind != "program" or unit.project_library is not None:
+        return Ok(unit)
+    root = Path(unit.project_root)
+    if not root.joinpath("loaf.toml").is_file():
+        return Ok(unit)
+    mut programs: set[str] = set()
+    for script in intake_result(read_project(root, unit.manifests))?.intent.scripts.values():
+        if let Some(program) = declared_program(root, script):
+            programs.add(program)
+    if len(programs) < 2:
+        return Ok(unit)
+    return with_project_library(unit, captured)
+
+
+pub def checked_entry_options(
+    unit: UnitDescription, entry: str, editor_document: bool,
+) -> Result[tuple[list[str], list[str]], str]:
+    """
+    For a check of `entry` through its project's shared library, the options naming the module the check answers for,
+    and the products they add to the check's identity. A program's, a test's or a script's check reports what that
+    entry reaches (`--entry-module`); an editor view's document is the one of the module it opened
+    (`--document-module`), never the library's generated root.
+    """
+    if unit.kind != "library" or Path(entry).name() == "lib.incn":
+        return Ok(([], []))
+    mut options: list[str] = []
+    mut products: list[str] = []
+    if editor_document:
+        options.extend(["--document-module", entry])
+        products.append(f"document-module:{entry}")
+    if reports_entry(unit, entry)?:
+        options.extend(["--entry-module", entry])
+        products.append(f"entry-module:{entry}")
+    return Ok((options, products))
+
+
 def declared_program(root: Path, script: str) -> Option[str]:
     """The resolved executable source a script declaration of the project at `root` names, if it names one."""
     path = root.joinpath(script)

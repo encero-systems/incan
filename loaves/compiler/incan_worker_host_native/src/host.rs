@@ -493,10 +493,7 @@ impl WorkerHost {
                     return None;
                 }
                 self.active_editor = request.command == WorkerCommand::Check
-                    && request
-                        .arguments
-                        .iter()
-                        .any(|argument| argument == "--retain-checked-modules");
+                    && request.arguments.iter().any(|argument| argument == "--editor-document");
                 self.active_record_build = request.command == WorkerCommand::Unit
                     && request
                         .arguments

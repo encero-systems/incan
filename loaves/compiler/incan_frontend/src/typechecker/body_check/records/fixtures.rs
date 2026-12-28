@@ -427,13 +427,23 @@ fn projected_local_checker(
 pub(crate) fn selected_declaration_survives_local_projection(source: &str, name: &str) -> Result<(), NodeBindingError> {
     let declaration = fixture_record(source, name, true)?;
     let expected = declaration.clone();
-    let (checker, owner) = projected_local_checker(source, name, declaration, Vec::new())?;
-    if checker.available_declaration_record(owner) == Some(&expected) {
-        return Ok(());
+    let (mut checker, owner) = projected_local_checker(source, name, declaration, Vec::new())?;
+    if checker.available_declaration_record(owner) != Some(&expected) {
+        return Err(NodeBindingError::InvalidField(
+            "selected declaration record was not retained for publication".into(),
+        ));
     }
-    Err(NodeBindingError::InvalidField(
-        "selected declaration record was not retained for publication".into(),
-    ))
+    let local = checker
+        .available_local_record(owner)
+        .cloned()
+        .ok_or(NodeBindingError::MissingOwner)?;
+    checker.retain_local_record(owner, local);
+    if checker.restored_body_record(owner) {
+        return Err(NodeBindingError::InvalidField(
+            "a retained scalar header hid the freshly produced local body".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Install one authenticated sibling signature without requiring its source declaration in the projected program.

@@ -441,7 +441,7 @@ fn admit_read(read: &CompiledBodyDependencyRead, previous: &mut String) -> Resul
     Ok(())
 }
 
-/// Encode one authenticated producer triple as a Crumb row with opaque checker and Body IR fields.
+/// Encode authenticated declaration and checking fields, with an empty executable field for analysis-only output.
 fn encode_compiled_body_value(value: Cow<'_, CompiledBodyValue>) -> Result<Vec<u8>, CodecFault> {
     validate_compiled_body_value(&value)?;
     let mut raw = value.declaration.len()
@@ -988,7 +988,8 @@ fn fallback_description(reading: bool) -> Description {
 }
 
 /// Require one declaration and a matching local/final pair under the compiler-owned stable identity, and return the
-/// three decoded records.
+/// three decoded records. An empty executable field admits checking-only output; executable namespace rows remain
+/// strict.
 fn validate_compiled_body_value(value: &CompiledBodyValue) -> Result<[CheckedRecord; 3], CodecFault> {
     // Each checker record is decoded once, here; a decoded row keeps what its readers need as its admitted records.
     let declaration = decode_owned_record(&value.declaration, CHECKER_PROFILE, &value.identity)?;
@@ -999,7 +1000,6 @@ fn validate_compiled_body_value(value: &CompiledBodyValue) -> Result<[CheckedRec
         || settled.family != CheckedFamily::Final
         || local.root != settled.root
         || local.owner != declaration.owner
-        || value.body_ir.is_empty()
     {
         return Err(Malformed);
     }

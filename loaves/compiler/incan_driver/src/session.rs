@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use incan_lang::lang::standard_packages::{StandardPackageNamespacePolicy, standard_package_namespace_policy};
 use incan_lang::lang::stdlib;
 
-use crate::diagnostics::CliDiagnosticFailure;
+use crate::diagnostics::{CliDiagnostic, CliDiagnosticFailure};
 use crate::error::{CliError, CliResult};
 use crate::modules::SourceModuleImports;
 pub use crate::typecheck::receiver_inheritance::ReceiverSelection;
@@ -60,9 +60,17 @@ pub struct CompilationAnalysis {
     /// at most one header: collection keeps one module per physical file, a module is admitted by a record or by a
     /// header but never both, and admission refuses a header whose source is not the module's.
     lowering_namespace_positions: BTreeMap<String, usize>,
+    /// The pass's non-fatal parser and typechecker diagnostics, already shown as they were produced; a report that
+    /// exposes them takes them.
+    warnings: Vec<CliDiagnostic>,
 }
 
 impl CompilationAnalysis {
+    /// Take the pass's warnings for a machine-readable report, leaving none behind.
+    pub fn take_warnings(&mut self) -> Vec<CliDiagnostic> {
+        std::mem::take(&mut self.warnings)
+    }
+
     /// The complete declaring compilation's settled callable storage guarantees.
     pub fn stored_callable_contracts(&self) -> &incan_frontend::typechecker::StoredCallableContracts {
         &self.stored_callable_contracts
@@ -277,6 +285,8 @@ pub struct CompilationSession {
     checked_metadata: bool,
     /// Whether this check requested its entry module's authored token stream.
     retain_document_tokens: bool,
+    /// The module whose authored token stream is retained instead of the entry module's, as an editor opened it.
+    document_module: Option<PathBuf>,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
     pub(crate) vocab_runtime: Arc<Mutex<vocab_desugar_pass::NativeDesugarerRuntime>>,
     /// Node-local expansion failures retained while the rest of each module undergoes ordinary checking.
@@ -388,6 +398,7 @@ impl CompilationSession {
         Ok(Self {
             checked_metadata: false,
             retain_document_tokens: false,
+            document_module: None,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
             source_root: unit.source_root.clone(),
@@ -619,17 +630,45 @@ impl CompilationSession {
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
     ) -> Result<CompilationAnalysis, CliDiagnosticFailure> {
+        self.analyze_unit_keeping_checks(modules, package, imports, collect_semantic_snapshots, visit)
+            .map_err(|failed| failed.failure)
+    }
+
+    /// Analyze as [`Self::analyze_unit_with_imports`] does. A pass that ends with diagnostics also returns the
+    /// products of every module it checked, so a caller can keep those that neither failed nor read a failed module.
+    pub fn analyze_unit_keeping_checks(
+        &self,
+        modules: &[ParsedModule],
+        package: Option<&str>,
+        imports: Arc<SourceModuleImports>,
+        collect_semantic_snapshots: bool,
+        visit: &mut dyn FnMut(
+            &ParsedModule,
+            &TypeChecker,
+            Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
+        ),
+    ) -> Result<CompilationAnalysis, crate::typecheck::TypecheckFailure> {
         let output = if self.checked_metadata {
             crate::typecheck::TypecheckOutput::SourceMetadata
         } else {
-            crate::typecheck::TypecheckOutput::Full
+            // A session that retains its document module's tokens checks that module with its own checker.
+            let observed = self
+                .retain_document_tokens
+                .then(|| {
+                    modules
+                        .iter()
+                        .position(|module| module.file_path == self.documented_module())
+                })
+                .flatten();
+            crate::typecheck::TypecheckOutput::Full { observed }
         };
-        let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
+        let checked = self.typecheck_unit_keeping_checks(modules, package, &imports, visit, output)?;
         Ok(self.analysis_from_checked(modules, imports, collect_semantic_snapshots, checked))
     }
 
-    /// Assemble the products of the shared checker for consumers of settled source frames.
-    pub(crate) fn analysis_from_checked(
+    /// Assemble the products of the shared checker for consumers of settled source frames: of a whole pass, or of
+    /// the modules a failed pass kept, with their own import graph.
+    pub fn analysis_from_checked(
         &self,
         modules: &[ParsedModule],
         imports: Arc<SourceModuleImports>,
@@ -685,6 +724,7 @@ impl CompilationSession {
             lowering_namespaces,
             lowering_namespace_positions,
             namespace_package_roots,
+            warnings: checked.warnings,
         }
     }
 
@@ -753,6 +793,34 @@ impl CompilationSession {
         )
     }
 
+    /// Validate source-only checks after analysis. Only callable-input diagnostics may construct temporary Body IR;
+    /// no executable output is prepared or published at this boundary.
+    pub fn check_analysis_inputs(
+        &self,
+        modules: &[ParsedModule],
+        analysis: &mut CompilationAnalysis,
+    ) -> Result<(), CliDiagnosticFailure> {
+        let selection = analysis.receiver_selection(modules, &self.unit.package)?;
+        let admitted = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+            self.loaves(),
+            &BTreeSet::new(),
+            selection.parents(),
+            &BTreeSet::new(),
+            &Default::default(),
+        )
+        .map_err(|error| selection.unavailable(modules, error.to_string()))?;
+        analysis.validate_receiver_inheritance(
+            &selection,
+            modules,
+            &admitted.modules,
+            (self.unit.kind == crate::unit::UnitKind::Library).then_some(self.unit.package.as_str()),
+        )?;
+        if !analysis.callable_inputs.is_empty() {
+            crate::body_ir::check_callable_inputs(modules, analysis, self)?;
+        }
+        Ok(())
+    }
+
     /// Check the unit once and combine retained expansion errors with ordinary diagnostics and warnings.
     /// Both check reports and native compilation use this boundary, so delaying a node-local expansion failure never
     /// makes it disappear from one command or prevents independent statements from being checked.
@@ -766,8 +834,25 @@ impl CompilationSession {
             &TypeChecker,
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
-        output: crate::typecheck::TypecheckOutput<'_>,
+        output: crate::typecheck::TypecheckOutput,
     ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
+        self.typecheck_unit_keeping_checks(modules, package, imports, visit, output)
+            .map_err(|failed| failed.failure)
+    }
+
+    /// Check the unit as [`Self::typecheck_unit`] does, returning the pass's products beside its diagnostics.
+    fn typecheck_unit_keeping_checks(
+        &self,
+        modules: &[ParsedModule],
+        package: Option<&str>,
+        imports: &SourceModuleImports,
+        visit: &mut dyn FnMut(
+            &ParsedModule,
+            &TypeChecker,
+            Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
+        ),
+        output: crate::typecheck::TypecheckOutput,
+    ) -> Result<TypecheckedModules, crate::typecheck::TypecheckFailure> {
         let checked = typecheck_modules(
             modules,
             imports,
@@ -784,13 +869,16 @@ impl CompilationSession {
         let mut expansion_errors = self.expansion_failures(modules);
         match checked {
             Ok(checked) if expansion_errors.diagnostics.is_empty() => Ok(checked),
-            Ok(checked) => {
-                expansion_errors.warnings = checked.warnings;
-                Err(expansion_errors)
+            Ok(mut checked) => {
+                expansion_errors.warnings = std::mem::take(&mut checked.warnings);
+                Err(crate::typecheck::TypecheckFailure {
+                    failure: expansion_errors,
+                    partial: Some(Box::new(checked)),
+                })
             }
-            Err(mut failure) => {
-                failure.diagnostics.append(&mut expansion_errors.diagnostics);
-                Err(failure)
+            Err(mut failed) => {
+                failed.failure.diagnostics.append(&mut expansion_errors.diagnostics);
+                Err(failed)
             }
         }
     }
@@ -842,13 +930,25 @@ impl CompilationSession {
     }
 
     /// Retain the current parse's tokens for the document projected from the checked entry module.
-    pub(crate) fn retain_document_tokens(&mut self, requested: bool) {
+    pub fn retain_document_tokens(&mut self, requested: bool) {
         self.retain_document_tokens = requested;
+    }
+
+    /// Retain the tokens of `module` for its document instead of the entry module's: an editor opened that module of a
+    /// unit checked whole.
+    pub fn retain_document_tokens_of(&mut self, module: PathBuf) {
+        self.retain_document_tokens = true;
+        self.document_module = Some(module);
+    }
+
+    /// The module whose document is projected: the named document module, else the entry module.
+    fn documented_module(&self) -> &Path {
+        self.document_module.as_deref().unwrap_or(&self.unit.source)
     }
 
     /// The one module whose lexer allocation the document projection will borrow.
     pub(crate) fn document_tokens_requested(&self, file: &Path) -> bool {
-        self.retain_document_tokens && file == self.unit.source
+        self.retain_document_tokens && file == self.documented_module()
     }
 
     /// Lex and parse one source file using the project-aware vocabulary surfaces, without running desugarers or

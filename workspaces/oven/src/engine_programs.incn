@@ -14,6 +14,10 @@ from bakery_records import Fact
 from bakery_selection_roots import displaced_standalone_selectors
 from check_pages import check_page_directory, keep_check_pages
 from compiler_body_publication import LoweringDemandWork, PreparedSourceInputs, source_origin
+from compiler_check_publication import checked_sources
+from unit_compiler import check_records
+from compiler_refusals import replayed_check
+from project_library import checked_entry_options, checked_in_library
 from compiler_body_values import reached_body_owners
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_signature_documentation import SignatureDocSelection
@@ -28,6 +32,7 @@ from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
 from installed_read_report import ask_installed_read_report, installed_read_report
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
+pub from engine_checking_records import GraphReconciliation, CheckProjections
 pub from engine_native_results import restore_program
 from engine_native_results import executable_payload, program_views, stored_program
 from loaf.runtime_source_positions import library_position_sources
@@ -42,7 +47,8 @@ from home import StandardPackage, configured_stdlib
 from link_reuse import admit_previous_link
 from pub::incan_platform.ipc import process_owner
 from incan_units import (
-    Made, check_prepared, executable_view, obtain_executable, place_executable, prepare_project_library, program_binary,
+    Made, check_prepared, check_report_options, executable_view, obtain_executable, place_executable,
+    prepare_project_library, program_binary,
 )
 from engine_library_records import LinkedLibrary, library_archive, recorded_library
 from project_library import RootUnit, checked_purpose, planned_program, root_library, without_project_library
@@ -60,7 +66,7 @@ from engine_unit_options import decode_unit_options
 from engine_unit_route import whole_unit_reason
 from clove_units import serve_c_compiler
 from unit_compiler import (
-    CheckerRecordCounts,
+    CheckerRecordCounts, checker_record_report_path,
     CompletedPlanEvents,
     PlanRecordCounts,
     graph_body_output_path,
@@ -112,26 +118,6 @@ pub model CheckOutcome:
     pub projections: Option[CheckProjections] = None
 
 
-pub model GraphReconciliation:
-    """
-    How graph writes a request staged meet the evaluations they leave stale. Writes staged against the shared graph
-    keep the snapshot they were staged from and the direct readers of their changed records; the ordered publication
-    retires those readers against the graph it commits to, after any move. A request-owned view retires them first.
-    """
-
-    pub base: Option[Snapshot] = None
-    pub readers: list[InputReaders] = []
-    pub retired: int = 0
-
-
-pub model CheckProjections:
-    """The source projections a successful check staged, the records they change and how publication reconciles them."""
-
-    pub transaction: Transaction
-    pub changed: list[RecordKey] = []
-    pub reconciliation: GraphReconciliation = GraphReconciliation()
-
-
 model ProgramHome:
     """The request-owned compiler and standard packages used to describe and build one program."""
 
@@ -178,11 +164,13 @@ pub def check_program(
     source_readings: Option[Rc[Dict[str, SourceReading]]] = None,
 ) -> Result[CheckOutcome, str]:
     """
-    Describe and check one captured build reach without requesting code generation or a native selection. The check
-    restores each unchanged checked body from the request view's records, from pages the view keeps between requests.
-    As a build does, its source ledger, projections and compiler use the bytes its capture read instead of reading them
-    again: the compiler checks them from the directory the capture staged them in.
+    Check a captured reach through kept checking pages, restoring unchanged owners without executable preparation.
+
+    1. Prepare the captured unit, preserving the whole-unit boundary where per-owner records are unavailable.
+    2. Replay an unchanged report or check through the view's kept checking pages.
+    3. Publish checking pairs and projections together, retiring the edit's reached readers.
     """
+    # 1. Prepare the captured unit in its requested view.
     epoch = request_epoch(store, revision, captured, "check")?
     if len(epoch.roots) != 1:
         return Err("unit records require exactly one program root")
@@ -194,11 +182,14 @@ pub def check_program(
         root, epoch.selection.profile, unit_options, toolchain, home.standard, checked_purpose(root),
     )?
     asked.source_readings = source_readings
+    verify_scheduled_origin(asked, scheduled_origin)?
+    asked = checked_in_library(asked, epoch.project_sources(asked.source_root))?
+    if asked.project_library is not None:
+        asked = root_library(asked, RootUnit.ProgramLibrary, epoch.project_sources(asked.source_root))?
     # The compiler checks the bytes the capture read, staged as a build stages them, never the authored files (#4578).
     # The staged directory lives until this check returns.
     staged = CompilerSourceCapture.stage_check(toolchain, source_readings)?
     toolchain.captured_source_directory = staged.path
-    verify_scheduled_origin(asked, scheduled_origin)?
     mut ready = prepared_for(view, asked, toolchain)?
     if ready.trust_stop != "":
         if not is_editor_view(view) or format != "json":
@@ -208,13 +199,12 @@ pub def check_program(
             code=MISSING_TRUST_CODE, preparation_stop=true,
         )
         return Ok(CheckOutcome(code=1, console=console, preparation_stop=Some(stopped)))
-    # A unit without per-declaration records is checked whole, keyed by its full inputs as every check is.
     whole = whole_unit_reason(ready, toolchain, unit_options)?
     if whole != "":
         trace(f"unit {ready.package} {ready.kind}: whole-unit check ({whole})")
         whole_check = check_prepared(ready, toolchain, format, None, is_editor_view(view))?
         return Ok(CheckOutcome(code=whole_check.code, console=console))
-    # The request's graph also names Rust imports from ambient toolchain libraries.
+    # 2. The request's graph also names Rust imports from ambient toolchain libraries.
     keyed, graph = unit_key_and_reach(ready, toolchain)?
     ready = select_graph_rust_facts(ready, graph)?
     prior = store_result(admission.open(body_graph_view(view, ready)?))?
@@ -223,21 +213,26 @@ pub def check_program(
     mut key = keyed.clone()
     if ready.graph_rust_cache != "":
         key.descriptor = descriptor_digest(ready)?
+    options, products = check_report_options(ready, toolchain, format, is_editor_view(view))
+    named, named_products = checked_entry_options(ready, root.0, "--editor-document" in options)?
+    if let Some(code) = replayed_check(ready, toolchain, format, store, key, products + named_products)?:
+        return Ok(CheckOutcome(code=code, console=console))
     # Only the owners this request's edit reaches change between keystrokes; the view's pages are kept for the rest.
     # One walk of the changed records' readers selects those owners and the evaluations publication retires.
-    reading = body_reading(admission, view, ready, epoch.inputs, record_writer, pinned=Some(prior))?
+    mut reading = body_reading(
+        admission, view, ready, epoch.inputs, record_writer, retain_projections=true, pinned=Some(prior),
+    )?
     invalidating = begin_work()
     reached = select_edit_readers(reading.graph, reading.projected.keys, [CHECKER_PROFILE, LOWERING_PROFILE], false)?
     invalid = reached_body_owners(reached.direct, CHECKER_PROFILE).checking
     record_work(Operation.EngineSelect, "invalid-owners", invalidating)
     directory = check_page_directory(store, view, ready)
     pages = keep_check_pages(reading.graph, source_origin(ready), invalid, ready, directory)?
-    checked = check_prepared(ready, toolchain, format, Some(pages.directory), is_editor_view(view), keyed=Some(key))?
-    # A successful check keeps the projections it prepared, as a build does, so the next check projects nothing again.
-    # An editor's view stays on the saved source its save or build published: each keystroke is checked against it.
-    mut projections: Option[CheckProjections] = None
-    if checked.code == 0 and not is_editor_view(view):
-        projections = check_projections(reading.graph, reading.projected, reached.direct)?
+    checked = check_records(ready, toolchain, key, pages.directory, format, options + named, products + named_products)?
+    # 3. Publish pairs and projections together, using the edit walk above to retire stale readers.
+    mut projected = reading.projected
+    checked_sources(projected, ready, checked.output, reading.graph, record_writer)?
+    projections = check_projections(reading.graph, projected, reached.direct)?
     return Ok(
         CheckOutcome(
             code=checked.code,
@@ -255,8 +250,8 @@ def check_projections(
     graph: Snapshot, projected: PreparedSourceInputs, readers: list[InputReaders],
 ) -> Result[Option[CheckProjections], str]:
     """
-    The projections a check staged, ready for publication, or nothing when every selected projection was current. A
-    check writes no evaluation of its own, so every evaluation that read a changed record is stale.
+    The checking records and projections a check staged, ready for publication, or nothing when all were current.
+    Evaluations the transaction replaces are kept; the edit's other readers retire in the same publication.
     """
     if len(projected.transaction.writes) == 0 and len(projected.transaction.payloads) == 0:
         return Ok(None)
@@ -264,6 +259,8 @@ def check_projections(
     mut transaction = projected.transaction.clone()
     kept: set[str] = set()
     reconciliation = reconcile_staged_graph(graph, transaction, readers, kept)?
+    # Normalize renewed slots and the editor's withdrawals through the same authority as a build.
+    supersede_outputs(graph, transaction)?
     changed = projected.keys.clone()
     return Ok(Some(CheckProjections(transaction=transaction, changed=changed, reconciliation=reconciliation)))
 
@@ -553,6 +550,16 @@ def obtain_record_program(
     # A bake that met a stale retained record compiled nothing; the request runs again with every record validated.
     if let Some(stale) = selected.retained_check.stale():
         return Ok(ProgramOutcome(code=0, console=request.console, epoch_reads=request.epoch_reads, stale=Some(stale)))
+    if produced.code != 0 and body_output.is_dir() and checker_record_report_path(body_output).is_file():
+        # A build that failed after its checking ended, in lowering, keeps what it checked, as its check would.
+        drop(previous_payload)
+        drop(held_view)
+        produced.checked_output = Some(body_output)
+        return settle_record_program(
+            request, epoch, graph, projected, captured_sources, selection.reached, selection.reading.unmarked,
+            selected, produced, key, binary, body_output, records, plan_report, PlanRecordCounts(), None,
+            provider_shapes, documents,
+        )
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:
         return Ok(
@@ -661,10 +668,12 @@ def settle_record_program(
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
         validations = 1
-    indexed = index_settled_unit(request, produced, key, binary, request_transaction, native, shared_graph)?
+    indexed = match produced.code == 0:
+        true => index_settled_unit(request, produced, key, binary, request_transaction, native, shared_graph)?
+        false => checked_records_unit(request_transaction, shared_graph)
     return Ok(
         ProgramOutcome(
-            code=0,
+            code=produced.code,
             unit=indexed.unit,
             library=request.unit.kind == "library",
             retained=indexed.retained,
@@ -741,6 +750,12 @@ def index_settled_unit(
         request, produced, key, program, fact, binary, request_transaction, native, shared_graph,
     )?
     return Ok(IndexedUnit(unit=Some(program), transaction=indexed, view_transaction=view_records, sealed=sealed))
+
+
+def checked_records_unit(request_transaction: Transaction, shared_graph: bool) -> IndexedUnit:
+    """A check's records, placed in the views that own them as a build's are; a check indexes no native unit."""
+    shared, view_records = graph_transactions(request_transaction, None, shared_graph)
+    return IndexedUnit(transaction=shared, view_transaction=view_records)
 
 
 def verify_captured_program(request: Borrowed[RecordProgramRequest], epoch: Borrowed[BuildEpoch]) -> Result[None, str]:
