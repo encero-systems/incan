@@ -1,0 +1,10 @@
+"""The nested adoption provenance carried by typed sparse index records."""
+
+pub model DerivedFrom:
+    """The crate revision a Clove is derived from, and the subtree it takes."""
+
+    pub loaf: str
+    pub version: str
+    pub revision: int
+    pub cksum: str
+    pub subtree: str

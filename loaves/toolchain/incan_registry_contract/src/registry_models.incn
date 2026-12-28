@@ -1,0 +1,175 @@
+"""Registry root and sparse index facts, reconciled with the publisher's real records."""
+
+from record_codec import RecordCodec
+from record_writer import RecordWriter
+from event_adopt import DerivedFrom
+
+
+@derive(Eq)
+pub enum FactStatus(str):
+    """A harvested binding becomes attested only after independent equivalence evidence."""
+
+    Harvested = "harvested"
+    Attested = "attested"
+
+
+pub model RegistryRoot:
+    """The bare registry id and algorithm-prefixed base64 SubjectPublicKeyInfo key from the publisher."""
+
+    pub registry: str
+    pub root: str
+
+    pub def comic(self) -> Result[bytes, str]:
+        """Print this root using its compiler-derived identity and description."""
+        return RecordCodec.comic[RegistryRoot]([self])
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[RegistryRoot, str]:
+        """Require exactly one declared registry root."""
+        values = RecordCodec.read[RegistryRoot](data)?
+        if len(values) != 1:
+            return Err("expected exactly one registry root")
+        return Ok(values[0])
+
+
+pub model RustIndexFacet:
+    """The Rust manifest facts needed to resolve domains and build-fact demands before an archive fetch."""
+
+    pub name: str
+    pub kind: str
+    pub edition: str
+    pub build_script: Option[bool]
+
+
+pub model IndexDependency:
+    """One manifest declaration; repeated extern keys under different target predicates remain separate."""
+
+    pub name: str
+    pub loaf: str
+    pub req: str
+    pub features: list[str]
+    pub default_features: bool
+    pub optional: bool
+    pub target: Option[str]
+
+
+pub model AdoptedProvenance:
+    """The immutable upstream archive coordinates, with its original package spelling and positive revision."""
+
+    pub registry: str
+    pub package: str
+    pub version: str
+    pub checksum: str
+    pub revision: int
+
+
+pub model CloveProvenance:
+    """A Clove version's adoption: its revision and the crate revision and subtree it is derived from."""
+
+    pub revision: int
+    pub derived_from: DerivedFrom
+
+
+pub model ToolchainRequirements:
+    """The compiler and Oven version ranges required by this publication."""
+
+    pub compiler: str
+    pub oven: str
+
+
+pub model FactSummary:
+    """The publisher's flat binding facts; absent owner lists mean no executable owners."""
+
+    pub toolchain: str
+    pub target: str
+    pub profile: str
+    pub features: list[str]
+    pub owners: list[str]
+    pub status: FactStatus
+
+
+pub model IndexVersion:
+    """One published version; legacy absence of toolchain requirements and build-script facts stays explicit."""
+
+    pub name: str
+    pub version: str
+    pub cksum: str
+    pub facets: list[str]
+    pub rust_facet: Option[RustIndexFacet]
+    pub deps: list[IndexDependency]
+    pub features: Dict[str, list[str]]
+    pub adopted: Option[AdoptedProvenance]
+    # A Clove line's adoption; at most one of `adopted` and `clove` is present, and neither for an authored version.
+    pub clove: Option[CloveProvenance]
+    pub requires: Option[ToolchainRequirements]
+    pub yanked: bool
+    pub publisher: str
+    pub manifest: str
+    pub assets: int
+    pub facts: list[FactSummary]
+    pub advisories: int
+
+    pub def revision(self) -> int:
+        """Published Loaves have no adopted revision; zero is their lookup key, never an adopted revision."""
+        match self.adopted:
+            Some(origin) => return origin.revision
+            None => pass
+        match self.clove:
+            Some(origin) => return origin.revision
+            None => return 0
+
+
+pub model PackageIndex:
+    """One decoded immutable package document indexed once for all version and native-domain selections."""
+
+    pub name: str
+    pub records: Dict[tuple[str, int], IndexVersion]
+
+    pub def select(self, version: str, revision: int) -> Result[IndexVersion, str]:
+        """Return the one declared tuple; a missing revision is never replaced with the latest."""
+        match self.records.get((version, revision)):
+            Some(record) => return Ok(record)
+            None => return Err(f"{self.name} {version}: no sparse index record at revision {revision}")
+
+    @staticmethod
+    pub def from_records(records: list[IndexVersion], expected: Option[str] = None) -> Result[PackageIndex, str]:
+        """Index immutable coordinates once; reject mixed names, negative counts and duplicate versions/revisions."""
+        mut name = expected.unwrap_or("")
+        mut found: Dict[tuple[str, int], IndexVersion] = {}
+        for record in records:
+            if name == "":
+                name = record.name
+            if record.name == "" or record.name != name:
+                return Err("sparse index records must name the selected package")
+            if record.assets < 0 or record.advisories < 0:
+                return Err("negative registry count")
+            if let Some(origin) = record.adopted:
+                if origin.revision < 1:
+                    return Err("an adopted registry revision must be positive")
+            if record.adopted.is_some() and record.clove.is_some():
+                return Err("a sparse index record is adopted from crates.io or a Clove, not both")
+            if let Some(origin) = record.clove:
+                if origin.revision < 1:
+                    return Err("a Clove revision must be positive")
+            key = (record.version, record.revision())
+            if key in found:
+                return Err("duplicate sparse index version and revision")
+            found[key] = record
+        return Ok(PackageIndex(name=name, records=found))
+
+    @staticmethod
+    pub def comic(records: list[IndexVersion]) -> Result[bytes, str]:
+        """Print one package in input order after validating its unique coordinates."""
+        _ = PackageIndex.from_records(records)?
+        return RecordCodec.comic[IndexVersion](records)
+
+    @staticmethod
+    pub def comic_with(writer: RecordWriter, records: list[IndexVersion]) -> Result[bytes, str]:
+        """Print one package as `comic` does, with a writer the caller holds across packages."""
+        _ = PackageIndex.from_records(records)?
+        return writer.comic[IndexVersion](records)
+
+    @staticmethod
+    pub def read(data: bytes, package: str) -> Result[PackageIndex, str]:
+        """Decode one package and retain its tuple index for the caller's staging operation."""
+        return PackageIndex.from_records(RecordCodec.read[IndexVersion](data)?, Some(package))

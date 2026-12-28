@@ -1,3 +1,10 @@
 """Registry request semantics shared by Oven and toolchain preparation."""
 
 pub from registry_request import DEFAULT_FEATURE, RegistryRequest, requests_default_feature
+
+pub from registry_records import (
+    AdoptedProvenance, CloveProvenance, FactStatus, FactSummary, IndexDependency, IndexVersion, PackageIndex,
+    ROOT_FILE, RegistryRoot, RustIndexFacet, ToolchainRequirements, RecordCodec,
+)
+pub from record_reader import RecordTypeReader
+pub from record_writer import RecordWriter
