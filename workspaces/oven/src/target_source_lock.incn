@@ -16,6 +16,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from registry_index_reader import IndexReader
 from pub::incan_platform.error_text import io_result
 from bootstrap_source_activation import source_for
 from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
@@ -66,8 +67,9 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
     if required_text(plan, "schema")? != PLAN_SCHEMA:
         return Err(f"{named}: expected {PLAN_SCHEMA}")
     index = Path(required_text(plan, "index")?)
-    root = read_json(index.joinpath("keys").joinpath("root.json"))?
-    issuer = "sha256:" + required_text(root, "registry")?
+    reader = IndexReader.open(index)?
+    root = reader.authority
+    issuer = "sha256:" + root.registry
     if not archive_digest(issuer):
         return Err(f"{index.0}: the index projection names no registry root identity")
     mut candidates: list[LockedSource] = []
@@ -81,7 +83,8 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
             revision=int(revision), checksum=checksum,
         ))
     return Ok(Some(TargetSources(
-        index=SourceIndex(root=index, issuer=issuer), candidates=candidates, upstream=plan.get("upstream"),
+        index=SourceIndex(root=index, issuer=issuer, reader=Some(reader)), candidates=candidates,
+        upstream=plan.get("upstream"),
     )))
 
 

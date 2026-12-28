@@ -6,7 +6,10 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
-from closure_sources import SourceIndex
+from closure_sources import LockedSource, SourceIndex
+from closure_fixture import LOAVES_PUB, archived, indexed, index_record, rooted
+from pub::incan_registry_contract import PackageIndex
+from registry_index_reader import IndexReader
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from files import make_directory, read, write
 from git_fixtures import GitFixture, route
@@ -246,7 +249,7 @@ def refresh_source_carrier(root: Path) -> Result[None, str]:
     assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
     assert observe(path)?.stamp == refreshed, "an unchanged source lock was written again"
     assert observe(root.joinpath("source-resolution.json"))?.stamp == resolution, "an unchanged resolution was written"
-    return Ok(None)
+    return source_index_locks(root.parent())
 
 
 pub def test_oven_lock_writes_and_refreshes_the_lock() -> Result[None, str]:
@@ -438,4 +441,45 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
         Err(reason) =>
             assert "helper from" in reason and "required at two commits" in reason, reason
             assert f"rev {first}" in reason and "branch main" in reason, reason
+    return Ok(None)
+
+
+def source_index_locks(fixture: Path) -> Result[None, str]:
+    """An ordinary source carrier locks the same exact archive under either root-selected index form."""
+    sources = fixture.joinpath("issued-sources")
+    package = io_result(Path("tests/fixtures/compile-closure/tiny-a").resolve())?
+    checksum = archived(package, sources)?
+    for typed in [false, true]:
+        index = fixture.joinpath(f"issued-index-{typed}")
+        rooted(index, typed=typed)?
+        locator = "crates-io/tiny-a/1.0.0/loaf.toml"
+        if typed:
+            manifest = index.joinpath(locator)
+            make_directory(manifest.parent())?
+            write(manifest, read(package.joinpath("loaf.toml"))?)?
+            sparse = index.joinpath("index/crates-io/tiny-a")
+            make_directory(sparse.parent())?
+            io_result(sparse.write_bytes(PackageIndex.comic([
+                index_record("crates-io/tiny-a", "1.0.0", checksum, 1, locator),
+            ])?))?
+        else:
+            indexed(index, "tiny-a", "1.0.0", read(package.joinpath("loaf.toml"))?, checksum)?
+        root = fixture.joinpath(f"issued-app-{typed}")
+        app(root, "0.1.0")?
+        manifest = root.joinpath("loaf.toml")
+        dependency = '\n[dependencies]\ntiny-a = { loaf = "crates-io/tiny-a", version = "=1.0.0" }\n'
+        write(manifest, read(manifest)? + dependency)?
+        reader = IndexReader.open(index)?
+        plan = TargetSources(index=SourceIndex(root=index, issuer=LOAVES_PUB, reader=Some(reader)), candidates=[
+            LockedSource(loaf="crates-io/tiny-a", version="1.0.0", issuer=LOAVES_PUB, revision=1, checksum=checksum),
+        ])
+        assert lock_target_sources(LockCommand(path=root.0), plan)?.changed
+        selected = read_lock(lock_path(root))?
+        issued = [entry for entry in selected.loaves if entry.origin == "registry"]
+        assert len(issued) == 1
+        assert issued[0].name == "crates-io/tiny-a" and issued[0].revision == 1
+        assert issued[0].checksum == checksum
+        before = read(lock_path(root))?
+        assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
+        assert read(lock_path(root))? == before
     return Ok(None)

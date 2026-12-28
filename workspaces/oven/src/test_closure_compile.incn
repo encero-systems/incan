@@ -1,7 +1,10 @@
 """`oven compile-closure` compiles a lock's registry Loaves from their admitted archives into a closure document."""
 
 from std.fs import Path
-from closure_fixture import LOAVES_PUB, archived, indexed, items, produce_closure, registry_entry, rooted, text
+from pub::incan_registry_contract import PackageIndex
+from closure_fixture import (
+    LOAVES_PUB, archived, index_record, indexed, items, produce_closure, registry_entry, rooted, text,
+)
 from files import make_directory, parse_json, read, read_bytes, write
 from lock_format import (
     LockDependency,
@@ -25,10 +28,18 @@ def fixture_archive(name: str, sources: Path) -> Result[str, str]:
     return archived(io_result(Path(f"tests/fixtures/compile-closure/{name}").resolve())?, sources)
 
 
-def fixture_index(index: Path, name: str, checksum: str) -> Result[None, str]:
+def fixture_index(index: Path, name: str, checksum: str, typed: bool = false) -> Result[None, str]:
     """Publish one fixture Loaf's index line and manifest at version 1.0.0, revision 1."""
     manifest = read(Path(f"tests/fixtures/compile-closure/{name}/loaf.toml"))?
-    return indexed(index, name, "1.0.0", manifest, checksum)
+    if not typed:
+        return indexed(index, name, "1.0.0", manifest, checksum)
+    loaf = "crates-io/" + name
+    locator = f"{loaf}/1.0.0/loaf.toml"
+    make_directory(index.joinpath(locator).parent())?
+    write(index.joinpath(locator), manifest)?
+    sparse = index.joinpath(f"index/{loaf}")
+    make_directory(sparse.parent())?
+    return io_result(sparse.write_bytes(PackageIndex.comic([index_record(loaf, "1.0.0", checksum, 1, locator)])?))
 
 
 def fixture_lock(
@@ -169,14 +180,22 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     and conflicting locks refuse without replacing the first admitted closure.
     """
     scratch = scratch_directory()?
-    root = scratch.path()
+    for typed in [false, true]:
+        root = scratch.path().joinpath(str(typed))
+        make_directory(root)?
+        assert_index_closure(root, typed)?
+    return Ok(None)
+
+
+def assert_index_closure(root: Path, typed: bool) -> Result[None, str]:
+    """Prove the same producer and refusal contract for each root-selected index form."""
     sources = root.joinpath("sources")
     index = root.joinpath("index")
     first = fixture_archive("tiny-a", sources)?
     second = fixture_archive("tiny-b", sources)?
-    fixture_index(index, "tiny-a", first)?
-    fixture_index(index, "tiny-b", second)?
-    rooted(index)?
+    fixture_index(index, "tiny-a", first, typed=typed)?
+    fixture_index(index, "tiny-b", second, typed=typed)?
+    rooted(index, typed=typed)?
     lock = root.joinpath("app.oven.lock")
     target = host_triple(rust_compiler(load_toolchain()?))?
     fixture_lock(lock, first, second, target)?
@@ -223,9 +242,9 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     fixture_lock(missing, absent, second, target)?
     # The index agrees with the lock, so the refusal is the archive the sources lack.
     missing_index = root.joinpath("missing-index")
-    fixture_index(missing_index, "tiny-a", absent)?
-    fixture_index(missing_index, "tiny-b", second)?
-    rooted(missing_index)?
+    fixture_index(missing_index, "tiny-a", absent, typed=typed)?
+    fixture_index(missing_index, "tiny-b", second, typed=typed)?
+    rooted(missing_index, typed=typed)?
     subject = "crates-io/tiny-a 1.0.0"
     expected_refusal(
         root, [missing], sources, missing_index, root.joinpath("missing-result"), subject, "no source archive",

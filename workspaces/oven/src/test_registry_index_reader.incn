@@ -1,0 +1,48 @@
+"""Root-selected registry intake retains exact typed descriptions and the released JSON branch."""
+
+from closure_fixture import LOAVES_PUB, index_record, indexed, rooted
+from files import make_directory, read_bytes, write
+from pub::incan_registry_contract import PackageIndex, ROOT_FILE, RegistryRoot
+from registry_index_reader import IndexReader, index_root_member
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_root_selected_index_records() -> Result[None, str]:
+    """Both roots select one form; typed records retain nominal, tuple, provenance and allowance admission."""
+    assert index_root_member([]).is_err()
+    assert index_root_member([str(ROOT_FILE), "keys/root.json"]).is_err()
+    scratch = scratch_directory()?
+    for typed in [false, true]:
+        root = scratch.path().joinpath(str(typed))
+        rooted(root, typed=typed)?
+        reader = IndexReader.open(root)?
+        reader.require_operator_schema()?
+        assert reader.authority.registry == LOAVES_PUB[7:]
+        sparse = root.joinpath("index/crates-io/tiny-a")
+        make_directory(sparse.parent())?
+        mut row = index_record("crates-io/tiny-a", "1.0.0", "sha256:fixture", 1, "crates-io/tiny-a/1.0.0/loaf.toml")
+        if typed:
+            io_result(sparse.write_bytes(PackageIndex.comic([row])?))?
+        else:
+            indexed(root, "tiny-a", "1.0.0", "fixture", "sha256:fixture")?
+        admitted = reader.packages(["crates-io/tiny-a"])?
+        rows = admitted["crates-io/tiny-a"].records
+        assert len(rows) == 1
+        assert rows[0].version()? == "1.0.0" and rows[0].revision()? == 1
+        assert rows[0].checksum()? == "sha256:fixture"
+        assert not rows[0].yanked()?
+        if typed:
+            assert PackageIndex.from_records([row, row]).is_err()
+            assert PackageIndex.from_records([row], Some("crates-io/another")).is_err()
+            row.assets = -1
+            assert PackageIndex.from_records([row]).is_err()
+            io_result(sparse.write_bytes(read_bytes(root.joinpath(ROOT_FILE))?))?
+            assert reader.packages(["crates-io/tiny-a"]).is_err(), "a wrong nominal root was accepted"
+            io_result(root.joinpath(ROOT_FILE).write_bytes(RegistryRoot(registry="one", root="two").comic()?))?
+            write(root.joinpath("keys/root.json"), "not a root")?
+            assert IndexReader.open(root).is_err(), "ambiguous roots were accepted"
+        else:
+            write(root.joinpath("keys/root.json"), "not a root")?
+            assert IndexReader.open(root).is_err(), "a malformed root was accepted"
+    return Ok(None)

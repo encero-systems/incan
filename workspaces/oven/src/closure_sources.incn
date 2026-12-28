@@ -5,14 +5,12 @@ from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
 from pub::incan_platform.path_components import names_no_entry
-from files import parse_json, read
+from files import read
+from registry_index_reader import IndexPackage, IndexReader, IndexRow
 from lock_format import LockLoaf, OvenLock, read_lock_text
 from observation import file_digest
 from source_archive_stage import extract_source_archive
-from error_text import json_result
-from json_fields import required_flag, required_int
 
 
 @derive(Clone, Eq)
@@ -44,10 +42,18 @@ pub model SourceIndex:
     pub issuer: str
     pub root: Path
     pub allow_legacy: bool = false
+    # The root and type admission live only for this publisher invocation.
+    pub reader: Option[IndexReader] = None
 
     pub def permits(self, authority: str) -> bool:
         """Allow the historical alias only for the admitted canonical registry."""
         return authority == self.issuer or (self.allow_legacy and authority == "loaves.pub")
+
+    pub def admitted_reader(self) -> Result[IndexReader, str]:
+        """Reuse the operator's root admission, or admit the explicit in-memory fixture's root once per batch."""
+        match self.reader:
+            Some(reader) => return Ok(reader)
+            None => return IndexReader.open(self.root)
 
 
 pub model IssuedManifest:
@@ -144,9 +150,14 @@ pub def stage_sources(
     """Stage each selected source once. The extractor receives already verified source bytes."""
     mut staged: Dict[str, StagedSource] = {}
     keys = sorted([key for key in selected.keys()])
+    if len(keys) == 0:
+        return Ok(staged)
+    packages = admitted_packages(index, sorted(list(set([source.loaf for source in selected.values()]))))?
     for position in range(len(keys)):
         key = keys[position]
-        staged[key] = stage_source(selected[key], sources, index, scratch.joinpath(str(position)), set_mode)?
+        staged[key] = stage_source(
+            selected[key], sources, index, packages[selected[key].loaf], scratch.joinpath(str(position)), set_mode,
+        )?
     return Ok(staged)
 
 
@@ -155,13 +166,16 @@ pub def stage_issued_manifests(
 ) -> Result[Dict[str, IssuedManifest], str]:
     """Prepare ordinary manifest activation from the verified index without opening any source archive."""
     mut staged: Dict[str, IssuedManifest] = {}
+    if len(selected) == 0:
+        return Ok(staged)
+    packages = admitted_packages(index, sorted(list(set([source.loaf for source in selected]))))?
     mut versions: set[str] = set()
     for position in range(len(selected)):
         source = selected[position]
         if source.key() in versions:
             return Err(f"{source.loaf} {source.version}: the bootstrap binds more than one source revision")
         versions.add(source.key())
-        manifest = selected_manifest(index, source, fresh=true)?
+        manifest = selected_manifest(index, packages[source.loaf], source, fresh=true)?
         raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
         root = scratch.joinpath(str(position))
         root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
@@ -171,11 +185,11 @@ pub def stage_issued_manifests(
 
 
 def stage_source(
-    source: LockedSource, sources: Path, index: SourceIndex, scratch: Path,
+    source: LockedSource, sources: Path, index: SourceIndex, package: IndexPackage, scratch: Path,
     set_mode: Callable[(Path, bool) -> Result[None, str]],
 ) -> Result[StagedSource, str]:
     """Use one admitted archive reading and replace authority from the exact selected index revision."""
-    manifest = selected_manifest(index, source)?
+    manifest = selected_manifest(index, package, source)?
     manifest_bytes = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
     manifest_digest = hexlify(sha256.digest(manifest_bytes))
     original = archive_input(sources, source)?
@@ -231,44 +245,48 @@ def archive_input(sources: Path, source: LockedSource) -> Result[Path, str]:
     return Ok(archive)
 
 
-def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = false) -> Result[Path, str]:
+def admitted_packages(index: SourceIndex, names: list[str]) -> Result[Dict[str, IndexPackage], str]:
+    """Admit each package path before decoding it once for this staging operation."""
+    for loaf in names:
+        _ = input_file(index.root, ["index"] + loaf.split("/"))?
+    return index.admitted_reader()?.packages(names)
+
+
+def selected_manifest(
+    index: SourceIndex, package: IndexPackage, source: LockedSource, fresh: bool = false,
+) -> Result[Path, str]:
     """Select the exact sparse version and adopted revision before reading its confined manifest."""
     if not index.permits(source.issuer):
         return Err(f"{source.loaf} {source.version}: source registry differs from selected index issuer")
     names = source.loaf.split("/")
-    lines = input_file(index.root, ["index"] + names)?
-    mut found: list[JsonValue] = []
+    mut found: list[IndexRow] = []
     mut version_rows = 0
-    for row in read(lines)?.split("\n"):
-        if row.strip() == "":
-            continue
-        value = parse_json(row)?
-        if text(value, "vers")? != source.version:
+    for value in package.records:
+        if value.version()? != source.version:
             continue
         version_rows += 1
-        adopted = json_result(value.require("adopted"))?
-        revision = required_int(adopted, "revision")?
-        if revision == source.revision:
+        if value.revision()? == source.revision:
             found.append(value)
     if len(found) != 1:
         return Err(f"{source.loaf} {source.version}: expected one sparse index row at revision {source.revision}, found {len(found)}")
     line = found[0]
     if fresh:
-        yanked = required_flag(line, "yanked")?
+        yanked = line.yanked()?
         if yanked:
             return Err(f"{source.loaf} {source.version}: a new bootstrap lock cannot select a yanked source")
-    checksum = text(line, "cksum")?
+    checksum = line.checksum()?
     if checksum != source.checksum:
         return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")
     directory = names + [source.version]
-    if line.get("manifest") is None:
+    locator = line.manifest()?
+    if locator is None:
         # The original bake fixture names one immutable current revision with a conventional manifest.
-        if version_rows != 1 or line.get("name") is not None:
+        if version_rows != 1 or line.name()? is not None:
             return Err(f"{source.loaf} {source.version}: selected revision has no manifest locator")
         return input_file(index.root, directory + ["loaf.toml"])
-    if text(line, "name")? != source.loaf:
+    if line.name()? != Some(source.loaf):
         return Err(f"{source.loaf} {source.version}: selected index row names a different Loaf")
-    parts = text(line, "manifest")?.split("/")
+    parts = locator.unwrap_or("").split("/")
     if len(parts) <= len(directory) or parts[:len(directory)] != directory or parts[-1] != "loaf.toml":
         return Err(f"{source.loaf} {source.version}: manifest locator leaves the selected Loaf version")
     for part in parts:
@@ -360,8 +378,3 @@ pub def archive_digest(value: str) -> bool:
         if character not in "0123456789abcdef":
             return false
     return true
-
-
-def text(value: JsonValue, key: str) -> Result[str, str]:
-    """Read a required string field, naming the field in its diagnostic."""
-    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => f"{key}: {error.message()}")

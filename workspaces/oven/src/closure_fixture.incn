@@ -7,6 +7,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
 from std.json import JsonValue
+from pub::incan_registry_contract import AdoptedProvenance, IndexVersion, ROOT_FILE, RegistryRoot
 from files import make_directory, read_bytes, write
 from lock_format import LockDependency, LockFeatures, LockLoaf
 from source_archive_codec import TarEntry, write_archive
@@ -48,10 +49,14 @@ def tree_entries(directory: Path, prefix: str) -> Result[list[TarEntry], str]:
     return Ok(entries)
 
 
-pub def rooted(index: Path) -> Result[None, str]:
+pub def rooted(index: Path, typed: bool = false) -> Result[None, str]:
     """Give the fixture index the public root of the registry the installed toolchain admits."""
     keys = index.joinpath("keys")
     make_directory(keys)?
+    if typed:
+        return io_result(index.joinpath(ROOT_FILE).write_bytes(RegistryRoot(
+            registry=LOAVES_PUB[7:], root="ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo=",
+        ).comic()?))
     return write(keys.joinpath("root.json"), LOAVES_PUB_ROOT)
 
 
@@ -60,10 +65,25 @@ pub def indexed(index: Path, name: str, version: str, manifest: str, checksum: s
     published = index.joinpath(f"crates-io/{name}/{version}/loaf.toml")
     make_directory(published.parent())?
     write(published, manifest)?
-    line = "{\"adopted\": {\"revision\": 1}, \"cksum\": \"" + checksum + "\", \"vers\": \"" + version + "\"}\n"
+    line = (
+        '{"adopted": {"revision": 1}, "cksum": "' + checksum + '", "vers": "' + version
+        + '", "yanked": false}\n'
+    )
     lines = index.joinpath(f"index/crates-io/{name}")
     make_directory(lines.parent())?
     return write(lines, line)
+
+
+pub def index_record(name: str, version: str, checksum: str, revision: int, manifest: str) -> IndexVersion:
+    """One typed adopted row with the same exact source coordinates as the existing closure fixture."""
+    return IndexVersion(
+        name=name, version=version, cksum=checksum, facets=["rust"], rust_facet=None, deps=[], features={},
+        adopted=Some(AdoptedProvenance(
+            registry="crates.io", package=name.split("/")[-1], version=version, checksum=checksum, revision=revision,
+        )),
+        clove=None, requires=None, yanked=false, publisher="fixture", manifest=manifest,
+        assets=0, facts=[], advisories=0,
+    )
 
 
 pub def registry_entry(
