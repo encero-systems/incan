@@ -103,6 +103,7 @@ impl TypeChecker {
         {
             error = error.with_related_span(*binding, format!("`{name}` exists only in this branch's body"));
         }
+        let error = self.explain_unbound_name(error, name);
         self.errors.push(error);
     }
 

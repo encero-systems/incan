@@ -334,11 +334,8 @@ impl TypeChecker {
         }
         self.finish_closure_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&expected_ret),
-                &self.diagnostic_type(&return_ty),
-                body.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&expected_ret, &return_ty, body.span));
         }
 
         self.current_return_error_type = prev_return_error_type;

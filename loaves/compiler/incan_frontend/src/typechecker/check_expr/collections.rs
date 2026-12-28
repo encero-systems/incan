@@ -269,11 +269,7 @@ impl TypeChecker {
             return;
         }
 
-        self.errors.push(errors::type_mismatch(
-            &self.diagnostic_type(member_ty),
-            &self.diagnostic_type(&value_ty),
-            span,
-        ));
+        self.errors.push(self.type_mismatch(member_ty, &value_ty, span));
     }
 
     /// Validate the collection member `member` of type `value_ty` against a contextual element type, or merge the
@@ -288,11 +284,7 @@ impl TypeChecker {
         let span = member.span;
         if let Some(expected) = hinted_ty {
             if !self.types_compatible(&value_ty, expected) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(expected),
-                    &self.diagnostic_type(&value_ty),
-                    span,
-                ));
+                self.errors.push(self.type_mismatch(expected, &value_ty, span));
             } else if has_open_part(expected) && !has_open_part(&value_ty) {
                 if has_open_part(member_ty) {
                     *member_ty = value_ty;

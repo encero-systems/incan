@@ -532,10 +532,10 @@ impl TypeChecker {
                     continue;
                 };
                 if expected.ty != found.ty {
-                    self.errors.push(errors::pattern_alternation_binding_type_mismatch(
+                    self.errors.push(self.pattern_alternation_binding_type_mismatch(
                         name,
-                        &self.diagnostic_type(&expected.ty),
-                        &self.diagnostic_type(&found.ty),
+                        &expected.ty,
+                        &found.ty,
                         found.span,
                     ));
                     agreement_ok = false;

@@ -306,11 +306,8 @@ impl TypeChecker {
                     && !self.types_compatible(&default_ty, &field_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default)
                 {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&field_ty),
-                        &self.diagnostic_type(&default_ty),
-                        default.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&field_ty, &default_ty, default.span));
                 }
             }
         }
@@ -554,11 +551,8 @@ impl TypeChecker {
                 Some(f) => {
                     let actual_ty = self.resolve_type_checked(&f.node.ty);
                     if !self.types_compatible(&actual_ty, field_ty) {
-                        self.errors.push(errors::type_mismatch(
-                            &self.diagnostic_type(&field_ty),
-                            &self.diagnostic_type(&actual_ty),
-                            f.node.ty.span,
-                        ));
+                        self.errors
+                            .push(self.type_mismatch(&field_ty, &actual_ty, f.node.ty.span));
                     }
                 }
             }

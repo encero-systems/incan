@@ -9,7 +9,7 @@ mod canonical_bindings;
 pub(super) use canonical_bindings::IdentityBase as LibraryIdentityBase;
 use canonical_bindings::{IdentityBase, Overlay};
 
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 use super::TypeChecker;
 use crate::loaf_index::LoafIdentity;
@@ -130,6 +130,8 @@ pub struct LibraryTypeRows {
     base: Arc<IdentityBase>,
     /// Qualified module-local changes, invalidated by the same mutation authority as the rows.
     canonical: RefCell<Overlay>,
+    /// Bare bindings displaced while another source module's declarations are collected.
+    lexical_scope: Option<HashMap<String, (Option<PublicLibraryTypeIdentity>, bool)>>,
 }
 
 impl LibraryTypeRows {
@@ -153,16 +155,20 @@ impl LibraryTypeRows {
     }
     /// Bind a name that the module being checked adds.
     pub fn insert(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
-        self.own.insert(name.clone());
+        let displaced = self.displaced_binding_key(&name);
+        let owned = !self.own.insert(name.clone());
         self.canonical.get_mut().changing(&name, self.rows.get(&name));
-        self.rows.insert(name, identity);
+        let previous = self.rows.insert(name, identity);
+        self.retain_displaced_binding(displaced, previous, owned);
     }
 
     /// Bind a name that a dependency's interface or a compiled Loaf supplies to each of its readers.
     pub(super) fn install(&mut self, name: String, identity: PublicLibraryTypeIdentity) {
-        self.own.remove(&name);
+        let displaced = self.displaced_binding_key(&name);
+        let owned = self.own.remove(&name);
         self.canonical.get_mut().changing(&name, self.rows.get(&name));
-        self.rows.insert(name, identity);
+        let previous = self.rows.insert(name, identity);
+        self.retain_displaced_binding(displaced, previous, owned);
     }
 
     /// Whether a name is bound to exactly this identity. An insertion makes each reader of the table read the name
@@ -173,15 +179,21 @@ impl LibraryTypeRows {
 
     /// Borrow one name's identity for an in-place change. The row stays the module's own or installed, as it was.
     pub fn get_mut(&mut self, name: &str) -> Option<&mut PublicLibraryTypeIdentity> {
+        if let Some(displaced) = self.displaced_binding_key(name) {
+            // In-place mutation cannot move its old row; retain only this displaced alias, once per scope.
+            self.retain_displaced_binding(Some(displaced), self.rows.get(name).cloned(), self.own.contains(name));
+        }
         self.canonical.get_mut().changing(name, self.rows.get(name));
         self.rows.get_mut(name)
     }
 
     /// Remove one name.
     pub fn remove(&mut self, name: &str) {
-        self.own.remove(name);
+        let displaced = self.displaced_binding_key(name);
+        let owned = self.own.remove(name);
         self.canonical.get_mut().changing(name, self.rows.get(name));
-        self.rows.remove(name);
+        let previous = self.rows.remove(name);
+        self.retain_displaced_binding(displaced, previous, owned);
     }
 
     /// Remove every name.
@@ -190,6 +202,60 @@ impl LibraryTypeRows {
         self.rows.clear();
         self.base = Arc::default();
         self.canonical = RefCell::default();
+        self.lexical_scope = None;
+    }
+
+    /// Start collecting a source module's aliases without allowing them to replace its consumer's bindings.
+    pub(super) fn begin_lexical_scope(&mut self) {
+        debug_assert!(self.lexical_scope.is_none());
+        self.lexical_scope = Some(HashMap::new());
+    }
+
+    /// Restore the enclosing module after its provider has retained declaration-owned signature scopes. Qualified
+    /// evidence belongs to the dependency closure and survives; each displaced lexical row is moved back once.
+    pub(super) fn finish_lexical_scope(&mut self) {
+        let previous = self.lexical_scope.take().unwrap_or_default();
+        for (name, (identity, owned)) in previous {
+            self.canonical.get_mut().changing(&name, self.rows.get(&name));
+            if let Some(identity) = identity {
+                self.rows.insert(name.clone(), identity);
+            } else {
+                self.rows.remove(&name);
+            }
+            if owned {
+                self.own.insert(name);
+            } else {
+                self.own.remove(&name);
+            }
+        }
+    }
+
+    /// Allocate a journal key only for the first write to an alias in a temporary provider scope.
+    fn displaced_binding_key(&self, name: &str) -> Option<String> {
+        let scope = self.lexical_scope.as_ref()?;
+        (is_lexical_key(name) && !scope.contains_key(name)).then(|| name.to_owned())
+    }
+
+    /// Move a displaced row into its lexical scope. Repeated writes release intermediate rows immediately.
+    fn retain_displaced_binding(
+        &mut self,
+        name: Option<String>,
+        previous: Option<PublicLibraryTypeIdentity>,
+        owned: bool,
+    ) {
+        if let Some(name) = name
+            && let Some(scope) = &mut self.lexical_scope
+        {
+            scope.insert(name, (previous, owned));
+        }
+    }
+
+    /// Admit qualified library facts without importing another module's lexical aliases. Declaration scopes and
+    /// compiled-library bases already retain their owners; a source carrier must not become a public-artifact key.
+    pub(super) fn install_scoped(&mut self, name: &str, identity: &PublicLibraryTypeIdentity) {
+        if !is_lexical_key(name) {
+            self.install(name.to_owned(), identity.clone());
+        }
     }
 
     /// Find a qualified route to an exact declaration without scanning other identities. Layout hydration may
@@ -221,6 +287,12 @@ impl LibraryTypeRows {
     }
 }
 
+/// A local alias has neither the provider namespace prefix nor a checked declaration carrier key.
+fn is_lexical_key(name: &str) -> bool {
+    !name.starts_with(PUBLIC_LIBRARY_TYPE_PREFIX)
+        && !name.starts_with(incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX)
+}
+
 impl Deref for LibraryTypeRows {
     type Target = NominalInventory<PublicLibraryTypeIdentity>;
 
@@ -231,6 +303,40 @@ impl Deref for LibraryTypeRows {
 }
 
 impl TypeChecker {
+    /// Retain the admitted foreign origin of one explicit source-module import. A facade keeps the target's
+    /// declaration identity, but its consumer must also bind that target's exact library evidence locally so later
+    /// signature publication does not turn a foreign nominal into an unqualified local name. A declaration owned
+    /// by the source package never binds to an older installed artifact of that same package.
+    pub(super) fn bind_source_import_nominal(&mut self, name: &str, canonical: &CanonicalSymbolId) {
+        if !matches!(
+            canonical.kind,
+            SemanticSourceTargetKind::Model
+                | SemanticSourceTargetKind::Class
+                | SemanticSourceTargetKind::Enum
+                | SemanticSourceTargetKind::Newtype
+        ) || self.symbols.module_type_identity(name) != Some(canonical)
+            || matches!(&canonical.origin, SymbolOrigin::Package { library, .. }
+                if self.symbols.package_identity() == Some(library.as_str()))
+        {
+            return;
+        }
+        let Some(provider) = self.loaves.declaring_loaf(canonical) else {
+            return;
+        };
+        let Some(path) = provider
+            .artifact
+            .manifest
+            .contract_metadata
+            .identity_graph
+            .declaration_source_path(canonical)
+        else {
+            return;
+        };
+        let mut identity = PublicLibraryTypeIdentity::new(&provider.key, path).with_canonical(Some(canonical.clone()));
+        identity.selected_provider = Some(provider.artifact.identity.clone());
+        self.public_library_type_identities.insert(name.to_owned(), identity);
+    }
+
     /// Bind a name to the identity that the compiled Loaf `library` records for it.
     ///
     /// Each reader of this module's interface installs the Loaf itself once the Loaf is among the interface's

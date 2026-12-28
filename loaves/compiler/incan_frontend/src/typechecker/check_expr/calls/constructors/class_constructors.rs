@@ -351,12 +351,8 @@ impl TypeChecker {
             && !self.types_compatible(value_ty, expected)
             && !self.record_validated_newtype_field_coercion_if_possible(value_ty, expected, canonical_name, expr)
         {
-            self.errors.push(errors::field_type_mismatch(
-                &field_name.node,
-                &self.diagnostic_type(expected),
-                &self.diagnostic_type(value_ty),
-                expr.span,
-            ));
+            self.errors
+                .push(self.field_type_mismatch(&field_name.node, expected, value_ty, expr.span));
         }
     }
 

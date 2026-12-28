@@ -554,11 +554,8 @@ impl TypeChecker {
 
         match self.current_return_error_type.clone() {
             Some(expected_error) if !self.types_compatible(&error_ty, &expected_error) => {
-                self.errors.push(errors::incompatible_error_type(
-                    &self.diagnostic_type(&expected_error),
-                    &self.diagnostic_type(&error_ty),
-                    protocol_span,
-                ));
+                self.errors
+                    .push(self.incompatible_error_type(&expected_error, &error_ty, protocol_span));
             }
             None => self.errors.push(errors::try_without_result_return(protocol_span)),
             _ => {}

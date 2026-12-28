@@ -1,0 +1,6 @@
+"""Publish the provider’s own envelope."""
+
+pub enum Envelope:
+    """Keep the provider payload independent of a consumer model."""
+
+    Plain(str)

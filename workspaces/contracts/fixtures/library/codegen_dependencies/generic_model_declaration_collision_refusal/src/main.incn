@@ -2,6 +2,8 @@
 # expect-exit: 1
 # expect-stderr-contains:
 #   type mismatch
+#   other.lib.Holder
+#   shapes.lib.Holder
 
 from pub::other import Holder
 import pub::shapes as shapes

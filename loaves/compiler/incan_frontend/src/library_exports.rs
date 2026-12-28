@@ -716,10 +716,11 @@ impl CheckedNamedExport {
     /// Project this provider export through the entrypoint binding that actually re-exports it.
     ///
     /// The provider export retains the concrete declaration shape (model, trait, function, and so on), while the
-    /// entrypoint's checked export owns the re-export path and target identity. Combining those two checked products
-    /// avoids relabeling a renamed declaration as a direct export whose public name no longer matches its canonical
-    /// declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the name is
-    /// adopted without one, and with no candidate at all the renamed provider identity stands.
+    /// entrypoint's checked export owns the re-export path and target identity. The signature's foreign origins stay
+    /// with the provider's shape: the entrypoint need not import the types that shape mentions. Combining these
+    /// products avoids relabeling a renamed declaration as a direct export whose public name no longer matches its
+    /// canonical declaration. The entrypoint candidate is matched by canonical identity; a lone candidate under the
+    /// name is adopted without one, and with no candidate at all the renamed provider identity stands.
     pub fn projected_through_reexport(&self, exported_name: &str, candidates: &[&CheckedNamedExport]) -> Self {
         let mut projected = self.renamed(exported_name);
         let checked_projection = candidates
@@ -728,6 +729,7 @@ impl CheckedNamedExport {
             .or_else(|| (candidates.len() == 1).then(|| &candidates[0]));
         if let Some(checked_projection) = checked_projection {
             projected.identity = checked_projection.identity.clone();
+            projected.identity.type_origins = std::sync::Arc::clone(&self.identity.type_origins);
         }
         projected
     }

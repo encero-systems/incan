@@ -609,12 +609,24 @@ impl TypeChecker {
                 errors::duplicate_binding(&collision.name, collision.existing_span, collision.incoming_span)
             };
             if let Some(identity) = &collision.existing_identity {
-                error = error.with_note(format!("First canonical identity: {}", identity.render_compact()));
+                error = error.with_note(self.diagnostic_binding_identity("First", identity));
             }
             if let Some(identity) = &collision.incoming_identity {
-                error = error.with_note(format!("Second canonical identity: {}", identity.render_compact()));
+                error = error.with_note(self.diagnostic_binding_identity("Second", identity));
             }
             self.errors.push(error);
+        }
+    }
+
+    /// Keep the exact canonical identity while identifying a program declaration by its admitted package and module.
+    fn diagnostic_binding_identity(&self, position: &str, identity: &CanonicalSymbolId) -> String {
+        match self.diagnostic_declaration_origin(identity) {
+            Some(origin) => format!(
+                "{position} canonical identity: {origin}.{} ({})",
+                identity.declaration_name,
+                identity.render_compact()
+            ),
+            None => format!("{position} canonical identity: {}", identity.render_compact()),
         }
     }
 }

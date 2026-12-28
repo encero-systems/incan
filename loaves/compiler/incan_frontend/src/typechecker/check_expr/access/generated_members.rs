@@ -307,11 +307,7 @@ impl TypeChecker {
                         | CallArg::KeywordUnpack(expr) => expr,
                     };
                     if !self.types_compatible(arg_ty, &expected) {
-                        self.errors.push(errors::type_mismatch(
-                            &self.diagnostic_type(&expected),
-                            &self.diagnostic_type(&arg_ty),
-                            expr.span,
-                        ));
+                        self.errors.push(self.type_mismatch(&expected, &arg_ty, expr.span));
                     }
                 }
                 Some(Self::value_enum_from_value_return_type(call.enum_name))

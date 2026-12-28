@@ -50,11 +50,7 @@ impl TypeChecker {
         if let Some((arg_ty, arg)) = arg_types.first().zip(args.first()) {
             let expr = Self::call_arg_expr(arg);
             if !self.types_compatible(arg_ty, &expected) {
-                self.errors.push(errors::type_mismatch(
-                    &self.diagnostic_type(&expected),
-                    &self.diagnostic_type(arg_ty),
-                    expr.span,
-                ));
+                self.errors.push(self.type_mismatch(&expected, arg_ty, expr.span));
             }
         }
         self.record_compiler_generated_member_identity(enum_name, "from_value", None, span);
@@ -343,11 +339,8 @@ impl TypeChecker {
         }
         let closed_payload = substitute_resolved_type(&expected, &bindings);
         if !self.types_compatible(actual, &closed_payload) {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&closed_payload),
-                &self.diagnostic_type(actual),
-                value.span,
-            ));
+            self.errors
+                .push(self.type_mismatch(&closed_payload, actual, value.span));
             return ResolvedType::Unknown;
         }
         if newtype

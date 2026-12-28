@@ -198,11 +198,8 @@ impl TypeChecker {
                 && super::super::numeric_type_id_for_compat(&literal_ty)
                     != super::super::numeric_type_id_for_compat(&position_ty)
             {
-                self.errors.push(errors::pattern_literal_type_mismatch(
-                    &self.diagnostic_type(&position_ty),
-                    &self.diagnostic_type(&literal_ty),
-                    span,
-                ));
+                self.errors
+                    .push(self.pattern_literal_type_mismatch(&position_ty, &literal_ty, span));
             }
             return;
         }

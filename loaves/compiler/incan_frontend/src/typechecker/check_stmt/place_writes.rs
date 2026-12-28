@@ -299,10 +299,10 @@ impl TypeChecker {
             self.check_stored_callable_field(&field_assign.value, &value_ty, &expected_ty, identity, owner)
         });
         if !stored_callable && !self.types_compatible(&value_ty, &expected_ty) {
-            self.errors.push(errors::field_type_mismatch(
+            self.errors.push(self.field_type_mismatch(
                 &field_assign.field,
-                &self.diagnostic_type(&expected_ty),
-                &self.diagnostic_type(&value_ty),
+                &expected_ty,
+                &value_ty,
                 field_assign.value.span,
             ));
         }
@@ -414,11 +414,8 @@ impl TypeChecker {
                     )
                     && !self.types_compatible(&value_ty, elem_ty)
                 {
-                    self.errors.push(errors::index_value_type_mismatch(
-                        &self.diagnostic_type(elem_ty),
-                        &self.diagnostic_type(&value_ty),
-                        index_assign.value.span,
-                    ));
+                    self.errors
+                        .push(self.index_value_type_mismatch(elem_ty, &value_ty, index_assign.value.span));
                 }
             }
             ResolvedType::Generic(name, args) if collection_type_id(name.as_str()) == Some(CollectionTypeId::Dict) => {
@@ -426,11 +423,8 @@ impl TypeChecker {
                 if let Some(key_ty) = args.first()
                     && !self.types_compatible(&index_ty, key_ty)
                 {
-                    self.errors.push(errors::index_type_mismatch(
-                        &self.diagnostic_type(key_ty),
-                        &self.diagnostic_type(&index_ty),
-                        index_assign.index.span,
-                    ));
+                    self.errors
+                        .push(self.index_type_mismatch(key_ty, &index_ty, index_assign.index.span));
                 }
                 if let Some(val_ty) = args.get(1)
                     && !self.check_stored_collection_write(
@@ -442,11 +436,8 @@ impl TypeChecker {
                     )
                     && !self.types_compatible(&value_ty, val_ty)
                 {
-                    self.errors.push(errors::index_value_type_mismatch(
-                        &self.diagnostic_type(val_ty),
-                        &self.diagnostic_type(&value_ty),
-                        index_assign.value.span,
-                    ));
+                    self.errors
+                        .push(self.index_value_type_mismatch(val_ty, &value_ty, index_assign.value.span));
                 }
                 if self.errors.len() == errors_before {
                     self.retain_body_ir_empty_dict_entry(

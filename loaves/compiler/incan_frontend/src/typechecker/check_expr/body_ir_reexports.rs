@@ -297,9 +297,13 @@ mod tests {
         assert_eq!(target.library, "provider");
         assert_eq!(target.member, "value");
 
+        // Each source graph owns immutable name links, so the cyclic graph uses its own checker.
+        let mut cyclic = TypeChecker::new();
+        cyclic.set_loaves(Arc::clone(&checker.loaves));
+        let head = add_facade_chain(&mut cyclic, "terminal")?;
         let loop_program = program(&format!("pub from {} import value\n", head.segments[0]))?;
-        checker.cache_dependency_member_symbols("terminal", &loop_program, true);
-        assert!(checker.body_ir_reexport_target(&[], &head, "value").is_none());
+        cyclic.cache_dependency_member_symbols("terminal", &loop_program, true);
+        assert!(cyclic.body_ir_reexport_target(&[], &head, "value").is_none());
         Ok(())
     }
 

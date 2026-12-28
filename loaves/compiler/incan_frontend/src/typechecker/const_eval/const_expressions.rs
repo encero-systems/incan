@@ -74,11 +74,8 @@ impl TypeChecker {
                 Some(false) => {}
                 None if self.types_compatible(&result.ty, &expected) => result.ty = expected,
                 None => {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&expected),
-                        &self.diagnostic_type(&result.ty),
-                        konst.value.span,
-                    ));
+                    self.errors
+                        .push(self.type_mismatch(&expected, &result.ty, konst.value.span));
                 }
             }
         } else if matches!(result.ty, ResolvedType::Unknown) {

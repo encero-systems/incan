@@ -428,11 +428,7 @@ impl TypeChecker {
                     || to.is_mut
                     || !matches!((source, destination), (Shared | Inferred, Owned) | (Inferred, Shared))))
         {
-            return Some(crate::diagnostics::errors::type_mismatch(
-                &self.diagnostic_type(expected),
-                &self.diagnostic_type(actual),
-                span,
-            ));
+            return Some(self.type_mismatch(expected, actual, span));
         }
         if (source, destination) == (Inferred, Shared)
             && !self.type_info.plain_callable_input_lends(value)

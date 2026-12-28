@@ -912,8 +912,7 @@ impl TypeChecker {
         append_layouts(&mut self.transitive_pub_types, &interface.transitive_public_types);
         append_layouts(&mut self.transitive_pub_traits, &interface.transitive_public_traits);
         for (name, identity) in interface.public_library_type_identities.iter() {
-            self.public_library_type_identities
-                .install(name.clone(), identity.clone());
+            self.public_library_type_identities.install_scoped(name, identity);
         }
     }
 

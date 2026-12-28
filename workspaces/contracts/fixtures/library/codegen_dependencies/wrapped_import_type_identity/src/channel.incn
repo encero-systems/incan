@@ -1,0 +1,65 @@
+"""Keep the consumer's frame, channel and neighboring declarations in their own module."""
+
+from std.primitives.io import IoError
+
+
+pub def io_value[T](result: Result[T, IoError]) -> Result[T, str]:
+    """Read a successful value without making the caller import the error's type."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub model Envelope:
+    """One local frame whose size is unrelated to the provider's enum."""
+
+    pub size: int
+
+
+pub class Channel:
+    """Count the frames returned to the local caller."""
+
+    pub count: int
+
+    pub def receive(mut self) -> Result[Envelope, str]:
+        """Return a frame whose size is the next counter value."""
+        self.count += 1
+        return Ok(Envelope(size=self.count))
+
+
+pub enum Choice:
+    """Carry a local integer rather than a provider string."""
+
+    Local(int)
+
+
+pub type Measure = newtype int:
+    """Keep an integer with a local size operation."""
+
+    pub def size(self) -> int:
+        """Read the local integer payload."""
+        return self.0
+
+
+pub trait Describe:
+    """Require a local size rather than a provider name."""
+
+    def size(self) -> int
+
+
+pub model Frame with Describe:
+    """Supply the local size contract."""
+
+    def size(self) -> int:
+        """Return one unit of local size."""
+        return 1
+
+
+pub type Count = int
+
+pub const LIMIT: int = 1
+
+
+pub def value() -> int:
+    """Read the consumer's constant through the consumer's callable."""
+    return LIMIT

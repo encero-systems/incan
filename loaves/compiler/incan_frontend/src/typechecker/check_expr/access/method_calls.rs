@@ -54,11 +54,7 @@ impl TypeChecker {
             || !param.kind.accepts_position()
             || !self.types_compatible(elem, &param.ty)
         {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&param.ty),
-                &self.diagnostic_type(elem),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&param.ty, elem, span));
         }
         ret.as_ref().clone()
     }
@@ -105,11 +101,7 @@ impl TypeChecker {
             || !param.kind.accepts_position()
             || !self.types_compatible(elem, &param.ty)
         {
-            self.errors.push(errors::type_mismatch(
-                &self.diagnostic_type(&param.ty),
-                &self.diagnostic_type(elem),
-                span,
-            ));
+            self.errors.push(self.type_mismatch(&param.ty, elem, span));
         }
         if !self.types_compatible(ret, &ResolvedType::Bool) {
             self.errors

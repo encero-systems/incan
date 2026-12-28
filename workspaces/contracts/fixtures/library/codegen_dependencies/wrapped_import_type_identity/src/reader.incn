@@ -1,0 +1,19 @@
+"""Import the provider's declarations without changing another module's local bindings."""
+
+from pub::provider import Envelope, Channel, Choice, Measure, Describe, Count, LIMIT, value, entry, ForeignReader
+from channel import io_value
+
+
+pub def read() -> str:
+    """Check the provider's own constructors and return its entry name."""
+    match io_value(ForeignReader().read()):
+        Ok(count) => assert count == 1
+        Err(reason) => println(reason)
+    text: Count = LIMIT
+    channel = Channel(name=value())
+    measure = Measure(text)
+    assert channel.name == measure.0
+    match Choice.Foreign(text):
+        Choice.Foreign(name) => assert name == text
+    match entry():
+        Envelope.Plain(item) => return item.name

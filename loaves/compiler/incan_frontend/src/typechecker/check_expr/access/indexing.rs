@@ -222,11 +222,8 @@ impl TypeChecker {
                         // A numeric key of a narrower type is widened to the key type where it is lowered (RFC 009).
                         self.record_read_destination_if_compatible(index.span, &index_ty, key_ty);
                     } else {
-                        self.errors.push(errors::index_type_mismatch(
-                            &self.diagnostic_type(key_ty),
-                            &self.diagnostic_type(&index_ty),
-                            index.span,
-                        ));
+                        self.errors
+                            .push(self.index_type_mismatch(key_ty, &index_ty, index.span));
                     }
                     args[1].clone()
                 }
@@ -269,11 +266,8 @@ impl TypeChecker {
                 if !text_probe_for_text_key && self.types_compatible(&index_ty, &key_ty) {
                     self.record_read_destination_if_compatible(index.span, &index_ty, &key_ty);
                 } else if !text_probe_for_text_key {
-                    self.errors.push(errors::index_type_mismatch(
-                        &self.diagnostic_type(&key_ty),
-                        &self.diagnostic_type(&index_ty),
-                        index.span,
-                    ));
+                    self.errors
+                        .push(self.index_type_mismatch(&key_ty, &index_ty, index.span));
                 }
                 *value_ty
             }
