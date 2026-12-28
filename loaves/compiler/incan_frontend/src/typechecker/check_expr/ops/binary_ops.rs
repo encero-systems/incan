@@ -207,6 +207,7 @@ impl TypeChecker {
         operand_ty: ResolvedType,
         partner_ty: &ResolvedType,
     ) -> ResolvedType {
+        self.note_uninhabited_option_observation(operand, &operand_ty);
         if operand_ty.has_inference_hole()
             && self.collection_operand_context_is_determined(partner_ty)
             && self.types_compatible(&operand_ty, partner_ty)
@@ -765,6 +766,28 @@ impl TypeChecker {
         ResolvedType::Unknown
     }
 
+    /// Share a comparison's determined literal slots before completing an unobserved constructor side. Only
+    /// checked literal spines retain this context; arbitrary calls and identifiers cannot supply absence evidence.
+    fn settle_compared_literal_carriers(
+        &mut self,
+        (left, left_ty): (&Spanned<Expr>, ResolvedType),
+        (right, right_ty): (&Spanned<Expr>, ResolvedType),
+    ) -> (ResolvedType, ResolvedType) {
+        if !left_ty.has_inference_hole() && !right_ty.has_inference_hole() {
+            return (left_ty, right_ty);
+        }
+        let mut context = left_ty.clone();
+        super::super::fill_open_result_parts(&mut context, &right_ty, false);
+        self.retain_literal_carrier_types(left, &context);
+        self.retain_literal_carrier_types(right, &context);
+        let left_ty = self.body_ir_checked_value_type(left.span).cloned().unwrap_or(left_ty);
+        let right_ty = self.body_ir_checked_value_type(right.span).cloned().unwrap_or(right_ty);
+        (
+            self.settle_open_constructor_sides_in_place(left, left_ty),
+            self.settle_open_constructor_sides_in_place(right, right_ty),
+        )
+    }
+
     /// Adopt literal and constructor context before checking numeric, derived and explicit comparison contracts.
     pub(super) fn check_comparison_binary(
         &mut self,
@@ -780,6 +803,11 @@ impl TypeChecker {
         let left_ty = self.adopt_partner_type_for_open_result_constructor_operand(left, left_ty, &right_ty);
         let right_ty = self.adopt_partner_type_for_open_result_constructor_operand(right, right_ty, &left_ty);
         let equality = matches!(op, BinaryOp::Eq | BinaryOp::NotEq);
+        let (left_ty, right_ty) = if equality {
+            self.settle_compared_literal_carriers((left, left_ty), (right, right_ty))
+        } else {
+            (left_ty, right_ty)
+        };
         if equality
             && let Some(kind) = self.empty_collection_operand_kind(left)
             && self.empty_collection_operand_kind(right) == Some(kind)

@@ -43,13 +43,18 @@ fn assert_ends_at_stop(blocks: &str) {
     assert!(stop.is_some_and(|at| blocks[at..].contains("Unreachable")), "{blocks}");
 }
 
+/// Calls and intrinsic carriers evaluate their diverging operand without performing the unreachable operation.
 #[test]
-fn a_call_of_a_never_callee_ends_at_the_callee() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "from rust::demo import stop\n\ndef run() -> None:\n    value = stop()(1)\n    println(value)\n";
-    assert_ends_at_stop(&run_blocks(source)?);
+fn a_call_with_a_never_operand_ends_at_that_operand() -> Result<(), Box<dyn std::error::Error>> {
+    for value in ["stop()(1)", "Ok(stop())", "Err(stop())", "Some(stop())"] {
+        let source =
+            format!("from rust::demo import stop\n\ndef run() -> None:\n    value = {value}\n    println(value)\n");
+        assert_ends_at_stop(&run_blocks(&source)?);
+    }
     Ok(())
 }
 
+/// A destructuring after divergence produces no field reads or additional values.
 #[test]
 fn destructuring_a_never_value_ends_at_the_value() -> Result<(), Box<dyn std::error::Error>> {
     let source = "from rust::demo import stop\n\ndef run() -> None:\n    first, second = stop()\n    println(first)\n    \

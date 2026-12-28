@@ -66,6 +66,17 @@ fn in_function(lines: &str) -> String {
 fn an_expression_with_a_never_operand_is_never() -> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         ("    value = stop()(1)\n    println(value)", "stop()(1)"),
+        ("    value = Ok(stop())\n    println(value)", "Ok(stop())"),
+        ("    value = Err(stop())\n    println(value)", "Err(stop())"),
+        ("    value = Some(stop())\n    println(value)", "Some(stop())"),
+        (
+            "    value: Result[int, str] = Ok(stop())\n    println(value)",
+            "Ok(stop())",
+        ),
+        (
+            "    value: Option[int] = Some(stop())\n    println(value)",
+            "Some(stop())",
+        ),
         ("    value = held(stop())\n    println(value)", "held(stop())"),
         ("    value = stop().abs()\n    println(value)", "stop().abs()"),
         ("    value = stop().real\n    println(value)", "stop().real"),
@@ -100,6 +111,7 @@ fn an_expression_with_a_never_operand_is_never() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Bindings reached only after divergence preserve the Never control-flow type.
 #[test]
 fn the_names_a_never_value_binds_are_never() -> Result<(), Box<dyn std::error::Error>> {
     let iterated = in_function("    for item in stop():\n        println(item)");
@@ -117,6 +129,7 @@ fn the_names_a_never_value_binds_are_never() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// Await and propagation preserve divergence without inventing a materialized carrier.
 #[test]
 fn awaiting_or_propagating_a_never_value_is_never() -> Result<(), Box<dyn std::error::Error>> {
     let awaited = "from rust::demo import stop\n\n\nasync def run() -> None:\n    value = await stop()\n    \
@@ -136,6 +149,7 @@ fn awaiting_or_propagating_a_never_value_is_never() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// Conditional operands retain their branch join instead of making every path diverge.
 #[test]
 fn an_operand_evaluated_only_sometimes_keeps_the_joined_type() -> Result<(), Box<dyn std::error::Error>> {
     let and_right = in_function("    value = flag and stop()\n    println(value)");

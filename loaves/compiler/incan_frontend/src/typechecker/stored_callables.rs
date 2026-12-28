@@ -436,10 +436,17 @@ impl TypeChecker {
         if matches!(boundary, StoredBoundary::Returned)
             && let Some(capture) = self.untracked_returned_capture(expression)
         {
-            self.errors.push(CompileError::type_error(
-                format!("Cannot return a callable that borrows '{}'", capture.name),
-                expression.span,
-            ));
+            self.errors.push(
+                CompileError::type_error(
+                    format!("Cannot return a callable that borrows '{}'", capture.name),
+                    expression.span,
+                )
+                .with_hint(format!(
+                    "Take an Owned input, or bind an independent `{}.clone()` when cloning is supported, \
+                     before constructing the Callable and capture that new binding",
+                    capture.name,
+                )),
+            );
             self.note_checked_callable_storage(expression.span);
             return true;
         }

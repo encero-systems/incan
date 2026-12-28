@@ -162,7 +162,7 @@ impl TypeChecker {
     /// Such a constructor leaves its open side to the call (see the constructor check), and an argument whose type
     /// leaves a type parameter open binds it to nothing, so a later argument that fixes it wins: `pick(Err(2), 5)` for
     /// `def pick[T](r: Result[T, int], d: T)` takes `T` from `5`, whether `d` is a literal or not. A side no argument
-    /// fixes is then the enclosing function's `Result` side, or `None`, as for a constructor bound to a local, and the
+    /// fixes is then the enclosing function's `Result` side, or `Never`, as for a constructor bound to a local, and the
     /// call's parameter and result types say so.
     pub(super) fn settle_constructor_argument_sides(
         &self,

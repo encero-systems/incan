@@ -38,7 +38,8 @@ def either(names: list[str], early: bool) -> Callable[() -> int]:
 
 
 def repeated(name: str) -> Callable[(int) -> list[str]]:
-    run: Callable[(int) -> list[str]] = (count) => [name for _ in range(count)]
+    """Copy the captured name into each returned element so the closure stays reusable."""
+    run: Callable[(int) -> list[str]] = (count) => [name.clone() for _ in range(count)]
     return run
 
 

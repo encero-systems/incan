@@ -464,6 +464,18 @@ pub fn expression_type_not_inferred(ty: &str, example: &str, span: Span) -> Comp
         ))
 }
 
+/// Refuse retargeting a completed carrier's absent channel. Its native layout is already fixed; the intended
+/// payload needs context at the original constructor rather than a later reinterpretation.
+pub fn absent_payload_needs_context(source: &str, destination: &str, span: Span) -> CompileError {
+    CompileError::type_error(
+        format!("a completed absent payload cannot change from {source} to {destination}"),
+        span,
+    )
+    .with_stable_code(crate::diagnostics::stable::LOCAL_TYPE_NOT_INFERRED_CODE)
+    .with_primary_label("this carrier's absent payload was already completed")
+    .with_hint("Annotate the original constructor's destination with the intended payload type")
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

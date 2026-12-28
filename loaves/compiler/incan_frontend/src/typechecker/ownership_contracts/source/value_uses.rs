@@ -65,6 +65,34 @@ fn element_field_path(projection: &[super::Projection]) -> bool {
 }
 
 impl Builder<'_> {
+    /// Index formal-parameter reads once, without resolving names or visiting the event graph per value use. This
+    /// selects where a plain value may need an independent copy; it never ends a loan or grants transfer permission.
+    pub(super) fn index_parameter_reads(&mut self, body: &[Spanned<crate::ast::Statement>]) {
+        if self.prospective {
+            return;
+        }
+        for root in self.graph.permissions.keys() {
+            if let Root::Binding(identity) = root
+                && identity.kind == SemanticSourceTargetKind::Parameter
+                && !self.declared_constrained_inputs.contains(root)
+            {
+                self.parameter_last_reads
+                    .insert(identity.clone(), identity.declaration_span.start);
+            }
+        }
+        if self.parameter_last_reads.is_empty() {
+            return;
+        }
+        crate::ast_walk::any_spanned_expr_in_body(body, |_, span| {
+            if let Some(identity) = self.checker.type_info.resolved_identity(span)
+                && let Some(last) = self.parameter_last_reads.get_mut(identity)
+            {
+                *last = (*last).max(span.start);
+            }
+            false
+        });
+    }
+
     /// Compare two checked value types through the nominal scope this builder retained.
     pub(super) fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
         super::super::projection::same_checked_value_type_in(&self.nominal_scope, actual, expected)
@@ -104,7 +132,13 @@ impl Builder<'_> {
                 } else if direct && self.closed_call_result(value, &parameter.ty) {
                     Some(ValueUseKind::CallResult)
                 } else if self.ordinary_move(value, parameter, route)? {
-                    Some(ValueUseKind::Move)
+                    Some(
+                        if !self.prospective && self.ordinary_value_copy(value, &parameter.ty)? {
+                            ValueUseKind::Read
+                        } else {
+                            ValueUseKind::Move
+                        },
+                    )
                 } else {
                     None
                 };
@@ -190,11 +224,24 @@ impl Builder<'_> {
         }
     }
 
-    /// Ordinary source may copy a reusable plain value into storage. An invocation's captured input is already
-    /// owned by its environment, so storing it transfers that input unless the source explicitly clones it.
+    /// Ordinary bindings retain their checked copy adaptation in either source profile. An invocation's captured
+    /// input is already owned by its environment, so storing it transfers that input unless the source explicitly
+    /// clones it.
     fn ordinary_value_copy(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> Result<bool, Unavailable> {
-        if !self.prospective || !self.source_can_copy(expected) {
+        if !self.source_can_copy(expected) {
             return Ok(false);
+        }
+        if !self.prospective {
+            // Explicit bodies keep ordinary parameters' value contracts. A source with a recorded loan retains the
+            // established transfer-and-holder proof instead, including its refusal for a declared view.
+            return Ok(self.optional_place(value)?.is_some_and(|path| {
+                matches!(&path.place.root, Root::Binding(identity)
+                    if self.parameter_last_reads.get(identity).is_some_and(|last| *last > value.span.start)
+                        || (!self.loops.is_empty() && identity.kind == SemanticSourceTargetKind::Parameter))
+                    && !self.graph.captured_input(&path.place.root)
+                    && self.plain_whole_value(&path, expected)
+                    && !self.graph.loans.iter().any(|loan| loan.source.overlaps(&path.place))
+            }));
         }
         Ok(!self.captured_owner(value)?)
     }
@@ -665,7 +712,7 @@ impl Builder<'_> {
         if path.through.is_some()
             || !path.place.projection.is_empty()
             || self.borrowed_inputs.contains(&path.place.root)
-            || self.constrained.contains(&path.place.root)
+            || (self.constrained.contains(&path.place.root) && !self.graph.captured_input(&path.place.root))
         {
             return Ok(false);
         }
@@ -676,7 +723,8 @@ impl Builder<'_> {
             permission.transferable
                 && match route {
                     OrdinaryArgumentKind::Direct => {
-                        identity.kind == SemanticSourceTargetKind::Parameter
+                        (identity.kind == SemanticSourceTargetKind::Parameter
+                            || self.graph.captured_input(&path.place.root))
                             && !permission.exclusive
                             && !permission.writable
                     }
@@ -716,18 +764,23 @@ impl Builder<'_> {
             .is_some_and(|permission| permission.transferable);
         let plain_parameter = identity.kind == SemanticSourceTargetKind::Parameter
             && !self.declared_constrained_inputs.contains(&path.place.root)
-            && (matches!(expected, ResolvedType::Str)
-                || matches!(expected,
-                    ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)
-                        if matches!(self.checker.lookup_type_info(owner), Some(TypeInfo::Enum(_)))
-                            || self.source_nominal_identity(owner)
-                                .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Enum)));
+            && !self.checker.type_holds_borrow(expected)
+            && !self.checker.type_holds_native_loan(expected);
         let owned_input = self.explicit_owned_input(&path);
+        // An explicitly owned local has the same transfer authority as an owned input. Its initializer is already
+        // authenticated by source coverage; moving it into a field must not take the ordinary copy adaptation route.
+        let owned_local = identity.kind == SemanticSourceTargetKind::Local
+            && self.graph.owned_locals.contains_key(identity)
+            && !self.aliases.contains_key(identity);
         let held_owner = identity.kind == SemanticSourceTargetKind::Local
             && self.graph.dependent_locals.contains_key(identity)
             && !self.aliases.contains_key(identity);
         Ok(transferable
-            && (owned_input || plain_parameter || held_owner || self.independent_local(identity, &path.place.root)))
+            && (owned_input
+                || owned_local
+                || plain_parameter
+                || held_owner
+                || self.independent_local(identity, &path.place.root)))
     }
 
     /// A whole local owns independent storage only while no alias, retained loan, or explicit mode constrains it.
@@ -808,6 +861,28 @@ impl Builder<'_> {
                 .permissions
                 .get(&path.place.root)
                 .is_some_and(|permission| permission.transferable)
+    }
+
+    /// A match may own the fresh carrier of a dependency-free call. Its existing invocation proof still evaluates
+    /// every input once; neither a stored carrier nor a call whose result retains a loan gains this authority.
+    pub(super) fn independent_call_result(&self, value: &Spanned<Expr>) -> bool {
+        let Some(result_type) = self.checked_independent_result(value.span) else {
+            return false;
+        };
+        let mut call = value;
+        while let Expr::Paren(inner) | Expr::Try(inner) = &call.node {
+            call = inner;
+        }
+        // The entire carrier must be independent, including the error paths taken by any `?` wrappers. Check the
+        // outer result and whole call once, rather than revisiting every nested carrier type through the wrappers.
+        let call_type = if call.span == value.span {
+            result_type
+        } else if let Some(ty) = self.checked_independent_result(call.span) {
+            ty
+        } else {
+            return false;
+        };
+        self.checker.native_result_is_independent(call.span) || self.closed_call_result(call, call_type)
     }
 
     /// Whether one exact selected call, optionally unwrapped by `?`, has a dependency-free result equal to the

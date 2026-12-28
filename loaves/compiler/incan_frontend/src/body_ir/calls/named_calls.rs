@@ -271,6 +271,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// Lower intrinsic Result and Option payloads; same-spelled source declarations retain ordinary call dispatch.
+    /// A diverging payload is evaluated without constructing a carrier that execution can never reach.
     pub(super) fn lower_intrinsic_named_call(
         &mut self,
         callee: &ast::Spanned<ast::Expr>,
@@ -288,6 +289,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             && let Some(kind) = self.intrinsic_result_constructor(callee, span)
         {
             let result_ty = self.resolve_ty(span);
+            if matches!(result_ty, IncanType::Never)
+                && let Some(value) = self.lower_held_call_with_never_argument(call, out, |_, _| {})
+            {
+                return Some(value);
+            }
             let Some((ok_type, error_type)) = result_type_parts(&result_ty) else {
                 return Some(self.unsupported_operand(
                     format!("intrinsic Result constructor `{name}` without a resolved Result carrier"),
@@ -336,22 +342,25 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             ));
         }
 
-        if self.intrinsic_option_constructor(callee)
-            && type_args.is_empty()
-            && matches!(
-                self.resolve_ty(span).collection_arguments(CollectionTypeId::Option),
-                Some([_])
-            )
-            && let [ast::CallArg::Positional(payload)] = args
-        {
-            let payload = self.lower_expr_to_operand(payload, scope, out);
-            return Some(self.push_assign_temp(
-                bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, fixed_elements(vec![payload])),
-                self.resolve_ty(span),
-                scope,
-                hir_span_value,
-                out,
-            ));
+        if self.intrinsic_option_constructor(callee) && type_args.is_empty() {
+            let option_ty = self.resolve_ty(span);
+            if matches!(option_ty, IncanType::Never)
+                && let Some(value) = self.lower_held_call_with_never_argument(call, out, |_, _| {})
+            {
+                return Some(value);
+            }
+            if matches!(option_ty.collection_arguments(CollectionTypeId::Option), Some([_]))
+                && let [ast::CallArg::Positional(payload)] = args
+            {
+                let payload = self.lower_expr_to_operand(payload, scope, out);
+                return Some(self.push_assign_temp(
+                    bir::Rvalue::Aggregate(bir::AggregateKind::OptionSome, fixed_elements(vec![payload])),
+                    option_ty,
+                    scope,
+                    hir_span_value,
+                    out,
+                ));
+            }
         }
         None
     }

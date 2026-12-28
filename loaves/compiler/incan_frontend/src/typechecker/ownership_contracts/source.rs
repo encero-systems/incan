@@ -163,6 +163,10 @@ struct Builder<'a> {
     /// Locals bound to a closure, with every place and loan the closure holds. Retained capture loans permit a call
     /// or a loan to a parameter whose body only calls it.
     closures: BTreeMap<CanonicalSymbolId, closures::BoundClosure>,
+    /// Checked lexical Callable origins whose returned value outlives this frame.
+    returned_closures: BTreeSet<Span>,
+    /// Later checked reads select ordinary parameter materialization; graph analysis still owns loan liveness.
+    parameter_last_reads: BTreeMap<CanonicalSymbolId, usize>,
     /// Calls an `await` suspends on directly. A call to an async callable anywhere else would leave a future holding
     /// its loans, which is not modeled.
     awaited: BTreeSet<Span>,
@@ -326,7 +330,24 @@ fn build_graph(
         });
     }
     let mut builder = Builder::new(checker, identity, allow_fresh_aggregate_elements, span, ordinary_places);
+    builder.returned_closures = crate::typechecker::capturing_callables::returned_values(body)
+        .into_iter()
+        .filter_map(|value| {
+            let value = super::builtins::view_call(value);
+            if matches!(value.node, Expr::Closure(..)) {
+                Some(value.span)
+            } else {
+                let identity = checker.type_info.resolved_identity(value.span)?;
+                checker
+                    .capturing_callables
+                    .origins
+                    .get(&identity.declaration_span)
+                    .copied()
+            }
+        })
+        .collect();
     builder.inputs(parameters, identity)?;
+    builder.index_parameter_reads(body);
     if crate::closure_body::is_closure(identity) {
         builder.captured_inputs(span);
     }
@@ -474,6 +495,8 @@ impl<'a> Builder<'a> {
             carriers: BTreeMap::new(),
             taken_carriers: BTreeSet::new(),
             closures: BTreeMap::new(),
+            returned_closures: BTreeSet::new(),
+            parameter_last_reads: BTreeMap::new(),
             awaited: BTreeSet::new(),
             fresh_loop_locals: BTreeSet::new(),
             independent_locals: BTreeSet::new(),
@@ -627,7 +650,7 @@ impl<'a> Builder<'a> {
             Expr::ListComp(comprehension) => self.list_comprehension(comprehension, expression.span, incoming),
             Expr::DictComp(comprehension) => self.dict_comprehension(comprehension, expression.span, incoming),
             Expr::Match(scrutinee, arms) if let Some(result) = self.checked_independent_result(expression.span) => {
-                if !self.copied_match_subject(scrutinee) {
+                if !self.copied_match_subject(scrutinee) && !self.independent_call_result(scrutinee) {
                     self.require_source_profile(Unavailable {
                         span: expression.span,
                         reason: "expression needs checked call or dependency access facts".into(),

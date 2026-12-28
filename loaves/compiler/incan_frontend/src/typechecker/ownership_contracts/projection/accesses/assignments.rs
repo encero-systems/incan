@@ -124,12 +124,19 @@ impl SourceAccesses<'_, '_> {
         {
             return self.unpack_stored_slots(unpack, &source, through);
         }
+        let aggregate = self
+            .proof
+            .facts
+            .selected_aggregate_view(crate::typechecker::ownership_contracts::builtins::view_call(&unpack.value).span)
+            .is_some();
         let carried = unpack.name_spans.iter().zip(&unpack.names).any(|(&span, name)| {
             self.proof
                 .facts
                 .resolved_write_identity(span, name)
                 .is_some_and(|identity| {
-                    identity.declaration_span == span && self.proof.graph.local_loans.contains_key(identity)
+                    identity.declaration_span == span
+                        && (self.proof.graph.local_loans.contains_key(identity)
+                            || (aggregate && self.proof.graph.dependent_locals.contains_key(identity)))
                 })
         });
         if !carried {
@@ -157,6 +164,9 @@ impl SourceAccesses<'_, '_> {
                     }
                 }
                 None => {
+                    // Fresh aggregate views use the same initializer proof as whole bindings. A carrier extraction
+                    // retains its existing source dependency, which its expression replay already validates.
+                    let _ = self.proof.aggregate_view_local(&identity, &unpack.value)?;
                     self.known.insert(flow::Root::Binding(identity));
                 }
             }

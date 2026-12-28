@@ -190,7 +190,8 @@ impl TypeChecker {
     /// a `Clone` or `Debug` operation uses the same conformance relation whether the requirement was written or
     /// inferred. The inferred hash-key requirement keeps the derive check's treatment of unknown metadata (#1758).
     /// Source trait bounds retain their declaring identity even without type arguments. Implicit derives and Rust
-    /// capabilities keep their existing registry-owned relations.
+    /// capabilities keep their existing registry-owned relations. Trait values supply their own and inherited
+    /// instantiations, including traits without type parameters.
     pub fn type_satisfies_explicit_bound_info(
         &self,
         ty: &ResolvedType,
@@ -281,13 +282,18 @@ impl TypeChecker {
         }
 
         // ---- Nominal trait applications ----
-        if let ResolvedType::Generic(name, arguments) = ty
+        let trait_application = match ty {
+            ResolvedType::Named(name) => Some((name, &[][..])),
+            ResolvedType::Generic(name, arguments) => Some((name, arguments.as_slice())),
+            _ => None,
+        };
+        if let Some((name, arguments)) = trait_application
             && self.lookup_semantic_trait_info(name).is_some()
         {
             let supplied = TypeBoundInfo {
                 name: name.clone(),
                 source_name: self.trait_bound_source_name(name),
-                type_args: arguments.clone(),
+                type_args: arguments.to_vec(),
                 module_path: self.trait_bound_module_path(name),
                 implementation_type_params: Vec::new(),
                 inferred: false,

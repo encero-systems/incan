@@ -104,6 +104,10 @@ def borrowed_callable(callback: Callback) -> int:
 def indexed_value(slot: int) -> int:
     fs: list[Callable[() -> int]] = [three]
     return (fs[slot])()
+
+def returned(name: str) -> Callable[(int) -> list[str]]:
+    run: Callable[(int) -> list[str]] = (count) => [name.clone() for _ in range(count)]
+    return run
 "#;
     let (_, _, module) = super::seed::checked_callable_seed(source)?;
     let storage = module
@@ -113,6 +117,37 @@ def indexed_value(slot: int) -> int:
         .ok_or("missing closure static declaration")?;
     assert!(matches!(&storage.ty, super::IncanType::Function { params, .. }
         if matches!(params.as_slice(), [parameter] if parameter.name.is_none())));
+    let returned = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "returned")
+        .ok_or("missing returned Callable")?;
+    let (captures, environment) = returned
+        .block
+        .stmts
+        .iter()
+        .find_map(|statement| {
+            let super::bir::StatementKind::Assign {
+                rvalue:
+                    super::bir::Rvalue::Closure {
+                        captured_operands,
+                        body,
+                        ..
+                    },
+                ..
+            } = &statement.kind
+            else {
+                return None;
+            };
+            Some((captured_operands, body))
+        })
+        .ok_or("missing retained Callable environment")?;
+    assert!(
+        !environment.consumes_environment,
+        "owning the capture must preserve repeatable calls"
+    );
+    assert!(matches!(captures.as_slice(), [super::bir::Operand::Place(capture)]
+        if capture.fact == super::bir::OwnershipFact::Move && capture.last_use));
     for name in [
         "stored_local",
         "stored_static",

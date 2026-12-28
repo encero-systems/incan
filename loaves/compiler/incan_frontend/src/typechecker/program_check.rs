@@ -265,6 +265,7 @@ impl TypeChecker {
         self.diagnostic_owner_ranges.clear();
         self.body_open_diagnostics.clear();
         self.open_match_values.clear();
+        self.uninhabited_option_observations.clear();
         self.visibility_point = VisibilityPoint::Collecting;
         self.checking_nominal_scope.get_mut().take();
         self.validate_source_type_names = false;

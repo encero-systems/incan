@@ -1041,11 +1041,17 @@ impl Builder<'_> {
         }
     }
 
-    /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned and nested
-    /// constructed values own their fresh storage. Carrier payloads and list elements retain their separate checked
-    /// accesses; recognizing their new outer storage never makes a non-Copy payload a Copy read.
-    /// A source place with a non-Copy type is never reclassified as fresh merely because its last use is here.
+    /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned, independent
+    /// native results and nested constructed values own their fresh storage. Carrier payloads and list elements retain
+    /// their separate checked accesses; recognizing their new outer storage never makes a non-Copy payload a Copy
+    /// read. A source place with a non-Copy type is never reclassified as fresh merely because its last use is
+    /// here.
     pub(super) fn fresh_or_copy_field(&self, value: &Spanned<Expr>) -> bool {
+        // Native result dependency checking supplies the independence proof, rather than a constructor spelling.
+        // Evaluation below still authenticates every input transfer to that producer.
+        if self.checker.native_result_is_independent(value.span) {
+            return true;
+        }
         if super::super::builtins::carrier_construction(&self.checker.type_info, value).is_some() {
             return true;
         }

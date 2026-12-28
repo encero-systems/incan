@@ -3,7 +3,7 @@
 use incan_semantics_core::HirSourceSpan;
 
 use super::super::super::flow;
-use crate::ast::{BinaryOp, Condition, Expr, MatchBody, Spanned, Statement};
+use crate::ast::{BinaryOp, CallArg, Condition, Expr, MatchBody, Spanned, Statement};
 use crate::typechecker::ownership_contracts::CallableSource;
 
 /// Source event regions retain their producer order, but only these reconstructed edges establish execution.
@@ -262,8 +262,83 @@ impl SourcePaths<'_> {
                 &[&comprehension.key, &comprehension.value],
                 incoming,
             ),
+            Expr::Try(inner) | Expr::Unary(_, inner) => {
+                let incoming = self.expression(inner, incoming)?;
+                Ok(self.region(expression.span, incoming))
+            }
+            Expr::Call(callee, _, arguments) => {
+                if self
+                    .graph
+                    .invocations
+                    .get(&expression.span)
+                    .is_some_and(|call| call.receiver_evaluation.is_some())
+                    && let Expr::Field(receiver, _) = &callee.node
+                {
+                    self.call_paths(expression.span, Some(receiver), arguments, incoming)
+                } else {
+                    let incoming = self.expression(callee, incoming)?;
+                    self.call_paths(expression.span, None, arguments, incoming)
+                }
+            }
+            Expr::MethodCall(receiver, _, _, arguments) => {
+                self.call_paths(expression.span, Some(receiver), arguments, incoming)
+            }
             _ => Ok(self.region(expression.span, incoming)),
         }
+    }
+
+    /// Reconstruct eager input control flow inside its authenticated invocation markers. In particular, a temporary
+    /// comprehension completes its loop before the input borrow and call, rather than flattening its back edge.
+    fn call_paths(
+        &mut self,
+        span: HirSourceSpan,
+        receiver: Option<&Spanned<Expr>>,
+        arguments: &[CallArg],
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, &'static str> {
+        if let Some(receiver) = receiver {
+            let start = self
+                .graph
+                .invocations
+                .get(&span)
+                .and_then(|call| call.receiver_evaluation.as_ref())
+                .map(|evaluation| evaluation.start_node);
+            incoming = self.call_input_paths(receiver, start, incoming)?;
+        }
+        for (position, argument) in arguments.iter().enumerate() {
+            let (CallArg::Positional(value) | CallArg::Named(_, value)) = argument else {
+                return Err("operation paths require fixed call arguments");
+            };
+            let start = self
+                .graph
+                .invocations
+                .get(&span)
+                .and_then(|call| {
+                    call.arguments
+                        .get(position)
+                        .filter(|argument| argument.written_position == position)
+                })
+                .map(|argument| argument.evaluation.start_node);
+            incoming = self.call_input_paths(value, start, incoming)?;
+        }
+        Ok(self.region(span, incoming))
+    }
+
+    /// Consume the selected input's opening marker before its expression, then its closing accesses. The call
+    /// validator authenticates the interval and markers; this walk independently authenticates all execution edges.
+    fn call_input_paths(
+        &mut self,
+        value: &Spanned<Expr>,
+        start: Option<usize>,
+        incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, &'static str> {
+        let incoming = if start == Some(self.next) {
+            vec![self.node(incoming)?]
+        } else {
+            incoming
+        };
+        let incoming = self.expression(value, incoming)?;
+        Ok(self.region(value.span, incoming))
     }
 
     /// Rebuild nested comprehension loops and filter skip paths from the source clause order.

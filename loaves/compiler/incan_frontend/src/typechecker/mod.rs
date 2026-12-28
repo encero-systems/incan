@@ -544,6 +544,9 @@ pub struct TypeChecker {
     body_open_diagnostics: Vec<CompileError>,
     /// Match results with provisional carrier types, checked again after contextual constraints settle.
     open_match_values: HashSet<Span>,
+    /// Exact reads that inspect an absent Option's tag or whole representation without extracting its payload.
+    /// Final empty-local settlement consults these spans after every determining use has checked.
+    uninhabited_option_observations: HashSet<Span>,
     /// Completed declaration/default/initializer outputs, separate from callable statement outputs.
     checked_declarations: Vec<std::sync::Arc<body_check::CheckedBodyView>>,
     /// Declaration-family records emitted at their settlement boundary, before any module product observes them.

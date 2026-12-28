@@ -12,6 +12,31 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 use super::{TypeChecker, fill_open_result_parts};
 
 impl TypeChecker {
+    /// Retain a whole-carrier observation of an exact empty Option local. Delay completion until the body's final
+    /// settlement so a later write or typed use still supplies its real payload rather than an early bottom type.
+    pub(in crate::typechecker::check_expr) fn note_uninhabited_option_observation(
+        &mut self,
+        value: &Spanned<Expr>,
+        ty: &ResolvedType,
+    ) {
+        if ty.option_inner_type().is_none() {
+            return;
+        }
+        if let Expr::Paren(inner) = &value.node {
+            self.note_uninhabited_option_observation(inner, ty);
+        } else if matches!(value.node, Expr::Ident(_))
+            && self.type_info.resolved_identity(value.span).is_some_and(|identity| {
+                self.type_info
+                    .expressions
+                    .body_ir_empty_collection_requirements
+                    .contains_key(identity)
+            })
+        {
+            self.candidate_set_write(|checker| &mut checker.uninhabited_option_observations, &value.span);
+            self.uninhabited_option_observations.insert(value.span);
+        }
+    }
+
     /// Retain compatible open Option/Result parts and empty list elements of checked source literals from the type
     /// settled by their binding or peers. Concrete leaves, arbitrary calls, identifiers and spreads remain untouched.
     pub(in crate::typechecker) fn retain_literal_carrier_types(
@@ -206,10 +231,13 @@ impl TypeChecker {
         value: &Spanned<Expr>,
         mut ty: ResolvedType,
     ) -> ResolvedType {
+        self.note_uninhabited_option_observation(value, &ty);
         if self.closure_depth == 0 {
             self.allow_body_ir_empty_collection_read(value);
         }
-        if literal_type_has_unknown(&ty) && self.observation_holes_are_uninhabited(value) && seal_literal_holes(&mut ty)
+        if literal_type_has_unknown(&ty)
+            && self.observation_holes_are_uninhabited(value)
+            && seal_uninhabited_payload(&mut ty)
         {
             self.retain_literal_carrier_types(value, &ty);
         }
@@ -301,7 +329,7 @@ pub(super) fn literal_type_has_unknown(ty: &ResolvedType) -> bool {
 }
 
 /// The proof has established that no value inhabits these holes. Preserve every determined component in place.
-fn seal_literal_holes(ty: &mut ResolvedType) -> bool {
+pub(in crate::typechecker) fn seal_uninhabited_payload(ty: &mut ResolvedType) -> bool {
     match ty {
         ResolvedType::Unknown => {
             *ty = ResolvedType::Never;
@@ -310,7 +338,7 @@ fn seal_literal_holes(ty: &mut ResolvedType) -> bool {
         ResolvedType::Generic(_, args) | ResolvedType::Tuple(args) => {
             let mut changed = false;
             for argument in args {
-                changed |= seal_literal_holes(argument);
+                changed |= seal_uninhabited_payload(argument);
             }
             changed
         }

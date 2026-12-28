@@ -200,8 +200,15 @@ impl Builder<'_> {
                     if !captures.borrowed.is_empty() || captures.consumes_environment {
                         return Err(stop);
                     }
-                    if !self.prospective {
-                        self.require_source_profile(stop)?;
+                    // A repeatable environment with no loans owns all its retained captures. Its construction
+                    // record authenticates those reads and transfers in either source profile.
+                    if self
+                        .graph
+                        .closures
+                        .get(&captures.expression)
+                        .is_none_or(|capture| capture.local.as_ref() != Some(&identity))
+                    {
+                        return Err(stop);
                     }
                 }
                 match self.aliases.get(&identity) {
