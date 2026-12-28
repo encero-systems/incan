@@ -218,7 +218,7 @@ def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
     text = json_text(checked_result)?
     work = json_result(checked_result.require("work"))?
     assert count(work, "body_evaluations")? == 1, text
-    assert count(work, "body_reuses")? == 2, text
+    assert count(work, "body_reuses")? == 3, text
     return Ok(None)
 
 
@@ -382,6 +382,8 @@ def changed_buffer_receipts(root: Path, binary: str) -> Result[None, str]:
         stop_example_engine(binary, store)?
     saved_answer = saved?
     assert not required_flag(saved_answer, "ok")?, json_text(saved_answer)?
+    save_error = required_text(saved_answer, "error")?
+    assert "helper.incn" in save_error, save_error
     answer = diagnosed?
     text = json_text(answer)?
     assert not required_flag(answer, "ok")?, text

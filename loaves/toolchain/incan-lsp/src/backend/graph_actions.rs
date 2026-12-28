@@ -5,7 +5,7 @@ use tower_lsp::lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, Position, Range, TextEdit, Url, WorkspaceEdit,
 };
 
-use super::live_documents::resolved;
+use super::live_documents::{file_path, resolved};
 use super::{Declaration, HashMap, Program, span_to_range};
 
 /// The name an unknown-symbol diagnostic reports.
@@ -44,7 +44,7 @@ pub(super) fn import_action(
     hits: &[serde_json::Value],
     edit: impl FnOnce(&str) -> TextEdit,
 ) -> Option<CodeActionOrCommand> {
-    let document = resolved(&uri.to_file_path().ok()?);
+    let document = resolved(&file_path(uri)?);
     let mut candidates = hits.iter().filter(|hit| {
         hit["path"]
             .as_str()
