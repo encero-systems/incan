@@ -9,8 +9,11 @@ mod elf_loader;
 mod job_pipe;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(test, target_os = "macos"))]
+mod macho_loader;
 #[cfg(target_os = "macos")]
 mod macos;
+mod native_file;
 mod program;
 
 pub use elf_loader::own_program_loader;

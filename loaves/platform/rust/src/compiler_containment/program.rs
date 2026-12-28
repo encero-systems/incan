@@ -35,9 +35,10 @@ pub struct ProgramContainment {
 /// process grants name: a spawn grant never has to name the launched executable. Callers must supply the already
 /// filtered environment and exclude network grants that the host cannot enforce. A launch whose spawn grant names an
 /// executable inside one of its write grants, under its own path or as a hard link, or that loads a startup file from
-/// inside one, is refused before anything starts. The canonical program is checked first as a startup file. On Linux,
-/// loader environment paths receive that same check without adding read grants. The returned child is retained by the
-/// existing Oven launch owner.
+/// inside one, is refused before anything starts. The program's recorded spelling and resolved file are checked first
+/// as startup locations. On Linux, loader environment paths receive that same check without adding read grants.
+/// Recorded library search folders in the program and startup carriers are checked on Linux and macOS.
+/// The returned child is retained by the existing Oven launch owner.
 pub fn contained_program(
     command: &mut Command,
     program: String,
@@ -61,14 +62,27 @@ pub fn contained_program(
         ));
     }
     let write = canonical_paths(rights.write)?;
-    let loaded = std::iter::once(program.as_path()).chain(rights.startup.iter().map(Path::new));
+    let selected = loader_program_path(command)?;
+    let loaded = std::iter::once(selected.as_path()).chain(rights.startup.iter().map(Path::new));
     let mut names = write_names::WriteNames::new(&write);
     startup::check(loaded, &mut names)?;
-    #[cfg(target_os = "linux")]
-    {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let interpreter = {
+        #[cfg(target_os = "linux")]
         let loader = loader_environment::locations(command, &rights.environment)?;
-        startup::check_loader(&loader, &mut names)?;
-    }
+        #[cfg(target_os = "macos")]
+        let loader = Vec::new();
+        startup::check_recorded(
+            &program,
+            &selected,
+            std::iter::once(selected.as_path()).chain(rights.startup.iter().map(Path::new)),
+            loader,
+            &mut names,
+            command,
+        )?
+    };
+    #[cfg(target_os = "macos")]
+    let _ = interpreter;
     refuse_writable_executables(&execute, &mut names)?;
     let startup = canonical_paths(rights.startup)?;
     // The process rights come from the grant alone. The launched executable belongs to the launch: the host executes it
@@ -90,7 +104,7 @@ pub fn contained_program(
     command.env_clear().envs(rights.environment);
     #[cfg(target_os = "linux")]
     {
-        super::linux::prepare_program(command, &program, &grant, may_spawn)?;
+        super::linux::prepare_program(command, &program, interpreter.as_deref(), &grant, may_spawn)?;
         command.stdin(stdin).stdout(stdout).stderr(stderr);
         spawn_unmasked(command)
             .map_err(|error| io::Error::new(error.kind(), format!("governed program start: {error}")))
@@ -108,6 +122,16 @@ pub fn contained_program(
             io::ErrorKind::Unsupported,
             "no governed program containment mechanism for this host",
         ))
+    }
+}
+
+/// Retain the path used to open the program without following links; the selected physical file is checked separately.
+fn loader_program_path(command: &Command) -> io::Result<PathBuf> {
+    let path = Path::new(command.get_program());
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
     }
 }
 
@@ -147,14 +171,10 @@ fn refuse_writable_executables(execute: &[PathBuf], names: &mut write_names::Wri
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod recorded_folders;
 mod startup;
 mod write_names;
-
-/// Check explicit startup files with a fresh per-launch write-name index.
-#[cfg(test)]
-fn refuse_writable_startup<'a>(startup: impl IntoIterator<Item = &'a Path>, write: &[PathBuf]) -> io::Result<()> {
-    startup::check(startup, &mut write_names::WriteNames::new(write))
-}
 
 /// The most links one startup path may pass through before the launch is refused.
 const STARTUP_LINK_LIMIT: usize = 40;
@@ -262,7 +282,7 @@ fn steps(path: &Path) -> impl Iterator<Item = Step> + '_ {
     })
 }
 
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 mod loader_environment;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

@@ -9,7 +9,7 @@ use std::{
     os::unix::process::CommandExt,
 };
 
-use super::{ProgramContainment, contained_program, loader_environment, refuse_writable_startup};
+use super::{ProgramContainment, contained_program, loader_environment};
 
 /// A fixture directory or file owned by one test invocation.
 struct Fixture(PathBuf);
@@ -202,6 +202,9 @@ fn controlling_terminal(command: &mut Command) -> io::Result<(fs::File, Stdio)> 
 #[test]
 #[ignore = "started by the governed program launch test"]
 fn owned_program_probe() -> io::Result<()> {
+    if let Some(root) = std::env::var_os("INCAN_TEST_DELETED_DIRECTORY") {
+        return recorded::deleted_directory_probe(PathBuf::from(root));
+    }
     let root = PathBuf::from(std::env::var_os("INCAN_TEST_PROGRAM_FIXTURE").ok_or(io::ErrorKind::NotFound)?);
     assert!(std::env::var_os("INCAN_TEST_EXCLUDED").is_none());
     assert_eq!(fs::read_to_string(root.join("readable"))?, "readable");
@@ -431,9 +434,16 @@ fn ending_probe() -> io::Result<()> {
 
 /// A fresh canonical folder for one test, with an executable file `tool` and an ordinary file `notes` in it.
 fn tool_folder(name: &str) -> io::Result<Fixture> {
-    let path = std::env::temp_dir().join(format!("incan-{name}-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("incan-{name}-{}-{nonce}-{number}", std::process::id()));
     fs::create_dir(&path)?;
-    let folder = Fixture(path.canonicalize()?);
+    let mut folder = Fixture(path);
+    folder.0 = folder.0.canonicalize()?;
     fs::copy(GRANTED, folder.0.join("tool"))?;
     fs::write(folder.0.join("notes"), "notes")?;
     Ok(folder)
@@ -671,6 +681,30 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
             );
         }
     }
+    let program = std::env::current_exe()?.canonicalize()?;
+    let linked = written.join("program-link");
+    std::os::unix::fs::symlink(&program, &linked)?;
+    let mut command = Command::new(&linked);
+    let refusal = contained_program(
+        &mut command,
+        program.to_string_lossy().into_owned(),
+        ProgramContainment {
+            read: Vec::new(),
+            write: vec![written.to_string_lossy().into_owned()],
+            execute: Vec::new(),
+            startup: Vec::new(),
+            environment: Vec::new(),
+        },
+        Stdio::null(),
+        Stdio::null(),
+        Stdio::null(),
+    )
+    .err()
+    .ok_or_else(|| io::Error::other("program named through writable link admitted"))?
+    .to_string();
+    assert!(refusal.contains(&linked.to_string_lossy().to_string()), "{refusal}");
+    assert!(refusal.contains("host.fs.write"), "{refusal}");
+    fs::remove_file(linked)?;
     // Loader-selected files use the same path check; no library bytes are executed by this fixture.
     let mut command = Command::new("unused");
     command.current_dir(&folder.0);
@@ -708,6 +742,7 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
         "{message}"
     );
     loader_search_scope(&command, &folder.0, &library, &written, &search)?;
+    recorded::recorded_search_scope(&folder.0)?;
     let named = folder.0.join("notes").to_string_lossy().into_owned();
     let environment = vec![("LD_PRELOAD".into(), format!("{named}:./notes ./notes").into())];
     assert_eq!(loader_environment::locations(&command, &environment)?.len(), 3);
@@ -1004,6 +1039,37 @@ fn a_startup_path_that_cannot_be_walked_is_refused() -> io::Result<()> {
     Ok(())
 }
 
+/// A system shell and the toolchain-built test program start beside a scratch write grant. macOS sh re-executes its
+/// bash variant, so that variant is explicitly granted and recorded as a startup file.
+#[test]
+fn system_and_toolchain_programs_start_beside_a_write_grant() -> io::Result<()> {
+    let folder = tool_folder("system-launch")?;
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "true"]);
+    #[cfg(target_os = "macos")]
+    let variant = vec!["/bin/bash".to_owned()];
+    #[cfg(target_os = "linux")]
+    let variant: Vec<String> = Vec::new();
+    let output = contained_program(
+        &mut command,
+        "/bin/sh".to_owned(),
+        ProgramContainment {
+            read: Vec::new(),
+            write: vec![folder.0.to_string_lossy().into_owned()],
+            execute: variant.clone(),
+            startup: variant,
+            environment: Vec::new(),
+        },
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    )?
+    .wait_with_output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(launch_with(Vec::new(), vec![folder.0.clone()])?.status.success());
+    Ok(())
+}
+
 /// A startup file beside a write grant is admitted, with a spawn grant and without.
 #[test]
 fn a_startup_file_beside_a_write_grant_is_admitted() -> io::Result<()> {
@@ -1091,3 +1157,5 @@ fn hard_link_probe() -> io::Result<()> {
 #[test]
 #[ignore = "started by the write grant launch tests"]
 fn writable_launch_probe() {}
+
+mod recorded;
