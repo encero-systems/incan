@@ -762,7 +762,11 @@ def installed_rust_library(
         )
     # 2. A filename selects a candidate; only the complete producer proof authorizes its reuse.
     directory = artifact.parent()
-    verify_macro_sdk(directory.joinpath(macro_receipt_name()), toolchain.sysroot)?
+    if let Some(reason) = verify_macro_sdk(directory.joinpath(macro_receipt_name()), toolchain.sysroot)?:
+        if not Path(declared.library).is_file():
+            return Err(f"installed native {declared.crate_name}: {reason}; source missing: {declared.library}")
+        if not request.check_only:
+            return Ok(None)
     state = installed_native_state(directory)?
     _ = written_home()?
     make_directory(state)?
@@ -1087,7 +1091,8 @@ def refresh_baked_rust_graph(
     if has_macro_grant(native) and not directory.joinpath(macro_receipt_name()).is_file():
         return Ok(None)
     if has_macro_grant(native):
-        verify_macro_sdk(directory.joinpath(macro_receipt_name()), toolchain.sysroot)?
+        if verify_macro_sdk(directory.joinpath(macro_receipt_name()), toolchain.sysroot)? is not None:
+            return Ok(None)
 
     written = retain_rust_library_graph(facet, declared, artifact, arguments, environment, request, toolchain, native)?
     current = rust_library_producer_key(

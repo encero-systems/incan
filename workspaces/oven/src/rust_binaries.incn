@@ -157,9 +157,12 @@ model PreparedRustBinary:
         selected = view_binary(
             self.store, fact, self.output_name, self.directory, current.provenance, self.execute, sysroot,
         )?
+        binary = match selected:
+            Some(value) => value
+            None => return Err(f"{self.name}: Apple SDK changed while publishing; rebuild with the selected SDK")
         self.registration.commit([current.digest])?
         println(f"compiled {self.name}")
-        return Ok(selected)
+        return Ok(binary)
 
 
 pub def compile_binary(
@@ -296,18 +299,21 @@ def view_baked_binary(
             if not reusable_members(fact, required):
                 return Ok(None)
             result = view_binary(store, fact, output_name, directory, key.provenance, execute, sysroot)?
+            if result is None:
+                return Ok(None)
             registration.commit([key.digest])?
             trace(f"unit {name} rust binary: reused")
             println(f"reused {name}")
-            return Ok(Some(result))
+            return Ok(result)
 
 
 def view_binary(
     store: Path, fact: Fact, output: str, directory: Path, origins: list[str], execute: bool, sysroot: str,
-) -> Result[BuiltBinary, str]:
+) -> Result[Option[BuiltBinary], str]:
     """
-    Publish the dependency scan and executable. A test harness keeps a payload-named file in the same directory,
-    because its linker may resolve the pinned Rust runtime relative to that directory.
+    Publish the dependency scan and executable, returning a miss when recorded SDK content is stale.
+    A test harness keeps a payload-named file in the same directory because its linker may resolve the pinned Rust
+    runtime relative to that directory.
     """
     binary = directory.joinpath(output)
     mut launch = binary.clone()
@@ -327,8 +333,9 @@ def view_binary(
         sdk = macro_sdk_receipt(directory.joinpath(receipt))
         if fact_member(fact, sdk.name()) is not None:
             view(store, fact, sdk.name(), sdk)?
-        verify_macro_sdk(directory.joinpath(receipt), sysroot)?
-    return Ok(BuiltBinary(view=binary.0, launch=launch.0))
+        if verify_macro_sdk(directory.joinpath(receipt), sysroot)? is not None:
+            return Ok(None)
+    return Ok(Some(BuiltBinary(view=binary.0, launch=launch.0)))
 
 
 pub def binary_arguments(

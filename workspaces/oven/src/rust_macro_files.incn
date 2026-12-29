@@ -38,8 +38,14 @@ pub def place_macro_receipt(receipt: Path, destination: Path) -> Result[None, st
     return Ok(None)
 
 
-pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[None, str]:
-    """Validate a governed receipt's exact selected SDK against this machine."""
+pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[Option[str], str]:
+    """Authenticate SDK evidence; return a stale reason for content changes and errors for invalid receipts.
+
+    1. Authenticate and decode any SDK receipt before considering reuse.
+    2. Accept identity-only receipts without resolving a local SDK.
+    3. Compare content-dependent evidence; callers rebuild stale products when source is available.
+    """
+    # 1. Missing or modified promised evidence is an error, never a rebuildable SDK change.
     if not receipt.is_file():
         return Ok(None)
     document = read_json(receipt)?
@@ -49,13 +55,24 @@ pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[None, str]:
     path = macro_sdk_receipt(receipt)
     if promised != path.name() or not path.is_file():
         return Err(f"{receipt.0}: missing governed Apple SDK receipt")
-    root = sdk_root(sysroot)?
-    if root == "":
-        return Err(f"{receipt.0}: governed receipt requires an Apple SDK")
     encoded = read_bytes(path)?
     if hexlify(sha256.digest(encoded)) != required_text(document, "sdk_digest")?:
         return Err(f"{receipt.0}: governed Apple SDK receipt digest differs")
-    return decode_sdk_receipt(encoded)?.validate(Path(root))
+    recorded = decode_sdk_receipt(encoded)?
+    # 2. Identity documents describe the capture but contribute no compilation or link input.
+    if not recorded.uses_sdk_files():
+        return Ok(None)
+    # 3. Keep SDK staleness distinct from unauthenticated producer evidence.
+    root = sdk_root(sysroot)?
+    selected = match root == "":
+        true => "none"
+        false => match recorded.validate(Path(root)):
+            Ok(_) => return Ok(None)
+            Err(reason) => f"{root}: {reason}"
+    return Ok(Some(
+        f"recorded Apple's macOS SDK {recorded.name} {recorded.version} ({recorded.build}); selected SDK {selected}; "
+        + "select the recorded SDK or install a toolchain built for the selected SDK",
+    ))
 
 
 pub def checked_macro_inputs(project: Path, names: list[str]) -> Result[list[str], str]:
