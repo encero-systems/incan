@@ -1,0 +1,33 @@
+"""One project-owned model, independent of the dependency's identical model name."""
+
+from std.primitives.reflection import Walk, Reconstruct
+from pub::records import Place as Record
+from std.primitives.crumb import decode, encode, operation_budget
+
+
+pub model Place with Walk, Reconstruct:
+    """The project's location has its own persistent namespace."""
+
+    pub name: str = "home"
+
+
+pub def round_trip() -> Result[str, str]:
+    """
+    1. Encode equal fields under the two declared model namespaces.
+    2. Reconstruct each model with its own identity.
+    """
+    # 1. Equal type names and fields still have distinct package identities.
+    record = Record()
+    local = Place(name=record.name)
+    local_bytes = encode(local, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    record_bytes = encode(record, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    assert decode[Place](record_bytes, operation_budget().map_err((error) => error.message())?).is_err()
+    # 2. Test linkage retains the same identities as ordinary program linkage.
+    restored_local = decode[Place](local_bytes, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    restored_record = decode[Record](record_bytes, operation_budget().map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    assert restored_local.name == local.name and restored_record.name == record.name
+    return Ok(restored_record.name)

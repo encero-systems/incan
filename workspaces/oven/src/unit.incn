@@ -659,7 +659,7 @@ def project_loaves(
     Compute the public libraries of build, run and test from their one selected dependency graph.
 
     1. Index the active target facets, including Loaves selected by `loaf` plus `path`.
-    2. Follow each producer once, reusing its binding for direct aliases before transitive package names.
+    2. Follow producers once, preserving direct aliases and omitting the owning root from transitive names.
     3. Bind each standard package through its canonical toolchain route, once.
 
     A Loaf contributes an Incan library exactly when its selected source root holds `lib.incn`, regardless of its
@@ -708,7 +708,8 @@ def project_loaves(
     while index < len(reached):
         key = reached[index]
         let facet: Borrowed[LocalFacet] = active.facets[facets[key]]
-        if key not in direct:
+        # A test may reach its own normal facet through a helper; its source namespace is already owned here.
+        if key not in direct and facet.project != own.root:
             project = intake_result(read_project(Path(facet.project), reader))?
             if project.intent.name not in ambient:
                 if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:

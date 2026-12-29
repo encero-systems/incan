@@ -13,7 +13,7 @@ const JSON_ROOT: str = "keys/root.json"
 
 pub def index_root_member(members: list[str]) -> Result[str, str]:
     """Select the format only from the root record the index holds; ambiguous or absent roots refuse."""
-    roots = [member for member in members if member in [ROOT_FILE, JSON_ROOT]]
+    roots = [member for member in members if member == ROOT_FILE or member == JSON_ROOT]
     if len(roots) != 1:
         return Err("the registry index must hold exactly one root record")
     return Ok(roots[0])
@@ -122,7 +122,7 @@ pub class IndexReader:
     @staticmethod
     pub def open(root: Path) -> Result[IndexReader, str]:
         """Admit exactly the root the physical index holds, without examining package file contents."""
-        members = [member for member in [ROOT_FILE, JSON_ROOT] if root.joinpath(member).is_file()]
+        members = [member for member in [str(ROOT_FILE), str(JSON_ROOT)] if root.joinpath(member).is_file()]
         member = index_root_member(members)?
         path = root.joinpath(member)
         if member == ROOT_FILE:
