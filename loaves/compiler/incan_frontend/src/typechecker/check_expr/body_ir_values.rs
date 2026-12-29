@@ -118,7 +118,7 @@ impl TypeChecker {
         }
         if let Expr::Paren(inner) = &expression.node {
             self.retain_contextual_literal_type(inner, expected, declaration, template);
-            if let Some(ty) = self.type_info.expressions.body_ir_expr_types.get(&inner.span).cloned() {
+            if let Some(ty) = self.type_info.body_ir_expression_type(inner.span).cloned() {
                 self.type_info
                     .expressions
                     .body_ir_expr_types
@@ -249,12 +249,12 @@ impl TypeChecker {
         }
     }
 
-    /// Read an additive executable contract before the legacy contextual snapshot.
+    /// Read a source result's additive executable contract before its contextual snapshot. Native constant ABI
+    /// overrides belong to literal lowering and must not propagate into enclosing source expressions or inferred
+    /// bindings.
     pub(in crate::typechecker) fn body_ir_checked_value_type(&self, span: Span) -> Option<&ResolvedType> {
         self.type_info
-            .expressions
-            .body_ir_expr_types
-            .get(&span)
+            .body_ir_expression_type(span)
             .or_else(|| self.type_info.calls.body_ir_constructor_types.get(&span))
             .or_else(|| self.type_info.calls.body_ir_call_result_types.get(&span))
             .or_else(|| self.type_info.expr_type(span))

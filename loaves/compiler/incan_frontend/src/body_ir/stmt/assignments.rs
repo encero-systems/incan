@@ -229,8 +229,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
-    /// Select the checked binding carrier before lowering the assigned value. Explicit annotations and atomic
-    /// newtype storage keep their contract; inferred ordinary bindings may use the retained executable result.
+    /// Select the checked binding carrier before lowering the assigned value. Explicit annotations and atomic newtype
+    /// storage keep their contract; inferred ordinary bindings may use the retained executable result.
     pub(super) fn assignment_binding_type(
         &mut self,
         assignment: &ast::AssignmentStmt,
@@ -249,22 +249,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .map(|ty| self.checked_type(ty))
             .or_else(|| self.callable_value_ty(&assignment.value))
             .unwrap_or_else(|| self.resolve_ty(assignment.value.span));
-        // A `mut` local owns what it holds: a native `&'static str` constant initializes owned text storage, so a
-        // later text value can replace it, rather than fixing the local to the constant's native `&str`.
-        let mutable_static_text = assignment.binding == ast::BindingKind::Mutable
-            && self
-                .type_info
-                .rust
-                .checked_constants
-                .contains_key(&assignment.value.span);
         if assignment.ty.is_none()
             && !atomic_storage
-            && !mutable_static_text
             && let Some(returned) = self
                 .type_info
-                .expressions
-                .body_ir_expr_types
-                .get(&assignment.value.span)
+                .body_ir_expression_type(assignment.value.span)
                 .or_else(|| {
                     self.type_info
                         .calls

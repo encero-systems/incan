@@ -125,14 +125,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Retain the checker's concrete executable constructor/call type when an open caller context masks it; otherwise
     /// use the contextual expression type. Canonical Result reads keep their retained channels; missing facts remain
-    /// [`IncanType::Unknown`], never guessed from source names.
-    /// Canonical local Result reads retain closed constructor channels without replacing fixed contextual channels.
-    /// While one evaluation of a chained value written per target is lowered, that target's types for the value's
-    /// nodes come first (see [`Self::type_overrides`]), then the settled type of a `Result` constructor whose open
-    /// side its destination fixes (see [`Self::settled_types`]).
-    /// A checked lexical read whose contextual type remains caller-open takes its active local's retained type by
-    /// full canonical binding identity. A concrete checked member read keeps its branch refinement: the matched
-    /// local's union storage must not replace it before place lowering retains the payload projection.
+    /// [`IncanType::Unknown`], never guessed from source names. Canonical local Result reads retain closed constructor
+    /// channels without replacing fixed contextual channels. While one evaluation of a chained value written per target
+    /// is lowered, that target's types for the value's nodes come first (see [`Self::type_overrides`]), then the
+    /// settled type of a `Result` constructor whose open side its destination fixes (see [`Self::settled_types`]). A
+    /// checked lexical read whose contextual type remains caller-open takes its active local's retained type by full
+    /// canonical binding identity. A concrete checked member read keeps its branch refinement: the matched local's
+    /// union storage must not replace it before place lowering retains the payload projection. A native constant's ABI
+    /// types its RustItem literal, not the source expression result: the checked source type owns any adaptation at
+    /// that ingress, before indexing, iteration or a text helper observes the value.
     pub(super) fn resolve_ty(&self, span: ast::Span) -> IncanType {
         if let Some(ty) = checked_bridge::constructor_storage(span, self.type_info) {
             return ty;
@@ -145,7 +146,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         let native = self.type_info.body_ir_newtypes.expression_type(span, self.type_info);
         let checked = native
-            .or_else(|| self.type_info.expressions.body_ir_expr_types.get(&span))
+            .or_else(|| self.type_info.body_ir_expression_type(span))
             .or_else(|| self.type_info.calls.body_ir_constructor_types.get(&span))
             .or_else(|| self.type_info.calls.body_ir_call_result_types.get(&span))
             .or_else(|| self.type_info.calls.inferred_call_result_types.get(&span))

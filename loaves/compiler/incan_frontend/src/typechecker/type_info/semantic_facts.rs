@@ -428,6 +428,16 @@ impl TypeCheckInfo {
         self.expressions.expr_types.get(&span)
     }
 
+    /// Return a retained source expression result override. A native constant's override is its literal ABI, not a
+    /// result type; source result propagation and Body IR therefore use the checked source type instead. Native item
+    /// lowering reads that ABI explicitly from the native constant fact.
+    pub(crate) fn body_ir_expression_type(&self, span: Span) -> Option<&ResolvedType> {
+        self.expressions
+            .body_ir_expr_types
+            .get(&span)
+            .filter(|_| !self.rust.checked_constants.contains_key(&span))
+    }
+
     /// Admit registry-owned task, race and synchronization carriers without granting an equal-spelled source owner
     /// any SDK authority. Both checking and Body IR use this same provenance boundary.
     pub(crate) fn runtime_owner_admitted(&self, id: surface_types::SurfaceTypeId) -> bool {
