@@ -55,6 +55,7 @@ fn governed_program_keeps_read_write_and_environment_separate() -> io::Result<()
         &mut command,
         program,
         ProgramContainment {
+            receipts: None,
             read: vec![readable.to_string_lossy().into_owned()],
             write: vec![writable.to_string_lossy().into_owned()],
             execute: Vec::new(),
@@ -263,6 +264,7 @@ fn a_spawn_grant_need_not_name_the_launched_executable() -> io::Result<()> {
         &mut command,
         program,
         ProgramContainment {
+            receipts: None,
             read: Vec::new(),
             write: Vec::new(),
             execute,
@@ -341,6 +343,7 @@ fn the_launch_admits_exactly_its_own_executable() -> io::Result<()> {
         &mut command,
         program,
         ProgramContainment {
+            receipts: None,
             read: Vec::new(),
             write: Vec::new(),
             execute,
@@ -479,6 +482,7 @@ fn launch_loading(
         &mut command,
         program,
         ProgramContainment {
+            receipts: None,
             read: Vec::new(),
             write: text(write),
             execute: text(execute),
@@ -593,6 +597,7 @@ fn the_launched_executable_inside_a_write_grant_is_refused() -> io::Result<()> {
                 &mut command,
                 program.to_string_lossy().into_owned(),
                 ProgramContainment {
+                    receipts: None,
                     read: Vec::new(),
                     write: vec![write.to_string_lossy().into_owned()],
                     execute: execute.clone(),
@@ -689,6 +694,7 @@ fn a_startup_file_inside_a_write_grant_is_refused() -> io::Result<()> {
         &mut command,
         program.to_string_lossy().into_owned(),
         ProgramContainment {
+            receipts: None,
             read: Vec::new(),
             write: vec![written.to_string_lossy().into_owned()],
             execute: Vec::new(),
@@ -1054,6 +1060,7 @@ fn system_and_toolchain_programs_start_beside_a_write_grant() -> io::Result<()> 
         &mut command,
         "/bin/sh".to_owned(),
         ProgramContainment {
+            receipts: None,
             read: Vec::new(),
             write: vec![folder.0.to_string_lossy().into_owned()],
             execute: variant.clone(),
@@ -1108,6 +1115,7 @@ fn a_hard_link_from_a_read_only_file_into_a_write_grant_is_refused() -> io::Resu
         &mut command,
         program,
         ProgramContainment {
+            receipts: None,
             read: vec![readable.to_string_lossy().into_owned()],
             write: vec![written.to_string_lossy().into_owned()],
             execute: Vec::new(),

@@ -84,6 +84,10 @@ pub use host_conventions::{
 };
 
 pub use program_alias::{prepare_program_alias, publish_program_alias};
+pub use receipt_pipes::{
+    ReportedRun, adopt_receipt_run, bind_receipt_pipe, finish_receipt_run, launch_receipts, reporting_receipts,
+    run_reported, standalone_receipts,
+};
 mod access_checks;
 mod closing;
 mod compiler_containment;
@@ -109,9 +113,12 @@ mod process_table;
 mod program_alias;
 mod program_replacement;
 mod programs;
+mod receipt_pipes;
 mod request_jobs;
 mod search_path;
 mod stamp_clock;
+#[cfg(unix)]
+mod stream_drain;
 #[cfg(test)]
 mod test_folder;
 #[cfg(windows)]

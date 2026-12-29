@@ -301,13 +301,12 @@ fn capture(command: &mut Command) -> io::Result<(u32, Output)> {
         .stderr(Stdio::piped())
         .spawn()?;
     let pid = child.id();
-    // A reader that cannot start drops its stream, so the compiler sees a closed pipe instead of a full one.
-    let stderr = child.stderr.take().map(|mut stream| {
-        std::thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            stream.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    });
+    // Unbounded and to the end: every byte of the compiler's diagnostics, in order. A drain that cannot start drops its
+    // stream, so the compiler sees a closed pipe instead of a full one.
+    let stderr = child
+        .stderr
+        .take()
+        .map(|stream| crate::stream_drain::Drain::start(stream, None, None));
     let mut stdout = Vec::new();
     let read = match child.stdout.take() {
         Some(mut stream) => stream.read_to_end(&mut stdout).map(|_| ()),
@@ -316,9 +315,7 @@ fn capture(command: &mut Command) -> io::Result<(u32, Output)> {
     let status = ended(&mut child)?;
     read?;
     let stderr = match stderr {
-        Some(reader) => reader?
-            .join()
-            .map_err(|_| io::Error::other("the stderr reader panicked"))??,
+        Some(drain) => drain?.finish()?.bytes,
         None => Vec::new(),
     };
     Ok((pid, Output { status, stdout, stderr }))

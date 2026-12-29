@@ -8,8 +8,9 @@ from rust::incan_authority::authority import (
 from pub::incan_platform.environment_names import environment_name_key
 from rust::std::env import vars_os
 from rust::std::ffi import OsString
+from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio
-from pub::incan_platform.children import launcher_policy, program_loader, start_contained_program
+from pub::incan_platform.children import launch_receipts, launcher_policy, program_loader, start_contained_program
 from rust::incan_lang::lang::stdlib import HOST_AUTHORITY_PACKAGE
 from rust::incan_loaf_names import artifact_stem
 from std.environ import get_optional
@@ -193,7 +194,7 @@ pub def transport_policy(mut command: BorrowedMut[Command], selected: Option[str
 pub def start_governed(
     program: str, mut command: BorrowedMut[Command], authority: Borrowed[LaunchAuthority],
     loader_files: list[str], stdin: Stdio, stdout: Stdio, stderr: Stdio, cases: Option[str] = None,
-    temporary: Option[tuple[str, str]] = None,
+    temporary: Option[tuple[str, str]] = None, receipts: bool = false,
 ) -> Result[Child, str]:
     """
     Apply the selected policy through the shared native platform before any authored code can run. A test launch's
@@ -201,7 +202,8 @@ pub def start_governed(
     named by the host's variables (`TMPDIR` on Unix, `TEMP` and `TMP` on Windows): the directory and the variables are
     one provision, granted in the policy the program decides by, and the containment is projected from that policy
     alone. The command's own environment changes, such as a test runner's removed executable
-    store, apply before the grant.
+    store, apply before the grant. With `receipts`, a program of a reported run gets its receipt pipe, recording the
+    grant selected here, as the one descriptor it keeps besides its streams.
     """
     for path in loader_files:
         if not Path(path).is_file():
@@ -210,12 +212,23 @@ pub def start_governed(
         Some(provision) => authority.with_private_directory(provision.0, provision.1)?
         None => authority.clone()
     environment = launch_environment(command, selected, cases, temporary)
+    mut pipe: Option[File] = None
+    if receipts:
+        pipe = launch_receipt_pipe(selected)?
     return start_contained_program(
         command, program, selected.read, selected.write, selected.execute, environment, stdin, stdout, stderr,
-        startup=loader_files,
+        startup=loader_files, receipts=pipe,
     ).map_err(
         (error) => f"cannot launch governed program: {error}",
     )
+
+
+pub def launch_receipt_pipe(authority: Borrowed[LaunchAuthority]) -> Result[Option[File], str]:
+    """
+    The write end of a new receipt pipe for a program launched under `authority`, recording the grant it issues, when
+    this Oven runs a reported command; otherwise none.
+    """
+    return launch_receipts(authority).map_err((error) => f"cannot open the receipt pipe: {error}")
 
 
 pub def launch_environment(

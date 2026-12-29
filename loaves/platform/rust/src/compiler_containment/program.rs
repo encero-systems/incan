@@ -27,6 +27,9 @@ pub struct ProgramContainment {
     pub startup: Vec<String>,
     /// The complete environment carried into the child.
     pub environment: Vec<(OsString, OsString)>,
+    /// The write end of the program's receipt pipe, when the launcher was asked for a run report: the one descriptor
+    /// the program keeps besides its streams, named to it by its receipt channel.
+    pub receipts: Option<fs::File>,
 }
 
 /// Start one governed program with an explicit environment and three caller-owned streams.
@@ -102,9 +105,20 @@ pub fn contained_program(
         job_pipe: None,
     };
     command.env_clear().envs(rights.environment);
+    let receipts = rights
+        .receipts
+        .map(crate::receipt_pipes::descriptor_channel)
+        .transpose()?;
+    if let Some((value, _)) = &receipts {
+        command.env(incan_std_primitives::authority::RECEIPT_DESCRIPTOR_CHANNEL, value);
+    }
     #[cfg(target_os = "linux")]
     {
         super::linux::prepare_program(command, &program, interpreter.as_deref(), &grant, may_spawn)?;
+        // Kept after the containment sweep, so the receipt pipe is the one descriptor it leaves open.
+        if let Some((_, pipe)) = receipts {
+            crate::receipt_pipes::keep_descriptor(command, pipe);
+        }
         command.stdin(stdin).stdout(stdout).stderr(stderr);
         spawn_unmasked(command)
             .map_err(|error| io::Error::new(error.kind(), format!("governed program start: {error}")))
@@ -112,12 +126,16 @@ pub fn contained_program(
     #[cfg(target_os = "macos")]
     {
         let mut wrapped = super::macos::prepare_program(command, &grant, may_spawn)?;
+        // Kept after the containment sweep, so the receipt pipe is the one descriptor it leaves open.
+        if let Some((_, pipe)) = receipts {
+            crate::receipt_pipes::keep_descriptor(&mut wrapped, pipe);
+        }
         wrapped.stdin(stdin).stdout(stdout).stderr(stderr);
         spawn_unmasked(&mut wrapped)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (read, write, may_spawn, stdin, stdout, stderr);
+        let _ = (read, write, may_spawn, stdin, stdout, stderr, receipts);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no governed program containment mechanism for this host",
@@ -395,6 +413,7 @@ mod refusal_tests {
         command.args(["--exact", &writer, "--ignored"]);
         let mut start = |selected: &std::path::Path| {
             let rights = ProgramContainment {
+                receipts: None,
                 read: Vec::new(),
                 write: vec![folder.to_string_lossy().into_owned()],
                 execute: Vec::new(),

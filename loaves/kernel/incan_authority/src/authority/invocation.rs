@@ -15,10 +15,53 @@ pub const INVOCATION_AUTHORITY_CHANNEL: &str = "INCAN_PROGRAM_AUTHORITY";
 pub const AUTHORITY_CEILING_FILE: &str = "INCAN_AUTHORITY_CEILING_FILE";
 /// The test runner's channel naming the cases one launch of a test executable runs.
 pub const TEST_CASES_CHANNEL: &str = "INCAN_TEST_CASES";
+/// The launcher's channel naming the write end of the pipe a launched program sends its operation receipts on,
+/// spelled by [`ReceiptDescriptor`].
+pub const RECEIPT_DESCRIPTOR_CHANNEL: &str = "INCAN_PROGRAM_RECEIPTS";
+/// The channel naming, to the Oven that runs a reported command, the write end of the pipe it sends the evidence of
+/// the programs it launched on, spelled by [`ReceiptDescriptor`].
+pub const RUN_EVIDENCE_CHANNEL: &str = "INCAN_RUN_EVIDENCE";
 /// The environment names a launcher or test runner sets for its own use. A program never hands one to a child: the
 /// runtime writes its own policy for a child it starts, and the other names belong to the launch alone.
-pub const LAUNCHER_RESERVED_ENVIRONMENT: [&str; 3] =
-    [INVOCATION_AUTHORITY_CHANNEL, AUTHORITY_CEILING_FILE, TEST_CASES_CHANNEL];
+pub const LAUNCHER_RESERVED_ENVIRONMENT: [&str; 5] = [
+    INVOCATION_AUTHORITY_CHANNEL,
+    AUTHORITY_CEILING_FILE,
+    TEST_CASES_CHANNEL,
+    RECEIPT_DESCRIPTOR_CHANNEL,
+    RUN_EVIDENCE_CHANNEL,
+];
+
+/// A pipe descriptor a launcher hands a program: its number, and the device and inode of the pipe it is open on, so a
+/// program that inherits the channel's value without the descriptor never writes to anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReceiptDescriptor {
+    /// The inherited descriptor number; never a standard stream.
+    pub descriptor: i32,
+    /// The pipe's device.
+    pub device: u64,
+    /// The pipe's inode.
+    pub inode: u64,
+}
+
+impl ReceiptDescriptor {
+    /// Read the channel's value, `FD:DEVICE:INODE`, or `None` for any other text or a standard stream's number.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut fields = value.split(':');
+        let descriptor = fields.next()?.parse::<i32>().ok()?;
+        let device = fields.next()?.parse::<u64>().ok()?;
+        let inode = fields.next()?.parse::<u64>().ok()?;
+        (fields.next().is_none() && descriptor > 2).then_some(Self {
+            descriptor,
+            device,
+            inode,
+        })
+    }
+
+    /// The channel's value for this descriptor.
+    pub fn spelling(&self) -> String {
+        format!("{}:{}:{}", self.descriptor, self.device, self.inode)
+    }
+}
 
 /// The variables that name a test launch's private directory on this host: `TMPDIR` on Unix, and on Windows `TEMP` and
 /// `TMP`, the two its programs read for their temporary folder. They are not reserved: a program may set them for a
@@ -131,7 +174,21 @@ impl InvocationAuthority {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAUNCHER_RESERVED_ENVIRONMENT, launcher_reserved};
+    use super::{LAUNCHER_RESERVED_ENVIRONMENT, ReceiptDescriptor, launcher_reserved};
+
+    /// A descriptor value reads back as written, and a standard stream or malformed value names no descriptor.
+    #[test]
+    fn a_receipt_descriptor_reads_back_and_refuses_other_text() {
+        let written = ReceiptDescriptor {
+            descriptor: 7,
+            device: 16_777_231,
+            inode: 42,
+        };
+        assert_eq!(ReceiptDescriptor::parse(&written.spelling()), Some(written));
+        for refused in ["", "7", "7:1", "2:1:1", "7:1:1:1", "-1:1:1", "x:1:1", "7:1:-1"] {
+            assert_eq!(ReceiptDescriptor::parse(refused), None, "{refused}");
+        }
+    }
 
     /// A reserved name is reserved in every spelling that finds the same variable on this host, and in no other.
     #[test]

@@ -1,0 +1,33 @@
+# behavior: `run --report json` lists the requested, granted and refused capabilities and one receipt for each checked operation, a refusal the program handles included (#3542).
+# cli-commands:
+#   run --mode governed --allow host.env.read:key=REPORT_ALLOWED --report json
+#   oven run --mode governed --allow host.env.read:key=REPORT_ALLOWED --report json
+# environment:
+#   REPORT_ALLOWED=available
+#   REPORT_REFUSED=also-available
+# expect-stdout-contains:
+#     "authority_reporting": "enabled",
+#     "complete": true,
+#     "diagnostics": [],
+#     "mode": "governed",
+#         "program": 1,
+#       "host.env.read:key=REPORT_ALLOWED"
+#         "capability": "host.env.read",
+#         "reason": "out_of_scope",
+#         "status": "allowed"
+#         "status": "denied"
+# expect-exit: 0
+
+from std.environ import get
+from std.runtime import CapabilityDenied
+
+
+def main() -> Result[None, str]:
+    """Read one granted variable and handle the refusal of another."""
+    match get("REPORT_ALLOWED"):
+        Ok(value) => assert value == "available"
+        Err(_) => return Err("the granted environment read failed")
+    match get("REPORT_REFUSED"):
+        Err(CapabilityDenied(_)) => pass
+        _ => return Err("an ungranted environment read was not refused")
+    return Ok(None)

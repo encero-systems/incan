@@ -13,6 +13,10 @@ pub mod authority;
 mod authority_decisions;
 mod canonical_symbols;
 pub mod environment_names;
+pub mod receipt_records;
+pub mod receipts;
+pub mod run_evidence;
+pub mod run_report;
 mod source_span;
 mod source_targets;
 

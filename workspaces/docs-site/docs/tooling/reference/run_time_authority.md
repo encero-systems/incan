@@ -6,15 +6,25 @@
 
 | Mode | An operation no grant covers | Launch | Operation receipts |
 | --- | --- | --- | --- |
-| `observe` | Runs. | Contained only under a [host ceiling](#host-ceiling). | None retained. |
-| `permissive` | Runs. | Contained only under a host ceiling. | None retained. |
-| `governed` | Refused. | [Contained](#contained-launch). | None retained. |
+| `observe` | Runs. | Contained only under a [host ceiling](#host-ceiling). | One per checked operation, allowed or refused, with `--report json`. |
+| `permissive` | Runs. | Contained only under a host ceiling. | None. |
+| `governed` | Refused. | [Contained](#contained-launch). | One per checked operation, allowed or refused, with `--report json`. |
 
 The default mode is `observe` for `run` and `governed` for `test`. [`--mode`](cli_reference.md#unit-options) and the manifest's [`mode`](project_configuration.md#toolincanauthority) select another. An executable that `run` or `test` did not launch, and that a contained program did not start, runs in `observe` mode with no grants and no ceiling. A child of a contained program receives that program's policy, as [Contained launch](#contained-launch) describes.
 
 A host ceiling and a [lexical restriction](#lexical-restriction) refuse what they exclude in every mode. Under a host ceiling, an operation also needs a grant in every mode. An operation covered by its grants, ceiling and restrictions may proceed in every mode.
 
-`run` and `test` expose no operation receipt file or run-time authority report in any mode. A refusal is available through the operation's `CapabilityDenied` return value or task diagnostic, as its reference specifies. A refusal handled by the program has no separate audit record.
+`run` and `test` with `--report json` print a run report once the command has ended, or write it to the file `--report-output PATH` names; see [Run report](#run-report). Without `--report`, no receipt is kept, and a refusal is available only through the operation's `CapabilityDenied` return value or task diagnostic, as its reference specifies.
+
+## Run report
+
+`--report json` runs the command as it runs without the option, with the command's standard output on standard error, and prints one JSON document on standard output once the command has ended; `--report-output PATH` writes the document to `PATH` instead. The command's exit status is unchanged. Without `--report`, nothing is recorded and no program is given a receipt channel.
+
+Each launched program's own runtime records its receipts and sends them to the Oven that launched it, over a channel of that program's own; the report states what those runtimes recorded and the launcher received. In `observe` and `governed`, every checked operation of a launched program is one receipt, also when the program handles the refusal. A receipt names the capability as a grant names it, `operation`, the requesting operation, the mode, `observed`, `allowed` or `denied`, the refusal's reason, the request's source span, and the requested scope. A launched program's own descendants have no channel of their own: when a launched program starts another program and does not take up its own channel first, the receipts that program writes are recorded under the launched program. Once a program has taken up its channel, the programs it starts have none, and their operations are not in the report. A program written in Rust, such as a `[[rust.bin]]` or a Rust test harness, is a recording program when it calls Incan code that makes a checked operation, and its receipts are in the report. A program that ends without having taken up its channel, as one that runs no Incan code does, is listed in `programs` with `"records": false` and the reason; its native code is bound by the launch's containment alone. In `permissive`, a program records no receipts, and a report whose programs all ran in `permissive` says `"authority_reporting": "disabled"`.
+
+The requested and granted capabilities and the ceiling in the report come from the launcher's own record of the grant it issued to each program. `programs` lists each launched program in launch order with its mode, its receipt count, whether it records, and, for one that records, whether its evidence is complete. A program's evidence is complete when it delivered its final receipts, dropped none, and stayed within the bounds: 4 MiB and 16,384 receipts per program, at most 16 scope entries and 1 KiB per text in one receipt, and the memory the report allows receipts: 160 MiB per program and 256 MiB per run, counting each receipt as decoded, in the document and in its printed text. An Incan program with no checked operation delivers a final count of 0 and is complete. `complete` is `true` only when the launcher reported every program it launched and the evidence of each one that records is complete; a program that was ended before its final receipts, went past a bound, left its channel unused but held by a program it started, had several programs write to its channel at once, or was launched while 64 receipt pipes were already open makes it `false`, and each such program has a `RECEIPTS_INCOMPLETE` diagnostic that names it by its place in launch order. A run whose launcher sent no evidence, as on Windows, has the diagnostic `LAUNCHER_EVIDENCE_MISSING`.
+
+A receipt keeps no operation's input or result. A scope value, in a receipt or in a capability list, is shown only when it is an environment variable's name (`key` of `host.env.read`) or an HTTP method (`method` of `host.http.request`) and the program's grant names exactly that value for that capability; every other value is withheld, and the report names only its dimension. A refused operation's own diagnostic, what the program prints or returns when it is denied, is not part of the report and is unchanged by it. The report's `cost` gives the programs, receipts, batches, bytes and dropped receipts of the run.
 
 ## Grant strings
 

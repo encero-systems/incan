@@ -15,10 +15,10 @@ oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
 oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
-oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
+oven run [PATH] [UNIT OPTIONS] [--report json [--report-output PATH]] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
-oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
+oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS] [--report json [--report-output PATH]]
 oven describe-unit PATH [--unattended] [--executable] [UNIT OPTIONS]
 oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 oven owner stop
@@ -35,11 +35,11 @@ oven env list [--format text|json] [--project PATH] | show [ENV] [--format text|
 
 incan --help | -h | help
 incan --version
-incan run [--direct] [PATH | -c CODE] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
+incan run [--direct] [PATH | -c CODE] [UNIT OPTIONS] [--report json [--report-output PATH]] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 incan check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 incan lint [PATH] [UNIT OPTIONS]
 incan explain CODE [--format text|json]
-incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
+incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS] [--report json [--report-output PATH]]
 incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [--report json [--report-output PATH]] [UNIT OPTIONS]
 incan fmt [--check] [--diff] [PATH...]
 incan inspect codegraph PATH [GRAPH OPTIONS]
@@ -248,7 +248,7 @@ Trust controls only whether unattended preparation and the language server may r
 
 ## `oven run`
 
-`PATH` names an Incan entry source or a directory. A directory, or no `PATH`, selects the Loaf at or above it, whose program is selected as for [`oven build`](#oven-build); outside a Loaf the command exits `1`. On `incan run`, `-c CODE` or `--command CODE` runs `CODE`, a whole module, as direct source, as `--direct` runs a file; when `CODE` does not contain `def main`, the module also gets a `main` that does nothing. `oven run` refuses it. Arguments after `--` are passed to the program. `--argv0 TEXT` sets the program's argument zero. Repeatable `--program-entry PATH` adds program entries. The compiled program inherits stdin, stdout and stderr; its exit status is the command's exit status. When a signal ends the program, the command writes ``COMMAND run: the program was ended by signal N (NAME)`` on stderr, where `COMMAND` is `incan` or `oven`, and exits `128` plus `N`, the status a shell reports for it. A direct-source run whose process becomes the program ends by that signal itself.
+`PATH` names an Incan entry source or a directory. A directory, or no `PATH`, selects the Loaf at or above it, whose program is selected as for [`oven build`](#oven-build); outside a Loaf the command exits `1`. On `incan run`, `-c CODE` or `--command CODE` runs `CODE`, a whole module, as direct source, as `--direct` runs a file; when `CODE` does not contain `def main`, the module also gets a `main` that does nothing. `oven run` refuses it. Arguments after `--` are passed to the program. `--report json` prints the run's [authority report](run_time_authority.md#run-report) on stdout once the program has ended, with the program's stdout on stderr; `--report-output PATH` writes it to `PATH` instead. `test` takes the same two options. `--argv0 TEXT` sets the program's argument zero. Repeatable `--program-entry PATH` adds program entries. The compiled program inherits stdin, stdout and stderr; its exit status is the command's exit status. When a signal ends the program, the command writes ``COMMAND run: the program was ended by signal N (NAME)`` on stderr, where `COMMAND` is `incan` or `oven`, and exits `128` plus `N`, the status a shell reports for it. A direct-source run whose process becomes the program ends by that signal itself.
 
 An uncaught bounds failure on a list read prints the `IndexError` message and the authored `path:line:column` when that location is available.
 

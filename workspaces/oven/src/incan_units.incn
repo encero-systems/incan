@@ -17,7 +17,7 @@ from pub::incan_platform.names import folder_name, name_leads_to
 
 from graph_interop import record_program_origin
 from rust::incan_loaf_names import native_crate_name
-from rust::std::fs import read_link
+from rust::std::fs import File, read_link
 from rust::std::env import temp_dir
 from rust::std::env::consts import OS
 from pub::incan_platform.host_conventions import harness_program
@@ -118,8 +118,10 @@ from pub::incan_platform.trace import Operation
 from pub::incan_platform.error_text import io_result
 from target_selection import PLAN_SUFFIX, compile_only, cross_target, output_profile, plan_inputs, selected_target
 from pub::incan_platform.target_names import TargetNames
-from program_authority import ProgramPolicy, catalog_path, start_governed, transport_policy
-from pub::incan_platform.children import check_program_grants, spawn_unmasked
+from program_authority import ProgramPolicy, catalog_path, launch_receipt_pipe, start_governed, transport_policy
+from pub::incan_platform.children import (
+    bind_receipt_pipe, check_program_grants, reporting_receipts, spawn_unmasked, standalone_receipts,
+)
 
 
 pub model CheckedUnit:
@@ -1145,12 +1147,12 @@ pub class ProgramLaunch:
 
     pub def start(
         self, mut command: BorrowedMut[Command], stdin: Stdio, stdout: Stdio, stderr: Stdio,
-        cases: Option[str] = None, temporary: Option[tuple[str, str]] = None,
+        cases: Option[str] = None, temporary: Option[tuple[str, str]] = None, receipts: bool = false,
     ) -> Result[Child, str]:
         """
         Start the selected program under the same request for CLI runs and both kinds of test harness. A contained
         test's private `temporary` directory, with the run's scratch it lies directly inside, is the one place it may
-        write besides its policy's grants.
+        write besides its policy's grants. With `receipts`, a program of a reported run gets its receipt pipe.
         """
         match self.authority:
             Some(selected) =>
@@ -1158,13 +1160,27 @@ pub class ProgramLaunch:
                     physical = io_result(Path(self.program).resolve())?
                     return start_governed(
                         physical.0, command, selected, self.loader_files, stdin, stdout, stderr, cases, temporary,
+                        receipts,
                     )
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
+        pipe = self.receipt_pipe(receipts)?
+        bind_receipt_pipe(command, pipe).map_err((error) => f"cannot hand on the receipt pipe: {error}")?
         if let Some(group) = cases:
             command.env(str(TEST_CASES_CHANNEL), group)
         command.stdin(stdin).stdout(stdout).stderr(stderr)
         return spawn_unmasked(command).map_err((error) => f"cannot start {self.logical}: {error}")
+
+    def receipt_pipe(self, wanted: bool) -> Result[Option[File], str]:
+        """
+        The write end of a new receipt pipe for this launch, recording the grant it selected, when `wanted` and this
+        Oven runs a reported command; otherwise none.
+        """
+        if not wanted:
+            return Ok(None)
+        return match self.authority:
+            Some(selected) => launch_receipt_pipe(selected)
+            None => standalone_receipts().map_err((error) => f"cannot open the receipt pipe: {error}")
 
     pub def run(mut self, arguments: list[str], argv0: Option[str], wait: bool) -> Result[i32, str]:
         """
@@ -1187,14 +1203,17 @@ pub class ProgramLaunch:
                     if OS == "macos" and argv0 is not None and argv0 != Some(self.logical):
                         return Err("governed launch cannot set a custom --argv0 on macOS")
                     trace(f"program authority {selected.decision} for {self.digest}")
-                    mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit())?
+                    mut child = self.start(command, Stdio.inherit(), Stdio.inherit(), Stdio.inherit(), receipts=true)?
                     terminal = child.wait().map_err((error) => str(error))
                     self.release_pin()
                     return Ok(waited_status(terminal?, "run", "the program"))
                 transport_policy(command, Some(selected.policy))
             None => transport_policy(command, None)
-        # 2. A waiting launcher ends its hold only after the child has exited; Unix may replace it instead.
-        waiting = wait or trace_failed or self.scratch is not None
+        pipe = self.receipt_pipe(true)?
+        bind_receipt_pipe(command, pipe).map_err((error) => f"cannot hand on the receipt pipe: {error}")?
+        # 2. A waiting launcher ends its hold only after the child has exited; Unix may replace it instead. A reported
+        #    run waits, so it reads the program's receipts to the end.
+        waiting = wait or trace_failed or self.scratch is not None or reporting_receipts()
         finished = run_program(command, waiting).map_err((error) => f"cannot run {self.logical}: {error}")
         self.release_pin()
         return Ok(waited_status(finished?, "run", "the program"))
