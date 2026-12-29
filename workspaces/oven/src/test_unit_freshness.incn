@@ -18,7 +18,7 @@ from bakery import fact_file, find, forget_verified, seal, staging
 from bakery_views import observed_file_digest, remember_file_digest
 from compiler_refusals import check_or_replay, compile_or_replay, refusal_identity
 from clove_units import CloveConfigurationUnit, CloveUnit
-from incan_units import executable_outputs, test_report, view_executable
+from incan_units import executable_outputs, executable_view, test_report, view_executable
 from observation import file_digest, file_metadata
 from rust_target import decoded
 from testing import tests_binary
@@ -214,7 +214,7 @@ def verify_generated_vocabulary_relocation(root: Path) -> Result[None, str]:
     write(original_source, source)?
     unit.source = original_source.0
     original = unit_key(unit, setup.toolchain)?
-    output = root.joinpath("consumer/target/incan/loaves/app/.state")
+    output = loaf_build_dir(root.joinpath("consumer").0, "app").joinpath(".state")
     unit.build_output = Some(output.0)
     unit.source = output.joinpath("vocabulary/main.incn").0
     write(Path(unit.source), source)?
@@ -767,7 +767,7 @@ def outcome_streams(
     """Compile or check `setup` with a request-local console; what that console received, as one text."""
     mut selected = toolchain.clone()
     selected.console = console.0
-    description = setup.root.joinpath("target").joinpath("incan").joinpath("units").joinpath("app.json")
+    description = descriptor_path(setup.root.joinpath("target/incan/units"), "app")
     if kind == "check":
         assert check_or_replay(setup.unit, selected, description, "text", store, key)? == 1
     else:

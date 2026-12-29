@@ -129,6 +129,19 @@ pub def frozen_result(value: FrozenList[int]) -> FrozenList[int]:
 
 "#;
 
+/// The issued artifacts of an ordinary Oven build, read directly from its existing report.
+#[derive(serde::Deserialize)]
+struct NativeFixtureBuild {
+    artifacts: Vec<NativeFixtureArtifact>,
+}
+
+/// One output whose kind and exact location are owned by Oven, not reconstructed by the fixture.
+#[derive(serde::Deserialize)]
+struct NativeFixtureArtifact {
+    kind: String,
+    path: PathBuf,
+}
+
 /// Compile direct writable, lent shared, and cloneable erased callable environments.
 #[test]
 fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
@@ -197,7 +210,7 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         .current_dir(project)
         .arg("build")
         .arg(&file)
-        .args(["--profile", "release"])
+        .args(["--profile", "release", "--report", "json"])
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -206,10 +219,15 @@ fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std:
         )
         .into());
     }
+    let report: NativeFixtureBuild = serde_json::from_slice(&output.stdout)?;
+    let [archive] = report.artifacts.as_slice() else {
+        return Err("the callable fixture build must issue exactly one archive".into());
+    };
+    assert_eq!(archive.kind, "library");
     assert!(
-        project
-            .join("target/incan/loaves/callable_lending/release/libcallable_lending.rlib")
-            .is_file()
+        archive.path.is_file(),
+        "missing callable archive: {}",
+        archive.path.display()
     );
     Ok(())
 }

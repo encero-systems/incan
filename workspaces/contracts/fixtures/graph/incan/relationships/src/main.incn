@@ -10,15 +10,15 @@
 #   src/main.incn --query defs contextual_helper
 #   src/main.incn --query callers contextual_helper
 # expect-stdout-contains:
-#   declaration provider::helper src/provider.incn:1
-#   call main src/main.incn:29
-#   call provider::helper src/main.incn:29
-#   reference provider::helper src/main.incn:29
-#   import provider::helper src/main.incn:23
-#   declaration graph_checked::main::checked_helper deps/checked/src/lib.incn:6
-#   call main src/main.incn:30
-#   declaration graph_context::main::contextual_helper context/src/lib.incn:1
-#   call graph_context::main::contextual context/src/lib.incn:8
+#   declaration relationships::provider::helper src/provider.incn:1
+#   call relationships::main src/main.incn:29
+#   call relationships::provider::helper src/main.incn:29
+#   reference relationships::provider::helper src/main.incn:29
+#   import relationships::provider::helper src/main.incn:23
+#   declaration graph_checked::lib::checked_helper deps/checked/src/lib.incn:6
+#   call relationships::main src/main.incn:30
+#   declaration graph_context::lib::contextual_helper context/src/lib.incn:1
+#   call graph_context::lib::contextual context/src/lib.incn:8
 # fresh-project:
 from provider import helper
 from pub::checked import checked_helper

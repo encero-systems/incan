@@ -1,9 +1,11 @@
 """A public view publication replaces complete trees and restores the old view after a failed placement."""
 
 from rust::std::process import id
+from rust::incan_semantics_core::generated_names import component
+from std.fs import Path
 from files import read, write
 from scratch import scratch_directory
-from view_directory import replace_view_directory, retired_view_name
+from view_directory import replace_view_directory
 from pub::incan_platform.error_text import io_result
 
 
@@ -15,12 +17,13 @@ pub def test_directory_publication_preserves_complete_trees() -> Result[None, st
     """
     scratch = scratch_directory()?
     root = scratch.path()
-    view = root.joinpath("view" * 50)
-    other = root.joinpath("view" * 50 + "other")
-    assert len(retired_view_name(view, "4294967295")) <= 143
-    assert retired_view_name(view, "1") != retired_view_name(other, "1")
-    retired = [root.joinpath(retired_view_name(view, generation)) for generation in ["1", "2"]]
-    kept = root.joinpath(retired_view_name(other, "1"))
+    name = "".join(list.repeat("view", 50))
+    view = root.joinpath(name)
+    other = root.joinpath(name + "other")
+    assert len(retired_fixture_name(view, "4294967295")) <= 143
+    assert retired_fixture_name(view, "1") != retired_fixture_name(other, "1")
+    retired = [root.joinpath(retired_fixture_name(view, generation)) for generation in ["1", "2", "4294967295"]]
+    kept = root.joinpath(retired_fixture_name(other, "1"))
     staged = root.joinpath("staged")
     io_result(staged.mkdir(true, false))?
     write(staged.joinpath("member"), "first")?
@@ -40,5 +43,13 @@ pub def test_directory_publication_preserves_complete_trees() -> Result[None, st
     # 3. A missing replacement rolls the retired view back into place.
     assert replace_view_directory(staged, view).is_err()
     assert read(view.joinpath("member"))? == "second"
-    assert not root.joinpath(retired_view_name(view, str(id()))).exists()
+    assert not root.joinpath(retired_fixture_name(view, str(id()))).exists()
+    directories = sorted([entry.name() for entry in io_result(root.iterdir())? if entry.is_dir()])
+    assert directories == sorted([view.name(), kept.name()]), f"publication left directory generations {directories}"
     return Ok(None)
+
+
+def retired_fixture_name(destination: Path, generation: str) -> str:
+    """Construct an old generation that the public publication must recognize and sweep by complete identity."""
+    identity = f"{destination.name()}.retired-{generation}"
+    return f"{component(identity)}.retired-{generation}"

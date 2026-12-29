@@ -157,13 +157,13 @@ def refusal[T](result: Result[T, str]) -> str:
 
 def verify_publication_names(root: Path) -> Result[None, str]:
     """Atomic publication preserves long public spellings and diagnoses an overlong UTF-8 name before staging."""
-    name = "a" * 200
+    name = "".join(list.repeat("a", 200))
     first = root.joinpath(name)
     second = root.joinpath(name + "b")
     publish(first, "first")?
     publish_binary(second, b"second")?
     assert read(first)? == "first" and read(second)? == "second"
-    too_long = "é" * 128
+    too_long = "".join(list.repeat("é", 128))
     match publish(root.joinpath(too_long), "refused"):
         Ok(_) => return Err("an overlong public file name was silently changed")
         Err(reason) =>

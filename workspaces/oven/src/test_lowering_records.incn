@@ -91,8 +91,9 @@ def selected_choice_supplier(store: Path) -> Result[str, str]:
     graph = store_result(store_snapshot(store))?
     scope = OutputSlots(origin="ranked_feature", identity_profile=IDENTITY_PROFILE)
     mut targets: list[str] = []
+    identity = f"function:pub::{scope.origin}::selector::read_choice|"
     for local in reusable_family_records(graph, "local", CHECKER_PROFILE, Some(scope))?:
-        if not local.key.identity.startswith("function:selector::read_choice|"):
+        if not local.key.identity.startswith(identity):
             continue
         for witness in local.receipt.witnesses:
             if let ReadWitness.Found(prior, _) = witness:

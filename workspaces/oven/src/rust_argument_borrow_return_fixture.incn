@@ -5,11 +5,11 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from pub::incan_platform.store import Snapshot, get
+from pub::incan_platform.store import HOME_VIEW, Snapshot, get, view_snapshot
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from bakery import find
-from compiler_body_keys import namespace_key
-from compiler_graph_records import reusable_evaluation
+from compiler_body_keys import IDENTITY_PROFILE
+from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, reusable_evaluation
 from engine_client import service_generation, service_identity
 from engine_endpoint import endpoint
 from engine_program_records import NativeUnit, SELECTION_KEY, decode_selection
@@ -80,7 +80,7 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     _seed_report, seed = run_fanout_probe(binary, app, store, trace, "seed", "9\n5\n7\n")?
     seed_graph = FanoutGraph.open(store, settlement_window(trace, seed)?)?
     seed_handle, _seed_unit = seed_graph.program()?
-    control = seed_graph.control_namespace()?
+    control = seed_graph.control_owner()?
 
     borrowed_body = BORROWED_RUST.replace("as i64 + 0", "as i64 + 10")
     write(native, borrowed_body)?
@@ -112,8 +112,8 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     _ = require_returned_app_checks(app, owned_window, compiler_activations(trace, owned)?).map_err(
         (reason) => "ordinary owned edit: " + reason,
     )?
-    if returned_graph.control_namespace()? != control:
-        return Err("10.3 independent control no longer has its original checked namespace")
+    if returned_graph.control_owner()? != control:
+        return Err("10.3 independent control no longer has its original checked owner")
     write(native, owned_body)?
     return verify_diagnostic_return(binary, app, store, trace, owned_unit)
 
@@ -161,7 +161,7 @@ def stop_fanout_engine(binary: str, store: Path) -> Result[None, str]:
 
 
 model FanoutGraph:
-    """One waited request's project view, shared by its native descriptor and unchanged namespace control."""
+    """One waited request's pinned generation and program view; source records use its shared graph."""
 
     view: str
     selected: Snapshot
@@ -186,13 +186,22 @@ model FanoutGraph:
             Some(unit) => return Ok((handle, unit))
             None => return Err("10.3: the selected app handle has no native descriptor")
 
-    pub def control_namespace(self) -> Result[str, str]:
-        """Read the independent owner from the same project graph; no checked fact belongs to the home view."""
-        selected = reusable_evaluation(self.selected, namespace_key("rustapp", "src/control.incn"), CHECKER_PROFILE)?
-        if let Some(record) = selected:
-            if record.value_digest != "":
-                return Ok(record.value_digest)
-        return Err("10.3 independent control has no selected checked namespace")
+    pub def control_owner(self) -> Result[str, str]:
+        """Require the unchanged callable's reusable checked meaning, apart from whole-namespace interface reads."""
+        graph = store_result(view_snapshot(self.selected, str(HOME_VIEW)))?
+        scope = OutputSlots(origin="rustapp", identity_profile=IDENTITY_PROFILE)
+        prefix = "function:pub::rustapp::control::unchanged_marker|incan.source-signature/2:sha256:"
+        mut controls: list[str] = []
+        for encoded in family_outputs(graph, "local", CHECKER_PROFILE, Some(scope))?:
+            key = decode_record_key(encoded)?
+            if not key.identity.startswith(prefix):
+                continue
+            if let Some(record) = reusable_evaluation(graph, key, CHECKER_PROFILE)?:
+                if record.value_digest != "":
+                    controls.append(record.value_digest)
+        if len(controls) != 1:
+            return Err(f"10.3 independent control has {len(controls)} selected checked owners")
+        return Ok(controls[0])
 
 
 model Activation:
@@ -458,7 +467,10 @@ def require_returned_app_checks(
             return Err("10.3 borrow return: issued checking did not complete before selection")
         activation = issued_activation(rpc, window, workers)?
         callers: Dict[str, str] = {"main": "main", "read_second": "second_reader", "unchanged_marker": "control"}
-        checked = app_statement_owners(activation.invocations, source, callers, check_only)?
+        checked = app_statement_owners(
+            activation.invocations, source, callers, check_only,
+            namespace=f"pub::{unit.package}::",
+        )?
         for name in checked.keys():
             if name in owners:
                 return Err(f"10.3 borrow return: app caller {name} checked twice")
@@ -573,7 +585,7 @@ def app_statement(
         return Err(f"fanout checked a foreign owner {module}::{name}")
     identity = required_text(fields(begin)?, "identity")?
     if not identity.startswith(f"function:{namespace}{module}::{name}|incan.source-signature/2:sha256:"):
-        return Err(f"fanout stable owner does not identify {namespace}{module}::{name}")
+        return Err(f"fanout stable owner {identity} does not identify {namespace}{module}::{name}")
     statements = [start for start in begins.values() if json_text_is(start, "parent", parent) and json_text_is(
         start,
         "function",

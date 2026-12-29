@@ -1,6 +1,5 @@
 """Shared fixtures of the unit freshness contracts: a scratch project, its toolchain, and one reconciliation pass."""
 
-from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
@@ -9,6 +8,7 @@ from pub::incan_platform.target_names import TargetNames
 from target_selection import build_host
 from pub::internal_models_bindings import LibraryDesugarer, LibraryHeader, encode_library_header
 from files import make_directory, read, write as write_file
+from home import dependency_artifact_dir
 from observation import file_digest, load_ledger
 from scratch import wait_past_ticks
 from lowering_record_fixtures import stop_example_engine
@@ -125,7 +125,7 @@ pub def fixture(scratch: Path) -> Result[Fixture, str]:
     root = scratch.joinpath("project")
     write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
     write(root.joinpath("src").joinpath("main.incn"), "def main() -> None:\n    println(\"one\")\n")?
-    dependency = root.joinpath("target").joinpath("incan").joinpath("loaves").joinpath("dep").joinpath("debug")
+    dependency = dependency_artifact_dir(root.0, "dep", "debug")
     standard = scratch.joinpath("home").joinpath("loaves").joinpath("std").joinpath("debug")
     publish_loaf(dependency, "dep", "dependency")?
     publish_loaf(standard, "std", "standard")?
@@ -207,7 +207,7 @@ def compiled_dependency(scratch: Path, value: int) -> Result[Path, str]:
         stop_example_engine(binary, store)?
     output = built.map_err((error) => str(error))?
     assert output.status.success(), decoded(output.stderr)
-    return Ok(project.joinpath(f"target/incan/loaves/{component("dep")}/debug"))
+    return Ok(dependency_artifact_dir(project.0, "dep", "debug"))
 
 
 pub model CountedRustCompilers:
@@ -378,11 +378,11 @@ model LibraryChain:
         return Ok(None)
 
     pub def archive(self, package: str) -> Path:
-        """The native dependency view of the root project this chain builds."""
+        """Read the native archive from the root project's issued dependency view."""
         project = match self.route:
             "test" => "a"
             _ => "p"
-        return self.root.joinpath(project).joinpath(f"target/incan/loaves/{package}/debug/lib{package}.rlib")
+        return dependency_artifact_dir(self.root.joinpath(project).0, package, "debug").joinpath(f"lib{package}.rlib")
 
     pub def metadata_edit(self, before: list[str]) -> Result[None, str]:
         """Republish A and require consumers to follow the compiler's actual native archive selection."""

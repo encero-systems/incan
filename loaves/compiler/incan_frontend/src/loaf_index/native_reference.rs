@@ -427,22 +427,24 @@ mod tests {
     /// A legacy closure keeps its bare spellings, and an anchored one refuses a bare path or an unknown schema.
     #[test]
     fn legacy_closures_keep_bare_paths_and_anchored_ones_refuse_them() -> Result<(), String> {
-        let directory = Path::new("/toolchain/loaves/std/debug");
+        let directory = Path::new("/toolchain/loaves")
+            .join(incan_semantics_core::generated_names::component("std"))
+            .join("debug");
         let legacy = PublishedNativeClosure {
             schema: None,
             externs: vec![("std".into(), "../../../native/d/libstd.rlib".into())],
             search: vec!["/opt/search".into()],
             macro_externs: Vec::new(),
         };
-        let read = LoafNativeClosure::resolved(legacy.clone(), directory, &NativeAnchors::default())?;
+        let read = LoafNativeClosure::resolved(legacy.clone(), &directory, &NativeAnchors::default())?;
         assert_eq!(read.externs[0].1, PathBuf::from("/toolchain/native/d/libstd.rlib"));
         assert_eq!(read.search, vec![PathBuf::from("/opt/search")]);
         let mut bare = legacy.clone();
         bare.schema = Some(NATIVE_CLOSURE_SCHEMA.into());
-        assert!(LoafNativeClosure::resolved(bare, directory, &NativeAnchors::default()).is_err());
+        assert!(LoafNativeClosure::resolved(bare, &directory, &NativeAnchors::default()).is_err());
         let mut unknown = legacy;
         unknown.schema = Some("incan.native-closure/9".into());
-        assert!(LoafNativeClosure::resolved(unknown, directory, &NativeAnchors::default()).is_err());
+        assert!(LoafNativeClosure::resolved(unknown, &directory, &NativeAnchors::default()).is_err());
         Ok(())
     }
 }

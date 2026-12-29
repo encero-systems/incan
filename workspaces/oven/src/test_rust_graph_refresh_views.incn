@@ -22,7 +22,7 @@ from intake import ManifestReader
 from loaf_local_graph import LocalFacet
 from registry_units import RegistryUnits
 from rust_activation import DependencyDomain
-from rust_build import RustBuild, facet_slot
+from rust_build import RustBuild, rust_library_view
 from rust_manifest import RustFacet
 from rust_units import compile_rust_library
 from scratch import scratch_directory
@@ -94,7 +94,7 @@ pub def test_a_graph_refresh_keeps_the_project_view_of_its_library(mut env: Test
         manifests=ManifestReader(),
         native_compiler="pinned native compiler",
     )
-    slot = f"{crate_name}-{facet_slot(facet, "release")}"
+    slot = rust_library_view(root.joinpath("first-output"), facet, declared, "release").name()
     first = compile_rust_library(facet, declared, root.joinpath("first-output"), request, {}, [])?
     assert not first.reused
     first_view = match read_view(root.joinpath("first-output").joinpath(slot))?:
