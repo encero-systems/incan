@@ -87,7 +87,10 @@ def write_tar(stage: Path, pending: Path, name: str, links: TarLinks) -> Result[
         return Err(f"pending toolchain archive already exists: {pending.0}")
     reader, writer = pipe().map_err((error) => f"cannot open toolchain archive pipe: {error}")?
     source = Path(f"/dev/fd/{reader.as_raw_fd()}")
-    worker = spawn(() => compress_tar(source, pending, name))
+    # The worker owns its inputs while this frame polls the destination.
+    worker_pending = pending.clone()
+    worker_name = name.clone()
+    worker = spawn(() => compress_tar(source, worker_pending, worker_name))
     # The compressor opens the read end before it creates the destination. If it refuses either open, it ends.
     while not pending.is_file() and not worker.is_finished():
         sleep(Duration.from_millis(1))

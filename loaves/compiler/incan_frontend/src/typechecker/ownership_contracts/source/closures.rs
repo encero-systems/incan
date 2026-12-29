@@ -211,7 +211,9 @@ impl Builder<'_> {
 
     /// Evaluate checked captures in order from the invocation's shared transfer facts. Only a reusable ordinary
     /// inline value may snapshot a non-Copy capture; consuming results transfer it at construction. Copies of the
-    /// outer value still preserve dependencies held inside that value.
+    /// outer value still preserve dependencies held inside that value. A thread-bound native environment uses the
+    /// storage already selected by the bound checker, so its captures move even when its invocation only reads
+    /// them.
     fn evaluate_closure_captures(
         &mut self,
         closure: &Spanned<Expr>,
@@ -244,7 +246,14 @@ impl Builder<'_> {
             .closure_transfers(closure.span)
             .collect::<std::collections::BTreeSet<_>>();
         let mut consumes_environment = false;
-        let owns_environment = self.returned_closures.contains(&closure.span);
+        let owns_environment = self.returned_closures.contains(&closure.span)
+            || self
+                .checker
+                .type_info
+                .rust
+                .closure_storage
+                .get(&closure.span)
+                .is_some_and(|storage| storage.move_capture && (storage.send || storage.sync));
         for capture in &captures {
             self.require_static_capture_effects(&capture.ty, closure.span)?;
             let identity = capture

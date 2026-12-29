@@ -353,7 +353,9 @@ pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, 
         None => return Err("the test could not hold the engine's lifetime lock")
 
     listener = listen(selected.socket, true)?
-    engine = spawn(() => greet_after_a_build(listener, identity, store))
+    engine_identity = identity.clone()
+    engine_store = store.clone()
+    engine = spawn(() => greet_after_a_build(listener, engine_identity, engine_store))
     started = Instant.now()
     connected = connect_with(store, identity, executable()?)
     waited = int(started.elapsed().as_secs())
@@ -814,7 +816,13 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
         observation_policy="",
     )
     listener = listen(selected.socket, true)?
-    leaving = spawn(() => leave_requests(listener, identity, store, ["", "", "the probe engine refuses this request"]))
+    leaving_identity = identity.clone()
+    leaving_store = store.clone()
+    leaving = spawn(
+        () => leave_requests(
+            listener, leaving_identity, leaving_store, ["", "", "the probe engine refuses this request"]
+        )
+    )
     kept = HomeJournal(path=journal)
     mut lost = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
     twice = lost.answered(submit, connect_with(store, identity, binary).map_err(detail)?)
@@ -835,7 +843,9 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
     assert refused.resubmissions == 0, "a refused request was submitted again"
     discard_file(Path(selected.socket))
     relistener = listen(selected.socket, true)?
-    closing = spawn(() => refuse_and_close(relistener, identity, store))
+    closing_identity = identity.clone()
+    closing_store = store.clone()
+    closing = spawn(() => refuse_and_close(relistener, closing_identity, closing_store))
     early = connect_with(store, identity, binary).map_err(detail)?
     match closing.join():
         Ok(outcome) => outcome?
@@ -902,8 +912,10 @@ pub def test_clients_recording_at_once_keep_every_entry_of_a_full_journal() -> R
     io_result(path.parent().mkdir(true, true))?
     older = "\n".join([f"older {index}" for index in range(RESUBMISSION_ENTRIES)]) + "\n"
     io_result(path.write_text(older, "utf-8", "strict", None))?
-    first = spawn(() => record_resubmissions(path, "first"))
-    second = spawn(() => record_resubmissions(path, "second"))
+    first_path = path.clone()
+    second_path = path.clone()
+    first = spawn(() => record_resubmissions(first_path, "first"))
+    second = spawn(() => record_resubmissions(second_path, "second"))
     match first.join():
         Ok(outcome) => outcome?
         Err(_) => return Err("the first recording client panicked")

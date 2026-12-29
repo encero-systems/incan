@@ -932,8 +932,8 @@ fn moved_storage_diagnostic<'a>(
                 format!("ownership transferred here: {closure} takes capture `{name}` when it is created"),
             )
             .with_hint(format!(
-                "Use `{name}` before constructing the Callable. When cloning is supported, bind \
-                 `{returned}.clone()` before construction and capture that independent binding instead"
+                "When cloning is supported, bind `{returned}.clone()` before constructing the Callable \
+                 and capture that independent binding instead"
             ));
     }
     let label = match operation {

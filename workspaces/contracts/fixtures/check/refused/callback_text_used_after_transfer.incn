@@ -1,4 +1,4 @@
-# behavior: a checked callback consumes whole local text at its immutable value slot, and a native thread takes bound and inline consuming captures (#3531)
+# behavior: a checked callback consumes whole local text at its immutable value slot, and a native thread takes bound and inline captures even when their bodies only read them (#3531)
 # expect-diagnostic: INCAN-T0126
 
 """Refuse access to text after a checked callback or native thread takes ownership."""
@@ -34,4 +34,19 @@ def inline_thread() -> None:
     """Refuse the caller's later use of an inline callback's moved capture."""
     text = "owned"
     worker = spawn(() => consume_text(text))
+    println(text)
+
+
+def bound_reader_thread() -> None:
+    """The native thread owns a named read-only Callable's text as soon as its environment is constructed."""
+    text = "owned"
+    callback = () => len(text)
+    worker = spawn(callback)
+    println(text)
+
+
+def inline_reader_thread() -> None:
+    """Reading a capture during invocation still moves that capture into its thread's environment."""
+    text = "owned"
+    worker = spawn(() => len(text))
     println(text)

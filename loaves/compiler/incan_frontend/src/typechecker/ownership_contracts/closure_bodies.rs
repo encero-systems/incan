@@ -122,13 +122,20 @@ impl TypeChecker {
     }
 
     /// Use the exact closure owner's retained flow and checked captures. A source expression cannot borrow another
-    /// declaration's proof merely because their positions overlap.
+    /// declaration's proof merely because their positions overlap. A thread-bound native environment also needs its
+    /// construction proof when its read-only invocation had no ownership effects to retain.
     fn checked_environment_capture(&self, expression: &Expr, span: Span) -> bool {
         matches!(expression, Expr::Closure(..))
-            && self
+            && (self
                 .type_info
                 .closure_input_owner(span)
                 .is_some_and(|owner| self.type_info.protocols.explicit_input_flow.contains_key(owner))
+                || self
+                    .type_info
+                    .rust
+                    .closure_storage
+                    .get(&span)
+                    .is_some_and(|storage| storage.move_capture && (storage.send || storage.sync)))
             && self
                 .closure_captures(span)
                 .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)))

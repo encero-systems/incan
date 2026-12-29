@@ -237,15 +237,22 @@ impl TypeChecker {
                     CallableReceiver::Mutable => "mutable",
                     CallableReceiver::Consuming => "call-once",
                 };
+                let guarantee = match required {
+                    CallableReceiver::Shared => "read-only repeatable",
+                    CallableReceiver::Mutable => "repeatable",
+                    CallableReceiver::Consuming => "call-once",
+                };
+                let remedy = if receiver == CallableReceiver::Consuming {
+                    "Write an explicit .clone() at the consuming capture use inside the Callable so it can be called again"
+                } else {
+                    "Pass a Callable that only reads its captures"
+                };
                 self.errors.push(
                     crate::diagnostics::CompileError::type_error(
-                        format!(
-                            "Rust callback cannot satisfy bound `{}` with a {form} Callable",
-                            bound.path
-                        ),
+                        format!("Native callback requires a {guarantee} Callable, but this Callable is {form}"),
                         expression.span,
                     )
-                    .with_hint("Pass a named function or a closure that only reads its captures"),
+                    .with_hint(remedy),
                 );
                 return true;
             }
@@ -361,8 +368,8 @@ impl TypeChecker {
             required.0 |= storage.send;
             required.1 |= storage.sync;
         }
-        // Only an environment that is Rust's box from the start is recorded here. A named Callable keeps its own
-        // storage and is boxed where it is passed, so it stays copyable.
+        // Construction and ownership share this selected environment. Thread-bound named Callables also move
+        // captures when created; only other repeatable named Callables may be boxed where they are passed.
         let obligations = native_binder_obligations(signature, parameter);
         if !self.native_environment_at_creation(origin, expression, obligations) {
             return;
@@ -375,8 +382,8 @@ impl TypeChecker {
 
     /// Select the owned native box, with its Send and Sync obligations, that one native binder receives for a
     /// callable argument. A closure that captures a value which cannot cross threads is that box from its creation,
-    /// and so is a Callable literal written at a binder that needs the box. Any other callable is boxed where it is
-    /// passed when the binder requires an auto trait or the declaration keeps the binder beyond the call. A closure
+    /// and so is a Callable handed to a thread-bound binder or a literal written at a binder that needs the box.
+    /// Any other callable is boxed where it is passed when the declaration keeps the binder beyond the call. A closure
     /// holding loans, a capture-free closure and a named function keep their own storage, and so does every
     /// callable at a call-scoped binder.
     pub(in crate::typechecker) fn native_callback_box(
@@ -401,16 +408,22 @@ impl TypeChecker {
     /// Select Rust's owned box at construction for an environment with no loans. A consuming receiver comes from the
     /// checked invocation graph and cannot use a reusable Clone view; its box retains precisely the native binder's
     /// auto traits. A repeatable environment takes this route only when a stored view cannot hold its captures or a
-    /// literal is written at a binder that needs the box.
+    /// literal is written at a binder that needs the box, or a native binder requires thread-safe storage for a
+    /// non-Copy capture. A named environment containing only Copy captures keeps its reusable view and is boxed at
+    /// the call without duplicating an owned capture.
     fn native_environment_at_creation(
         &self,
         origin: crate::ast::Span,
         expression: &Spanned<Expr>,
         obligations: Option<(bool, bool)>,
     ) -> bool {
-        let written_here = obligations.is_some() && closure_literal(expression);
+        let moves_thread_capture = obligations.is_some_and(|(send, sync)| send || sync)
+            && self
+                .closure_captures(origin)
+                .is_some_and(|captures| captures.iter().any(|capture| !self.input_copy_value(&capture.ty)));
+        let owned_at_creation = obligations.is_some() && (closure_literal(expression) || moves_thread_capture);
         self.owns_its_captures(origin)
-            && (written_here
+            && (owned_at_creation
                 || self.closure_stays_in_its_thread(origin)
                 || self.closure_receiver(origin) == CallableReceiver::Consuming)
     }
