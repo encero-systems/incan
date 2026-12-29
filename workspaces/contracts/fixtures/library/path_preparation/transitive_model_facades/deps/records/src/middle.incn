@@ -1,0 +1,3 @@
+"""Forward models without changing their declaring identities."""
+
+pub from declarations import Middle, Deep, Original

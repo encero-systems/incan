@@ -1256,3 +1256,6 @@ fn checked_library_declares_static_aliases_and_scalar_wrappers() -> Result<(), B
     assert_eq!(shifted_bodies.executables.opened()?, 1);
     Ok(())
 }
+
+#[path = "active_plan_bounded_static_tests.rs"]
+mod bounded_static_tests;

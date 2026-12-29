@@ -1,0 +1,6 @@
+"""Publish the same declarations through direct and transitive source paths."""
+
+pub from declarations import Direct
+pub from middle import Middle
+pub from bridge import Deep
+pub from middle import Original as Renamed

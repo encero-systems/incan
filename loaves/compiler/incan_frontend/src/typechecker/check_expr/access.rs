@@ -67,6 +67,7 @@ use syn::{GenericArgument, PathArguments, ReturnType, Type as SynType, TypeParam
 use super::{GenericPartialTarget, TypeChecker};
 use crate::typechecker::rust_signatures::RustVariantConstruction;
 
+mod bound_static_calls;
 mod builtin_helper_calls;
 mod builtin_receiver_methods;
 mod copy_and_self;

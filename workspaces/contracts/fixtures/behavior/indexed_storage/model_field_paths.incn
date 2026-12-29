@@ -1,0 +1,35 @@
+# behavior: Model fields reached through indices, slices and nested lists read the selected element.
+# expect-stdout:
+#   first
+#   inner
+#   second
+#   nested
+
+"""Read model fields through each structural collection path."""
+
+model Leaf:
+    """Store the text selected after a second field projection."""
+
+    pub name: str
+
+
+model Item:
+    """Store a directly readable field and one nested model."""
+
+    pub name: str
+    pub leaf: Leaf
+
+
+def first_name(items: list[Item]) -> str:
+    """Return a field directly through a borrowed list element."""
+    return items[0].name
+
+
+def main() -> None:
+    """Observe direct, nested-field, sliced and nested-list projections."""
+    items = [Item(name="first", leaf=Leaf(name="inner")), Item(name="second", leaf=Leaf(name="other"))]
+    println(first_name(items))
+    println(items[0].leaf.name)
+    println(items[1:][0].name)
+    nested = [[Item(name="nested", leaf=Leaf(name="deep"))]]
+    println(nested[0][0].name)

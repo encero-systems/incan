@@ -1,0 +1,9 @@
+[project]
+name = "transitive_model_facades"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+records = { path = "deps/records" }
