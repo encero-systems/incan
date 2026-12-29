@@ -42,7 +42,7 @@ const TARGET_KINDS: [&str; 6] = [
 static SHAPE: LazyLock<Result<(Description, Vec<u8>), String>> = LazyLock::new(|| {
     let description = model_description(
         SELECTOR,
-        "compiler.library.public-namespace/1",
+        "compiler.library.public-namespace/2",
         &[
             ModelField::new(CHILDREN, "child_modules", "list<string>"),
             ModelField::new(
@@ -383,4 +383,90 @@ struct LegacyExport {
     canonical: Option<LegacyIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_signature: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CHILDREN, IDENTITIES, MEMBERS, ModelField, NamespaceExport, NamespaceProjection, NamespaceRecord, PARENT, PATH,
+        SELECTOR, crumb_message, decode, description_hash, encode, encode_graph_row, model_description,
+        operation_budget, optional, path, required_value,
+    };
+
+    /// Records written before declaration-coordinate exports are absent; the producer writes the current form.
+    #[test]
+    fn earlier_export_coordinates_are_absent_and_republished() -> Result<(), String> {
+        use crate::library_typed_row::TypedArchiveRow;
+
+        for (selector, field, model, name, decode) in [
+            (
+                b"libins\0",
+                b"instal",
+                "compiler.library.install/1",
+                "install",
+                crate::library_install_record::decode
+                    as fn(&[u8]) -> Result<Option<crate::namespace_rows::NamespaceAtom>, String>,
+            ),
+            (
+                b"libcon\0",
+                b"contra",
+                "compiler.library.contract/1",
+                "contract",
+                crate::library_contract_record::decode,
+            ),
+        ] {
+            let earlier = TypedArchiveRow::prepare(selector, field, model, name)?.encode(Vec::new())?;
+            assert!(decode(&earlier)?.is_none());
+        }
+        let earlier = model_description(
+            SELECTOR,
+            "compiler.library.public-namespace/1",
+            &[
+                ModelField::new(CHILDREN, "child_modules", "list<string>"),
+                ModelField::new(
+                    IDENTITIES,
+                    "identities",
+                    "list<tuple<string,list<string>,list<string>,u8,tuple<u8,option<list<string>>,option<u8>>,option<binary>,option<binary>>>",
+                ),
+                ModelField::new(MEMBERS, "members", "list<tuple<string,list<string>>>"),
+                ModelField::new(PARENT, "parent_members", "option<list<tuple<string,list<string>>>>"),
+                ModelField::new(PATH, "path", "list<string>"),
+            ],
+        );
+        let digest = description_hash(&earlier.metadata, &mut operation_budget(0)?, false)
+            .map_err(|error| crumb_message(&error))?
+            .digest;
+        let mut earlier_bytes = digest;
+        earlier_bytes.extend(encode_graph_row(
+            SELECTOR,
+            &earlier,
+            vec![
+                required_value(CHILDREN, path(Vec::new())),
+                required_value(IDENTITIES, path(Vec::new())),
+                required_value(MEMBERS, path(Vec::new())),
+                required_value(PARENT, optional(None)),
+                required_value(PATH, path(vec!["facade".into()])),
+            ],
+        )?);
+        assert!(decode(&earlier_bytes)?.is_none());
+        let rewritten = encode(NamespaceRecord {
+            path: vec!["facade".into()],
+            members: Vec::new(),
+            child_modules: Vec::new(),
+            identities: vec![NamespaceExport {
+                public_name: "load".into(),
+                public_path: vec!["pkg".into(), "facade".into(), "load".into()],
+                source_path: vec!["records".into(), "load".into()],
+                kind: "function",
+                projection: NamespaceProjection::Reexport {
+                    target_path: vec!["records".into(), "load".into()],
+                },
+                canonical: None,
+                source_signature: None,
+            }],
+            parent_members: None,
+        })?;
+        assert!(decode(&rewritten)?.is_some());
+        Ok(())
+    }
 }

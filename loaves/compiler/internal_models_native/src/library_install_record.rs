@@ -11,7 +11,7 @@ use crate::namespace_rows::NamespaceAtom;
 use crate::plan_wire_rows::{enum_schema, variant_schema};
 
 static ARCHIVE: LazyLock<Result<TypedArchiveRow, String>> =
-    LazyLock::new(|| TypedArchiveRow::prepare(b"libins\0", b"instal", "compiler.library.install/1", "install"));
+    LazyLock::new(|| TypedArchiveRow::prepare(b"libins\0", b"instal", "compiler.library.install/2", "install"));
 static PROJECTION: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
     let mut schemas = crate::namespace_schema::library_signature_descriptions(false);
     schemas.push(shape_function_export(true));

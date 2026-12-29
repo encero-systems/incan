@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::api_metadata::{
     CheckedApiMetadataPackage, CheckedApiPublicNamespaceMember, api_declaration_public_name, is_package_root_module,
@@ -16,7 +17,7 @@ use super::{
 /// Checked source bindings owned by one API admission. Overloads remain ordered by the published declaration roster.
 pub(super) struct ApiIdentityIndex<'a> {
     namespaces: HashMap<&'a [String], HashMap<&'a str, Vec<&'a CheckedApiPublicNamespaceMember>>>,
-    root_reexports: HashMap<&'a str, HashSet<&'a [String]>>,
+    root_reexports: HashMap<&'a str, HashSet<Arc<[String]>>>,
     declarations: HashMap<&'a [String], HashMap<&'a str, Vec<&'a ApiDeclaration>>>,
     alias_slots: HashMap<Vec<String>, usize>,
     links: Vec<AliasLink>,
@@ -25,7 +26,7 @@ pub(super) struct ApiIdentityIndex<'a> {
 
 /// One source-local alias edge resolved in its declaring module before graph validation asks about it.
 struct AliasLink {
-    target: Vec<String>,
+    target: Arc<[String]>,
     next: Option<usize>,
 }
 
@@ -47,20 +48,21 @@ impl<'a> ApiIdentityIndex<'a> {
                     names.entry(name).or_default().push(declaration);
                 }
                 if let ApiDeclaration::Alias(alias) = declaration {
+                    // The spelling is resolved once at this producer boundary. Root authorization and alias-chain
+                    // traversal share the immutable declaration coordinates, then compare them exactly.
+                    let target: Arc<[String]> =
+                        resolve_api_alias_target(&module.module_path, &alias.target_path).into();
                     if alias.is_public && is_package_root_module(&module.module_path) {
                         root_reexports
                             .entry(alias.name.as_str())
                             .or_default()
-                            .insert(alias.target_path.as_slice());
+                            .insert(Arc::clone(&target));
                     }
                     let mut path = module.module_path.clone();
                     path.push(alias.name.clone());
                     alias_slots.entry(path).or_insert_with(|| {
                         let slot = links.len();
-                        links.push(AliasLink {
-                            target: resolve_api_alias_target(&module.module_path, &alias.target_path),
-                            next: None,
-                        });
+                        links.push(AliasLink { target, next: None });
                         slot
                     });
                 }
@@ -68,7 +70,7 @@ impl<'a> ApiIdentityIndex<'a> {
             slot.insert(names);
         }
         for link in &mut links {
-            link.next = alias_slots.get(&link.target).copied();
+            link.next = alias_slots.get(link.target.as_ref()).copied();
         }
         let mut namespaces = HashMap::new();
         for namespace in &api.public_namespaces {
@@ -100,7 +102,7 @@ impl<'a> ApiIdentityIndex<'a> {
             .copied()
     }
 
-    /// Authorize an exact re-export spelling written in a package root.
+    /// Authorize a package-root re-export by its exact declaration coordinates, resolved when this index is built.
     pub(super) fn root_reexports(&self, name: &str, target: &[String]) -> bool {
         self.root_reexports
             .get(name)

@@ -339,10 +339,19 @@ pub(super) fn declaration_path(module_path: &[String], name: &str) -> Vec<String
 /// to the same target. The alias projections and the manifest's check that a namespace alias backs its identity-graph
 /// entry both resolve through this function, so the two cannot read one spelling differently.
 pub(crate) fn resolve_api_alias_target(owning_module: &[String], target_path: &[String]) -> Vec<String> {
+    api_alias_target_coordinates(owning_module, target_path).into_owned()
+}
+
+/// Produce declaration coordinates from an authored API spelling. Full paths and explicit root markers borrow their
+/// physical suffix; only a same-module leaf needs an owned path. Checked row paths never enter this syntax boundary.
+pub(crate) fn api_alias_target_coordinates<'a>(
+    owning_module: &[String],
+    target_path: &'a [String],
+) -> Cow<'a, [String]> {
     match target_path {
-        [name] => declaration_path(owning_module, name),
-        [root, rest @ ..] if root == "crate" && !rest.is_empty() => rest.to_vec(),
-        _ => target_path.to_vec(),
+        [name] => Cow::Owned(declaration_path(owning_module, name)),
+        [root, rest @ ..] if root == "crate" && !rest.is_empty() => Cow::Borrowed(rest),
+        _ => Cow::Borrowed(target_path),
     }
 }
 

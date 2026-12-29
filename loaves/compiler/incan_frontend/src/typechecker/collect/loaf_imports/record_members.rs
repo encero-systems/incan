@@ -320,7 +320,7 @@ impl TypeChecker {
         self.remap_symbol_kind_with_import_aliases(&mut kind, &remapping);
         Self::mark_compiled_class_field_provider(&mut kind, library);
         let (source_module, source_name) = alias
-            .and_then(|(target, _)| Self::normalized_api_declaration_target(target))
+            .and_then(|(target, _)| Self::api_declaration_coordinates(target))
             .unwrap_or_else(|| (source_module.to_vec(), source_name.clone()));
         let mut source_module_path = admitted.binding_root;
         source_module_path.extend(source_module);

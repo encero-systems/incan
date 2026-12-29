@@ -341,12 +341,17 @@ pub(super) fn checked_alias_exports(alias: &AliasDecl, checker: &TypeChecker) ->
     }]
 }
 
-/// Return checked exports introduced by an import declaration.
+/// Return checked exports introduced by an import, keeping absolute source targets in physical declaration coordinates.
 pub(super) fn checked_import_exports(import: &ImportDecl, checker: &TypeChecker) -> Vec<CheckedNamedExport> {
     match &import.kind {
         ImportKind::From { module, items } => {
-            let base_path =
-                canonicalize_source_module_segments(&decorator_resolution::path_segments_with_prefix(module));
+            // The AST keeps the package-root qualifier separate from physical module names. Checked rows retain
+            // declaration coordinates, while API alias metadata independently retains the authored spelling.
+            let base_path = if module.is_absolute {
+                canonicalize_source_module_segments(&module.segments)
+            } else {
+                canonicalize_source_module_segments(&decorator_resolution::path_segments_with_prefix(module))
+            };
             checked_source_import_item_exports(items, module, base_path, checker)
         }
         ImportKind::RustFrom {
