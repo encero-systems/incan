@@ -99,8 +99,9 @@ fn restores(written: &Written) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Published call facts restore without checking statements again, including package-owned derive readers.
 #[test]
-fn call_artifacts_restore_from_a_published_record() {
+fn call_artifacts_restore_from_a_published_record() -> Result<(), Box<dyn std::error::Error>> {
     let failures = WRITTEN
         .iter()
         .filter_map(|written| {
@@ -110,4 +111,44 @@ fn call_artifacts_restore_from_a_published_record() {
         })
         .collect::<Vec<_>>();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    derived_method_lookup_publishes_its_checked_candidates()?;
+    Ok(())
+}
+
+/// A manifest-owned caller keeps its checked package identity when it reads a derived default method.
+fn derived_method_lookup_publishes_its_checked_candidates() -> Result<(), Box<dyn std::error::Error>> {
+    let (loaves, _directory) = super::provider_index(
+        "__derives__ = [Encode]\n\npub trait Encode:\n    def to_json(self) -> str:\n        return \"encoded\"\n",
+    )?;
+    let source = program(concat!(
+        "import pub::provider as json\n\n@derive(json)\npub model Item:\n    pub n: int\n\n",
+        "def encoded(item: Item) -> str:\n    return item.to_json()\n\n",
+        "def main() -> None:\n    println(encoded(Item(n=1)))\n",
+    ))?;
+    for package in [None, Some("method_consumer")] {
+        let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(vec!["main".into()]));
+        checker.set_current_package_identity(package.map(str::to_owned));
+        checker.set_loaves(std::sync::Arc::clone(&loaves));
+        checker
+            .check_test_program(&source)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let published = records(&source, &checker)?;
+        let owner = published
+            .iter()
+            .find(|owner| owner.name == "encoded")
+            .ok_or("missing derived caller")?;
+        let lookups = owner
+            .method_lookups
+            .as_ref()
+            .ok_or("missing derived method membership")?;
+        assert_eq!(lookups.len(), 1);
+        let lookup = lookups.first().ok_or("missing derived lookup")?;
+        assert_eq!(lookup.module, ["main"]);
+        assert_eq!(lookup.receiver, "Item");
+        assert_eq!(lookup.method, "to_json");
+        assert_eq!(lookup.candidates.len(), 1);
+        assert!(lookup.candidates[0].contains("trait:pub::provider::lib::Encode"));
+    }
+    Ok(())
 }
