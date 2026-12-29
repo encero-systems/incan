@@ -50,6 +50,7 @@ fn add_export_record_members(manifest: &LibraryManifest, identities: &mut BTreeS
         add_each(value.methods.iter().map(|method| &method.canonical), identities);
     }
     for value in &manifest.exports.traits {
+        add_each(value.properties.iter().map(|property| &property.canonical), identities);
         add_each(value.methods.iter().map(|method| &method.canonical), identities);
     }
     for value in &manifest.exports.newtypes {
@@ -100,6 +101,7 @@ fn add_api_declaration_members(
                     add_each(value.properties.iter().map(|property| &property.canonical), identities);
                 }
                 ApiDeclaration::Trait(value) => {
+                    add_each(value.properties.iter().map(|property| &property.canonical), identities);
                     add_each(value.methods.iter().map(|method| &method.canonical), identities);
                 }
                 ApiDeclaration::Newtype(value) => {

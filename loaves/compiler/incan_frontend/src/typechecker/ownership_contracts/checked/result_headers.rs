@@ -90,7 +90,8 @@ impl TypeChecker {
     }
 
     /// A returned view needs a source that grants its access. Only a builtin carrier proved by its body may
-    /// store a reference whose type differs from the source place.
+    /// store a reference whose type differs from the source place. An abstract trait receiver defers concrete
+    /// layout compatibility to each implementation; its declared result dependency is still checked here.
     pub(super) fn check_returned_view_header(
         &self,
         contract: &CheckedOwnershipContract,
@@ -137,6 +138,11 @@ impl TypeChecker {
             source.node.binding.span,
         )?;
         let (_, held) = self.resolve_ownership_source_fields(&source_type, source)?;
+        // An abstract trait receiver has no concrete layout to compare yet. Its adopter must check a concrete
+        // source and prove the body; conformance may narrow this receiver promise to one of the adopter's fields.
+        if view.source.slot == SourceSlot::Receiver && source.node.fields.is_empty() && held == ResolvedType::SelfType {
+            return Ok(());
+        }
         if view.source.aggregate && carrier.is_some() {
             return Ok(());
         }

@@ -137,7 +137,7 @@ type_fields! {
     MethodExport => [type_params, params, return_type, ownership, read_decorators];
     MethodReadDecoratorExport => [type_arguments, result];
     FieldExport => [ty, default];
-    PropertyExport => [return_type];
+    PropertyExport => [return_type, ownership];
     FieldRequirementExport => [ty];
     PartialPresetExport => [ty];
     PartialExport => [presets, type_params, params, return_type];
@@ -145,7 +145,7 @@ type_fields! {
     TypeAliasExport => [type_params, target];
     ModelExport => [type_params, trait_adoptions, fields, properties, methods];
     ClassExport => [type_params, trait_adoptions, fields, properties, methods];
-    TraitExport => [type_params, supertraits, requires, methods];
+    TraitExport => [type_params, supertraits, requires, properties, methods];
     EnumExport => [type_params, trait_adoptions, variants, methods];
     EnumVariantExport => [fields];
     NewtypeExport => [type_params, trait_adoptions, underlying, methods];
@@ -159,8 +159,8 @@ type_fields! {
     ApiProjectedFunction => [callable, decorators];
     ApiModel => [decorators, type_params, trait_adoptions, fields, properties, methods];
     ApiClass => [decorators, type_params, trait_adoptions, fields, properties, methods];
-    ApiProperty => [return_type];
-    ApiTrait => [decorators, type_params, supertraits, requires, methods];
+    ApiProperty => [return_type, ownership];
+    ApiTrait => [decorators, type_params, supertraits, requires, properties, methods];
     ApiEnum => [decorators, type_params, trait_adoptions, variants, methods];
     ApiEnumVariant => [fields];
     ApiNewtype => [decorators, type_params, trait_adoptions, underlying, methods];

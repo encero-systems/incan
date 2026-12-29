@@ -9,7 +9,7 @@ use crate::crumb_rows::{ModelField, description_field_with_absence, model_descri
 use crate::library_declaration_rows::LibraryDeclarationKind as Kind;
 use crate::library_signature_wire::{ROOT_SIGNATURE, SignatureWire};
 use crate::namespace_rows::{NamespaceAtom, NamespaceField};
-use crate::namespace_schema::{METHOD_READ_DECORATORS, namespace_descriptions};
+use crate::namespace_schema::{METHOD_READ_DECORATORS, library_signature_descriptions};
 use crate::plan_wire_rows::{PreparedWireReader, enum_schema, variant_schema};
 
 const ROOT: &[u8] = b"libexp\0";
@@ -32,8 +32,12 @@ const ROOT_KINDS: [(Kind, &[u8; 6], &str); 12] = [
     (Kind::MadePrivateType, b"privat", "record@6c6265787076"),
 ];
 
-static READER: LazyLock<Result<SignatureWire, String>> = LazyLock::new(|| {
-    let mut schemas = namespace_descriptions();
+static READERS: [LazyLock<Result<SignatureWire, String>>; 2] =
+    [LazyLock::new(|| prepare(false)), LazyLock::new(|| prepare(true))];
+
+/// Prepare only the property fields carried by the selected current declaration profile.
+fn prepare(properties: bool) -> Result<SignatureWire, String> {
+    let mut schemas = library_signature_descriptions(properties);
     schemas.extend([
         shape_function_export(true),
         model_description(
@@ -55,7 +59,7 @@ static READER: LazyLock<Result<SignatureWire, String>> = LazyLock::new(|| {
         shape_partial(),
         shape_model(),
         shape_class(),
-        shape_trait(),
+        shape_trait(properties),
         shape_enum(),
         shape_newtype(),
         shape_value(),
@@ -67,10 +71,12 @@ static READER: LazyLock<Result<SignatureWire, String>> = LazyLock::new(|| {
         ROOT_SIGNATURE,
         PreparedWireReader::create(ROOT, &schemas, "compiled Loaf root declaration")?,
     )
-});
+}
 
 /// Project one exported signature under its checked declaration kind.
-pub fn encode(kind: Kind, value: NamespaceAtom) -> Result<Vec<u8>, String> {
+pub fn encode(kind: Kind, mut value: NamespaceAtom) -> Result<Vec<u8>, String> {
+    let properties = crate::property_signature_projection::extended(&value);
+    crate::property_signature_projection::project(&mut value, properties)?;
     let root = fields(
         identity(b"export"),
         NamespaceAtom::Alternative(
@@ -81,12 +87,16 @@ pub fn encode(kind: Kind, value: NamespaceAtom) -> Result<Vec<u8>, String> {
             }],
         ),
     );
-    READER.as_ref().map_err(Clone::clone)?.encode(&root)
+    READERS[usize::from(properties)]
+        .as_ref()
+        .map_err(Clone::clone)?
+        .encode(&root)
 }
 
 /// Verify the root, actual alternative, and member identity before exposing the export.
 pub fn decode(kind: Kind, bytes: &[u8]) -> Result<NamespaceAtom, String> {
-    let root = READER.as_ref().map_err(Clone::clone)?.decode(bytes)?;
+    let (properties, reader) = selected(bytes)?;
+    let root = reader.decode(bytes)?;
     let NamespaceAtom::Fields(fields) = root else {
         return Err("invalid compiled export root".into());
     };
@@ -96,7 +106,20 @@ pub fn decode(kind: Kind, bytes: &[u8]) -> Result<NamespaceAtom, String> {
     if selected != variant(kind)? {
         return Err("compiled export differs from its selected declaration kind".into());
     }
-    take_field(fields, identity(VALUE))
+    let mut value = take_field(fields, identity(VALUE))?;
+    crate::property_signature_projection::restore(&mut value, properties)?;
+    Ok(value)
+}
+
+/// Select the current profile by its exact model identity; no decoder retries a different shape.
+fn selected(bytes: &[u8]) -> Result<(bool, &'static SignatureWire), String> {
+    for properties in [false, true] {
+        let reader = READERS[usize::from(properties)].as_ref().map_err(Clone::clone)?;
+        if reader.matches(bytes) {
+            return Ok((properties, reader));
+        }
+    }
+    Err("compiled signature differs from its selected model dictionary".into())
 }
 
 /// Preserve the registered export kind's stable identity.
@@ -304,20 +327,20 @@ fn shape_class() -> Description {
     )
 }
 
-/// Public trait requirements, inherited traits and method contracts.
-fn shape_trait() -> Description {
-    model_description(
-        b"lbextr\0",
-        "compiler.library.root-signature.trait/1",
-        &[
-            name_field(),
-            ModelField::new(b"\x2a\x12\xf5\x01\x68\xc9", "source_name", "option<string>"),
-            generics_field(),
-            ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
-            ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@6c6265787271>"),
-            methods_field(),
-        ],
-    )
+/// Public trait requirements, inherited traits and method and property contracts.
+fn shape_trait(properties: bool) -> Description {
+    let mut fields = vec![
+        name_field(),
+        ModelField::new(b"\x2a\x12\xf5\x01\x68\xc9", "source_name", "option<string>"),
+        generics_field(),
+        ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
+        ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@6c6265787271>"),
+        methods_field(),
+    ];
+    if properties {
+        fields.insert(fields.len() - 1, properties_field());
+    }
+    model_description(b"lbextr\0", "compiler.library.root-signature.trait/1", &fields)
 }
 
 /// Public enum storage, backing type, variant aliases and methods.

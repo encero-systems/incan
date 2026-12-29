@@ -167,6 +167,7 @@ model! { crate::library_exports::CheckedTraitExport {
     type_params: 0x75e7e9dead7e,
     supertraits: 0x4b4a86416d45,
     requires: 0xb9014eaab626,
+    properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
 } }
 

@@ -196,19 +196,21 @@ const PUBLIC_CONTEXTS_IDENTITY_CASES: &[SourceMutRow<CanonicalSymbolId>] = &[
         source: "Reading",
         check: |_source, mut owner| {
             owner.kind = SemanticSourceTargetKind::Trait;
-            let mut slot = identity("get", 3);
-            slot.kind = SemanticSourceTargetKind::Method;
-            slot.namespace = SymbolNamespace::Member;
-            slot.declaration_span = HirSourceSpan::new(210, 225);
-            let mut module = module(Vec::new());
-            module.trait_declarations.push(owner.clone());
-            let bytes = publish(&module, &BTreeSet::from([owner.clone(), slot.clone()]))?;
-            let reader = SurfaceReader::open(&bytes)?;
-            assert!(matches!(reader.fragment(&owner)?, ExecutableDeclaration::Trait(value) if value == owner));
-            assert!(
-                matches!(reader.index().coverage(&slot)?, DeclarationCoverage::TypeContext { owner: selected } if selected == &owner)
-            );
-            assert!(reader.declaration(&slot).is_err());
+            for kind in [SemanticSourceTargetKind::Method, SemanticSourceTargetKind::Property] {
+                let mut slot = identity("get", 3);
+                slot.kind = kind;
+                slot.namespace = SymbolNamespace::Member;
+                slot.declaration_span = HirSourceSpan::new(210, 225);
+                let mut module = module(Vec::new());
+                module.trait_declarations.push(owner.clone());
+                let bytes = publish(&module, &BTreeSet::from([owner.clone(), slot.clone()]))?;
+                let reader = SurfaceReader::open(&bytes)?;
+                assert!(matches!(reader.fragment(&owner)?, ExecutableDeclaration::Trait(value) if value == owner));
+                assert!(
+                    matches!(reader.index().coverage(&slot)?, DeclarationCoverage::TypeContext { owner: selected } if selected == &owner)
+                );
+                assert!(reader.declaration(&slot).is_err());
+            }
             Ok(())
         },
     },

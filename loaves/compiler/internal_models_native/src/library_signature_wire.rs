@@ -51,6 +51,13 @@ impl SignatureWire {
         Ok(compact)
     }
 
+    /// Identify the selected current dictionary before decoding any payload; unknown dictionaries are refused.
+    pub(super) fn matches(&self, encoded: &[u8]) -> bool {
+        encoded
+            .strip_prefix(self.prefix)
+            .is_some_and(|body| body.starts_with(&self.model))
+    }
+
     /// Restore the exact model dictionary before authenticating the selected record with the normal Crumb reader.
     pub(super) fn decode(&self, encoded: &[u8]) -> Result<NamespaceAtom, String> {
         let row = encoded

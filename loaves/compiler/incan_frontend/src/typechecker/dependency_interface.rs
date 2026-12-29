@@ -18,8 +18,10 @@ mod compiled_bases;
 mod interface_releases;
 pub use interface_releases::DependencyInterfaceRelease;
 use interface_releases::InterfaceState;
+mod provider_contracts;
 mod provider_instances;
 mod provider_partitions;
+use provider_contracts::{provider_input_contract, published_property_identities};
 mod reexports;
 mod source_layouts;
 use provider_partitions::ProviderFacts;
@@ -260,8 +262,8 @@ pub struct ModuleDependencyInterface {
     retained_nominal_carriers: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Original provider callable templates.
     declaration_callables: Arc<HashMap<CanonicalSymbolId, DeclarationCallableTypes>>,
-    /// Explicit ownership contracts of provider functions and methods, so a consumer projects the same call value
-    /// types and access obligations as a caller in the provider's own module.
+    /// Explicit ownership contracts of provider functions, methods and properties, so a consumer projects the same
+    /// call value types and access obligations as a caller in the provider's own module.
     input_contracts:
         Arc<std::collections::BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>>,
     /// Read-time applications published by the exact completed source module check.
@@ -715,12 +717,16 @@ impl TypeChecker {
         self.cache_dependency_member_symbols(module_name, module_ast, public_only);
         self.cache_dependency_adoption_traits();
         let module_path = self.provider_seal_path(module_name);
+        let properties = published_property_identities(module_ast, &self.type_info.declarations);
         let provided = self
             .type_info
             .declarations
             .ownership_contracts
             .iter()
-            .filter(|(identity, _)| provider_input_contract(identity, &module_path))
+            .filter(|(identity, _)| {
+                provider_input_contract(identity, &module_path)
+                    && (identity.kind != SemanticSourceTargetKind::Property || properties.contains(identity))
+            })
             .map(|(identity, contract)| (identity.clone(), contract.clone()));
         self.dependency_input_contracts.extend(provided);
         let own = Arc::clone(&self.private_storage.own);
@@ -1062,14 +1068,6 @@ fn identity_owned_by(identity: &CanonicalSymbolId, module_path: &[String]) -> bo
         SymbolOrigin::Package { module_path: path, .. } => path == module_path,
         SymbolOrigin::Builtin | SymbolOrigin::RustCrate(_) => false,
     }
-}
-
-/// Whether an ownership contract belongs to a function or method the exact provider path declares.
-fn provider_input_contract(identity: &CanonicalSymbolId, module_path: &[String]) -> bool {
-    matches!(
-        identity.kind,
-        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Method
-    ) && identity_owned_by(identity, module_path)
 }
 
 /// A cached per-module dependency entry, or the empty entry for a module the cache has not seen.

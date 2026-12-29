@@ -339,6 +339,9 @@ pub struct ApiClass {
 /// Public computed-property metadata in checked API output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiProperty {
+    /// Producer-checked immutable receiver and result-source contract, keyed by this property declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
     pub name: String,
     /// Canonical member declaration identity, absent only for legacy or non-package metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +360,9 @@ pub struct ApiTrait {
     pub type_params: Vec<TypeParamExport>,
     pub supertraits: Vec<TypeBoundExport>,
     pub requires: Vec<FieldExport>,
+    /// Computed property requirements and their checked result contracts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<ApiProperty>,
     pub methods: Vec<ApiMethod>,
 }
 

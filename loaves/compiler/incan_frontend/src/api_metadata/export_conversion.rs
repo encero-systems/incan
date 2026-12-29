@@ -71,6 +71,7 @@ pub fn method_export_from_api(method: &ApiMethod) -> MethodExport {
 /// Convert a checked API computed property into manifest-style metadata.
 pub(super) fn property_export_from_api(property: &ApiProperty) -> PropertyExport {
     PropertyExport {
+        ownership: property.ownership.clone(),
         name: property.name.clone(),
         canonical: property.canonical.clone(),
         return_type: property.return_type.clone(),
@@ -117,6 +118,7 @@ pub fn trait_export_from_api(trait_decl: &ApiTrait) -> TraitExport {
     TraitExport {
         name: trait_decl.name.clone(),
         source_name: None,
+        properties: trait_decl.properties.iter().map(property_export_from_api).collect(),
         type_params: trait_decl.type_params.clone(),
         supertraits: trait_decl.supertraits.clone(),
         requires: trait_decl

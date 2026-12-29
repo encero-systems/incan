@@ -29,7 +29,7 @@ impl TypeChecker {
             derive_list_complete: export.derive_list_complete,
             fields: self.fields_from_manifest(&export.name, &export.fields),
             field_order: export.fields.iter().map(|field| field.name.clone()).collect(),
-            properties: self.properties_from_manifest(&export.name, &export.properties),
+            properties: self.properties_from_manifest(&export.name, &export.properties, true),
             method_overloads,
             methods,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
@@ -83,7 +83,7 @@ impl TypeChecker {
             ),
             field_provider_libraries: Box::new(HashMap::new()),
             field_order: export.fields.iter().map(|field| field.name.clone()).collect(),
-            properties: self.properties_from_manifest(&export.name, &export.properties),
+            properties: self.properties_from_manifest(&export.name, &export.properties, true),
             method_overloads,
             methods,
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
@@ -251,7 +251,7 @@ impl TypeChecker {
                 .collect(),
             methods: self.methods_from_manifest(&export.methods, None),
             method_aliases: Self::method_aliases_from_manifest(&export.methods),
-            properties: std::collections::HashMap::new(),
+            properties: self.properties_from_manifest(&export.name, &export.properties, false),
             requires: export
                 .requires
                 .iter()
@@ -568,11 +568,12 @@ impl TypeChecker {
             .collect()
     }
 
-    /// Convert manifest computed properties into public semantic member metadata.
+    /// Restore published getters; trait requirements are abstract, while model and class getters have bodies.
     pub(in crate::typechecker::collect) fn properties_from_manifest(
         &self,
         owner: &str,
         properties: &[PropertyExport],
+        has_body: bool,
     ) -> std::collections::HashMap<String, PropertyInfo> {
         properties
             .iter()
@@ -584,7 +585,7 @@ impl TypeChecker {
                         return_type: resolved_type_from_manifest_type_ref(&property.return_type),
                         visibility: crate::ast::Visibility::Public,
                         owner: Some(owner.to_string()),
-                        has_body: true,
+                        has_body,
                     },
                 )
             })

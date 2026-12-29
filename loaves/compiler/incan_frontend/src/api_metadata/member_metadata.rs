@@ -336,13 +336,19 @@ pub(super) fn field(field: &crate::library_exports::CheckedField) -> FieldExport
 }
 
 /// Convert checked computed properties into API metadata.
-pub(super) fn properties(properties: &[CheckedProperty]) -> Vec<ApiProperty> {
+pub(super) fn properties(properties: &[CheckedProperty], checker: &TypeChecker) -> Vec<ApiProperty> {
     properties
         .iter()
-        .map(|property| ApiProperty {
-            name: property.name.clone(),
-            canonical: canonical_identity_export(property.canonical.as_ref()),
-            return_type: type_ref_from_resolved(&property.return_type),
+        .map(|property| {
+            let ownership = checked_api_ownership(property.ownership.as_ref(), checker);
+            let mut return_type = type_ref_from_resolved(&property.return_type);
+            crate::library_manifest::ownership::mark_types(ownership.as_ref(), &mut [], &mut return_type);
+            ApiProperty {
+                ownership,
+                name: property.name.clone(),
+                canonical: canonical_identity_export(property.canonical.as_ref()),
+                return_type,
+            }
         })
         .collect()
 }

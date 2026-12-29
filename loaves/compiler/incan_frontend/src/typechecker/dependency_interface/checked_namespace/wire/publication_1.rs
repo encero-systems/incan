@@ -86,6 +86,7 @@ model! { crate::library_exports::CheckedField {
 } }
 
 model! { crate::library_exports::CheckedProperty {
+    ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     canonical: 0x0deeb8fa1dbb,
     return_type: 0x407ddf95ec74,

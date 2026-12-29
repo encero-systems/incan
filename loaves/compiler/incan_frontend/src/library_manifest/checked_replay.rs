@@ -192,7 +192,7 @@ fn append_nominal_replay_shapes(
                 builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
-                properties: properties(&value.properties),
+                properties: properties(&value.properties)?,
                 methods: methods(&value.methods)?,
             }),
         ));
@@ -211,7 +211,7 @@ fn append_nominal_replay_shapes(
                 builtin_derives: value.builtin_derives.clone(),
                 derive_list_complete: value.derive_list_complete,
                 fields: fields(&value.fields)?,
-                properties: properties(&value.properties),
+                properties: properties(&value.properties)?,
                 methods: methods(&value.methods)?,
             }),
         ));
@@ -222,6 +222,7 @@ fn append_nominal_replay_shapes(
             CheckedExportKind::Trait(CheckedTraitExport {
                 name: value.name.clone(),
                 source_name: value.source_name.clone().unwrap_or_else(|| value.name.clone()),
+                properties: properties(&value.properties)?,
                 type_params: type_params(&value.type_params),
                 supertraits: bounds(&value.supertraits),
                 requires: value
@@ -749,14 +750,17 @@ fn fields(values: &[FieldExport]) -> Result<Vec<CheckedField>, LibraryManifestEr
         .collect()
 }
 
-/// Retain computed properties with exact return types and member canonical identities.
-fn properties(values: &[PropertyExport]) -> Vec<CheckedProperty> {
+/// Restore computed properties with exact checked result dependencies, types, and member identities.
+fn properties(values: &[PropertyExport]) -> Result<Vec<CheckedProperty>, LibraryManifestError> {
     values
         .iter()
-        .map(|value| CheckedProperty {
-            name: value.name.clone(),
-            canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),
-            return_type: resolved_type_from_manifest_type_ref(&value.return_type),
+        .map(|value| {
+            Ok(CheckedProperty {
+                ownership: value.ownership.as_ref().map(super::ownership::hydrate).transpose()?,
+                name: value.name.clone(),
+                canonical: value.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate),
+                return_type: resolved_type_from_manifest_type_ref(&value.return_type),
+            })
         })
         .collect()
 }

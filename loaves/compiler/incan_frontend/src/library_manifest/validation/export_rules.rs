@@ -401,5 +401,15 @@ pub(super) fn validate_ownership_exports(exports: &RawLibraryExports, format: u3
             method.receiver.is_some(),
         )?;
     }
+    for property in exports
+        .models
+        .iter()
+        .flat_map(|owner| &owner.properties)
+        .chain(exports.classes.iter().flat_map(|owner| &owner.properties))
+        .chain(exports.traits.iter().flat_map(|owner| &owner.properties))
+    {
+        super::ownership::validate_format(format, property.ownership.as_ref())?;
+        super::ownership::validate(property.ownership.as_ref(), &[], &property.return_type, true)?;
+    }
     Ok(())
 }

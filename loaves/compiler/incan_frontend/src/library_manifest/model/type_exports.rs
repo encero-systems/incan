@@ -362,9 +362,12 @@ impl FieldExport {
     }
 }
 
-/// Exported public computed-property metadata for models and classes.
+/// Exported public computed-property metadata for models, classes and trait requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropertyExport {
+    /// Producer-checked immutable receiver and result-source contract, keyed by this property declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<crate::library_manifest::ownership::OwnershipExport>,
     /// Source-level property name.
     pub name: String,
     /// Canonical member declaration identity, absent only for legacy manifests.

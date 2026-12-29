@@ -111,6 +111,22 @@ pub fn namespace_descriptions() -> Vec<Description> {
     namespace_descriptions_for_signature(true, true, true, true, true, false)
 }
 
+/// Keep the ordinary published dictionary unchanged; only signatures with property facts select its extension.
+pub(crate) fn library_signature_descriptions(properties: bool) -> Vec<Description> {
+    let mut descriptions = namespace_descriptions();
+    if !properties {
+        omit_property_facts(&mut descriptions);
+    }
+    descriptions
+}
+
+/// Keep dictionaries that carry no property facts independent from the checked namespace's property extension.
+pub(crate) fn omit_property_facts(descriptions: &mut [Description]) {
+    // These are the ApiProperty and ApiTrait positions in the alphabetical closure below.
+    descriptions[18] = shape_api_property(false);
+    descriptions[20] = shape_api_trait(false);
+}
+
 /// Describe stored source namespaces, including retained publication inputs and scoped package paths.
 pub fn namespace_storage_descriptions() -> Vec<Description> {
     namespace_descriptions_for_signature(true, true, true, true, true, true)
@@ -145,9 +161,9 @@ pub(crate) fn namespace_descriptions_for_signature(
         shape_api_newtype(),
         shape_api_partial(),
         shape_api_projected_function(),
-        shape_api_property(),
+        shape_api_property(true),
         shape_api_static(),
-        shape_api_trait(),
+        shape_api_trait(true),
         shape_api_type_alias(),
         shape_canonical_identity_export(),
         shape_canonical_identity_namespace_export(),

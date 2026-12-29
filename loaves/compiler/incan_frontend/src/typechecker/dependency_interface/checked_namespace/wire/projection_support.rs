@@ -136,6 +136,7 @@ model! { TraitExport {
     type_params: 0x75e7e9dead7e,
     supertraits: 0x4b4a86416d45,
     requires: 0xb9014eaab626,
+    properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
 } }
 
@@ -207,6 +208,7 @@ model! { MadePrivateTypeExport {
 } }
 
 model! { PropertyExport {
+    ownership: 0x01b8016fdce4,
     name: 0x82a3537ff0db,
     canonical: 0x0deeb8fa1dbb,
     return_type: 0x407ddf95ec74,
