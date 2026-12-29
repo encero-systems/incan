@@ -1,0 +1,28 @@
+"""Read a native profile beside the fields of a checked local owner."""
+
+from profile_values import CHECKER_PROFILE
+
+
+model Record:
+    """Own the sibling fields read by the profile check."""
+
+    owner: str
+    root: str
+
+
+def read(profile: Borrowed[str], owner: Borrowed[str], root: Borrowed[str]) -> int:
+    """Read each source for this call without retaining or transferring it."""
+    return len(profile) + len(owner) + len(root)
+
+
+pub def check_owner_fields() -> None:
+    """Prepare sibling fields through their owner beside a source-facade native constant."""
+    after = Record(owner="owner", root="root")
+    assert read(CHECKER_PROFILE, after.owner, after.root) == len(CHECKER_PROFILE) + 9
+    assert after.owner == "owner" and after.root == "root"
+
+
+def unused_owner_fields() -> int:
+    """Check the same read even when no executable call selects this helper."""
+    after = Record(owner="owner", root="root")
+    return read(CHECKER_PROFILE, after.owner, after.root)

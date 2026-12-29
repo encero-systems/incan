@@ -82,7 +82,7 @@ fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> T
     assert!(changed.modules[0].ends_with("other.incn"));
 
     // ---- Standard namespace checking dependencies ----
-    // Discovery and checking keep the same child provider, including a locally renamed namespace import.
+    // Namespace and direct member imports keep the same child provider; a mixed import also needs its facade.
     let compression = sources.join("compression");
     fs::create_dir(&compression)?;
     fs::write(compression.join("prelude.incn"), "pub const VALUE: int = 1\n")?;
@@ -96,13 +96,20 @@ fn a_file_s_surface_is_what_its_collection_found_and_survives_a_body_edit() -> T
         .ok_or("compression has no owning standard package")?
         .to_owned();
     let session = CompilationSession::for_formatting(&standard).map_err(|error| error.message)?;
-    for (imports, expected) in [
-        ("from std.compression import brotli as codec\n", 1),
-        ("from std.compression import VALUE, brotli as codec\n", 2),
+    for (imports, call, expected) in [
+        ("from std.compression import brotli\n", "brotli.value()", 1),
+        ("from std.compression import VALUE, brotli\n", "brotli.value()", 2),
+        ("from std.compression import brotli as codec\n", "codec.value()", 1),
+        (
+            "from std.compression import VALUE, brotli as codec\n",
+            "codec.value()",
+            2,
+        ),
+        ("from std.compression.brotli import value\n", "value()", 1),
     ] {
         fs::write(
             sources.join("main.incn"),
-            format!("{imports}\ndef main() -> int:\n    return codec.value()\n"),
+            format!("{imports}\ndef main() -> int:\n    return {call}\n"),
         )?;
         let (_, collected) = collect_source_graph_reads(standard.source.clone(), &session);
         let modules = collected.map_err(|failure| failure.render_human())?;

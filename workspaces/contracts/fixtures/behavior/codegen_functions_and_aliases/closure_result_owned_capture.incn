@@ -19,6 +19,7 @@ def main() -> None:
     3. Run selected and skipped consuming Result callbacks.
     4. Preserve an enclosing path through explicit callback-body copies.
     5. Create and consume a fresh capture on each loop iteration.
+    6. Return repeatable local Callables with independently owned results.
     """
     # 1. Transfer once or explicitly clone each result.
     text = "owned"
@@ -57,6 +58,8 @@ def main() -> None:
         iteration_text = f"row{index}"
         iteration_take = () => iteration_text
         assert iteration_take() == f"row{index}"
+    # 6. A returned local environment owns its captures across independent calls.
+    check_returned_results()
     println(true)
 
 
@@ -90,3 +93,43 @@ def check_callback_copies(path: str) -> None:
     assert outer().is_err()
     # 2. The enclosing path remains usable after the callbacks finish.
     assert path == "root"
+
+
+def returned_scalar(name: str) -> Callable[(int) -> str]:
+    """Keep the scalar control's authored copy inside the returned local Callable."""
+    run: Callable[(int) -> str] = (count) => name.clone()
+    return run
+
+
+def returned_list(name: str) -> Callable[(int) -> list[str]]:
+    """Return a local Callable whose fresh list owns its copied capture."""
+    run: Callable[(int) -> list[str]] = (count) => [name.clone()]
+    return run
+
+
+def returned_record(name: str) -> Callable[() -> Failure]:
+    """Return a local Callable whose nominal result owns its copied capture."""
+    run: Callable[() -> Failure] = () => Failure(path=name.clone(), detail="owned")
+    return run
+
+
+def returned_nested(name: str) -> Callable[() -> Option[Result[list[str], str]]]:
+    """Keep independent storage through nested owned result carriers."""
+    run: Callable[() -> Option[Result[list[str], str]]] = () => Some(Ok([name.clone()]))
+    return run
+
+
+def check_returned_results() -> None:
+    """Call each returned environment twice to prove its results are independent."""
+    scalar = returned_scalar("a")
+    assert scalar(1) == "a" and scalar(2) == "a"
+    aggregate = returned_list("a")
+    mut first = aggregate(1)
+    first.append("edited")
+    assert aggregate(2) == ["a"] and first == ["a", "edited"]
+    record = returned_record("a")
+    first_record = record()
+    second_record = record()
+    assert first_record.path == "a" and second_record.path == "a"
+    nested = returned_nested("a")
+    assert nested() == Some(Ok(["a"])) and nested() == Some(Ok(["a"]))

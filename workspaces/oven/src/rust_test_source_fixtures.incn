@@ -5,8 +5,10 @@ from pub::incan_platform.error_text import io_result
 from files import make_directory, write
 from rust_build import RustBuild
 from rust_registry import read_registry_units
-from rust_testing import build_rust_tests
-from testing import run_rust_harness
+from rust_testing import build_rust_test_units, build_rust_tests
+from program_authority import ProgramPolicy
+from runner_options import RunnerOptions
+from testing import run_rust_harness, run_session, selected_rust_cases
 from toolchain import load_toolchain, rust_compiler
 from rust_source_reads import require_declared_reads
 from scratch import scratch_directory
@@ -67,8 +69,9 @@ pub def verify_test_source_selection() -> Result[None, str]:
 pub def verify_conventional_test_units() -> Result[None, str]:
     """
     1. Prepare flat and directory harnesses, with included modules and data and invalid unselected neighbors.
-    2. Build and execute the conventional harnesses through the normal Rust test producer.
-    3. Refuse two conventional roots that claim one harness name before either can replace the other.
+    2. Check the compiled test identities and run each conventional harness through the normal test producer.
+    3. Observe edits to the selected integration root without admitting unselected neighboring files.
+    4. Refuse two conventional roots that claim one harness name before either can replace the other.
     """
     scratch = scratch_directory()?
     project = scratch.path()
@@ -78,7 +81,9 @@ pub def verify_conventional_test_units() -> Result[None, str]:
     write(project.joinpath("loaf.toml"), "[project]\nname='test_selection'\nversion='1.0.0'\n[rust]\ntype='lib'\n")?
     library = "/// Return the library value.\npub fn value() -> u32 { 7 }\n"
     write(project.joinpath("src/lib.rs"), library + "#[test]\nfn unit() { assert_eq!(value(), 7); }\n")?
-    write(project.joinpath("tests/direct.rs"), "#[test]\nfn direct() { assert_eq!(test_selection::value(), 7); }\n")?
+    entry = project.joinpath("tests/integration.rs")
+    passing = "#[test]\nfn answers() { assert_eq!(test_selection::value(), 7); }\n"
+    write(entry, passing)?
     write(project.joinpath("tests/directory/main.rs"), "mod included;\n")?
     included = '#[test]\nfn nested() { assert_eq!(include_str!("../support/value.txt"), "selected"); }\n'
     write(project.joinpath("tests/directory/included.rs"), included)?
@@ -86,7 +91,7 @@ pub def verify_conventional_test_units() -> Result[None, str]:
     invalid = 'compile_error!("unselected Rust source");\n'
     for directory in ["tests/support", "benches", "examples"]:
         write(project.joinpath(directory).joinpath("unused.rs"), invalid)?
-    # 2. Every output retains its selected root's name, including the directory harness.
+    # 2. Compiled test identities identify each selected root independently of its physical output name.
     toolchain = load_toolchain()?
     request = RustBuild(
         project=project.0,
@@ -95,15 +100,23 @@ pub def verify_conventional_test_units() -> Result[None, str]:
         toolchain=Some(toolchain),
         toolchain_search=toolchain.search,
     )
-    programs = build_rust_tests(request)?
-    assert [Path(path).name() for path in programs] == [
-        "lib-test_selection-tests", "integration-direct-tests", "integration-directory-tests",
-    ]
-    for program in programs:
-        assert run_rust_harness(Path(program), project, request.rustc)? == 0
-    # 3. Name collisions are source-selection errors, not overwrites of an earlier successful executable.
-    make_directory(project.joinpath("tests/direct"))?
-    write(project.joinpath("tests/direct/main.rs"), "")?
+    programs = build_rust_test_units(request, false)?
+    assert len(programs) == 3
+    expected = [["unit"], ["included::nested"], ["answers"]]
+    for program, names in zip(programs, expected):
+        cases = selected_rust_cases(program, project, request.rustc, ProgramPolicy(), request.profile)?
+        assert [test_case.name for test_case in cases] == names
+        assert run_session(cases, RunnerOptions(), 0)? == 0
+    # 3. An edited root must execute its new assertion, while the production library and other harness stay reusable.
+    write(entry, "#[test]\nfn answers() { assert_eq!(test_selection::value(), 8); }\n")?
+    changed = build_rust_tests(request)?
+    assert run_rust_harness(Path(changed[2]), project, request.rustc)? == 1
+    write(entry, passing)?
+    restored = build_rust_tests(request)?
+    assert run_rust_harness(Path(restored[2]), project, request.rustc)? == 0
+    # 4. Name collisions are source-selection errors, not overwrites of an earlier successful executable.
+    make_directory(project.joinpath("tests/integration"))?
+    write(project.joinpath("tests/integration/main.rs"), "")?
     match build_rust_tests(request):
         Ok(_) => return Err("two conventional integration roots shared one harness name")
         Err(reason) => assert "selects both a file and a directory harness" in reason, reason

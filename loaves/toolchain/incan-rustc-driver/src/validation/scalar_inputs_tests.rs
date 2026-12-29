@@ -228,10 +228,46 @@ fn validate_permanent_entry_errors() {
     for error in [
         PlanType::StaticText,
         PlanType::StaticBytes,
-        PlanType::FrozenCollection("FrozenDict".into(), vec![PlanType::StaticText, PlanType::Int]),
-        PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::StaticBytes]),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::Int],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::StaticBytes],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::StaticBytes],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::FrozenCollection(
+                collections::as_str(CollectionTypeId::FrozenDict).into(),
+                vec![PlanType::StaticText, PlanType::Int],
+            )],
+        ),
     ] {
         assert!(super::entry_error(&declarations, &error));
     }
-    assert!(!super::entry_error(&declarations, &PlanType::StringRef));
+    for error in [
+        PlanType::StringRef,
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StringRef, PlanType::Int],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenDict).into(),
+            vec![PlanType::StaticText, PlanType::StringRef],
+        ),
+        PlanType::FrozenCollection(
+            collections::as_str(CollectionTypeId::FrozenList).into(),
+            vec![PlanType::FrozenCollection(
+                collections::as_str(CollectionTypeId::FrozenDict).into(),
+                vec![PlanType::StaticText, PlanType::StringRef],
+            )],
+        ),
+    ] {
+        assert!(!super::entry_error(&declarations, &error));
+    }
 }

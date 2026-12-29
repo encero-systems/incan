@@ -242,6 +242,7 @@ fn closure_result_ownership_is_checked_before_lowering() -> Result<(), Box<dyn s
             );
         }
     }
+    returned_local_result_twins()?;
     mapped_match_edges_are_authenticated()?;
     for source in [
         returned.replace("    run(1)", "    println(name)\n    run(1)"),
@@ -427,5 +428,44 @@ fn closure_capture_transfers_precede_later_uses() -> Result<(), Box<dyn std::err
         failures.push(format!("fresh loop captures: {:?}", checker.errors));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// An escaping repeatable local owns its captures for every independently constructed result. Replacing the input
+/// by a borrowed source keeps the existing escape refusal, even when the deferred result would clone it.
+fn returned_local_result_twins() -> Result<(), Box<dyn std::error::Error>> {
+    for (result, expression) in [
+        ("str", "name.clone()"),
+        ("list[str]", "[name.clone()]"),
+        ("Label", "Label(value=name.clone())"),
+        ("Option[Result[list[str], str]]", "Some(Ok([name.clone()]))"),
+    ] {
+        let source = format!(
+            "model Label:\n    value: str\n\ndef exercise(name: str) -> Callable[(int) -> {result}]:\n    run: Callable[(int) -> {result}] = (count) => {expression}\n    return run\n"
+        );
+        let checker = super::checked(&source)?;
+        assert!(checker.errors.is_empty(), "{source}\n{:?}", checker.errors);
+        // A scalar-only environment may need no retained invocation graph. Authenticate every graph the checker
+        // does retain instead of requiring a new flow obligation solely for the test.
+        if let Some(owner) = checker
+            .type_info
+            .protocols
+            .explicit_input_flow
+            .keys()
+            .find(|owner| owner.declaration_name == "exercise")
+        {
+            assert!(checker.type_info.checked_input_body(owner)?.is_some());
+        }
+        let borrowed = source.replace("name: str", "name: Borrowed[str]");
+        let checker = super::checked(&borrowed)?;
+        assert!(
+            checker.errors.iter().any(|error| {
+                error.stable_code() == Some("INCAN-T0123")
+                    || error.message == "Cannot return a callable that borrows 'name'"
+            }),
+            "borrowed twin lost its escape diagnostic: {borrowed}\n{:?}",
+            checker.errors,
+        );
+    }
     Ok(())
 }

@@ -1,0 +1,3 @@
+"""Expose the existing native constant through an ordinary source facade."""
+
+pub from rust::profiles import CHECKER_PROFILE

@@ -1,4 +1,4 @@
-# behavior: Result.map returns a tuple holding a captured optional model on either branch
+# behavior: Result.map infers an absent optional tuple member from the declared result and its measured peer
 # expect-stdout:
 #   true
 #   true
@@ -19,13 +19,22 @@ def outputs() -> Result[tuple[int, list[str]], str]:
 
 def choose(flag: bool) -> Result[tuple[int, list[str], Option[Memory]], str]:
     """Both branches return the same declared optional payload."""
-    absent: Option[Memory] = None
     result = match flag:
         true => measured()
-        false => outputs().map((value) => (value[0], value[1], absent))
+        false => outputs().map((value) => (value[0], value[1], None))
     return result
 
+def captured() -> Result[tuple[int, list[str], Option[Memory]], str]:
+    """Retain the original captured-payload coverage beside direct absence inference."""
+    absent: Option[Memory] = None
+    return outputs().map((value) => (value[0], value[1], absent))
+
+
 def main() -> None:
-    """Use the branch with the absent payload."""
+    """Run both branches and confirm that the mapped tuple actually carries absence."""
     println(choose(false).is_ok())
     println(choose(true).is_ok())
+    assert captured().is_ok()
+    match choose(false):
+        Ok(value) => assert value[2] is None
+        Err(_) => assert false
