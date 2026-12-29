@@ -662,7 +662,7 @@ def verify_incremental_revert(request: RustBuild, helper: Path, original: str, p
         facet = local_facet(root.0, DependencyDomain.Target, "helper")
         slot = facet_slot(facet, request.profile)
         output = rust_output(project, request.profile)
-        directory = output.joinpath(f"helper-{slot}")
+        directory = output.joinpath(component(f"helper-{slot}"))
         # A bakery hit needs no local rustc scratch; its retained producer proof still excludes scratch flags.
         assert "incremental=" not in read(directory.joinpath("library.portable-inputs"))?
     source = helper.joinpath("src/lib.rs")

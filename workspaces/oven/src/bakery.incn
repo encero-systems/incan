@@ -76,6 +76,7 @@ from store_path_conversion import (
 from unit import UnitDescription
 from unit_freshness import Key
 from program_files import program_name, unix_metadata_mode
+from generated_members import rejected_members
 from bakery_records import (
     Fact,
     FactFile,
@@ -526,7 +527,12 @@ def remember_sealed_payload(store: Path, file: Borrowed[FactFile]) -> None:
 def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: bool) -> Result[bytes, str]:
     """Retain distinct executable payloads and their invocation receipts in one atomic unit row."""
     encoded = encode_fact(fact, provenance)?
-    mut previous = rows_before_seal(current, fact.identity, repairing)?
+    # A producer may have matched a row whose required member was absent. Its completed bake replaces that row;
+    # intact executable alternatives still follow the ordinary variant and receipt checks below.
+    mut previous = [
+        variant for variant in rows_before_seal(current, fact.identity, repairing)?
+        if not rejected_members(variant.fact)
+    ]
     executable = match executable_member(fact):
         Some(file) => file
         None =>

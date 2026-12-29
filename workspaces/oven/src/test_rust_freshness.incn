@@ -19,6 +19,7 @@ from observation import file_digest, load_ledger
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory, wait_past_ticks
 from std.testing import fixture as test_fixture
 from rust_bakery import rust_unit_name
+from rust_test_source_fixtures import repeated_name, verify_old_named_binary_fact
 from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_portable import portable_reusable, record_portable
 from rust_units import (
@@ -346,6 +347,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
         assert binary_fact(store, selected_driver.parent(), driver, "src/driver.rs")? == driver_identity
     identity = binary_fact(store, directory, companion)?
     assert seeded == Some(identity), "the warm view did not retain the seed binary fact"
+    verify_old_named_binary_fact(project, directory.joinpath(companion), identity)?
     verify_fresh_binary_pair(project, store, driver, companion, warm, driver_identity, identity)?
 
     scan = directory.joinpath(f"{companion}.d")
@@ -1219,7 +1221,7 @@ def private_resident_scratch() -> None:
 
 def verify_bounded_rust_names(facet: LocalFacet, request: RustBuild) -> Result[None, str]:
     """Generated library views and scratch components remain bounded for long crate and role identities."""
-    for name in ["a" * 200, "scope/" * 100]:
+    for name in [repeated_name("a", 200), repeated_name("scope/", 100)]:
         declared = RustFacet(
             crate_name=name, kind="lib", edition="2024", library="lib.rs", binaries=[], package="app", version="1",
         )

@@ -54,6 +54,7 @@ from bakery import (
     view,
     has_files_under,
 )
+from generated_members import reusable_members
 from bakery_records import Fact
 from bakery_registration import Registration, lease_unit
 from native_body_reads import body_base, body_reads_match, certify_body_reads
@@ -500,7 +501,7 @@ pub def obtain_executable(
         retained.append(warnings)
     mut registration = Registration.start(store, unit.project_root, registration_label(unit, shared)?, retained)?
     admission = obtain_registered_executable(
-        store, identity, output, unit, retry, recompile, documentation, body_base(key, shared)?, registration,
+        store, identity, output, unit, retry, recompile, documentation, body_base(key, shared)?, registration, shared,
     )?
     # A test executable the Bakery lacks goes to the runner's store when the runner owns its lifetime.
     runner = runner_store(unit.kind, for_execution)
@@ -545,6 +546,7 @@ enum ExecutableAdmission:
 def obtain_registered_executable(
     store: Path, identity: str, output: Path, unit: UnitDescription, retry: Option[NativeUnit],
     recompile: bool, documentation: SignatureDocSelection, base: str, mut registration: BorrowedMut[Registration],
+    shared: bool,
 ) -> Result[ExecutableAdmission, str]:
     """
     1. Replay an exact conservative identity with its existing payload and documentation checks.
@@ -556,7 +558,7 @@ def obtain_registered_executable(
     foreign_retry = retry is not None and payload is None
     # 1. An exact envelope covers every body the compiler could read.
     if let Some(fact) = reusable_executable(
-        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation, shared,
     )?:
         trace(f"{label}: reused")
         return Ok(ExecutableAdmission.Reused(fact))
@@ -569,7 +571,7 @@ def obtain_registered_executable(
             previous_payload = retry_payload(retry, previous, output.name())?
             previous_foreign = retry is not None and previous_payload is None
             if let Some(fact) = reusable_executable(
-                store, previous, output, previous_payload, false, previous_foreign, unit, documentation,
+                store, previous, output, previous_payload, false, previous_foreign, unit, documentation, shared,
             )?:
                 if fact.kind == unit.kind and body_reads_match(store, fact, unit, base)?:
                     trace(f"{label}: reused (body reads still current)")
@@ -578,7 +580,7 @@ def obtain_registered_executable(
     sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
     if let Some(fact) = reusable_executable(
-        store, identity, output, payload, recompile, foreign_retry, unit, documentation,
+        store, identity, output, payload, recompile, foreign_retry, unit, documentation, shared,
     )?:
         trace(f"{label}: reused (built meanwhile by another command)")
         return Ok(ExecutableAdmission.Reused(fact))
@@ -821,10 +823,10 @@ def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result
 
 def reusable_executable(
     store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, foreign_retry: bool,
-    unit: Borrowed[UnitDescription], documentation: SignatureDocSelection,
+    unit: Borrowed[UnitDescription], documentation: SignatureDocSelection, shared: bool,
 ) -> Result[Option[Fact], str]:
     """
-    Reuse a native payload only while its documentation answers the current queries and its carriers exist.
+    Reuse a native payload only while its required members exist, its documentation is current and its carriers exist.
     A foreign retry has no usable pin, so its unit-only lookup must refuse ambiguity under RFC 124.
     An unpinned build can select by documentation or produce its own payload.
     """
@@ -839,6 +841,9 @@ def reusable_executable(
             else:
                 selected = documentation.sole_matching_fact(unit, store, identity)?
     if let Some(fact) = selected:
+        required = executable_outputs(unit.kind, output, shared)
+        if not reusable_members(fact, [path.name() for path in required]):
+            return Ok(None)
         if not carriers_present(store, fact, output)?:
             trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
             return Ok(None)

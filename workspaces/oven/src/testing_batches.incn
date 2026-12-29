@@ -37,6 +37,7 @@ from unit import UnitDescription, describe, with_c_abi_target
 from unit_options import Options
 from unit_rust import toolchain_for
 from library_preparation import PreparedLibrary, prepare_sealed_library
+from prepared_library_results import PreparedLibraryResults
 from unit_transport import descriptor_path, publish_unit_document
 
 
@@ -84,13 +85,19 @@ model ModuleCollection:
         lease = descriptor_path(scratch.path(), "test-census")
         mut descriptor = members[0].unit.clone()
         descriptor.test_batch = [member.unit.source for member in members[1:]]
-        toolchain = toolchain_for(descriptor)?
+        mut toolchain = toolchain_for(descriptor)?
+        prepared = PreparedLibraryResults()
+        toolchain.prepared_libraries = Some(prepared)
         publish_unit_document(lease, descriptor, Some(toolchain))?
         worker, resident = open_test_worker(toolchain, lease, runner.list)?
         collected = self.use_census(options, runner, members, root, here, toolchain, lease, worker, resident)
+        mut finished: Result[None, str] = Ok(None)
         if let Some(active) = worker:
-            active.deref().finish(toolchain)?
-        return collected
+            finished = active.deref().finish(toolchain)
+        released = prepared.release()
+        collected?
+        finished?
+        return released
 
     def use_census(
         mut self, options: Options, runner: RunnerOptions, members: list[TestModule], root: Path,
@@ -190,7 +197,13 @@ model ModuleCollection:
         match linked.project_library:
             None => return Ok(0)
             Some(key) =>
-                checked = prepare_sealed_library(shared_library(linked, key)?, toolchain)?
+                checked = match prepare_sealed_library(shared_library(linked, key)?, toolchain):
+                    Ok(found) => found
+                    Err(reason) =>
+                        # A failed probe owns no reusable console; the ordinary preparation must obtain its results.
+                        if let Some(prepared) = toolchain.prepared_libraries:
+                            prepared.release()?
+                        return Err(reason)
                 self.library = Some(checked.preparation)
                 if checked.sealed:
                     return Ok(0)

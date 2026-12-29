@@ -1,0 +1,141 @@
+"""Private Rust dependency views follow the selected Bakery and recover incomplete publications."""
+
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text
+from target_selection import build_host
+from pub::incan_platform.target_names import TargetNames
+from bakery import find
+from bakery_views import read_view
+from engine_protocol_fixtures import linked_home, owner_stop
+from freshness_fixtures import write
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.names import name_leads_to
+from request_environment import TEST_DEPENDENCY_VIEW_PROJECT, TEST_EXECUTION_ROOT
+from scratch import scratch_directory
+from store_path_conversion import payload_path
+from unit_publication import record_path
+
+
+pub def test_private_dependency_views_follow_the_selected_bakery() -> Result[None, str]:
+    """
+    1. Run a Rust harness with the shared test-row dependency in a private Bakery beside a linked home.
+    2. Remove that Bakery and run again, preserving the project's generated dependency views.
+    3. Lose each half of a graph publication in turn; reuse restores the complete pair.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    project = root.joinpath("project")
+    rows = Path(get_or("INCAN_STDLIB", "")).parent().parent().joinpath("loaves/kernel/incan_test_rows")
+    assert rows.joinpath("loaf.toml").is_file(), rows.0
+    rows_location = json_text(JsonValue.string(rows.0))?
+    write(project.joinpath("loaf.toml"), """[project]
+name = "binding_probe"
+version = "1.0.0"
+[rust]
+name = "binding_probe"
+type = "lib"
+build-script = false
+[dependencies]
+""" + f'incan_test_rows = {{ path = {rows_location} }}\n')?
+    write(project.joinpath("src/lib.rs"), """/// Exercise the test-row crate selected by this harness.
+#[test]
+fn dependency_is_linked() {
+    assert!(std::mem::size_of::<incan_test_rows::SourceRow<()>>() > 0);
+}
+""")?
+    names = TargetNames(triple=build_host())
+    installed = Path(get_or("INCAN_HOME", "")).joinpath("bin").joinpath(names.executable("incan"))
+    # The linked home's Bakery aliases the installation, so select a sibling store for this private scope.
+    old = root.joinpath("removed-home/bakery")
+    probe = RustViewProbe(
+        binary=get_or("OVEN_ENGINE_BINARY", installed.0),
+        project=project,
+        home=linked_home(old.parent().joinpath("home"))?,
+        execution=root.joinpath("executions"),
+    )
+    # 1. This is the same private dependency-view selection the support verifier uses.
+    first = probe.run(old)
+    first_stopped = owner_stop(probe.binary, probe.home, old)
+    first?
+    first_stopped?
+    graph = dependency_graph(project)?
+    assert record_path(graph).is_file(), "the first graph has no unit companion"
+    # 2. Only the old private home disappears; the checkout's ignored target survives.
+    io_result(old.parent().remove_tree())?
+    current = root.joinpath("current-home/bakery")
+    current_probe = RustViewProbe(
+        binary=probe.binary,
+        project=project,
+        home=linked_home(current.parent().joinpath("home"))?,
+        execution=probe.execution,
+    )
+    checked = verify_current_views(current_probe, current, graph)
+    stopped = owner_stop(current_probe.binary, current_probe.home, current)
+    checked?
+    return stopped
+
+
+class RustViewProbe:
+    """A native test project's resident scope and verifier-owned placements."""
+
+    pub binary: str
+    pub project: Path
+    pub home: Path
+    pub execution: Path
+
+    pub def run(self, store: Path) -> Result[None, str]:
+        """Run the ordinary Rust harness route with private dependency views and name any refused setup."""
+        finished = Command.new(self.binary).current_dir(self.project.0).args(
+            ["test", "--rust-only", "."],
+        ).env("INCAN_HOME", self.home.0).env("INCAN_BAKERY", store.0).env(
+            str(TEST_EXECUTION_ROOT), self.execution.0,
+        ).env(str(TEST_DEPENDENCY_VIEW_PROJECT), self.project.0).output().map_err((error) => str(error))?
+        errors = finished.stderr.decode("utf-8", "replace").map_err((error) => str(error))?
+        output = finished.stdout.decode("utf-8", "replace").map_err((error) => str(error))?
+        mut passed = false
+        for line in output.split("\n"):
+            if line.endswith("::dependency_is_linked PASSED"):
+                passed = true
+                break
+        if not finished.status.success() or not passed:
+            return Err(errors + output)
+        return Ok(None)
+
+
+def dependency_graph(project: Path) -> Result[Path, str]:
+    """Locate the one test-row graph the project's native dependency view publishes."""
+    output = project.joinpath("target/incan/rust/debug")
+    for directory in io_result(output.iterdir())?:
+        graph = directory.joinpath("incan_test_rows.incngraph")
+        if graph.is_file():
+            return Ok(graph)
+    return Err("the native test left no test-row graph")
+
+
+def verify_current_views(probe: RustViewProbe, store: Path, graph: Path) -> Result[None, str]:
+    """Rebind the old graph to the selected store and repair either missing publication member on reuse."""
+    probe.run(store)?
+    selected = match read_view(graph.parent())?:
+        Some(view) => view
+        None => return Err("the current graph has no selected unit")
+    fact = match find(store, selected.identity)?:
+        Some(found) => found
+        None => return Err("the current Bakery does not hold the graph's unit")
+    mut bound = false
+    for file in fact.files:
+        if file.path == graph.name():
+            bound = name_leads_to(graph.0, payload_path(store, file.digest).0)?
+    if not bound:
+        return Err("the graph still follows the removed Bakery")
+    if not record_path(graph).is_file():
+        return Err("rebinding left the graph without its unit companion")
+    # 3. The next unchanged build must restore a missing member, even while the directory selector is present.
+    for missing in [record_path(graph), graph]:
+        io_result(missing.unlink())?
+        probe.run(store)?
+        if not graph.is_file() or not record_path(graph).is_file():
+            return Err("an incomplete graph publication survived reuse")
+    return Ok(None)

@@ -1135,7 +1135,7 @@ pub def program_handle(epoch: str, producer: str, view: str) -> Result[str, str]
 
 
 pub def read_program(store: Path, handle: str) -> Result[Option[NativeUnit], str]:
-    """Read one finalized descriptor by handle; damaged schema and missing selected payloads refuse."""
+    """Read one finalized descriptor by handle; obsolete layouts are absent and damaged current rows refuse."""
     view = program_view(handle)?
     return selected_program(store_result(snapshot(store, view))?, handle)
 
@@ -1257,7 +1257,9 @@ def indexed_program(
             match store_result(get(selected, key))?:
                 None => return Ok(None)
                 Some(data) =>
-                    unit, entry_only = decode_standalone_index(key, data)?
+                    unit, entry_only = match decode_standalone_index(key, data)?:
+                        Some(found) => found
+                        None => return Ok(None)
                     if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
                     binary = executable_view(Path(epoch.roots[0]).parent(), epoch.selection.profile, "bin", unit.binary)

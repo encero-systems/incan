@@ -1,0 +1,57 @@
+"""Reuse successful library results across the dependency graphs of one test context."""
+
+from rust::std::cell import RefCell
+from rust::std::ops import Deref, DerefMut
+from rust::std::rc import Rc
+from rust::std::mem import take
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.process_lease import ProcessLease
+from bakery_registration import lease_build_unit
+from provider_body_work import PreparedUnitCompletion
+
+
+model PreparedResult:
+    """A selected completion and the lease keeping its immutable library payload alive for this context."""
+
+    pub completed: PreparedUnitCompletion
+    pub lease: ProcessLease
+
+
+pub model PreparedLibraryResults:
+    """
+    One context's complete library results, shared by its toolchain clones and released with that context.
+    Keys bind both native and authored-warning identities and the requesting placement. The first preparation owns
+    each result's console; later graphs consume its completion without acquiring or presenting the unit again.
+    """
+
+    state: Rc[RefCell[Dict[str, PreparedResult]]] = Rc.new(RefCell.new({}))
+
+    pub def get(self, identity: str) -> Option[PreparedUnitCompletion]:
+        """Return a successful completion already obtained for this exact request identity."""
+        held = self.state.as_ref().borrow()
+        match held.deref().get(identity):
+            Some(found) => return Some(found.completed)
+            None => return None
+
+    pub def retain(self, store: Path, identity: str, completed: PreparedUnitCompletion) -> Result[None, str]:
+        """Hold sealed successes until teardown; leave refusals and deferred publications with their producer."""
+        if completed.code != 0 or completed.library_transaction is not None:
+            return Ok(None)
+        if let Some(fact) = completed.library_fact:
+            lease = lease_build_unit(store, fact.identity)?
+            mut held = self.state.as_ref().borrow_mut()
+            mut values: BorrowedMut[Dict[str, PreparedResult]] = held.deref_mut()
+            values[identity] = PreparedResult(completed=completed, lease=lease)
+        return Ok(None)
+
+    pub def release(self) -> Result[None, str]:
+        """Drain this context's results and remove its lease files after its compiler worker has finished."""
+        mut held = self.state.as_ref().borrow_mut()
+        mut values: BorrowedMut[Dict[str, PreparedResult]] = held.deref_mut()
+        retained = take(values)
+        mut released: Result[None, str] = Ok(None)
+        for result in retained.values():
+            if let Err(reason) = io_result(Path(result.lease.path).unlink()):
+                released = Err(reason)
+        return released

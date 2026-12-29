@@ -10,6 +10,7 @@ from pub::incan_platform.probes import current_footprint
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
 from apple_sdk import reset_sdk_diagnostic
+from generated_members import forget_member_misses
 from bakery import forget_verified, verification_entries
 from core_process import Process, executable, set_environment
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
@@ -151,6 +152,7 @@ pub class Settlement:
         retire_native_macro_worker()
         close_request_jobs()
         forget_set_tables()
+        forget_member_misses()
         # Request values and observations are gone. Return their free heap pages while keeping the pins.
         release_request_heap()
         return settled

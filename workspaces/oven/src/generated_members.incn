@@ -1,0 +1,51 @@
+"""Bind stored producers to generated member names and admit only readable member selections."""
+
+from bakery_records import Fact
+from observation import trace
+from pub::incan_platform.native_source_evidence import fingerprint
+
+# Advance this format whenever generated_names.component changes its physical spelling contract.
+pub const MEMBER_FORMAT: str = "incan.oven.generated-members/1"
+# Like the other preparation memos, these demands belong to one request, never to a stored producer.
+static required_after_miss: Dict[str, list[str]] = {}
+
+
+pub def producer_identity(parts: list[str]) -> Result[str, str]:
+    """Key stored output layout independently of native codegen and installed input-only producer proofs."""
+    return fingerprint([MEMBER_FORMAT] + parts)
+
+
+pub def missing_member(fact: Borrowed[Fact], names: list[str]) -> str:
+    """Return the first absent required member; optional members and invalid payload bytes are separate concerns."""
+    available = set([file.path for file in fact.files])
+    for name in names:
+        if name not in available:
+            return name
+    return ""
+
+
+pub def reusable_members(fact: Borrowed[Fact], names: list[str]) -> bool:
+    """Treat an unreadable stored selection as absent and explain the producer miss once in the request's log."""
+    missing = missing_member(fact, names)
+    if missing == "":
+        return true
+    if fact.identity not in required_after_miss:
+        trace(f"bakery {fact.identity[:12]}: required member {missing} is absent; rebuilding producer")
+        required_after_miss[fact.identity] = names
+    else:
+        for name in names:
+            if name not in required_after_miss[fact.identity]:
+                required_after_miss[fact.identity].append(name)
+    return false
+
+
+pub def rejected_members(fact: Borrowed[Fact]) -> bool:
+    """Retire only rows this request could not read; preserve complete alternatives and their optional members."""
+    if fact.identity not in required_after_miss:
+        return false
+    return missing_member(fact, required_after_miss[fact.identity]) != ""
+
+
+pub def forget_member_misses() -> None:
+    """Release missing-member demands before a persistent settlement accepts its next request."""
+    required_after_miss = {}

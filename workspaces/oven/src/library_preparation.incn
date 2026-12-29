@@ -3,6 +3,9 @@ A project's shared library, prepared once per test command. Asking whether the l
 dependencies; the compile that links the library afterwards reuses that preparation instead of resolving them again.
 """
 
+from rust::std::cell import RefCell
+from rust::std::ops import DerefMut
+from rust::std::rc import Rc
 from std.fs import Path
 from pub::internal_models.unit_document import encode_unit_document
 from bakery import bakery
@@ -24,17 +27,18 @@ pub model PreparedLibrary:
     # Whether it was prepared unattended, which the published description leaves out.
     pub unattended: bool = false
     pub prepared: UnitDescription
-    pub output: bytes = b""
-    pub errors: bytes = b""
+    pub console: Rc[RefCell[PreparationConsole]] = Rc.new(RefCell.new(PreparationConsole()))
 
     pub def reused_for(self, library: UnitDescription, toolchain: Toolchain) -> Result[Option[UnitDescription], str]:
         """
         This preparation, when `library` is the exact description it was prepared from, with its printed streams shown
-        on `toolchain`'s console. Any other description is prepared again: nothing is reused by name.
+        on `toolchain`'s console once across all matching consumers. Any other description is prepared again:
+        nothing is reused by name.
         """
         if library.unattended != self.unattended or description_bytes(library)? != self.described:
             return Ok(None)
-        replay_console(self.output, self.errors, toolchain.console)?
+        mut held = self.console.as_ref().borrow_mut()
+        held.deref_mut().replay(toolchain.console)?
         return Ok(Some(self.prepared.clone()))
 
 
@@ -67,8 +71,7 @@ pub def prepare_sealed_library(library: UnitDescription, toolchain: Toolchain) -
         described=description_bytes(library)?,
         unattended=library.unattended,
         prepared=prepared,
-        output=output,
-        errors=errors,
+        console=Rc.new(RefCell.new(PreparationConsole(output=output, errors=errors))),
     )
     return Ok(SealedLibrary(sealed=sealed, preparation=preparation))
 
@@ -76,3 +79,17 @@ pub def prepare_sealed_library(library: UnitDescription, toolchain: Toolchain) -
 def description_bytes(library: UnitDescription) -> Result[bytes, str]:
     """The library's description as Oven publishes it, so two descriptions compare by their whole content."""
     return encode_unit_document(library.record())
+
+
+model PreparationConsole:
+    """The dependency preparation's streams, consumed once even when several tests reuse its result."""
+
+    pub output: bytes = b""
+    pub errors: bytes = b""
+
+    pub def replay(mut self, destination: str) -> Result[None, str]:
+        """Transfer these exact streams to their requesting console and release their in-memory bytes."""
+        replay_console(self.output, self.errors, destination)?
+        self.output = b""
+        self.errors = b""
+        return Ok(None)

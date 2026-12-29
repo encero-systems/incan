@@ -21,6 +21,7 @@ from pub::internal_models.unit_document import encode_unit_document
 from codegen import DARWIN_UUID_SALT, SOURCE_PREFIX, TOOLCHAIN_PREFIX, native_arguments, native_executable_arguments
 from files import json_text, read_json
 from json_fields import required_text
+from generated_members import MEMBER_FORMAT, producer_identity
 from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
@@ -748,13 +749,14 @@ pub def unit_key_with(
     mut content_description = ""
     if len(unit.cloves) > 0 or len(unit.vocab_admissions) > 0:
         content_description = description_digest(unit, false)?
-    mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary)?
+    generated = unit.kind == "test"
+    mut key = assembled(compiler, described, sources, artifacts, content_description, vocabulary, generated)?
     mut replay = ""
     if executable:
         # Source outcomes read checking facts; a closed implementation edit changes linking, not those facts.
         replay = assembled(
             compiler, described, source_contents(unit, project, graph, false)?,
-            checking + native_dependencies, content_description, vocabulary,
+            checking + native_dependencies, content_description, vocabulary, generated,
         )?.digest
     mut descriptor = descriptor_digest(unit)?
     if unit.kind == "library":
@@ -920,21 +922,27 @@ def linked_archive_identity(path: Path) -> Result[str, str]:
 
 def assembled(
     compiler: str, described: str, sources: list[str], artifacts: list[str],
-    content_description: str, vocabulary: list[str],
+    content_description: str, vocabulary: list[str], generated: bool,
 ) -> Result[Key, str]:
-    """Build separate producer-sensitive reuse and producer-independent codegen identities."""
+    """Bind generated members to their format, preserving input-only codegen and public output identities."""
     codegen_sources = fingerprint(sources)?
     mut authored = codegen_sources.clone()
     if len(vocabulary) > 0:
         # A library publishes its own registration as provenance. Only dependency vocabularies expand its source.
         authored = fingerprint(sources + vocabulary)?
     linked = fingerprint(artifacts)?
-    mut digest = "sha256:" + fingerprint([UNIT_DOMAIN, compiler, described, authored, linked])?
+    dimensions = [UNIT_DOMAIN, compiler, described, authored, linked]
+    identity = match generated:
+        true => producer_identity(dimensions)?
+        false => fingerprint(dimensions)?
+    mut digest = "sha256:" + identity
     mut codegen_description = described.clone()
     if content_description != "":
         codegen_description = content_description
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, codegen_description, codegen_sources])?
     mut parts = [f"compiler {compiler}", f"description {described}", f"sources {authored}", f"artifacts {linked}"]
+    if generated:
+        parts.append(f"members {MEMBER_FORMAT}")
     if content_description != "" or len(vocabulary) > 0:
         # Preserve freshness inputs while changing the emitted symbol policy.
         digest = "sha256:" + fingerprint([digest, codegen])?
