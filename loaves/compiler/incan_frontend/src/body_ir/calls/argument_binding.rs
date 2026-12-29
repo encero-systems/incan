@@ -341,9 +341,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Evaluate a checked binding in its recorded order, preserving source coordinates separately from ownership.
     ///
-    /// Ordinary fixed named free calls and authenticated imported SDK factories retain the frozen emitter's
-    /// declaration order. Other callers retain written order. Ownership decisions follow the actual visit order;
-    /// original source positions remain provenance rather than an instruction to reorder materialized values.
+    /// Ordinary fixed named free calls and authenticated imported SDK factories retain the frozen emitter's declaration
+    /// order. Other callers retain written order. Ownership decisions follow the actual visit order; original source
+    /// positions remain provenance rather than an instruction to reorder materialized values.
     #[expect(
         clippy::too_many_arguments,
         reason = "Keep declaration slot facts separate from mutable lowering outputs, matching the adjacent argument-lowering helpers."
@@ -386,6 +386,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             };
             let mut operand = if let Some(adjusted) = self.lower_adjusted_argument(expr, scope, out) {
                 adjusted?
+            } else if let Some(constant) = self.native_constant_argument(expr, slot_types.get(*slot), scope, out) {
+                constant
             } else if reference.is_some()
                 || mut_slots.get(*slot).copied().unwrap_or(false)
                 || self.is_borrowed_sequence_argument(expr, slot_types.get(*slot))

@@ -315,15 +315,121 @@ fn default_graph_records(
     Ok(selected)
 }
 
-/// A Rust `&'static str` constant used as Incan text reads the native item at its borrowed native type.
+/// Native text keeps its checked ABI on the item and its source text type on every expression result and binding.
+/// Length, indexing, slicing, iteration and methods must never receive the native reference as source text storage.
 #[test]
 fn static_text_constant_reads_its_native_item() -> Result<(), Box<dyn std::error::Error>> {
-    let source =
-        "from rust::demo import GREETING\n\ndef shout() -> str:\n    text: str = GREETING\n    return text + \"!\"\n";
+    let source = r#"from rust::demo import GREETING, static_text
+
+def shout() -> str:
+    text = (((GREETING)))
+    pair = (GREETING, (GREETING))
+    assert pair[0] == pair[1]
+    assert len(((GREETING))) == len(text)
+    assert GREETING[0] == text[0]
+    assert GREETING[0:2] == text[0:2]
+    assert GREETING == text
+    assert f"{GREETING}" == text
+    for character in GREETING:
+        assert len(character) == 1
+    return (((GREETING))).upper() + text
+
+def native_forward() -> str:
+    direct = static_text(GREETING)
+    grouped = static_text(((GREETING)))
+    assert direct == grouped
+    return grouped
+"#;
     let module = greeting_module(source)?;
+    let body = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "shout")
+        .ok_or("missing shout body")?;
+    let native = super::IncanType::Ref(Box::new(super::IncanType::RustInteropPath("str".into())));
+    let text = super::IncanType::Primitive(super::IncanPrimitiveType::Str);
+    let mut reads = 0;
+    for statement in &body.block.stmts {
+        if let bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(bir::Operand::Constant(bir::Constant::RustItem(path, carrier))),
+        } = &statement.kind
+        {
+            assert_eq!(path, "demo::GREETING");
+            assert_eq!(*carrier, native);
+            let local = place
+                .local_id()
+                .and_then(|local| body.locals.get(local.index()))
+                .ok_or("missing text result")?;
+            assert_eq!(
+                local.ty, text,
+                "native ABI escaped into source text result: {statement:?}"
+            );
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 10, "{body:?}");
+    let binding = body
+        .locals
+        .iter()
+        .find(|local| local.name.as_deref() == Some("text"))
+        .ok_or("missing text binding")?;
+    assert_eq!(binding.ty, text);
+    let pair = body
+        .locals
+        .iter()
+        .find(|local| local.name.as_deref() == Some("pair"))
+        .ok_or("missing text pair")?;
+    assert_eq!(pair.ty, super::IncanType::Tuple(vec![text.clone(), text]));
+    let forwarded = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "native_forward")
+        .ok_or("missing native forward")?;
+    verify_native_text_inputs(forwarded, &native)?;
     let rendered = format!("{:?}", module.bodies);
-    assert!(rendered.contains("RustItem(\"demo::GREETING\""), "{rendered}");
     assert!(!rendered.contains("unsupported"), "{rendered}");
+    Ok(())
+}
+
+/// Native arguments retain a constant's checked ABI in a temporary that the ordinary native argument borrower can read,
+/// including through grouping.
+fn verify_native_text_inputs(body: &bir::Body, native: &super::IncanType) -> Result<(), Box<dyn std::error::Error>> {
+    let mut constants = 0;
+    for statement in &body.block.stmts {
+        let bir::StatementKind::Assign {
+            place,
+            rvalue: bir::Rvalue::Use(bir::Operand::Constant(bir::Constant::RustItem(path, carrier))),
+        } = &statement.kind
+        else {
+            continue;
+        };
+        assert_eq!(path, "demo::GREETING");
+        assert_eq!(carrier, native);
+        let local = place.local_id().ok_or("native constant has no argument storage")?;
+        assert_eq!(
+            &body
+                .locals
+                .get(local.index())
+                .ok_or("missing native argument local")?
+                .ty,
+            native
+        );
+        assert!(
+            body.block.stmts.iter().any(|statement| matches!(
+                &statement.kind,
+                bir::StatementKind::Call { args, .. } if args.iter().any(|argument| matches!(
+                    argument.as_one(), Some(bir::Operand::Place(read)) if read.place.local_id() == Some(local)
+                ))
+            )),
+            "native constant was not forwarded through its ABI-typed temporary: {body:?}"
+        );
+        constants += 1;
+    }
+    assert_eq!(
+        constants, 2,
+        "native forwarding lost a constant's checked ABI: {body:?}"
+    );
     Ok(())
 }
 
@@ -354,7 +460,8 @@ fn rebound_static_text_constant_local_owns_its_text() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// The Body IR module of `source`, checked against a crate whose `demo::GREETING` is a `&'static str` constant.
+/// The Body IR module of `source`, checked against a crate with a `&'static str` constant and a function that forwards
+/// an input with that same static text ABI.
 fn greeting_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let mut loaves = LoafIndex::default();
     loaves.add_rust_facts(
@@ -368,6 +475,29 @@ fn greeting_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error
                 kind: RustItemKind::Constant {
                     type_display: "&'static str".into(),
                 },
+            },
+        )]),
+    );
+    loaves.add_rust_facts(
+        &Default::default(),
+        BTreeMap::from([(
+            "demo::static_text".into(),
+            RustItemMetadata {
+                canonical_path: "demo::static_text".into(),
+                definition_path: None,
+                visibility: RustVisibility::Public,
+                kind: RustItemKind::Function(RustFunctionSig {
+                    receiver_contract: None,
+                    type_params: Vec::new(),
+                    bounds: Vec::new(),
+                    params: vec![RustParam {
+                        name: Some("text".into()),
+                        type_display: "&'static str".into(),
+                    }],
+                    return_type: "&'static str".into(),
+                    is_async: false,
+                    is_unsafe: false,
+                }),
             },
         )]),
     );
