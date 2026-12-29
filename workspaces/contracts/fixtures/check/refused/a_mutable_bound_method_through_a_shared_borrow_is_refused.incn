@@ -1,5 +1,8 @@
-# behavior: a `mut self` method that a type parameter's bound declares is refused through a shared borrow of the parameter, however many borrows deep (#3892)
+# behavior: shared access refuses bound mutating methods and dictionary or list slot writes (#3892)
 # expect-diagnostic: INCAN-T0001
+# expect-diagnostic: INCAN-T0126
+
+"""A shared access layer cannot acquire writing operations from its referent."""
 
 trait Gauge:
     def bump(mut self) -> int: ...
@@ -7,3 +10,13 @@ trait Gauge:
 
 def raise_level[I with Gauge](counter: Borrowed[BorrowedMut[I]]) -> int:
     return counter.bump()
+
+
+def change_entry(mut values: Borrowed[dict[str, int]]) -> None:
+    """A mutable parameter binding cannot upgrade shared dictionary access."""
+    values["key"] = 1
+
+
+def change_first(mut values: Borrowed[list[int]]) -> None:
+    """Shared list storage has the same refusing side as shared dictionary storage."""
+    values[0] = 1

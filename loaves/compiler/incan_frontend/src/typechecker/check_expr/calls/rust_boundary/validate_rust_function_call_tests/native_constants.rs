@@ -57,7 +57,7 @@ fn static_text_constants_read_as_incan_text() -> Result<(), Box<dyn std::error::
         span: Span::default(),
         scope: 0,
     });
-    let source = "def inspect(seed: Owned[int]) -> str:\n    return GREETING\n";
+    let source = "model Record:\n    owner: str\n    root: str\n\ndef observe(profile: Borrowed[str], owner: Borrowed[str], root: Borrowed[str]) -> int:\n    return len(profile) + len(owner) + len(root)\n\ndef inspect(seed: Owned[int]) -> int:\n    after = Record(owner=\"owner\", root=\"root\")\n    return observe(GREETING, after.owner, after.root)\n";
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
@@ -71,6 +71,14 @@ fn static_text_constants_read_as_incan_text() -> Result<(), Box<dyn std::error::
             .values()
             .any(|value| value == path)
     );
+    let owner = checker
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .keys()
+        .find(|owner| owner.declaration_name == "inspect")
+        .ok_or("missing constant and record argument proof")?;
+    assert!(checker.type_info.checked_input_body(owner)?.is_some());
     let shadowed = "def inspect(seed: Owned[int]) -> str:\n    value = \"local\"\n    GREETING: Borrowed[str] = value\n    return GREETING\n";
     let tokens = crate::lexer::lex(shadowed).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;

@@ -11,11 +11,13 @@
 
 from rust::profiles import ArchiveMember, CHECKER_PROFILE, DEFAULT_OBJECT_READER
 from rust::std::string import String as RustString
+from record_controls import check_owner_fields
 
 const LOWERING_PROFILE: str = "lowering/2"
 
 
 def pick(family: str) -> str:
+    """Rebind native text to an Incan constant when the selected family needs it."""
     mut profile = CHECKER_PROFILE
     if family in ["lowering-demand", "plan-function"]:
         profile = LOWERING_PROFILE
@@ -23,12 +25,22 @@ def pick(family: str) -> str:
 
 
 def suffixed() -> str:
+    """Rebind native text to a new independently owned string."""
     mut text = CHECKER_PROFILE
     text = text + "-local"
     return text
 
 
 def main() -> None:
+    """Verify native constants at text and borrowed-input boundaries.
+
+    1. Read a profile beside sibling local-record fields.
+    2. Rebind and store native text as independently owned values.
+    3. Lend a promoted native reader for its declared lifetime.
+    """
+    # 1. A source facade and an unused helper keep the same checked native profile.
+    check_owner_fields()
+    # 2. Native and Incan text have the same owning storage in locals and aggregates.
     println(pick("local"))
     println(pick("plan-function"))
     println(suffixed())
@@ -37,5 +49,6 @@ def main() -> None:
     products = [("local", CHECKER_PROFILE), ("final", CHECKER_PROFILE), ("plan-function", LOWERING_PROFILE)]
     for family, profile in products:
         println(f"{family} {profile}")
+    # 3. A native constant lends its promoted reference without a local alias.
     member = ArchiveMember.new(b"object", DEFAULT_OBJECT_READER, RustString.from("member.o"))
     println(member.describe())
