@@ -158,7 +158,7 @@ impl CompilationSession<'_> {
                     kind,
                     interface_report,
                     products,
-                    kind == UnitKind::Program,
+                    super::groups_callables(kind),
                 )
             },
         )
@@ -266,7 +266,7 @@ impl CompilationSession<'_> {
             rustc_started: std::time::Instant::now(),
             codegen_started: None,
             completed_objects: completed.as_mut().and_then(|capture| capture.backend_input()),
-            partition: self.kind == UnitKind::Program,
+            partition: super::groups_callables(self.kind),
             reader: Some(Arc::new(reader)),
             requirements,
             plan_report: None,

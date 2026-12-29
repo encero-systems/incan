@@ -1,13 +1,13 @@
 //! The checked inputs that key a body's plan product, shared by ordinary frames and closed generic instances.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use incan_mir_plan_native::{SourceSpan, native_crate, source_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
 use incan_semantics_core::native_positions::SourceCoordinate;
-use incan_semantics_core::semantic_digest::semantic_digest;
+use incan_semantics_core::semantic_digest::{PreparedFrameScope, semantic_digest};
 use incan_semantics_core::stable_identity::StableDeclarationId;
 use incan_semantics_core::{
     CompilerNodeId, SemanticSourceTargetKind, SymbolNamespace, encode_checked_declaration_identity,
@@ -71,11 +71,12 @@ pub fn namespace_plan_frames(
 ) -> Vec<PlanFrameWitness> {
     let mut frames = Vec::new();
     let mut lines = None;
+    let mut digests = FrameDigests::default();
     for (body, role) in module.executable_roles() {
         let owner = role.record_node(&body.direct_call_id);
         if admitted.contains(owner.as_ref()) {
             let starts = lines.get_or_insert_with(|| line_starts(source));
-            frames.extend(plan_frame(body, owner.path(), starts));
+            frames.extend(plan_frame(body, owner.path(), starts, &mut digests));
         }
     }
     frames.sort_unstable_by(|left, right| left.owner.cmp(&right.owner));
@@ -93,13 +94,37 @@ pub(crate) fn computed_frame_digests() -> usize {
     FRAME_DIGESTS.with(std::cell::Cell::get)
 }
 
+/// Prepared scope bytes belong only to one frame-admission operation. Each entry retains its Arc, so its address
+/// cannot be reused until all frames have been visited. Known or retained frames create no entry.
+#[derive(Default)]
+pub(crate) struct FrameDigests {
+    scopes: HashMap<usize, PreparedFrameScope>,
+}
+
+impl FrameDigests {
+    /// Prepare a shared immutable scope once and hash only the current body's remaining fields through serde.
+    fn digest(&mut self, body: &Body) -> Option<String> {
+        let scope = &body.named_type_identities;
+        let prepared = match self.scopes.entry(std::sync::Arc::as_ptr(scope).addr()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(PreparedFrameScope::new(scope).ok()?),
+        };
+        prepared.digest(body).ok()
+    }
+}
+
 /// Know one checked body by its meaning and its nodes' places in the source, under its role's record address. A body
 /// without a checked identity or a meaning has no such facts.
-pub(crate) fn plan_frame(body: &Body, owner: &str, lines: &[i64]) -> Option<PlanFrameWitness> {
+pub(crate) fn plan_frame(
+    body: &Body,
+    owner: &str,
+    lines: &[i64],
+    digests: &mut FrameDigests,
+) -> Option<PlanFrameWitness> {
     body.canonical.as_ref()?;
     #[cfg(test)]
     FRAME_DIGESTS.with(|count| count.set(count.get() + 1));
-    let meaning = semantic_digest(body).ok()?;
+    let meaning = digests.digest(body)?;
     plan_frame_with_meaning(body, owner, lines, meaning)
 }
 
@@ -511,4 +536,95 @@ pub fn graph_owner(body: &Body) -> bool {
     body.canonical
         .as_ref()
         .is_some_and(|identity| identity.namespace == SymbolNamespace::OrdinaryLexical)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameDigests, plan_frame, plan_frame_with_meaning, semantic_digest};
+    use crate::checked_values::line_starts;
+    use crate::tests::bodies::empty_body;
+    use incan_semantics_core::body_ir::{IdentityScope, Statement, StatementKind};
+    use incan_semantics_core::semantic_digest::PreparedFrameScope;
+    use incan_semantics_core::{
+        CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    /// Prepared nominal bytes preserve complete frame bytes across owners, scopes, placements and semantic edits.
+    #[test]
+    fn prepared_frame_scope_preserves_each_owner_digest() -> Result<(), Box<dyn std::error::Error>> {
+        // ---- Shared, extended and empty checked scopes ----
+        let identity = CanonicalSymbolId::module_declaration(
+            vec!["dependency".into()],
+            "Value",
+            SemanticSourceTargetKind::Model,
+            HirSourceSpan::new(1, 100).with_expansion(Some([3; 32])),
+        );
+        let scope = IdentityScope::share(BTreeMap::from([
+            ("Value".into(), identity.clone()),
+            ("Alias".into(), identity),
+        ]));
+        let mut digests = FrameDigests::default();
+        let lines = line_starts("é\nabcdefghij\nklmnopqrst\n");
+        let mut prior = None;
+        for (index, scope) in [
+            Arc::clone(&scope),
+            Arc::clone(&scope),
+            IdentityScope::with_native(
+                &scope,
+                Arc::new(BTreeMap::from([(
+                    "Native".into(),
+                    CanonicalSymbolId::module_declaration(
+                        vec!["runtime".into()],
+                        "Carrier",
+                        SemanticSourceTargetKind::Model,
+                        HirSourceSpan::new(0, 10),
+                    ),
+                )])),
+            ),
+            IdentityScope::share(BTreeMap::new()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // ---- Complete frame equivalence after placement and meaning edits ----
+            let mut body = empty_body("frame");
+            body.named_type_identities = scope;
+            body.canonical = Some(CanonicalSymbolId::module_declaration(
+                vec!["app".into()],
+                "frame",
+                SemanticSourceTargetKind::Function,
+                body.span,
+            ));
+            for span in [HirSourceSpan::new(3, 10), HirSourceSpan::new(14, 21)] {
+                body.span = span;
+                Arc::make_mut(&mut body.block).stmts.push(Statement {
+                    kind: StatementKind::Continue,
+                    span: span.with_expansion(Some([7; 32])),
+                });
+                let expected = plan_frame_with_meaning(&body, "owner", &lines, semantic_digest(&body)?)
+                    .ok_or("original frame is absent")?;
+                let actual = plan_frame(&body, "owner", &lines, &mut digests).ok_or("prepared frame is absent")?;
+                assert_eq!(postcard::to_allocvec(&actual)?, postcard::to_allocvec(&expected)?);
+                body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
+                let edited = plan_frame(&body, "owner", &lines, &mut digests).ok_or("edited frame is absent")?;
+                assert_eq!(edited.meaning, semantic_digest(&body)?);
+                if actual.meaning != edited.meaning {
+                    prior = Some(actual.meaning);
+                }
+            }
+            // Two owners share one preparation; an extended or empty scope has its own exact byte stream.
+            assert_eq!(digests.scopes.len(), if index == 0 { 1 } else { index });
+        }
+        assert!(prior.is_some(), "an owner edit must change its frame digest");
+
+        // ---- Missing owners and mismatched immutable scopes ----
+        let body = empty_body("unidentified");
+        assert!(plan_frame(&body, "owner", &lines, &mut digests).is_none());
+        assert_eq!(digests.scopes.len(), 3, "an unidentified body prepares nothing");
+        let prepared = PreparedFrameScope::new(&scope)?;
+        assert!(prepared.digest(&body).is_err(), "a different scope is refused");
+        Ok(())
+    }
 }

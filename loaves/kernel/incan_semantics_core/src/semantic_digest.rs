@@ -23,8 +23,31 @@ use crate::stable_identity::source_signature::SourceSignatureContext;
 use std::fmt::Display;
 use std::sync::Arc;
 
+mod prepared_scope;
+pub use prepared_scope::PreparedFrameScope;
+
+/// The exact semantic byte stream, sent either to its digest or to a request-owned prepared field.
+trait DigestOutput {
+    /// Append bytes without adding a tag or changing their boundaries.
+    fn update(&mut self, bytes: impl AsRef<[u8]>);
+}
+
+impl DigestOutput for Sha256 {
+    /// Feed the ordinary semantic hasher.
+    fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        Digest::update(self, bytes);
+    }
+}
+
+impl DigestOutput for Vec<u8> {
+    /// Retain the serializer's exact bytes for reuse within one operation.
+    fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        self.extend_from_slice(bytes.as_ref());
+    }
+}
+
 /// Length-delimit a semantic value so adjoining values cannot forge the same hash input by shifting a boundary.
-fn update_delimited(hasher: &mut Sha256, value: &[u8]) {
+fn update_delimited(hasher: &mut impl DigestOutput, value: &[u8]) {
     hasher.update(length_bytes(value.len()));
     hasher.update(value);
 }
@@ -90,9 +113,15 @@ impl ser::Error for DigestError {
 ///
 /// Returns [`DigestError`] only if the value's own `Serialize` implementation fails.
 pub fn semantic_digest<T: Serialize>(value: &T) -> Result<String, DigestError> {
+    digest_with_scope_bytes(value, None)
+}
+
+/// Hash the ordinary semantic stream, optionally lending its root Body's already serialized nominal field.
+fn digest_with_scope_bytes<T: Serialize>(value: &T, scope_bytes: Option<&[u8]>) -> Result<String, DigestError> {
     let mut hasher = Sha256::new();
     value.serialize(DigestSerializer {
         hasher: &mut hasher,
+        scope_bytes,
         mode: DigestMode::Meaning,
         body: None,
         layout: false,
@@ -100,13 +129,14 @@ pub fn semantic_digest<T: Serialize>(value: &T) -> Result<String, DigestError> {
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
-/// A `serde` serializer that feeds a hasher instead of producing a document.
+/// A `serde` serializer for the exact semantic stream, sent to a hasher or a prepared field's byte buffer.
 ///
 /// Every value is written with a type tag and, for anything variable-length, an explicit length. Both matter: a tag
 /// stops two differently-typed values with the same bytes from colliding, and a length stops adjacent values from
 /// running together — without one, the single identifier `aIb` and the pair `a` `b` hash identically.
-pub struct DigestSerializer<'hasher, 'body> {
-    hasher: &'hasher mut Sha256,
+struct DigestSerializer<'hasher, 'body, Output> {
+    hasher: &'hasher mut Output,
+    scope_bytes: Option<&'body [u8]>,
     mode: DigestMode,
     body: Option<&'body SourceSignatureContext<'body>>,
     layout: bool,
@@ -124,7 +154,7 @@ enum DigestMode {
     Nominal,
 }
 
-impl DigestSerializer<'_, '_> {
+impl<Output: DigestOutput> DigestSerializer<'_, '_, Output> {
     /// Write a type tag, so values of different shapes cannot collide on identical payload bytes.
     fn tag(&mut self, tag: u8) {
         if self.mode == DigestMode::Meaning {
@@ -157,7 +187,7 @@ macro_rules! digest_primitive {
     };
 }
 
-impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
+impl<'hasher, 'body, Output: DigestOutput> ser::Serializer for DigestSerializer<'hasher, 'body, Output> {
     type Ok = ();
     type Error = DigestError;
     type SerializeSeq = Self;
@@ -165,8 +195,8 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
     type SerializeTupleStruct = Self;
     type SerializeTupleVariant = Self;
     type SerializeMap = Self;
-    type SerializeStruct = StructDigest<'hasher, 'body>;
-    type SerializeStructVariant = StructDigest<'hasher, 'body>;
+    type SerializeStruct = StructDigest<'hasher, 'body, Output>;
+    type SerializeStructVariant = StructDigest<'hasher, 'body, Output>;
 
     /// Tag a boolean and write its single byte.
     fn serialize_bool(mut self, value: bool) -> Result<(), DigestError> {
@@ -211,6 +241,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
                     .ok_or_else(|| DigestError("checked nominal has no stable declaration identity".into()))?;
                 return (identity, canonical.declaration_span.expansion).serialize(DigestSerializer {
                     hasher: self.hasher,
+                    scope_bytes: None,
                     mode: DigestMode::Meaning,
                     body: None,
                     layout: false,
@@ -257,6 +288,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
         self.tag(0x10);
         value.serialize(DigestSerializer {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: self.mode,
             body: self.body,
             layout: self.layout,
@@ -307,6 +339,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
         self.bytes(variant.as_bytes());
         value.serialize(DigestSerializer {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: if name == "IncanType" && variant == "Named" && self.body.is_some() {
                 DigestMode::Nominal
             } else {
@@ -366,10 +399,11 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
         mut self,
         name: &'static str,
         _length: usize,
-    ) -> Result<StructDigest<'hasher, 'body>, DigestError> {
+    ) -> Result<StructDigest<'hasher, 'body, Output>, DigestError> {
         self.tag(0x17);
         Ok(StructDigest {
             hasher: self.hasher,
+            scope_bytes: self.scope_bytes,
             mode: self.mode,
             body: self.body,
             layout: self.layout,
@@ -385,11 +419,12 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
         _index: u32,
         variant: &'static str,
         _length: usize,
-    ) -> Result<StructDigest<'hasher, 'body>, DigestError> {
+    ) -> Result<StructDigest<'hasher, 'body, Output>, DigestError> {
         self.tag(0x18);
         self.bytes(variant.as_bytes());
         Ok(StructDigest {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: self.mode,
             body: self.body,
             layout: self.layout,
@@ -401,13 +436,14 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
 
 macro_rules! digest_sequence {
     ($trait_name:ident, $method:ident) => {
-        impl ser::$trait_name for DigestSerializer<'_, '_> {
+        impl<Output: DigestOutput> ser::$trait_name for DigestSerializer<'_, '_, Output> {
             type Ok = ();
             type Error = DigestError;
 
             fn $method<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), DigestError> {
                 value.serialize(DigestSerializer {
                     hasher: self.hasher,
+                    scope_bytes: None,
                     mode: self.mode,
                     body: self.body,
                     layout: self.layout,
@@ -426,13 +462,14 @@ digest_sequence!(SerializeTuple, serialize_element);
 digest_sequence!(SerializeTupleStruct, serialize_field);
 digest_sequence!(SerializeTupleVariant, serialize_field);
 
-impl ser::SerializeMap for DigestSerializer<'_, '_> {
+impl<Output: DigestOutput> ser::SerializeMap for DigestSerializer<'_, '_, Output> {
     type Ok = ();
     type Error = DigestError;
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), DigestError> {
         key.serialize(DigestSerializer {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: self.mode,
             body: self.body,
             layout: self.layout,
@@ -442,6 +479,7 @@ impl ser::SerializeMap for DigestSerializer<'_, '_> {
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), DigestError> {
         value.serialize(DigestSerializer {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: self.mode,
             body: self.body,
             layout: self.layout,
@@ -457,8 +495,9 @@ impl ser::SerializeMap for DigestSerializer<'_, '_> {
 ///
 /// The field *name* is hashed alongside its value, so moving a value between two same-typed fields is a change
 /// rather than a coincidence.
-pub struct StructDigest<'hasher, 'body> {
-    hasher: &'hasher mut Sha256,
+struct StructDigest<'hasher, 'body, Output> {
+    hasher: &'hasher mut Output,
+    scope_bytes: Option<&'body [u8]>,
     mode: DigestMode,
     body: Option<&'body SourceSignatureContext<'body>>,
     layout: bool,
@@ -466,7 +505,7 @@ pub struct StructDigest<'hasher, 'body> {
     structure: &'static str,
 }
 
-impl ser::SerializeStruct for StructDigest<'_, '_> {
+impl<Output: DigestOutput> ser::SerializeStruct for StructDigest<'_, '_, Output> {
     type Ok = ();
     type Error = DigestError;
 
@@ -476,6 +515,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
             return if key == "expansion" {
                 value.serialize(DigestSerializer {
                     hasher: self.hasher,
+                    scope_bytes: None,
                     mode: DigestMode::Expansion(field),
                     body: self.body,
                     layout: self.layout,
@@ -487,6 +527,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
         if key == "span" || key.ends_with("_span") {
             return value.serialize(DigestSerializer {
                 hasher: self.hasher,
+                scope_bytes: None,
                 mode: DigestMode::Span(key),
                 body: self.body,
                 layout: self.layout,
@@ -529,6 +570,13 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
             return Ok(());
         }
         update_delimited(self.hasher, key.as_bytes());
+        if self.structure == "Body"
+            && key == "named_type_identities"
+            && let Some(bytes) = self.scope_bytes
+        {
+            self.hasher.update(bytes);
+            return Ok(());
+        }
         if (self.structure == "Body"
             || self.layout && matches!(self.structure, "NominalDeclaration" | "EnumDeclaration"))
             && key == "named_type_identities"
@@ -546,6 +594,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
                 .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
             return identities.serialize(DigestSerializer {
                 hasher: self.hasher,
+                scope_bytes: None,
                 mode: DigestMode::Meaning,
                 body: None,
                 layout: false,
@@ -553,6 +602,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
         }
         value.serialize(DigestSerializer {
             hasher: self.hasher,
+            scope_bytes: None,
             mode: if self.structure == "ConstructorTarget" && key == "direct_declaration_id" {
                 DigestMode::Presence
             } else if self.generic_type && key == "base" && self.body.is_some() {
@@ -570,7 +620,7 @@ impl ser::SerializeStruct for StructDigest<'_, '_> {
     }
 }
 
-impl ser::SerializeStructVariant for StructDigest<'_, '_> {
+impl<Output: DigestOutput> ser::SerializeStructVariant for StructDigest<'_, '_, Output> {
     type Ok = ();
     type Error = DigestError;
 
@@ -632,6 +682,7 @@ pub(crate) fn scoped_digest<T: ?Sized + Serialize>(
     update_delimited(&mut hasher, profile);
     value.serialize(DigestSerializer {
         hasher: &mut hasher,
+        scope_bytes: None,
         mode: DigestMode::Meaning,
         body: Some(context),
         layout,

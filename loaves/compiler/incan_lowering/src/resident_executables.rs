@@ -14,7 +14,7 @@ use crate::checked_values::line_starts;
 use crate::classes::body_module_identity;
 use crate::namespace_executable::{BodyExecution, BodyReaders, NamespaceBodyDemand, NamespaceExecutableSource};
 use crate::nominal_records::RecordedLayouts;
-use crate::plan_product_inputs::plan_frame;
+use crate::plan_product_inputs::{FrameDigests, plan_frame};
 
 /// Who still reads a body after lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +310,7 @@ impl RecordedLayouts {
         let mut scopes = HashMap::<usize, Arc<PreparedScopeMeaning>>::new();
         for authored in modules {
             let mut lines = None;
+            let mut digests = FrameDigests::default();
             let retained = authored
                 .retained_meanings
                 .as_ref()
@@ -368,10 +369,10 @@ impl RecordedLayouts {
                                     native.body.clone(),
                                 )
                             } else {
-                                plan_frame(frame, owner.path(), lines)
+                                plan_frame(frame, owner.path(), lines, &mut digests)
                             }
                         } else {
-                            plan_frame(frame, owner.path(), lines)
+                            plan_frame(frame, owner.path(), lines, &mut digests)
                         };
                         if let Some(witness) = witness {
                             plan_frames.push((

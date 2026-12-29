@@ -5,6 +5,7 @@ use crate::declarations::PARTITION_MODULE_PREFIX;
 use rustc_ast as ast;
 use rustc_ast::visit::{Visitor, walk_expr};
 use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
 use rustc_span::Symbol;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -124,24 +125,35 @@ fn declared_kind(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<Kind> {
     }
     let id = parent.to_def_id();
     let name = tcx.opt_item_name(id)?;
-    let module = tcx.parent(id);
-    let scope = if module.is_crate_root() {
-        Scope::Root
-    } else if tcx.def_kind(module) == DefKind::Mod && tcx.parent(module).is_crate_root() {
-        let partition = tcx
-            .opt_item_name(module)?
-            .as_str()
-            .strip_prefix(PARTITION_MODULE_PREFIX)?
-            .parse()
-            .ok()?;
-        Scope::Partition(partition)
-    } else {
-        return None;
-    };
+    let scope = declared_scope(tcx, id)?;
     DECLARATIONS.with_borrow(|declarations| {
         let declaration = declarations.get(&(scope, name))?;
         if child { declaration.child } else { declaration.root }
     })
+}
+
+/// The scope the driver declared a unit's own function `def` in: the crate root, or a partition module directly below
+/// it. A function anywhere else belongs to a layout, a method owner or Rust.
+fn declared_scope(tcx: TyCtxt<'_>, def: DefId) -> Option<Scope> {
+    let module = tcx.parent(def);
+    if module.is_crate_root() {
+        return Some(Scope::Root);
+    }
+    if tcx.def_kind(module) != DefKind::Mod || !tcx.parent(module).is_crate_root() {
+        return None;
+    }
+    let partition = tcx
+        .opt_item_name(module)?
+        .as_str()
+        .strip_prefix(PARTITION_MODULE_PREFIX)?
+        .parse()
+        .ok()?;
+    Some(Scope::Partition(partition))
+}
+
+/// Whether `def` lies where the driver declares a unit's own functions, see [`declared_scope`].
+pub(in crate::adapter) fn unit_scope(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    declared_scope(tcx, def).is_some()
 }
 
 /// Stock MIR is available only for Rust-owned bodies. Refuse an injected placeholder without a planned reader.
