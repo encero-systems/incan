@@ -118,9 +118,25 @@
     });
   }
 
+  /* Material renders the version selector inside the site-title topic and hides that topic
+   * whenever the header shows the page title. Keep the selector beside the title instead. */
+  function setupVersionSelector() {
+    const title = document.querySelector(".md-header__title");
+    if (!title || title.dataset.incVersionSelector) return;
+    title.dataset.incVersionSelector = "pinned";
+
+    const pin = () => {
+      const version = title.querySelector(".md-header__topic .md-version");
+      if (version) title.append(version);
+    };
+    pin();
+    new MutationObserver(pin).observe(title, { childList: true, subtree: true });
+  }
+
   function init() {
     setupNavigation();
     setupVersionIdentity();
+    setupVersionSelector();
     document.body.classList.toggle(
       "inc-reference-page",
       window.location.pathname.includes("/language/reference/"),
