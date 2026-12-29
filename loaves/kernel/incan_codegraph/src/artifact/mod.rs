@@ -3,10 +3,14 @@
 //! interned identity tables, the export order and an identity index. Decoding needs neither source nor a checker, and
 //! a reader decodes only the columns and blocks a request touches.
 
+mod control;
 mod crumb;
 mod paths;
 mod store_rows;
 
+pub use control::{GraphOriginReply, decode_graph_projection, encode_graph_origins, read_graph_projection};
+#[cfg(test)]
+use control::{decode_graph_origins, encode_graph_projection};
 pub use store_rows::project_store_rows;
 
 use crate::CodegraphRecord;
@@ -241,10 +245,15 @@ fn write_portable_rows(
 /// No record is read. This is a storage projection for selecting dependency Loaves; package selection and closure
 /// traversal remain with the consumer.
 pub fn read_origins(path: &Path) -> Result<Vec<Value>, GraphArtifactError> {
+    Ok(origin_values(&read_package_origins(path)?))
+}
+
+/// Read typed package origins without projecting them through the published JSON representation.
+pub fn read_package_origins(path: &Path) -> Result<Vec<(String, Vec<String>)>, GraphArtifactError> {
     let file = std::fs::File::open(path)
         .map_err(|error| GraphArtifactError::Malformed(format!("cannot read {}: {error}", path.display())))?;
     let (origins, _, _) = decode_origins(&read_first_row(file)?)?;
-    Ok(origin_values(&origins))
+    Ok(origins)
 }
 
 /// Project the typed origins to the public JSON representation in the query's established lexical order.

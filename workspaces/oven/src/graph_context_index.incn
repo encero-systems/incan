@@ -368,7 +368,7 @@ def prepare(unit: GraphUnit, toolchain: Toolchain, owner: Path) -> Result[Path, 
     if path.is_file() and Path(f"{path.0}.records").is_file() and Path(f"{path.0}.terms").is_file():
         return Ok(path)
     # 2. Only preparation decodes all payloads; requests read the vocabulary and lightweight rows.
-    document = unit.read_graph(toolchain, "", context_fields()?)?
+    document = unit.read_graph(toolchain, "", context_fields())?
     mut rows: list[str] = []
     mut vocabulary: Dict[str, list[str]] = {}
     mut package = unit.package.clone()
@@ -431,8 +431,8 @@ def searchable(record: JsonValue) -> str:
     return " ".join([display(record)] + [text(record, key) for key in ["path", "signature", "message", "documentation"]]).lower()
 
 
-pub def context_fields() -> Result[str, str]:
-    """Select context edges' exact fields before JSON transport; complete nodes and artifact bytes stay intact."""
+pub def context_fields() -> Dict[str, list[str]]:
+    """Select context edges' exact fields through typed control; complete nodes and artifact bytes stay intact."""
     kept = [
         "record",
         "id",
@@ -446,10 +446,10 @@ pub def context_fields() -> Result[str, str]:
         "provenance",
         "degraded",
     ]
-    mut projection: Dict[str, JsonValue] = {}
+    mut projection: Dict[str, list[str]] = {}
     for kind in ["call", "reference", "containment", "export"]:
-        projection[kind] = JsonValue.array([JsonValue.string(key) for key in kept])
-    return json_text(JsonValue.object(projection))
+        projection[kind] = kept
+    return projection
 
 
 def index_row(record: JsonValue, offset: int, length: int, root: str) -> Result[str, str]:

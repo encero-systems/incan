@@ -22,6 +22,7 @@ from pub::internal_models.graph_crumb_fields import items, number, text, tuple_i
 from bakery import bakery, claim
 from error_text import binary_result, crumb_result, json_result
 from files import json_text, parse_json, read
+from graph_control import encode_projection, identity_key, public_identity_key
 from graph_store_ranges import (
     HEADER_ROW, ROW_PREFIX, ordered_keys, required_data, row_key, stage_ranges, stored_address,
 )
@@ -32,7 +33,7 @@ from unit_freshness import fingerprint
 
 pub const ROWS_ENTRY: str = "unit.incnrows"
 const COLLECTION: str = "incan.codegraph/1"
-const ORIGINS: str = "incan.codegraph/9\torigins"
+const ORIGINS: str = "incan.codegraph/10\torigins"
 const ARTIFACT: str = "incan.codegraph/1\tartifact"
 const EXPORT: str = "incan.codegraph/1\texport"
 
@@ -49,8 +50,9 @@ pub def claim_owner(owner: str) -> Result[LockGuard, str]:
 
 def address_shape() -> StoreRow:
     """Match the driver's typed transfer selectors and export ordinal."""
-    return StoreRow.define(b"cgaadr\x00", "incan.codegraph.transfer-address/9", [
-        ("position", "i64"), ("kind", "string"), ("id", "string"), ("identity", "string"),
+    return StoreRow.define(b"cgaadr\x00", "incan.codegraph.transfer-address/10", [
+        ("position", "i64"), ("kind", "string"), ("id", "string"),
+        ("identity", "option<tuple<string,string,string,list<string>,string,string,option<u64>,u64,u64>>"),
     ])
 
 
@@ -129,7 +131,14 @@ def stage_graph(selected: Snapshot, mut transaction: Transaction, transfer: byte
         cells = store_result(shape.decode("checked graph transfer", address))?
         kind = text(cells[1])?
         id = text(cells[2])?
-        identity = text(cells[3])?
+        mut identity = ""
+        match cells[3]:
+            Value.NoneValue => pass
+            Value.Some(values) =>
+                if len(values) != 1:
+                    return Err("invalid checked graph transfer identity")
+                identity = identity_key(values[0])?
+            _ => return Err("invalid checked graph transfer identity")
         if number(cells[0])? != position or not typed_row(payload):
             return Err("invalid checked graph transfer position or payload")
         key = checked_row_key(position, kind, id)?
@@ -157,7 +166,7 @@ def stage_graph(selected: Snapshot, mut transaction: Transaction, transfer: byte
     store_result(index.stage(transaction))?
 
     # 3. Drop the retired structural keys without opening their values; pinned generations keep their own roots.
-    for key in ["incan.codegraph/1\tdirectory", "incan.codegraph/1\torigins"]:
+    for key in ["incan.codegraph/1\tdirectory", "incan.codegraph/1\torigins", "incan.codegraph/9\torigins"]:
         if store_result(locate_value(selected, key))? is not None:
             stage_delete(transaction, key)
     stage_ranges(selected, transaction, ranges)?
@@ -198,22 +207,22 @@ pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
     current = store_result(snapshot(store, fields[0]))?
     digest = fields[4].encode("utf-8")
     if current.index == fields[3]:
-        if store_result(get(current, ARTIFACT))? == Some(digest):
-            return current_selection(current)
-        return Err(f"codegraph publication selects a different artifact: {entry.0}")
+        return current_selection(current, digest, entry)
     generation = json_result(parse_json(fields[1])?.expect_int())?
     held = match store_result(historical_view(store_path(store), generation, fields[2], fields[0]))?:
         Some(selected) => selected
         None => return Ok(None)
-    if held.index != fields[3] or store_result(get(held, ARTIFACT))? != Some(digest):
+    if held.index != fields[3]:
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
-    return current_selection(held)
+    return current_selection(held, digest, entry)
 
 
-def current_selection(selected: Snapshot) -> Result[Option[Snapshot], str]:
-    """Treat a pre-column selection as absent using its index, without opening any retained row payload."""
+def current_selection(selected: Snapshot, digest: bytes, entry: Path) -> Result[Option[Snapshot], str]:
+    """Gate the private form before reading values; current selections must still bind the exact sealed artifact."""
     if store_result(locate_value(selected, ORIGINS))? is None:
         return Ok(None)
+    if store_result(get(selected, ARTIFACT))? != Some(digest):
+        return Err(f"codegraph publication selects a different artifact: {entry.0}")
     return Ok(Some(selected))
 
 
@@ -232,7 +241,7 @@ pub def artifact_digest(entry: Path) -> Result[str, str]:
 
 
 pub def project_rows(
-    entry: Path, root: Path, group: str, fields: str, toolchain: Toolchain, identity: str = "",
+    entry: Path, root: Path, group: str, fields: Dict[str, list[str]], toolchain: Toolchain, identity: str = "",
 ) -> Result[str, str]:
     """Project the requested kinds or exact identity from one admitted owner snapshot."""
     selected = open_rows(entry)?
@@ -243,10 +252,11 @@ pub def project_rows(
     temporary = io_result(TemporaryDirectory.try_new())?
     input = temporary.path().joinpath("records")
     header = required_data(selected, HEADER_ROW)?
-    projection = match fields == "":
-        true => "{}"
-        false => fields
-    arguments = ["--read-codegraph-store-rows", input.0, root.0, projection]
+    mut arguments = ["--read-codegraph-store-rows", input.0, root.0]
+    if len(fields) != 0:
+        projection = temporary.path().joinpath("projection.crumb")
+        _ = io_result(projection.write_bytes(encode_projection(fields)?))?
+        arguments.append(projection.0)
     write_selected(input, selected, header, group, identity)?
     return rendered(toolchain, arguments)
 
@@ -290,7 +300,8 @@ def write_selected(
     mut budget = crumb_result(CrumbBudget.create(9223372036854775807, 9223372036854775807, 1))?
     write_frame(target, header, budget)?
     if identity != "":
-        if let Some(record) = store_result(RecordIndex.open(selected, COLLECTION).lookup(identity))?:
+        key = public_identity_key(parse_json(identity)?)?
+        if let Some(record) = store_result(RecordIndex.open(selected, COLLECTION).lookup(key))?:
             write_frame(target, record.binding.value, budget)?
     else:
         for key in ordered_keys(selected, group)?:

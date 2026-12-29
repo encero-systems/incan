@@ -6,8 +6,9 @@ from pub::incan_platform.error_text import store_result
 from pub::incan_platform.store import (
     begin, commit, finish_frame_reads, get, keys_with_prefix, measure_frame_reads, put, read_counts, stage_delete,
 )
-from files import write
+from files import json_text, parse_json, write
 from graph_cache import GraphUnit, content_facts
+from graph_queries import nested, text as field_text
 from graph_exports import portable_artifact
 from graph_incan import inspect_incan
 from graph_store import (
@@ -44,12 +45,24 @@ pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv)
     graph = GraphUnit(path=portable_artifact(entry)?, root=root)
     whole = graph.read_graph(toolchain, "")?
     assert len(whole.split("\n")) > 270
-    assert project_rows(entry, root, "", "", toolchain)? == whole
-    assert project_rows(entry, root, "origins", "", toolchain)? == graph.read_graph(toolchain, "origins")?.strip()
+    assert project_rows(entry, root, "", {}, toolchain)? == whole
+    assert project_rows(entry, root, "origins", {}, toolchain)? == graph.read_graph(toolchain, "origins")?.strip()
+    projection = {"declaration": ["record", "id", "name"]}
+    assert project_rows(entry, root, "declaration", projection, toolchain)? == graph.read_graph(
+        toolchain, "declaration", projection,
+    )?
+    for line in whole.split("\n"):
+        if line == "":
+            continue
+        record = parse_json(line)?
+        if field_text(record, "name") == "helper_0":
+            identity = json_text(nested(record, "canonical_identity"))?
+            point = project_rows(entry, root, "declaration", {}, toolchain, identity)?
+            assert line in point and len(point.strip().split("\n")) == 2
     for group in ["module", "nodes,call"]:
         before = read_counts()
         measure_frame_reads(true)
-        filtered = project_rows(entry, root, group, "", toolchain)
+        filtered = project_rows(entry, root, group, {}, toolchain)
         frames = finish_frame_reads()
         after = read_counts()
         assert filtered? == graph.read_graph(toolchain, group)?, f"{group} projection differs from portable order"
@@ -74,7 +87,7 @@ pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv)
     assert len(current) == len(declarations) + 1
     for key in declarations:
         assert key in current, f"an existing declaration changed its data key {key}"
-    assert project_rows(entry, root, "", "", toolchain)? == whole
+    assert project_rows(entry, root, "", {}, toolchain)? == whole
     check_obsolete_selection(edited, GraphUnit(path=portable_artifact(edited)?, root=root), toolchain)?
     return Ok(None)
 
@@ -83,13 +96,20 @@ def check_obsolete_selection(entry: Path, graph: GraphUnit, toolchain: Toolchain
     """An earlier owner selection is absent and the current producer rebuilds it with typed rows and origins."""
     selected = open_rows(entry)?
     mut older = begin(selected)
-    stage_delete(older, "incan.codegraph/9\torigins")
+    if let Some(origins) = store_result(get(selected, "incan.codegraph/10\torigins"))?:
+        older = put(older, "incan.codegraph/9\torigins", origins)
+    stage_delete(older, "incan.codegraph/10\torigins")
     older = put(older, "incan.codegraph/1\torigins", b"[]")
     historical = store_result(commit(older))?
     digest = artifact_digest(entry)?
     location = entry.parent().joinpath("obsolete-rows")
     write(location, row_location(historical, digest))?
-    assert retained_rows(location)? is None
+    measure_frame_reads(true)
+    absent = retained_rows(location)
+    opened = finish_frame_reads()
+    assert absent? is None
+    for frame in opened:
+        assert frame.key != "incan.codegraph/1\tartifact", "the old form opened a value before its form gate"
     assert selected_export(historical)? is None
     rebuilt = prepare_rows(historical, graph.path, "replacement export", digest, toolchain)?
     current = store_result(commit(rebuilt))?
@@ -97,4 +117,11 @@ def check_obsolete_selection(entry: Path, graph: GraphUnit, toolchain: Toolchain
     assert retained_rows(location)? is not None
     assert selected_export(current)? == Some("replacement export")
     assert store_result(get(current, "incan.codegraph/1\torigins"))? is None
+    assert store_result(get(current, "incan.codegraph/9\torigins"))? is None
+    mut damaged = begin(current)
+    damaged = put(damaged, "incan.codegraph/10\torigins", b"damaged current record")
+    invalid = store_result(commit(damaged))?
+    write(location, row_location(invalid, digest))?
+    assert retained_rows(location)? is not None
+    assert project_rows(location, graph.root, "origins", {}, toolchain).is_err()
     return Ok(None)
