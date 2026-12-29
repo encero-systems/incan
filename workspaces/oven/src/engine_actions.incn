@@ -7,6 +7,7 @@ from engine_library_records import LinkedLibrary
 from project_library import RootUnit
 from provider_body_work import ProviderBodyCount
 from std.fs import Path
+from compiler_publication_memory import observe_staging_memory
 from request_environment import get_or
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import ReaderLease
@@ -491,6 +492,7 @@ pub def settled_library(
     if let Some(warnings) = take(produced.prepared_warnings):
         warning_claim = Some(warnings.claim)
         group.append(warnings.transaction)
+    observe_staging_memory("before_graph_commit")
     if len(group) > 0:
         published = match published_program(
             admission, group, graph, pending.view, false, run, counters, produced, attempts,
@@ -499,6 +501,7 @@ pub def settled_library(
             None => return Ok(None)
         observe_release_maintenance(published)
         snapshot = published.snapshot.digest
+    observe_staging_memory("graph_committed")
     drop(warning_claim)
     # The commit flushed a baked Fact's payloads; only now may the library's artifact directory view it.
     if let Some(sealed) = take(produced.sealed):

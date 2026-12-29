@@ -17,7 +17,7 @@ from pub::incan_platform.store.files import observe_work
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
 from engine_capture import CaptureCounters
 from engine_program_records import ProgramOutcome
-from graph_publication import GraphAttempts, published_program
+from graph_publication import GraphAttempts, publish_unmoved, published_program
 from pub::incan_platform.store.codec import EXPECT_ANY, KIND_VALUE, Write, matches_value_frame
 from pub::incan_platform.store.index import Location
 from pub::internal_models import ProducerRank, ProducerStage
@@ -53,6 +53,45 @@ static move_lock_start: int = -1
 static move_root: str = ""
 static move_outcome: str = ""
 static move_attempts: int = 0
+
+
+pub def test_a_moved_root_keeps_the_original_group_until_a_confirmed_retry() -> Result[None, str]:
+    """A refused root leaves original writes and comparisons intact; confirmation transfers the complete group once."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("retry")
+    base = store_result(snapshot(root))?
+    mut original = begin_compared(base)
+    stage_put(original, "original", b"original bytes")
+    mut companion = begin(base)
+    stage_put(companion, "companion", b"another transaction")
+    mut group = [original, companion]
+    mut replacement = group[0].clone()
+    stage_put(replacement, "reconciled", b"replacement only")
+    latest = store_result(write_one(root, "another writer", "moved"))?
+    replacement.compared = Some(latest.index)
+    mut admission = SnapshotAdmission.for_store(store_path(root))
+    produced = ProgramOutcome(code=0)
+    refused = publish_unmoved(
+        admission, group, HOME_VIEW, false, "retry", CaptureCounters(), produced, Some(base.index),
+        0, Some(replacement.clone()),
+    )?
+    assert refused.published is None and refused.moved is not None
+    assert len(group) == 2 and len(group[0].writes) == 1 and len(group[1].writes) == 1
+    assert group[0].compared == Some(base.index), "a moved root replaced the original comparison"
+    assert group[0].writes[0].as_ref().copy_payload() == b"original bytes"
+    selected = publish_unmoved(
+        admission, group, HOME_VIEW, false, "retry", CaptureCounters(), produced, Some(latest.index),
+        0, Some(replacement),
+    )?
+    assert len(group) == 0, "confirmation retained the original retry group"
+    match selected.published:
+        Some(published) =>
+            assert store_result(get(published.snapshot, "original"))? == Some(b"original bytes")
+            assert store_result(get(published.snapshot, "companion"))? == Some(b"another transaction")
+            assert store_result(get(published.snapshot, "reconciled"))? == Some(b"replacement only")
+            assert store_result(get(published.snapshot, "another writer"))? == Some(b"moved")
+        None => return Err("a confirmed retry did not publish")
+    return Ok(None)
 
 
 pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() -> Result[None, str]:

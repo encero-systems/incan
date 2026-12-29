@@ -1,6 +1,7 @@
 """Publish successful compiler body outputs into the ranked record graph."""
 
 from std.fs import Path
+from compiler_publication_memory import observe_staging_memory
 from rust::std::mem import take
 from pub::incan_mir_plan import INTERFACE_REPORT, LoweringEvent, decode_lowering_event, decode_native_interface
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_delete, stage_put
@@ -249,12 +250,14 @@ pub def prepare_selected_bodies(
     3. Stage local, final, Body IR and lowering evaluations in the caller's request transaction.
     4. Retire removed owners after staging the current evaluations and their module pages.
     """
+    observe_staging_memory("before_authentication")
     # 1. The sidecar is invocation output, not an authority until this graph publication succeeds.
     authenticated = authenticate_compiled_bodies(
         unit, output, selection.retained, inputs.restored, inputs.restored_body_ir,
         selection.covered, inputs.ranked_methods, selection.selected, inputs.cutoff,
         selection.namespace_ranks, inputs.expected_owners,
     )?
+    observe_staging_memory("authenticated")
     origin = authenticated.origin
     owner_evaluations = authenticated.owner_evaluations
     owner_reuses = authenticated.owner_reuses
@@ -270,6 +273,7 @@ pub def prepare_selected_bodies(
         staged, unit, authenticated, origin, selection.selected, selection.retained, inputs.cutoff,
         inputs.provider_shapes, inputs.documentation, local_receipts,
     )?
+    observe_staging_memory("namespaces_staged")
     # 3. Stage the current checker and lowering outputs.
     staging_bodies = begin_work()
     bodies_from = len(staged.transaction.writes)
@@ -301,6 +305,7 @@ pub def prepare_selected_bodies(
     record_staged(
         Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies, staged.transaction, bodies_from,
     )
+    observe_staging_memory("bodies_staged")
     staging_lowering = begin_work()
     lowering_from = len(staged.transaction.writes)
     mut completed_plan_events = take(inputs.completed_plan_events)
@@ -337,6 +342,7 @@ pub def prepare_selected_bodies(
                 transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
                 stale=Some(stale),
             ))
+    observe_staging_memory("lowering_staged")
     # 4. Retire only slots that still have no successor after folding the current Plan modules.
     if let Some(prior) = selection.selected:
         retire_missing_functions(

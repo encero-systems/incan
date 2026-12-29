@@ -1,6 +1,7 @@
 """Select and stage the records that accompany a keyed native program."""
 
 from std.fs import Path
+from compiler_publication_memory import observe_staging_memory
 from rust::std::mem import take
 from std.json import JsonValue
 from std.primitives.text import copy_frozen_bytes
@@ -239,6 +240,7 @@ pub def read_completed_plan_report(
 ) -> Result[tuple[PlanRecordCounts, Option[CompletedPlanEvents]], str]:
     """Read only this execution's report and retain events only for a successful native bake."""
     # A bakery hit does not plan, even when it checked invalidated owners before returning the executable.
+    observe_staging_memory("before_plan_report")
     mut plan_counts = PlanRecordCounts()
     mut completed_plan_events: Option[CompletedPlanEvents] = None
     if produced.evaluations > 0:
@@ -249,6 +251,7 @@ pub def read_completed_plan_report(
         plan_counts = counts
         completed_plan_events = events
         record_work(Operation.EngineSidecarAuthentication, plan_report.0, reading_plan_sidecars)
+    observe_staging_memory("plan_report_read")
     return Ok((plan_counts, completed_plan_events))
 
 
@@ -302,6 +305,7 @@ pub def stage_program_bodies(
         ranked_methods=take(produced.ranked_methods), ranked_rust_witnesses=take(produced.ranked_rust_witnesses),
         documentation=documents,
     ), selected.body_selection, receipts)?
+    observe_staging_memory("publication_inputs_released")
     return Ok((bodies, checker_counts, plan_module_reuses))
 
 

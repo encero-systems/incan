@@ -45,6 +45,7 @@ from rust::std::process import id
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
 from rust::std::vec import Vec
+from rust::std::collections import HashMap
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.locking import LockGuard
@@ -899,11 +900,19 @@ pub class PublicationOrder:
     pub def commit(
         mut self, transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
     ) -> Result[Publication, StoreError]:
-        """Commit and release the lock, pinning the execution view before the switch when named."""
+        """Publish shared input without consuming the caller's transactions; copy handles, never payload bytes."""
+        mut publishing = transactions.clone()
+        return self.commit_consuming(publishing, view, require_unchanged)
+
+    pub def commit_consuming(
+        mut self, mut transactions: list[Transaction], view: str = "", require_unchanged: bool = False,
+    ) -> Result[Publication, StoreError]:
+        """Drain the group before staging and keep its leases through selection; failure may consume input too."""
         if self.held is None:
             return Err(failure(StoreFailure.Format, "publication", "this publication has already finished"))
         begin_page_request()
         published = self.publish_ordered(transactions, view, require_unchanged)
+        drop(take(transactions))
         end_page_request()
         self.release()
         return published
@@ -922,12 +931,12 @@ pub class PublicationOrder:
         return self.admission.open(view)
 
     def publish_ordered(
-        mut self, transactions: list[Transaction], execution_view: str, require_unchanged: bool,
+        mut self, mut transactions: list[Transaction], execution_view: str, require_unchanged: bool,
     ) -> Result[Publication, StoreError]:
         """Validate and stage all writes under the writer lock before switching the manifest."""
         if len(transactions) == 0:
             return Err(failure(StoreFailure.Format, "transaction", "an empty group has no selected view"))
-        transaction_id = transactions[0].id
+        transaction_id = transactions[0].id.clone()
         root = self.root.clone()
         if transactions[0].root.placement != root.placement or transactions[0].root.value != root.value:
             return Err(failure(StoreFailure.Format, "transaction", "a group needs the publication's store"))
@@ -945,7 +954,11 @@ pub class PublicationOrder:
         mut compared: Dict[str, ViewComparison] = {}
         mut defaults: dict[str, HistoryPolicy] = {}
         mut observations: Dict[str, RecordObservations] = {}
-        for transaction in transactions:
+        # Leases protect installed placement, independently of the write buffers needed only until installation.
+        mut payload_pins: list[PreparedPayload] = []
+        mut snapshot_pins: list[Snapshot] = []
+        for position in range(len(transactions)):
+            mut transaction: BorrowedMut[Transaction] = transactions[position]
             if (
                 transaction.root.placement != root.placement
                 or transaction.root.value != root.value
@@ -956,7 +969,9 @@ pub class PublicationOrder:
             if transaction.view not in writes:
                 writes[transaction.view] = []
                 observations[transaction.view] = RecordObservations()
-            writes[transaction.view].extend(transaction.writes)
+            writes[transaction.view].extend(take(transaction.writes))
+            payload_pins.extend(take(transaction.payloads))
+            snapshot_pins.extend(take(transaction.snapshot_pins))
             if transaction.compared is not None or transaction.logical_base is not None:
                 mut comparison = compared.get(transaction.view, ViewComparison())
                 comparison.include(transaction.compared, transaction.logical_base)
@@ -965,6 +980,7 @@ pub class PublicationOrder:
                 defaults[transaction.view] = policy
             if len(transaction.observations) > 0:
                 observations[transaction.view].add(transaction.observations)
+        drop(take(transactions))
         mut changed: Dict[str, tuple[Snapshot, PendingWrites]] = {}
         mut replaced: Dict[str, str] = {}
         for view in sorted([name for name in writes.keys()]):
@@ -976,7 +992,7 @@ pub class PublicationOrder:
                 return Err(revision_conflict(view))
             validate_layer_writes(current, writes[view])?
             let observed: Borrowed[RecordObservations] = observations[view]
-            remaining = pending_writes(current, writes[view], observed.keys)?
+            remaining = pending_writes(current, take(writes[view]), observed.keys)?
             if len(remaining.writes) > 0:
                 if base_moved:
                     return Err(revision_conflict(view))
@@ -985,6 +1001,7 @@ pub class PublicationOrder:
                     self.written_bytes += write.as_ref().payload_length()
                 replaced[view] = current.index.clone()
                 changed[view] = (current, remaining)
+        drop(writes)
         if len(changed) == 0:
             mut retained = pinned_publication(latest, execution_view)?
             return Ok(retained.maintain_selection())
@@ -993,6 +1010,8 @@ pub class PublicationOrder:
         staged_result = stage_and_switch(
             root, latest, changed, observations, defaults, staged, transaction_id, execution_view,
         )
+        drop(payload_pins)
+        drop(snapshot_pins)
         remove_tree(staged)
         mut published = staged_result?
         for entry in published.snapshot.views.as_ref():
@@ -1002,7 +1021,7 @@ pub class PublicationOrder:
 
 
 def stage_and_switch(
-    root: Path, latest: Snapshot, changed: Dict[str, tuple[Snapshot, PendingWrites]],
+    root: Path, latest: Snapshot, mut changed: Dict[str, tuple[Snapshot, PendingWrites]],
     observations: Dict[str, RecordObservations], defaults: dict[str, HistoryPolicy], staged: Path,
     transaction_id: str, execution_view: str,
 ) -> Result[Publication, StoreError]:
@@ -1014,8 +1033,10 @@ def stage_and_switch(
     mut staged_roots: Dict[str, str] = {}
     for name in sorted([view for view in changed.keys()]):
         directory = staged.joinpath(hexlify(sha256.digest(name.encode("utf-8"))))
-        change = changed[name]
-        current, remaining = change
+        change = match HashMap.remove(changed, name):
+            Some(found) => found
+            None => return Err(failure(StoreFailure.Format, name, "publication lost a pending view"))
+        mut current, remaining = change
         let observed: Borrowed[RecordObservations] = observations[name]
         staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
     mut histories = latest.histories.clone()
