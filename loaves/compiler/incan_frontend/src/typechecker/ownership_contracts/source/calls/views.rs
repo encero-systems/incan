@@ -199,6 +199,12 @@ impl Builder<'_> {
         let expression = builtins::view_call(expression);
         match &expression.node {
             Expr::Call(..) | Expr::MethodCall(..) => {}
+            Expr::Field(..)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() => {}
             _ => return Ok(None),
         }
         let span = expression.span;
@@ -489,6 +495,15 @@ impl Builder<'_> {
             span: expression.span,
             reason: missing_callee.into(),
         };
+        if let Expr::Field(receiver, _) = &expression.node
+            && self
+                .checker
+                .type_info
+                .computed_property_access(expression.span)
+                .is_some()
+        {
+            return self.apply_call(Some(receiver), &[], expression.span, incoming);
+        }
         let arguments = match &expression.node {
             Expr::Call(_, _, arguments) | Expr::MethodCall(_, _, _, arguments) => arguments,
             _ => return Err(unavailable()),

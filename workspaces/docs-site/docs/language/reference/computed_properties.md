@@ -26,6 +26,8 @@ Properties are valid in `model` and `class` bodies and in concrete trait impleme
 
 Property declarations take no parameters, including an explicit `self`.
 
+A property follows the same result ownership rules as an immutable receiver method: a borrowed result declares `from self` or `from self.field` after its return type, its body must prove that source, and the result keeps that source borrowed through its last dependent use.
+
 ## Reads
 
 Ordinary dot access evaluates the property body on every read. Call syntax is a type error.

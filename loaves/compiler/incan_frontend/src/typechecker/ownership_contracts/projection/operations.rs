@@ -250,6 +250,9 @@ impl CheckedInputBody<'_> {
         }
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr | Expr::Literal(_) => {}
+            Expr::Field(receiver, _) if self.facts.computed_property_access(expression.span).is_some() => {
+                self.visit_method_operation(expression, receiver, &[], parameters, execution, seen)?;
+            }
             // `?` evaluates its carrier; the propagating path leaves the body without a further operation.
             Expr::Paren(inner) | Expr::Unary(_, inner) | Expr::Field(inner, _) | Expr::Try(inner) => {
                 self.visit_operation_expression(inner, parameters, execution, seen)?;

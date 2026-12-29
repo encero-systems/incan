@@ -90,12 +90,10 @@ impl BodyBuilder<'_, '_> {
                 })())
             }
             ast::Expr::Paren(inner) => self.input_alias_source(inner),
+            ast::Expr::Field(..) if self.type_info.computed_property_access(expression.span).is_some() => None,
             ast::Expr::Field(base, member) => {
                 let source = self.input_alias_source(base)?;
                 Some((|| {
-                    if self.type_info.computed_property_access(expression.span).is_some() {
-                        return Err("local alias property needs its selected callable access");
-                    }
                     let CheckedInputSource::Place {
                         root,
                         mut fields,

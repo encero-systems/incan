@@ -15,6 +15,7 @@ use incan_lang::lang::types::ownership;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, SemanticSourceTargetKind, SymbolOrigin};
 use std::collections::{BTreeMap, HashMap};
 
+mod property_headers;
 mod prospective_receiver;
 mod result_headers;
 
@@ -544,7 +545,9 @@ impl TypeChecker {
             if identity.origin == origin
                 && matches!(
                     identity.kind,
-                    SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Function
+                    SemanticSourceTargetKind::Method
+                        | SemanticSourceTargetKind::Function
+                        | SemanticSourceTargetKind::Property
                 )
             {
                 self.dependency_input_contracts
@@ -558,14 +561,15 @@ impl TypeChecker {
     /// and generated expansions. Failed signatures remain owned by the normal declaration diagnostic path.
     fn collect_method_ownership_headers(&mut self, program: &Program) {
         for declaration in &program.declarations {
-            let (owner, methods) = match &declaration.node {
-                Declaration::Model(owner) => (&owner.name, &owner.methods),
-                Declaration::Class(owner) => (&owner.name, &owner.methods),
-                Declaration::Enum(owner) => (&owner.name, &owner.methods),
-                Declaration::Newtype(owner) => (&owner.name, &owner.methods),
-                Declaration::Trait(owner) => (&owner.name, &owner.methods),
+            let (owner, methods, properties) = match &declaration.node {
+                Declaration::Model(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
+                Declaration::Class(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
+                Declaration::Enum(owner) => (&owner.name, owner.methods.as_slice(), &[][..]),
+                Declaration::Newtype(owner) => (&owner.name, owner.methods.as_slice(), &[][..]),
+                Declaration::Trait(owner) => (&owner.name, owner.methods.as_slice(), owner.properties.as_slice()),
                 _ => continue,
             };
+            self.collect_property_ownership_headers(properties);
             for method in methods {
                 let Some((header, receiver_type)) = self.collected_ownership_method(owner, method) else {
                     continue;

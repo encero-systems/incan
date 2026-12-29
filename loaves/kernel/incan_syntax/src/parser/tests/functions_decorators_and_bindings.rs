@@ -60,6 +60,7 @@ fn an_unknown_capability_clause_is_a_syntax_error() -> Result<(), Box<dyn std::e
 }
 
 /// A result source is a static place, never a call, index, namespace or list of alternatives.
+/// Functions and receiver-only properties share the static result-source grammar.
 #[test]
 fn test_result_source_rejects_dynamic_forms() {
     for source in [
@@ -69,8 +70,12 @@ fn test_result_source_rejects_dynamic_forms() {
         "value, other",
         "value from other",
     ] {
-        let program = format!("def view(value: str) -> Borrowed[str] from {source}:\n    return value\n");
-        assert!(parse_str(&program).is_err(), "accepted dynamic result source: {source}");
+        for program in [
+            format!("def view(value: str) -> Borrowed[str] from {source}:\n    return value\n"),
+            format!("model Frame:\n    property view -> Borrowed[str] from {source}:\n        return self.name\n"),
+        ] {
+            assert!(parse_str(&program).is_err(), "accepted dynamic result source: {source}");
+        }
     }
 }
 

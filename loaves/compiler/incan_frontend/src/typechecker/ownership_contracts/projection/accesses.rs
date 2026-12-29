@@ -338,6 +338,9 @@ impl SourceAccesses<'_, '_> {
     fn place_evaluation(&mut self, expression: &Spanned<Expr>) -> Result<(), &'static str> {
         match &expression.node {
             Expr::Ident(_) | Expr::SelfExpr => Ok(()),
+            Expr::Field(..) if self.proof.facts.computed_property_access(expression.span).is_some() => {
+                self.expression(expression, false)
+            }
             Expr::Paren(base) | Expr::Field(base, _) => self.place_evaluation(base),
             Expr::Index(base, index) => {
                 self.place_evaluation(base)?;
@@ -490,10 +493,10 @@ impl SourceAccesses<'_, '_> {
         match argument.access {
             IncanInputAccess::Owned | IncanInputAccess::Inferred
                 if let Some((place, through)) = &source
-                    && matches!(
+                    && (matches!(
                         super::super::builtins::view_call(value).node,
                         Expr::Call(..) | Expr::MethodCall(..)
-                    ) =>
+                    ) || self.proof.facts.computed_property_access(value.span).is_some()) =>
             {
                 self.view_argument_access(value, place, *through, argument.access)?;
             }
@@ -569,6 +572,9 @@ impl SourceAccesses<'_, '_> {
             _ if self.proof.facts.immutable_ownership_value(expression) => {}
             Expr::Index(base, index) if self.proof.facts.selected_index_input_call(expression.span).is_some() => {
                 self.right_operand_access(expression.span, base, index)?
+            }
+            Expr::Field(receiver, _) if self.proof.facts.computed_property_access(expression.span).is_some() => {
+                self.method_access(expression, receiver, &[], consume)?
             }
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.stored_place_access(expression, consume)?

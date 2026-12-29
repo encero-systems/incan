@@ -72,10 +72,13 @@ impl Builder<'_> {
             return None;
         }
         let declarations = &self.checker.type_info.declarations;
-        let binding = if kind == SemanticSourceTargetKind::Method {
-            declarations.method_bindings_by_span.get(&span)
-        } else {
-            declarations.function_bindings_by_span.get(&span)
+        let binding = match kind {
+            SemanticSourceTargetKind::Method => declarations.method_bindings_by_span.get(&span),
+            SemanticSourceTargetKind::Property => declarations
+                .body_ir_property_bindings
+                .get(&span)
+                .map(|property| &property.callable),
+            _ => declarations.function_bindings_by_span.get(&span),
         }?;
         builtin_carrier_payload(&binding.return_type, view.component)?;
         result_expression_type(contract, &binding.return_type).ok()

@@ -325,7 +325,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Emit a fully bound source method call, preserving direct and carried returned-view representations. Async
     /// direct views keep their physical future reference until `await` restores the authenticated source-place alias.
     #[allow(clippy::too_many_arguments)]
-    fn finish_bound_method_call(
+    pub(in crate::body_ir) fn finish_bound_method_call(
         &mut self,
         target: bir::MethodTarget,
         call_args: Vec<bir::ArgumentElement>,

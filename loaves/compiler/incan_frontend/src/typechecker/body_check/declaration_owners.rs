@@ -220,7 +220,11 @@ impl TypeChecker {
 
     /// Check one computed property's statements in its own writer, preserving its original synchronous block rules.
     /// Property checking does not acquire callable-only iterator or resource finalization semantics at this boundary.
-    pub(in crate::typechecker) fn check_property_body(&mut self, body: &[Spanned<Statement>], span: Span) {
+    pub(in crate::typechecker) fn check_property_body(&mut self, property: &crate::ast::PropertyDecl, span: Span) {
+        let body = property.body.as_deref().unwrap_or_default();
+        let receiver = Spanned::new("self".to_string(), span);
+        let callable = CallableSource::Property(property, &receiver);
+        let first_diagnostic = self.errors.len();
         #[cfg(test)]
         if !self.legacy_body_checking {
             assert!(
@@ -242,14 +246,14 @@ impl TypeChecker {
         #[cfg(test)]
         if self.legacy_body_checking {
             self.check_property_body_in_frame(body);
-            self.settle_appended_bindings(body, None);
-            self.record_property_place_bindings(body, span);
+            self.settle_appended_bindings(body, Some(callable));
+            self.record_callable_input_flow(callable, span, first_diagnostic);
             return;
         }
         let scope = BodyCheckScope::enter(self);
         self.check_property_body_in_frame(body);
-        self.settle_appended_bindings(body, None);
-        self.record_property_place_bindings(body, span);
+        self.settle_appended_bindings(body, Some(callable));
+        self.record_callable_input_flow(callable, span, first_diagnostic);
         let mut local = scope.finish(self);
         local.owner = span;
         self.push_body_check(BodyCheckInput::Local(local));

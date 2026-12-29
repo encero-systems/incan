@@ -593,9 +593,9 @@ impl Body {
     }
 
     /// Missing or mismatched source authority cannot be replaced by parameter ABI inference. The initial profile
-    /// admits synchronous source-function and method frames, including retained generic binders and representable
-    /// source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and native boundaries
-    /// remain staged.
+    /// admits synchronous source-function, method and property frames, including retained generic binders and
+    /// representable source defaults, with a method's receiver keeping its ordinary borrowed slot; deferred and
+    /// native boundaries remain staged.
     pub fn input_profile_gap(&self) -> Option<&'static str> {
         self.input_profile_gap_using(None)
     }
@@ -674,7 +674,9 @@ impl Body {
         }
         if !matches!(
             profile.owner.kind,
-            crate::SemanticSourceTargetKind::Function | crate::SemanticSourceTargetKind::Method
+            crate::SemanticSourceTargetKind::Function
+                | crate::SemanticSourceTargetKind::Method
+                | crate::SemanticSourceTargetKind::Property
         ) || self.is_async
             || generator.unwrap_or_else(|| self.is_generator())
             || !self.native_attributes.is_empty()

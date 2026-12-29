@@ -7,6 +7,29 @@ use crate::ast::{Expr, Spanned};
 use crate::ownership_metadata::{builtin_carrier_payload, owned_result_source, returned_view};
 
 impl TypeChecker {
+    /// Compare result dependencies for both method and property conformance. An implementation may narrow a
+    /// receiver source to one of its fields, but cannot change the source slot or widen a promised field view.
+    pub(in crate::typechecker) fn result_ownership_compatible(
+        &self,
+        expected: Option<&incan_semantics_core::CanonicalSymbolId>,
+        found: Option<&incan_semantics_core::CanonicalSymbolId>,
+    ) -> bool {
+        let contract = |identity: Option<&incan_semantics_core::CanonicalSymbolId>| {
+            identity.and_then(|identity| self.type_info.declarations.ownership_contracts.get(identity))
+        };
+        let expected = contract(expected).and_then(|contract| contract.result_source.as_ref());
+        let found = contract(found).and_then(|contract| contract.result_source.as_ref());
+        match (expected, found) {
+            (None, None) => true,
+            (Some(expected), Some(found)) => {
+                expected.slot == found.slot
+                    && found.fields.starts_with(&expected.fields)
+                    && expected.aggregate == found.aggregate
+            }
+            _ => false,
+        }
+    }
+
     /// Compare a return's selected native signature with the declared physical carrier. The body flow still
     /// authenticates the source loan. Ordinary return checking continues to use the expression's source type.
     pub(in crate::typechecker) fn matches_declared_native_carrier(
