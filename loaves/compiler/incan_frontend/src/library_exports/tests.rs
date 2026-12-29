@@ -173,10 +173,44 @@ fn a_renamed_export_keeps_its_kind_and_renames_the_projected_callable_issue1298(
     Ok(())
 }
 
-/// A re-exported provider export adopts the entrypoint identity whose canonical id matches it; a lone candidate
-/// is adopted without a match; with no candidate the renamed provider identity stands.
+/// Re-export production preserves physical module names without package qualifiers. A projected provider adopts
+/// the matching entrypoint identity, a lone candidate when no match exists, or its own identity without candidates.
 #[test]
-fn a_reexport_adopts_the_matching_entrypoint_identity_issue1298() {
+fn a_reexport_adopts_the_matching_entrypoint_identity_issue1298() -> Result<(), String> {
+    // A package qualifier and a physical module named `crate` remain distinct before checked rows are written.
+    for (absolute, segments, expected) in [
+        (true, vec!["records"], vec!["records", "limit"]),
+        (true, vec!["crate", "records"], vec!["crate", "records", "limit"]),
+        (false, vec!["crate", "records"], vec!["crate", "records", "limit"]),
+    ] {
+        let import = crate::ast::ImportDecl {
+            visibility: crate::ast::Visibility::Public,
+            kind: crate::ast::ImportKind::From {
+                module: crate::ast::ImportPath {
+                    is_absolute: absolute,
+                    parent_levels: 0,
+                    segments: segments.into_iter().map(str::to_owned).collect(),
+                },
+                items: vec![crate::ast::ImportItem {
+                    name: "limit".into(),
+                    alias: None,
+                }],
+            },
+            alias: None,
+        };
+        let exports = super::public_exports::checked_import_exports(&import, &TypeChecker::new());
+        let [export] = exports.as_slice() else {
+            return Err("expected one source re-export".into());
+        };
+        assert_eq!(export.identity.source_path, expected);
+        assert_eq!(
+            export.identity.projection,
+            super::CheckedExportProjection::Reexport {
+                target_path: export.identity.source_path.clone(),
+            }
+        );
+    }
+
     let constant = |name: &str, canonical: Option<CanonicalSymbolId>| {
         named_export(
             name,
@@ -201,6 +235,7 @@ fn a_reexport_adopts_the_matching_entrypoint_identity_issue1298() {
     let projected = provider.projected_through_reexport("cap", &[]);
     assert_eq!(projected.identity.source_path, provider.identity.source_path);
     assert_eq!(projected.identity.canonical, provider.identity.canonical);
+    Ok(())
 }
 
 #[test]

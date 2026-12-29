@@ -592,7 +592,7 @@ impl super::LibraryManifest {
 mod tests {
     use super::{CheckedOwnershipContract, OwnershipExport, OwnershipMode, TypeRef, exported_contracts, project};
     use crate::library_exports::{CheckedExportKind, collect_checked_public_exports};
-    use crate::library_manifest::{CheckedExportReplay, LibraryManifest};
+    use crate::library_manifest::{CheckedExportReplay, ExportIdentityProjection, LibraryManifest};
     use crate::{lexer, parser, typechecker::TypeChecker};
 
     /// Real checked source feeds provider metadata; the provider's returned view executes in its own package.
@@ -881,7 +881,9 @@ mod tests {
             .identity_graph
             .exports
             .iter()
-            .find(|entry| entry.source_path == ["views", "view"])
+            .find(|entry| {
+                entry.source_path == ["views", "view"] && entry.projection == ExportIdentityProjection::Direct
+            })
             .cloned()
             .ok_or("missing target identity")?;
         root_identity.public_name = "view".into();
@@ -956,7 +958,9 @@ mod tests {
             .identity_graph
             .exports
             .iter()
-            .find(|entry| entry.source_path == ["views", "view"])
+            .find(|entry| {
+                entry.source_path == ["views", "view"] && entry.projection == ExportIdentityProjection::Direct
+            })
             .cloned()
             .ok_or("missing target identity")?;
         let canonical = duplicate.canonical.as_mut().ok_or("missing target canonical")?;

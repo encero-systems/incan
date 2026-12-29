@@ -74,7 +74,7 @@ impl TypeChecker {
             .contract_metadata
             .identity_graph
             .declaration_source_path(&canonical)?;
-        let ApiDeclaration::Trait(declaration) = Self::api_declaration_for_target_path(manifest, source_path)? else {
+        let ApiDeclaration::Trait(declaration) = Self::api_declaration_at_source_path(manifest, source_path)? else {
             return None;
         };
         Some(declaration)

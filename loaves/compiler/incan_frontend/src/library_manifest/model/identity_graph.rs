@@ -268,19 +268,18 @@ impl LibraryIdentityGraph {
 
     /// Retain identities from the declaration source the checked namespace selected. A module's own member can
     /// precede a same-named child projection at one public path; its signature and identity must select the same
-    /// source. Reexports without an exact source record retain the public path's existing ambiguity.
+    /// source. Producers record declaration coordinates for direct and re-exported rows alike. Reexports without an
+    /// exact source record retain the public path's existing ambiguity.
     pub fn identities_for_public_source_path(
         &self,
         public_path: &[String],
         source_path: &[String],
     ) -> Vec<Option<CanonicalSymbolId>> {
-        let exact_source = self
-            .exports
-            .at_path(public_path)
-            .any(|entry| entry.source_path == source_path);
+        let matches_source = |entry: &ExportIdentity| entry.source_path == source_path;
+        let exact_source = self.exports.at_path(public_path).any(matches_source);
         self.exports
             .at_path(public_path)
-            .filter(|entry| !exact_source || entry.source_path == source_path)
+            .filter(|entry| !exact_source || matches_source(entry))
             .map(|entry| entry.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate))
             .collect()
     }
@@ -789,6 +788,62 @@ mod tests {
         assert_eq!(
             graph.declaration_source_path(&hydrated),
             Some(["records".to_string(), "load".to_string()].as_slice())
+        );
+        // A facade's package-local target and a sibling function share one public namespace. Source coordinates
+        // must select the facade's checked declaration in the declaration coordinates its producer writes.
+        let source_path = vec!["records".to_string(), "load".to_string()];
+        let qualified_path = std::iter::once("crate".to_string())
+            .chain(source_path.iter().cloned())
+            .collect::<Vec<_>>();
+        let local_target = ExportIdentity {
+            source_path: source_path.clone(),
+            ..facade.clone()
+        };
+        let sibling_identity = CanonicalSymbolId::module_declaration(
+            vec!["other".to_string()],
+            "load",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(40, 52),
+        );
+        let sibling = ExportIdentity {
+            source_path: vec!["other".to_string(), "load".to_string()],
+            projection: ExportIdentityProjection::Direct,
+            canonical: CanonicalIdentityExport::from_canonical("pkg", &sibling_identity),
+            ..facade.clone()
+        };
+        let physical_identity = CanonicalSymbolId::module_declaration(
+            vec!["crate".to_string(), "records".to_string()],
+            "load",
+            SemanticSourceTargetKind::Function,
+            HirSourceSpan::new(60, 72),
+        );
+        let physical_canonical = CanonicalIdentityExport::from_canonical("pkg", &physical_identity)
+            .ok_or("physical module identity missing")?;
+        let physical = ExportIdentity {
+            source_path: qualified_path.clone(),
+            projection: ExportIdentityProjection::Reexport {
+                target_path: qualified_path.clone(),
+            },
+            canonical: Some(physical_canonical.clone()),
+            ..facade.clone()
+        };
+        let mut selected = LibraryIdentityGraph {
+            schema_version: LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+            exports: vec![local_target, sibling, physical].into(),
+        };
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &source_path),
+            [Some(hydrated.clone())]
+        );
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &qualified_path),
+            [physical_canonical.hydrate()]
+        );
+        // Missing proof on the selected row must remain missing; neither the sibling nor a source spelling can fill it.
+        selected.exports[0].canonical = None;
+        assert_eq!(
+            selected.identities_for_public_source_path(&facade.public_path, &source_path),
+            [None]
         );
         Ok(())
     }

@@ -1,0 +1,18 @@
+# behavior: a scoped project's program and tests preserve a public codec facade's generic target and mutable budget
+# cli-commands:
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+#   test tests/test_codec.incn
+# expect-exit: 0
+
+"""Encode a scalar through the public Crumb facade in a scoped project."""
+
+from std.primitives.crumb import encode, operation_budget
+
+
+def main() -> Result[None, str]:
+    """Use the facade's inferred integer instantiation and caller-owned mutable budget."""
+    mut budget = operation_budget().map_err((error) => error.message())?
+    _ = encode(1, budget)
+    return Ok(None)

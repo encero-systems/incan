@@ -346,9 +346,9 @@ impl TypeChecker {
                         self.symbol_kind_from_api_declaration(manifest.contract_metadata.api.as_ref(), declaration)
                     })
                     .or_else(|| {
-                        self.symbol_kind_from_api_target_path(
+                        self.symbol_kind_from_api_source_path(
                             manifest,
-                            Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
+                            &Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
                         )
                     })
                     .or_else(|| {
@@ -369,7 +369,7 @@ impl TypeChecker {
         declarations
             .iter()
             .find_map(|declaration| match declaration {
-                ApiDeclaration::Alias(alias) => Self::normalized_api_declaration_target(Self::api_alias_target_path(
+                ApiDeclaration::Alias(alias) => Self::api_declaration_coordinates(&Self::api_alias_target_path(
                     manifest,
                     source_module_path,
                     &alias.name,
@@ -393,9 +393,9 @@ impl TypeChecker {
             return Some((Vec::new(), resolved_type_from_manifest_type_ref(target)));
         }
         let declaration = match declaration {
-            ApiDeclaration::Alias(alias) => Self::api_declaration_for_target_path(
+            ApiDeclaration::Alias(alias) => Self::api_declaration_at_source_path(
                 manifest,
-                Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
+                &Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
             )?,
             declaration => declaration,
         };
@@ -417,9 +417,9 @@ impl TypeChecker {
         remapping: &dyn super::import_aliases::ImportAliases,
     ) -> Option<PartialProjectionInfo> {
         let declaration = match declaration {
-            ApiDeclaration::Alias(alias) => Self::api_declaration_for_target_path(
+            ApiDeclaration::Alias(alias) => Self::api_declaration_at_source_path(
                 manifest,
-                Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
+                &Self::api_alias_target_path(manifest, source_module_path, &alias.name, &alias.target_path),
             )?,
             declaration => declaration,
         };

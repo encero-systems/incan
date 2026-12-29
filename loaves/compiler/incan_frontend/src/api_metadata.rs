@@ -67,6 +67,9 @@ pub use export_conversion::{
 use member_metadata::{canonical_identity_export, field, fields_in_source_order, methods, properties, type_params};
 pub use native_source_docs::native_documentation_spans;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
+pub(crate) use public_namespaces::{
+    api_alias_target_coordinates, checked_api_public_namespaces, is_package_root_module, resolve_api_alias_target,
+};
 pub use public_namespaces::{
     api_declaration_public_name, checked_api_declaration_is_public_namespace_member,
     checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
@@ -74,7 +77,6 @@ pub use public_namespaces::{
     validate_checked_api_public_namespaces,
 };
 use public_namespaces::{callable_from_function, checked_kind, public};
-pub(crate) use public_namespaces::{checked_api_public_namespaces, is_package_root_module, resolve_api_alias_target};
 pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.

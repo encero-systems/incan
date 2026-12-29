@@ -261,7 +261,7 @@ fn install_nested_layouts(manifest: &LibraryManifest) -> Vec<InstallNestedLayout
         .iter()
         .filter(|export| export.public_path.len() > 2 && seen.insert(export.source_path.as_slice()))
         .filter_map(|export| {
-            let kind = match TypeChecker::api_declaration_for_target_path(manifest, &export.source_path)? {
+            let kind = match TypeChecker::api_declaration_at_source_path(manifest, &export.source_path)? {
                 ApiDeclaration::Model(_)
                 | ApiDeclaration::Class(_)
                 | ApiDeclaration::Enum(_)
