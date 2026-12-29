@@ -2,29 +2,10 @@
 
 use std::path::PathBuf;
 
-use serde::Deserialize;
-
 use crate::error::{CliError, CliResult};
 use crate::unit::UnitDescription;
 use incan_frontend::library_manifest::{VocabDesugarerArtifact, VocabExports, VocabProvenance};
 use incan_loaf_names::physical;
-
-/// The existing registration DTO accompanied by its producer identity and entry module.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PreparedRegistration {
-    /// Project-relative vocabulary entry module, retained under the legacy descriptor field spelling.
-    crate_path: String,
-    /// The Loaf publishing these descriptors.
-    package_name: String,
-    /// RFC 124 identity of the producer's complete native registration unit.
-    unit_identity: String,
-    /// Descriptors computed by the producer's native Incan entry.
-    metadata: incan_vocab::VocabMetadata,
-    /// Verified native worker compiled from this entry, when custom expansion was requested.
-    #[serde(default)]
-    worker: Option<VocabDesugarerArtifact>,
-}
 
 /// Read a prepared registration without running any producer code in the compiler or its consumers.
 /// The published manifest retains the supported schema and validates descriptor contents through its normal reader.
@@ -34,28 +15,41 @@ pub(crate) fn prepared_registration(unit: &UnitDescription) -> CliResult<Option<
     };
     let bytes = std::fs::read(path)
         .map_err(|error| CliError::failure(format!("cannot read vocabulary {}: {error}", path.display())))?;
-    let prepared: PreparedRegistration = serde_json::from_slice(&bytes)
+    let prepared = internal_models::decode_prepared_registration(&bytes)
         .map_err(|error| CliError::failure(format!("invalid vocabulary {}: {error}", path.display())))?;
-    require_schema_version(prepared.metadata.metadata_version)?;
+    let metadata = internal_models::native_registration_metadata(&prepared.metadata)
+        .map_err(|error| CliError::failure(format!("invalid vocabulary {}: {error}", path.display())))?;
+    require_schema_version(metadata.metadata_version)?;
     if prepared.package_name != unit.package {
         return Err(CliError::failure("vocabulary registration belongs to another Loaf"));
     }
     if prepared.unit_identity.len() != 64 || !prepared.unit_identity.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(CliError::failure("vocabulary unit identity must be a SHA-256 digest"));
     }
-    if prepared.metadata.desugarer.is_some() && prepared.worker.is_none() {
+    if metadata.desugarer.is_some() && prepared.worker.is_none() {
         return Err(CliError::failure(
             "vocabulary registration requires a compiled native desugar export",
         ));
     }
     Ok(Some(registration_exports(
-        prepared.metadata,
+        metadata,
         VocabProvenance::Native {
             unit_identity: prepared.unit_identity,
         },
         prepared.crate_path,
         prepared.package_name,
-        prepared.worker,
+        prepared
+            .worker
+            .map(|worker| -> CliResult<VocabDesugarerArtifact> {
+                Ok(VocabDesugarerArtifact {
+                    unit_identity: worker.unit_identity,
+                    artifact_kind: incan_vocab::DesugarerArtifactKind::NativeWorker,
+                    abi_version: internal_models::native_version(worker.abi_version).map_err(CliError::failure)?,
+                    relative_path: worker.relative_path,
+                    sha256: worker.sha256,
+                })
+            })
+            .transpose()?,
     )))
 }
 

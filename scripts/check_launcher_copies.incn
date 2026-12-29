@@ -83,6 +83,11 @@ pub def launcher_copies() -> list[LauncherCopy]:
             copy="scripts/relink_start/relink_seed_selection.incn",
             original="scripts/relink_seed_selection.incn",
         ),
+        LauncherCopy(
+            copy="scripts/relink_start/relink_tree_standard.incn",
+            original="scripts/relink_tree_standard.incn",
+            same_imports=true,
+        ),
         LauncherCopy(copy="scripts/relink_start/release_git.incn", original="scripts/release_git.incn"),
         LauncherCopy(copy="scripts/relink_seed_search.incn", original="scripts/relink_start/relink_seed_search.incn"),
         LauncherCopy(copy="scripts/rust_release_pin.incn", original="workspaces/oven/src/rust_release_pin.incn"),

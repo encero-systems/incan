@@ -297,3 +297,10 @@ pub from native_handoff_records import (
     decode_macro_compiler_receipt, encode_carrier_produced, encode_carrier_selection, encode_carrier_index,
     encode_native_macro_reach, encode_native_checked_stage,
 )
+
+# The standard library declares the stored registration; the driver reads it through that declaration's own reader.
+pub from std.vocab._registration import (
+    PreparedVocabularyRegistration, PreparedVocabularyWorker, VocabularyRegistrationResult,
+    decode_prepared_registration,
+)
+pub from vocabulary_native import native_registration_metadata, native_version

@@ -4,14 +4,10 @@ from rust::std::process import Command
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from std.json import JsonValue, parse
 from std.vocab import VOCAB_METADATA_VERSION
-from files import json_text, read, read_json, write
-from json_fields import required_int, required_text
+from files import read, write
 from observation import file_digest, observe
-from graph_queries import nested
-from publication import publish
-from rust_target import decoded
+from publication import publish_binary
 from core_process import set_environment
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -20,12 +16,17 @@ from preparation_evidence import PreparationCause, PreparationRefusal, record_co
 from unit_freshness import Key, fingerprint, unit_key
 from bakery import bakery, bind_library_fact, claim, find, seal, staging, view
 from bakery_roots import register_root
+from bakery_records import Fact
 from unit_publication import record_payload, record_verified_payload
 from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
-from error_text import json_result
 from target_selection import cross_target
 from pub::incan_platform.path_components import place_below
+from std.vocab._registration import (
+    PREPARED_REGISTRATION_MEMBER, REGISTRATION_FORM, PreparedVocabularyRegistration, PreparedVocabularyWorker,
+    VocabularyRegistrationResult, decode_prepared_registration, decode_registration_result,
+    encode_prepared_registration,
+)
 
 
 model RegistrationUnit:
@@ -58,7 +59,7 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     directory = registration.directory
     key = registration.key
     output = directory.joinpath("register")
-    metadata = directory.joinpath("registration.json")
+    metadata = directory.joinpath(PREPARED_REGISTRATION_MEMBER)
     # 2. Descriptors are a bakery unit bound to native inputs, source imports and the produced descriptor's identity.
     store = bakery()?
     identity = registration.identity
@@ -85,8 +86,8 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     record_payload(output, key.digest, key.provenance, key.refusal)?
     # 3. Run only at the producer and carry the existing VocabMetadata payload into its library manifest.
     payload = run_registration(output)?
-    mut worker = JsonValue.null()
-    if not nested(payload, "desugarer").is_null():
+    mut worker: Option[PreparedVocabularyWorker] = None
+    if let Some(abi) = payload.desugarer_abi:
         worker_unit = worker_description(registration.program, registration.import_module, directory)?
         worker_key = unit_key(worker_unit, toolchain)?
         executable = directory.joinpath("desugar")
@@ -97,19 +98,15 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
             return Err(record_compiler_refusal(
                 unit.preparation, PreparationCause.VocabularyWorker, message, worker_result.rejection,
             ))
-        worker = worker_metadata(executable, worker_key, nested(nested(payload, "desugarer"), "abi_version"))?
-    prepared = JsonValue.object(
-        {
-            "crate_path": JsonValue.string(registration.entry.replace(".", "/") + ".incn"),
-            "package_name": JsonValue.string(unit.package),
-            "unit_identity": JsonValue.string(wire_digest(key)?),
-            "metadata": payload,
-            "worker": worker,
-        },
+        worker = Some(worker_metadata(executable, worker_key, abi)?)
+    prepared = PreparedVocabularyRegistration(
+        crate_path=registration.entry.replace(".", "/") + ".incn", package_name=unit.package,
+        unit_identity=wire_digest(key)?, metadata=payload, worker=worker,
     )
-    publish(metadata, json_text(prepared)?)?
+    has_worker = prepared.worker.is_some()
+    publish_binary(metadata, encode_prepared_registration(prepared)?)?
     if key.refusal == "":
-        bake_registration(store, identity, directory, unit)?
+        bake_registration(store, identity, directory, unit, has_worker)?
     unit.vocab = Some(metadata.0)
     return Ok(unit)
 
@@ -117,13 +114,10 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
 pub def unsupported_registration_schema(unit: UnitDescription) -> Result[Option[PreparationRefusal], str]:
     """Explain a prepared registration that the driver refuses while admitting the unit description."""
     if let Some(path) = unit.vocab:
-        registration = read_json(Path(path))?
-        metadata = json_result(registration.require("metadata"))?
-        if metadata.get("metadata_version") is not None:
-            version = required_int(metadata, "metadata_version")?
-            if version != VOCAB_METADATA_VERSION:
-                message = f"vocabulary schema version {version}; supported version {VOCAB_METADATA_VERSION}"
-                return Ok(Some(PreparationRefusal(cause=PreparationCause.VocabularySchema, message=message)))
+        version = read_prepared_registration(Path(path))?.metadata.metadata_version
+        if version != VOCAB_METADATA_VERSION:
+            message = f"vocabulary schema version {version}; supported version {VOCAB_METADATA_VERSION}"
+            return Ok(Some(PreparationRefusal(cause=PreparationCause.VocabularySchema, message=message)))
     return Ok(None)
 
 
@@ -136,9 +130,10 @@ pub def read_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Res
     store = bakery()?
     if registration.key.refusal == "":
         if let Some(fact) = find(store, registration.identity)?:
-            directory = bind_library_fact(store, fact)?
-            unit.vocab = Some(directory.joinpath("registration.json").0)
-            return Ok(unit)
+            if has_current_registration(fact):
+                directory = bind_library_fact(store, fact)?
+                unit.vocab = Some(directory.joinpath(PREPARED_REGISTRATION_MEMBER).0)
+                return Ok(unit)
     return Err(f"{unit.package}: build the Loaf for {unit.profile} to publish its current vocabulary registration")
 
 
@@ -157,7 +152,7 @@ def registration_unit(unit: UnitDescription, toolchain: Toolchain) -> Result[Reg
     program.vocabulary = true
     program.vocab = None
     key = unit_key(program, toolchain)?
-    identity = fingerprint(["incan.vocabulary-registration/1", key.digest])?
+    identity = fingerprint([REGISTRATION_FORM, key.digest])?
     return Ok(RegistrationUnit(
         program=program, key=key, identity=identity, directory=directory, entry=entry, import_module=import_module,
     ))
@@ -172,35 +167,47 @@ def vocabulary_import_module(unit: UnitDescription, entry: str) -> str:
     return "loaf." + entry
 
 
-def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:
+pub def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:
     """
     The descriptors a build for another target (RFC 163) takes from the build host's registration of the same Loaf:
     the registration program runs where it is built, and its descriptors do not depend on the target. A desugarer is
     a host tool the target's installation also needs, and is not yet built for another target.
     """
     mut unit = described.clone()
-    metadata = unit.build_directory().joinpath("vocabulary/registration.json")
+    metadata = unit.build_directory().joinpath("vocabulary").joinpath(PREPARED_REGISTRATION_MEMBER)
     if not metadata.is_file():
         return Err(f"{unit.package}: its vocabulary registers on the build host; build it for the host first")
-    if not nested(read_json(metadata)?, "worker").is_null():
+    if read_prepared_registration(metadata)?.worker.is_some():
         return Err(f"{unit.package}: a vocabulary desugarer is not yet built for {cross_target()}")
     unit.vocab = Some(metadata.0)
     return Ok(unit)
 
-def view_registration(store: Path, identity: str, directory: Path) -> Result[bool, str]:
+pub def view_registration(store: Path, identity: str, directory: Path) -> Result[bool, str]:
     """View baked descriptors, and their worker when there is one, into `directory`; false when not baked."""
     match find(store, identity)?:
         None => return Ok(false)
         Some(fact) =>
+            if not has_current_registration(fact):
+                return Ok(false)
             for file in fact.files:
                 view(store, fact, file.path, directory.joinpath(file.path))?
             return Ok(true)
 
 
-def bake_registration(store: Path, identity: str, directory: Path, unit: UnitDescription) -> Result[None, str]:
+def has_current_registration(fact: Fact) -> bool:
+    """An earlier publication has no current member to select, irrespective of its other retained artifacts."""
+    for file in fact.files:
+        if file.path == PREPARED_REGISTRATION_MEMBER:
+            return true
+    return false
+
+
+def bake_registration(
+    store: Path, identity: str, directory: Path, unit: UnitDescription, has_worker: bool,
+) -> Result[None, str]:
     """Bake the produced descriptors and worker, so every later ask in any project views them."""
     staged = staging(store, identity)?
-    for artifact in registration_artifacts(directory.joinpath("registration.json"), directory):
+    for artifact in registration_artifacts(directory.joinpath(PREPARED_REGISTRATION_MEMBER), directory, has_worker):
         artifact.copy(staged.joinpath(artifact.name()), true, true).map_err((error) => f"cannot {error.message()}")?
     fact = seal(store, identity, staged, "vocabulary", f"vocabulary\t{unit.package}", [], "vocabulary registration")?
     register_root(store, unit.project_root, f"vocabulary\t{unit.package}", [identity])?
@@ -210,41 +217,45 @@ def bake_registration(store: Path, identity: str, directory: Path, unit: UnitDes
 
 
 pub def stage_vocabulary(unit: UnitDescription, directory: Path) -> Result[None, str]:
-    """Install a prepared worker beside the library artifacts that publish its relative path."""
+    """
+    Install only the worker selected by a current prepared registration.
+
+    1. Select the worker's typed evidence before inspecting any leftover staged executable.
+    2. Copy and verify its payload, preserving its independent producer identity.
+    """
+    # 1. A previous worker in the build directory grants no authority to a registration without one.
     match unit.vocab:
         None => return Ok(None)
         Some(metadata) =>
-            source = Path(metadata).parent().joinpath("desugar")
-            if source.is_file():
-                directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-                output = directory.joinpath("vocab-worker")
-                source.copy(output, true, true).map_err((error) => f"cannot {error.message()}")?
-                worker = json_result(read_json(Path(metadata))?.require("worker"))?
-                before = observe(output)?.stamp
-                payload = file_digest(output)?
-                expected = required_text(worker, "sha256")?
-                if payload != expected:
-                    return Err("native vocabulary worker payload changed during admission")
-                identity = "sha256:" + required_text(worker, "unit_identity")?
-                record_verified_payload(output, identity, payload, before, [unit.project_root])?
+            match read_prepared_registration(Path(metadata))?.worker:
+                None => return Ok(None)
+                Some(worker) =>
+                    # 2. The copied bytes must still be the payload Oven verified for this worker.
+                    source = Path(metadata).parent().joinpath("desugar")
+                    directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+                    output = directory.joinpath("vocab-worker")
+                    source.copy(output, true, true).map_err((error) => f"cannot {error.message()}")?
+                    before = observe(output)?.stamp
+                    payload = file_digest(output)?
+                    if payload != worker.sha256:
+                        return Err(f"{source.0}: native vocabulary worker payload changed during admission")
+                    identity = "sha256:" + worker.unit_identity
+                    record_verified_payload(output, identity, payload, before, [unit.project_root])?
     return Ok(None)
 
 
 pub def published_workers(unit: UnitDescription, directory: Path) -> Result[list[Path], str]:
     """Name the independently baked workers carried by a library, preserving their own producer identities."""
     if let Some(path) = unit.vocab:
-        prepared = read_json(Path(path))?
-        worker = json_result(prepared.require("worker"))?
-        if not worker.is_null():
+        if read_prepared_registration(Path(path))?.worker.is_some():
             return Ok([directory.joinpath("vocab-worker")])
     return Ok([])
 
 
-def registration_artifacts(metadata: Path, directory: Path) -> list[Path]:
+def registration_artifacts(metadata: Path, directory: Path, has_worker: bool) -> list[Path]:
     """Bind descriptor reuse to the generated worker too, when one has been built."""
-    worker = directory.joinpath("desugar")
-    if worker.is_file():
-        return [metadata, worker]
+    if has_worker:
+        return [metadata, directory.joinpath("desugar")]
     return [metadata]
 
 
@@ -258,20 +269,16 @@ def worker_description(registration: UnitDescription, entry: str, directory: Pat
     return Ok(worker)
 
 
-def worker_metadata(executable: Path, key: Key, schema_version: JsonValue) -> Result[JsonValue, str]:
+def worker_metadata(executable: Path, key: Key, schema_version: int) -> Result[PreparedVocabularyWorker, str]:
     """Publish executable identity with the syntax schema declared by the producer's std.vocab."""
     identity = wire_digest(key)?
     before = observe(executable)?.stamp
     bytes = executable.read_bytes().map_err((error) => f"cannot {error.message()}")?
     payload = hexlify(sha256.digest(bytes))
     record_verified_payload(executable, key.digest, payload, before, key.provenance)?
-    return Ok(
-        JsonValue.object(
-            {"artifact_kind": JsonValue.string("NativeWorker"), "abi_version": schema_version, "relative_path": JsonValue.string(
-                "vocab-worker",
-            ), "sha256": JsonValue.string(payload), "unit_identity": JsonValue.string(identity)},
-        ),
-    )
+    return Ok(PreparedVocabularyWorker(
+        abi_version=schema_version, relative_path="vocab-worker", sha256=payload, unit_identity=identity,
+    ))
 
 
 def wire_digest(key: Key) -> Result[str, str]:
@@ -322,24 +329,32 @@ def valid_module_name(name: str) -> bool:
 
 
 def registration_main(entry: str) -> str:
-    """Generate only a native entry adapter; registration semantics remain in the authored Incan module."""
-    header = "\"\"\"Run the producer vocabulary registration.\"\"\"\n\n"
-    producer = f"from {entry} import library_vocab\n\n\n"
-    contract = "from std.vocab import VocabRegistration, registration_metadata\n\n\n"
-    body = ("def main() -> Result[None, str]:\n" + "    \"\"\"Write the existing versioned vocabulary metadata.\"\"\"\n" + "    registration: VocabRegistration = library_vocab()\n" + "    text = registration_metadata(registration).to_json().map_err((error) => error.message())?\n" + "    println(text)\n" + "    return Ok(None)\n")
-    return header + producer + contract + body
+    """Generate the private typed adapter, calling the authored registration exactly once."""
+    return (
+        "\"\"\"Run the producer vocabulary registration.\"\"\"\n\n"
+        + f"from {entry} import library_vocab\n"
+        + "from std.vocab import write_registration\n\n\n"
+        + "def main() -> Result[None, str]:\n"
+        + "    \"\"\"Write one typed result for the matched Oven.\"\"\"\n"
+        + "    return write_registration(library_vocab())\n"
+    )
 
 
-def run_registration(output: Path) -> Result[JsonValue, str]:
-    """Capture one producer registration without ambient environment access and require a valid JSON payload."""
+def run_registration(output: Path) -> Result[VocabularyRegistrationResult, str]:
+    """Capture one producer registration without ambient environment access and require its current typed result."""
     mut command = Command.new(output.0)
     # The child environment every Oven child gets, without the caller's own variables.
     set_environment(command, {})
     captured = command.output().map_err((error) => f"cannot run vocabulary registration: {error}")?
     if not captured.status.success():
         return Err(f"vocabulary registration failed: {captured.status}")
-    text = decoded(captured.stdout)
-    return parse(text).map_err((error) => f"invalid vocabulary registration: {error.message()}")
+    return decode_registration_result(captured.stdout).map_err((error) => f"invalid vocabulary registration: {error}")
+
+
+pub def read_prepared_registration(path: Path) -> Result[PreparedVocabularyRegistration, str]:
+    """Read a selected current record; damage is refused with the file's name, never answered as an absent record."""
+    data = path.read_bytes().map_err((error) => f"cannot read vocabulary {path.0}: {error.message()}")?
+    return decode_prepared_registration(data).map_err((error) => f"invalid vocabulary {path.0}: {error}")
 
 
 def write_changed(path: Path, content: str) -> Result[None, str]:

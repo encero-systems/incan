@@ -13,6 +13,9 @@ from std.json import JsonValue
 from pub::internal_models_bindings import LibraryDesugarer
 from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
 from files import make_directory, read, read_bytes, remove
+from publication import publish_binary
+from vocabulary_record_fixtures import prepared_registration
+from std.vocab._registration import PREPARED_REGISTRATION_MEMBER, encode_prepared_registration
 from retained_readings import recall
 from store_path_conversion import readmit_payload
 from bakery import fact_file, find, forget_verified, seal, staging
@@ -191,15 +194,13 @@ def verify_vocabulary_symbol_identity(scratch: Path) -> Result[None, str]:
     record_payload(manifest, "next manifest producer")?
     replaced = unit_key(unit, setup.toolchain)?
     assert replaced.digest != rebuilt.digest and replaced.codegen != rebuilt.codegen
-    registration = scratch.joinpath("registration.json")
+    registration = scratch.joinpath(PREPARED_REGISTRATION_MEMBER)
     unit.vocab = Some(registration.0)
-    registration_metadata = (
-        "{\"crate_path\": \"syntax.incn\", \"package_name\": \"app\", \"metadata\": {}, \"worker\": null," +
-        f"\"unit_identity\": \"{first_worker}\"}}"
-    )
-    write(registration, registration_metadata)?
+    publication = prepared_registration(first_worker)
+    publish_binary(registration, encode_prepared_registration(publication)?)?
     published = unit_key(unit, setup.toolchain)?
-    write(registration, registration_metadata.replace(first_worker, next_worker))?
+    replacement = prepared_registration(next_worker)
+    publish_binary(registration, encode_prepared_registration(replacement)?)?
     republished = unit_key(unit, setup.toolchain)?
     assert published.digest != republished.digest and published.codegen == republished.codegen
     return Ok(None)

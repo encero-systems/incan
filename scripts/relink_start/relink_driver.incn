@@ -11,7 +11,8 @@ from check_after import CHECK_AFTER_OPTION, check_after
 from home_bootstrap import HOME_BOOTSTRAP_OPTION, committed_generation, home_bootstrap
 from options import relink_location
 from projection import BOOTSTRAP_PACKAGE, bootstrap_build, prepare_bootstrap
-from seed_scripts import seed_script
+from relink_tree_standard import require_tree_standard
+from seed_scripts import installed, seed_script
 
 
 def main() -> None:
@@ -51,6 +52,7 @@ def start(arguments: list[str]) -> Result[i32, str]:
     before = committed_generation(location.home)?
     selection = select_bootstrap(location)?
     seed = selection.seed
+    require_tree_standard(location.repo, location.helper_home, installed(location.helper_home)?)?
 
     # 2. The projected workspace binds every platform edge to the installed sources.
     project = prepare_bootstrap(location, selection.platform, seed)?

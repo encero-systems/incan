@@ -181,9 +181,11 @@ pub def check_untrusted_vocabulary(incan: str, project: Path) -> Result[None, st
 
 
 def prepared_vocabulary(project: Path) -> bool:
-    """Detect registration metadata or either executable, even when preparation created a directory."""
+    """Detect a stored registration or either program; a record taken from the Bakery can arrive without a worker."""
     root = project.joinpath("deps/words/target/incan/vocabulary")
-    for artifact in ["register", "desugar", "registration.json"]:
+    # The record's file is named here, not through `std.vocab`'s reader: a release compiles this program against the
+    # seed's `std.vocab`. Use the reader's own name once the line's seed is built from a tree that declares the record.
+    for artifact in ["register", "desugar", "registration.crumb"]:
         path = root.joinpath(artifact)
         if path.is_file() or path.is_symlink():
             return true
