@@ -4,7 +4,10 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.fs import Path
+from std.json import JsonValue
 from std.hash import sha256
+from check_support import io_result, json_result, read
+from release_paths import placed_path
 
 
 pub def paired_driver_suffix(driver_digest: str, companion_digest: str) -> str:
@@ -22,3 +25,46 @@ pub def driver_unit_schema(driver: Path) -> Result[str, str]:
         return Ok(schema)
     detail = RustString.from_utf8_lossy(output.stderr).into_owned()
     return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
+
+
+pub def read_manifest(toolchain: Path) -> Result[JsonValue, str]:
+    """Parse a toolchain's `toolchain.json`."""
+    return json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))
+
+
+pub def manifest_text(manifest: JsonValue, key: str) -> Result[str, str]:
+    """A required string field of a manifest or manifest entry."""
+    return manifest
+        .require(key)
+        .and_then((value) => value.expect_str())
+        .map_err((error) => f"toolchain.json {key}: {error.message()}")
+
+
+pub def absolute(path: str, base: str) -> str:
+    """A manifest path made absolute against the toolchain directory that names it."""
+    return placed_path(Path(base), path).0
+
+
+pub def bind_seed_version(candidate: Path, version: str) -> Result[None, str]:
+    """Give the seed Oven's version and the candidate's version one candidate toolchain directory."""
+    if version == candidate.name():
+        return Ok(None)
+    if version in ["", ".", ".."] or Path(version).name() != version:
+        return Err(f"the seed toolchain manifest has an invalid version: {version}")
+    alias = candidate.parent().joinpath(version)
+    return io_result(alias.symlink_to(Path(candidate.name())))
+
+
+pub def manifest_list(manifest: JsonValue, key: str) -> Result[list[str], str]:
+    """An optional list of strings; an absent field is empty."""
+    mut values: list[str] = []
+    for entry in manifest_entries(manifest, key)?:
+        values.append(entry.expect_str().map_err((error) => f"toolchain.json {key}: {error.message()}")?)
+    return Ok(values)
+
+
+pub def manifest_entries(manifest: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """An optional list field; an absent field is empty."""
+    match manifest.get(key):
+        Some(value) => return value.expect_array().map_err((error) => f"toolchain.json {key}: {error.message()}")
+        None => return Ok([])

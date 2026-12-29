@@ -5,7 +5,7 @@ from std.json import JsonValue
 from rust::incan_loaf_names import artifact_stem
 from check_support import json_result, required_text
 from release_git import command_text
-from relink import absolute, manifest_text, read_manifest
+from relink_driver_identity import absolute, manifest_text, read_manifest
 
 
 pub def check_primitives_graphs(toolchain: Path) -> Result[None, str]:

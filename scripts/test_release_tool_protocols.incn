@@ -1,11 +1,14 @@
 """Verify that a release compares the driver protocols its seed's tools and its candidate name."""
 
-from release_tool_protocols import changed_protocols, protocol_names
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, write
+from release_git import command_text
+from release_tool_protocols import changed_protocols, protocol_names, tool_protocol_changes
 
 const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
 const CAPABILITIES: str = """const PLAN_ONLY: str = "incan.driver-capabilities/1"
 const WITH_LIBRARY_LOCAL: str = "incan.driver-capabilities/2"
-# A comment naming "incan.not a protocol/3" and a path "incan.a/b" is not an identifier.
+# A comment naming "incan.comment-only/3" and a path "incan.a/b" is not a declaration.
 """
 
 
@@ -28,9 +31,27 @@ def test_a_moved_checker_profile_is_a_changed_protocol() -> None:
     ]
 
 
-def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> None:
+def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not() -> Result[None, str]:
     """A capability the candidate adds changes the protocols; the same identifiers on both sides do not."""
     seed = protocol_names(CAPABILITIES)
     added = protocol_names(CAPABILITIES + "const WITH_PROVIDER_COUNT: str = \"incan.driver-capabilities/3\"\n")
     assert changed_protocols(seed, added) == ["incan.driver-capabilities/3"]
     assert changed_protocols(seed, protocol_names(CAPABILITIES)) == []
+    # Newly introduced codec modules have no source object in the released seed. No decoder or probe is executed.
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    _ = command_text("git", ["-C", root.0, "init", "-q", "--template="])?
+    path = root.joinpath("loaves/compiler/internal_models/src/private_records.incn")
+    make_directory(path.parent())?
+    write(path, CHECKER)?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "seed schema"])?
+    seed_commit = command_text("git", ["-C", root.0, "rev-parse", "HEAD"])?.strip()
+    assert tool_protocol_changes(root, seed_commit)? == []
+    added_path = path.parent().joinpath("new_private_records.incn")
+    write(added_path, 'const RECORD: str = "incan.new-private/2/Result"\n')?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    assert tool_protocol_changes(root, seed_commit)? == ["incan.new-private/2/Result"]
+    write(added_path, "# no private declarations\n")?
+    assert tool_protocol_changes(root, seed_commit)? == []
+    return Ok(None)

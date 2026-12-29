@@ -14,8 +14,8 @@ facet Loaves the changes since `COMMIT` reach (`rust_facets.incn`), once per bat
 also checks each standard Loaf of the checkout against the checkout's Rust facets first, which a whole relink otherwise
 meets only after it has built its driver and Oven.
 
-`--check-compiler` runs after the Oven route has built this tree's driver and Oven. It puts that driver in the private
-home's toolchain, publishes the support closure with them, and checks every standard Loaf, the Platform, and each kernel
+`--check-compiler` keeps the Oven route's qualified provider home and completed support closure. It checks every
+standard Loaf, the Platform, and each kernel
 and compiler Loaf with Incan sources with this tree's compiler, as the relink's candidate compiles them. The standard
 Loaves go in the candidate's build order, each published once checked, so the next ones read it. Every Loaf is checked
 and the refusal lists each refused one with its log. It also checks the Oven project with that compiler. Last it builds
@@ -23,6 +23,7 @@ one program that names declarations of other Loaves, so a stored executable name
 writes.
 """
 
+from host_programs import program_name
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.resident_processes import remove_resident_scratch
@@ -44,16 +45,11 @@ from native_build import (
     standard_profile_name,
     step,
 )
-from relink_driver_identity import driver_unit_schema
+from relink_home import after_cleanup, remove_pair_home
+from relink_driver_identity import bind_seed_version, manifest_text, read_manifest
 from relink import (
     DriverBuild,
-    DriverRustRecords,
     Relink,
-    absolute,
-    bind_seed_version,
-    install_driver,
-    manifest_text,
-    read_manifest,
     seed_candidate_toolchain,
     standard_context,
     withdraw_seed_providers,
@@ -85,8 +81,6 @@ pub model SupportCheck:
 
     pub loaves: list[str]
     pub standard_checks: bool = false
-    # This tree's driver and Oven, when the check is `--check-compiler`'s.
-    pub compiler: Option[DriverBuild] = None
 
 
 pub def run_support_check(
@@ -106,9 +100,21 @@ pub def run_support_check(
         helper: The support reader matched to the selected compiler; compiler checks use this tree's reader.
         loaves: Checkout-relative Loaf directories whose Rust tests run; none compiles the closure only.
         standard_checks: Whether each standard Loaf of the checkout is checked against the published closure first.
-        compiler: This tree's driver and Oven, which then build and check everything in the private home.
+        compiler: This tree's qualified pair, whose already-prepared home the compiler checks consume.
     """
     # 1. The private home starts from the installation, as a relink's changed-provider home does.
+    if let Some(built) = compiler:
+        if let Some(home) = built.tools.provider_home:
+            mut selected = standard_context(relink)?
+            selected.home = home
+            selected.private_home = true
+            selected.seed_driver_home = ""
+            selected.builder = home.joinpath(program_name("bootstrap-tools/incan")).0
+            selected.stdlib = relink.repo.joinpath("loaves/stdlib").0
+            outcome = check_compiler_loaves(selected, helper).and_then(refused)
+            removed = remove_pair_home(built.tools, Path(selected.builder))
+            return after_cleanup(outcome, removed)
+        return Err("the compiler check requires the matched pair's qualified provider home")
     toolchain = installed_toolchain(relink.toolchain_home)?
     version = manifest_text(read_manifest(toolchain)?, "name")?
     lane = relink.bootstrap.parent()
@@ -119,16 +125,12 @@ pub def run_support_check(
     context.seed_driver_home = relink.toolchain_home.0
     context.private_home = true
     # 2. The checks themselves; their outcome waits for the private home's removal.
-    check = SupportCheck(loaves=loaves, standard_checks=standard_checks, compiler=compiler)
-    mut builder = Path(relink.builder)
-    if let Some(built) = compiler:
-        if let Some(oven) = built.tools.conductor:
-            builder = oven
+    check = SupportCheck(loaves=loaves, standard_checks=standard_checks)
+    builder = Path(relink.builder)
     outcome = check_support(context, toolchain, version, relink.seed_source, helper, check)
     # 3. Engines started for the private home end with it.
     removed = remove_resident_scratch(builder, private)
-    outcome?
-    return removed
+    return after_cleanup(outcome, removed)
 
 
 def check_support(
@@ -142,10 +144,6 @@ def check_support(
     candidate = context.toolchain_directory()
     seed_candidate_toolchain(toolchain, candidate)?
     bind_seed_version(candidate, version)?
-    if let Some(built) = check.compiler:
-        context.builder = install_tree_compiler(candidate, built)?.0
-        # The private home selects this tree's driver, not the installation's, as a relink's candidate home does.
-        context.seed_driver_home = ""
     supply, _registry_index, _registry_scratch = declare_tree_registry(context, toolchain, seed)?
     mut failed: list[str] = []
     if check.standard_checks:
@@ -155,8 +153,6 @@ def check_support(
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
     println(f"support crates compiled: {context.toolchain_directory().0}")
-    if check.compiler is not None:
-        failed += check_compiler_loaves(context, helper)?
     if len(check.loaves) == 0 and not check.standard_checks:
         return refused(failed)
     # The standard modules a check or a test imports are the seed's, published over the checkout's Rust facets.
@@ -190,21 +186,6 @@ def refused(failed: list[str]) -> Result[None, str]:
     if len(failed) > 0:
         return Err("support check failures:\n" + "\n".join(failed))
     return Ok(None)
-
-
-def install_tree_compiler(toolchain: Path, built: DriverBuild) -> Result[Path, str]:
-    """
-    Select this tree's driver in the private home's `toolchain`, as the relink's candidate selects it, and return this
-    tree's Oven, which builds and checks with it there.
-    """
-    oven = match built.tools.conductor:
-        Some(path) => path
-        None => return Err(f"{CHECK_COMPILER_OPTION}: the Oven route built no Oven of this tree")
-    sysroot = absolute(manifest_text(read_manifest(toolchain)?, "sysroot")?, toolchain.0)
-    schema = driver_unit_schema(built.executable)?
-    _ = install_driver(toolchain, built.executable, built.companion, sysroot, DriverRustRecords(), schema)?
-    println(f"{CHECK_COMPILER_OPTION}: this tree's driver selected in {toolchain.0}")
-    return Ok(oven)
 
 
 def uncovered_registry_supply(toolchain: Path, supply: PreparedRegistrySupply) -> Result[list[str], str]:

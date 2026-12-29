@@ -21,20 +21,15 @@ pub model FixtureRustRecords with RustRecordExtractor:
 
     def extract(self, _driver: Path, sysroot: str, directory: Path) -> Result[None, str]:
         """Write synthetic records for the fixture's canonical sysroot so tests exercise the real publisher."""
-        return fixture_standard_abi(sysroot, directory)
-
-
-def fixture_standard_abi(sysroot: str, output: Path) -> Result[None, str]:
-    """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
-    selected = Path(sysroot)
-    assert io_result(selected.resolve())?.0 == sysroot
-    data = io_result(selected.joinpath("fixture.abi").read_bytes())?
-    for name in ["alloc", "core", "std"]:
-        directory = output.joinpath(name)
-        make_directory(directory)?
-        for extension in ["incnlib", "incnfacts", "incnrecords"]:
-            io_result(directory.joinpath(f"{name}.{extension}").write_bytes(data))?
-    return Ok(None)
+        selected = Path(sysroot)
+        assert io_result(selected.resolve())?.0 == sysroot
+        data = io_result(selected.joinpath("fixture.abi").read_bytes())?
+        for name in ["alloc", "core", "std"]:
+            output = directory.joinpath(name)
+            make_directory(output)?
+            for extension in ["incnlib", "incnfacts", "incnrecords"]:
+                io_result(output.joinpath(f"{name}.{extension}").write_bytes(data))?
+        return Ok(None)
 
 
 pub def fixture_record_path(data: bytes) -> str:

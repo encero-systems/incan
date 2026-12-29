@@ -12,11 +12,11 @@ the release builds its tools of the candidate's generation before installing the
 from std.fs import Path
 from check_support import git, read
 
-# The sources that name the protocols between a conductor or support reader and the driver it admits.
+# Schema authorities, rather than a second list of family versions. Source-tree absence in a released seed is
+# ordinary absence: list its tree first and never run an earlier decoder to inspect a future model.
 pub const PROTOCOL_SOURCES: FrozenList[str] = [
-    "loaves/compiler/internal_models_native/src/checker_records.rs",
-    "loaves/compiler/internal_models/src/checked_body_counts.incn",
-    "loaves/compiler/internal_models_native/src/unit_document.rs",
+    "loaves/compiler/internal_models/src",
+    "loaves/compiler/internal_models_native/src",
     "workspaces/oven/src/installation_capability.incn",
 ]
 const PREFIX: str = "\"incan."
@@ -25,11 +25,14 @@ const PREFIX: str = "\"incan."
 pub def protocol_names(text: str) -> list[str]:
     """Every quoted versioned identifier `incan.NAME/N` in one source, sorted and once each."""
     mut found: set[str] = set()
-    for part in text.split(PREFIX)[1:]:
-        quoted = part.split("\"")[0]
-        pieces = quoted.split("/")
-        if len(pieces) == 2 and digits(pieces[1]) and " " not in pieces[0]:
-            found.add("incan." + quoted)
+    for line in text.split("\n"):
+        if line.strip().startswith("#") or line.strip().startswith("//"):
+            continue
+        for part in line.split(PREFIX)[1:]:
+            quoted = part.split("\"")[0]
+            pieces = quoted.split("/")
+            if len(pieces) >= 2 and digits(pieces[1]) and " " not in pieces[0]:
+                found.add("incan." + quoted)
     return sorted([name for name in found])
 
 
@@ -52,9 +55,24 @@ pub def changed_protocols(seed: list[str], qualified: list[str]) -> list[str]:
 
 pub def tool_protocol_changes(source: Path, seed: str) -> Result[list[str], str]:
     """The protocol identifiers the qualified checkout at `source` and the seed's commit name differently."""
-    mut seed_names: list[str] = []
-    mut qualified_names: list[str] = []
-    for path in PROTOCOL_SOURCES:
-        seed_names += protocol_names(git(source, ["show", f"{seed}:{path}"])?)
-        qualified_names += protocol_names(read(source.joinpath(path))?)
-    return Ok(changed_protocols(seed_names, qualified_names))
+    seed_paths = git(source, ["ls-tree", "-r", "--name-only", seed, "--"] + [path for path in PROTOCOL_SOURCES])?
+    current_paths = git(source, ["ls-files", "--"] + [path for path in PROTOCOL_SOURCES])?
+    mut seed_names: set[str] = set()
+    mut qualified_names: set[str] = set()
+    for path in seed_paths.strip().split("\n"):
+        if schema_source(path):
+            for name in protocol_names(git(source, ["show", f"{seed}:{path}"])?):
+                seed_names.add(name)
+    for path in current_paths.strip().split("\n"):
+        if schema_source(path):
+            for name in protocol_names(read(source.joinpath(path))?):
+                qualified_names.add(name)
+    return Ok(changed_protocols(sorted([name for name in seed_names]), sorted([name for name in qualified_names])))
+
+
+def schema_source(path: str) -> bool:
+    """Production codec sources; fixtures and tests cannot select a release's conducting pair."""
+    name = path.split("/")[-1]
+    source = path.endswith(".rs") or path.endswith(".incn")
+    fixture = name.startswith("test_") or "_tests." in name or name == "tests.rs" or "/tests/" in path
+    return source and not fixture
