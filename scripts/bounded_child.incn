@@ -1,0 +1,100 @@
+"""Observe script children under one monotonic deadline and capture bounded commands without blocked pipes."""
+
+from rust::std::cell import RefCell
+from rust::std::fs import File
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Child, Command, ExitStatus, Stdio
+from rust::std::rc import Rc
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.tempfile import TemporaryDirectory
+from check_support import io_result
+from release_processes import ReleaseTermination, observe_release_processes, stop_child_process_tree
+
+
+pub enum ChildPoll:
+    """One observation; expiry is independent of the child's eventual signal or exit status."""
+
+    Running
+    Exited(ExitStatus)
+    Expired
+
+
+pub model BoundedOutput:
+    """Captured streams and the caller's status; expired runs report 124, launch or settlement failures are errors."""
+
+    pub code: int
+    pub expired: bool
+    pub stdout: bytes
+    pub stderr: bytes
+
+
+pub def deadline_elapsed(started: Instant, seconds: int) -> bool:
+    """Whether a positive bound has elapsed; zero preserves an explicitly unbounded caller."""
+    return seconds > 0 and started.elapsed().as_secs() >= seconds
+
+
+pub def poll_child(child: Rc[RefCell[Child]], started: Instant, seconds: int) -> Result[ChildPoll, str]:
+    """Reap an exited child before testing its deadline; the caller must settle its group on expiry or error."""
+    match child.borrow_mut().try_wait():
+        Err(error) => return Err(str(error))
+        Ok(Some(status)) => return Ok(ChildPoll.Exited(status))
+        Ok(None) =>
+            if deadline_elapsed(started, seconds):
+                return Ok(ChildPoll.Expired)
+            return Ok(ChildPoll.Running)
+
+
+pub def capture(mut command: Command, seconds: int) -> Result[BoundedOutput, str]:
+    """
+    Capture a command in its own group and settle it before returning output or a launch/observation error.
+
+    1. Redirect streams to owned temporary files so neither stream can block deadline observation.
+    2. Wait under the shared deadline, settling the group even when the root leaves descendants on ordinary exit.
+    3. Read each stream once after writers have stopped; dropping the directory removes both files.
+    """
+    # 1. File-backed output avoids pipe-reader threads and pipe capacity deadlocks.
+    temporary = io_result(TemporaryDirectory.try_new())?
+    stdout = temporary.path().joinpath("stdout")
+    stderr = temporary.path().joinpath("stderr")
+    out = File.create(stdout.0).map_err((error) => str(error))?
+    err = File.create(stderr.0).map_err((error) => str(error))?
+    command.stdin(Stdio.null()).stdout(out).stderr(err).process_group(0)
+    started = Instant.now()
+    native = command.spawn().map_err((error) => f"cannot start bounded command: {error}")?
+    child = Rc.new(RefCell.new(native))
+    # 2. Custody uses the existing TERM, grace, KILL and reap route shared with release and Oven.
+    code, expired = finish_capture(child, started, seconds)?
+    # 3. The temporary directory owns the bytes on disk until both reads finish.
+    return Ok(BoundedOutput(
+        code=code, expired=expired, stdout=io_result(stdout.read_bytes())?, stderr=io_result(stderr.read_bytes())?,
+    ))
+
+
+def finish_capture(child: Rc[RefCell[Child]], started: Instant, seconds: int) -> Result[tuple[int, bool], str]:
+    """Wait for one terminal observation and settle its group, preserving failures only after cleanup is attempted."""
+    loop:
+        observed = poll_child(child, started, seconds)
+        match observed:
+            Ok(ChildPoll.Running) => sleep(Duration.from_millis(20))
+            _ =>
+                reaped = match observed:
+                    Ok(ChildPoll.Exited(_)) => true
+                    _ => false
+                root = int(child.borrow().id())
+                custody = match reaped:
+                    true => observe_release_processes(root, true)
+                    false => ReleaseTermination(root=root, members=[], census_error=None)
+                stopped = stop_child_process_tree(child, custody, "bounded command", Ok([]), reaped)
+                match observed:
+                    Err(message) =>
+                        if let Err(cleanup) = stopped:
+                            return Err(f"cannot poll bounded command: {message}; {cleanup}")
+                        return Err(f"cannot poll bounded command: {message}")
+                    Ok(ChildPoll.Exited(status)) =>
+                        stopped?
+                        return Ok((int(status.code().unwrap_or(-1)), false))
+                    Ok(ChildPoll.Expired) =>
+                        stopped?
+                        return Ok((124, true))
+                    Ok(ChildPoll.Running) => return Err("running child reached terminal settlement")

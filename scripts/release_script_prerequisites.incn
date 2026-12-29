@@ -7,7 +7,7 @@ from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.probes import process_table
 from pub::incan_platform.rust_std_dispatch import darwin_std_member
-from host_tools import executable_on_path, require_timeout_contract
+from host_tools import executable_on_path
 from release_git import command_text
 from release_helpers import manifest_string, read_json
 from release_processes import process_identities
@@ -38,7 +38,6 @@ pub model PrerequisiteCheck:
         match name:
             "installed-incan" => return executable_on_path(self.oven.0, self.search)
             "process-identities" => return require_process_identities()
-            "timeout-contract" => return require_timeout_contract(executable_on_path("timeout", self.search)?)
             "installed-clippy" =>
                 installed = self.installed_generation()?
                 manifest = read_json(installed.joinpath("toolchain.json"))?
