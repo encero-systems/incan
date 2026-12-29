@@ -726,7 +726,8 @@ def provides_captured_source(unit: UnitDescription, project_path: str, relative:
     """Use the selected provider's exact input paths when capture assigns ownership."""
     if let Some(paths) = unit.shared_provider_paths:
         return project_path in paths
-    return provides_source(relative)
+    # The canonical source ends in its source-root-relative name, leaving the physical root as its prefix.
+    return provides_source(relative, Path(project_path[:len(project_path) - len(relative)]))
 
 
 def captured_relative_path(path: str, root: str) -> Result[Option[str], str]:

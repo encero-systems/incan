@@ -51,7 +51,7 @@ from lock_format import read_lock_text
 from manifest_models import LocalDependency
 from pub::incan_platform.error_text import io_result
 from observation import (
-    INCAN_SOURCE_MEMBERSHIP, FileMetadata, ObservationClock, ReachRead, SourceReading,
+    INCAN_SOURCE_MEMBERSHIP, FileMetadata, ObservationClock, ReachRead, SourceReading, skipped_directory,
     children, file_metadata, matches_source_membership, source_reading,
 )
 from project_library import selects_shared_executable
@@ -786,7 +786,7 @@ model Capture:
         """
         Capture a source facet's membership under its root, listing each admitted directory only when it changed.
 
-        Hidden directories, `target` and `node_modules` are not entered, as the compiler collects a package.
+        Hidden and vendored directories and manifest-adjacent `target` outputs are not entered.
         """
         mut pending = [source.root]
         mut index = 0
@@ -813,7 +813,7 @@ model Capture:
         if directory in self.member_directories:
             return self.member_directories[directory]
         self.counters.in_reach.stats += 1
-        entered = not Path(directory).joinpath("loaf.toml").is_file()
+        entered = not skipped_directory(directory) and not Path(directory).joinpath("loaf.toml").is_file()
         self.member_directories[directory] = entered
         return entered
 

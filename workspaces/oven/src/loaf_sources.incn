@@ -20,7 +20,6 @@ from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames
 from workspace_inheritance import WorkspaceMembers
 from pub::incan_platform.path_components import path_below, place_below, same_place
-from pub::incan_platform.path_places import folded_path
 
 
 pub enum SourceArchiveKind(str):
@@ -174,11 +173,16 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
 
     1. Its manifest, and its license and README when present.
     2. Each Incan unit's files: the library, every script and the vocabulary entry.
-    3. Its Rust source tree.
+    3. Its Rust source tree. Escaping directory declarations are refused before either view lists them.
     4. Its C facet's and C interop's declared files, with every header under their include directories.
     """
     root = selection.root
     intent = selection.intent
+    # Reject an escaping declaration before a source walk can inspect another owner's directory.
+    require_source_directory(root, Path(selection.source_root))?
+    rust_trees = rust_source_trees_from_names(root, selection.rust_root, selection.rust_binaries, names)
+    for tree in rust_trees:
+        require_source_directory(root, tree)?
     # 1. The manifest is always there; license and README travel when the Loaf has them.
     mut files = [root.joinpath("loaf.toml").0]
     for document in selection.documents + root_documents(root, names)?:
@@ -208,7 +212,7 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
     else:
         files.extend(checked_macro_inputs(root, intent.rust_macro_inputs)?)
     files.extend(selection.rust_binaries)
-    for tree in rust_source_trees_from_names(root, selection.rust_root, selection.rust_binaries, names):
+    for tree in rust_trees:
         files.extend(names.sources(tree.0, true, ".rs")?)
     # 4. C sources as the Clove expands them, for every target and configuration.
     files.extend(c_sources(selection, names)?)
@@ -257,12 +261,7 @@ pub def loaf_archive_entries(
     """
     mut entries: list[TarEntry] = []
     for file in files:
-        relative = match place_below(file, root.0):
-            Some(place) => place
-            None =>
-                return Err(
-                    f"{file}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files",
-                )
+        relative = source_archive_name(root, file)?
         info = symlink_metadata(file).map_err((error) => f"{root.0}: {relative}: {error}")?
         if info.file_type().is_symlink():
             return Err(f"{root.0}: {relative} is a link; a Loaf's source archive holds regular files only")
@@ -278,6 +277,24 @@ pub def loaf_archive_entries(
     if let Some(selected) = lock:
         entries.append(selected.entry)
     return checked_paths(entries).map_err((reason) => f"{root.0}: {reason}")
+
+
+def require_source_directory(root: Path, directory: Path) -> Result[None, str]:
+    """Apply the archive's lexical owner boundary before enumerating an Incan or Rust source directory."""
+    if not same_place(directory.0, root.0):
+        _ = source_archive_name(root, directory.0)?
+    return Ok(None)
+
+
+def source_archive_name(root: Path, path: str) -> Result[str, str]:
+    """Name a lexical descendant or refuse an escaping declaration; physical file checks follow at admission."""
+    match place_below(path, root.0):
+        Some(relative) => return Ok(relative)
+        None =>
+            return Err(
+                f"{path}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files; "
+                + "move the source inside this Loaf before selecting it or listing it in [rust.source] inputs",
+            )
 
 
 def root_documents(root: Path, names: SourceFileNames) -> Result[list[str], str]:

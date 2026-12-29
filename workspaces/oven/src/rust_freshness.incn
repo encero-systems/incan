@@ -500,7 +500,7 @@ def authored_files(root: Path, mut visited: set[str]) -> Result[list[str], str]:
     mut paths: list[str] = []
     for entry in root.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = entry.name()
-        if skipped_directory(name) or (name == LOCK_NAME and entry.is_file()):
+        if skipped_directory(entry.0) or (name == LOCK_NAME and entry.is_file()):
             continue
         paths.extend(authored_files(entry, visited)?)
     return Ok(paths)

@@ -52,7 +52,7 @@ const EPOCH: bytes = b"bldepo\x00"
 const EPOCH_PAGE: bytes = b"bldepg\x00"
 const HEAD: bytes = b"bldhd3\x00"
 const META_ID: str = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
-const CURRENT_EPOCH_VERSION: int = 9
+const CURRENT_EPOCH_VERSION: int = 10
 const METADATA_VOLUME_PART: int = 6
 const METADATA_INODE_HIGH_PART: int = 7
 # Each capture frame keeps the graph record family's existing encoded-byte boundary.

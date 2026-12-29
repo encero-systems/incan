@@ -280,6 +280,11 @@ pub def test_a_nested_project_keeps_its_modules_out_of_the_enclosing_shared_libr
     tests, provided = source_modules(root.joinpath("src"))?
     for path in tests + provided:
         assert not path.startswith(tool.0 + "/"), path
+    target = root.joinpath("src/target")
+    make_directory(target)?
+    write(target.joinpath("module.incn"), "pub def value() -> int:\n    return 3\n")?
+    _, modules = source_modules(root.joinpath("src"))?
+    assert target.joinpath("module.incn").0 in modules
     # The source root itself is a project root and is still read.
     own_tests, own = source_modules(tool)?
     assert own_tests == [tool.joinpath("src/test_tool.incn").0]

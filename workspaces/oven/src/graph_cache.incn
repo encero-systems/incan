@@ -394,7 +394,7 @@ def observed_tree(root: Path, physical: Path, store: Path, mut ledger: Ledger) -
     mut by_name: Dict[str, Path] = {}
     for entry in root.iterdir().map_err((error) => f"{root.0}: {error.message()}")?:
         name = entry.name()
-        if skipped_directory(name):
+        if skipped_directory(entry.0):
             continue
         by_name[name] = entry
     mut inputs: list[str] = []

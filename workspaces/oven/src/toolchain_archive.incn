@@ -1,5 +1,6 @@
 """Pack the installed toolchain's named closure, rewriting paths at the archive boundary."""
 
+from observation import skipped_directory
 from pub::incan_platform.names import folder_name
 from pub::incan_platform.store import sync_durable
 from pub::internal_models.library_fact_archive import FactSetReceipt
@@ -993,7 +994,7 @@ def stage_source_tree(source: Path, destination: Path, manifest: Option[bytes] =
         source.iterdir().map_err((error) => f"standard source directory: cannot {error.message()}")?
     ):
         name = entry.name()
-        if name.startswith(".") or name == "target":
+        if skipped_directory(entry.0):
             continue
         if entry.is_dir():
             stage_source_tree(entry, destination.joinpath(name))?

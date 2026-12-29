@@ -11,8 +11,14 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import make_directory, read_bytes, write
 from source_graph_records import encode_imports
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from std.primitives.crumb.values import Value
+from std.hash import sha256
+from std.encoding.hex import hexlify
 from observation import (
-    FileMetadata, FilesystemTime, Observation, ObservationClock, PassReads, file_metadata, load_ledger,
+    INCAN_SOURCE_MEMBERSHIP, FileMetadata, FilesystemTime, Observation, ObservationClock, PassReads,
+    file_metadata, load_ledger,
     observed_metadata, source_reading,
 )
 from scratch import scratch_directory, wait_past_tick, wait_past_ticks
@@ -149,7 +155,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
 
 
 def verify_upgraded_source_membership(root: Path) -> Result[None, str]:
-    """Refresh a single-suffix inventory while retaining its proven file digests."""
+    """A different current selector discards both inventories and recaptures the requested source family."""
     members = root.joinpath("src")
     make_directory(members)?
     short = members.joinpath("a.incn")
@@ -165,7 +171,7 @@ def verify_upgraded_source_membership(root: Path) -> Result[None, str]:
     mut upgraded = load_ledger(receipt)
     assert upgraded.sources(members, true)? == [short.0, long.0]
     assert upgraded.digest(short)? == digest
-    assert upgraded.listed == 1 and upgraded.hashed == 0
+    assert upgraded.listed == 1 and upgraded.hashed == 1
     upgraded.save()?
     mut warm = load_ledger(receipt)
     assert warm.sources(members, true)? == [short.0, long.0]
@@ -292,3 +298,72 @@ def verify_unproved_receipt(source: Path, ledger: Path) -> Result[None, str]:
     next.save()?
     assert file_metadata(ledger)? == receipt
     return Ok(None)
+
+
+pub def test_older_ledger_is_absent_and_target_modules_are_recaptured() -> Result[None, str]:
+    """
+    1. Write an obsolete ledger whose directory inventory omitted a target module.
+    2. Require fresh listings and hashes for every Incan and Rust source, then unchanged warm reuse.
+    3. Recheck a gained or lost manifest boundary without deleting the current ledger.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    for selection, suffix in [(INCAN_SOURCE_MEMBERSHIP, ".incn"), (".rs", ".rs")]:
+        members = root.joinpath(selection).joinpath("src")
+        make_directory(members.joinpath("target"))?
+        main = members.joinpath("main" + suffix)
+        added = members.joinpath("target/module" + suffix)
+        write(main, "original")?
+        write(added, "added")?
+        wait_past_ticks([main, added, added.parent(), members])?
+        receipt = members.parent().joinpath("observations.crumb")
+        # 1. The preceding schema carries both a directory inventory and a file digest.
+        retired = retired_target_ledger(members, main, selection)?
+        io_result(receipt.write_bytes(retired))?
+        # 2. Missing evidence starts empty and the next request captures both sources.
+        mut upgraded = load_ledger(receipt, selection)
+        upgraded.save()?
+        assert read_bytes(receipt)? == retired, "an absent ledger must not publish a partial upgrade"
+        assert upgraded.sources(members, true)? == [main.0, added.0]
+        assert upgraded.digest(main)? == hexlify(sha256.digest(b"original"))
+        assert upgraded.digest(added)? == hexlify(sha256.digest(b"added"))
+        assert upgraded.hashed == 2 and upgraded.listed == 2
+        upgraded.save()?
+        mut warm = load_ledger(receipt, selection)
+        assert warm.sources(members, true)? == [main.0, added.0]
+        assert warm.digest(main)? == upgraded.digest(main)?
+        assert warm.digest(added)? == upgraded.digest(added)?
+        assert warm.hashed == 0 and warm.listed == 0
+        # 3. A parent manifest changes output status without deleting any retained state.
+        write(members.joinpath("Cargo.toml"), "")?
+        mut output = load_ledger(receipt, selection)
+        assert output.sources(members, true)? == [main.0]
+        output.save()?
+        io_result(members.joinpath("Cargo.toml").unlink())?
+        mut restored = load_ledger(receipt, selection)
+        assert restored.sources(members, true)? == [main.0, added.0]
+    return Ok(None)
+
+
+def retired_target_ledger(directory: Path, source: Path, selection: str) -> Result[bytes, str]:
+    """Write an obsolete ledger whose settled inventories must both be discarded, including its file proof."""
+    description = model_description(b"obsled\x00", "incan.oven.observations/4", [
+        ModelField(
+            identity=b"dirs__", name="directories", storage="list<tuple<string,string,list<string>,list<string>>>",
+        ),
+        ModelField(identity=b"extend", name="extension", storage="string"),
+        ModelField(identity=b"files_", name="files", storage="list<tuple<string,string,binary,binary>>"),
+    ])
+    listing = Value.Tuple([
+        Value.Text(directory.0), Value.Text(observed_metadata(directory)?.stamp()),
+        Value.List([Value.Text(source.name())]), Value.List([]),
+    ])
+    file = Value.Tuple([
+        Value.Text(source.0), Value.Text(observed_metadata(source)?.stamp()),
+        Value.Binary(sha256.digest(b"original")), Value.Binary(b""),
+    ])
+    return encode_graph_row(b"obsled\x00", description, [
+        required_value(b"dirs__", Value.List([listing])),
+        required_value(b"extend", Value.Text(selection)),
+        required_value(b"files_", Value.List([file])),
+    ])

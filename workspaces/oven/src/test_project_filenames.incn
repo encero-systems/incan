@@ -5,6 +5,7 @@ from std.fs import Path
 from engine_overlay import overlay_entry
 from files import write
 from home_paths import home
+from project_files import refuse_misnamed_entries
 from rust_target import decoded
 from scratch import scratch_directory
 from pub::incan_platform.error_text import io_result
@@ -51,7 +52,23 @@ pub def test_project_commands_require_the_manifest_spelling() -> Result[None, st
 
 
 pub def test_editor_discovery_requires_the_manifest_spelling() -> Result[None, str]:
-    """The editor rejects a wrong-case manifest before choosing an entry for its document."""
+    """
+    1. Reject a case variant beside its canonical manifest or lock, independent of listing order and host case rules.
+    2. Require the editor to reject a wrong-case manifest before choosing an entry for its document.
+    """
+    # 1. Supply the inventory directly: a case-insensitive filesystem cannot materialize these pairs.
+    for canonical, variant in [("loaf.toml", "Loaf.toml"), ("oven.lock", "Oven.lock")]:
+        for names in [[canonical, variant], [variant, canonical]]:
+            entries = [Path("project").joinpath(name) for name in names]
+            match refuse_misnamed_entries(entries, canonical):
+                Err(error) =>
+                    variant_path = Path("project").joinpath(variant)
+                    mut expected = f"{variant_path.0}: found `{variant}`; expected `{canonical}`. "
+                    expected += f"Remove `{variant}` and keep `{canonical}`."
+                    assert error == expected, error
+                Ok(_) => assert false, f"admitted both {canonical} and {variant}"
+        assert refuse_misnamed_entries([Path(canonical)], canonical).is_ok()
+    # 2. Editor discovery uses the same admission before it selects a program entry.
     scratch = scratch_directory()?
     wrong = scratch.path().joinpath("wrong")
     right = scratch.path().joinpath("right")
@@ -128,13 +145,16 @@ pub def test_project_commands_check_nearer_manifest_spelling() -> Result[None, s
     match overlay_entry(nearer.joinpath("src/main.incn")):
         Err(error) => assert "found `Loaf.toml`; expected `loaf.toml`." in error, error
         Ok(path) => assert false, f"editor selected {path.0} with a nearer wrongly named manifest"
-    # A filesystem that can store both spellings must select the exact entry.
+    # A filesystem that can store both spellings must refuse the pair through discovery and the command.
     exact = nearer.joinpath("loaf.toml")
     if not exact.exists():
         write(exact, MANIFEST)?
-        assert overlay_entry(nearer.joinpath("src/main.incn"))? == nearer.joinpath("src/main.incn")
+        match overlay_entry(nearer.joinpath("src/main.incn")):
+            Err(error) => assert "Remove `Loaf.toml` and keep `loaf.toml`." in error, error
+            Ok(path) => assert false, f"editor selected {path.0} beside a wrongly named manifest"
         code, error = invoke(nearer, "oven", ["lock"])?
-        assert code == 0, error
+        assert code == 1, error
+        assert "Remove `Loaf.toml` and keep `loaf.toml`." in error, error
     return Ok(None)
 
 

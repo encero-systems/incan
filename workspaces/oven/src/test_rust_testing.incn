@@ -48,6 +48,7 @@ from unit_freshness import description_digest
 from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
+from rust::std::fs import File
 from pub::incan_platform.error_text import io_result
 from source_graph_records import encode_imports
 
@@ -364,6 +365,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     unknown = scheduling_facet(root.joinpath("unknown").0)
     make_directory(Path(unknown.project))?
     write(Path(unknown.project).joinpath("main.rs"), "fn main() {}\n")?
+    verify_target_source_reservation(root.joinpath("sized"), memory)?
     # 1. Reservations use the last compile's process-tree peak with a 25 percent margin.
     memory.record(frontend, CompileMemory(peak_bytes=9 * 1073741824, elapsed_ms=1200))?
     memory.record(companion, CompileMemory(peak_bytes=2 * 1073741824, elapsed_ms=100))?
@@ -451,6 +453,23 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     unusable.output = root.joinpath("unusable")
     make_directory(unusable.path(frontend))?
     assert unusable.read(frontend).is_err(), "a filesystem failure was treated as an unreadable form"
+    return Ok(None)
+
+
+def verify_target_source_reservation(root: Path, memory: UnitMemoryStore) -> Result[None, str]:
+    """Size target modules through the public reservation boundary without reading or copying source payloads."""
+    make_directory(root)?
+    write(root.joinpath("loaf.toml"), "[project]\nname = 'sized'\nversion = '1'\n")?
+    write(root.joinpath("main.rs"), "fn main() {}\n")?
+    # Sparse source files make the byte-size fallback exceed its floor without allocating source contents.
+    for directory in ["src/target", "target", "src/upstream/target"]:
+        make_directory(root.joinpath(directory))?
+        file = File.create(root.joinpath(directory).joinpath("module.rs").0).map_err((error) => str(error))?
+        file.set_len(8388608).map_err((error) => str(error))?
+    write(root.joinpath("src/upstream/Cargo.toml"), "")?
+    expected = default_reservation("release", len("fn main() {}\n") + 8388608)
+    assert expected > UNKNOWN_RELEASE_BYTES
+    assert memory.reservation(scheduling_facet(root.0))? == expected
     return Ok(None)
 
 

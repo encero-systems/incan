@@ -3,7 +3,7 @@
 from rust::std::str import from_utf8 as borrowed_text
 from std.fs import Path
 from files import read
-from observation import ObservationClock, PassReads, hash_file_bytes, observed_metadata
+from observation import ObservationClock, PassReads, hash_file_bytes, observed_metadata, skipped_directory
 from native_source_admissions import NativeAdmissionSelection, NativeSourceAdmission
 from pub::incan_platform.trace import Operation
 from jec import begin, record
@@ -58,7 +58,7 @@ pub class NativeSourceScanner:
             return Ok(None)
         self.seen.add(resolved)
         for child in path.iterdir().map_err((error) => f"{path.0}: {error.message()}")?:
-            if child.is_dir() and skipped_directory(child.name()):
+            if child.is_dir() and skipped_directory(child.0):
                 continue
             self.scan(child)?
         return Ok(None)
@@ -150,8 +150,11 @@ def within_scan(root: Path, path: Path) -> bool:
     prefix = root.0 + "/"
     if not path.0.startswith(prefix) or not native_source(path.name()):
         return false
+    # The traversal owns one small path cursor; the caller retains its root.
+    mut directory = root.clone()
     for part in path.0[len(prefix):].split("/")[:-1]:
-        if skipped_directory(part):
+        directory = directory.joinpath(part)
+        if skipped_directory(directory.0):
             return false
     return true
 
@@ -176,11 +179,6 @@ def native_source(name: str) -> bool:
         if name.endswith(suffix):
             return true
     return false
-
-
-def skipped_directory(name: str) -> bool:
-    """Keep generated output, vendored packages and hidden metadata outside authored-source admission."""
-    return name.startswith(".") or name in ["target", "node_modules"]
 
 
 def control_at(data: Borrowed[bytes], index: int) -> Option[tuple[str, str]]:

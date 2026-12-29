@@ -17,6 +17,7 @@ from pub::incan_platform.probes import TreeUsage, process_tree_usage
 from engine_resources import USAGE_SAMPLE_MS
 from native_jobs import WorkerJobs
 from files import make_directory
+from observation import skipped_directory
 from build_state import read_build_state
 from codegen import rust_arguments
 from request_environment import get_or
@@ -226,15 +227,14 @@ def source_bytes(project: Path) -> Result[int, str]:
         directory = pending.pop()
         # 1. Directory enumeration is bounded by the current project's live sources, not Bakery history.
         for entry in io_result(directory.iterdir())?:
-            if entry.name() in ["target", ".git", ".agents", "node_modules"]:
-                continue
             status = FileStatus.of_path(RustPath.new(entry.0), false).map_err(
                 (error) => f"cannot measure source entry {entry.0}: {error}",
             )?
             if status.link:
                 continue
             if status.directory:
-                pending.append(entry)
+                if not skipped_directory(entry.0):
+                    pending.append(entry)
             # 2. Type and size come from the same observation; no source payload is read.
             elif status.regular and (entry.name().endswith(".rs") or entry.name().endswith(".incn")):
                 total += status.size

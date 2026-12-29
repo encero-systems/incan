@@ -790,6 +790,70 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     return Ok(None)
 
 
+pub def test_older_capture_is_absent_and_target_modules_are_recaptured() -> Result[None, str]:
+    """
+    1. Capture both source families and store the older incomplete inventory under its selection head.
+    2. Treat that capture as absent and recapture every reached source and directory once.
+    3. Reuse the current capture on the next request without reads, hashes or listings.
+    """
+    scratch = scratch_directory()?
+    app = project(scratch.path().joinpath("app"))?
+    write(app.joinpath("loaf.toml"), read(app.joinpath("loaf.toml"))? +
+        '\n[rust]\nname="app_native"\ntype="lib"\nedition="2024"\n[rust.source]\nroot="native"\n')?
+    make_directory(app.joinpath("native/src"))?
+    write(app.joinpath("native/src/lib.rs"), "pub mod target;\n")?
+    targets = [app.joinpath("src/target/module.incn"), app.joinpath("native/src/target/module.rs")]
+    for source in targets:
+        make_directory(source.parent())?
+        write(source, "")?
+    output = app.joinpath("target/module.incn")
+    make_directory(output.parent())?
+    write(output, "")?
+    wait_past_ticks([app.joinpath("loaf.toml"), app.joinpath("native"), app.joinpath("native/src"),
+        app.joinpath("native/src/lib.rs"), app.joinpath("src"),
+        targets[0], targets[0].parent(), targets[1], targets[1].parent()])?
+    store = scratch.path().joinpath("engine-store")
+    submit = Submit(
+        command="build", view="project", input_selection="debug", requested_roots=app.joinpath("src/main.incn").0,
+        options="", observation_policy="",
+    )
+    # 1. The retired fixture omits target modules while retaining every other file proof.
+    current = capture_submit(store, submit)?
+    for source in targets:
+        assert touched(current.epoch, source)
+    assert not touched(current.epoch, output)
+    mut incomplete = current.epoch.clone()
+    omitted = set([source.0 for source in targets])
+    folders = set([source.parent().0 for source in targets])
+    incomplete.inputs = [item for item in incomplete.inputs if item.path not in omitted]
+    incomplete.listings = [listing for listing in incomplete.listings if listing.path not in folders]
+    for index in range(len(incomplete.listings)):
+        incomplete.listings[index].directories = [name for name in incomplete.listings[index].directories
+            if name != "target"]
+    encoded = retired_epoch(9, Some(incomplete))?
+    assert read_epoch(encoded)? is None
+    revision = hexlify(sha256.digest(encoded))
+    selected = store_result(snapshot(store, submit.view))?
+    mut transaction = put(begin(selected), "incan.engine.build-epoch\t" + revision, encoded)
+    transaction = put(transaction, current.head, encode_head(revision, incomplete.identity()?)?)
+    _ = store_result(commit(transaction))?
+    # 2. The normal missing-record path rebuilds the entire capture, rather than upgrading part of it.
+    recaptured = capture_submit(store, submit)?
+    assert recaptured.first and recaptured.encodings == 1 and recaptured.commits == 1
+    assert recaptured.epoch == current.epoch
+    assert recaptured.counters.in_reach.reads == current.counters.in_reach.reads
+    assert recaptured.counters.in_reach.hashes == current.counters.in_reach.hashes
+    assert recaptured.counters.in_reach.listings == current.counters.in_reach.listings
+    assert recaptured.counters.in_reach.reads == len(recaptured.epoch.inputs)
+    assert recaptured.counters.in_reach.listings == len(recaptured.epoch.listings)
+    # 3. The new record immediately restores ordinary unchanged reuse.
+    warm = capture_submit(store, submit)?
+    assert not warm.first and warm.epoch == recaptured.epoch
+    assert warm.counters.in_reach.reads == 0 and warm.counters.in_reach.hashes == 0
+    assert warm.counters.in_reach.listings == 0
+    return Ok(None)
+
+
 pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_deterministically() -> Result[None, str]:
     """Unproved metadata never vouch for bytes, and the same epoch re-encodes to the same bytes."""
     scratch = scratch_directory()?
@@ -826,7 +890,7 @@ pub def test_unsettled_metadata_are_read_again_and_the_epoch_encodes_determinist
     prove_creation_time_pages(witnessed)?
     legacy = b'["incan.engine.build-epoch/2",["/app"],["check","release",[]],[],[],[],[],[]]'
     assert read_epoch(legacy)? is None
-    for version in range(3, 9):
+    for version in range(3, 10):
         retired = retired_epoch(version)?
         assert read_epoch(retired)? is None
         if version >= 7:
@@ -966,7 +1030,7 @@ def retired_epoch(version: int, captured: Option[BuildEpoch] = None) -> Result[b
     mut stamp = "tuple<i64,i64,i64,i64,i64,i64>"
     if version == 7:
         stamp = "tuple<i64,i64,i64,i64,i64,i64,string>"
-    elif version == 8:
+    elif version >= 8:
         stamp = "tuple<i64,i64,i64,i64,i64,i64,string,i64>"
     mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
     if version >= 4:
@@ -989,6 +1053,11 @@ def retired_epoch(version: int, captured: Option[BuildEpoch] = None) -> Result[b
         ))
     if version >= 6:
         descriptions.append(ModelField(identity=b"witset", name="compiler_environment_observed", storage="boolean"))
+    if version >= 9:
+        descriptions.extend([
+            ModelField(identity=b"birthi", name="input_creation_times", storage="list<i64>"),
+            ModelField(identity=b"birthl", name="listing_creation_times", storage="list<i64>"),
+        ])
     description = model_description(b"bldepo\x00", f"incan.engine.build-epoch/{version}", descriptions)
     return encode_graph_row(b"bldepo\x00", description, retired_inventory_fields(epoch, version))
 
@@ -1031,6 +1100,11 @@ def retired_inventory_fields(epoch: BuildEpoch, version: int) -> list[ValueField
         fields.append(required_value(b"witenv", Value.List(entries)))
     if version >= 6:
         fields.append(required_value(b"witset", Value.Boolean(epoch.compiler_environment is not None)))
+    if version >= 9:
+        fields.extend([
+            required_value(b"birthi", Value.List([signed(item.metadata.created) for item in epoch.inputs])),
+            required_value(b"birthl", Value.List([signed(item.metadata.created) for item in epoch.listings])),
+        ])
     return fields
 
 
