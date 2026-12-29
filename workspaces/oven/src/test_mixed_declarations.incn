@@ -5,12 +5,12 @@ from std.environ import get_or
 from std.fs import Path
 from engine_endpoint import stop_engines
 from error_text import json_result
-from files import json_text, make_directory, parse_json, read_bytes, write
+from files import json_text, make_directory, parse_json, read, read_bytes, write
 from graph_queries import text
 from json_fields import array_value, required_int
 from pub::incan_platform.error_text import io_result
 from rust_target import decoded
-from scratch import scratch_directory
+from scratch import scratch_directory, wait_past_ticks
 
 
 const ROOTS: str = """
@@ -232,6 +232,18 @@ pub def test_a_mixed_rust_method_edit_refreshes_the_checked_header() -> Result[N
     return finish(nominal_edits(project, store), store)
 
 
+pub def test_a_mixed_loaf_rebuilds_when_a_literal_rust_input_changes() -> Result[None, str]:
+    """Edit a file that only a literal include names: the program follows it, and an unchanged one is only launched."""
+    scratch = scratch_directory()?
+    project = io_result(scratch.path().resolve())?
+    incan = "from rust::round_trip_native import width\n\n\ndef main() -> None:\n    println(width() * 2)\n"
+    native = 'pub fn width() -> i64 { include_str!("data/width.txt").trim().parse().unwrap_or(0) }\n'
+    fixture(project, incan, "main.incn", native)?
+    make_directory(project.joinpath("rust/src/data"))?
+    store = project.joinpath("bakery")
+    return finish(literal_input_edits(project, store), store)
+
+
 pub def test_a_mixed_capturing_closure_runs_through_both_roles() -> Result[None, str]:
     """Exercise a late closure constructor and lifted body as a library and as an executable."""
     library_result(CAPTURING_INCAN)?
@@ -379,6 +391,22 @@ def nominal_edits(project: Path, store: Path) -> Result[None, str]:
     write(project.joinpath("src/main.incn"), (NOMINAL_INCAN + MAIN).replace("packet.code()", "packet.code(3)"))?
     expected(project, store, ["run", "."], "20\n")?
     assert declaration_witness(project, store, "code", "rust")? != method
+    return Ok(None)
+
+
+def literal_input_edits(project: Path, store: Path) -> Result[None, str]:
+    """Each content is built once: a second run of it reads, hashes and publishes nothing."""
+    data = project.joinpath("rust/src/data/width.txt")
+    for value, output in [("21", "42\n"), ("50", "100\n")]:
+        write(data, value)?
+        wait_past_ticks([data])?
+        expected(project, store, ["run", "."], output)?
+        # The first unchanged run may still settle a file written within the clock's last tick.
+        expected(project, store, ["run", "."], output)?
+        record = project.joinpath(f"unchanged-{value}.trace")
+        assert invoke(project, store, ["run", "."], record.0)? == output
+        trace = read(record)?
+        assert "engine local: encodings=0 publications=0 reads=0 hashes=0" in trace, trace
     return Ok(None)
 
 
@@ -569,11 +597,13 @@ def fixture(project: Path, incan: str, entry: str, native: str) -> Result[None, 
     return write(project.joinpath("rust/src/lib.rs"), native)
 
 
-def invoke(project: Path, store: Path, arguments: list[str]) -> Result[str, str]:
-    """Use the installed entry point and the scratch fixture's selected Bakery."""
+def invoke(project: Path, store: Path, arguments: list[str], record: str = "") -> Result[str, str]:
+    """Use the installed entry point and the scratch fixture's selected Bakery, tracing to `record` when it is named."""
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut command = Command.new(binary)
     command.current_dir(project.0).args(arguments + ["--profile", "release"]).env("INCAN_BAKERY", store.0)
+    if record != "":
+        command.env("OVEN_TRACE", record)
     result = command.output().map_err((error) => str(error))?
     if not result.status.success():
         return Err(decoded(result.stderr))

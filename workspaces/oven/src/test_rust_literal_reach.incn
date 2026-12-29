@@ -1,0 +1,367 @@
+"""A contained Rust compile reads the files its sources name through literal paths, and no other file of its Loaf."""
+
+from std.fs import Path
+from rust::incan_std_testing import TestEnv
+from rust::std::process import Command
+from std.environ import get_or
+from engine_endpoint import stop_engines
+from files import make_directory, read, write
+from git_store import GitStore
+from graph_rust_inputs import discover
+from local_admission import loaf_entries
+from loaf_local_graph import LocalEdge, LocalFacet
+from observation import ObservationClock
+from pub::incan_platform.error_text import io_result
+from registry_units import RegistryUnits
+from retained_reading_records import ReadingKind
+from rust_activation import DependencyDomain
+from rust_build import BuiltUnit, RustBuild, rust_output
+from rust_macro_inputs import macro_source_reach
+from rust_manifest import package_environment, rust_facet
+from rust_target import decoded
+from rust_units import compile_rust_library
+from scratch import scratch_directory, wait_past_ticks
+from source_archive_codec import write_archive
+from source_archive_stage import extract_source_archive
+from std.json import JsonValue
+from toolchain import Toolchain, load_toolchain, rust_compiler
+from unix_source_mode import set_unix_source_mode
+
+# Expands to a number and reads nothing, so its callers' compiles are contained without reading for themselves.
+const ZERO_SOURCE: str = """use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn zero(_: TokenStream) -> TokenStream {
+    "0i64".parse().unwrap()
+}
+"""
+# Reads the file its caller names below the calling Loaf, and reports a refused read as the call's error.
+const READER_SOURCE: str = """use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn zero(tokens: TokenStream) -> TokenStream {
+    let name = tokens.to_string().trim_matches('"').to_string();
+    let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    match std::fs::read_to_string(std::path::Path::new(&root).join(&name)) {
+        Ok(text) => format!("{}i64", text.len()).parse().unwrap(),
+        Err(error) => format!("compile_error!({:?})", format!("couldn't read `{name}`: {error}")).parse().unwrap(),
+    }
+}
+"""
+const LITERAL_SOURCE: str = """include!("../generated/more.rs");
+pub fn value() -> i64 {
+    zero::zero!() + include_str!("../data/value.txt").trim().parse::<i64>().unwrap_or(0) + more()
+}
+"""
+
+
+pub def test_a_contained_compile_reads_the_literal_inputs_of_every_source_route(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. The author's directory compiles without a declaration, and an unchanged unit is reused.
+    2. Its admitted copy and its unpacked source Loaf compile the same way from the files that traveled.
+    3. Editing the file rebuilds the unit, though no Rust source changed.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    toolchain = load_toolchain()?
+    zero = macro_library(root, ZERO_SOURCE, toolchain)?
+    author = literal_loaf(root.joinpath("author"))?
+    # 1. The compile loads a macro library, so it is contained.
+    assert not compiled(author, root.joinpath("consumer"), zero, toolchain)?.reused
+    assert compiled(author, root.joinpath("consumer"), zero, toolchain)?.reused, "an unchanged unit was compiled again"
+    # 2. Each holds the same files at another place, in an archive no build can add to.
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    digest = store.admit(author, "literal", loaf_entries(author)?, clock)?
+    copy = match store.admitted(author.0, digest)?:
+        Some(placed) => placed
+        None => return Err("the admitted copy is missing")
+    _ = compiled(copy, root.joinpath("copy-consumer"), zero, toolchain)?
+    assert reach_of(copy)? == reach_of(author)?, "a copy's compile is granted other files than its author's"
+    packed = root.joinpath("packed")
+    make_directory(packed)?
+    extract_source_archive(write_archive(loaf_entries(author)?)?, packed, set_unix_source_mode)?
+    _ = compiled(packed, root.joinpath("packed-consumer"), zero, toolchain)?
+    assert reach_of(packed)? == reach_of(author)?, "a source Loaf's compile is granted other files than its author's"
+    # 3. The include is no `.rs` file, so nothing but the literal ties it to the unit.
+    for edited in ["data/value.txt", "generated/more.txt"]:
+        path = author.joinpath(edited)
+        write(path, "43")?
+        wait_past_ticks([path])?
+        rebuilt = compiled(author, root.joinpath("consumer"), zero, toolchain)?
+        assert not rebuilt.reused, f"an edit of {edited} left the unit current"
+        assert compiled(author, root.joinpath("consumer"), zero, toolchain)?.reused, edited
+    return Ok(None)
+
+
+pub def test_a_macro_library_reads_its_own_literal_input_when_contained(mut env: TestEnv) -> Result[None, str]:
+    """A procedural macro crate that uses another macro is itself a contained compile."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    toolchain = load_toolchain()?
+    zero = macro_library(root, ZERO_SOURCE, toolchain)?
+    project = rust_loaf(root.joinpath("length"), "length", "proc-macro", (
+        'use proc_macro::TokenStream;\nconst TEXT: &str = include_str!("../data/value.txt");\n'
+        + "#[proc_macro]\npub fn length(_: TokenStream) -> TokenStream {\n"
+        + '    format!("{}i64", TEXT.len() as i64 + zero::zero!()).parse().unwrap()\n}\n'
+    ))?
+    make_directory(project.joinpath("data"))?
+    write(project.joinpath("data/value.txt"), "42")?
+    _ = compiled(project, root.joinpath("consumer"), zero, toolchain, DependencyDomain.Host)?
+    return Ok(None)
+
+
+pub def test_a_mixed_loafs_rust_sources_read_their_literal_inputs_when_contained(mut env: TestEnv) -> Result[None, str]:
+    """The dependency scan of a declared Rust root runs in the scoped driver, under the grant a mixed compile gets."""
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    toolchain = load_toolchain()?
+    zero = macro_library(root, ZERO_SOURCE, toolchain)?
+    project = root.joinpath("mixed")
+    make_directory(project.joinpath("src"))?
+    make_directory(project.joinpath("rust/src/data"))?
+    write(project.joinpath("loaf.toml"), (
+        "[project]\nname = 'mixed'\nversion = '0.1.0'\n[incan.source]\nroot = 'src'\n"
+        + "[rust]\nname = 'mixed_native'\ntype = 'lib'\n[rust.source]\nroot = 'rust'\n"
+    ))?
+    write(project.joinpath("src/lib.incn"), "pub def one() -> int:\n    return 1\n")?
+    write(project.joinpath("rust/src/data/value.txt"), "42")?
+    source = project.joinpath("rust/src/lib.rs")
+    write(source, 'pub fn value() -> usize { zero::zero!() as usize + include_str!("data/value.txt").len() }\n')?
+    declared = rust_facet(project.0)?
+    assert declared.mixed
+    output = root.joinpath("scan")
+    make_directory(output)?
+    arguments = [
+        source.0, "--crate-name", "mixed_native", "--crate-type", "lib", "--edition", "2024",
+        "--extern", f"zero={zero.artifact}",
+    ]
+    environment = package_environment(project.0, declared, declared.crate_name)
+    assert discover(project, output, arguments, environment, false, toolchain, declared.source_root)?
+    assert "value.txt" in read(output.joinpath("inputs.d"))?
+    return Ok(None)
+
+
+pub def test_a_contained_compile_is_refused_a_file_no_literal_names(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. A macro's own read and a computed path are refused with the exact declaration, which then admits them.
+    2. A literal that leaves the Loaf is refused, and no declaration of it is suggested.
+    3. One that names the Loaf's file absolutely, or in another case, is refused with that reason.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    env.set("INCAN_BAKERY", root.joinpath("bakery").0)
+    toolchain = load_toolchain()?
+    reader = macro_library(root, READER_SOURCE, toolchain)?
+    # 1. Neither spelling says in the source text which file is read.
+    for name, source in {
+        "expansion": 'pub fn value() -> i64 { zero::zero!("data/value.txt") }\n',
+        "computed": (
+            'pub const TEXT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/value.txt"));\n'
+        ),
+    }.items():
+        project = rust_loaf(root.joinpath(name), name, "lib", source)?
+        make_directory(project.joinpath("data"))?
+        write(project.joinpath("data/value.txt"), "42")?
+        match compiled(project, root.joinpath("consumer"), reader, toolchain):
+            Ok(_) => return Err(f"{name}: an unnamed file was read by a contained compile")
+            Err(reason) =>
+                assert "Declare a required file under [rust.source] inputs in loaf.toml." in reason, reason
+                remedy = f'write inputs = ["data/value.txt"] under [rust.source] in {project.0}/loaf.toml'
+                assert remedy in reason, reason
+        manifest = project.joinpath("loaf.toml")
+        declared = read(manifest)?
+        write(manifest, declared + "[rust.source]\ninputs = ['data/value.txt']\n")?
+        _ = compiled(project, root.joinpath("consumer"), reader, toolchain)?
+    # 2. The file beside the Loaf exists, so only the containment refuses it.
+    write(root.joinpath("outside.txt"), "42")?
+    outside = rust_loaf(
+        root.joinpath("outside"), "outside", "lib",
+        'pub const TEXT: &str = include_str!("../../outside.txt");\n',
+    )?
+    match compiled(outside, root.joinpath("consumer"), reader, toolchain):
+        Ok(_) => return Err("a contained compile read a file outside its Loaf")
+        Err(reason) =>
+            assert "outside.txt" in reason and "inputs = [" not in reason, reason
+    # 3. A file system that tells the cases apart has no such file, and rustc says so itself.
+    spelled = rust_loaf(root.joinpath("spelled"), "spelled", "lib", "")?
+    make_directory(spelled.joinpath("data"))?
+    write(spelled.joinpath("data/value.txt"), "42")?
+    mut spellings = [(spelled.joinpath("data/value.txt").0, "is named by an absolute path at")]
+    if spelled.joinpath("Data/value.txt").is_file():
+        spellings.append(("../Data/value.txt", "`Data/value.txt` is stored as `data/value.txt`"))
+    for literal, expected in spellings:
+        write(spelled.joinpath("src/lib.rs"), f'pub const TEXT: &str = include_str!("{literal}");\n')?
+        match compiled(spelled, root.joinpath("consumer"), reader, toolchain):
+            Ok(_) => return Err(f"a contained compile read {literal}")
+            Err(reason) =>
+                assert expected in reason and "inputs = [" not in reason, reason
+    return Ok(None)
+
+
+pub def test_an_edit_of_a_file_only_a_macro_opens_reaches_an_unchanged_program() -> Result[None, str]:
+    """
+    The literal that names the file stands in code this compile leaves out, so rustc never reports the file; the macro
+    opens it. The unchanged program is launched without work, and an edit of the file rebuilds it.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = ['zero', 'native', 'app']\n")?
+    _ = rust_loaf(root.joinpath("zero"), "zero", "proc-macro", READER_SOURCE)?
+    native = rust_loaf(root.joinpath("native"), "native", "lib", (
+        '#[cfg(test)]\nconst _: &str = include_str!("../data/value.txt");\n'
+        + 'pub fn value() -> i64 { zero::zero!("data/value.txt") }\n'
+    ))?
+    manifest = native.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "[dependencies]\nzero = { path = '../zero' }\n")?
+    make_directory(native.joinpath("data"))?
+    app = root.joinpath("app")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("loaf.toml"), (
+        "[project]\nname = 'app'\nversion = '0.1.0'\n[project.scripts]\nmain = 'src/main.incn'\n"
+        + "[dependencies]\nnative = { path = '../native' }\n"
+    ))?
+    write(app.joinpath("src/main.incn"), (
+        "from rust::native import value\n\n\ndef main() -> None:\n    println(value())\n"
+    ))?
+    store = root.joinpath("bakery")
+    outcome = launches_follow(app, native.joinpath("data/value.txt"), store)
+    if store.joinpath("CURRENT").is_file():
+        _ = stop_engines(store).map_err((refusal) => refusal.detail)?
+    return outcome
+
+
+def launches_follow(app: Path, data: Path, store: Path) -> Result[None, str]:
+    """The program prints the file's length after each edit, and its unchanged launch reads and publishes nothing."""
+    for text in ["42", "4242"]:
+        write(data, text)?
+        wait_past_ticks([data])?
+        # The second launch may still settle what the first one wrote; the third has nothing left to do.
+        for launch in ["built", "settled", "unchanged"]:
+            record = app.joinpath(f"{launch}-{text}.trace")
+            mut command = Command.new(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
+            command.current_dir(app.0).args(["run", "src/main.incn"])
+            command.env("INCAN_BAKERY", store.0).env("OVEN_TRACE", record.0)
+            result = command.output().map_err((error) => str(error))?
+            assert result.status.success(), decoded(result.stderr)
+            assert decoded(result.stdout) == f"{len(text)}\n", f"{launch} after {text}: {decoded(result.stdout)}"
+            if launch == "unchanged":
+                trace = read(record)?
+                assert "engine local: encodings=0 publications=0 reads=0 hashes=0" in trace, trace
+    return Ok(None)
+
+
+pub def test_a_literal_grant_names_single_files_of_the_loaf() -> Result[None, str]:
+    """
+    1. The reach names each literal's file, through reached Rust files, and no folder or unnamed neighbor.
+    2. A missing file, one outside the Loaf, the generated lock and anything behind a link are left out.
+    3. A file replaced by a link after discovery leaves the reach, and the source's digest is not what notices it.
+    4. The scan of an unchanged source is recalled, and a changed source is scanned again.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    project = literal_loaf(root.joinpath("literal"))?
+    library = project.joinpath("src/lib.rs")
+    write(project.joinpath("data/neighbor.txt"), "not named")?
+    write(project.joinpath("data/later.txt"), "named later")?
+    write(project.joinpath("oven.lock"), "generated")?
+    write(root.joinpath("outside.txt"), "outside")?
+    io_result(project.joinpath("data/link.txt").symlink_to(root.joinpath("outside.txt")))?
+    io_result(project.joinpath("linked").symlink_to(project.joinpath("data")))?
+    # 1. `generated/more.rs` is itself named by a literal, and names `more.txt`.
+    named = ["data/value.txt", "generated/more.rs", "generated/more.txt", "src/lib.rs"]
+    assert reach_of(project)? == named, str(reach_of(project)?)
+    # 2. A contained compile asking for one of these is refused by the system.
+    mut source: str = str(LITERAL_SOURCE)
+    for spelled in [
+        "../data/absent.txt", "../../outside.txt", root.joinpath("outside.txt").0, "../oven.lock", "../data/link.txt",
+        "../linked/later.txt", "../linked/../data/later.txt",
+    ]:
+        source += f'#[cfg(any())] const _: &str = include_str!("{spelled}");\n'
+    write(library, source)?
+    assert reach_of(project)? == named, str(reach_of(project)?)
+    # 4. The retained places answer for the same bytes only.
+    wait_past_ticks([library])?
+    first = reach_of(project)?
+    assert reach_of(project)? == first
+    write(library, source + 'const _: &str = include_str!("../data/later.txt");\n')?
+    assert "data/later.txt" in reach_of(project)?
+    # 3. The name still stands in the source, and what it names is no longer a file of the Loaf.
+    value = project.joinpath("data/value.txt")
+    io_result(value.unlink())?
+    io_result(value.symlink_to(root.joinpath("outside.txt")))?
+    assert "data/value.txt" not in reach_of(project)?
+    return retained_places_keep_their_family()
+
+
+def retained_places_keep_their_family() -> Result[None, str]:
+    """The retained places are a typed list for one source, unit and content, and no other family reads them."""
+    kind = ReadingKind.RustLiteralPlaces
+    encoded = kind.encode("loaf.toml", "unit", "sha256:a", JsonValue.array([JsonValue.string("data/value.txt")]))?
+    assert kind.decode(encoded, "loaf.toml", "unit", "sha256:a")? is not None
+    assert kind.decode(encoded, "loaf.toml", "unit", "sha256:b")? is None
+    assert ReadingKind.CallerInventory.decode(encoded, "loaf.toml", "unit", "sha256:a").is_err()
+    return Ok(None)
+
+
+def reach_of(project: Path) -> Result[list[str], str]:
+    """The Loaf-relative files a contained compile of the Loaf's library is granted, sorted."""
+    root = io_result(project.resolve())?
+    reach = macro_source_reach(root, [root.joinpath("src/lib.rs").0])?
+    return Ok(sorted([path[len(root.0) + 1:] for path in reach]))
+
+
+def literal_loaf(root: Path) -> Result[Path, str]:
+    """A Rust library that reads one text file itself and another through a Rust file it includes."""
+    project = rust_loaf(root, "literal", "lib", LITERAL_SOURCE)?
+    make_directory(project.joinpath("data"))?
+    make_directory(project.joinpath("generated"))?
+    write(project.joinpath("data/value.txt"), "42")?
+    write(project.joinpath("generated/more.txt"), "1")?
+    write(project.joinpath("generated/more.rs"), 'fn more() -> i64 { include_str!("more.txt").len() as i64 }\n')?
+    return Ok(project)
+
+
+def rust_loaf(root: Path, name: str, kind: str, source: str) -> Result[Path, str]:
+    """Write a Rust-only Loaf without a `[rust.source]` table."""
+    make_directory(root.joinpath("src"))?
+    write(root.joinpath("loaf.toml"), (
+        f"[project]\nname = '{name}'\nversion = '0.1.0'\n[rust]\nname = '{name}'\ntype = '{kind}'\n"
+    ))?
+    write(root.joinpath("src/lib.rs"), source)?
+    return io_result(root.resolve())
+
+
+def macro_library(root: Path, source: str, toolchain: Toolchain) -> Result[BuiltUnit, str]:
+    """Compile the macro crate `zero`, which has no macro of its own and so is an ordinary compile."""
+    project = rust_loaf(root.joinpath("zero"), "zero", "proc-macro", source)?
+    return compile_loaf(project, root.joinpath("macro-output"), [], {}, toolchain, DependencyDomain.Host)
+
+
+def compiled(
+    project: Path, consumer: Path, macro: BuiltUnit, toolchain: Toolchain,
+    domain: DependencyDomain = DependencyDomain.Target,
+) -> Result[BuiltUnit, str]:
+    """Compile a Loaf that links the macro crate through the scheduler's own entry point."""
+    edge = LocalEdge(alias="zero", project="zero", domain=DependencyDomain.Host)
+    return compile_loaf(project, consumer, [edge], {"zero@host": macro}, toolchain, domain)
+
+
+def compile_loaf(
+    project: Path, consumer: Path, edges: list[LocalEdge], built: Dict[str, BuiltUnit], toolchain: Toolchain,
+    domain: DependencyDomain,
+) -> Result[BuiltUnit, str]:
+    """Compile one Rust facet as an ordinary build does."""
+    declared = rust_facet(project.0)?
+    facet = LocalFacet(
+        project=project.0, domain=domain, features=[], local=edges, registry=[], registry_aliases=[],
+        package=declared.package, version=declared.version,
+    )
+    request = RustBuild(
+        project=consumer.0, rustc=rust_compiler(toolchain), registry=RegistryUnits(units=[], search=[]),
+        toolchain=Some(toolchain),
+    )
+    return compile_rust_library(facet, declared, rust_output(consumer, "debug"), request, built, [])

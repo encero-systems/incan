@@ -21,19 +21,61 @@ model RustToken:
         return not self.literal and self.text == text
 
 
+pub model RustLiteral:
+    """One literal file input as its Rust source spells it, with every place rustc may resolve it to."""
+
+    pub text: str
+    pub line: int
+    # The literal, or an inline module directory it is relative to, names one absolute place.
+    pub absolute: bool
+    # The unfolded paths, so a canceled component is still checked before it disappears.
+    pub places: list[str]
+
+
 pub def rust_literal_inputs(
     root: Path, file: str, data: Borrowed[bytes], names: SourceFileNames,
 ) -> Result[list[str], str]:
     """
     Select existing literal include and path-attribute targets relative to their containing file.
 
+    The caller lends bytes from its one payload read. Missing targets and computed expressions confer no selection.
+    Existing escapes fail before placement; in-Loaf targets retain the shared inventory's parent/link checks,
+    including explicit paths outside walked trees.
+    """
+    mut selected: list[str] = []
+    for literal in rust_literals(file, data)?:
+        origin = f"{file}:{literal.line}: Rust input `{literal.text}`"
+        if literal.absolute:
+            return Err(
+                f"{origin}: an absolute source path cannot move with a copied Loaf; "
+                + "use paths relative to the containing Rust file and inline module",
+            )
+        # Check raw components before lexical folding can conceal a link or an empty directory.
+        for original in literal.places:
+            path = folded_path("", original)
+            # Missing cfg-dependent paths remain rustc's responsibility, even outside this Loaf.
+            if place_below(path, folded_path("", root.0)) is None:
+                if names.has_file(original) or names.is_dir(original):
+                    return Err(f"{origin} resolves outside the Loaf at {root.0}; move the input inside the Loaf")
+                continue
+            if names.literal_file(root, original, origin)?:
+                if path == folded_path(root.0, "oven.lock"):
+                    return Err(
+                        f"{origin} selects oven.lock, which is generated "
+                        + "from the Loaf's closure; move this input to an authored file inside the Loaf",
+                    )
+                selected.append(path)
+    return Ok(selected)
+
+
+pub def rust_literals(file: str, data: Borrowed[bytes]) -> Result[list[RustLiteral], str]:
+    """
+    Name the literal include and path-attribute inputs of one Rust file from its text alone.
+
     1. Decode one borrowed payload into a scalar index and discard comments during tokenization.
     2. Recognize literal forms with their original lines and inline module directories.
-    3. Prove each original traversal, then select existing targets within the same Loaf.
 
-    The caller lends bytes from its one payload read. Comments and other string/character contents cannot supply
-    syntax. Missing targets and computed expressions confer no selection. Existing escapes fail before placement;
-    in-Loaf targets retain the shared inventory's parent/link checks, including explicit paths outside walked trees.
+    Comments and other string/character contents cannot supply syntax, and nothing here reads the file system.
     """
     if not file.endswith(".rs"):
         return Ok([])
@@ -42,7 +84,7 @@ pub def rust_literal_inputs(
     mut scanner = RustTokens(source=[character for character in source])
     tokens = scanner.tokens().map_err((reason) => f"{file}:{scanner.line}: {reason}")?
     # 2. Syntax and inline scope are recognized without expanding macros or evaluating conditions.
-    mut selected: list[str] = []
+    mut found: list[RustLiteral] = []
     mut scopes = RustScopes()
     for index in range(len(tokens)):
         scopes.observe(tokens, index)
@@ -73,35 +115,15 @@ pub def rust_literal_inputs(
         if let Some(input) = literal:
             if not input.literal:
                 continue
-            origin = f"{file}:{token.line}: Rust input `{input.text}`"
-            if is_absolute_path(input.text) or (attribute and scopes.absolute_directory()):
-                return Err(
-                    f"{origin}: an absolute source path cannot move with a copied Loaf; "
-                    + "use paths relative to the containing Rust file and inline module",
-                )
             bases = match attribute:
                 true => scopes.path_bases(file)
                 false => [Path(file).parent().0]
-            # 3. Check raw components before lexical folding can conceal a link or an empty directory.
-            for base in bases:
-                original = Path(base).joinpath(input.text).0
-                path = folded_path("", original)
-                # Missing cfg-dependent paths remain rustc's responsibility, even outside this Loaf.
-                if place_below(path, folded_path("", root.0)) is None:
-                    if names.has_file(original) or names.is_dir(original):
-                        return Err(
-                            f"{file}:{token.line}: Rust input `{input.text}` resolves outside the Loaf at {root.0}; "
-                            + "move the input inside the Loaf",
-                        )
-                    continue
-                if names.literal_file(root, original, origin)?:
-                    if path == folded_path(root.0, "oven.lock"):
-                        return Err(
-                            f"{file}:{token.line}: Rust input `{input.text}` selects oven.lock, which is generated "
-                            + "from the Loaf's closure; move this input to an authored file inside the Loaf",
-                        )
-                    selected.append(path)
-    return Ok(selected)
+            found.append(RustLiteral(
+                text=input.text, line=token.line,
+                absolute=is_absolute_path(input.text) or (attribute and scopes.absolute_directory()),
+                places=[Path(base).joinpath(input.text).0 for base in bases],
+            ))
+    return Ok(found)
 
 
 class RustScopes:

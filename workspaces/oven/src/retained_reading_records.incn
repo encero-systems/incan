@@ -33,6 +33,8 @@ pub enum ReadingKind:
     ProjectLock
     # The checked callable paths used to select an ordinary or open native library.
     CallerInventory
+    # The places one unit's Rust sources name through literal file paths.
+    RustLiteralPlaces
     Vocabulary
 
     def family(self) -> tuple[bytes, str, str]:
@@ -44,6 +46,7 @@ pub enum ReadingKind:
             ReadingKind.CrateMetadata => return (b"crmeta\x00", "native-crate-metadata", "string")
             ReadingKind.ProjectLock => return (b"lkroot\x00", "project-lock", "tuple<string,string>")
             ReadingKind.CallerInventory => return (b"caller\x00", "caller-inventory", "list<string>")
+            ReadingKind.RustLiteralPlaces => return (b"rlitpl\x00", "rust-literal-places", "list<string>")
             ReadingKind.Vocabulary => return (
                 b"rvoart\x00", "manifest-vocabulary",
                 "tuple<string,list<tuple<list<string>,list<string>,list<i64>,list<string>,list<string>>>," +
@@ -92,7 +95,7 @@ pub enum ReadingKind:
     def stored_value(self, value: JsonValue) -> Result[Value, str]:
         """Validate the JSON payload and encode it in the value type assigned to this family."""
         match self:
-            ReadingKind.CallerInventory =>
+            ReadingKind.CallerInventory | ReadingKind.RustLiteralPlaces =>
                 return Ok(Value.List([Value.Text(string_value(name)?) for name in array_value(value)?]))
             ReadingKind.ProjectLock =>
                 if sorted(value.keys()) != ["digest", "manifest"]:
@@ -135,7 +138,7 @@ pub enum ReadingKind:
     def public_value(self, value: Value) -> Result[JsonValue, str]:
         """Decode a stored payload, preserving absent worker fields and refusing repeated ones."""
         match self:
-            ReadingKind.CallerInventory =>
+            ReadingKind.CallerInventory | ReadingKind.RustLiteralPlaces =>
                 return Ok(JsonValue.array([JsonValue.string(text(name)?) for name in items(value)?]))
             ReadingKind.ProjectLock =>
                 pair = tuple_items(value, 2)?

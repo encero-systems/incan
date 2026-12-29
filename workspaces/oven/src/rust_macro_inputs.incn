@@ -12,6 +12,7 @@ from toolchain import Toolchain
 from observation import load_ledger
 from retained_readings import installed_digest
 from manifest_fields import RUST_MACRO_INPUTS
+from rust_literal_reach import literal_unit_inputs
 from rust_macro_files import checked_macro_inputs
 from toml_fields import optional_strings, read_manifest
 from pub::incan_platform.error_text import io_result
@@ -183,8 +184,17 @@ def installed_native_edges(
 
 
 pub def macro_source_reach(project: Path, arguments: list[str]) -> Result[list[str], str]:
-    """The governed compiler's authored Rust sources and the consuming Loaf's declared macro inputs."""
-    return Ok(declared_macro_inputs(project)? + rust_source_files(project, arguments)?)
+    """
+    The consuming Loaf's declared macro inputs, the files its unit's Rust sources read through literal paths, and
+    those sources. The compile's grant, the unit's freshness and the request's capture all take this list, so a file
+    enters none of them without the others. A compile that names no Rust source has only the declared inputs.
+    """
+    declared = declared_macro_inputs(project)?
+    sources = rust_source_files(project, arguments)?
+    if len(sources) == 0 or not project.joinpath("loaf.toml").is_file():
+        return Ok(declared + sources)
+    roots = " ".join([argument for argument in arguments if argument.endswith(".rs")])
+    return Ok(declared + literal_unit_inputs(io_result(project.resolve())?, roots, declared + sources)? + sources)
 
 
 pub def rust_source_files(project: Path, arguments: list[str]) -> Result[list[str], str]:

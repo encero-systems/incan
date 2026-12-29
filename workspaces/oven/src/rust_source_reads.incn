@@ -6,6 +6,7 @@ from intake import ManifestReader
 from loaf_sources import rust_source_trees
 from manifest_fields import RUST_MACRO_INPUTS
 from observation import entered
+from rust_literal_reach import absolute_literals
 from rust_macro_files import checked_macro_inputs
 from rust_source_literals import rust_literal_inputs
 from source_file_names import SourceFileNames
@@ -139,6 +140,62 @@ pub def unselected_input_remedy(relative: str, origin: str) -> str:
         f'write inputs = ["{relative}"] under [rust.source] in {origin}/loaf.toml, '
         + "keeping any other inputs, then run `oven update NAME` from the consumer"
     )
+
+
+pub def refused_read_remedies(
+    project: Path, granted: list[str], diagnostics: str, denied: list[str] = [],
+) -> Result[str, str]:
+    """
+    One line for each file of the Loaf a contained compile was refused, saying what admits it.
+
+    `denied` holds the paths the system itself recorded; elsewhere the compiler's diagnostics name them. A name that is
+    no file of this Loaf, or one already granted, asks for no declaration.
+    """
+    root = project.resolve().map_err((error) => error.message())?
+    origin = GitStore.authored_path(project.0)?
+    held = set(granted)
+    absolute = absolute_literals(granted)
+    mut lines: list[str] = []
+    for name in denied + refused_names(diagnostics):
+        path = folded_path(root.0, name)
+        if path in held or not Path(path).is_file():
+            continue
+        if let Some(relative) = place_below(path, root.0):
+            line = refused_read_remedy(Path(path), relative, origin, absolute)
+            if line not in lines:
+                lines.append(line)
+    return Ok("".join(lines))
+
+
+def refused_names(diagnostics: str) -> list[str]:
+    """The quoted names on each diagnostic line that carries the system's refusal of an operation or a permission."""
+    mut names: list[str] = []
+    for line in diagnostics.split("\n"):
+        if "(os error 1)" in line or "(os error 13)" in line:
+            for mark in ["`", "\"", "'"]:
+                quoted = line.split(mark)
+                names.extend([quoted[index] for index in range(1, len(quoted), 2)])
+    return names
+
+
+def refused_read_remedy(path: Path, relative: str, origin: str, absolute: Dict[str, str]) -> str:
+    """
+    What admits one refused file of the Loaf: a relative path for a literal that names it absolutely, the stored
+    spelling for one that differs in case, a plain file for a linked one, and a declaration for any other.
+    """
+    if path.0 in absolute:
+        return (
+            f"`{relative}` is named by an absolute path at {absolute[path.0]}; "
+            + "use a path relative to the containing Rust file\n"
+        )
+    if let Ok(physical) = path.resolve():
+        if physical.0 == path.0:
+            unnamed = f"`{relative}` is not named by a literal path in this unit's Rust sources; "
+            return unnamed + unselected_input_remedy(relative, origin) + "\n"
+        if physical.0.lower() == path.0.lower():
+            stored = physical.0[len(physical.0) - len(relative):]
+            return f"`{relative}` is stored as `{stored}` in the Loaf at {origin}; use the stored spelling\n"
+    return f"`{relative}` is reached through a symbolic link; use a regular file in the Loaf at {origin}\n"
 
 
 def literal_read_closure(

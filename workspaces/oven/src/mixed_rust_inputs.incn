@@ -3,6 +3,7 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.native_compile_requests import EnvironmentBinding, MixedRustRequest
+from compiler_observations import select_compiler_observations
 from files import make_directory, read
 from graph_rust_inputs import discover
 from mixed_macro_compiler import dependency_path, feature_arguments, selection_arguments
@@ -60,6 +61,7 @@ pub def prepare_mixed_rust(unit: UnitDescription, toolchain: Toolchain) -> Resul
                 publish(recorded, read(pending)?)?
                 publish(stamp, key.digest)?
         # 3. Nothing in the portable key depends on where Oven stored the observations.
+        select_compiler_observations(key.compiler_observations)?
         mut ready = unit.clone()
         ready.mixed_rust_digest = key.digest
         ready.mixed_rust_refusal = key.refusal
