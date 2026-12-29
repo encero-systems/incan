@@ -259,6 +259,7 @@ def compile_retained_library(
     """
     Obtain a prepared library from the home bakery; its artifact directory becomes a disposable view of the fact.
     The caller supplies its selected toolchain and exact output path after dependency preparation is complete.
+    Test contexts consume each exact successful result once across their library and executable graphs.
 
     Compiler consumers bind its artifacts through the bakery's store-owned filename layout (`library_directory`),
     so a native closure never depends on a project's mutable view. A verifier-owned target can also reference its
@@ -271,9 +272,33 @@ def compile_retained_library(
     """
     # 1. Both source and native inputs contribute to the ordinary library key.
     key = unit_key(library, toolchain, compiler)?
-    if len(caller_names) > 0 and not library.open_native_callables:
-        return compile_caller_library(library, toolchain, output, key, provider_counts, project_view, caller_names)
-    return compile_keyed_library(library, toolchain, output, key, provider_counts, project_view)
+    # A test's library and executable can reach the same provider. Obtain its complete result once per context.
+    reusable = (toolchain.prepared_libraries is not None and key.refusal == "" and ordinary_compilation()
+        and provider_counts is None and library.preparation is None)
+    results = match reusable:
+        true => toolchain.prepared_libraries
+        false => None
+    selection = match results:
+        Some(_) => fingerprint(
+            [
+                library.project_root,
+                library.source,
+                output.0,
+                str(project_view),
+                key.digest,
+                key.replayed(),
+            ] + caller_names,
+        )?
+        None => ""
+    if let Some(prepared) = results:
+        if let Some(completed) = prepared.get(selection):
+            return Ok(completed)
+    completed = match len(caller_names) > 0 and not library.open_native_callables:
+        true => compile_caller_library(library, toolchain, output, key, provider_counts, project_view, caller_names)?
+        false => compile_keyed_library(library, toolchain, output, key, provider_counts, project_view)?
+    if let Some(prepared) = results:
+        prepared.retain(bakery()?, selection, completed)?
+    return Ok(completed)
 
 
 def compile_caller_library(

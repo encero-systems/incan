@@ -294,7 +294,7 @@ pub def test_a_test_command_prepares_each_unit_once() -> Result[None, str]:
     prepared = result?
     stopped?
     assert prepared == 2, f"one library and one test unit are prepared once each, observed {prepared} preparations"
-    return Ok(None)
+    return check_context_library_results(binary, scratch.path().joinpath("diagnostics"))
 
 
 def count_sealed_preparations(binary: str, root: Path, store: Path, trace: Path) -> Result[int, str]:
@@ -315,3 +315,50 @@ def count_sealed_preparations(binary: str, root: Path, store: Path, trace: Path)
             continue
         prepared += len([record for record in records if json_text_is(record, "key", NATIVE_RESOLUTION)])
     return Ok(prepared)
+
+
+def check_context_library_results(binary: str, root: Path) -> Result[None, str]:
+    """
+    Two test partitions share each workspace provider result and its console once, on cold, warm and edited commands.
+    A separate warning in the shared library remains visible, and each new command replays both units' warnings.
+    """
+    app = root.joinpath("app")
+    provider = root.joinpath("provider")
+    write_project(app)?
+    write(root.joinpath("loaf.toml"), '[workspace]\nmembers = ["app", "provider"]\n')?
+    make_directory(provider.joinpath("src"))?
+    write(provider.joinpath("loaf.toml"), '[project]\nname = "warning_provider"\nversion = "1"\n')?
+    write(app.joinpath("loaf.toml"), read(app.joinpath("loaf.toml"))?
+        + '\n[dependencies]\nwarning_provider = { path = "../provider" }\n')?
+    source = provider.joinpath("src/lib.incn")
+    original = 'pub def provided() -> int:\n    let picked = 0\n    let picked = 1\n    return picked\n'
+    write(source, original)?
+    write(app.joinpath("src/reader.incn"),
+        "from pub::warning_provider import provided\n\npub def total() -> int:\n"
+        + "    let local = 0\n    let local = provided()\n    return local\n")?
+    write(app.joinpath("src/test_second.incn"),
+        "from reader import total\n\ndef test_second() -> None:\n    assert total() == 1\n")?
+    store = root.joinpath("bakery")
+    result = context_library_diagnostics(binary, app, store, source, original)
+    stopped = stop_example_engine(binary, store)
+    result?
+    return stopped
+
+
+def context_library_diagnostics(binary: str, app: Path, store: Path, source: Path, original: str) -> Result[None, str]:
+    """Keep the source and selected store fixed across commands, changing the provider only on the last one."""
+    for phase in ["cold", "warm", "edited"]:
+        if phase == "edited":
+            write(source, original.replace("picked = 1", "picked = 2"))?
+            for name in ["test_total.incn", "test_second.incn"]:
+                module = app.joinpath("src").joinpath(name)
+                write(module, read(module)?.replace("total() == 1", "total() == 2"))?
+        outcome = Command.new(binary).args(["test", "src", "--fail-on-empty"]).current_dir(app.0)
+            .env("INCAN_BAKERY", store.0).env("OVEN_ENGINE_BINARY", binary).output()
+            .map_err((error) => str(error))?
+        errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+        assert outcome.status.success(), errors
+        for location in ["provider/src/lib.incn:3:9", "app/src/reader.incn:5:9"]:
+            shown = len(errors.split(location)) - 1
+            assert shown == 1, f"{phase}: {location} appeared {shown} times:\n{errors}"
+    return Ok(None)

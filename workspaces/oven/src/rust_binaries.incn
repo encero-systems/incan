@@ -28,6 +28,7 @@ from rust_freshness import relocate_dependencies
 from rust_bakery import claim_rust, rust_claim, rust_store, rust_unit_name, view_prior_evidence
 from bakery import fact_member, find, seal, staging, view
 from bakery_records import Fact
+from generated_members import MEMBER_FORMAT, producer_identity, reusable_members
 from bakery_registration import Registration, lease_build_unit
 from rust_activation import DependencyDomain
 from rust_manifest import RustBinary, RustFacet, package_environment
@@ -123,6 +124,7 @@ model PreparedRustBinary:
         link.require_current(self.name)?
         current = binary_key(
             self.directory, staged_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+            self.output_name,
         )?
         if current.digest != inputs.digest or not inputs_unchanged(
             staged_dependencies, observations, Some(Path(facet.project)), arguments,
@@ -222,7 +224,9 @@ pub def compile_binary(
         proposed = prior.path().joinpath(component(f"prior-{dependencies.name()}"))
         _ = view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
         discovery_scratch = Some(prior)
-    mut inputs = binary_key(directory, proposed, facet, request, arguments, link, selected_binary, declared.source_root)?
+    mut inputs = binary_key(
+        directory, proposed, facet, request, arguments, link, selected_binary, declared.source_root, output_name,
+    )?
     link.require_current(name)?
     toolchain = selected_toolchain(request)?
     trace_boundary(f"rust-binary.{output_name}.lookup")
@@ -242,6 +246,7 @@ pub def compile_binary(
     trace_boundary(f"rust-binary.{output_name}.scanned")
     inputs = binary_key(
         directory, discovered_dependencies, facet, request, arguments, link, selected_binary, declared.source_root,
+        output_name,
     )?
     trace_boundary(f"rust-binary.{output_name}.claim")
     held = claim_rust(store, f"binary {inputs.digest}")?
@@ -285,8 +290,11 @@ def view_baked_binary(
     match find(store, key.digest)?:
         None => return Ok(None)
         Some(fact) =>
-            if has_macro_grant(key) and fact_member(fact, f"{output_name}.{macro_receipt_name()}") is None:
-                return Err(f"{name}: governed Rust binary has no procedural macro compiler receipt")
+            mut required = [output_name, f"{output_name}.d"]
+            if has_macro_grant(key):
+                required.append(f"{output_name}.{macro_receipt_name()}")
+            if not reusable_members(fact, required):
+                return Ok(None)
             result = view_binary(store, fact, output_name, directory, key.provenance, execute, sysroot)?
             registration.commit([key.digest])?
             trace(f"unit {name} rust binary: reused")
@@ -437,10 +445,12 @@ def binary_key(
     link: SelectedExecutableLink,
     binary: RustBinary,
     source_root: str,
+    output_name: str,
 ) -> Result[Key, str]:
     """
     Use the same observed-source identity as libraries, refusing location-dependent embedded runtime paths. Evidence
-    that is absent or stale names no identity, so the caller scans before anything is hashed.
+    that is absent or stale names no identity, so the caller scans before anything is hashed. Generated producers
+    also bind the exact member name: library and binary harnesses can compile identical source and arguments.
     """
     facts = arguments + [f"domain={facet.domain.value()}", f"unstable={binary.unstable()}"] + binary.access.identity_lines()
     toolchain = selected_toolchain(request)?
@@ -452,7 +462,7 @@ def binary_key(
     test_source = match "--test" in arguments:
         true => binary.source
         false => ""
-    key = library_key(
+    mut key = library_key(
         Path(facet.project),
         directory,
         dependencies,
@@ -466,6 +476,9 @@ def binary_key(
         reader=request.manifests,
         test_source=test_source,
     )?
+    if key.digest != "":
+        key.digest = "sha256:" + producer_identity([key.digest, output_name])?
+        key.parts.append(f"members {MEMBER_FORMAT} {output_name}")
     if link.refusal != "":
         return Ok(refuse_binary_reuse(key, link.refusal))
     return Ok(refuse_absolute_runtime_path(key, arguments))

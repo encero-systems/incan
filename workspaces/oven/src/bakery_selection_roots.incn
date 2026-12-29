@@ -125,7 +125,7 @@ pub def stale_standalone_selectors(
     for key in store_result(keys_with_prefix(current, STANDALONE_PROGRAM_PREFIX))?:
         if let Some(data) = store_result(get(current, key))?:
             # A row this Oven does not write selects nothing, so it is stale.
-            if let Ok(unit) = decode_program(key, data):
+            if let Ok(Some(unit)) = decode_program(key, data):
                 if unit.identity in live and unit.warnings not in expired:
                     reachable.append((uses.get(unit.identity, 0), key))
                     continue
@@ -143,8 +143,8 @@ pub def displaced_standalone_selectors(current: Snapshot, store: Path, added: st
     for key in others:
         if let Some(data) = store_result(get(current, key))?:
             match decode_program(key, data):
-                Ok(unit) => units.append((key, unit.identity))
-                Err(_) => unreadable.append(key)
+                Ok(Some(unit)) => units.append((key, unit.identity))
+                _ => unreadable.append(key)
     uses = unit_uses(store, Some([identity for _, identity in units]))?
     dated = [(uses.get(identity, 0), key) for key, identity in units]
     return Ok(unreadable + beyond_latest(dated, STANDALONE_CACHE_LIMIT - 1))
@@ -159,8 +159,8 @@ def beyond_latest(dated: list[tuple[int, str]], limit: int) -> list[str]:
 def keep_descriptor(selected: Snapshot, key: str, mut roots: set[str]) -> Result[None, str]:
     """Mark the units named by a live, successfully decoded descriptor."""
     if let Some(data) = store_result(get(selected, key))?:
-        unit = decode_program(key, data)?
-        roots.add(unit.identity)
-        if unit.warnings != "":
-            roots.add(unit.warnings)
+        if let Some(unit) = decode_program(key, data)?:
+            roots.add(unit.identity)
+            if unit.warnings != "":
+                roots.add(unit.warnings)
     return Ok(None)

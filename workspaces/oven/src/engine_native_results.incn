@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from pub::incan_platform.store import Snapshot, get
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.error_text import io_result, store_result
 from bakery_views import read_view
 from bakery import fact_file, find, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
@@ -15,14 +15,15 @@ from rust_build import rust_output
 from rust_macro_inputs import declared_macro_inputs
 from shared_link import carriers_present, library_witness
 from unit import UnitDescription
-from view_directory import view_directory
+from view_directory import restore_directory_view
+from verification_execution_layout import verification_library_view
 
 
 pub def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
     """Open the exact descriptor visible at the supplied snapshot."""
     match store_result(get(selected, key))?:
         None => return Ok(None)
-        Some(data) => return Ok(Some(decode_program(key, data)?))
+        Some(data) => return decode_program(key, data)
 
 
 pub def restore_program(
@@ -35,7 +36,7 @@ pub def restore_program(
     Each library view the build bound and the project lost is viewed again from the Bakery, as the executable is, so
     `target` is left as the build left it. False tells the caller to resolve a missing carrier, a superseded
     executable, a missing warning result, a bound library unit the Bakery no longer holds, or a bound view that now
-    selects another unit.
+    selects another unit. Only current descriptors reach restoration; an obsolete stored layout is absent at lookup.
     """
     project = Path(executable_project_root(Path(unit.binary)))
     policies, _relaxed = macro_cache_policy(project)?
@@ -71,58 +72,70 @@ pub def unit_record(store: Path, unit: NativeUnit) -> Result[Option[Fact], str]:
 
 pub def program_views(unit: Borrowed[UnitDescription]) -> Result[list[str], str]:
     """
-    The library views a program's build bound, each with the unit it selects: the directory of every native library it
-    links and of every dependency Loaf it reaches, where that directory is a whole-unit Bakery view. A frozen
-    library's view names a membership snapshot instead, which an installation owns. Each directory is read once.
+    Record the exact selected library units and their project views, independently of decorative directory names.
 
-    A program links a library its project built from the Bakery's binding of that unit, so the view the build left in
-    the project's Rust output is found there instead: the directory of the crate that holds the linked archive's name.
+    1. Read each linked library or dependency view once and keep its selected unit identity.
+    2. Join the project's Rust views to those identities, without inferring identity from a generated filename.
+
+    This roster is captured only when publishing a program. Reuse reads its exact bindings and never lists target.
+    The work is linear in selected libraries plus the project's Rust slots; each directory selector is read once.
     """
-    mut directories: list[str] = []
+    # 1. Immutable Bakery layouts select units too, but only mutable project views need restoring under target.
+    mut directories = [Path(native.path).parent().0 for native in unit.externs]
+    directories += [loaf.dir for loaf in unit.loaves if loaf.is_dependency()]
     mut seen: set[str] = set()
-    output = rust_output(Path(unit.project_root), unit.profile)
-    mut built: list[Path] = []
-    if output.is_dir():
-        built = output.iterdir().map_err((error) => f"cannot {error.message()}")?
-    for native in unit.externs:
-        linked = Path(native.path)
-        directories.append(linked.parent().0)
-        for candidate in built:
-            if candidate.name().startswith(f"{native.name}-") and candidate.joinpath(linked.name()).is_file():
-                directories.append(candidate.0)
-    for loaf in unit.loaves:
-        if loaf.is_dependency():
-            directories.append(loaf.dir)
+    mut selected: set[str] = set()
     mut views: list[str] = []
     for directory in directories:
         if directory in seen:
             continue
         seen.add(directory)
         if let Some(view) = read_view(Path(directory))?:
-            if view.recorded_layout() is not None:
+            selected.add(view.identity)
+            if view.recorded_layout() is None:
+                views.append(f"{directory}\t{view.identity}")
+    # 2. A generated prefix is decorative; the selector certifies which selected unit each slot contains.
+    output = rust_output(Path(unit.project_root), unit.profile)
+    if output.is_dir():
+        for directory in output.iterdir().map_err((error) => f"cannot {error.message()}")?:
+            if directory.0 in seen:
                 continue
-            views.append(f"{directory}\t{view.identity}")
+            seen.add(directory.0)
+            if let Some(view) = read_view(directory)?:
+                if view.identity in selected and view.recorded_layout() is None:
+                    views.append(f"{directory.0}\t{view.identity}")
     return Ok(views)
 
 
 def restore_bound_views(store: Path, views: list[str]) -> Result[bool, str]:
     """
-    View each library unit a program's build bound back into its directory when that view is gone; nothing compiles.
+    Validate each bound library's exact members and companions, restoring absent or stale views; nothing compiles.
     False when the Bakery no longer holds a lost unit, or a view in place selects another unit than the build bound.
     """
+    mut by_unit: Dict[str, list[tuple[Path, bool]]] = {}
+    mut needs_bindings = false
     for entry in views:
         binding = entry.split("\t")
         if len(binding) != 2:
             return Err("malformed bound library view")
+        if binding[1] not in by_unit:
+            by_unit[binding[1]] = []
         directory = Path(binding[0])
-        match read_view(directory)?:
-            Some(view) =>
-                if view.identity != binding[1]:
-                    return Ok(false)
-            None =>
-                match find(store, binding[1])?:
-                    None => return Ok(false)
-                    Some(fact) => _ = view_directory(store, fact, directory)?
+        private = verification_library_view(directory)?
+        needs_bindings = needs_bindings or private
+        by_unit[binding[1]].append((directory, private))
+    # Resolve the shared store once only when private filename bindings need an absolute source.
+    physical = match needs_bindings:
+        true => io_result(store.resolve())?
+        false => store
+    # Several physical views can select one unit; read and verify its immutable fact only once.
+    for identity in by_unit.keys():
+        fact = match find(physical, identity)?:
+            None => return Ok(false)
+            Some(found) => found
+        for directory, private in by_unit[identity]:
+            if not restore_directory_view(physical, fact, directory, private)?:
+                return Ok(false)
     return Ok(true)
 
 

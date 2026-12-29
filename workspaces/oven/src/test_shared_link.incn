@@ -35,10 +35,13 @@ from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain
 from toolchain_types import NativeCrate
 from unit import UnitDescription
+from unit_publication import record_path, record_payload
+from observation import file_metadata
 from unit_transport import CompilerSourceCapture
 from unit_freshness import Key, fingerprint, unit_key
 from view_directory import view_directory
 from pub::incan_platform.error_text import io_result, store_result
+from test_project_view_fixtures import verify_reused_project_views
 
 
 pub def test_development_executables_link_installed_carriers_from_the_home() -> Result[None, str]:
@@ -267,25 +270,42 @@ pub def test_a_reused_program_views_again_the_library_its_build_bound_when_targe
     identity = "sha256:" + fingerprint(["the bound library"])?
     held = claim(store, identity)?
     staged = staging(store, identity)?
-    write(staged.joinpath("libapp_native.rlib"), "library")?
-    fact = seal(store, identity, staged, "rust", "app_native", [], "test")?
+    archive = staged.joinpath("libapplication_native.rlib")
+    write(archive, "library")?
+    record_payload(archive, identity).map_err((error) => f"recording fixture archive: {error}")?
+    fact = seal(store, identity, staged, "rust", "application_native", [], "test")?
     drop(held)
-    library = target.joinpath("incan").joinpath("rust").joinpath("debug").joinpath("app_native-0123456789abcdef")
-    assert view_directory(store, fact, library)?
+    library = target.joinpath("incan").joinpath("rust").joinpath("debug").joinpath("application_nati-generated-slot")
+    assert view_directory(store, fact, library).map_err((error) => f"publishing initial view: {error}")?
     # A build links the library from the Bakery's binding of the unit its view selects, not from the view.
-    bound = bind_library_fact(store, fact)?
+    bound = bind_library_fact(store, fact).map_err((error) => f"binding fixture library: {error}")?
     mut linked = unit.clone()
-    linked.externs = [NativeCrate(name="app_native", path=bound.joinpath("libapp_native.rlib").0)]
-    mut program = linked_unit(store, made)?
+    linked.externs = [NativeCrate(name="application_native", path=bound.joinpath("libapplication_native.rlib").0)]
+    mut program = linked_unit(store, made).map_err((error) => f"reading fixture program: {error}")?
     program.views = program_views(linked)?
     assert program.views == [f"{library.0}\t{identity}"]
-    stored = decode_program("project-descriptor", program.encoded("project-descriptor")?)?
+    stored = match decode_program("project-descriptor", program.encoded("project-descriptor")?)?:
+        Some(found) => found
+        None => return Err("the current descriptor was absent")
     assert stored == program
-    assert restore_program(store, stored)?
+    assert restore_program(store, stored).map_err((error) => f"validating initial view: {error}")?
+    # The selector survives either missing member; reuse must remake the complete publication, not trust the marker.
+    member = library.joinpath("libapplication_native.rlib")
+    for missing in [record_path(member), member]:
+        original_member = file_metadata(member)?
+        io_result(missing.unlink()).map_err((error) => f"removing {missing.0}: {error}")?
+        restored_pair = restore_program(store, stored).map_err(
+            (error) => f"restoring missing {missing.0}: {error}",
+        )?
+        assert restored_pair, "an incomplete library view was not restored"
+        assert member.is_file() and record_path(member).is_file(), "reuse left an incomplete publication"
+        if missing.0 != member.0:
+            assert file_metadata(member)? == original_member, "repairing a companion recopied its intact payload"
     # 2. Deleting `target` takes both views with it; the restore puts both back and starts no compiler.
-    io_result(target.remove_tree())?
-    assert restore_program(store, stored)?, "a reused program left the library view its build bound out of target"
-    assert read(library.joinpath("libapp_native.rlib"))? == "library"
+    io_result(target.remove_tree()).map_err((error) => f"removing target: {error}")?
+    restored_target = restore_program(store, stored).map_err((error) => f"restoring removed target: {error}")?
+    assert restored_target, "a reused program left the library view its build bound out of target"
+    assert read(library.joinpath("libapplication_native.rlib"))? == "library"
     restored = match read_view(library)?:
         Some(view) => view.identity
         None => ""
@@ -295,11 +315,13 @@ pub def test_a_reused_program_views_again_the_library_its_build_bound_when_targe
     # 3. Another unit's view stays as it is, and a unit missing from the Bakery cannot be viewed again.
     write_view(library, ViewSelection(identity="sha256:" + fingerprint(["another library"])?))?
     assert not restore_program(store, stored)?, "a program was restored over a view of another library unit"
-    io_result(library.remove_tree())?
+    io_result(library.remove_tree()).map_err((error) => f"removing alternate view: {error}")?
     mut unbaked = stored.clone()
     unbaked.views = [f"{library.0}\tsha256:" + fingerprint(["a library the Bakery never held"])?]
     assert not restore_program(store, unbaked)?, "a program was restored without a library unit to view"
-    return Ok(None)
+    return verify_reused_project_views(root.joinpath("ordinary-project")).map_err(
+        (error) => f"ordinary project reproduction: {error}",
+    )
 
 
 pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_index() -> Result[None, str]:
@@ -692,7 +714,9 @@ def indexed_payload(store: Path) -> Result[str, str]:
         None => return Err("the standalone index disappeared")
         Some(data) =>
             assert data[:4] == b"CRMB", "the standalone index must carry a typed descriptor"
-            unit = decode_program(selector, data)?
+            unit = match decode_program(selector, data)?:
+                Some(found) => found
+                None => return Err("the current standalone descriptor was absent")
             assert Path(unit.binary).name() == unit.binary
             return Ok(unit.payload)
 

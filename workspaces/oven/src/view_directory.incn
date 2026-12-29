@@ -50,6 +50,34 @@ pub def view_test_dependencies(store: Path, fact: Fact, destination: Path) -> Re
     return publish_directory_view(canonical, fact, destination, "", true)
 
 
+pub def restore_directory_view(
+    store: Path, fact: Fact, destination: Path, link_test_inputs: bool = false,
+) -> Result[bool, str]:
+    """
+    Keep or restore this exact selected unit under one view lock; false preserves another unit's selection.
+
+    A selector alone does not certify complete members or their producer companions. Validate this unit's exact
+    roster, replacing an incomplete or foreign binding atomically through the ordinary view publisher. Private
+    verifier views retain their read-only bindings when selected by the caller, which supplies the physical store
+    root for those bindings. A linked directory is replaced without following its selector.
+    """
+    clock = begin_work()
+    held = write_view_lock(destination)?
+    mut same = false
+    if not destination.is_symlink():
+        if let Some(selected) = read_view(destination)?:
+            if selected.identity != fact.identity:
+                return Ok(false)
+            same = true
+    if same and not link_test_inputs:
+        repair_view(store, fact, destination)?
+        return Ok(true)
+    changed = view_unit_directory(store, fact, destination, "", link_test_inputs, Some(same))?
+    if changed:
+        record_work(Operation.BakeryView, destination.0, clock)
+    return Ok(true)
+
+
 def publish_directory_view(
     store: Path, fact: Fact, destination: Path, prefix: str, link_test_inputs: bool,
 ) -> Result[bool, str]:
@@ -63,6 +91,7 @@ def publish_directory_view(
 
 def view_unit_directory(
     store: Path, fact: Fact, destination: Path, prefix: str = "", link_test_inputs: bool = false,
+    known_selection: Option[bool] = None,
 ) -> Result[bool, str]:
     """
     Make the directory `destination` a view of a whole unit, or of its files below `prefix`.
@@ -70,6 +99,8 @@ def view_unit_directory(
     1. Keep a complete view of the selected unit.
     2. Assemble and settle a replacement in private sibling scratch.
     3. Swap in the complete directory, including its whole-unit selection when applicable.
+
+    `known_selection` reuses a selector read by the caller under the same exclusive lock, avoiding a second read.
     """
     # 1. An intact view keeps every member's file generation.
     mut files = fact.files.clone()
@@ -81,7 +112,9 @@ def view_unit_directory(
     if let Some(authored) = archive:
         files = [file for file in files if not authored.replaces(file)]
     mut same_identity = prefix != ""
-    if prefix == "":
+    if let Some(known) = known_selection:
+        same_identity = known
+    elif prefix == "":
         if let Some(selection) = read_view(destination)?:
             same_identity = selection.identity == fact.identity
     if (
@@ -419,7 +452,7 @@ pub def repair_view(store: Path, fact: Fact, directory: Path) -> Result[None, st
     """
     Repair members of a verified unit view independently, preserving every intact member's file generation.
 
-    The caller holds the project's exclusive lock and has verified its marker against the selected Bakery;
+    The caller holds the view's exclusive lock and has verified its marker against the selected Bakery;
     each damaged member is atomically replaced from its verified canonical payload instead of replacing its siblings.
     Producer records already bound to intact views stay bound to them. A linked directory is replaced without
     modifying its referent.

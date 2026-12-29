@@ -3,6 +3,7 @@
 from std.json import JsonValue
 from pub::internal_models.unit_document import UnitNativeCrateRecord, unit_schema
 from native_closure_input import NativeClosureInput
+from prepared_library_results import PreparedLibraryResults
 from compiler_record_admission import CompilerRecordPin
 
 
@@ -55,6 +56,8 @@ pub model Toolchain:
     pub request_console: Option[str] = None
     # Published linking fields are read once within this selection.
     pub native_closures: NativeClosureInput = NativeClosureInput()
+    # Test collection shares complete library results across its context's dependency graphs, never across commands.
+    pub prepared_libraries: Option[PreparedLibraryResults] = None
     pub registry_lock: str = ""
     pub c_compiler: str = ""
     # Explicit target facts for synthetic or cross-target toolchains; empty selects rustc's reported host.

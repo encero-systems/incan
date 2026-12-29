@@ -1025,6 +1025,7 @@ def view_baked_library(
     if not baked_rust(
         store, identity, directory, facet.project, name, toolchain.sysroot,
         private_test_view=request.private_rust_test_views, requires_macro_receipt=has_macro_grant(native),
+        required_members=["library.d", "library.portable-inputs", f"{declared.crate_name}.incngraph"],
     )?:
         return Ok(None)
     marker = declaration_set(directory.joinpath(f"{declared.crate_name}.incngraph"))

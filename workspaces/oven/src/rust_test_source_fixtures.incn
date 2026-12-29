@@ -1,6 +1,20 @@
 """Exercise exact Rust harness selection and admission without changing the existing reporting fixture."""
 
 from std.fs import Path
+from std.environ import get_or
+from rust::std::process import Command, Output, Stdio
+from bakery import fact_member, find, seal, staging
+from generated_members import (
+    MEMBER_FORMAT,
+    forget_member_misses,
+    producer_identity,
+    rejected_members,
+    reusable_members,
+)
+from rust_bakery import rust_unit_name
+from rust_target import decoded
+from unit_freshness import fingerprint
+from unit_publication import record_path, verified_payload
 from pub::incan_platform.error_text import io_result
 from files import make_directory, write
 from rust_build import RustBuild
@@ -69,7 +83,7 @@ pub def verify_test_source_selection() -> Result[None, str]:
 pub def verify_conventional_test_units() -> Result[None, str]:
     """
     1. Prepare flat and directory harnesses, with included modules and data and invalid unselected neighbors.
-    2. Check the compiled test identities and run each conventional harness through the normal test producer.
+    2. Keep shared-source library/binary harnesses distinct and reusable; execute every selected conventional harness.
     3. Observe edits to the selected integration root without admitting unselected neighboring files.
     4. Refuse two conventional roots that claim one harness name before either can replace the other.
     """
@@ -78,9 +92,12 @@ pub def verify_conventional_test_units() -> Result[None, str]:
     # 1. The production library and each integration root carry one observable passing test.
     for directory in ["src", "tests/directory", "tests/support", "benches", "examples"]:
         make_directory(project.joinpath(directory))?
-    write(project.joinpath("loaf.toml"), "[project]\nname='test_selection'\nversion='1.0.0'\n[rust]\ntype='lib'\n")?
+    manifest = "[project]\nname='test_selection'\nversion='1.0.0'\n[rust]\ntype='lib'\n"
+    mut shared = "[[rust.bin]]\nname='test_selection'\npath='src/lib.rs'\n"
+    shared += "[[rust.bin]]\nname='test-selection'\npath='src/lib.rs'\n"
+    write(project.joinpath("loaf.toml"), manifest + shared)?
     library = "/// Return the library value.\npub fn value() -> u32 { 7 }\n"
-    write(project.joinpath("src/lib.rs"), library + "#[test]\nfn unit() { assert_eq!(value(), 7); }\n")?
+    write(project.joinpath("src/lib.rs"), library + "fn main() {}\n#[test]\nfn unit() { assert_eq!(value(), 7); }\n")?
     entry = project.joinpath("tests/integration.rs")
     passing = "#[test]\nfn answers() { assert_eq!(test_selection::value(), 7); }\n"
     write(entry, passing)?
@@ -101,19 +118,32 @@ pub def verify_conventional_test_units() -> Result[None, str]:
         toolchain_search=toolchain.search,
     )
     programs = build_rust_test_units(request, false)?
-    assert len(programs) == 3
-    expected = [["unit"], ["included::nested"], ["answers"]]
+    assert len(programs) == 5
+    identities = [verified_payload(Path(program.view))?.identity for program in programs[:3]]
+    assert len(set(identities)) == 3, "shared-source harnesses reused another executable's stored member key"
+    expected = [["unit"], ["unit"], ["unit"], ["included::nested"], ["answers"]]
     for program, names in zip(programs, expected):
         cases = selected_rust_cases(program, project, request.rustc, ProgramPolicy(), request.profile)?
         assert [test_case.name for test_case in cases] == names
         assert run_session(cases, RunnerOptions(), 0)? == 0
+    warm = member_probe(project, ["test", project.0, "--rust-only", "--fail-on-empty"])?
+    warm_text = decoded(warm.stdout)
+    assert warm.status.success(), warm_text + decoded(warm.stderr)
+    assert len([line for line in warm_text.split("\n") if line.startswith("compiled ")]) == 0, warm_text
+    # Qualification uses one native namespace for both public binary spellings; their stored members still differ.
+    for first in [true, false]:
+        built = member_probe(project, ["build", project.0, "--profile", "release"])?
+        built_text = decoded(built.stdout)
+        assert built.status.success(), built_text + decoded(built.stderr)
+        if not first:
+            assert len([line for line in built_text.split("\n") if line.startswith("compiled ")]) == 0, built_text
     # 3. An edited root must execute its new assertion, while the production library and other harness stay reusable.
     write(entry, "#[test]\nfn answers() { assert_eq!(test_selection::value(), 8); }\n")?
     changed = build_rust_tests(request)?
-    assert run_rust_harness(Path(changed[2]), project, request.rustc)? == 1
+    assert run_rust_harness(Path(changed[-1]), project, request.rustc)? == 1
     write(entry, passing)?
     restored = build_rust_tests(request)?
-    assert run_rust_harness(Path(restored[2]), project, request.rustc)? == 0
+    assert run_rust_harness(Path(restored[-1]), project, request.rustc)? == 0
     # 4. Name collisions are source-selection errors, not overwrites of an earlier successful executable.
     make_directory(project.joinpath("tests/integration"))?
     write(project.joinpath("tests/integration/main.rs"), "")?
@@ -129,3 +159,69 @@ def refused_test_input(project: Path, entry: str, input: str) -> Result[None, st
         Ok(_) => return Err(f"a selected test admitted {input}")
         Err(reason) => assert "not among the declared Rust sources" in reason, reason
     return Ok(None)
+
+
+pub def verify_old_named_binary_fact(project: Path, binary: Path, identity: str) -> Result[None, str]:
+    """
+    1. Construct an authenticated fact with old member names under the current input identity in a private Bakery.
+    2. Require the ordinary build to compile the unreadable unit once, preserving its old local outputs.
+    3. Require the complete replacement fact and a second ordinary build with no native compilation.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("bakery")
+    name = binary.name()
+    unit_name = rust_unit_name("binary", name, "")
+    # 1. This is a stored producer, not a hand-edited home record or a reader for old spellings.
+    assert producer_identity([identity])? == fingerprint([MEMBER_FORMAT, identity])?
+    assert producer_identity([identity])? != fingerprint([identity])?
+    pending = staging(store, identity, 0)?
+    old_name = name + "-old-tests"
+    for source, member in [(binary, old_name), (Path(binary.0 + ".d"), old_name + ".d")]:
+        _ = io_result(source.copy(pending.joinpath(member), true, true))?
+    old = seal(store, identity, pending, "rust binary", unit_name, [], "earlier member layout")?
+    assert fact_member(old, name) is None
+    retained = binary.parent().joinpath(old_name)
+    write(retained, "earlier local output stays")?
+    # 2. Both the initial lookup and the lookup after taking the claim must treat the absent member as a miss.
+    rebuilt = member_probe(project, ["build", project.0, "--profile", "release"], Some(store))?
+    text = decoded(rebuilt.stdout)
+    diagnostic = decoded(rebuilt.stderr)
+    assert rebuilt.status.success(), text + diagnostic
+    assert len([line for line in text.split("\n") if line == f"compiled {name}"]) == 1, text
+    assert len(diagnostic.split("required member ")) == 2, diagnostic
+    assert "is absent; rebuilding producer" in diagnostic, diagnostic
+    assert record_path(binary).is_file()
+    assert retained.read_text("utf-8", "strict").map_err((error) => error.message())? == "earlier local output stays"
+    # 3. Sealing replaces the incomplete row instead of retaining an incompatible executable alternative.
+    current = match find(store, identity)?:
+        Some(fact) => fact
+        None => return Err("the rebuilt member fact is absent")
+    assert fact_member(current, name) is not None and fact_member(current, name + ".d") is not None
+    assert fact_member(current, old_name) is None
+    # A persistent settlement releases its miss ledger before accepting another request.
+    assert not reusable_members(old, [name])
+    assert rejected_members(old)
+    forget_member_misses()
+    assert not rejected_members(old)
+    warm = member_probe(project, ["build", project.0, "--profile", "release"], Some(store))?
+    warm_text = decoded(warm.stdout)
+    assert warm.status.success(), warm_text + decoded(warm.stderr)
+    assert len([line for line in warm_text.split("\n") if line.startswith("compiled ")]) == 0, warm_text
+    assert f"reused {name}" in warm_text, warm_text
+    return Ok(None)
+
+
+def member_probe(project: Path, arguments: list[str], store: Option[Path] = None) -> Result[Output, str]:
+    """Use the ordinary command with its debug miss log and an optional private test Bakery."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.args(arguments).current_dir(project.0)
+    if let Some(selected) = store:
+        command.env("INCAN_BAKERY", selected.0)
+    command.env("OVEN_TRACE", "-").env_remove("INCAN_ENGINE_TRACE")
+    return command.stdin(Stdio.null()).output().map_err((error) => f"cannot run {binary}: {error}")
+
+
+pub def repeated_name(part: str, count: int) -> str:
+    """Construct the same long-name fixture bytes without relying on inline repetition inference."""
+    return "".join([part for _index in range(count)])
