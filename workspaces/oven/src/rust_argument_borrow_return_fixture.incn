@@ -192,15 +192,21 @@ model FanoutGraph:
         scope = OutputSlots(origin="rustapp", identity_profile=IDENTITY_PROFILE)
         prefix = "function:pub::rustapp::control::unchanged_marker|incan.source-signature/2:sha256:"
         mut controls: list[str] = []
+        mut matched = 0
         for encoded in family_outputs(graph, "local", CHECKER_PROFILE, Some(scope))?:
             key = decode_record_key(encoded)?
             if not key.identity.startswith(prefix):
                 continue
+            matched += 1
             if let Some(record) = reusable_evaluation(graph, key, CHECKER_PROFILE)?:
                 if record.value_digest != "":
                     controls.append(record.value_digest)
         if len(controls) != 1:
-            return Err(f"10.3 independent control has {len(controls)} selected checked owners")
+            return Err(
+                f"10.3 independent control has {len(controls)} reusable checked owners; "
+                + f"matched={matched}; origin=rustapp; profile={CHECKER_PROFILE}; "
+                + f"view={self.view[:160]}; graph={graph.digest[:80]}; owner={prefix}",
+            )
         return Ok(controls[0])
 
 

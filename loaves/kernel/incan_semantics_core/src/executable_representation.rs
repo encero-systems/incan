@@ -143,7 +143,8 @@ use crate::body_ir::{
 /// loop items and match payloads of a generic frame that its body only reads.
 /// Version 77 publishes complete file indexes, Unicode widths and native projection maps beside callable fragments.
 /// Version 78 replaces generic metadata projections with declared typed sharing pools. Earlier records are rebuilt.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 78;
+/// Version 79 removes native meanings from checked owners and namespace publication inputs; lowering computes frames.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 79;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -167,19 +168,6 @@ struct TraitFieldBindings {
 /// accept and refuse the same artifact depending only on how it was opened.
 pub const MAX_SURFACE_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// A native frame meaning tied to the exact prepared nominal scope of its authenticated source owner.
-/// The checker must first admit current physical inputs; runtime preparation may change only the selected body's
-/// nominal bindings, which must match `scope` before `body` can replace a full-frame computation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedNativeMeaning {
-    /// Complete native frame digest computed by the producing compiler.
-    pub body: String,
-    /// Complete prepared nominal-scope digest from the same native activation.
-    pub scope: String,
-    /// Leading documentation is outside the physical replay witness but remains part of the full native frame.
-    pub documentation: Option<String>,
-}
-
 /// The native checked owner restored from a typed executable record.
 ///
 /// The module identity and logical source retain the provenance that a whole-module container otherwise supplies.
@@ -198,8 +186,6 @@ pub struct EncodedOwnerRepresentation {
     /// Producer-computed checked body meaning, authenticated with this graph owner and reused only after the current
     /// checker accepts its physical inputs. Inline callable products carry their own fingerprints instead.
     pub meaning: Option<String>,
-    /// Native preparation proof carried by the same authenticated graph owner, after current physical admission.
-    pub native_meaning: Option<std::sync::Arc<PreparedNativeMeaning>>,
     /// Previous coordinates in the frontend's stable syntax-path order. Graph-only and bounded independently of the
     /// body.
     pub coordinates: Vec<(u32, u32)>,

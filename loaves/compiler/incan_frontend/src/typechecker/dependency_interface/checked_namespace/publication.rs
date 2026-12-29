@@ -1,6 +1,6 @@
 //! Library-specific namespace facts remain under the existing source and dependency identity.
 
-use super::{Arc, BTreeMap, CanonicalSymbolId, CheckedNamespaceInterface, HashMap, Symbol, SymbolKind};
+use super::{Arc, CanonicalSymbolId, CheckedNamespaceInterface, HashMap, Symbol, SymbolKind};
 
 /// Raw declaration inputs written with the namespace in its one typed record.
 #[derive(Clone, Debug)]
@@ -70,33 +70,9 @@ impl CheckedNamespaceInterface {
             registry_descriptions = facts.registry.descriptions.len(),
             registry_entries = facts.registry.explicit_entries.len(), operations = facts.operations.len(),
             generated_members = facts.generated_members.len(), native_queries = facts.native_queries.len(),
-            native_meanings = facts.native_meanings.len(), entry = facts.entry.is_some())
+            entry = facts.entry.is_some())
         .entered();
         self.publication_inputs = Some(inputs);
-    }
-
-    /// Complete source-owned native facts before publishing the library namespace, consuming the unique capsule.
-    /// No declaration or body payload is copied; package publication retains only its own mutable projections.
-    pub fn complete_publication(
-        &mut self,
-        meanings: std::collections::BTreeMap<
-            incan_semantics_core::CompilerNodeId,
-            Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
-        >,
-    ) -> Result<(), String> {
-        let Some(publication) = self.publication.as_mut() else {
-            return Ok(());
-        };
-        let value = Arc::get_mut(&mut publication.value)
-            .ok_or("library publication was retained before its native facts completed")?;
-        let mut selected: BTreeMap<_, _> = std::mem::take(&mut value.native_meanings).into_iter().collect();
-        selected.extend(meanings);
-        value.native_meanings = selected.into_iter().collect();
-        value.validate()?;
-        publication.encoded = value
-            .to_bytes()
-            .map_err(|why| format!("library namespace {} publication encode: {why}", self.module_name))?;
-        Ok(())
     }
 
     /// Keep the checked nominal names required to validate and render the library's API documentation.

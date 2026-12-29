@@ -44,11 +44,6 @@ pub struct ModulePublication {
     pub capabilities: Vec<CapabilityDeclarationInfo>,
     /// Successful native queries plus explicit native import paths.
     pub native_queries: BTreeSet<String>,
-    /// Physically admitted source owners' native frame meanings, completed by the same native publication.
-    pub native_meanings: Vec<(
-        incan_semantics_core::CompilerNodeId,
-        Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
-    )>,
     /// Explicit public native imports, whose trait and standard-library facts must be retained.
     pub public_native: BTreeSet<String>,
     /// The module's program entry, its module-level `main` with or without `pub`, declared as a public function is.
@@ -75,7 +70,6 @@ impl ModulePublication {
                 .capabilities
                 .windows(2)
                 .any(|pair| pair[0].capability >= pair[1].capability)
-            || self.native_meanings.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || self
                 .program_entry
                 .as_ref()

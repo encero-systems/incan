@@ -536,8 +536,8 @@ pub def settled_library(
 
 def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pending, console: str) -> Result[Ready, str]:
     """
-    Check the captured build reach, publish its capture with the source projections a successful check prepared, and
-    return no native selection or execution lease.
+    Check the captured source reach, publish its capture with the completed check's projections and clean owners,
+    and return no native selection or execution lease.
     """
     checking = begin()
     reading = read_counts()
@@ -564,7 +564,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     end_request_reads()
     graph_demands = finish_graph_demands()
     read = read_counts()
-    outcome = result?
+    mut outcome = result?
     record(Operation.EngineUnit, pending.capture.revision, checking)
     if let Some(stopped) = outcome.preparation_stop:
         # A trust stop precedes compiler work and leaves the previous capture selected.
@@ -584,31 +584,27 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     mut status = CompletionStatus.Success
     if outcome.code != 0:
         status = CompletionStatus.Failed
-    # A requested report shows that a check produced no unit, no plans and no native bake, and which bodies it checked.
-    mut checked = ProgramOutcome(
-        code=outcome.code,
-        index_pages=read.pages - reading.pages,
-        keys_listed=read.listed - reading.listed,
-        store_frames_read=read.records - reading.records,
-        store_frame_bytes=read.bytes - reading.bytes,
-        store_decoded_bytes=read.decoded - reading.decoded,
-        store_metadata_bytes_copied=read.copied - reading.copied,
-        store_index_bytes_checked=read.index_bytes_checked - reading.index_bytes_checked,
-        store_digest_only_payload_bytes=read.digest_only_payload_bytes - reading.digest_only_payload_bytes,
-        store_digest_only_reads=read.digest_only_reads - reading.digest_only_reads,
-        frame_reads=frame_reads,
-        graph_demands=graph_demands,
-        body_evaluations=outcome.body_evaluations,
-        body_reuses=outcome.body_reuses,
-        body_page_writes=outcome.body_page_writes,
-        body_page_decodes=outcome.body_page_decodes,
-    )
+    # Preserve the shared request's retained owners and carried evaluations through publication, as a build does.
+    mut checked = match take(outcome.records):
+        Some(records) => records
+        None => ProgramOutcome(code=outcome.code, console=outcome.console)
+    checked.index_pages = read.pages - reading.pages
+    checked.keys_listed = read.listed - reading.listed
+    checked.store_frames_read = read.records - reading.records
+    checked.store_frame_bytes = read.bytes - reading.bytes
+    checked.store_decoded_bytes = read.decoded - reading.decoded
+    checked.store_metadata_bytes_copied = read.copied - reading.copied
+    checked.store_index_bytes_checked = read.index_bytes_checked - reading.index_bytes_checked
+    checked.store_digest_only_payload_bytes = read.digest_only_payload_bytes - reading.digest_only_payload_bytes
+    checked.store_digest_only_reads = read.digest_only_reads - reading.digest_only_reads
+    checked.frame_reads = frame_reads
+    checked.graph_demands = graph_demands
     run = hexlify(pending.request)
     capture = take(captured.transaction)
     mut snapshot = captured.snapshot.digest.clone()
     mut observation = ""
     mut incomplete = ""
-    # A successful check keeps its projections: they publish with its capture, and report, through the build's route.
+    # A completed check keeps its projections: they publish with its capture, and report, through the build's route.
     mut published: Option[Snapshot] = None
     if let Some(projections) = outcome.projections:
         published = published_check(
@@ -655,7 +651,7 @@ def published_check(
     proofs: bool, run: str, counters: CaptureCounters, mut checked: BorrowedMut[ProgramOutcome],
 ) -> Result[Option[Snapshot], str]:
     """
-    Publish a successful check's source projections with its capture in one generation, reconciled under the
+    Publish a completed check's source projections with its capture in one generation, reconciled under the
     publication lock exactly as a build's graph writes are, so the next check of unchanged sources projects nothing.
     Nothing is published when the shared graph moved under a conflicting source; the caller then publishes the capture
     alone, as a check did before it kept projections.

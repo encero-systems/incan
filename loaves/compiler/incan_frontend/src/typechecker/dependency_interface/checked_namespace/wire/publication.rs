@@ -36,12 +36,6 @@ impl Project for super::super::NamespacePublication {
     }
 }
 
-model! { incan_semantics_core::executable_representation::PreparedNativeMeaning {
-    body: 0x230d8358dc8e,
-    scope: 0x5f161c914988,
-    documentation: 0xcaf9f906b16a,
-} }
-
 impl crate::library_publication::ModulePublication {
     /// Encode checked publication facts with their one compiler-owned typed dictionary.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {

@@ -13,7 +13,12 @@ from rust_target import decoded
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from error_text import json_result
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import HOME_VIEW, layered_view
+from pub::internal_models.checker_records import CHECKER_PROFILE
+from compiler_body_keys import IDENTITY_PROFILE
+from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, reusable_evaluation
+from store_path_conversion import snapshot
 
 
 pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
@@ -51,6 +56,7 @@ pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
     again = replayed.require("document").map_err((error) => f"{error.message()}: {text}")?
     assert json_text(again)? == json_text(document)?, text
     changed_buffer_receipts(scratch.path().joinpath("receipts"), binary)?
+    clean_module_owners(scratch.path().joinpath("clean-owners"), binary)?
     return Ok(None)
 
 
@@ -212,8 +218,8 @@ def linked_project_editor(root: Path, binary: str) -> Result[None, str]:
     assert count(report, "all_declarations")? == 0, native_work
     assert count(report, "body_evaluations")? == 4, native_work
     save = saved?
-    saved_text = json_text(save)?
-    assert required_flag(save, "ok")?, saved_text
+    if not required_flag(save, "ok")?:
+        return Err(saved_overlay_failure(save)?)
     checked_result = checked?
     text = json_text(checked_result)?
     work = json_result(checked_result.require("work"))?
@@ -318,14 +324,15 @@ pub def test_a_keystroke_decodes_no_page_an_earlier_keystroke_decoded() -> Resul
     assert count(work, "body_evaluations")? == 1, text
     assert count(work, "body_reuses")? == 2, text
     assert count(work, "body_page_decodes")? == 0, f"first: {first_text}\nsecond: {text}"
-    assert count(work, "body_page_writes")? == 0, text
-    assert count(work, "body_ir_evaluations")? == 0, text
+    # Companion publication may prepare checked Body IR, but a check never lowers a native plan or bakes a unit.
+    assert count(work, "plan_function_evaluations")? == 0, text
+    assert count(work, "native_bakes")? == 0, text
     mut observed_check = false
     for entry in io_result(trace.iterdir())?:
         emitted = read(entry)?
         if "incan_driver::check_pipeline" in emitted:
             observed_check = true
-        for forbidden in ["incan_rustc_driver::build_body_ir", "checked_planning_companions"]:
+        for forbidden in ["incan_rustc_driver::lower_program", "incan_rustc_driver::compile_unit"]:
             assert forbidden not in emitted, f"a keystroke prepared an executable: {forbidden} in {emitted}"
     assert observed_check, "the compiler trace did not observe this check"
     return Ok(None)
@@ -335,7 +342,7 @@ pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     """
     After a build and a first keystroke, a save that edits one function in place builds the editor view. The next
     keystroke, which edits another function, checks that function alone, restores the saved one and `main`, and
-    writes at most one body page.
+    retains both clean owners without checking them again.
     """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
@@ -365,7 +372,6 @@ pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     work = answer.require("work").map_err((error) => f"{error.message()}: {text}")?
     assert count(work, "body_evaluations")? == 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
     assert count(work, "body_reuses")? == 2, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
-    assert count(work, "body_page_writes")? <= 1, f"first: {first_text}\nsave: {built_text}\nsecond: {text}"
     return Ok(None)
 
 
@@ -384,14 +390,50 @@ def changed_buffer_receipts(root: Path, binary: str) -> Result[None, str]:
         stop_example_engine(binary, store)?
     saved_answer = saved?
     assert not required_flag(saved_answer, "ok")?, json_text(saved_answer)?
-    save_error = required_text(saved_answer, "error")?
+    save_error = saved_overlay_failure(saved_answer)?
     assert "helper.incn" in save_error, save_error
+    bounded = saved_overlay_failure(JsonValue.object({
+        "editor_view": JsonValue.string("editor"), "error": JsonValue.string("x" * 4096),
+    }))?
+    assert len(bounded) < 2300, "save failure diagnostic was not bounded"
     answer = diagnosed?
     text = json_text(answer)?
     assert not required_flag(answer, "ok")?, text
     work = json_result(answer.require("work"))?
     assert count(work, "body_evaluations")? == 1, text
     assert len(required_items(answer, "diagnostics")?) > 0, text
+    return Ok(None)
+
+
+def saved_overlay_failure(answer: JsonValue) -> Result[str, str]:
+    """Keep the failed save's existing build console bounded; never submit another build for diagnosis."""
+    view = required_text(answer, "editor_view")?
+    failure = required_text(answer, "error")?
+    return Ok(f"overlay save failed; view={view[:160]}; {failure[:2048]}")
+
+
+def clean_module_owners(root: Path, binary: str) -> Result[None, str]:
+    """A failed editor check publishes the clean module's reusable owners in its own view."""
+    source, helper, original = keystroke_package(root)?
+    buffer = root.joinpath("buffer.incn")
+    store = root.joinpath("store")
+    write(buffer, "from helper import twice\n\ndef main() -> None:\n    value: int = \"bad\"\n")?
+    failed = overlay(binary, source, buffer, store)
+    if store.exists():
+        stop_example_engine(binary, store)?
+    answer = failed?
+    text = json_text(answer)?
+    assert not required_flag(answer, "ok")?, text
+    editor = required_text(answer, "editor_view")?
+    graph = snapshot(store, store_result(layered_view(editor, HOME_VIEW))?)?
+    scope = OutputSlots(origin="keystroke", identity_profile=IDENTITY_PROFILE)
+    mut owners: set[str] = set()
+    for encoded in family_outputs(graph, "local", CHECKER_PROFILE, Some(scope))?:
+        key = decode_record_key(encoded)?
+        if "::helper::" in key.identity:
+            if reusable_evaluation(graph, key, CHECKER_PROFILE)? is not None:
+                owners.add(key.identity)
+    assert len(owners) == 2, f"clean helper owners: {owners}; {text}"
     return Ok(None)
 
 

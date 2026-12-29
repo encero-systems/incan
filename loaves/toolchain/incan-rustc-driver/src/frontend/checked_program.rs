@@ -20,10 +20,29 @@ mod inheritance;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;
+pub(super) use attempt::CheckedPlanning;
 pub(super) use attempt::CollectedAttempt;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
 pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
+
+/// The checking boundary distinguishes an executable program from a check's optional planning inputs.
+pub(super) enum CheckedProduct {
+    /// The build owns an executable program ready for native preparation.
+    Program(CheckedProgram),
+    /// A check owns optional companion inputs and never exposes a native executable program.
+    Check(Option<CheckedPlanning>),
+}
+
+impl CheckedProduct {
+    /// A native caller requires the executable alternative; checking inputs cannot be silently promoted to it.
+    pub(super) fn into_program(self) -> Result<CheckedProgram, String> {
+        match self {
+            Self::Program(program) => Ok(program),
+            Self::Check(_) => Err("a build stopped at checking without producing a program".into()),
+        }
+    }
+}
 
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
@@ -374,7 +393,7 @@ pub(super) fn checked_modules(
         None,
     )
     .map_err(String::from)?
-    .ok_or_else(|| "a build stopped at checking without producing a program".into())
+    .into_program()
 }
 
 /// Open the ordinary compilation's authored modules before Rust expansion. The resulting session keeps the
@@ -407,7 +426,7 @@ pub(super) fn collect_mixed_sources(
 
 /// Check retained source modules against the same dependency inputs as ordinary compilation. If checked records
 /// reopen a module, the next attempt keeps the same resolved Rust header set. With a check observation, returns
-/// `None` after analysis and checking-pair publication; only a build receives an executable program.
+/// the check alternative with its requested planning inputs; only a build receives an executable program.
 pub(super) fn check_collected_modules(
     unit: &UnitDescription,
     rust: &RustFactsSetup,
@@ -420,7 +439,7 @@ pub(super) fn check_collected_modules(
     collected: Option<CollectedAttempt>,
     test_layout: Option<&crate::test_unit::TestLayout>,
     observation: Option<&std::cell::RefCell<crate::frontend::check_observation::CheckObservation>>,
-) -> Result<Option<CheckedProgram>, CheckFailure> {
+) -> Result<CheckedProduct, CheckFailure> {
     // A library's owner census has no Rust lookup rows; a library compiled with records publishes them as a
     // program does.
     let records = unit.kind != UnitKind::Library || !graph_body_records.is_empty();
@@ -456,10 +475,10 @@ pub(super) fn check_collected_modules(
             }
         }
         match attempt? {
-            CheckedAttempt::Checked => return Ok(None),
+            CheckedAttempt::Checked(planning) => return Ok(CheckedProduct::Check(planning)),
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
-                return Ok(Some(program));
+                return Ok(CheckedProduct::Program(program));
             }
             CheckedAttempt::ReopenNamespaces(sources, body_evaluations) => {
                 prior_body_evaluations = prior_body_evaluations.saturating_add(body_evaluations);
@@ -1022,8 +1041,6 @@ mod tests {
         let (callables, start) = retain_linked_loaf_declarations(&mut modules, 1, 1);
         modules[4].loaf_callables = callables;
         let mut program = CheckedProgram {
-            pending_graph_output: None,
-            native_meanings: Default::default(),
             signature_documentation: None,
             native_documentation: Default::default(),
             body_evaluations: 0,

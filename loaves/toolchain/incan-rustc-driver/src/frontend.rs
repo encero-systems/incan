@@ -188,10 +188,6 @@ fn write_refusal_report(refusals: &[String]) -> Result<(), std::io::Error> {
 
 /// Checked owning modules and their source provenance, with one explicit native entry module.
 struct CheckedProgram {
-    /// Source projections of library owners, encoded once after their complete native meanings are available.
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    /// Authenticated individual native meanings captured before source checker facts retire.
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     /// Encoded exact documentation reads, for the native fact and checker graph publication.
     signature_documentation: Option<Vec<u8>>,
     /// Pure Incan library source spans to normalize after all checked diagnostics complete.
@@ -815,9 +811,8 @@ pub(crate) fn compile_resident(
 }
 
 /// Check owned invocation inputs on the compiler stack and preserve the source refusal report on failure. The
-/// returned program owns checked facts; no invocation descriptor is copied to bridge the stack boundary. This is the
-/// one checking route: a build lowers the program it returns, and a check command passes its `observation`, which
-/// comes back with what the check saw, and stops here.
+/// returned product owns checked facts; no invocation descriptor is copied across the stack boundary. A build
+/// receives its executable program, while a check receives only its requested planning inputs and observation.
 fn check_compilation_source(
     unit: UnitDescription,
     rust: RustFactsSetup,
@@ -865,7 +860,7 @@ fn check_compilation_source(
 /// What the one checking route returns: the checked program or why checking stopped, and a check command's
 /// observation.
 struct CheckedSource {
-    result: Result<Option<CheckedProgram>, CheckFailure>,
+    result: Result<checked_program::CheckedProduct, CheckFailure>,
     observation: Option<check_observation::CheckObservation>,
 }
 

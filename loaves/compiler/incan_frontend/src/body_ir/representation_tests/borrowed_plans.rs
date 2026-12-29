@@ -94,7 +94,6 @@ pub(super) fn lowered_retained(source: &str) -> Result<incan_lowering::Plan, Box
             source,
             keep_resident: false,
             retained_meanings: None,
-            native_meanings: None,
         }],
         incan_lowering::BodyCustody::Lowering,
     )?;
@@ -1219,13 +1218,11 @@ def present(value: str) -> bool:
 def expand(value: str) -> set[str]:
     return {value}
 
-
 def true_value(value: bool) -> bool:
     return value
 
 def append_text(acc: str, item: str) -> str:
     return acc + item
-
 
 const NAMES: FrozenList[str] = ["a", "b"]
 const POINTS: FrozenSet[tuple[str, int]] = {("a", 1)}
@@ -1242,7 +1239,6 @@ def twice_wide(value: int) -> int:
 def twice_narrow(value: i16) -> int:
     return twice_wide(int(value))
 
-
 model Seed:
     value: int
 
@@ -1254,7 +1250,6 @@ def add_seed(acc: Seed, item: int) -> Seed:
 
 def fold_owned[U](values: Generator[int], initial: U, combine: Callable[(U, int) -> U]) -> U:
     return values.fold(initial, combine)
-
 
 def held_map(transform: Callable[(int) -> int]) -> list[int]:
     return (value for value in [1, 2]).map(transform).collect()

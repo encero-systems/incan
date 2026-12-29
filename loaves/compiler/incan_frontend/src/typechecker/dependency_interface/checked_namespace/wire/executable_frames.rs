@@ -4,8 +4,8 @@ use super::package_tables::{AdoptedTables, PackagePathNames, adopt_table, named_
 use super::{Cell, CheckedNamespaceError, Project, read_fields, to_atom, to_cell};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, EncodedIdentityScope, SharedIdentities};
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, PreparedNativeMeaning,
-    executable_scope_directory, visit_executable_namespace_scopes,
+    EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_scope_directory,
+    visit_executable_namespace_scopes,
 };
 use incan_semantics_core::{CompilerNodeId, encode_checked_declaration_identity};
 use internal_models::{NamespaceAtom, PreparedWireReader};
@@ -101,7 +101,6 @@ struct OwnerProvenance {
     identity: String,
     physical_inputs: Option<[u8; 32]>,
     meaning: Option<String>,
-    native_meaning: Option<Arc<PreparedNativeMeaning>>,
     coordinates: Vec<(u32, u32)>,
     call_witness: Option<Vec<u8>>,
 }
@@ -186,7 +185,6 @@ impl StoredExecutableOwner {
             identity,
             physical_inputs,
             meaning,
-            native_meaning,
             coordinates,
             call_witness,
         } = self.provenance;
@@ -198,7 +196,6 @@ impl StoredExecutableOwner {
                 identity,
                 physical_inputs,
                 meaning,
-                native_meaning,
                 coordinates,
                 call_witness,
                 body,
@@ -390,7 +387,7 @@ const fn field(name: &[u8; 6]) -> u64 {
     u64::from_be_bytes([0, 0, name[0], name[1], name[2], name[3], name[4], name[5]])
 }
 
-const OWNER_FIELDS: [u64; 15] = [
+const OWNER_FIELDS: [u64; 14] = [
     field(b"bitem_"),
     field(b"bodyir"),
     field(b"calls_"),
@@ -400,7 +397,6 @@ const OWNER_FIELDS: [u64; 15] = [
     field(b"mean__"),
     field(b"module"),
     field(b"name__"),
-    field(b"native"),
     field(b"paths_"),
     field(b"physic"),
     field(b"reader"),
@@ -449,42 +445,19 @@ pub fn encode_graph_executable_owner(
     body: &mut Body,
 ) -> Result<EncodedExecutableOwner, CheckedNamespaceError> {
     prepare_graph_executable_owner(input, body, None)?
-        .encode(None)
+        .encode()
         .map_err(CheckedNamespaceError::Codec)
 }
 
-/// An invocation-owned source projection encoded once after its final native fact is available. It owns the same
-/// transient logical cells the ordinary writer already creates; no Body IR payload is cloned or decoded again.
+/// An invocation-owned checked projection encoded once, without cloning or decoding its body payload.
 pub struct PreparedExecutableOwner {
     value: NamespaceAtom,
-    reader: CompilerNodeId,
-    physical: bool,
     item: Option<Vec<u8>>,
 }
 
 impl PreparedExecutableOwner {
-    /// A native proof can be published only for an owner whose complete current physical inputs were retained.
-    pub fn native_reader(&self) -> Option<&CompilerNodeId> {
-        self.physical.then_some(&self.reader)
-    }
-
-    /// Complete the existing typed owner with its optional native proof and encode its source projection once.
-    pub fn encode(mut self, native: Option<&PreparedNativeMeaning>) -> Result<EncodedExecutableOwner, String> {
-        if native.is_some() && !self.physical {
-            return Err("native meaning requires complete physical owner inputs".into());
-        }
-        let NamespaceAtom::Fields(fields) = &mut self.value else {
-            return Err("prepared executable owner lost its record root".into());
-        };
-        let native_field = fields
-            .iter_mut()
-            .find(|value| value.identity == field(b"native"))
-            .ok_or("prepared executable owner lost its native attachment")?;
-        native_field.value = to_atom(
-            native
-                .map(|proof| ((proof.body.clone(), proof.scope.clone()), proof.documentation.clone()))
-                .project(),
-        );
+    /// Encode the typed owner once; native frame meanings are computed by lowering.
+    pub fn encode(self) -> Result<EncodedExecutableOwner, String> {
         Ok(EncodedExecutableOwner {
             row: encode_prepared_checked_projection(OWNER_WIRE.as_ref().map_err(Clone::clone)?, &self.value)?,
             item: self.item,
@@ -527,8 +500,6 @@ pub fn prepare_graph_executable_owner(
     })?;
     let digest = Sha256::digest(&item).into();
     Ok(PreparedExecutableOwner {
-        reader: body.direct_call_id.clone(),
-        physical: input.physical_inputs.is_some(),
         value: owner_projection(input, body, OwnerBodyCell::Named(digest)).map_err(CheckedNamespaceError::Invalid)?,
         item: Some(item),
     })
@@ -568,12 +539,10 @@ fn encode_owner_projection(
     stored: OwnerBodyCell,
 ) -> Result<Vec<u8>, String> {
     PreparedExecutableOwner {
-        reader: body.direct_call_id.clone(),
-        physical: false,
         value: owner_projection(input, body, stored)?,
         item: None,
     }
-    .encode(None)
+    .encode()
     .map(|encoded| encoded.row)
 }
 
@@ -599,7 +568,6 @@ fn owner_projection(
         input.meaning.map(str::to_owned).project(),
         input.module.project(),
         body.name.project(),
-        Option::<((String, String), Option<String>)>::None.project(),
         paths,
         input.physical_inputs.project(),
         Cell::Text(body.direct_call_id.path().to_owned()),
@@ -648,7 +616,6 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
         meaning,
         module,
         name,
-        native,
         paths,
         physical,
         reader,
@@ -675,25 +642,6 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
     let coordinates = Vec::<(u32, u32)>::restore(coordinates)?;
     let physical_inputs = Option::<[u8; 32]>::restore(physical)?;
     let meaning = Option::<String>::restore(meaning)?;
-    let native_meaning =
-        Option::<((String, String), Option<String>)>::restore(native)?.map(|((body, scope), documentation)| {
-            Arc::new(PreparedNativeMeaning {
-                body,
-                scope,
-                documentation,
-            })
-        });
-    if native_meaning.is_some() && physical_inputs.is_none() {
-        return Err("native meaning requires complete physical owner inputs".into());
-    }
-    if native_meaning.as_ref().is_some_and(|proof| {
-        [&proof.body, &proof.scope]
-            .into_iter()
-            .any(|value| !value.strip_prefix("sha256:").is_some_and(valid_scope_digest))
-    }) {
-        return Err("checked executable owner has an invalid native meaning".into());
-    }
-
     if meaning
         .as_deref()
         .is_some_and(|value| !value.strip_prefix("sha256:").is_some_and(valid_scope_digest))
@@ -716,7 +664,6 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
                 || call_witness.is_some()
                 || physical_inputs.is_some()
                 || meaning.is_some()
-                || native_meaning.is_some()
                 || !coordinates.is_empty() =>
         {
             return Err("standalone callable owner contains graph attachments".into());
@@ -734,7 +681,6 @@ fn decode_owner_projection(value: NamespaceAtom, placement: OwnerScope) -> Resul
             identity,
             physical_inputs,
             meaning,
-            native_meaning,
             coordinates,
             call_witness,
         },

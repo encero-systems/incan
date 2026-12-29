@@ -46,10 +46,8 @@ impl CheckedNamespaceInterface {
             return Ok(None);
         }
         self.publication_inputs = None;
-        self.publication = Some(NamespacePublication {
-            value,
-            encoded: Vec::new(),
-        });
+        self.publication =
+            Some(NamespacePublication::checked(value, &self.module_name).map_err(CheckedNamespaceError::Invalid)?);
         Ok(Some(self))
     }
 }

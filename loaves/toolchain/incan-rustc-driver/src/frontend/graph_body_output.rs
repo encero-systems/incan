@@ -93,10 +93,9 @@ struct PendingNamespaceValue {
     stored_callable_evidence: Arc<incan_frontend::typechecker::StoredCallableEvidence>,
     package_roots: Vec<CanonicalSymbolId>,
     interface_owner: Option<Arc<dyn GraphNamespaceInterface>>,
-    /// A library's checked declaration remains private until its native meanings complete.
+    /// A library's checked declaration is encoded with its checked namespace, before native preparation.
     pending_interface: Option<Arc<incan_frontend::typechecker::CheckedNamespaceInterface>>,
-    /// A derived contribution's physical bodies are restored, so no fresh checker owner supplies their native proofs.
-    restored_publication: bool,
+    /// Settled owner inputs attached to this namespace's checked publication.
     settled_inputs: Vec<(CompilerNodeId, String)>,
     member_owners: std::collections::BTreeMap<incan_semantics_core::CanonicalSymbolId, String>,
     member_witnesses: Vec<Vec<String>>,
@@ -201,7 +200,6 @@ fn fallback_identity(identity: Option<String>) -> Option<String> {
 pub(super) struct GraphBodyOutput {
     path: Option<PathBuf>,
     library_owner_census: bool,
-    defer_native_output: bool,
     import_closures: Option<BTreeMap<String, Vec<String>>>,
     project_source_modules: Option<BTreeMap<String, String>>,
     project_root: PathBuf,
@@ -222,18 +220,6 @@ impl GraphBodyOutput {
     /// Whether this invocation requested graph rows for freshly checked modules.
     pub(super) fn enabled(&self) -> bool {
         self.path.is_some()
-    }
-
-    /// Keep a library's source owners and namespaces private until their native frame facts are complete.
-    /// Executable namespace publication has earlier planning readers and cannot cross this boundary.
-    pub(super) fn for_native_preparation(mut self) -> Result<Self, String> {
-        for namespace in &self.namespaces {
-            if namespace.pending_interface.is_none() {
-                return Err("native owner publication cannot defer a non-library namespace".into());
-            }
-        }
-        self.defer_native_output = true;
-        Ok(self)
     }
 
     /// Whether Oven's output path asked for contract rows, so the checker keeps the settled input access for them.
@@ -282,7 +268,6 @@ impl GraphBodyOutput {
             import_closures,
             project_source_modules,
             library_owner_census,
-            defer_native_output: false,
             path,
             project_root,
             values: Vec::new(),
@@ -571,7 +556,7 @@ impl GraphBodyOutput {
         }
         self.namespaces.clear();
         self.attach_body_ir(modules, bodies, &[], reads, None, false)?;
-        self.complete_owner_projections(None)?;
+        self.complete_owner_projections()?;
         let profile = incan_frontend::checker_records::GRAPH_BODY_RECORD_PROFILE.to_owned();
         self.values
             .into_iter()
@@ -656,7 +641,6 @@ impl GraphBodyOutput {
         mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
         signature_documentation: Option<&[u8]>,
-        native: Option<&incan_lowering::RecordedLayouts>,
     ) -> Result<(), String> {
         let Some(path) = self.path.take() else {
             return Ok(());
@@ -670,7 +654,7 @@ impl GraphBodyOutput {
             return Err(error);
         }
 
-        self.complete_owner_projections(native)?;
+        self.complete_owner_projections()?;
 
         // ---- Canonical order and companion reports ----
         self.values

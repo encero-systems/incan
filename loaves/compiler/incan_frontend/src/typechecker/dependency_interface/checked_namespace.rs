@@ -104,6 +104,17 @@ struct NamespacePublication {
     encoded: Vec<u8>,
 }
 
+impl NamespacePublication {
+    /// Validate and encode the contribution once while its checked source facts are still available.
+    fn checked(value: Arc<crate::library_publication::ModulePublication>, module: &str) -> Result<Self, String> {
+        value.validate()?;
+        let encoded = value
+            .to_bytes()
+            .map_err(|why| format!("library namespace {module} publication encode: {why}"))?;
+        Ok(Self { value, encoded })
+    }
+}
+
 /// One checked binding into the compiled Loaf environment already admitted by the unit.
 /// Most canonical declarations are already in the namespace's nominal scope. The differing or legacy entries
 /// retain their original evidence instead of treating a spelling as a declaration.
@@ -118,7 +129,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 30;
+    pub const SCHEMA: u32 = 31;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -217,10 +228,10 @@ impl CheckedNamespaceInterface {
         let mut retained = Self {
             schema: Self::SCHEMA,
             publication_inputs: None,
-            publication: publication.map(|value| NamespacePublication {
-                value,
-                encoded: Vec::new(),
-            }),
+            publication: publication
+                .map(|value| NamespacePublication::checked(value, module_name))
+                .transpose()
+                .map_err(CheckedNamespaceError::Invalid)?,
             constructor_defaults,
             private_borrows: Arc::clone(&checker.private_storage.own),
             module_name: module_name.to_owned(),
@@ -714,7 +725,7 @@ impl CheckedNamespaceInterface {
             .as_ref()
             .is_some_and(|publication| publication.encoded.is_empty())
         {
-            return Err("checked library namespace publication has not completed native preparation".into());
+            return Err("checked library namespace publication was never encoded".into());
         }
         if self.schema != Self::SCHEMA
             || self.api.module_path != self.module_path

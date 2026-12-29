@@ -24,10 +24,6 @@ pub(crate) struct NamespacePublicationInputs {
     pub(crate) operations: BTreeMap<incan_semantics_core::CanonicalSymbolId, ProviderOperationDeclarationInfo>,
     pub(crate) generated_members: BTreeSet<incan_semantics_core::CanonicalSymbolId>,
     pub(crate) native_queries: BTreeSet<String>,
-    pub(crate) native_meanings: Vec<(
-        incan_semantics_core::CompilerNodeId,
-        Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>,
-    )>,
     pub(crate) entry: Option<NamespaceEntryInputs>,
 }
 
@@ -97,7 +93,7 @@ impl NamespaceEntryInputs {
 
 impl NamespacePublicationInputs {
     /// Retain the completed declaration products without constructing or admitting a library contribution.
-    /// Immutable export-origin and native-proof payloads are shared; source registry facts own their retained rows.
+    /// Immutable export-origin payloads are shared; source registry facts own their retained rows.
     pub(crate) fn capture(
         entry: Option<crate::ast::Span>,
         checker: &TypeChecker,
@@ -135,11 +131,6 @@ impl NamespacePublicationInputs {
                 .map(|(owner, operation)| (owner.clone(), operation.clone()))
                 .collect(),
             native_queries: checker.observed_rust_metadata_queries(),
-            native_meanings: checker
-                .type_info()
-                .selected_native_meanings()
-                .map(|(owner, meaning)| (owner.clone(), Arc::clone(meaning)))
-                .collect(),
             entry: entry.and_then(|span| NamespaceEntryInputs::capture(span, checker)),
         }
     }
@@ -248,13 +239,6 @@ impl NamespacePublicationInputs {
             operations: self.operations.values().cloned().collect(),
             capabilities: Vec::new(),
             native_queries,
-            native_meanings: self
-                .native_meanings
-                .iter()
-                .map(|(owner, proof)| (owner.clone(), Arc::clone(proof)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
-                .collect(),
             public_native,
             program_entry,
         };

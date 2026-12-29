@@ -576,7 +576,6 @@ pub struct TypeChecker {
         incan_semantics_core::body_ir::Body,
         Vec<(u32, u32)>,
         Option<String>,
-        Option<Arc<incan_semantics_core::executable_representation::PreparedNativeMeaning>>,
     )>,
     /// Completed current owner inputs, shared between frame admission and graph publication for this check.
     completed_graph_body_digests: std::collections::BTreeMap<Span, [u8; 32]>,

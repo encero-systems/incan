@@ -32,11 +32,6 @@ pub(super) fn descriptions() -> Vec<Description> {
                 ModelField::new(b"\x74\xde\x07\xc4\xe9\x19", "operations", "list<record@0865a1326106>"),
                 ModelField::new(b"\x3f\xc0\xe5\xc4\xc4\x84", "capabilities", "list<record@70228a026449>"),
                 ModelField::new(b"\x81\xfd\xe8\x73\xdd\xf1", "native_queries", "list<string>"),
-                ModelField::new(
-                    b"\xe9\xe9\xc2\xfa\xc3\x71",
-                    "native_meanings",
-                    "list<tuple<record@41a226c6cdc1,record@a223a78e8167>>",
-                ),
                 ModelField::new(b"\x54\x0e\xb0\xcd\xc3\x26", "public_native", "list<string>"),
                 ModelField::new(
                     b"\x5f\x5c\xbd\xfc\xfd\xbd",

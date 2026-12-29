@@ -260,7 +260,14 @@ def regular_edit_plans(binary: str, main: Path, store: Path, text: str) -> Resul
 
 def unqualify_unit(graph: Snapshot, mut writing: Transaction, main: Path) -> Result[None, str]:
     """Construct an unqualified retained unit without withdrawing its native result or any semantic record."""
-    mark = trust_mark_key("restore_build_probe", io_result(main.resolve())?.0)
+    source = io_result(main.resolve())?
+    root = source.parent().parent()
+    unit = UnitDescription(
+        source=source.0, project_root=root.0, source_root=source.parent().0,
+        package="restore_build_probe", version="0.1.0", profile="debug",
+        declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
+    )
+    mark = trust_mark_key(unit)
     assert store_result(get(graph, mark))? is not None, "the fixture unit was never qualified"
     stage_delete(writing, mark)
     return Ok(None)

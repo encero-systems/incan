@@ -1,10 +1,9 @@
 //! Capture and admit one source module's publication contribution under its checked namespace identity.
 
 use super::{
-    Arc, BTreeMap, BTreeSet, Declaration, ImportKind, LIBRARY_REGISTRY_ENTRY_MODULE, ParsedModule, PublicationFacts,
-    TypeChecker, Visibility, collect_checked_api_alias_metadata, collect_checked_api_metadata,
-    collect_checked_made_private_types, collect_checked_public_exports_with_origin_pool,
-    collect_checked_registry_metadata,
+    Arc, BTreeSet, Declaration, ImportKind, LIBRARY_REGISTRY_ENTRY_MODULE, ParsedModule, PublicationFacts, TypeChecker,
+    Visibility, collect_checked_api_alias_metadata, collect_checked_api_metadata, collect_checked_made_private_types,
+    collect_checked_public_exports_with_origin_pool, collect_checked_registry_metadata,
 };
 use incan_frontend::api_metadata::checked_program_entry;
 use incan_frontend::library_publication::ModulePublication;
@@ -117,13 +116,6 @@ impl PublicationFacts {
             made_private_types: collect_checked_made_private_types(&module.ast, &published_path),
             operations,
             capabilities,
-            native_meanings: checker
-                .type_info()
-                .selected_native_meanings()
-                .map(|(owner, meaning)| (owner.clone(), Arc::clone(meaning)))
-                .collect::<BTreeMap<_, _>>()
-                .into_iter()
-                .collect(),
             native_queries,
             public_native,
             program_entry: checked_program_entry(&module.ast, checker, &self.package, module.path_segments.clone()),

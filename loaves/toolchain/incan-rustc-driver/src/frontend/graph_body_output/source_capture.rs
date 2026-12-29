@@ -100,7 +100,6 @@ impl GraphBodyOutput {
                 package_roots,
                 interface_owner: Some(interface_owner),
                 pending_interface,
-                restored_publication: false,
                 settled_inputs: Vec::new(),
                 module: module_path.clone(),
                 identity_proof,
@@ -127,7 +126,7 @@ impl GraphBodyOutput {
         Ok(())
     }
 
-    /// Retain the derived contribution with its admitted namespace for publication after native preparation.
+    /// Retain the derived contribution with its admitted namespace for checked publication.
     /// Existing Body IR is attached by the ordinary publication path; no declaration or body is checked again.
     pub(in crate::frontend) fn capture_restored_publication(
         &mut self,
@@ -150,7 +149,6 @@ impl GraphBodyOutput {
             package_roots: header.current_package_roots().to_vec(),
             interface_owner: Some(Arc::clone(&interface) as Arc<dyn GraphNamespaceInterface>),
             pending_interface: Some(interface),
-            restored_publication: true,
             settled_inputs: Vec::new(),
             module: header.source.clone(),
             identity_proof: Vec::new(),
