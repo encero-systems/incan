@@ -18,7 +18,7 @@ from graph_incan import (
     publish_prepared_graph,
 )
 from graph_queries import text
-from bakery import bakery, bind_selected_library, find, library_fact, reached
+from bakery import bakery, bind_selected_library, candidate_facts, find, library_fact, reached
 from bakery_records import Fact
 from view_directory import repair_view, restore_recorded_view
 from bakery_views import LEGACY_VIEW, VIEW_RECORD, ViewSelection, read_view
@@ -631,13 +631,18 @@ def compiled_candidate(
     features: list[str],
     native: str,
 ) -> Result[Option[CompiledDirectory], str]:
-    """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
+    """
+    Admit a Bakery-backed candidate only when its unit is present, retaining its exact generation under one hold.
+    A prior build may name another Bakery's frozen layout; an absent unit grants no native interface to inspection.
+    """
     held = write_project_view_lock(candidate)?
     manifest = f"{artifact_stem(package)}.incnlib"
     mut directory = candidate.clone()
     mut project_binding: Option[tuple[Path, ViewSelection, Fact]] = None
     if let Some(marker) = read_view(candidate)?:
         store = bakery()?
+        if marker.recorded_layout() is not None and len(candidate_facts(store, marker.identity)?) == 0:
+            return Ok(None)
         fact = match library_fact(store, marker)?:
             Some(found) => found
             None => return Ok(None)
