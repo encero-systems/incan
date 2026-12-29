@@ -287,3 +287,13 @@ pub from source_discovery import (
     encode_rust_import_requests, decode_rust_import_requests, encode_source_graph_reply, decode_source_graph_reply,
     encode_source_surfaces, decode_source_surfaces, encode_source_files, decode_source_files, source_surface_digest,
 )
+
+# Private native exchanges share source-built typed records across the matched pair.
+pub from native_handoff_records import (
+    CarrierInstalled, CarrierRecipe, CarrierRequest, CarrierProducer, CarrierSelection, CarrierProduced, CarrierIndex,
+    NativeMacroReach, NativeCheckedStage, AdmittedCarriers, MacroContainment, MacroSdk, MacroCompilerReceipt,
+    decode_carrier_request, decode_carrier_producer, decode_carrier_selection, decode_carrier_produced,
+    decode_carrier_index, decode_native_macro_reach, decode_native_checked_stage, decode_admitted_carriers,
+    decode_macro_compiler_receipt, encode_carrier_produced, encode_carrier_selection, encode_carrier_index,
+    encode_native_macro_reach, encode_native_checked_stage,
+)

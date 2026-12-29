@@ -1,9 +1,13 @@
 """Verify that a release compares the driver protocols its seed's tools and its candidate name."""
 
+from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, make_directory, write
+from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from release_git import command_text
-from release_tool_protocols import changed_protocols, protocol_names, tool_protocol_changes
+from driver_evidence import retained_receipt_name
+from release_tool_protocols import (
+    changed_protocols, protocol_names, seed_writes_earlier_receipts, tool_protocol_changes,
+)
 
 const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
 const CAPABILITIES: str = """const PLAN_ONLY: str = "incan.driver-capabilities/1"
@@ -12,13 +16,20 @@ const WITH_LIBRARY_LOCAL: str = "incan.driver-capabilities/2"
 """
 
 
-def test_protocol_names_are_the_quoted_versioned_identifiers() -> None:
+def test_protocol_names_are_the_quoted_versioned_identifiers() -> Result[None, str]:
     """Each quoted `incan.NAME/N` is read once; text that is not one is not."""
     assert protocol_names(CHECKER + CAPABILITIES + CHECKER) == [
         "incan.checker-free-functions/25",
         "incan.driver-capabilities/1",
         "incan.driver-capabilities/2",
     ]
+    # Every current native handoff description participates in selecting the complete replacement pair.
+    root = repository_from_working_directory()?
+    source = read(root.joinpath("loaves/compiler/internal_models/src/native_handoff_records.incn"))?
+    native = protocol_names(source)
+    assert len(native) == 13
+    assert len([name for name in native if name.startswith("incan.native-handoff/2/")]) == len(native)
+    return Ok(None)
 
 
 def test_a_moved_checker_profile_is_a_changed_protocol() -> None:
@@ -67,3 +78,31 @@ def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not()
         assert tool_protocol_changes(root, seed_commit)? == [f"incan.retired-{name}/1"]
         write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
     return Ok(None)
+
+
+def test_only_a_seed_without_the_typed_receipt_leaves_earlier_receipts() -> Result[None, str]:
+    """The seed's own tree decides whether its receipts are retained as sealed bytes; a moved seed ends that."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    models = root.joinpath("loaves/compiler/internal_models/src")
+    make_directory(models)?
+    _ = command_text("git", ["-C", root.0, "init", "-q", "--template="])?
+    write(models.joinpath("private_records.incn"), CHECKER)?
+    before = committed(root, "seed before the typed receipt")?
+    write(models.joinpath("native_handoff_records.incn"), CHECKER)?
+    after = committed(root, "typed receipt")?
+    assert seed_writes_earlier_receipts(root, before)?
+    assert not seed_writes_earlier_receipts(root, after)?
+    typed = "driver.macro-compiler.crumb"
+    earlier = "driver.macro-compiler.json"
+    assert retained_receipt_name("driver", [earlier], true) == earlier
+    assert retained_receipt_name("driver", [earlier, typed], true) == typed
+    assert retained_receipt_name("driver", [earlier], false) == typed
+    return Ok(None)
+
+
+def committed(root: Path, subject: str) -> Result[str, str]:
+    """Commit the checkout's files and return the commit."""
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", subject])?
+    return Ok(command_text("git", ["-C", root.0, "rev-parse", "HEAD"])?.strip())

@@ -7,13 +7,13 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
-from bakery_records import Fact, FactFile, encode_fact, layout_fact_text
+from bakery_records import Fact, FactFile, encode_fact, is_earlier_form, layout_fact_text
 from files import read_bytes
 from home_paths import installed
 from observation import file_metadata
 from publication import publish_binary
 from unit_freshness import fingerprint
-from rust_macro_files import macro_receipt_name
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name
 from view_directory import is_record
 from pub::incan_platform.error_text import io_result
 
@@ -49,11 +49,19 @@ pub enum LayoutScheme(str):
             LayoutScheme.Legacy => return fingerprint([self.value(), layout_fact_text(fact, LAYOUT_PROVENANCE)?])
             LayoutScheme.Retired => return Ok(hexlify(sha256.digest(encode_fact(fact, LAYOUT_PROVENANCE)?)))
             LayoutScheme.Current =>
+                # A unit stored with the receipt's earlier form keeps the name its layout was bound under, so collection
+                # finds it. The receipt's present name takes part in a present layout's name: the two never share one.
+                receipt = match is_earlier_form(fact):
+                    true => EARLIER_MACRO_RECEIPT
+                    false => macro_receipt_name()
                 content = Fact(
                     identity=fact.identity, kind=fact.kind, name=fact.name, reaches=fact.reaches,
-                    files=[file for file in fact.files if not provenance(file)],
+                    files=[file for file in fact.files if not provenance(file, receipt)],
                 )
-                return fingerprint([self.value(), hexlify(sha256.digest(encode_fact(content, LAYOUT_PROVENANCE)?))])
+                mut parts = [self.value(), hexlify(sha256.digest(encode_fact(content, LAYOUT_PROVENANCE)?))]
+                if len([file for file in fact.files if file.path.endswith(macro_receipt_name())]) > 0:
+                    parts.append(macro_receipt_name())
+                return fingerprint(parts)
 
 
 pub model ViewSelection:
@@ -85,9 +93,9 @@ def view_description(version: str) -> Description:
     )
 
 
-def provenance(file: FactFile) -> bool:
+def provenance(file: FactFile, receipt: str) -> bool:
     """Whether a unit file records how one producer made the unit rather than what the unit holds."""
-    return is_record(file) or file.path.endswith(macro_receipt_name())
+    return is_record(file) or file.path.endswith(receipt)
 
 
 pub def layout_identity(fact: Fact) -> Result[str, str]:

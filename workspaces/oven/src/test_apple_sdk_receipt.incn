@@ -6,6 +6,7 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
+from pub::internal_models.native_handoff_records import MacroCompilerReceipt, MacroSdk
 from apple_sdk import sdk_root
 from apple_sdk_receipt import SDK_SETTINGS, SdkMember, SdkReceipt, decode_sdk_receipt, read_sdk_receipt
 from apple_sdk_receipt import sdk_identity_receipt
@@ -14,8 +15,9 @@ from core_process import capture_compiler
 from files import make_directory, read, write
 from macro_policy import MacroAuthority
 from observation import file_digest
+from publication import publish_binary
 from rust_macro_compiler import capture_selected_macro_compiler
-from rust_macro_files import macro_sdk_receipt, verify_macro_sdk
+from rust_macro_files import macro_receipt_name, macro_sdk_receipt, verify_macro_sdk
 from rust_macro_inputs import MacroArtifacts
 from rust_target import decoded
 from scratch import scratch_directory
@@ -103,10 +105,14 @@ def write_test_sdk(root: Path, version: str, build: str) -> Result[None, str]:
 
 def write_test_receipt_bytes(root: Path, encoded: bytes) -> Result[Path, str]:
     """Bind supplied companion bytes so malformed decoding is tested separately from a digest mismatch."""
-    receipt = root.joinpath("macro-compiler.json")
+    receipt = root.joinpath(macro_receipt_name())
     sdk = macro_sdk_receipt(receipt)
     io_result(sdk.write_bytes(encoded))?
-    write(receipt, '{"sdk":"' + sdk.name() + '","sdk_digest":"' + file_digest(sdk)? + '"}')?
+    publish_binary(receipt, MacroCompilerReceipt(
+        unit="unit", compiler="compiler", invocation="invocation", diagnostics="diagnostics", mode="governed",
+        macros=[], policy=[], terminal="success", containment=None,
+        sdk=Some(MacroSdk(name=sdk.name(), digest=file_digest(sdk)?)),
+    ).encode()?)?
     return Ok(receipt)
 
 
@@ -164,7 +170,7 @@ def prove_sdk_view(
 ) -> Result[None, str]:
     """Produce the receipt, construct only its named files, then repeat under the same compiler grant."""
     root = product.parent()
-    receipt = root.joinpath("macro-compiler.json")
+    receipt = root.joinpath(macro_receipt_name())
     compile_with_sdk(toolchain, sdk, compiler, arguments, selection, root, receipt, reads, unit_driver)?
     assert verify_macro_sdk(receipt, toolchain.sysroot)? is None
     original = file_digest(product)?

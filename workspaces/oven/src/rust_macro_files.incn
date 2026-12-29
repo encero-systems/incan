@@ -5,16 +5,26 @@ from std.fs import Path
 from std.hash import sha256
 from apple_sdk import sdk_root
 from apple_sdk_receipt import decode_sdk_receipt
-from files import read_bytes, read_json
-from json_fields import required_text
+from files import read_bytes
+from pub::internal_models.native_handoff_records import decode_macro_sdk_evidence
 from publication import place
 from source_archive_codec import path_problem
 from pub::incan_platform.error_text import io_result
 
+pub const EARLIER_MACRO_RECEIPT: str = "macro-compiler.json"
+
 
 pub def macro_receipt_name() -> str:
     """The compiler receipt member retained beside a selected macro product."""
-    return "macro-compiler.json"
+    return "macro-compiler.crumb"
+
+
+pub def is_earlier_macro_receipt(member: str) -> bool:
+    """
+    Whether a product member's name is the compiler receipt's earlier form. The name alone decides it: such a receipt
+    has no reader, so whatever it was evidence for is without evidence.
+    """
+    return member == EARLIER_MACRO_RECEIPT or ("/" not in member and member.endswith("." + EARLIER_MACRO_RECEIPT))
 
 
 pub def macro_sdk_receipt(receipt: Path) -> Path:
@@ -48,15 +58,15 @@ pub def verify_macro_sdk(receipt: Path, sysroot: str) -> Result[Option[str], str
     # 1. Missing or modified promised evidence is an error, never a rebuildable SDK change.
     if not receipt.is_file():
         return Ok(None)
-    document = read_json(receipt)?
-    if not document.contains_key("sdk"):
-        return Ok(None)
-    promised = required_text(document, "sdk")?
+    sdk = match decode_macro_sdk_evidence(read_bytes(receipt)?)?:
+        Some(selected) => selected
+        None => return Ok(None)
+    promised = sdk.name
     path = macro_sdk_receipt(receipt)
     if promised != path.name() or not path.is_file():
         return Err(f"{receipt.0}: missing governed Apple SDK receipt")
     encoded = read_bytes(path)?
-    if hexlify(sha256.digest(encoded)) != required_text(document, "sdk_digest")?:
+    if hexlify(sha256.digest(encoded)) != sdk.digest:
         return Err(f"{receipt.0}: governed Apple SDK receipt digest differs")
     recorded = decode_sdk_receipt(encoded)?
     # 2. Identity documents describe the capture but contribute no compilation or link input.

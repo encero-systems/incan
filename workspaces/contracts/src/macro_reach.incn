@@ -3,9 +3,9 @@
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from std.json import JsonValue
+from pub::internal_models.native_handoff_records import MacroCompilerReceipt, decode_macro_compiler_receipt
 from compare import compare
-from files import io_result, items, json_text, make_directory, optional_text, parse_json, read, required, string_of, write
+from files import io_result, make_directory, read, read_bytes, write
 from header import Header
 from run import Outcome, invoke, stop_bakery, trace_lines
 
@@ -111,12 +111,15 @@ def check_changed_value(incan: str, project: Path, command: list[str], consumer:
     """Keep the original governed receipt on reuse, then prove a relaxed result cannot satisfy a governed request."""
     require_value(invoke(incan, command, project)?, "43", "declared input edit")?
     result = receipt(project)?
-    if optional_text(result, "mode") != "governed" or optional_text(result, "mechanism") == "":
+    mechanism = match result.containment:
+        Some(containment) => containment.mechanism
+        None => ""
+    if result.mode != "governed" or mechanism == "":
         return Err("the edited product has no governed compiler receipt")
     require_value(invoke(incan, command, project)?, "43", "unchanged governed run")?
-    if json_text(result)? != json_text(receipt(project)?)?:
+    if result.encode()? != receipt(project)?.encode()?:
         return Err("the unchanged run replaced its governed compiler receipt")
-    macros = [string_of(value)? for value in items(required(result, "macros")?)?]
+    macros = result.macros
     if len(macros) != 2 or macros[0] == macros[1]:
         return Err(f"expected two selected macro digest identities, got {macros}")
     manifest = consumer.joinpath("loaf.toml")
@@ -144,8 +147,7 @@ def check_policy(incan: str, project: Path, command: list[str], input: Path, mac
         return Err("an incomplete mode selection did not identify the uncovered macro")
     authorized = observe_native_reach(incan, project, command, settings, config, macros)?
     observed = receipt(project)?
-    selected = [string_of(value)? for value in items(required(observed, "macros")?)?]
-    if optional_text(observed, "mode") != "observe" or selected != macros:
+    if observed.mode != "observe" or observed.macros != macros:
         return Err("the observe product did not record its selected mode and both exact artifacts")
     write(input, "47\n")?
     require_value(invoke(incan, command, project, settings)?, "47", "unchanged observe policy after an undeclared edit")?
@@ -189,10 +191,10 @@ def require_value(outcome: Outcome, expected: str, phase: str) -> Result[None, s
     return Ok(None)
 
 
-def receipt(project: Path) -> Result[JsonValue, str]:
+def receipt(project: Path) -> Result[MacroCompilerReceipt, str]:
     """Read the consumer view's process receipt from the isolated case workspace."""
-    for path in io_result(project.rglob("macro-compiler.json"))?:
-        selected = parse_json(read(path)?)?
-        if optional_text(selected, "unit") == CONSUMER:
+    for path in io_result(project.rglob("macro-compiler.crumb"))?:
+        selected = decode_macro_compiler_receipt(read_bytes(path)?)?
+        if selected.unit == CONSUMER:
             return Ok(selected)
     return Err(f"{project.0}: no compiler receipt for {CONSUMER}")

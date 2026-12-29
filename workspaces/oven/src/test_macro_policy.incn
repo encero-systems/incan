@@ -2,7 +2,16 @@
 
 from pub::incan_platform.names import folder_name
 
-from files import make_directory, write
+from files import make_directory, read_bytes, write
+from publication import publish_binary
+from rust_macro_files import macro_receipt_name
+from pub::internal_models.native_handoff_records import (
+    CarrierInstalled, CarrierRecipe, CarrierRequest, CarrierProducer, CarrierSelection, CarrierProduced, CarrierIndex,
+    NativeMacroReach, NativeCheckedStage, AdmittedCarriers, MacroCompilerReceipt, MacroContainment, MacroSdk,
+    decode_carrier_request, decode_carrier_producer, decode_carrier_selection, decode_carrier_produced,
+    decode_carrier_index, decode_native_macro_reach, decode_native_checked_stage, decode_admitted_carriers,
+    decode_macro_compiler_receipt, decode_macro_sdk_evidence,
+)
 from macro_policy import MacroMode, read_macro_authority
 from rust_macro_inputs import macro_artifacts
 from scratch import scratch_directory
@@ -12,6 +21,7 @@ from pub::incan_platform.error_text import io_result
 
 pub def test_macro_mode_requires_agreement_and_complete_artifact_coverage() -> Result[None, str]:
     """Exercise the default, an explicit mode, undisclosed artifacts, conflicts, and project-owned policy."""
+    prove_current_handoff_records()?
     directory = scratch_directory()?
     root = directory.path()
     project = root.joinpath("project")
@@ -149,4 +159,64 @@ pub def test_an_installed_artifact_outside_the_locked_closure_is_refused() -> Re
             assert false, "an installed artifact the closure does not name must not end the walk unseen"
         Err(reason) =>
             assert "libunlisted.rlib" in reason and "no locked native reach" in reason
+    return Ok(None)
+
+
+def prove_current_handoff_records() -> Result[None, str]:
+    """Exercise the complete current pair's nested facts and malformed current refusal."""
+    installed = CarrierInstalled(store=Some("/carriers"), home=None, externs=["runtime"], tools=["/linker"])
+    recipe = CarrierRecipe(key="recipe", inputs=[("/runtime", "generation")], linker=Some("/linker"))
+    request = CarrierRequest(
+        roots=["runtime"], externs=[("runtime", "/runtime")], directories=["/"], installed=installed,
+        store="/carriers", sysroot="/sysroot",
+    )
+    producer = CarrierProducer(
+        root="runtime", recipe=recipe, externs=request.externs, directories=request.directories, shared=[],
+        sysroot=request.sysroot, store=request.store, home=None, reads=["/runtime"], tools=["/linker"],
+    )
+    selection = CarrierSelection(carriers=[], missing=Some(producer))
+    reach = NativeMacroReach(
+        carrier_request=Some(request), carrier_selection=Some(selection), packet_digest="packet", checked_stage=None,
+        artifacts=["/macro"], macros=["/macro"], output="/output", unit="unit", project_root="/project",
+        source_paths=["/project/main.incn"], captured_sources=None, plan_record_report=None, plan_record_products=None,
+        body_count_report=None, shared_store=Some("/objects"), carrier_store=Some("/carriers"), link_tools=["/linker"],
+        rustc_args=["--edition=2024"], linked_archives=["/archive"], library=false, publication_stage=None,
+    )
+    encoded = reach.encode()?
+    decoded = decode_native_macro_reach(encoded)?
+    assert decoded.encode()? == encoded
+    assert decoded.carrier_request is not None and decoded.carrier_selection is not None
+    assert decode_carrier_request(request.encode()?)?.encode()? == request.encode()?
+    assert decode_carrier_selection(selection.encode()?)?.encode()? == selection.encode()?
+    assert decode_carrier_producer(producer.encode()?)?.encode()? == producer.encode()?
+    produced = CarrierProduced(inputs=recipe.inputs)
+    assert decode_carrier_produced(produced.encode()?)?.inputs == recipe.inputs
+    index = CarrierIndex(path="carrier", stamp="generation", inputs=recipe.inputs)
+    assert decode_carrier_index(index.encode()?)?.encode()? == index.encode()?
+    checked = NativeCheckedStage(packet_digest="packet", checked_stage="checked-unit-request")
+    assert decode_native_checked_stage(checked.encode()?)?.encode()? == checked.encode()?
+    admitted = AdmittedCarriers(bindings=[("incan_debug_shared_0", "/carriers/carrier")])
+    assert decode_admitted_carriers(admitted.encode()?)?.bindings == admitted.bindings
+    assert decode_native_macro_reach(encoded[:-1]).is_err()
+    assert decode_native_macro_reach(checked.encode()?).is_err()
+    # The same receipt member that governs reuse also governs SDK evidence and pair retention.
+    directory = scratch_directory()?
+    root = directory.path()
+    current = root.joinpath(macro_receipt_name())
+    receipt = MacroCompilerReceipt(
+        unit="unit", compiler="compiler", invocation="invocation", diagnostics="diagnostics", mode="governed",
+        macros=["macro"], policy=["policy"], terminal="success",
+        containment=Some(MacroContainment(
+            pid=1, mechanism="governed", channels=["stdin", "stdout", "stderr"], read=["input"], directories=[],
+            write=["output"], execute=["compiler"],
+        )), sdk=Some(MacroSdk(name="macro-compiler.sdk.crumb", digest="sdk-digest")),
+    )
+    publish_binary(current, receipt.encode()?)?
+    assert decode_macro_compiler_receipt(read_bytes(current)?)?.encode()? == receipt.encode()?
+    assert decode_macro_compiler_receipt(receipt.encode()?[:-1]).is_err()
+    sdk = match decode_macro_sdk_evidence(receipt.encode()?)?:
+        Some(selected) => selected
+        None => return Err("the current receipt lost its SDK reference")
+    assert sdk.name == "macro-compiler.sdk.crumb" and sdk.digest == "sdk-digest"
+    assert decode_macro_sdk_evidence(receipt.encode()?[:-1]).is_err()
     return Ok(None)

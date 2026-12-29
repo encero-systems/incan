@@ -59,6 +59,8 @@ pub model ReleaseRun:
     pub started: Instant
     pub trace: ReleaseTrace
     pub seed: ReleaseSeed = ReleaseSeed()
+    # The seed predates the typed compiler receipt (see `release_tool_protocols`).
+    pub earlier_receipts: bool = false
     # The completed steps of an earlier invocation on the same output that this one continues after.
     pub continuation: Continuation = Continuation()
 

@@ -355,14 +355,13 @@ pub(super) fn publish_detached_staging(
         .parent()
         .ok_or("prepared native packet has no staging directory")?;
     let mut issuer = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(
-        &mut issuer,
-        &serde_json::json!({
-            "schema": "incan.oven.native-checked-stage/1",
-            "packet_digest": hex::encode(digest),
-            "checked_stage": stage,
-        }),
-    )?;
+    let receipt = internal_models::NativeCheckedStage {
+        packet_digest: hex::encode(digest),
+        checked_stage: crate::native_shared::wire::path(stage)?,
+    };
+    issuer.write_all(&incan_semantics_core::incan_call!(
+        internal_models::encode_native_checked_stage(&receipt)
+    )?)?;
     crate::adapter::publish_new(issuer, &packet.with_extension("rustc-checked-stage"))?;
     Ok(())
 }

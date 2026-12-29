@@ -1,10 +1,11 @@
 //! Select installed carriers before granting an executable compiler access to their exact files.
 
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+use super::wire;
 
 use super::{
     DriverError, DriverIdentity, Inputs, InstalledNative, Library, Recipe, build, cached, carrier_name, fs, io_error,
@@ -13,7 +14,6 @@ use super::{
 use crate::native_macro_reach::NativeMacroReach;
 
 /// The already selected native roots of one development executable, independent of its lowered bodies.
-#[derive(Serialize, Deserialize)]
 pub(crate) struct Request<'a> {
     pub(super) roots: Vec<String>,
     pub(super) externs: std::borrow::Cow<'a, [(String, PathBuf)]>,
@@ -24,7 +24,6 @@ pub(crate) struct Request<'a> {
 }
 
 /// Exact completed carriers, followed by at most one producer whose predecessors are already complete.
-#[derive(Serialize)]
 pub(crate) struct Selection {
     carriers: Vec<(String, PathBuf)>,
     missing: Option<Producer>,
@@ -38,7 +37,6 @@ impl Selection {
 }
 
 /// One source-free compile of an installed provider under the reach of that provider and earlier carriers.
-#[derive(Deserialize, Serialize)]
 struct Producer {
     root: String,
     recipe: Recipe,
@@ -91,8 +89,8 @@ impl Request<'_> {
             &self.installed,
             |root, artifact, shared| {
                 let recipe = recipe(root, artifact, identity, store, &self.installed, shared)?;
-                let index = store.join(format!("{}.json", recipe.key));
-                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref(), &identity.target) {
+                let index = store.join(format!("{}.carrier.crumb", recipe.key));
+                if let Some(library) = cached(&index, &recipe, self.installed.home.as_deref(), &identity.target)? {
                     return Ok(Some(library));
                 }
                 missing = Some(self.producer(root, artifact, shared, recipe, identity, store)?);
@@ -155,12 +153,6 @@ impl Request<'_> {
     }
 }
 
-/// A producer's report is only an observation. Oven's publication checks the selected recipe, paths, and bytes.
-#[derive(Deserialize, Serialize)]
-struct Produced {
-    inputs: Inputs,
-}
-
 impl Producer {
     /// Run the existing source-free carrier compiler with only provider inputs and private output paths.
     fn produce(self, scratch: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -176,21 +168,28 @@ impl Producer {
             scratch,
             &self.shared,
         )?;
-        let receipt = File::create(scratch.join("produced.json"))?;
-        serde_json::to_writer(receipt, &Produced { inputs: library.inputs })?;
+        let receipt = internal_models::CarrierProduced {
+            inputs: wire::inputs(&library.inputs)?,
+        };
+        fs::write(
+            scratch.join("produced.crumb"),
+            incan_semantics_core::incan_call!(internal_models::encode_carrier_produced(&receipt))?,
+        )?;
         Ok(())
     }
 
     /// Admit the completed carrier under the independently selected recipe and atomically publish its index.
     fn publish(self, scratch: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let identity = crate::identity::verify(&self.sysroot)?;
-        let index = self.store.join(format!("{}.json", self.recipe.key));
-        let receipt = scratch.join("produced.json");
+        let index = self.store.join(format!("{}.carrier.crumb", self.recipe.key));
+        let receipt = scratch.join("produced.crumb");
         let metadata = fs::symlink_metadata(&receipt)?;
         if !metadata.is_file() || metadata.len() > 4 * 1024 * 1024 {
             return Err("carrier producer did not write a regular receipt".into());
         }
-        let Produced { inputs } = serde_json::from_slice(&fs::read(receipt)?)?;
+        let encoded = fs::read(receipt)?;
+        let produced = incan_semantics_core::incan_call!(internal_models::decode_carrier_produced(&encoded))?;
+        let inputs = wire::native_inputs(produced.inputs);
         if !receipt_within_selection(&self.recipe.inputs, &inputs, &self.reads, &identity.sysroot)?
             || !unchanged(&inputs)
         {
@@ -288,9 +287,15 @@ pub(crate) fn select(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     let [request] = arguments else {
         return Err("usage: incan-rustc-driver --select-native-carriers REQUEST".into());
     };
-    let request: Request<'_> = serde_json::from_reader(File::open(request)?)?;
+    let encoded = fs::read(request)?;
+    let request = Request::from_record(incan_semantics_core::incan_call!(
+        internal_models::decode_carrier_request(&encoded)
+    )?);
     let identity = crate::identity::verify(&request.sysroot)?;
-    serde_json::to_writer(io::stdout().lock(), &request.select(&identity)?)?;
+    let selection = request.select(&identity)?.record()?;
+    io::stdout().lock().write_all(&incan_semantics_core::incan_call!(
+        internal_models::encode_carrier_selection(&selection)
+    )?)?;
     Ok(())
 }
 
@@ -299,10 +304,83 @@ pub(crate) fn carrier(arguments: &[String], publication: bool) -> Result<(), Box
     let [request, scratch] = arguments else {
         return Err("native carrier operation needs a provider request and its scratch directory".into());
     };
-    let request: Producer = serde_json::from_reader(File::open(request)?)?;
+    let encoded = fs::read(request)?;
+    let request = Producer::from_record(incan_semantics_core::incan_call!(
+        internal_models::decode_carrier_producer(&encoded)
+    )?);
     if publication {
         request.publish(Path::new(scratch))
     } else {
         request.produce(Path::new(scratch))
+    }
+}
+
+impl Request<'_> {
+    /// Retain the selected native request as typed facts, never as serialized compiler structures.
+    pub(crate) fn record(&self) -> Result<internal_models::CarrierRequest, DriverError> {
+        Ok(internal_models::CarrierRequest {
+            roots: self.roots.clone(),
+            externs: wire::bindings(&self.externs)?,
+            directories: wire::path_list(self.directories.iter())?,
+            installed: wire::installed(&self.installed)?,
+            store: wire::path(&self.store)?,
+            sysroot: wire::path(&self.sysroot)?,
+        })
+    }
+
+    /// Own the admitted request for the lifetime of one trusted carrier lookup.
+    fn from_record(value: internal_models::CarrierRequest) -> Request<'static> {
+        Request {
+            roots: value.roots,
+            externs: wire::native_bindings(value.externs).into(),
+            directories: wire::paths(value.directories).into(),
+            installed: std::borrow::Cow::Owned(wire::native_installed(value.installed)),
+            store: PathBuf::from(value.store).into(),
+            sysroot: PathBuf::from(value.sysroot).into(),
+        }
+    }
+}
+
+impl Selection {
+    /// Nest the one optional producer directly in the complete current selection.
+    pub(crate) fn record(self) -> Result<internal_models::CarrierSelection, DriverError> {
+        Ok(internal_models::CarrierSelection {
+            carriers: wire::bindings(&self.carriers)?,
+            missing: self.missing.as_ref().map(Producer::record).transpose()?,
+        })
+    }
+}
+
+impl Producer {
+    /// Keep the recipe and exact grant facts in the same typed production request.
+    fn record(&self) -> Result<internal_models::CarrierProducer, DriverError> {
+        Ok(internal_models::CarrierProducer {
+            root: self.root.clone(),
+            recipe: wire::recipe(&self.recipe)?,
+            externs: wire::bindings(&self.externs)?,
+            directories: wire::path_list(self.directories.iter())?,
+            shared: wire::bindings(&self.shared)?,
+            sysroot: wire::path(&self.sysroot)?,
+            store: wire::path(&self.store)?,
+            home: wire::optional(self.home.as_deref())?,
+            reads: wire::path_list(&self.reads)?,
+            tools: wire::path_list(&self.tools)?,
+        })
+    }
+
+    /// Move admitted facts into one source-free provider invocation without broadening its reach.
+    fn from_record(value: internal_models::CarrierProducer) -> Self {
+        Self {
+            root: value.root,
+            recipe: wire::native_recipe(value.recipe),
+            externs: wire::native_bindings(value.externs),
+            directories: wire::paths(value.directories),
+            shared: wire::native_bindings(value.shared),
+            sysroot: value.sysroot.into(),
+            store: value.store.into(),
+            home: value.home.map(PathBuf::from),
+            reads: wire::paths(value.reads),
+            tools: wire::paths(value.tools),
+        }
     }
 }

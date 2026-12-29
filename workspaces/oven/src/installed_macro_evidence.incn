@@ -1,0 +1,105 @@
+"""Decide what the compiler receipts beside a toolchain's native libraries allow: reuse, a rebuild, or a refusal."""
+
+from std.fs import Path
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.target_names import is_any_dynamic_library
+from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name, verify_macro_sdk
+from rust_manifest import RustFacet
+
+# The file extensions of the native libraries an archive keeps in a Loaf's profile directory, besides every platform's
+# dynamic libraries (`DYNAMIC_LIBRARY_SUFFIXES`, a Windows `.dll` among them).
+const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".a", ".lib"]
+const EARLIER_EVIDENCE: str = "its build evidence is in an earlier form"
+# The compiler catalog's code for a toolchain that cannot be set up.
+const TOOLING_CODE: str = "INCAN-C0001"
+
+
+pub def installed_evidence_admits(
+    directory: Path, declared: RustFacet, sysroot: str, check_only: bool,
+) -> Result[bool, str]:
+    """
+    Whether an installed library's receipt lets its producer proof be read. `false` rebuilds it from its source;
+    without that source it is refused. An SDK change leaves a check on the installed library.
+    """
+    library = declared.library
+    if lacks_current_evidence(directory):
+        if not Path(library).is_file():
+            return Err(f"installed native {declared.crate_name}: {EARLIER_EVIDENCE}; source missing: {library}")
+        return Ok(false)
+    if let Some(reason) = verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)?:
+        if not Path(library).is_file():
+            return Err(f"installed native {declared.crate_name}: {reason}; source missing: {library}")
+        return Ok(check_only)
+    return Ok(true)
+
+
+pub def admit_archived_evidence(stage: Path, sysroot: str) -> Result[None, str]:
+    """
+    Check the receipt of every native library an unpacked archive holds, before anything is installed.
+
+    1. Every receipt is typed. A build links an installed library as it is, so one without evidence for its SDK is
+       refused rather than installed to be built again.
+    2. A typed receipt's SDK evidence must match this machine.
+    """
+    native = stage.joinpath("native")
+    if not native.is_dir():
+        return Ok(None)
+    # 1. One library is enough: its whole archive comes from the same toolchain build.
+    unproven = unproven_libraries(native)?
+    if len(unproven) > 0:
+        return Err(earlier_archive(unproven[0]))
+    # 2. Each library directory has at most one receipt.
+    for receipt in io_result(native.rglob(macro_receipt_name()))?:
+        if let Some(reason) = verify_macro_sdk(receipt, sysroot)?:
+            return Err(f"native library {', '.join(library_names(receipt.parent())?)}: {reason}")
+    return Ok(None)
+
+
+def earlier_archive(library: str) -> str:
+    """The refusal of an archive whose `library` has no typed receipt: what is wrong with it, and what to do."""
+    lines = [
+        f"error[{TOOLING_CODE}]: native library {library}: {EARLIER_EVIDENCE}",
+        "  = note: the archive was built by an earlier toolchain build",
+        "  = hint: install it with the toolchain that built it, or pack the toolchain again with this one",
+    ]
+    return "\n".join(lines)
+
+
+pub def require_packable_evidence(stage: Path) -> Result[None, str]:
+    """An archive carries only typed receipts: a library still beside an earlier one is built again before packing."""
+    native = stage.joinpath("native")
+    if native.is_dir():
+        unproven = unproven_libraries(native)?
+        if len(unproven) > 0:
+            return Err(f"cannot pack native library {', '.join(unproven)}: {EARLIER_EVIDENCE}; build it again first")
+    return Ok(None)
+
+
+def unproven_libraries(native: Path) -> Result[list[str], str]:
+    """The libraries below `native` whose only receipt has its earlier form."""
+    mut names: list[str] = []
+    for receipt in io_result(native.rglob(EARLIER_MACRO_RECEIPT))?:
+        if lacks_current_evidence(receipt.parent()):
+            names.extend(library_names(receipt.parent())?)
+    return Ok(sorted(names))
+
+
+def lacks_current_evidence(directory: Path) -> bool:
+    """Whether a library directory holds a receipt in its earlier form and none in the present one."""
+    earlier = directory.joinpath(EARLIER_MACRO_RECEIPT).is_file()
+    return earlier and not directory.joinpath(macro_receipt_name()).is_file()
+
+
+def library_names(directory: Path) -> Result[list[str], str]:
+    """The native libraries of one directory, sorted."""
+    return Ok(sorted([entry.name() for entry in io_result(directory.iterdir())? if is_native_library(entry.name())]))
+
+
+pub def is_native_library(name: str) -> bool:
+    """Whether a file name is a native library an archive keeps."""
+    if is_any_dynamic_library(name):
+        return true
+    for suffix in NATIVE_LIBRARY_SUFFIXES:
+        if name.endswith(suffix):
+            return true
+    return false

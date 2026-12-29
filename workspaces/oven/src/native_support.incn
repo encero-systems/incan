@@ -62,7 +62,8 @@ const PROFILE_ARGUMENT: int = 3
 # Where each operand sits on the command line `toolchain_native REPOSITORY MODE UNIT [DIRECTORY]`.
 const MODE_ARGUMENT: int = 2
 # Where each operand sits on the command line
-# `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`.
+# `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`, or
+# `--retain-seed-driver-facts` when the release's seed writes compiler receipts in their earlier form.
 const RETAIN_OPTION_ARGUMENT: int = 2
 const COMPILER_HOME_ARGUMENT: int = 3
 const DRIVER_ARGUMENT: int = 4
@@ -81,7 +82,10 @@ pub def run() -> Result[None, str]:
     # 1. Only support production and a package/profile description are accepted.
     arguments = [argument for argument in args()]
     if len(arguments) >= 2 and arguments[1] == "--readmit":
-        retain_pair = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-driver-facts"
+        earlier_receipts = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-seed-driver-facts"
+        retain_pair = earlier_receipts or (
+            len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-driver-facts"
+        )
         if len(arguments) != 2 and not retain_pair:
             return Err(f"invalid toolchain readmission operands: {len(arguments) - 2} after --readmit")
         _ = readmit_selected_installation()?
@@ -91,6 +95,7 @@ pub def run() -> Result[None, str]:
                 Path(arguments[DRIVER_ARGUMENT]),
                 Path(arguments[LINKER_ARGUMENT]),
                 Path(arguments[DESTINATION_ARGUMENT]),
+                earlier_receipts,
             )
         return Ok(None)
     if len(arguments) >= 4 and arguments[MODE_ARGUMENT] in ["identify", "publish", "codegraph"]:

@@ -155,7 +155,7 @@ from release_verification import (
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseTrace, finish_traced_result, traced_result
 from release_verifier_teardown import finish_installed_verifier
 from relink import DriverBuild, Relink, release_relink, withdraw_support_providers
-from release_tool_protocols import tool_protocol_changes
+from release_tool_protocols import seed_writes_earlier_receipts, tool_protocol_changes
 from verify_fixed_point import prove_fixed_point
 from verification_options import RECLAIM_VERIFICATION_WORK, RETAIN_VERIFICATION_BAKERY, RETIRE_BUILDER_BAKERY
 
@@ -270,7 +270,9 @@ def qualify(run: ReleaseRun) -> Result[Path, str]:
         installed_directory = Some(verification_toolchain(prepared.home)?)
         installation = Some(prepared)
     facts = run.paths.output.joinpath(DRIVER_FACTS)
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_directory, facts)?
+    evidence = driver_receipts(
+        candidate.driver_evidence, candidate.driver_pair, installed_directory, facts, run.earlier_receipts,
+    )?
     mut counts: Option[Counts] = None
     mut verification_receipt = ReceiptInstallation()
     if let Some(prepared) = installation:
@@ -624,6 +626,7 @@ def prepare_release(options: ReleaseOptions, retained: Option[ReleasePaths] = No
     )
     if seed.source != "":
         run.options.seed_source = seed.source
+    run.earlier_receipts = seed_writes_earlier_receipts(root, run.options.seed_source)?
     if continued:
         # Every completed step must belong to this commit, seed and option set; a difference is refused by name.
         identity = run_identity(run)?
@@ -709,8 +712,11 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     helper = run.paths.lane.joinpath(program_name("out/native-builds/toolchain-native"))
     conductor = select_candidate_tools(candidate.oven, helper, first)?
     context = native_context(run, conductor, run.paths.home)
-    built, retained = retain_candidate_compiler(context, helper, relink, first)?
-    evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
+    built, retained = retain_candidate_compiler(context, helper, relink, first, run.earlier_receipts)?
+    evidence = retain_driver_build_evidence(
+        run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion,
+        run.earlier_receipts,
+    )?
     if conductor.0 != candidate.oven.0 and first.tools.provider_home is None:
         candidate_support_closure(context, helper)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
@@ -798,10 +804,10 @@ def build_bridge_compiler(run: ReleaseRun, candidate: Candidate) -> Result[None,
 
 
 def retain_candidate_compiler(
-    context: NativeContext, helper: Path, relink: Relink, first: DriverBuild,
+    context: NativeContext, helper: Path, relink: Relink, first: DriverBuild, earlier: bool,
 ) -> Result[tuple[DriverBuild, PortableDriverPair], str]:
     """Rebuild from the same sources only if retention found a missing native unit."""
-    if let Some(pair) = build_candidate_providers(context, helper, first)?:
+    if let Some(pair) = build_candidate_providers(context, helper, first, earlier)?:
         return Ok((first, pair))
     if first.tools.provider_home is not None:
         return Err("the matched pair's producing Bakery lacks a native compiler unit; refusing a second driver build")
@@ -809,19 +815,22 @@ def retain_candidate_compiler(
     retry.log = relink.log.parent().joinpath("driver-build-missing-unit.log")
     span = begin_step_trace(context.trace, "driver-build-missing-unit")?
     replacement = finish_traced_result(context.trace, span, release_relink(retry))?
-    if let Some(pair) = build_candidate_providers(context, helper, replacement)?:
+    if let Some(pair) = build_candidate_providers(context, helper, replacement, earlier)?:
         return Ok((replacement, pair))
     return Err("the producing Bakery still lacks a native compiler unit after rebuilding it")
 
 
 def build_candidate_providers(
-    context: NativeContext, helper: Path, built: DriverBuild,
+    context: NativeContext, helper: Path, built: DriverBuild, earlier: bool,
 ) -> Result[Option[PortableDriverPair], str]:
     """Readmit and retain the compiler pair; a successful helper without a report found a missing unit."""
     result = context.evidence.joinpath(DRIVER_FACTS)
     if result.exists() or result.is_symlink():
         return Err(f"candidate driver Fact report already exists: {result.0}")
-    request = DriverFactRequest(compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result)
+    request = DriverFactRequest(
+        compiler_home=built.compiler_home, driver=built.executable, linker=built.companion, destination=result,
+        earlier_receipts=earlier,
+    )
     readmit_build_home(context, helper, "candidate-driver-readmit", Some(request))?
     if not result.is_file():
         return Ok(None)
@@ -1060,7 +1069,9 @@ def install_stage(run: ReleaseRun, candidate: Candidate) -> Result[Path, str]:
     identity = stage_installation(installed.home, run.options.source_sha)?
     toolchain = verification_toolchain(installed.home)?
     facts = run.paths.output.joinpath(DRIVER_FACTS)
-    evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, Some(toolchain), facts)?
+    evidence = driver_receipts(
+        candidate.driver_evidence, candidate.driver_pair, Some(toolchain), facts, run.earlier_receipts,
+    )?
     complete_receipt(run, None, identity, evidence)?
     return Ok(run.paths.output.joinpath(RELEASE_RECEIPT))
 

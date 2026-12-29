@@ -5,7 +5,9 @@ from rust::std::fs import symlink_metadata
 from rust::std::os::unix::fs import PermissionsExt
 from std.fs import Path
 from std.json import JsonValue
-from driver_evidence import DriverEvidence, driver_macro_receipt_name, driver_sdk_receipt_name
+from driver_evidence import (
+    DriverEvidence, driver_sdk_receipt_name, retained_receipt_name,
+)
 from driver_units_record import DRIVER_UNITS_RECORD, DriverUnits, RetainedBinary
 from release_helpers import manifest_string, read_json
 from release_receipt_record import BinaryBinding, ReceiptDriver
@@ -29,6 +31,7 @@ pub model PortableDriverPair:
 
 pub def driver_receipts(
     evidence: Option[DriverEvidence], pair: Option[PortableDriverPair], installed: Option[Path], facts: Path,
+    earlier_receipts: bool,
 ) -> Result[ReceiptDriver, str]:
     """
     Identify the retained scans, and bind a portable pair only when this release installed its own archive. The pair's
@@ -40,7 +43,7 @@ pub def driver_receipts(
         )
         if let Some(captured) = pair:
             if let Some(toolchain) = installed:
-                driver, companion = bind_driver_pair(captured, retained, toolchain)?
+                driver, companion = bind_driver_pair(captured, retained, toolchain, earlier_receipts)?
                 receipt.facts_sha256 = digest(facts)?
                 receipt.driver = driver
                 receipt.companion = companion
@@ -76,7 +79,7 @@ def read_binary_fact(document: JsonValue, role: str) -> Result[PortableBinaryFac
 
 
 pub def bind_driver_pair(
-    pair: PortableDriverPair, evidence: DriverEvidence, installed: Path,
+    pair: PortableDriverPair, evidence: DriverEvidence, installed: Path, earlier_receipts: bool = false,
 ) -> Result[tuple[BinaryBinding, BinaryBinding], str]:
     """
     Pin the driver and its companion from the already unpacked toolchain, using the ordinary installation.
@@ -96,14 +99,14 @@ pub def bind_driver_pair(
     if manifest_string(read_json(installed.joinpath("toolchain.json"))?, "driver")? != driver_path:
         return Err("installed archive selects another driver and companion generation")
 
-    driver = bind_binary(pair.driver, binary, evidence, installed, "incan-rustc-driver", driver_path)?
-    linker = bind_binary(pair.companion, companion, evidence, installed, "incan-link", linker_path)?
+    driver = bind_binary(pair.driver, binary, evidence, installed, "incan-rustc-driver", driver_path, earlier_receipts)?
+    linker = bind_binary(pair.companion, companion, evidence, installed, "incan-link", linker_path, earlier_receipts)?
     return Ok((driver, linker))
 
 
 def bind_binary(
     captured: PortableBinaryFact, diagnostic: RetainedBinary, evidence: DriverEvidence, installed: Path,
-    binary: str, archive_member: str,
+    binary: str, archive_member: str, earlier_receipts: bool,
 ) -> Result[BinaryBinding, str]:
     """Join each Fact to its retained scan and installed executable before writing either receipt member."""
     payload_count = len(required_array(captured.fact, "payload")?)
@@ -131,7 +134,9 @@ def bind_binary(
     require_member(evidence.directory.joinpath(scan_relative), scan, None)?
     require_member(installed.joinpath(archive_member), executable, Some(captured.mode))?
     if payload_count >= 3:
-        receipt_name = driver_macro_receipt_name(program_name(binary))
+        # The Fact's own roster decides, so a stale file in the evidence directory cannot choose a receipt.
+        members = [manifest_string(member, "path")? for member in required_array(captured.fact, "payload")?]
+        receipt_name = retained_receipt_name(program_name(binary), members, earlier_receipts)
         receipt = fact_member(captured.fact, receipt_name, false)?
         require_member(evidence.directory.joinpath("binary").joinpath(receipt_name), receipt, None)?
     if payload_count == 4:
