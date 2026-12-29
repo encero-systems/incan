@@ -80,7 +80,9 @@ A newly published version never reaches your project on its own. Raise a require
 oven update crates-io/regex
 ```
 
-`oven update` moves the requirement to the newest published version it already admits, so a requirement of `1` can rise to a later `1.x.y` but never to `2`. Then it locks the project again. Every other dependency keeps its locked version. Without a name, `oven update` raises every registry requirement.
+`oven update` moves the requirement to the newest published version it already admits, so a requirement of `1` can rise to a later `1.x.y` but never to `2`. Then it locks the project again. Every other dependency keeps its locked version.
+
+The name also selects other dependencies. A Git dependency's key resolves its tag or branch again, and the name of a local Loaf outside the workspace admits the current files of its directory, which is how edits to that Loaf reach your project. Neither changes `loaf.toml`; the lock records the new commit or digest. Without a name, `oven update` does all of this: it raises every registry requirement, resolves every Git dependency again and admits every such local Loaf again. The [CLI reference](../reference/cli_reference.md#oven-update) specifies the command.
 
 ## Inspect the selection
 

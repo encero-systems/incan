@@ -30,7 +30,7 @@ review_after: "After Incan 0.5"
 
 --8<-- "_snippets/callouts/whitepaper_status.md"
 
-> **Current boundary:** supported Alpha envelopes for ordinary `incan build`, `incan test`, and `incan run` select receipt-bound, store-owned direct-`rustc` execution without Cargo on the consumer path. The internal compatibility publisher is the sole Cargo-backed producer for those envelopes, never a normal-command fallback. The repository suite exercises the same Oven runner and records both case and root aggregates under a Cargo guard. Oven Alpha is not yet a general Cargo-free toolchain, a cross-platform performance claim, or the full design described here. This paper remains future-facing; see [Oven Alpha](../tooling/explanation/oven_alpha.md) for the implemented boundary.
+> **Current boundary:** in the Incan 0.6 development toolchain, Oven runs, checks, tests and builds Incan Loaves, and builds and tests Rust ones, through the pinned `rustc` and never runs Cargo. A project's manifest is `loaf.toml`; a `Cargo.toml` is not read, and adopting an existing Cargo project is not supported. The installed toolchain must already carry a registry Loaf before a project can use it. Incan 0.6 has not shipped as a release. Its Oven is not yet a drop-in Cargo replacement, a cross-platform performance claim, or the full design described here. This paper remains future-facing; see [Oven](../tooling/explanation/oven_alpha.md) for the implemented boundary.
 
 ## Abstract
 

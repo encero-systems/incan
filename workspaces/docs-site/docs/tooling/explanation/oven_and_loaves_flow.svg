@@ -1,6 +1,6 @@
 <svg viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="ovenloaves-title ovenloaves-desc">
 <title id="ovenloaves-title">Oven and Loaves: from a project to its artifacts</title>
-<desc id="ovenloaves-desc">A project supplies source files, a loaf.toml manifest and path dependency projects. The installed toolchain supplies standard Loaves and compiled registry Loaves. Oven takes the project in, prepares its dependencies, and writes a unit description, which is the boundary to the compiler. Oven then checks the inputs observed at the last build: when nothing changed it reuses the executable, and when something changed the compiler checks the unit, lowers it to a native plan and compiles it with the pinned rustc. The results are an executable and path Loaf artifacts under the project's target directory.</desc>
+<desc id="ovenloaves-desc">A project supplies source files, a loaf.toml manifest and path dependency projects. The installed toolchain supplies standard Loaves and compiled registry Loaves. Oven takes the project in, prepares its dependencies, and writes a unit description, which is the boundary to the compiler. Oven then checks the inputs observed at the last build: when nothing changed it reuses the executable, and when something changed the compiler checks the unit, lowers it to a native plan and compiles it with the pinned rustc. An engine serves run, check and build requests and keeps running between commands. The results are an executable and path Loaf artifacts under the project's target directory.</desc>
 <defs>
 <style>
 .ovl-n{fill:#e4ebf2;font-family:'Exo 2',Roboto,'Noto Sans','Helvetica Neue',Arial,sans-serif;font-size:12px;font-weight:600}
@@ -114,8 +114,8 @@
 
 <rect class="ovl-m" x="456" y="568" width="248" height="56" rx="6"/>
 <rect class="ovl-dim" x="456" y="568" width="248" height="56" rx="6"/>
-<text class="ovl-n ovl-c" x="580" y="594">Resident owner</text>
-<text class="ovl-s ovl-c" x="580" y="610">keeps preparation between requests</text>
+<text class="ovl-n ovl-c" x="580" y="594">Engine</text>
+<text class="ovl-s ovl-c" x="580" y="610">serves run, check and build</text>
 
 <!-- Compiler -->
 <rect class="ovl-m" x="848" y="88" width="368" height="56" rx="6"/>
@@ -154,7 +154,7 @@
 <rect class="ovl-store" x="392" y="692" width="16" height="12" rx="2"/>
 <text class="ovl-s" x="416" y="700">Loaf: contract, retained bodies, native code</text>
 <rect class="ovl-dim" x="704" y="692" width="16" height="12" rx="2"/>
-<text class="ovl-s" x="728" y="700">kept in memory</text>
+<text class="ovl-s" x="728" y="700">runs between commands</text>
 <path class="ovl-w ovl-d" d="M864,696 H904"/>
 <text class="ovl-s" x="912" y="700">reuse, nothing compiled</text>
 </svg>

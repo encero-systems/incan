@@ -67,7 +67,7 @@ def main() -> None:
     mut step = partial counter.add(by=1)          # accepted: borrows counter exclusively
     step()
     step()
-    println(counter.count)                        # 2
+    println(counter.count)
 ```
 
 ## Signature
@@ -177,7 +177,7 @@ While a partial borrows a place, the place follows the borrowing rules, as it do
 
 A plain `T` preset follows what the target does with its input, as a direct call does: a target that only reads it reads the borrowed place, and a target that keeps it receives its own copy at each call, as each of two direct calls `f(v); f(v)` copies `v`. Such a partial may be called any number of times.
 
-A partial with a preset for an `Owned[T]` parameter is callable once, because its call gives the value away, as the direct call does: a second call, a call in a loop that runs it again, or a use of the partial as a value that can be called again, such as passing, storing, returning or capturing it, is error `INCAN-T0126`. The diagnostic names the preset and offers a closure that copies the value at each call:
+A partial with a preset for an `Owned[T]` parameter is callable once; its call gives the value away, as the direct call does. A second call, a call in a loop that runs it again, or a use of the partial as a value that can be called again, such as passing, storing, returning or capturing it, is error `INCAN-T0126`. The diagnostic names the preset and offers a closure that copies the value at each call:
 
 ```incan
 def keep(items: Owned[list[str]]) -> list[str]:

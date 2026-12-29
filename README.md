@@ -44,7 +44,7 @@ incan --version
 
 For host prerequisites, installation in a separate `INCAN_HOME`, and development checkout setup, see [Install and run Incan](https://incan.io/latest/tooling/how-to/install_and_run/).
 
-Create `loaf.toml`, `src/main.incn` and `tests/test_main.incn` as the [Getting started tutorial](https://incan.io/latest/tooling/tutorials/getting_started/) shows, then check, run, test and build the project. Every command takes an explicit path:
+Create `loaf.toml`, `src/main.incn` and `tests/test_main.incn` as the [Getting started tutorial](https://incan.io/latest/tooling/tutorials/getting_started/) shows, then check, run, test and build the project. Inside a project the path is optional; these commands name it:
 
 ```bash
 incan check src/main.incn
@@ -58,13 +58,13 @@ incan build src/main.incn --profile release
 The current toolchain includes these public surfaces for installation, first contact, diagnostics, and inspection:
 
 - **Toolchain installation** through a host-specific archive and the pinned Rust compiler.
-- **Project loop** through `incan check`, `incan run`, `incan test`, and `incan build`, each with an explicit path. `oven` runs the same project operations.
+- **Project loop** through `incan check`, `incan run`, `incan test`, and `incan build`, with an optional path inside a project. `oven` runs the same project operations.
 - **Stable diagnostics** through `incan check --format json` and `incan explain <CODE>`.
-- **Build inputs and reuse** through `oven describe-unit PATH`, which reports the selected compilation inputs, and `OVEN_TRACE=-`, which reports executable reuse decisions.
+- **Build inputs and reuse** through `oven describe-unit PATH`, which reports the selected compilation inputs, and `INCAN_ENGINE_TRACE`, which names an existing directory that receives the records of why each unit was compiled, reused or refused.
 - **Codegraph export** through `incan inspect codegraph --format jsonl`, with compiler-backed files, modules, declarations, imports, exports, references, calls, diagnostics, spans, provenance, and degraded-state records.
 - **Boundary parity hardening** across local, imported, re-exported, package, test-batch, and vocab/tooling paths.
 
-Read the [CLI reference](https://incan.io/latest/tooling/reference/cli_reference/) for detailed command contracts, or the [0.6 release notes](https://incan.io/latest/release_notes/0_6/) for release-specific change history.
+Read the [CLI reference](https://incan.io/latest/tooling/reference/cli_reference/) for detailed command contracts, or the [0.6 release notes](https://incan.io/dev/release_notes/0_6/) for release-specific change history.
 
 These examples show the inspection commands most useful when evaluating a project:
 
@@ -188,7 +188,7 @@ A ratio below 1.00× means Incan is faster than the hand-written Rust implementa
 - **Incan/Rust:** Release builds with optimizations
 - **Python:** CPython 3.14
 - **Methodology:** [hyperfine](https://github.com/sharkdp/hyperfine) with warmup runs
-- **Reproduce:** `make benchmarks` (add `SKIP_PYTHON=true` for Incan vs Rust only)
+- **Reproduce:** `incan run workspaces/benchmarks/run_all.incn`
 
 ## Community
 

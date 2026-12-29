@@ -28,7 +28,7 @@ The class-name call prints `User`; the field count is `2`. The two comprehension
 
 The compiler retains a generic value's selected reflection operation until the receiver's concrete declaration is known. It then uses that declaration's metadata and visibility rules. This preserves immutable field descriptions instead of changing metadata into the string-valued result returned by generic field-value reflection. Named field overlays provide a stable view for collection and reflection protocols without dynamic attribute access; their returned lists do not mutate the original object.
 
-Runtime reflection omits private fields. Checked API metadata and library manifests still retain those declarations and their visibility for compiler use. Inherited `type_name` values preserve the declaring package's Incan spelling even when native compilation uses a qualified provider-owned type. `FieldInfo.extra` is reserved for additional metadata and remains empty.
+Runtime reflection omits private fields. Checked API metadata and library manifests still retain those declarations and their visibility for compiler use. Inherited `type_name` values preserve the declaring package's Incan spelling even when native compilation uses a qualified provider-owned type. `FieldInfo.extra` holds additional metadata: its one entry, `stored_identity_absence`, is present when a nested source declaration has no persistent owning namespace.
 
 ## Selecting a type without an instance
 
@@ -55,7 +55,7 @@ Each overload declares its result type. A symbol alias such as `safe_cast = alia
 
 ## Handwritten traversal and compiler-generated metadata
 
-The typed `Walk` and `Reconstruct` protocols let a library use the adopter's own code to visit or restore its stored representation. They are distinct from public-field inspection. Importing the protocols does not generate those members or make scalars and containers adopt them. Automatic adoption and complete stored-field generation are separate compiler work. The public [protocol reference](../reference/stdlib/reflection.md#handwritten-typed-value-protocols) lists the handwritten API.
+The typed `Walk` and `Reconstruct` protocols let a library use the adopter's own code to visit or restore its stored representation. They are distinct from public-field inspection. Scalars, containers, models, enums and newtypes provide the members automatically when every stored type they hold does; a class provides them only when its author writes them. The public [protocol reference](../reference/stdlib/reflection.md#typed-value-protocols) lists the API and its limits.
 
 The compiler supplies checked `FieldInfo` for public field inspection. A nominal field's `stored_type` includes the referenced model or enum's selector when its package declares a scoped name and a registry identity. Scripts and packages without a canonical identity have no nominal selector. A handwritten shape describes the representation its callbacks visit. Its declaration identity stays stable across generic instantiations, while its selector includes the concrete arguments. The structural spelling describes the stored fields and types that a format can use to compute a schema hash. `DecimalValue` preserves the exact coefficient and declared scale.
 

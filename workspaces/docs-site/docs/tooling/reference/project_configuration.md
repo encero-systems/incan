@@ -67,7 +67,7 @@ Oven admits both Incan and Rust-facet path dependencies outside the root project
 
 Declared C include directories are static archive selections: each directory selects its complete file tree, including every header, whether or not a compile reads it. Header filenames have no required suffix. Executable representations are publication products and are not selected by copy admission. Consumers of admitted copies build from source.
 
-A consumer builds an admitted dependency from its copy even when the dependency's original directory is gone. The root's `oven.lock` pins the archive digest. When the root has no lock, the Bakery supplies its remembered admission. Edits reach consumers only after `oven update NAME` reads the named Loaf's current files, admits them under their archive digest, and reports what it admitted. Workspace members build from their source directories, so edits reach other members on their next build.
+A consumer builds an admitted dependency from its copy even when the dependency's original directory is gone. The root's `oven.lock` pins the archive digest. When the root has no lock, the Bakery supplies its remembered admission. Edits reach consumers only after [`oven update`](cli_reference.md#oven-update) reads the Loaf's current files, admits them under their archive digest, and reports what it admitted: `oven update NAME` for the Loaf of that name, `oven update` for every admitted local Loaf. Workspace members build from their source directories, so edits reach other members on their next build.
 
 A registry dependency requires `loaf` and `version`. It also accepts `features` (default empty), `default-features` (default `true`), `optional` (default `false`) and `target`.
 

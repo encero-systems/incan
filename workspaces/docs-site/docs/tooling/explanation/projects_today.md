@@ -10,7 +10,7 @@ Standard packages follow the same library boundary as other Loaves. They publish
 
 ## Preparation and reuse
 
-Oven prepares path libraries before their consumers. Unchanged executables can be retained on disk. Resident project owners retain preparation between run, build and test requests. Input changes invalidate reuse; test results themselves are never cached.
+Oven prepares path libraries before their consumers. Unchanged executables, checked records and native results are retained on disk. An engine serves the `run`, `check` and `build` requests of one Bakery and keeps running between commands. It ends once it has served nothing for ten minutes, or when [`oven owner stop`](../reference/cli_reference.md#oven-owner-stop) stops it. `oven test` prepares its test modules in the command itself and uses the engine only for the project library they link. Input changes invalidate reuse; test results themselves are never cached.
 
 `INCAN_ENGINE_TRACE` records `reused` or `compiled (...)` decisions as `reason` records in its directory.
 
