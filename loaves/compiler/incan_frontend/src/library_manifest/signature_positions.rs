@@ -3,7 +3,7 @@
 use incan_semantics_core::HirSourceSpan;
 pub(super) use internal_models_native::library_fact_values::strip_source_positions as strip;
 use internal_models_native::library_fact_values::{
-    Metadata, MetadataEntry, encode_embedded, project, read_embedded, restore, source_position_field,
+    Metadata, MetadataEntry, canonical_field_bytes, project, restore, source_position_field,
 };
 use internal_models_native::library_signature_positions::{
     self, AuthoredSource, MemberPosition, MemberStep, SignaturePositions,
@@ -11,8 +11,8 @@ use internal_models_native::library_signature_positions::{
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-/// Keep the signature and its optional authored member positions under independently typed publications.
-pub(super) fn split<T: Serialize>(
+/// Compute only the established declaration-identity seed; these transient bytes are never published as a signature.
+pub(super) fn identity_seed<T: Serialize>(
     signature: &T,
     source: Option<&AuthoredSource>,
 ) -> Result<(Vec<u8>, Vec<MemberPosition>), String> {
@@ -23,7 +23,7 @@ pub(super) fn split<T: Serialize>(
         take_positions(&mut fields, &mut Vec::new(), &mut positions)?;
         positions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     }
-    Ok((encode_embedded(&fields)?, positions))
+    Ok((canonical_field_bytes(&fields)?, positions))
 }
 
 /// Bind the sparse members to the key and the authored file the checker verified for it.
@@ -93,16 +93,7 @@ pub(super) fn decode<T: DeserializeOwned>(
     positions: Option<Vec<u8>>,
     declaration: &str,
 ) -> Result<T, String> {
-    if internal_models_native::library_checked_signature::is_typed(&signature) {
-        return super::checked_signature::restore(&signature, positions.as_deref(), declaration);
-    }
-    let mut fields = read_embedded(signature)?;
-    if let Some(positions) = positions {
-        for member in library_signature_positions::decode(&positions, declaration)? {
-            apply_position(&mut fields, &member.path, member.span)?;
-        }
-    }
-    restore(fields)
+    super::checked_signature::restore(&signature, positions.as_deref(), declaration)
 }
 
 /// Move source locations out of the selected value while recording only field identities and list ordinals.
@@ -140,42 +131,6 @@ fn take_positions(
         _ => {}
     }
     Ok(())
-}
-
-/// Restore an anchor only into its selected member and only as a previously removed source field.
-fn apply_position(value: &mut Metadata, path: &[MemberStep], span: Option<HirSourceSpan>) -> Result<(), String> {
-    match (value, path) {
-        (Metadata::Map(fields), [MemberStep::Field(identity)]) => {
-            let field = ["span", "declaration_span", "anchor"]
-                .into_iter()
-                .find(|key| field_identity(key) == *identity)
-                .ok_or("unregistered declaration span field")?;
-            if fields.iter().any(|entry| field_identity(&entry.key) == *identity) {
-                return Err("authored span would replace a signature field".into());
-            }
-            fields.push(MetadataEntry {
-                key: field.to_owned(),
-                value: project(&span)?,
-            });
-            Ok(())
-        }
-        (Metadata::Map(fields), [MemberStep::Field(identity), rest @ ..]) => {
-            let mut selected = fields
-                .iter_mut()
-                .filter(|entry| field_identity(&entry.key) == *identity);
-            let field = selected.next().ok_or("authored span member was not selected")?;
-            if selected.next().is_some() {
-                return Err("authored span selected an ambiguous signature field".into());
-            }
-            apply_position(&mut field.value, rest, span)
-        }
-        (Metadata::List(items), [MemberStep::Index(index), rest @ ..]) => {
-            let index = usize::try_from(*index).map_err(|error| error.to_string())?;
-            let item = items.get_mut(index).ok_or("authored span ordinal is out of bounds")?;
-            apply_position(item, rest, span)
-        }
-        _ => Err("authored span path does not match the selected signature".into()),
-    }
 }
 
 /// Span leaves are an explicit subset of the checked API and its stable identities.

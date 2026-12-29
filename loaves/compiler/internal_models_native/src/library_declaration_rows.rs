@@ -147,7 +147,7 @@ static SCHEMAS: LazyLock<Result<BTreeMap<LibraryDeclarationKind, DeclarationSche
         .into_iter()
         .map(|kind| {
             let name = kind.name();
-            let path = format!("compiler.library.{name}/4");
+            let path = format!("compiler.library.{name}/5");
             let mut selector = [0; 7];
             selector[..6].copy_from_slice(&Sha256::digest(path.as_bytes())[..6]);
             let description = model_description(&selector, &path, &fields);
@@ -384,15 +384,13 @@ fn canonicalize_signature(
         return Ok(());
     }
     if !rust {
-        if crate::library_signature_wire::is_incan_typed(bytes) {
-            if let Some(project) = project {
-                *bytes = project(kind, address, bytes)?;
-            }
+        *bytes = if let Some(project) = project {
+            project(kind, address, bytes)?
+        } else if bytes.starts_with(crate::library_signature_wire::ROOT_SIGNATURE) {
+            crate::library_root_signature::canonical_digest(bytes)?
         } else {
-            let mut value = crate::library_fact_values::read_embedded(std::mem::take(bytes))?;
-            crate::library_fact_values::strip_source_positions(&mut value);
-            *bytes = crate::library_fact_values::encode_embedded(&value)?;
-        }
+            crate::library_checked_signature::canonical_digest(bytes)?
+        };
         return Ok(());
     }
     if !bytes.starts_with(b"CRMB\x01") && !crate::library_native_macro_signature::matches(bytes) {
@@ -412,7 +410,7 @@ fn canonicalize_signature(
         }
         _ => return Err("unregistered typed library declaration signature".into()),
     };
-    *bytes = crate::library_fact_values::encode_embedded(&value)?;
+    *bytes = crate::library_fact_values::canonical_field_bytes(&value)?;
     Ok(())
 }
 

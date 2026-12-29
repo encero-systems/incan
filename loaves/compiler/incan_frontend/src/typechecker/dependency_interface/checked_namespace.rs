@@ -29,6 +29,7 @@ use declarations::{
 };
 pub(crate) use member_identities::NamespaceMemberIdentities;
 use publication::NamespacePublicationSource;
+pub use wire::auxiliary as namespace_auxiliary;
 pub use wire::executable_frames;
 pub use wire::package_rows::{PackageRows, ResolvedRows, current_identity, stored_identity};
 pub use wire::package_tables::{AdoptedTables, PackagePathNames, PackagePathResolver, join_read, read_identity_text};

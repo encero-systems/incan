@@ -3,12 +3,8 @@
 use super::{
     AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, ClassReceiverMembers,
     CompilerNodeId, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableRepresentationError,
-    PublicationSource, PublishedSource, SurfaceIndex,
-    checked_bodies::CheckedBodies,
-    crumb_projection::{self, Kind},
-    linked_layout_codec, publication, source_locations,
-    surface_facts::declaration_facts,
-    trait_fields,
+    PublicationSource, PublishedSource, SurfaceIndex, checked_bodies::CheckedBodies, crumb_projection,
+    linked_layout_codec, publication, source_locations, surface_facts::declaration_facts, trait_fields,
 };
 use crate::{HirSourceSpan, canonical_module_identity};
 
@@ -1001,7 +997,7 @@ fn encode_surface(
         implementation,
     };
     // ---- Directory: use the same bounded Crumb model in streaming and in-memory readers ----
-    let mut bytes = crumb_projection::write(Kind::Index, &index)?;
+    let mut bytes = super::typed_pools::write(super::typed_pools::Record::Index(&index))?;
     let _ = crumb_projection::split(&bytes, super::MAX_SURFACE_INDEX_BYTES)?;
     bytes.extend(payload);
     Ok((bytes, uncovered))
@@ -1074,9 +1070,7 @@ fn encode_declaration<'source>(
             };
             line_indexes.insert(*owner, super::source_records::encode(&source)?);
         }
-        line_indexes
-            .get(*owner)
-            .map(|bytes| super::source_records::Encoded(bytes))
+        line_indexes.get(*owner).map(Vec::as_slice)
     } else {
         None
     };
@@ -1087,7 +1081,12 @@ fn encode_declaration<'source>(
     if let Some((specialization, version)) = witness {
         linked_layout_codec::validate(specialization, version)?;
     }
-    crumb_projection::write(Kind::Declaration, &(declaration, source, witness, fields))
+    super::typed_pools::write(super::typed_pools::Record::Declaration(
+        declaration,
+        source,
+        witness,
+        fields,
+    ))
 }
 
 /// Normalize codec and contract errors without coupling this layer to package filesystem diagnostics.

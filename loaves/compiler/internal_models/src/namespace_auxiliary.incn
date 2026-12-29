@@ -1,0 +1,75 @@
+"""Declared warning and stored-callable fields selected independently of a namespace's interface and bodies."""
+
+from rust::internal_models_native import PreparedWireReader, canonical_symbol_descriptions
+from std.primitives.crumb.descriptions import Description
+from pub::incan_publication_codec.shape_declarations import ModelField, model_description
+
+
+pub def prepare_namespace_warnings() -> Result[PreparedWireReader, str]:
+    """Prepare the fixed warning dictionary once per compiler generation; each selected read keeps its own budget."""
+    return PreparedWireReader.create(b"nswarn\x00", warning_descriptions(), "namespace warnings")
+
+
+pub def prepare_namespace_callable_evidence() -> Result[PreparedWireReader, str]:
+    """Prepare the exact callable-evidence dictionary without accepting arbitrary field-name maps."""
+    return PreparedWireReader.create(b"nscall\x00", evidence_descriptions(), "namespace callable evidence")
+
+
+def record(key: bytes, name: str, fields: list[tuple[bytes, str, str]]) -> Description:
+    """Declare one compiler-owned row with separate fixed member identities and typed values."""
+    return model_description(key, "compiler.namespace." + name + "/1", [
+        ModelField(identity=identity, name=field, storage=storage) for identity, field, storage in fields
+    ])
+
+
+def warning_descriptions() -> list[Description]:
+    """Every diagnostic supplement retains its own source coordinate system and catalog code."""
+    return canonical_symbol_descriptions() + [
+        record(b"nswarn\x00", "warnings", [(b"rows__", "warnings", "list<record@6e7377726f77>")]),
+        record(b"nswrow\x00", "warning", [
+            (b"msg___", "message", "string"), (b"span__", "span", "record@74a6fa8e9339"),
+            (b"lint__", "lint", "boolean"), (b"label_", "primary_label", "option<string>"),
+            (b"notes_", "notes", "list<string>"), (b"hints_", "hints", "list<string>"),
+            (b"relspn", "related_spans", "list<record@6e737772656c>"),
+            (b"reldec", "related_declarations", "list<record@6e7377646563>"),
+            (b"expect", "expected", "option<string>"), (b"actual", "actual", "option<string>"),
+            (b"code__", "stable_code", "option<string>"),
+        ]),
+        record(b"nswrel\x00", "related-span", [
+            (b"span__", "span", "record@74a6fa8e9339"), (b"label_", "label", "string"),
+        ]),
+        record(b"nswdec\x00", "related-declaration", [
+            (b"owner_", "identity", "record@28cdd429f7ec"), (b"site__", "site_span", "option<record@74a6fa8e9339>"),
+            (b"label_", "label", "string"),
+        ]),
+    ]
+
+
+def evidence_descriptions() -> list[Description]:
+    """Calls, supplies, returns and invocations remain distinct typed row groups."""
+    symbol = "record@28cdd429f7ec"
+    span = "record@74a6fa8e9339"
+    return canonical_symbol_descriptions() + [
+        record(b"nscall\x00", "callable-evidence", [
+            (b"calls_", "calls", "list<record@6e73736c6f74>"),
+            (b"supply", "supplies", "list<record@6e7373757070>"),
+            (b"return", "returns", "list<record@6e7372657472>"),
+            (b"invoke", "return_invocations", "list<record@6e73696e766f>"),
+        ]),
+        record(b"nsslot\x00", "slot-call", [
+            (b"slot__", "slot", symbol), (b"caller", "caller", symbol), (b"span__", "span", span),
+            (b"mutabl", "mutable_reach", "boolean"), (b"root__", "root", "option<string>"),
+        ]),
+        record(b"nssupp\x00", "slot-supply", [
+            (b"slot__", "slot", symbol), (b"label_", "label", "string"), (b"owner_", "owner", "string"),
+            (b"name__", "slot_name", "string"), (b"signat", "signature", "string"),
+            (b"carrie", "carrier", "string"), (b"span__", "span", span),
+        ]),
+        record(b"nsretr\x00", "slot-return", [
+            (b"owner_", "owner", symbol), (b"span__", "span", span), (b"produc", "producer", "option<" + symbol + ">"),
+            (b"carrie", "carrier", "string"), (b"mutabl", "mutable", "boolean"),
+        ]),
+        record(b"nsinvo\x00", "return-invocation", [
+            (b"produc", "producer", symbol), (b"span__", "span", span), (b"bindin", "read_only_binding", "string"),
+        ]),
+    ]

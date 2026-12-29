@@ -1,0 +1,89 @@
+"""Package-only fields of the checked serde owners, beside their shared graph declarations."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from shape_declarations import ModelField, model_description, enum_schema, variant_schema, field_description
+
+
+pub def package_contract(shared: list[Description]) -> list[Description]:
+    """Keep the shared field identities and declare the package owners' complete decorator and result facts."""
+    mut found: list[Description] = []
+    for description in shared:
+        key = member(description.metadata, "nominal")
+        if key == Metadata.Binary(b"\xfd\x3a\x23\x3f\xa0\xc5\x00"):
+            found.append(model_description(
+                b"\xfd\x3a\x23\x3f\xa0\xc5\x00", "compiler.library.package/DecoratedBinding/1", [
+                    ModelField(identity=b"origin", name="original_body", storage="record@02ff73c4b317"),
+                    ModelField(identity=b"init__", name="initializer", storage="option<record@02ff73c4b317>"),
+                    ModelField(identity=b"policy", name="initialization", storage="enum@706b696e6974"),
+                ],
+            ))
+        elif key == Metadata.Binary(b"\x02\xff\x73\xc4\xb3\x17\x00"):
+            retired = ModelField(
+                identity=b"retire", name="retired_rust_facade_wire", storage="option<tuple<string,string>>",
+            )
+            found.append(with_fields(description, fields(description) + [field_description(retired)]))
+        elif key == Metadata.Binary(b"\x97\x7d\x72\x7c\x6f\xda\x00"):
+            found.append(with_fields(description, [result_field(field) for field in fields(description)]))
+        elif key == Metadata.Binary(b"\x70\x27\x49\xa1\x72\x4a\x00"):
+            # Package owners retain full original bodies; only graph publication splits decorator applications.
+            found.append(with_fields(description, [
+                field for field in fields(description)
+                if member(field, "name") != Metadata.Text("decorator_applications")
+            ]))
+        else:
+            found.append(description)
+    found.append(enum_schema(b"pkinit\x00", "compiler.library.package/DecoratedInitialization/1", [
+        variant_schema(b"module", "ModuleStorage", []),
+        variant_schema(b"closed", "PerInstantiation", []),
+        variant_schema(b"retire", "PerInvocation", []),
+    ]))
+    found.append(enum_schema(b"pkdep_\x00", "compiler.library.package/CallableResultDependency/1", [
+        variant_schema(b"retain", "retains", [ModelField(identity=b"param_", name="arg0", storage="u64")]),
+        variant_schema(b"indep_", "independent", []),
+        variant_schema(b"unknow", "unknown", []),
+    ]))
+    return found
+
+
+def member(value: Metadata, name: str) -> Metadata:
+    """Select a member from compiler-owned declaration metadata only."""
+    if let Metadata.Map(entries) = value:
+        for entry in entries:
+            if entry.key == name:
+                return entry.value
+    return Metadata.Null
+
+
+def fields(description: Description) -> list[Metadata]:
+    """The known record declarations carry a fixed field list."""
+    if let Metadata.List(found) = member(description.metadata, "fields"):
+        return found
+    return []
+
+
+def with_fields(description: Description, fields: list[Metadata]) -> Description:
+    """Replace the package-only field declaration without changing shared graph publication."""
+    if let Metadata.Map(entries) = description.metadata:
+        mut changed: list[MetadataEntry] = []
+        for entry in entries:
+            if entry.key == "fields":
+                changed.append(MetadataEntry(key=entry.key, value=Metadata.List(fields)))
+            else:
+                changed.append(entry)
+        return Description(mode=description.mode, metadata=Metadata.Map(changed))
+    return description
+
+
+def result_field(field: Metadata) -> Metadata:
+    """The kernel retains the closed result-dependency enum rather than the graph's sparse extension."""
+    if member(field, "name") == Metadata.Text("callable_result_dependency"):
+        if let Metadata.Map(entries) = field:
+            mut changed: list[MetadataEntry] = []
+            for entry in entries:
+                if entry.key == "type":
+                    changed.append(MetadataEntry(key=entry.key, value=Metadata.Text("enum@706b6465705f")))
+                else:
+                    changed.append(entry)
+            return Metadata.Map(changed)
+    return field

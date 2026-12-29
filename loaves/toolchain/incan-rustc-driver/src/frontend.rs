@@ -46,6 +46,7 @@ mod graph_body_output;
 mod graph_body_pages;
 mod graph_scope_access;
 mod namespace_admission;
+mod namespace_auxiliary;
 mod namespace_crumb;
 mod namespace_executable;
 mod namespace_layout_pages;

@@ -1,0 +1,193 @@
+"""Declared typed sharing pools for independently addressed checked package records."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.selectors import parse_type
+from std.primitives.crumb.spelling import selector_spelling
+from std.primitives.crumb.types import TypeNode
+from std.primitives.crumb.values import Metadata, MetadataEntry
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from executable_body_shapes import descriptions as body_descriptions
+from executable_declaration_shapes import descriptions as declaration_descriptions
+from executable_package_shapes import descriptions as package_descriptions
+from executable_pool_contract import package_contract
+from executable_type_shapes import descriptions as type_descriptions
+from shape_declarations import ModelField, model_description
+
+
+pub def checked_logical_descriptions() -> list[Description]:
+    """The complete declared checked types, before replacing their edges with sharing-pool slots."""
+    return package_contract(
+        type_descriptions() + body_descriptions() + declaration_descriptions() + package_descriptions(),
+    )
+
+
+pub def checked_pool_root(kind: str) -> Result[str, str]:
+    """Select the exact checked root type; no arbitrary serialized value can become a stored package record."""
+    match kind:
+        "index" => return Ok("record@706b696e6478")
+        "declaration" =>
+            return Ok("tuple<enum@706b6465636c,option<tuple<string,string>>,list<record@706b62696e64>>")
+        "body" => return Ok("record@02ff73c4b317")
+        "catalog" => return Ok("record@706b6361745f")
+        "module" => return Ok("tuple<record@702749a1724a,list<record@706b62696e64>>")
+        _ => return Err(f"unknown checked package record kind {kind}")
+
+
+pub def checked_pool_identity(storage: str) -> bytes:
+    """A sharing pool is selected by its declared logical type, never by a stored field-name string."""
+    return sha256.digest(("compiler.library.typed-pool/1\x00" + storage).encode("utf-8"))[0:6] + b"\x00"
+
+
+pub def checked_pool_descriptions() -> Result[list[Description], str]:
+    """Declare all fixed pool models once for one compiler generation.
+
+    1. Collect each distinct type in the closed checked declaration set.
+    2. Declare nominal node fields as slots in their respective declared child pools.
+    3. Declare typed pool groups and each record kind's bounded group directory.
+    """
+    # 1. Only declaration metadata is traversed here; no checked record has been read or encoded.
+    logical = checked_logical_descriptions()
+    mut budget = result(Budget.create(1073741824, 16777216, 512))?
+    mut types: dict[str, TypeNode] = {}
+    for description in logical:
+        metadata = description.metadata
+        key = match member(metadata, "nominal")?:
+            Metadata.Binary(identity) => identity
+            _ => return Err("checked model has no declared selector")
+        name = match member(metadata, "kind")?:
+            Metadata.Text("Record") => "record"
+            Metadata.Text("Enum") => "enum"
+            _ => return Err("checked model has no declared kind")
+        collect(result(parse_type(name + "@" + hexlify(key[0:6]), budget))?, types, budget)?
+        for field in declared_fields(metadata)?:
+            storage = match member(field, "type")?:
+                Metadata.Text(found) => found
+                _ => return Err("checked model field has no declared type")
+            collect(result(parse_type(storage, budget))?, types, budget)?
+    for kind in ["index", "declaration", "body", "catalog", "module"]:
+        collect(result(parse_type(checked_pool_root(kind)?, budget))?, types, budget)?
+
+    # 2. Names remain in the declaration. Stored nominal values contain only their fixed field selectors and slots.
+    mut stored: list[Description] = []
+    for description in logical:
+        stored.append(Description(mode=DescriptionMode.Reference, metadata=pooled_nominal(description.metadata)?))
+
+    # 3. Each group is one independently admitted typed Crumb item, so unused types cost no record fields or reads.
+    mut selected: set[bytes] = set()
+    for storage, node in types.items():
+        key = checked_pool_identity(storage)
+        if key in selected:
+            return Err("checked pool selector collision")
+        selected.add(key)
+        stored.append(model_description(key, "compiler.library.typed-pool/1/" + storage, [
+            ModelField(identity=b"values", name="values", storage="list<" + pooled_storage(node, storage) + ">"),
+        ]))
+    for kind in ["index", "declaration", "body", "catalog", "module"]:
+        stored.append(model_description(record_selector(kind)?, "compiler.library.typed-" + kind + "/1", [
+            ModelField(identity=b"root__", name="root", storage="u32"),
+            ModelField(identity=b"groups", name="groups", storage="list<tuple<binary,u64,u64,u64>>"),
+            ModelField(identity=b"source", name="published_source_extent", storage="option<tuple<u64,u64>>"),
+        ]))
+    return Ok(stored)
+
+
+pub def record_selector(kind: str) -> Result[bytes, str]:
+    """Retain distinct root selectors while stepping every former generic executable record's physical form."""
+    match kind:
+        "index" => return Ok(b"exindx\x00")
+        "declaration" => return Ok(b"exdecl\x00")
+        "body" => return Ok(b"exbody\x00")
+        "catalog" => return Ok(b"excat_\x00")
+        "module" => return Ok(b"exmodu\x00")
+        _ => return Err(f"unknown checked package record kind {kind}")
+
+
+def collect(node: TypeNode, mut types: dict[str, TypeNode], mut budget: Budget) -> Result[None, str]:
+    """Visit each declared storage type once, including structural container arguments."""
+    storage = result(selector_spelling(node, budget))?
+    if storage in types:
+        return Ok(None)
+    types[storage] = node
+    if let TypeNode.Container(_, arguments) = node:
+        for argument in arguments:
+            collect(argument, types, budget)?
+    return Ok(None)
+
+
+def pooled_storage(node: TypeNode, storage: str) -> str:
+    """Every structural edge selects a child pool slot; nominal fields are described separately by identity."""
+    if let TypeNode.Container(kind, arguments) = node:
+        return kind.value() + "<" + ",".join(["u32" for _ in arguments]) + ">"
+    return storage
+
+
+def declared_fields(metadata: Metadata) -> Result[list[Metadata], str]:
+    """Read only the fields of the known record or its known enum alternatives."""
+    if member(metadata, "kind")? == Metadata.Text("Record"):
+        return list_member(metadata, "fields")
+    mut found: list[Metadata] = []
+    for variant in list_member(metadata, "variants")?:
+        found.extend(list_member(variant, "fields")?)
+    return Ok(found)
+
+
+def pooled_nominal(metadata: Metadata) -> Result[Metadata, str]:
+    """Keep every declared field and alternative identity, replacing each child type by its pool-slot domain."""
+    mut found: list[MetadataEntry] = []
+    for entry in entries(metadata)?:
+        if entry.key == "fields":
+            fields = match entry.value:
+                Metadata.List(items) => items
+                _ => return Err("checked model fields are not a list")
+            found.append(MetadataEntry(key=entry.key, value=Metadata.List([pooled_field(field)? for field in fields])))
+        elif entry.key == "variants":
+            variants = match entry.value:
+                Metadata.List(items) => items
+                _ => return Err("checked model variants are not a list")
+            found.append(MetadataEntry(
+                key=entry.key, value=Metadata.List([pooled_nominal(item)? for item in variants]),
+            ))
+        else:
+            found.append(entry)
+    return Ok(Metadata.Map(found))
+
+
+def pooled_field(metadata: Metadata) -> Result[Metadata, str]:
+    """A typed edge is a required slot; its target type is bound by the logical declaration roster."""
+    mut found: list[MetadataEntry] = []
+    for entry in entries(metadata)?:
+        if entry.key == "type":
+            found.append(MetadataEntry(key=entry.key, value=Metadata.Text("u32")))
+        else:
+            found.append(entry)
+    return Ok(Metadata.Map(found))
+
+
+def entries(metadata: Metadata) -> Result[list[MetadataEntry], str]:
+    """Refuse malformed declaration metadata instead of constructing a weaker storage model."""
+    if let Metadata.Map(found) = metadata:
+        return Ok(found)
+    return Err("checked declaration metadata is not a map")
+
+
+def member(metadata: Metadata, name: str) -> Result[Metadata, str]:
+    """Select one immutable declaration member during compiler-generation preparation."""
+    for entry in entries(metadata)?:
+        if entry.key == name:
+            return Ok(entry.value)
+    return Err(f"checked declaration metadata is missing {name}")
+
+
+def list_member(metadata: Metadata, name: str) -> Result[list[Metadata], str]:
+    """Require the declared sequence before visiting its members."""
+    if let Metadata.List(found) = member(metadata, name)?:
+        return Ok(found)
+    return Err(f"checked declaration metadata member {name} is not a list")
+
+
+def result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the standard schema parser and budget refusal at the native adapter boundary."""
+    return value.map_err((error) => error.message())

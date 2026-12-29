@@ -817,7 +817,7 @@ impl PendingNamespaceValue {
             {
                 Vec::new()
             } else {
-                serde_json::to_vec(self.stored_callable_evidence.as_ref()).map_err(|error| error.to_string())?
+                super::namespace_auxiliary::write_callable(self.stored_callable_evidence.as_ref())?
             };
             let stored = self.stored_package_fields(book, own_library, &package_roots)?;
             let value = internal_models::GraphNamespaceValue {
@@ -837,8 +837,7 @@ impl PendingNamespaceValue {
             let warnings = if value.identity_proof.is_empty() {
                 Vec::new()
             } else {
-                serde_json::to_vec(stored.warnings.as_deref().unwrap_or(&self.warnings))
-                    .map_err(|error| error.to_string())?
+                super::namespace_auxiliary::write_warnings(stored.warnings.as_deref().unwrap_or(&self.warnings))?
             };
             package_roots.clear();
             published_record =

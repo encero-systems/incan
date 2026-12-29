@@ -277,3 +277,6 @@ pub from executable_snapshot import (
 )
 
 pub from compiled_body_rows import compiled_namespace_row_suffix, compiled_owner_row_suffix
+
+
+pub from namespace_auxiliary import prepare_namespace_warnings, prepare_namespace_callable_evidence

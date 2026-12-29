@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use incan_lang::interop::RustImplementedTrait;
 use internal_models_native::library_fact_values::{Metadata, project};
 use internal_models_native::library_trait_implementation::{
-    LEGACY_SPELLING_SUFFIX as LEGACY_SPELLING, TYPED_SPELLING_SUFFIX as TYPED_SPELLING, decode_spellings,
-    encode_spellings,
+    TYPED_SPELLING_SUFFIX as TYPED_SPELLING, decode_spellings, encode_spellings,
 };
 use sha2::{Digest, Sha256};
 
 use super::{LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, LibraryManifestError};
-use super::{defining_library, fact_value, invalid};
+use super::{defining_library, invalid};
 use crate::rust_abi_cache::Implementations;
 
 /// The ordered text slots changed by one checked view of a native template.
@@ -21,8 +20,7 @@ pub(super) type SpellingAliases = BTreeMap<LibraryDeclarationKey, LibraryDeclara
 
 /// Match a native view alias in the compiler's declaration namespace. Source paths cannot spell the suffix.
 pub(super) fn is_alias(key: &LibraryDeclarationKey) -> bool {
-    key.kind == LibraryDeclarationKind::Alias
-        && (key.identity.contains(TYPED_SPELLING) || key.identity.contains(LEGACY_SPELLING))
+    key.kind == LibraryDeclarationKind::Alias && key.identity.contains(TYPED_SPELLING)
 }
 
 /// Reopen the spelling version selected by its exact declaration key and target.
@@ -40,9 +38,6 @@ pub(super) fn decode(
             return Err(invalid("typed native implementation spelling differs from its address"));
         }
         return decode_spellings(&signature).map_err(invalid);
-    }
-    if suffix.starts_with(LEGACY_SPELLING) {
-        return fact_value::decode_embedded(signature);
     }
     Err(invalid("unregistered native implementation spelling version"))
 }

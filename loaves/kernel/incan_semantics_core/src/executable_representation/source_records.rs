@@ -7,7 +7,6 @@ use incan_crumb_codec::crumb::columns::Budget;
 use incan_crumb_codec::crumb::hash::{Field, Value};
 use incan_crumb_codec::crumb::row_write::write_rows;
 use incan_crumb_codec::crumb::rows::{Meta, ReadInputs, Record, Rows, admit, read_rows};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::source_locations::{PublishedCharacter, PublishedFile, PublishedSource};
 use super::{ExecutableRepresentationError, malformed};
@@ -28,40 +27,6 @@ const FIELDS: [(&[u8], &str, &str); 7] = [
     (b"chars_", "characters", "list<tuple<u64,u8>>"),
     (b"nend__", "native_end", "u64"),
 ];
-
-/// A borrowed typed envelope occupies the existing declaration trailer without projecting its fields generically.
-pub(super) struct Encoded<'a>(pub(super) &'a [u8]);
-
-impl Serialize for Encoded<'_> {
-    /// Copy the already encoded file index once into each independently addressable declaration fragment.
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(self.0)
-    }
-}
-
-/// The selected trailer owns only its encoded typed row until domain admission.
-pub(super) struct EncodedSource(pub(super) Vec<u8>);
-
-impl<'de> Deserialize<'de> for EncodedSource {
-    /// Refuse the former generic source layout; only a byte envelope can carry this model.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Bytes;
-        impl<'de> serde::de::Visitor<'de> for Bytes {
-            type Value = EncodedSource;
-
-            /// Describe the only accepted trailer carrier.
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a typed published-source Crumb envelope")
-            }
-
-            /// Move the selected envelope into its domain reader.
-            fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
-                Ok(EncodedSource(bytes))
-            }
-        }
-        deserializer.deserialize_byte_buf(Bytes)
-    }
-}
 
 /// Bound one source record by the same allowance as an executable fragment, independently of store history.
 fn budget() -> Budget {
@@ -233,7 +198,14 @@ pub(super) fn decode(encoded: &[u8]) -> Result<PublishedSource, ExecutableRepres
         || rows.dictionary[0].digest != expected.digest
         || rows.dictionary[0].key != expected.key
     {
-        return Err(malformed("unexpected published source model"));
+        return Err(malformed(format!(
+            "published source selected form {} differs from supported form {}",
+            rows.dictionary
+                .first()
+                .map(|row| hex::encode(&row.digest))
+                .unwrap_or_default(),
+            hex::encode(&expected.digest),
+        )));
     }
     let Value::Record(fields) = rows
         .records

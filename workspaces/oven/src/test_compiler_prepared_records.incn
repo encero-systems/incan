@@ -26,10 +26,13 @@ from pub::internal_models.records import (
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models import ProducerRank, ProducerStage, encode_read_receipt
-from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text, source_value
+from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
 from pub::incan_platform.store.segment_data import payload_hash_work
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key
+from compiler_rust_witnesses import (
+    RustWitnessValues, read_rust_witnesses, rust_replay_demand, rust_slot_key, stage_rust_replay,
+)
 from compiler_body_keys import IDENTITY_PROFILE, body_key, namespace_key
 from compiler_graph_records import (
     EditCutoff, output_index_key, prepare_evaluation, retire_output, reusable_evaluation, stale_readers,
@@ -42,6 +45,7 @@ from compiler_body_publication import prepared_product_request
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.io import BytesIO
+from std.primitives.views import MappedFile
 from std.primitives.hash import sha256
 from rust::std::rc import Rc
 from pub::incan_platform.error_text import io_result, store_result
@@ -62,9 +66,43 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
         '{"path":"example::call","identity":"entry","kind":"function","item_digest":"' + digest
         + '","definition_digest":"' + digest + '"}\n{"path":"example::missing","item_digest":null}\n', origin,
     )?
+    encoded = witnesses.present[encode_record_key(slot)?]
+    assert slot.identity_profile == RUST_LOOKUP_PROFILE
+    mapping = MappedFile.owned(encoded)?
+    view = match mapping.view(0, mapping.len()):
+        Some(value) => value
+        None => return Err("native lookup fixture has no view")
+    validate_rust_lookup_view(view)?
+    assert source_value(slot, encoded)? == encoded
+    unknown_form = b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" + encoded[32:]
+    unknown_owner = MappedFile.owned(unknown_form)?
+    unknown_view = match unknown_owner.view(0, unknown_owner.len()):
+        Some(value) => value
+        None => return Err("unknown lookup fixture has no view")
+    refusal = match validate_rust_lookup_view(unknown_view):
+        Err(message) => message
+        Ok(_) => return Err("an unknown native lookup form was accepted")
+    assert hexlify(unknown_form[:32]) in refusal and hexlify(encoded[:32]) in refusal
     graph = store_result(store_snapshot(memory_root()))?
+    previous_slot = RecordKey(
+        family=slot.family, identity_profile=SOURCE_PROFILE, origin=origin,
+        identity=slot.identity, facet=slot.facet, context="",
+    )
+    previous_key = encode_record_key(previous_slot)?
+    mut previous = put(begin(graph), previous_key, b"earlier opaque lookup")
+    previous = put(previous, f"incan.engine.rust-record-selection/4\t{origin}", b"earlier-authority")
+    predecessor = store_result(commit(previous))?
+    assert rust_replay_demand(predecessor, origin, "migration-native-authority")? == Some([])
+    mut migration = begin(predecessor)
+    changed = stage_rust_replay(
+        predecessor, migration, origin, "migration-native-authority", predecessor.index, witnesses,
+    )?
+    current = store_result(commit(migration))?
+    assert previous_slot in changed
+    assert store_result(get(current, previous_key))? is None
+    assert rust_replay_demand(current, origin, "migration-native-authority")? is None
     scope = ReadScope(snapshot="rust-selected-preparation", profile=CHECKER_PROFILE)
-    mut staged = begin(graph)
+    mut staged = begin(current)
     no_replay: Option[Rc[RustWitnessValues]] = None
     mut writer = PreparedBodyRecordSource.open(scope)
     writer.bind_rust_witnesses(None, origin, no_replay, witnesses)

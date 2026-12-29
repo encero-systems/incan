@@ -31,15 +31,20 @@ pub from std.primitives.crumb.errors import CrumbError
 pub from std.fs import Path
 from pub::incan_platform.error_text import io_result
 pub from library_fact_text import render_compiler_facts
+pub from native_item_models import native_item_descriptions
+pub from native_lookup_records import (
+    NativeAliasTarget, NativeIndexAlias, NativePathIndex, NativeStorageField, NativeTypeNames,
+    decode_native_alias_target, decode_native_paths, decode_native_storage, decode_native_type_names,
+    encode_native_alias_target, encode_native_paths, encode_native_storage,
+    encode_native_type_names, native_alias_target_schema, native_paths_schema, native_storage_schema,
+    native_type_names_schema,
+)
 pub from record_text import read_record, render_record
 pub from executable_publication import (
-    decode_executable_publication,
     LibraryDesugarer,
     LibraryHeader,
     select_library_header,
-    encode_executable_publication,
     encode_library_header,
-    publication_description,
 )
 
 
@@ -235,3 +240,8 @@ pub def path_unlink(path: Path) -> Result[None, str]:
 pub def path_suffixed(path: Path, suffix: str) -> Path:
     """The path with text appended to its last component."""
     return Path(path.0 + suffix)
+
+
+pub from invocation_manifest_receipt import (
+    decode_invocation_manifest_receipt, encode_invocation_manifest_receipt, invocation_manifest_receipt_description,
+)

@@ -460,9 +460,9 @@ mod tests {
             ("executable-range", project(&range)?, encode_executable_range(&range)?),
         ];
         for (family, value, typed) in cases {
-            let prior = crate::library_fact_values::encode_value(&value)?;
+            let prior = crate::library_fact_values::canonical_bytes(&value)?;
             let restored = crate::library_fact_values::read_value(&typed)?;
-            assert_eq!(crate::library_fact_values::encode_value(&restored)?, prior);
+            assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             println!("{family} logical bytes {} -> {}", prior.len(), typed.len());
         }
         Ok(())

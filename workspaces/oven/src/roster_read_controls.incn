@@ -1,0 +1,50 @@
+"""Request-level roster admission controls shared by edited/fresh compiler-record fixtures."""
+
+from std.fs import Path
+from engine_protocol_fixtures import json_text_is
+from json_fields import required_int, required_text
+from lowering_record_fixtures import engine_trace_records
+
+
+pub model RosterReadCounts:
+    """The work of one request's selected planning rosters, separate from their consumer projections."""
+
+    pub admissions: int = 0
+    pub bytes: int = 0
+    pub projections: int = 0
+
+
+pub def verify_roster_reads(trace: Path) -> Result[RosterReadCounts, str]:
+    """Count the actual admissions once and reject a repeated module/revision in this one request.
+
+    1. Select compiler invocation events from this request's own trace.
+    2. Count consumer projections separately from unique model admissions and their bounded bytes.
+    """
+    # 1. The trace directory belongs to just one build; no prior replay or other request is counted.
+    mut seen: set[tuple[str, str]] = set()
+    mut counts = RosterReadCounts()
+    for event in engine_trace_records(trace)?:
+        if not json_text_is(event, "operation", "invocation") or not json_text_is(event, "kind", "begin"):
+            continue
+        function = required_text(event, "function")?
+
+        # 2. A consumer may project the admitted roster again; its dictionary may be admitted only once.
+        if function == "incan_rustc_driver::decode_namespace_plan_roster":
+            counts.projections += 1
+        elif function == "incan_rustc_driver::admit_namespace_plan_roster":
+            fields = match event.get("fields"):
+                Some(found) => found
+                None => return Err("a roster admission omitted its request fields")
+            key = (required_text(fields, "module")?, required_text(fields, "revision")?)
+            if key in seen:
+                return Err(f"one request admitted the same planning roster twice: {key}")
+            count = required_int(fields, "bytes")?
+            if count <= 0:
+                return Err(f"a roster admission has no bounded input bytes: {key}")
+            seen.add(key)
+            counts.admissions += 1
+            counts.bytes += count
+    if counts.projections > 0 and counts.admissions == 0:
+        return Err("the selected driver did not report its roster model admissions")
+    assert counts.admissions <= counts.projections, "a roster was admitted without a selected consumer"
+    return Ok(counts)

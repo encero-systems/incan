@@ -28,13 +28,14 @@ mod source_records;
 mod surface_build;
 mod surface_facts;
 mod surface_reading;
+mod typed_pools;
 
 pub use checked_bodies::{CheckedBodyRole, PublishedBodyRange};
 pub use class_receivers::{ClassReceiverBodies, ClassReceiverMembers};
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
-    decode_module, decode_native_declaration, encode_module, encode_native_declaration, representation_version,
-    require_supported_version, supports_version, validate_required_trait_fields,
+    decode_module, encode_module, representation_version, require_supported_version, supports_version,
+    validate_required_trait_fields,
 };
 /// Bound optional relocation work independently of an executable owner's supported size.
 pub const MAX_OWNER_COORDINATES: usize = 128;
@@ -141,7 +142,8 @@ use crate::body_ir::{
 /// Version 76 records on each local whether the shared-read settlement inferred its loan, so that an instance lends the
 /// loop items and match payloads of a generic frame that its body only reads.
 /// Version 77 publishes complete file indexes, Unicode widths and native projection maps beside callable fragments.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 77;
+/// Version 78 replaces generic metadata projections with declared typed sharing pools. Earlier records are rebuilt.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 78;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

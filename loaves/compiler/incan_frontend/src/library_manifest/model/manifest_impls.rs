@@ -12,7 +12,7 @@ use super::{
 impl LibraryManifest {
     /// Encode checked exports for another process in the same compiler invocation, before native publication.
     pub fn encode_checked_receipt(&self) -> Result<Vec<u8>, LibraryManifestError> {
-        super::super::fact_value::encode(&RawLibraryManifest::from_semantic(self))
+        super::super::fact_value::encode_manifest_receipt(&RawLibraryManifest::from_semantic(self))
     }
 
     /// Restore the checked exports named by an authenticated compiler invocation receipt.

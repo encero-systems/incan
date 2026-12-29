@@ -13,23 +13,43 @@ use crate::library_declaration_cells::read_frame;
 use crate::library_declaration_rows::EmittedDeclaration;
 use crate::library_declaration_rows::archive::DeclarationIdentities;
 
+/// Admit the publisher's declared singleton forms during the existing one input-identity census.
+fn declared_roots(ordered: &[(String, RecordFamily, Vec<u8>)]) -> Result<(bool, bool), String> {
+    let mut typed_install = false;
+    let mut typed_contract = false;
+    for (key, family, value) in ordered {
+        if *family == RecordFamily::InstallRecord {
+            let (schema, _) = crate::library_install_record::schema()?;
+            if !value.starts_with(schema) {
+                return Err(format!(
+                    "install record selected form {} differs from supported form {}",
+                    crate::hex_text::hexlify(&value[..value.len().min(32)]),
+                    crate::hex_text::hexlify(schema)
+                ));
+            }
+            typed_install = true;
+        }
+        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
+            let (schema, _) = crate::library_contract_record::schema()?;
+            if !value.starts_with(schema) {
+                return Err(format!(
+                    "contract metadata selected form {} differs from supported form {}",
+                    crate::hex_text::hexlify(&value[..value.len().min(32)]),
+                    crate::hex_text::hexlify(schema)
+                ));
+            }
+            typed_contract = true;
+        }
+    }
+    Ok((typed_contract, typed_install))
+}
+
 /// Choose only the physical placement. Logical records and their model and revision checks stay identical.
 pub(super) fn encode_transport(
     mut ordered: Vec<(String, RecordFamily, Vec<u8>)>,
     shared: Option<&mut SignatureExtentWriter>,
 ) -> Result<(Vec<u8>, String, bool), String> {
-    let mut typed_install = false;
-    let mut typed_contract = false;
-    for (key, family, value) in &ordered {
-        if *family == RecordFamily::InstallRecord {
-            let (schema, _) = crate::library_install_record::schema()?;
-            typed_install |= value.starts_with(schema);
-        }
-        if *family == RecordFamily::ContractMetadata && split_address(key)?.1 == 0 {
-            let (schema, _) = crate::library_contract_record::schema()?;
-            typed_contract |= value.starts_with(schema);
-        }
-    }
+    let (typed_contract, typed_install) = declared_roots(&ordered)?;
     ordered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     let use_atlas = typed_contract && shared.is_some();
     let (signatures, declarations) = shared_signatures(&ordered, use_atlas)?;

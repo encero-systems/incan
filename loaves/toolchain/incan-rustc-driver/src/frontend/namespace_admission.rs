@@ -427,8 +427,8 @@ pub(super) fn checked_stored_callables(
     if encoded.is_empty() {
         return Ok(Arc::default());
     }
-    let evidence =
-        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    let evidence = super::namespace_auxiliary::read_callable(encoded)
+        .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
     Ok(Arc::new(evidence))
 }
 
@@ -437,8 +437,8 @@ pub(super) fn checked_warnings(encoded: &[u8]) -> Result<Arc<[CompileError]>, Re
     if encoded.is_empty() {
         return Ok(Arc::default());
     }
-    let warnings: Vec<CompileError> =
-        serde_json::from_slice(encoded).map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
+    let warnings: Vec<CompileError> = super::namespace_auxiliary::read_warnings(encoded)
+        .map_err(|error| RecordAdapterFault::InvalidField(error.to_string()))?;
     if warnings
         .iter()
         .any(|warning| !matches!(warning.kind, ErrorKind::Warning | ErrorKind::Lint))

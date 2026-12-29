@@ -500,6 +500,8 @@ macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:li
 }}; }
 
 mod atoms;
+/// Independently selected diagnostic and stored-callable facts.
+pub mod auxiliary;
 pub(crate) mod callable_fields;
 pub(crate) mod contract_projection;
 mod declarations;

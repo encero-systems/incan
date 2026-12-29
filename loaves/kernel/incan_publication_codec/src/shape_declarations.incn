@@ -1,0 +1,57 @@
+"""Declaration builders shared by typed executable graph rows and package pools."""
+
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.values import Metadata, MetadataEntry
+
+
+pub model ModelField:
+    """One fixed field in a compiler-owned record or alternative."""
+
+    pub identity: bytes
+    pub name: str
+    pub storage: str
+    pub canonical: bool = true
+
+
+pub def model_description(key: bytes, path: str, fields: list[ModelField]) -> Description:
+    """Declare a record whose content is addressed by field identity."""
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Record")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+        MetadataEntry(key="path", value=Metadata.Text(path)),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="fields", value=Metadata.List([field_description(field) for field in fields])),
+    ]))
+
+
+pub def variant_schema(key: bytes, name: str, fields: list[ModelField]) -> Metadata:
+    """Declare one exact enum alternative, preserving its original member identities."""
+    return Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(key)),
+        MetadataEntry(key="name", value=Metadata.Text(name)),
+        MetadataEntry(key="fields", value=Metadata.List([field_description(field) for field in fields])),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])
+
+
+pub def enum_schema(key: bytes, path: str, variants: list[Metadata]) -> Description:
+    """Declare a closed compiler enum; an unrecognized alternative has no interpretation."""
+    return Description(mode=DescriptionMode.Reference, metadata=Metadata.Map([
+        MetadataEntry(key="kind", value=Metadata.Text("Enum")),
+        MetadataEntry(key="nominal", value=Metadata.Binary(key)),
+        MetadataEntry(key="path", value=Metadata.Text(path)),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+        MetadataEntry(key="variants", value=Metadata.List(variants)),
+    ]))
+
+
+pub def field_description(field: ModelField) -> Metadata:
+    """Keep declaration names and storage spellings outside the values written under them."""
+    return Metadata.Map([
+        MetadataEntry(key="id", value=Metadata.Binary(field.identity)),
+        MetadataEntry(key="name", value=Metadata.Text(field.name)),
+        MetadataEntry(key="type", value=Metadata.Text(field.storage)),
+        MetadataEntry(key="canonical", value=Metadata.Boolean(field.canonical)),
+        MetadataEntry(key="absent", value=Metadata.Text("required")),
+        MetadataEntry(key="properties", value=Metadata.Map([])),
+    ])

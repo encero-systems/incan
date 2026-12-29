@@ -225,6 +225,11 @@ static CONTRACT_INSTALL_SCHEMA_ROSTER: LazyLock<Result<[u8; 32], String>> = Lazy
 fn roster_digest(domain: &[u8], profile: DirectoryProfile) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new_with_prefix(domain);
     hash.update(library_fact_value_schema()?.0);
+    if profile.typed_contract() {
+        hash.update(crate::library_native_names::schema()?.0);
+        hash.update(crate::library_native_paths::schema()?.0);
+        hash.update(crate::library_native_item::schema()?.0);
+    }
     for family in RecordFamily::ALL {
         if let Some((schema, _)) = surface_schema_for(family, profile)? {
             hash.update(schema);
@@ -491,6 +496,17 @@ impl SharedSchema {
     /// store the Rust fact sets' crate table, a typed model that leads with its own description digest, whole.
     fn at(self, ordinal: u64, name: &[u8; 32]) -> Result<Self, String> {
         if self.crate_table
+            && let Some((digest, selector, whole)) = crate::library_native_archive::select(ordinal, name)?
+        {
+            return Ok(Self {
+                digest,
+                selector,
+                whole,
+                external_hash: !whole,
+                ..Self::default()
+            });
+        }
+        if self.crate_table
             && ordinal == REACHABLE_DECLARATION_ORDINAL as u64
             && name == crate::rust_fact_sets::crate_table_name()
         {
@@ -499,16 +515,13 @@ impl SharedSchema {
                 ..Self::default()
             });
         }
-        if !self.contract || ordinal == 0 {
+        if !self.crate_table || ordinal == 0 {
             return Ok(self);
         }
-        let (digest, selector) = library_fact_value_schema()?;
-        Ok(Self {
-            digest,
-            selector,
-            external_hash: false,
-            ..self
-        })
+        Err(format!(
+            "contract supplement {ordinal}/{} has no declared compiler model",
+            crate::hex_text::hexlify(name)
+        ))
     }
 
     /// Bind the fixed surface roster once, with the original single generic digest in predecessor archives.

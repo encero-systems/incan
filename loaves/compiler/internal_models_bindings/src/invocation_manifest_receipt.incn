@@ -1,0 +1,54 @@
+"""The excluded invocation manifest receipt, fixed to its existing pair-boundary contract."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.metadata_read import read_metadata
+from std.primitives.crumb.metadata_values import encode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
+from std.primitives.crumb.values import Metadata, Value, ValueField
+from std.primitives.views import MappedFile
+from native_lookup_records import model_description
+
+
+pub def invocation_manifest_receipt_description() -> Description:
+    """The manifest's invocation receipt keeps its existing selector and form until the pair-boundary conversion."""
+    return model_description(b"libval\x00", "compiler.library.fact-value/1", [(b"value_", "value", "binary")])
+
+
+pub def encode_invocation_manifest_receipt(value: Metadata) -> Result[bytes, str]:
+    """Encode only the manifest receipt's fixed envelope; callers cannot select another compiler record kind."""
+    mut budget = result(Budget.create(1073741824, 16777216, 512))?
+    encoded = result(encode(value, budget))?
+    registry = result(KindRegistry.create([], budget))?
+    row = RowRecord(key=b"libval\x00", value=Value.Record([
+        ValueField(identity=b"value_", canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(encoded)),
+    ]))
+    return result(write_rows([invocation_manifest_receipt_description()], [row], registry, false, budget))
+
+
+pub def decode_invocation_manifest_receipt(encoded: bytes) -> Result[Metadata, str]:
+    """Admit the manifest receipt's exact preexisting envelope at the unchanged invocation boundary."""
+    owner = MappedFile.owned(encoded)?
+    view = match owner.view(0, owner.len()):
+        Some(found) => found
+        None => return Err("missing invocation manifest receipt")
+    mut budget = result(Budget.create(1073741824, 16777216, 512))?
+    registry = result(KindRegistry.create([], budget))?
+    rows = (
+        read_rows(view, [invocation_manifest_receipt_description()], registry, false, budget)
+        .map_err((error) => error.message())?
+    )
+    if rows.len() != 1 or rows.key(0) != b"libval\x00":
+        return Err("unexpected invocation manifest receipt")
+    field = rows.binary_field_view(0, b"value_", budget).map_err((error) => error.message())?
+    return read_metadata(field, 0, budget).map_err((error) => error.message())
+
+
+def result[T](value: Result[T, CrumbError]) -> Result[T, str]:
+    """Preserve the standard codec refusal at this unchanged receipt boundary."""
+    return value.map_err((error) => error.message())

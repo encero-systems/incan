@@ -2,7 +2,7 @@
 
 use incan_semantics_core::HirSourceSpan;
 use internal_models_native::library_checked_signature;
-use internal_models_native::library_fact_values::{encode_embedded, project};
+use internal_models_native::library_fact_values::{canonical_field_bytes, project};
 use internal_models_native::library_signature_positions::{self, MemberPosition, MemberStep};
 
 use crate::api_metadata::ApiDeclaration;
@@ -10,10 +10,12 @@ use crate::typechecker::{CheckedCellProjection, NamespaceCell, to_atom, to_cell}
 
 use super::signature_positions;
 
-/// Store a checked signature with vacant spans. Its overlay uses the shared declared field identities.
-pub(super) fn split(declaration: &ApiDeclaration) -> Result<(Vec<u8>, Vec<MemberPosition>), String> {
+/// Store the declared checked signature, vacating authored spans only when its source receipt supplies an overlay.
+pub(super) fn split(declaration: &ApiDeclaration, capture: bool) -> Result<(Vec<u8>, Vec<MemberPosition>), String> {
     let mut cell = declaration.project();
-    let positions = vacate(&mut cell)?;
+    let mut positions = Vec::new();
+    prepare(&mut cell, &mut Vec::new(), &mut positions, capture)?;
+    positions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok((library_checked_signature::encode(to_atom(cell))?, positions))
 }
 
@@ -23,9 +25,10 @@ pub(super) fn restore<T: serde::de::DeserializeOwned>(
     positions: Option<&[u8]>,
     identity: &str,
 ) -> Result<T, String> {
-    let positions = positions.ok_or("checked signature needs its authored source receipt")?;
     let mut cell = projected(signature)?;
-    apply(&mut cell, library_signature_positions::decode(positions, identity)?)?;
+    if let Some(positions) = positions {
+        apply(&mut cell, library_signature_positions::decode(positions, identity)?)?;
+    }
     let declaration = ApiDeclaration::restore(cell)?;
     // The existing declaration reader also serves generic named and scoped callers.
     internal_models_native::library_fact_values::restore(project(&declaration)?)
@@ -35,7 +38,7 @@ pub(super) fn restore<T: serde::de::DeserializeOwned>(
 pub(super) fn canonical_signature(signature: &[u8]) -> Result<Vec<u8>, String> {
     let mut value = project(&ApiDeclaration::restore(projected(signature)?)?)?;
     signature_positions::strip(&mut value);
-    encode_embedded(&value)
+    canonical_field_bytes(&value)
 }
 
 /// Restore the namespace's typed projection without consulting any authored positions.
@@ -46,7 +49,7 @@ fn projected(signature: &[u8]) -> Result<NamespaceCell, String> {
 /// Extract the authored coordinate fields in the typed order shared by roots and scoped declarations.
 pub(super) fn vacate(cell: &mut NamespaceCell) -> Result<Vec<MemberPosition>, String> {
     let mut positions = Vec::new();
-    take_positions(cell, &mut Vec::new(), &mut positions)?;
+    prepare(cell, &mut Vec::new(), &mut positions, true)?;
     positions.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok(positions)
 }
@@ -59,15 +62,16 @@ pub(super) fn apply(cell: &mut NamespaceCell, positions: Vec<MemberPosition>) ->
     Ok(())
 }
 
-/// Extract one sparse coordinate per selected member while leaving every declared shape in the signature.
-fn take_positions(
+/// Keep documentation in its separate records and optionally vacate coordinates during this same cell traversal.
+fn prepare(
     cell: &mut NamespaceCell,
     path: &mut Vec<MemberStep>,
     positions: &mut Vec<MemberPosition>,
+    capture: bool,
 ) -> Result<(), String> {
     match cell {
         NamespaceCell::Record(fields) | NamespaceCell::Variant(_, fields) => {
-            if is_source_span(fields) {
+            if capture && is_source_span(fields) {
                 let span = HirSourceSpan::restore(std::mem::replace(cell, HirSourceSpan::default().project()))?;
                 positions.push(MemberPosition {
                     path: path.clone(),
@@ -75,8 +79,12 @@ fn take_positions(
                 });
             } else {
                 for (field, child) in fields {
+                    if matches!(*field, 0x6e50_d98d_2431 | 0xf7ea_2f6a_ddd6) {
+                        *child = NamespaceCell::None;
+                        continue;
+                    }
                     path.push(MemberStep::Field(*field));
-                    take_positions(child, path, positions)?;
+                    prepare(child, path, positions, capture)?;
                     path.pop();
                 }
             }
@@ -85,16 +93,16 @@ fn take_positions(
             for (index, child) in values.iter_mut().enumerate() {
                 let index = u32::try_from(index).map_err(|error| error.to_string())?;
                 path.push(MemberStep::Index(index));
-                take_positions(child, path, positions)?;
+                prepare(child, path, positions, capture)?;
                 path.pop();
             }
         }
-        NamespaceCell::Some(child) => take_positions(child, path, positions)?,
+        NamespaceCell::Some(child) => prepare(child, path, positions, capture)?,
         NamespaceCell::Map(entries) => {
             for (index, child) in entries.iter_mut().flat_map(|(key, value)| [key, value]).enumerate() {
                 let index = u32::try_from(index).map_err(|error| error.to_string())?;
                 path.push(MemberStep::Index(index));
-                take_positions(child, path, positions)?;
+                prepare(child, path, positions, capture)?;
                 path.pop();
             }
         }

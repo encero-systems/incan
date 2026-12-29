@@ -194,6 +194,42 @@ fn a_member_of_a_reexported_type_reads_in_the_set_that_holds_the_type() -> TestR
             definition: key,
         },
     )]);
+    let identity = crate::rust_abi_cache::RustTypeIdentity {
+        crate_id: u64::MAX,
+        local_id: u64::MAX - 1,
+    };
+    defining.type_names.definitions.insert(ty.into(), identity);
+    defining.type_names.roots.insert(
+        "numbers".into(),
+        crate::rust_abi_cache::RustPublicRoot {
+            crate_id: 12,
+            paths: BTreeMap::from([(identity, "Type".into())]),
+        },
+    );
+    // The type-name index is a declared model, and its canonical facts keep the established identity fields.
+    let record = super::type_index(&defining.type_names).map_err(|error| error.to_string())?;
+    let decoded = internal_models_native::library_native_names::decode(&record.value)?;
+    assert_eq!(
+        decoded.definitions,
+        vec![("numbers::Duration".into(), u64::MAX, u64::MAX - 1)]
+    );
+    let canonical = internal_models_native::library_fact_values::read_value(&record.value)?;
+    let expected = internal_models_native::library_fact_values::project(&serde_json::json!({
+        "definitions": [["numbers::Duration", { "crate_id": u64::MAX, "local_id": u64::MAX - 1 }]],
+        "roots": [["numbers", 12, [[{ "crate_id": u64::MAX, "local_id": u64::MAX - 1 }, "Type"]]]]
+    }))?;
+    assert_eq!(canonical, expected);
+    let mut unknown = record.value.clone();
+    let first = unknown.first_mut().ok_or("type-name index has no form identity")?;
+    *first ^= 1;
+    let expected_form = internal_models_native::library_native_names::schema()?.0;
+    let refusal = internal_models_native::library_native_names::decode(&unknown)
+        .err()
+        .ok_or("unknown selected type-name form was accepted")?;
+    assert!(refusal.contains("native type-name index"));
+    assert!(refusal.contains(&hex::encode(&unknown[..32])));
+    assert!(refusal.contains(&hex::encode(expected_form)));
+
     let facade = write(root.path(), "facade", &facts)?;
     let defining = write(root.path(), "numbers", &defining)?;
     let mut index = LoafIndex::default();
