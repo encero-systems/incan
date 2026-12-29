@@ -1,0 +1,9 @@
+"""A path Loaf whose identity differs from its consumer's dependency key."""
+
+from std.primitives.reflection import Walk, Reconstruct
+
+
+pub model Place with Walk, Reconstruct:
+    """A location whose default also exposes source edits to its consumer."""
+
+    pub name: str = "home"

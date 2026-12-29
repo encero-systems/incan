@@ -1,0 +1,19 @@
+# behavior: a scoped project and scoped path Loaf retain their model identities in check, build, run, test and update
+# cli-commands:
+#   oven update
+#   check src/main.incn
+#   build src/main.incn
+#   run src/main.incn
+#   test tests/test_records.incn
+# fresh-project:
+# expect-exit: 0
+
+"""Run the scoped project's normal record operations."""
+
+from places import round_trip
+
+
+def main() -> Result[None, str]:
+    """Print the dependency-owned value after both model namespaces survive their round trips."""
+    println(round_trip()?)
+    return Ok(None)

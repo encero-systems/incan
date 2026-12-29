@@ -103,19 +103,19 @@ model ManifestStore:
     pub def generation(
         mut self, root: Path, source: Callable[(Path) -> Result[bytes, str]],
     ) -> Result[ManifestGeneration, IntakeError]:
-        """Read or recall a snapshot while holding the preparation's one mutable memo view."""
+        """Reuse a manifest generation or read it once, preserving read failures with a remedy at its required path."""
         manifest = root.joinpath("loaf.toml")
-        observed = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
+        observed = observe(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         if manifest.0 in self.manifests:
             previous = self.manifests[manifest.0]
             if previous.stamp == observed.stamp:
                 return Ok(previous.generation)
         stamp = observed.retained(self.clock)
         clock = begin()
-        raw = source(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
+        raw = source(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         record(Operation.FileRead, manifest.0, clock, len(raw))
         generation = manifest_generation(raw, manifest.0)
-        current = observe(manifest).map_err((error) => refusal(manifest.0, [], IntakeErrorKind.Missing, error))?
+        current = observe(manifest).map_err((error) => unreadable_manifest(manifest, error))?
         if current.stamp == observed.stamp:
             # The snapshot already carries the digest of these exact bytes.
             digest = hexlify(generation.evidence.sha256_digest)
@@ -501,6 +501,11 @@ pub def retain_manifest_generation(
 def manifest_bytes(path: Path) -> Result[bytes, str]:
     """Read a manifest for normal intake; capture supplies its authenticated content reader instead."""
     return path.read_bytes().map_err((error) => f"cannot {error.message()}")
+
+
+def unreadable_manifest(path: Path, reason: str) -> IntakeError:
+    """Retain the read failure and one remedy for a required project or dependency manifest, without another read."""
+    return refusal(path.0, [], IntakeErrorKind.Missing, f"{reason}; provide a readable loaf.toml at this path")
 
 
 pub def remember_resolved_lock(reader: ManifestReader, path: str, lock: OvenLock) -> None:

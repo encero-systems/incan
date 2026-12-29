@@ -5,32 +5,13 @@ from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.children import named_program
 from std.testing import fixture as test_fixture
-from files import make_directory, write
+from files import make_directory, read, write
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 
 const REGISTRY: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 const HELPER: str = "pub def home() -> str:\n    return \"h\"\n"
 const MAIN: str = "from helper import home\n\ndef main() -> None:\n    println(home())\n"
 const TEST: str = "from helper import home\n\ndef test_home() -> None:\n    assert home() == \"h\"\n"
-const MODEL: str = """from std.primitives.reflection import Walk, Reconstruct
-
-pub model Place with Walk, Reconstruct:
-    \"\"\"A project-owned record whose namespace is independent of test linkage.\"\"\"
-    pub name: str
-"""
-const CODEC_TEST: str = """from places import Place
-from std.primitives.crumb import decode, encode, operation_budget
-
-
-def test_round_trip() -> Result[None, str]:
-    original = Place(name="home")
-    encoded = encode(original, operation_budget().map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
-    restored = decode[Place](encoded, operation_budget().map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
-    assert restored.name == original.name
-    return Ok(None)
-"""
 
 
 pub def test_a_scoped_projects_two_modules_run_under_test() -> Result[None, str]:
@@ -59,47 +40,90 @@ pub def test_a_scoped_loafs_own_test_module_runs() -> Result[None, str]:
 
 
 pub def test_a_scoped_project_model_round_trips_inside_a_test() -> Result[None, str]:
-    """1. Declare a model in the project. 2. Encode and reconstruct it from the test that links the project."""
+    """
+    1. Stage the scoped two-package contract with one model per package.
+    2. Require the same model round trips through every building command and external test linkage.
+    """
     scratch = scratch_directory()?
     project = scratch.path()
-    # 1. The model is authored in the project, rather than in a test-only source.
-    scoped_project(project)?
-    write(project.joinpath("src/places.incn"), MODEL)?
-    # 2. The imported model keeps its namespace when the test links the shared provider.
-    write(project.joinpath("tests/test_codec.incn"), CODEC_TEST)?
-    return passed(project, ["test", "tests/test_codec.incn"], "test_codec.incn::test_round_trip PASSED")
+    # 1. Equal model names and fields have distinct declared package identities.
+    record_project(project)?
+    # 2. A dependency alias never replaces the producer's identity, including in an external test.
+    passed(project, ["update"], "admitted the local Loaf acme/tool-records")?
+    record_commands(project, "home")?
+    return Ok(None)
 
 
 pub def test_a_path_loaf_is_available_to_build_test_and_run() -> Result[None, str]:
     """
-    1. Admit a scoped Loaf by path under two distinct consumer aliases.
-    2. Build and run its consumer, then test the same import from an external test module.
+    1. Stage scoped models under two aliases for the same path producer.
+    2. Check, build, run and test the same locked dependency through ordinary model field reads.
+    3. Require explicit readmission for a local copy, then observe workspace edits directly.
     """
     scratch = scratch_directory()?
     project = scratch.path()
-    scoped_project(project)?
-    # The consumer has a local name; only the Loaf declares a persistent namespace.
-    write(
-        project.joinpath("loaf.toml"),
-        "[project]\nname = \"path-tool\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
-        + "\n[dependencies]\nrecords = { loaf = \"some-scope/some-records\", path = \"records\" }\n"
-        + "archive = { loaf = \"some-scope/some-records\", path = \"records\" }\n",
-    )?
-    library = project.joinpath("records")
-    make_directory(library.joinpath("src"))?
-    write(library.joinpath("loaf.toml"), scoped_manifest("some-scope/some-records"))?
-    write(library.joinpath("src/lib.incn"), HELPER)?
-    second = "from pub::archive import home as archived_home\n"
-    program = second + MAIN.replace("from helper", "from pub::records")
-    tested = second + TEST.replace("from helper", "from pub::records")
-    write(project.joinpath("src/main.incn"), program + "    assert archived_home() == home()\n")?
-    write(project.joinpath("tests/test_home.incn"), tested + "    assert archived_home() == home()\n")?
-    # 1. Lock the admitted copy, rather than depending on a workspace source edge.
-    passed(project, ["update"], "admitted the local Loaf some-scope/some-records")?
-    # 2. Every ordinary command sees the same public dependency alias.
+    # 1. Direct model use proves alias availability independently of the Crumb call lowering above.
+    record_project(project)?
+    manifest = read(project.joinpath("loaf.toml"))?
+    write(project.joinpath("loaf.toml"), manifest + "archive = { path = \"records\" }\n")?
+    source = project.joinpath("src/places.incn")
+    prefix = read(source)?.split("pub def round_trip()")[0].replace(
+        "from std.primitives.crumb import decode, encode, operation_budget\n", "",
+    )
+    plain = """pub def round_trip() -> Result[str, str]:
+    \"\"\"Read the same producer through two aliases and the project's own model.\"\"\"
+    record: Record = ArchivedRecord()
+    local = Place(name=record.name)
+    assert local.name == record.name
+    return Ok(record.name)
+"""
+    write(source, prefix.replace(
+        "from pub::records import Place as Record",
+        "from pub::records import Place as Record\nfrom pub::archive import Place as ArchivedRecord",
+    ) + plain)?
+    # 2. Every building command sees the same alias and both declared model identities.
+    passed(project, ["update"], "admitted the local Loaf acme/tool-records")?
+    record_commands(project, "home")?
+    # 3. A pinned copy changes only after update; a workspace member is read in place.
+    library = project.joinpath("records/src/lib.incn")
+    original = read(library)?
+    write(library, original.replace("\"home\"", "\"away\""))?
+    passed(project, ["run", "src/main.incn"], "home\n")?
+    passed(project, ["update", "acme/tool-records"], "admitted the local Loaf acme/tool-records")?
+    passed(project, ["run", "src/main.incn"], "away\n")?
+    write(project.joinpath("loaf.toml"), read(project.joinpath("loaf.toml"))?
+        + "\n[workspace]\nmembers = [\"records\"]\n")?
+    passed(project, ["run", "src/main.incn"], "away\n")?
+    write(library, original.replace("\"home\"", "\"live\""))?
+    record_commands(project, "live")?
+    assert not project.joinpath("records/target").exists(), "a dependency retained its consumer's build output"
+    return Ok(None)
+
+
+def record_project(project: Path) -> Result[None, str]:
+    """Stage exactly the two-package contract's authored files; its ordinary module holds all model operations."""
+    checkout = Path("../../loaves").resolve().map_err((error) => error.message())?.parent()
+    fixture = checkout.joinpath("workspaces/contracts/fixtures/project/cli/scoped_path_records")
+    for path in [
+        "loaf.toml",
+        "src/main.incn",
+        "src/places.incn",
+        "tests/test_records.incn",
+        "records/loaf.toml",
+        "records/src/lib.incn",
+    ]:
+        destination = project.joinpath(path)
+        make_directory(destination.parent())?
+        write(destination, read(fixture.joinpath(path))?)?
+    return Ok(None)
+
+
+def record_commands(project: Path, expected: str) -> Result[None, str]:
+    """Require ordinary commands to resolve one scoped project's declared models and dependency alias consistently."""
+    passed(project, ["check", "src/main.incn"], "")?
     passed(project, ["build", "src/main.incn"], "")?
-    passed(project, ["run", "src/main.incn"], "h\n")?
-    return passed(project, ["test", "tests/test_home.incn"], "test_home.incn::test_home PASSED")
+    passed(project, ["run", "src/main.incn"], expected + "\n")?
+    return passed(project, ["test", "tests/test_records.incn"], "test_records.incn::test_records PASSED")
 
 
 def scoped_manifest(name: str = "some-scope/some-tool") -> str:

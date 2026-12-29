@@ -1,0 +1,9 @@
+"""External test linkage preserves the same project and dependency model namespaces as the program."""
+
+from places import round_trip
+
+
+def test_records() -> Result[None, str]:
+    """Require both declared model identities to survive the ordinary library-linked test route."""
+    assert round_trip()? != ""
+    return Ok(None)
