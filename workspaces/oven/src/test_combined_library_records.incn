@@ -1,0 +1,235 @@
+"""One admitted library retains generic bodies, defaults and positioned checked warnings together."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.testing import fixture as test_fixture
+from files import make_directory, read_bytes, write
+from lowering_record_fixtures import command_proof, metadata_native_starts, proof_count, stop_example_engine
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from test_native_library_fixtures import native_library_work
+from pub::incan_platform.error_text import io_result
+from pub::incan_platform.program_name import named_program
+
+const PROVIDER: str = """# combined library
+pub def pick[T](items: list[T], index: int = 1) -> T:
+    let selected = 0
+    let selected = index
+    return items[selected]
+"""
+
+const CONSUMER: str = """from pub::combined_provider import pick
+
+
+def main() -> None:
+    println(pick[int]([11, 22], 0))
+    println(pick[str](["left", "right"]))
+"""
+
+
+model CombinedLibrary:
+    """Own the source layout and command identity while each phase selects its independent Bakery."""
+
+    root: Path
+    binary: str
+
+    def provider(self) -> Path:
+        """The single producer Loaf, outside any workspace so its consumer admits it by copy."""
+        return self.root.joinpath("provider")
+
+    def consumer(self) -> Path:
+        """The one program consuming two instances of the same published generic callable."""
+        return self.root.joinpath("consumer")
+
+    def source(self) -> Path:
+        """The producer file whose checked warning must follow its current source coordinates."""
+        return self.provider().joinpath("src/lib.incn")
+
+    def provider_source(self) -> str:
+        """Bind the generic body to this run so cold-work assertions cannot replay an earlier fixture's result."""
+        return PROVIDER.replace(
+            "    return items[selected]",
+            f'    assert selected >= 0, "{self.root.name()}"\n    return items[selected]',
+        )
+
+    def prepare(self) -> Result[None, str]:
+        """Write one producer and one consumer with a path edge that requires source admission."""
+        for project in [self.provider(), self.consumer()]:
+            make_directory(project.joinpath("src"))?
+        write(self.provider().joinpath("loaf.toml"),
+            '[project]\nname = "combined_provider"\nversion = "1.0.0"\n')?
+        write(self.consumer().joinpath("loaf.toml"),
+            '[project]\nname = "combined_consumer"\nversion = "1.0.0"\n'
+            + '\n[project.scripts]\nmain = "main.incn"\n'
+            + '\n[dependencies]\ncombined_provider = { path = "../provider" }\n')?
+        write(self.source(), self.provider_source())?
+        # An entry outside the empty source root is one consumer unit, with no incidental project library.
+        return write(self.consumer().joinpath("main.incn"), CONSUMER)
+
+    def command(self, store: Path, phase: str) -> Result[Command, str]:
+        """Use the ordinary installed command with a phase-owned trace and the selected persistent store."""
+        trace = self.root.joinpath(phase)
+        make_directory(trace)?
+        mut command = named_program(self.binary, "oven")
+        command.current_dir(self.consumer().0).env("INCAN_BAKERY", store.0)
+            .env("OVEN_ENGINE_BINARY", self.binary).env("INCAN_ENGINE_TRACE", trace.0)
+            .env_remove("INCAN_NATIVE_PLAN_REPORT")
+        return Ok(command)
+
+    def bake(self, store: Path) -> Result[None, str]:
+        """Bake the producer on its own before any consumer or source-copy admission exists."""
+        mut command = self.command(store, "bake")?
+        output = command.args(["build", self.source().0, "--profile", "release"]).output()
+            .map_err((error) => str(error))?
+        errors = from_utf8(output.stderr).map_err((error) => str(error))?
+        assert output.status.success(), errors
+        require_warning(errors, 4)?
+        native = metadata_native_starts(self.root.joinpath("bake"), self.source(), false, command="build")?
+        assert len(native) > 0, "the producer's first bake compiled no native unit"
+        return Ok(None)
+
+    def admit(self, store: Path, update: bool = false) -> Result[None, str]:
+        """Admit the producer into another Bakery, explicitly updating its pin after each authored edit."""
+        phase = match update:
+            true => "update"
+            false => "admit"
+        mut command = self.command(store, phase)?
+        if update:
+            command.args(["update", "combined_provider"])
+        else:
+            command.arg("lock")
+        output = command.output().map_err((error) => str(error))?
+        printed = from_utf8(output.stdout).map_err((error) => str(error))?
+        errors = from_utf8(output.stderr).map_err((error) => str(error))?
+        assert output.status.success(), f"{printed}{errors}"
+        assert "admitted the local Loaf combined_provider" in printed + errors, f"{printed}{errors}"
+        return Ok(None)
+
+    def run(self, store: Path, phase: str, line: int, plan: bool = false) -> Result[JsonValue, str]:
+        """Build and run both generic instances, keeping its single provider warning and producer report."""
+        mut command = self.command(store, phase)?
+        if plan:
+            command.env("INCAN_NATIVE_PLAN_REPORT", self.root.joinpath("native.plan").0)
+        output = command.args(["run", "main.incn", "--profile", "release", "--engine-report"]).output()
+            .map_err((error) => str(error))?
+        printed = from_utf8(output.stdout).map_err((error) => str(error))?
+        errors = from_utf8(output.stderr).map_err((error) => str(error))?
+        assert output.status.success(), f"{phase}: {printed}{errors}"
+        assert printed.endswith("11\nright\n"), f"{phase}: {printed}"
+        require_warning(errors, line)?
+        return command_proof(output.stdout)
+
+    def compiler_invocations(self, phase: str) -> Result[int, str]:
+        """Count driver invocations as a cold control; a metadata refresh can invoke it without native generation."""
+        native = metadata_native_starts(
+            self.root.joinpath(phase), self.consumer().joinpath("main.incn"), false, command="run",
+        )?
+        return Ok(len([function for function in native if function.endswith("::compile_unit")]))
+
+    def products(self) -> Result[tuple[bytes, bytes], str]:
+        """Capture the native plan and executable bytes compared by the existing generic edited/fresh fixture."""
+        plan = read_bytes(self.root.joinpath("native.plan"))?
+        executable = read_bytes(self.consumer().joinpath("target/incan/release/bin/combined_consumer"))?
+        return Ok((plan, executable))
+
+    def verify(self) -> Result[None, str]:
+        """
+        1. Bake, admit into a second Bakery, and consume the generic/default/warning library.
+        2. Move its callable, retaining semantic products and native code while refreshing warning positions.
+        3. Reword its leading comment without moving code and require no native compile of either unit.
+        4. Compare the retained native census and executable bytes with a clean build of those exact sources.
+        """
+        # 1. The producer's bake and the consumer's admission use distinct stores.
+        baked = self.root.joinpath("baked-store")
+        store = self.root.joinpath("consumer-store")
+        self.bake(baked)?
+        self.admit(store)?
+        initial = self.run(store, "initial", 4, plan=true)?
+        assert self.compiler_invocations("initial")? > 0
+        assert proof_count(initial, "native_bakes")? > 0
+
+        # 2. The compiler refreshes the positioned library records while its sealed native receipt stays equal.
+        moved = "\n\n" + self.provider_source()
+        write(self.source(), moved)?
+        self.admit(store, update=true)?
+        edited = self.run(store, "moved", 6)?
+        moved_work = native_library_work(self.root.joinpath("moved"))?
+        assert len(moved_work) == 0, f"moving the library generated native code: {moved_work}"
+        assert proof_count(edited, "native_bakes")? == 0
+        assert proof_count(edited, "body_ir_evaluations")? == 0
+        assert proof_count(edited, "plan_function_evaluations")? == 0
+        println("combined warning moved 4 -> 6; native library/program code generation=0; native bakes=0")
+
+        # 3. A changed comment at the same coordinates changes no native input in either unit.
+        write(self.source(), moved.replace("# combined library", "# combined library with the same code positions"))?
+        self.admit(store, update=true)?
+        unchanged = self.run(store, "comment", 6)?
+        comment_work = native_library_work(self.root.joinpath("comment"))?
+        assert len(comment_work) == 0, f"comment text generated native code: {comment_work}"
+        assert proof_count(unchanged, "native_bakes")? == 0
+        # The unchanged consumer retains its native plan; metadata-only provider invocations must not overwrite it.
+        warm_plan, warm_executable = self.products()?
+
+        # 4. Remove materialized artifacts, then build the edited source in a Bakery that has never seen it.
+        stop_example_engine(self.binary, baked)?
+        stop_example_engine(self.binary, store)?
+        for project in [self.provider(), self.consumer()]:
+            target = project.joinpath("target")
+            if target.is_dir():
+                io_result(target.remove_tree())?
+        io_result(self.root.joinpath("native.plan").unlink())?
+        fresh_store = self.root.joinpath("fresh-store")
+        _ = self.run(fresh_store, "fresh", 6, plan=true)?
+        fresh_work = native_library_work(self.root.joinpath("fresh"))?
+        assert len(fresh_work) > 0, "the independent build did not generate its own native code"
+        fresh_plan, fresh_executable = self.products()?
+        require_same_native_census(warm_plan, fresh_plan)?
+        assert warm_executable == fresh_executable, "combined library's warm and fresh executables differ"
+        println(f"combined fresh native work={len(fresh_work)}; native census and executable bytes match warm")
+        return stop_example_engine(self.binary, fresh_store)
+
+
+def require_same_native_census(warm: bytes, fresh: bytes) -> Result[None, str]:
+    """
+    Compare every existing native body and monomorphization row of the retained and independently generated reports.
+    The whole-Plan hash includes physical inputs and is not refreshed on a native replay, so its earlier analysis
+    cannot stand for an edited warm Plan; this comparison covers the census rows only.
+    """
+    before = from_utf8(warm).map_err((error) => str(error))?.split("\n")
+    after = from_utf8(fresh).map_err((error) => str(error))?.split("\n")
+    assert len(before) > 2 and len(after) > 2, "native reports have no body census"
+    assert before[0] == after[0], "native reports have different formats"
+    for rows in [before, after]:
+        assert rows[1].startswith("plan-postcard\tbytes\t"), "native report has no whole-Plan row"
+    assert before[2:] == after[2:], "combined library's retained and fresh native censuses differ"
+    return Ok(None)
+
+
+def require_warning(errors: str, line: int) -> Result[None, str]:
+    """Require exactly one checked shadowing warning at the producer's current line, never its previous location."""
+    location = f"provider/src/lib.incn:{line}:9"
+    assert len(errors.split("INCAN-T0145")) - 1 == 1, errors
+    assert len(errors.split(location)) - 1 == 1, errors
+    if line != 4:
+        assert "provider/src/lib.incn:4:9" not in errors, errors
+    return Ok(None)
+
+
+pub def test_an_admitted_library_combines_generics_defaults_and_checked_warnings() -> Result[None, str]:
+    """Qualify all three stored compiler facts together, their position-only edit, native reuse and clean bytes."""
+    scratch = scratch_directory()?
+    scenario = CombinedLibrary(
+        root=scratch.path(), binary=get_or("OVEN_ENGINE_BINARY", f"{get_or('INCAN_HOME', '')}/bin/incan"),
+    )
+    scenario.prepare()?
+    return scenario.verify()
+
+
+@test_fixture(autouse=true)
+def private_resident_scratch() -> None:
+    """Retain each case's stores until teardown can retire every resident, including after a failed assertion."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()

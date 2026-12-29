@@ -17,14 +17,12 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from files import make_directory, write
-from loaf.engine_protocol_fixtures import json_text_is
-from loaf.json_fields import required_text
-from loaf.unit_rust import NATIVE_LIBRARY_CODE_GENERATED, NATIVE_LIBRARY_WORK_UNAVAILABLE
 from local_admission import loaf_entries
 from source_archive_codec import archive_digest
 from lowering_record_fixtures import (
-    attempt_trace, command_proof, engine_trace_records, metadata_native_starts, proof_count, stop_example_engine,
+    attempt_trace, command_proof, metadata_native_starts, proof_count, stop_example_engine,
 )
+from test_native_library_fixtures import native_library_work
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
@@ -488,27 +486,6 @@ def provider_debug_files(unit: str) -> set[str]:
         elif "name:" in line and (line.endswith('lib.incn"') or line.endswith('lib.incn>"')):
             files.add(index)
     return files
-
-
-def native_library_work(trace: Path) -> Result[list[str], str]:
-    """Count native code generation from sealed library receipts and completed program invocations."""
-    mut work: list[str] = []
-    for record in engine_trace_records(trace)?:
-        if json_text_is(record, "operation", "reason"):
-            marker = required_text(record, "key")?
-            if marker.startswith("oven: " + NATIVE_LIBRARY_WORK_UNAVAILABLE):
-                return Err(marker)
-            if marker.startswith("oven: " + NATIVE_LIBRARY_CODE_GENERATED):
-                work.append(marker)
-            continue
-        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
-            continue
-        name = required_text(record, "function")?
-        if name.endswith("::native_codegen_completed"):
-            if let Some(fields) = record.get("fields"):
-                if json_text_is(fields, "kind", "Program"):
-                    work.append(name)
-    return Ok(work)
 
 
 def write_documentation_projects(
