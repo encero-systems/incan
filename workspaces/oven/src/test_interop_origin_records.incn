@@ -1,0 +1,71 @@
+"""Only a current typed program origin can supply interoperability publication facts."""
+
+from files import make_directory, read_bytes, write
+from graph_interop import record_program_origin, selected_program_product
+from bakery_records import Fact, FactFile
+from json_fields import required_items, required_text
+from pub::incan_platform.error_text import io_result
+from store_path_conversion import payload_path
+from toolchain import Toolchain
+from interop_origin_records import InteropOrigin, PROGRAM_ORIGIN
+from scratch import scratch_directory
+from unit import UnitDescription
+
+
+pub def test_an_earlier_program_origin_is_absent_and_recorded_again() -> Result[None, str]:
+    """Discard earlier origin bytes and record the completed mixed program's exact current facts."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    earlier = (
+        '{"schema":"incan.oven.interop-program/1","source":"main.incn","plan":"old plan",' +
+        '"target":"old-target","features":["old-feature"]}'
+    )
+    write(root.joinpath("interop-program.json"), earlier)?
+    current = root.joinpath(PROGRAM_ORIGIN)
+    assert not current.exists()
+    assert InteropOrigin.decode(earlier.encode("utf-8"))? is None
+    unit = UnitDescription(
+        source=root.joinpath("main.incn").0,
+        project_root=root.0,
+        source_root=root.0,
+        package="fixture",
+        version="1",
+        profile="debug",
+        declared_features=["first", "second"], active_features=["second", "first"], loaves=[],
+        rust_crates=["native"], contract_models=[], c_headers=[],
+    )
+    record_program_origin(unit, root, "completed plan")?
+    restored = match InteropOrigin.decode(read_bytes(current)?)?:
+        Some(found) => found
+        None => return Err("completed mixed program origin was not retained")
+    assert restored.source == "main.incn" and restored.plan == "completed plan"
+    assert restored.features == ["first", "second"]
+    assert restored.target != ""
+    assert InteropOrigin.decode(b"CRMB").is_err()
+    # The report consumer misses both the retired member name and obsolete bytes at the current member name.
+    store = root.joinpath("store")
+    digest = "1111111111111111111111111111111111111111111111111111111111111111"
+    payload = payload_path(store, digest)
+    make_directory(payload.parent())?
+    write(payload, earlier)?
+    output = root.joinpath("fixture")
+    program = FactFile(path=output.name(), digest=digest, size=1, program=true)
+    mut origin = FactFile(path="interop-program.json", digest=digest, size=2, program=false)
+    mut fact = Fact(identity=digest, kind="program", name="fixture", reaches=[], files=[program, origin])
+    toolchain = Toolchain(driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=[], registry_units="")
+    assert selected_program_product(store, fact, unit, toolchain, output)? is None
+    origin.path = PROGRAM_ORIGIN
+    fact.files = [program, origin]
+    assert selected_program_product(store, fact, unit, toolchain, output)? is None
+    io_result(payload.write_bytes(read_bytes(current)?))?
+    report = match selected_program_product(store, fact, unit, toolchain, output)?:
+        Some(found) => found
+        None => return Err("a current program origin supplied no graph product")
+    assert required_text(report, "source")? == "main.incn"
+    publication = match report.get("publication"):
+        Some(found) => found
+        None => return Err("the graph product has no publication")
+    assert required_text(publication, "plan")? == "completed plan"
+    assert required_text(publication, "target")? == restored.target
+    assert len(required_items(publication, "features")?) == 2
+    return Ok(None)

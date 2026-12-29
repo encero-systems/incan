@@ -1,96 +1,129 @@
-"""
-The unit options a records request carries to the engine: the features, program entries and interop target its caller
-parsed, in one canonical spelling, so every spelling of one unit names one engine unit and one project view.
-"""
+"""Canonical typed unit-option records carried by requests and used to select their project views."""
 
+from std.encoding.base64 import b64decode, b64encode
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
 from clove_units import C_COMPILER_OVERRIDE
 from features import FeatureRequest
 from unit_options import Options
-from files import json_text
+
+const OPTIONS: bytes = b"untopt\x00"
+# Text framing preserves the existing request carrier; the payload is one declared Crumb model.
+const OPTIONS_PREFIX: str = "crumb-unit-options/1:"
+# Crumb returns these six fields in identity order.
+const ALL_FEATURES_FIELD: int = 0
+const C_COMPILER_FIELD: int = 1
+const DEFAULT_FEATURES_FIELD: int = 2
+const FEATURES_FIELD: int = 3
+const INTEROP_TARGET_FIELD: int = 4
+const PROGRAM_ENTRIES_FIELD: int = 5
 
 
 pub model UnitOptions:
-    """What a request asks of its unit beyond its root and profile."""
+    """The caller's feature, entry, target and compiler selections beyond a unit's root and profile."""
 
     pub request: FeatureRequest = FeatureRequest()
     pub program_entries: list[str] = []
     pub interop_target: str = ""
-    # The caller's `INCAN_C_COMPILER`, which selects how a Clove is compiled; the engine's own environment never does.
+    # The caller's `INCAN_C_COMPILER` selects how a Clove is compiled; never the engine's own environment.
     pub c_compiler: str = ""
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Encode each option fact by its declared field identity, without a nested text document."""
+        return encode_graph_row(OPTIONS, options_description(), [
+            required_value(b"allfea", Value.Boolean(self.request.all_features)),
+            required_value(b"c_comp", Value.Text(self.c_compiler)),
+            required_value(b"defaul", Value.Boolean(self.request.default_features)),
+            required_value(b"featur", Value.List([Value.Text(feature) for feature in self.request.features])),
+            required_value(b"intero", Value.Text(self.interop_target)),
+            required_value(b"progra", Value.List([Value.Text(entry) for entry in self.program_entries])),
+        ])
+
+    pub def ordinary(self) -> bool:
+        """Whether the request needs no selection beyond its root and profile, preserving that view's identity."""
+        return (
+            len(self.request.features) == 0 and self.request.default_features and not self.request.all_features
+            and len(self.program_entries) == 0 and self.interop_target == "" and self.c_compiler == ""
+        )
 
 
 pub def unit_options_text(options: Options) -> Result[str, str]:
     """
-    Spell the unit options of `options` canonically: sorted distinct features and absolute program entries, or empty
-    for an ordinary unit, which asks for nothing beyond its root and profile.
+    1. Canonicalize feature names and resolve the caller's ordered program entries.
+    2. Keep the empty ordinary selection or frame one typed Crumb record for the existing text carrier.
+
+    A nonempty selection names a current project view, so earlier JSON-keyed views are absent on lookup and rebuilt.
     """
+    # 1. Resolve each entry once; feature order and duplicate spellings do not change the selected unit.
     request = options.request
-    features = sorted([feature for feature in set(request.features)])
     mut entries: list[str] = []
     for entry in options.program_entries:
         entries.append(Path(entry).absolute().map_err((error) => f"cannot {error.message()}")?.0)
-    c_compiler = get_or(str(C_COMPILER_OVERRIDE), "")
-    if (
-        len(features) == 0
-        and request.default_features
-        and not request.all_features
-        and len(entries) == 0
-        and options.interop_target == ""
-        and c_compiler == ""
-    ):
-        return Ok("")
-    document = JsonValue.object(
-        {
-            "all_features": JsonValue.bool(request.all_features),
-            "c_compiler": JsonValue.string(c_compiler),
-            "default_features": JsonValue.bool(request.default_features),
-            "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
-            "interop_target": JsonValue.string(options.interop_target),
-            "program_entries": JsonValue.array([JsonValue.string(entry) for entry in entries]),
-        },
-    )
-    return json_text(document)
-
-
-pub def decode_unit_options(text: str) -> Result[UnitOptions, str]:
-    """Read the options `unit_options_text` spelled; empty text is an ordinary unit."""
-    if text == "":
-        return Ok(UnitOptions())
-    document = parse(text).map_err((error) => f"unit options: {error.message()}")?
-    return Ok(
-        UnitOptions(
-            request=FeatureRequest(
-                features=texts(document, "features")?,
-                default_features=flag(document, "default_features")?,
-                all_features=flag(document, "all_features")?,
-            ),
-            program_entries=texts(document, "program_entries")?,
-            interop_target=document.require("interop_target").and_then((field) => field.expect_str()).map_err(
-                (error) => f"unit options: {error.message()}",
-            )?,
-            c_compiler=document.require("c_compiler").and_then((field) => field.expect_str()).map_err(
-                (error) => f"unit options: {error.message()}",
-            )?,
+    selected = UnitOptions(
+        request=FeatureRequest(
+            features=sorted([feature for feature in set(request.features)]),
+            default_features=request.default_features,
+            all_features=request.all_features,
         ),
+        program_entries=entries,
+        interop_target=options.interop_target,
+        c_compiler=get_or(str(C_COMPILER_OVERRIDE), ""),
     )
+    # 2. Base64 is transport framing only; the record has six typed fields and contains no JSON text.
+    if selected.ordinary():
+        return Ok("")
+    return Ok(OPTIONS_PREFIX + b64encode(selected.encoded()?))
 
 
-def texts(document: JsonValue, name: str) -> Result[list[str], str]:
-    """One required list of strings of the options document."""
+pub def decode_unit_options(selection: str) -> Result[UnitOptions, str]:
+    """
+    Admit the current live request's typed selection; empty text selects an ordinary unit. Stored earlier views are
+    never decoded here: project-view lookup uses the freshly encoded selection from the caller's parsed options.
+    """
+    if selection == "":
+        return Ok(UnitOptions())
+    if not selection.startswith(OPTIONS_PREFIX):
+        return Err("unit options: request has no current typed selection")
+    data = b64decode(selection[len(OPTIONS_PREFIX):]).map_err((error) => f"unit options: {error.message()}")?
+    fields = decode_graph_row(data, OPTIONS, options_description(), 6)?
+    return Ok(UnitOptions(
+        request=FeatureRequest(
+            features=texts(fields[FEATURES_FIELD].value)?,
+            default_features=flag(fields[DEFAULT_FEATURES_FIELD].value)?,
+            all_features=flag(fields[ALL_FEATURES_FIELD].value)?,
+        ),
+        program_entries=texts(fields[PROGRAM_ENTRIES_FIELD].value)?,
+        interop_target=text(fields[INTEROP_TARGET_FIELD].value)?,
+        c_compiler=text(fields[C_COMPILER_FIELD].value)?,
+    ))
+
+
+def options_description() -> Description:
+    """Declare the six option facts independently of the Submit carrier and CLI reports."""
+    return model_description(OPTIONS, "incan.oven.unit-options/1", [
+        ModelField(identity=b"allfea", name="all_features", storage="boolean"),
+        ModelField(identity=b"c_comp", name="c_compiler", storage="string"),
+        ModelField(identity=b"defaul", name="default_features", storage="boolean"),
+        ModelField(identity=b"featur", name="features", storage="list<string>"),
+        ModelField(identity=b"intero", name="interop_target", storage="string"),
+        ModelField(identity=b"progra", name="program_entries", storage="list<string>"),
+    ])
+
+
+def texts(value: Value) -> Result[list[str], str]:
+    """Restore an ordered string lane after Crumb has admitted its declared field type."""
     mut values: list[str] = []
-    items = document.require(name).and_then((field) => field.expect_array()).map_err(
-        (error) => f"unit options: {error.message()}",
-    )?
-    for item in items:
-        values.append(item.expect_str().map_err((error) => f"unit options: {error.message()}")?)
+    for item in items(value)?:
+        values.append(text(item)?)
     return Ok(values)
 
 
-def flag(document: JsonValue, name: str) -> Result[bool, str]:
-    """One required boolean of the options document."""
-    return document.require(name).and_then((field) => field.expect_bool()).map_err(
-        (error) => f"unit options: {error.message()}",
-    )
+def flag(value: Value) -> Result[bool, str]:
+    """Restore a declared option flag without coercing another scalar kind."""
+    match value:
+        Value.Boolean(found) => return Ok(found)
+        _ => return Err("unit options: expected a boolean")

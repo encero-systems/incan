@@ -1,0 +1,36 @@
+"""Typed worker lifecycle reasons retained beside an engine proof report."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text
+
+const REASONS: bytes = b"wrkr01\x00"
+# Crumb returns fields in identity order; domain projection names each selected fact.
+const REASONS_FIELD: int = 0
+
+
+pub model WorkerReasons:
+    """The ordered reasons for one run's worker retirement or wait events."""
+
+    pub reasons: list[str]
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Encode each reason as a string cell, never as serialized report text."""
+        return encode_graph_row(REASONS, reasons_description(), [
+            required_value(b"reason", Value.List([Value.Text(reason) for reason in self.reasons])),
+        ])
+
+    pub def decode(data: bytes) -> Result[Option[Self], str]:
+        """An earlier stored array supplies no reasons; current malformed records remain errors."""
+        if data[:4] != b"CRMB":
+            return Ok(None)
+        fields = decode_graph_row(data, REASONS, reasons_description(), 1)?
+        return Ok(Some(WorkerReasons(reasons=[text(value)? for value in items(fields[REASONS_FIELD].value)?])))
+
+
+def reasons_description() -> Description:
+    """One list of ordered worker lifecycle explanations, matched by field identity."""
+    return model_description(REASONS, "incan.oven.worker-reasons/1", [
+        ModelField(identity=b"reason", name="reasons", storage="list<string>"),
+    ])

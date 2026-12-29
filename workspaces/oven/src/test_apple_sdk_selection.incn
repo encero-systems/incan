@@ -1,0 +1,26 @@
+"""SDK discovery selections have one current typed record and no earlier-form reader."""
+
+from apple_sdk_selection import SdkSelection
+from files import read_bytes, write
+from publication import publish_binary
+from scratch import scratch_directory
+
+
+pub def test_an_earlier_sdk_selection_is_absent_and_replaced() -> Result[None, str]:
+    """Miss the old filename and old bytes, then retain every freshly discovered selection fact."""
+    scratch = scratch_directory()?
+    prior = scratch.path().joinpath("apple-sdk.json")
+    current = scratch.path().joinpath("apple-sdk.crumb")
+    earlier = '{"basis":"old selection","root":"/old-sdk","sdk":"old observation"}'
+    write(prior, earlier)?
+    assert SdkSelection.read(current)? is None
+    write(current, earlier)?
+    assert SdkSelection.read(current)? is None
+    fresh = SdkSelection(basis="developer observation", root="/sdk", sdk="SDK observation")
+    publish_binary(current, fresh.encoded()?)?
+    restored = match SdkSelection.read(current)?:
+        Some(found) => found
+        None => return Err("fresh SDK discovery was not retained")
+    assert read_bytes(current)?[:4] == b"CRMB"
+    assert restored.basis == fresh.basis and restored.root == fresh.root and restored.sdk == fresh.sdk
+    return Ok(None)

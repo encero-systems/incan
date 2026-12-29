@@ -18,17 +18,31 @@ is ever removed here.
 
 from std.fs import Path
 from std.json import JsonValue
-from files import discard_file, json_text, make_directory, parse_json, read_optional
-from json_fields import required_text
+from files import discard_file, json_text, make_directory
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer, number, text
 from observation import now_seconds
-from publication import publish
+from publication import publish_binary
 from storage_policy import StoragePolicy, policy_file
 from home_paths import home, storage_policy
 from pub::incan_platform.capacity import available_bytes
+from pub::incan_platform.trace import Operation
+from jec import begin, record as record_work
 
-const RESERVATION_SCHEMA: str = "incan.oven.reservation/1"
+const RESERVATION_ROW: bytes = b"resrv1\x00"
+# Crumb returns fields in identity order; domain projection names each selected fact.
+const BASIS_FIELD: int = 0
+const CLAIM_FIELD: int = 1
+const CREATED_FIELD: int = 2
+const ENDED_FIELD: int = 3
+const NAME_FIELD: int = 4
+const PHASE_FIELD: int = 5
+const RESERVED_FIELD: int = 6
+const WORK_FIELD: int = 7
 pub const DECISION_SCHEMA: str = "incan.oven.storage-decision/1"
-const RECORD_SUFFIX: str = ".json"
+const RECORD_SUFFIX: str = ".crumb"
 const KIB: int = 1024
 const COLLECT_CONSEQUENCE: str = "removes unit records only replaced results or removed projects used, their payloads and ended staging; current registrations, records no registration names and live operations keep their content, and a later build of a removed unit bakes it again"
 const RESERVE_CONSEQUENCE: str = "admitted writes may then use space kept free for the operating system and other programs; this changes persistent policy and reclaims nothing"
@@ -68,6 +82,19 @@ pub model Reservation:
         if self.reserved > self.allocated:
             return self.reserved - self.allocated
         return 0
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Store only lease facts; liveness and allocated bytes must be observed under the admission lock."""
+        return encode_graph_row(RESERVATION_ROW, reservation_description(), [
+            required_value(b"basis_", Value.Text(self.basis)),
+            required_value(b"claim_", Value.Text(self.claim)),
+            required_value(b"create", integer(self.created)),
+            required_value(b"ended_", integer(self.ended)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"phase_", Value.Text(self.phase)),
+            required_value(b"reserv", integer(self.reserved)),
+            required_value(b"work__", Value.Text(self.work)),
+        ])
 
 
 pub model Collectable:
@@ -332,7 +359,7 @@ def admit(
     )
     # 3. The record is published before the lock is released, so the next admission counts it.
     if need <= pressure.admissible():
-        publish(record_file(store, record.name), json_text(record_document(record))?)?
+        publish_binary(record_file(store, record.name), record.encoded()?)?
         return Ok(None)
     # 4. The caller reports the outcome; the store keeps everything it holds.
     return Err(pressure.decide(collectable(store)?))
@@ -398,29 +425,35 @@ def owner_live(claim: str, staged: Path) -> bool:
 
 def read_record(path: Path) -> Result[Option[Reservation], str]:
     """Authenticate a reservation under its exact staging name before using its accounting."""
-    match read_optional(path)?:
-        None => return Ok(None)
-        Some(text) =>
-            document = parse_json(text).map_err((reason) => f"invalid reservation {path.0}: {reason}")?
-            record = record_of(document).map_err((reason) => f"invalid reservation {path.0}: {reason}")?
-            if path.name() != record.name + RECORD_SUFFIX:
-                return Err(f"invalid reservation {path.0}: staging name differs from its record")
-            return Ok(Some(record))
+    clock = begin()
+    data = match path.read_bytes():
+        Ok(found) => found
+        Err(error) =>
+            record_work(Operation.FileRead, path.0, clock)
+            if error.kind == "not_found" and not path.is_symlink():
+                return Ok(None)
+            return Err(f"invalid reservation {path.0}: {error.message()}")
+    record_work(Operation.FileRead, path.0, clock, len(data))
+    if data[:4] != b"CRMB":
+        return Ok(None)
+    record = decode_reservation(data).map_err((reason) => f"invalid reservation {path.0}: {reason}")?
+    if path.name() != record.name + RECORD_SUFFIX:
+        return Err(f"invalid reservation {path.0}: staging name differs from its record")
+    return Ok(Some(record))
 
 
-def record_of(document: JsonValue) -> Result[Reservation, str]:
-    """Decode a reservation record; any missing field refuses it."""
-    if required_text(document, "schema")? != RESERVATION_SCHEMA:
-        return Err("another record schema")
+def decode_reservation(data: bytes) -> Result[Reservation, str]:
+    """Restore the declared lease facts and refuse invalid current accounting."""
+    fields = decode_graph_row(data, RESERVATION_ROW, reservation_description(), 8)?
     record = Reservation(
-        name=required_text(document, "staging")?,
-        work=required_text(document, "work")?,
-        claim=required_text(document, "claim")?,
-        reserved=required_int(document, "reserved_bytes")?,
-        basis=required_text(document, "basis")?,
-        phase=required_text(document, "phase")?,
-        created=required_int(document, "created")?,
-        ended=required_int(document, "ended")?,
+        name=text(fields[NAME_FIELD].value)?,
+        work=text(fields[WORK_FIELD].value)?,
+        claim=text(fields[CLAIM_FIELD].value)?,
+        reserved=number(fields[RESERVED_FIELD].value)?,
+        basis=text(fields[BASIS_FIELD].value)?,
+        phase=text(fields[PHASE_FIELD].value)?,
+        created=number(fields[CREATED_FIELD].value)?,
+        ended=number(fields[ENDED_FIELD].value)?,
     )
     if record.reserved < 0 or record.created < 0 or record.ended < 0:
         return Err("negative byte count or time")
@@ -429,29 +462,18 @@ def record_of(document: JsonValue) -> Result[Reservation, str]:
     return Ok(record)
 
 
-def required_int(document: JsonValue, key: str) -> Result[int, str]:
-    """The required integer field `key`."""
-    match document.get(key):
-        None => return Err(key)
-        Some(value) =>
-            match value.as_int():
-                Some(number) => return Ok(number)
-                None => return Err(key)
-
-
-def record_document(record: Reservation) -> JsonValue:
-    """The persisted form of a reservation; liveness and allocation are observed, not recorded."""
-    mut fields: dict[str, JsonValue] = {}
-    fields["schema"] = JsonValue.string(RESERVATION_SCHEMA)
-    fields["staging"] = JsonValue.string(record.name)
-    fields["work"] = JsonValue.string(record.work)
-    fields["claim"] = JsonValue.string(record.claim)
-    fields["reserved_bytes"] = JsonValue.int(record.reserved)
-    fields["basis"] = JsonValue.string(record.basis)
-    fields["phase"] = JsonValue.string(record.phase)
-    fields["created"] = JsonValue.int(record.created)
-    fields["ended"] = JsonValue.int(record.ended)
-    return JsonValue.object(fields)
+def reservation_description() -> Description:
+    """The eight persisted lease facts, independently of status-report projections."""
+    return model_description(RESERVATION_ROW, "incan.oven.reservation/2", [
+        ModelField(identity=b"basis_", name="basis", storage="string"),
+        ModelField(identity=b"claim_", name="claim", storage="string"),
+        ModelField(identity=b"create", name="created", storage="i64"),
+        ModelField(identity=b"ended_", name="ended", storage="i64"),
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"phase_", name="phase", storage="string"),
+        ModelField(identity=b"reserv", name="reserved", storage="i64"),
+        ModelField(identity=b"work__", name="work", storage="string"),
+    ])
 
 
 pub def reservation_document(record: Reservation) -> JsonValue:
@@ -519,7 +541,7 @@ def maintain_held(
         if record.phase != "ended" or now < record.ended:
             ended.phase = "ended"
             ended.ended = now
-            publish(record_file(store, record.name), json_text(record_document(ended))?)?
+            publish_binary(record_file(store, record.name), ended.encoded()?)?
         # 4. A zero window makes an ended attempt reclaimable at its first observation.
         if now - ended.ended >= policy.failed_attempt_ttl:
             staged.remove_tree().map_err((error) => f"{staged.0}: {error.message()}")?

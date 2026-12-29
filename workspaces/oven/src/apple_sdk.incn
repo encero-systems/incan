@@ -7,13 +7,11 @@ from rust::std::string import String as RustString
 from pub::incan_platform.children import terminal_from_status
 from request_environment import get_or, rust_environment
 from std.fs import Path
-from std.json import JsonValue
 from apple_sdk_receipt import SDK_SETTINGS
-from files import json_text, read_json
+from apple_sdk_selection import SdkSelection
 from home_paths import home, written_home
-from json_fields import required_text
 from observation import observe
-from publication import publish
+from publication import publish_binary
 
 const XCRUN: str = "/usr/bin/xcrun"
 const PROBE_ARGUMENTS = ["--sdk", "macosx", "--show-sdk-path"]
@@ -116,7 +114,7 @@ pub def selected_sdk(sysroot: str) -> Result[str, str]:
     if OS != "macos" or not targets_apple() or get_or("SDKROOT", "") != "":
         return Ok("")
     basis = selection_identity(sysroot)
-    record = home()?.joinpath("cache").joinpath("apple-sdk.json")
+    record = home()?.joinpath("cache").joinpath("apple-sdk.crumb")
     # 2. Unreadable, malformed and stale records all require fresh discovery.
     match retained_sdk(record, basis):
         Ok(root) =>
@@ -213,11 +211,13 @@ def sdk_observation(root: str) -> str:
 
 def retained_sdk(record: Path, basis: str) -> Result[str, str]:
     """Admit a cached path only against the current selector and SDK generations."""
-    document = read_json(record)?
-    if required_text(document, "basis")? != basis:
+    document = match SdkSelection.read(record)?:
+        Some(found) => found
+        None => return Err("no retained SDK selection")
+    if document.basis != basis:
         return Err("the developer selection changed")
-    root = required_text(document, "root")?
-    if not valid_sdk(root) or required_text(document, "sdk")? != sdk_observation(root):
+    root = document.root
+    if not valid_sdk(root) or document.sdk != sdk_observation(root):
         return Err("the selected SDK changed")
     return Ok(root)
 
@@ -269,7 +269,5 @@ def remember(record: Path, basis: str, root: str) -> Result[None, str]:
     """Publish a complete cache record; a racing owner may publish the same observation without weakening it."""
     _ = written_home()?
     record.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
-    document = JsonValue.object(
-        {"basis": JsonValue.string(basis), "root": JsonValue.string(root), "sdk": JsonValue.string(sdk_observation(root))},
-    )
-    return publish(record, json_text(document)?)
+    document = SdkSelection(basis=basis, root=root, sdk=sdk_observation(root))
+    return publish_binary(record, document.encoded()?)

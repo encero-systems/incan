@@ -1,0 +1,55 @@
+"""The private SDK discovery selection, stored by declared Crumb field identity."""
+
+from std.fs import Path
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+
+const SELECTION: bytes = b"sdkse1\x00"
+# Crumb returns fields in identity order; domain projection names each selected fact.
+const BASIS_FIELD: int = 0
+const ROOT_FIELD: int = 1
+const SDK_FIELD: int = 2
+
+
+pub model SdkSelection:
+    """The developer selection, chosen root and exact SDK observation that discovery admitted."""
+
+    pub basis: str
+    pub root: str
+    pub sdk: str
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Encode only discovery facts; Apple's settings remain an external document."""
+        return encode_graph_row(SELECTION, selection_description(), [
+            required_value(b"basis_", Value.Text(self.basis)),
+            required_value(b"root__", Value.Text(self.root)),
+            required_value(b"sdk___", Value.Text(self.sdk)),
+        ])
+
+    pub def read(path: Path) -> Result[Option[Self], str]:
+        """Read one current selection; a missing file or an earlier stored form is absent."""
+        data = match path.read_bytes():
+            Ok(found) => found
+            Err(error) =>
+                if error.kind == "not_found" and not path.is_symlink():
+                    return Ok(None)
+                return Err(error.message())
+        if data[:4] != b"CRMB":
+            return Ok(None)
+        fields = decode_graph_row(data, SELECTION, selection_description(), 3)?
+        return Ok(Some(SdkSelection(
+            basis=text(fields[BASIS_FIELD].value)?,
+            root=text(fields[ROOT_FIELD].value)?,
+            sdk=text(fields[SDK_FIELD].value)?,
+        )))
+
+
+def selection_description() -> Description:
+    """Declare the three selection facts, with no stored field-name tree."""
+    return model_description(SELECTION, "incan.oven.sdk-selection/1", [
+        ModelField(identity=b"basis_", name="basis", storage="string"),
+        ModelField(identity=b"root__", name="root", storage="string"),
+        ModelField(identity=b"sdk___", name="sdk", storage="string"),
+    ])
