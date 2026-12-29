@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::DefId;
+use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
 use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt, TypeVisitableExt};
 use sha2::{Digest, Sha256};
 
@@ -261,7 +262,7 @@ pub(crate) fn verify_signature<'tcx>(
     // The policy belongs to the resolved definition, so re-export spellings share the same cached proof. Lowering's
     // retained source-loan proof refuses or copies any item that outlives its cursor. This discharges the unsafe
     // caller duty for both the lent-list carrier and the static cursor's yielded references.
-    let unproven_unsafe = signature.safety().is_unsafe() && !checked_source_loan_constructor(&tcx.def_path_str(def));
+    let unproven_unsafe = signature.safety().is_unsafe() && !checked_source_loan_constructor(tcx, def);
     if signature.inputs() != parameters
         || signature.output() != tcx.erase_and_anonymize_regions(output)
         || signature.c_variadic()
@@ -374,9 +375,12 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
 
 /// Admit only the canonical definitions whose generated call sites carry the compiler's complete source-loan proof.
 /// A reexport resolves to that definition; a matching suffix or a user declaration never grants this permission.
-fn checked_source_loan_constructor(path: &str) -> bool {
+/// The definition's own path is compared: rustc's default printing shows another crate's item by its visible
+/// reexport, which for a helper in a private module is not the canonical path, and a local item has no crate name.
+fn checked_source_loan_constructor(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    let path = with_no_trimmed_paths!(with_no_visible_paths!(tcx.def_path_str(def)));
     path == incan_mir_plan_native::plan::LENT_LIST_PATH
-        || incan_mir_plan_native::plan::RETAINED_SOURCE_LOAN_PATHS.contains(&path)
+        || incan_mir_plan_native::plan::RETAINED_SOURCE_LOAN_PATHS.contains(&path.as_str())
 }
 
 #[cfg(test)]
