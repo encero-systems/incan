@@ -1,8 +1,10 @@
 # Install and run Incan
 
-Use an Incan 0.6 executable with a toolchain archive from the same build for your host.
+Incan 0.6 has not shipped as a release. The latest release is 0.5.1; to install it, follow [Install and run Incan 0.5](https://incan.io/v0.5/tooling/how-to/install_and_run/). The rest of this page describes 0.6: use an Incan 0.6 executable with a toolchain archive from the same build for your host.
 
 ## Install a published release
+
+The one-line installer follows shipped releases, so it cannot install 0.6 yet. Once a 0.6 release is published, this installs it:
 
 ```bash
 --8<-- "_snippets/commands/direct_install.sh"
@@ -14,9 +16,9 @@ The script at `incan.io` pins the selected release's GitHub downloads by digest.
 
 ### Verify the release before running the launcher
 
-Incan releases are signed with Sigstore by the GitHub Actions identity `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/<tag>`, with issuer `https://token.actions.githubusercontent.com`.
+Incan 0.6 releases are signed with Sigstore by the GitHub Actions identity `https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/<tag>`, with issuer `https://token.actions.githubusercontent.com`.
 
-Choose a tag from [Incan releases](https://github.com/encero-systems/incan/releases) and download the launcher, archive, and their matching `.sigstore.json` files. Set `tag` to the exact tag and `target` to `aarch64-apple-darwin` on Apple silicon or `x86_64-unknown-linux-gnu` on Linux x86-64. From the download directory, run the following with [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
+Once 0.6 is published, choose its tag from [Incan releases](https://github.com/encero-systems/incan/releases) and download the launcher, archive, and their matching `.sigstore.json` files. Set `tag` to the exact tag and `target` to `aarch64-apple-darwin` on Apple silicon or `x86_64-unknown-linux-gnu` on Linux x86-64. From the download directory, run the following with [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
 
 ```bash
 signer="https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/$tag"

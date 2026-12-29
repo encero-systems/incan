@@ -20,7 +20,7 @@ The [typed data processor](../language/tutorials/typed_data_processor.md) is the
 
 ## Install once
 
-Follow [Getting Started](../tooling/tutorials/getting_started.md) for the current installer choices and canonical first-project commands.
+Follow [Getting Started](../tooling/tutorials/getting_started.md) to install the development toolchain and for the canonical first-project commands.
 
 ## What transfers
 

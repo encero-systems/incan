@@ -83,7 +83,7 @@ A program that takes up its channel closes it to the programs it starts: their o
 A program's evidence is incomplete when the program:
 
 - was ended before it sent its final receipts, as by a signal or a test's time limit;
-- dropped receipts because its channel was full;
+- dropped receipts when its channel was full;
 - went past one of the limits below;
 - left its channel unused but held by a program it started when the command ended;
 - had several programs write to its channel at once; or
@@ -190,7 +190,7 @@ host.random
 
 ## Contained launch
 
-A launch in `governed` mode, or under a host ceiling, is contained: the operating system limits the program to its effective grants before the program starts. Containment is available on Linux and macOS; elsewhere a contained launch is refused.
+A launch in `governed` mode, or under a host ceiling, is contained: the operating system limits the program to its effective grants before the program starts. Containment is available on Linux and macOS; elsewhere a contained launch is refused. A contained launch on Linux needs Landlock ABI 3 or newer (Linux 6.2 or later, with Landlock enabled at boot).
 
 | Capability | A contained program |
 | --- | --- |
