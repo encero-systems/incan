@@ -1,0 +1,94 @@
+"""The typed graph preparation page; requested answers stay in separate text files."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
+from unit_freshness import fingerprint
+
+const PAGE: bytes = b"gpage5\x00"
+# Crumb returns fields in identity order; domain projection names each selected fact.
+const ANSWERS_FIELD: int = 0
+const IDENTITY_FIELD: int = 1
+const INPUTS_FIELD: int = 2
+const SNAPSHOT_FIELD: int = 3
+const VARIABLES_FIELD: int = 4
+const INPUT_PATH: int = 0
+const INPUT_STAMP: int = 1
+const INPUT_ANCHOR: int = 2
+
+
+pub model GraphPageRecord:
+    """The complete page facts, with ordered observations and preference-to-file selections."""
+
+    pub identity: str
+    pub snapshot: str
+    pub inputs: list[tuple[str, str, bool]]
+    pub variables: list[tuple[str, str]]
+    pub answers: list[tuple[str, str]]
+
+    pub def input_identity(self, key: str) -> Result[str, str]:
+        """Frame the request, inventory lengths and each observed fact without serializing a value tree."""
+        mut parts = [key, str(len(self.inputs)), str(len(self.variables))]
+        for path, stamp, anchor in self.inputs:
+            parts.extend([path, stamp, str(anchor)])
+        for name, stamp in self.variables:
+            parts.extend([name, stamp])
+        return fingerprint(parts)
+
+    pub def encoded(self) -> Result[bytes, str]:
+        """Write declared page fields; answer contents are never embedded or re-encoded."""
+        inputs = [Value.Tuple([Value.Text(path), Value.Text(stamp), Value.Boolean(anchor)])
+            for path, stamp, anchor in self.inputs]
+        return encode_graph_row(PAGE, page_description(), [
+            required_value(b"answer", pairs(self.answers)),
+            required_value(b"ident_", Value.Text(self.identity)),
+            required_value(b"inputs", Value.List(inputs)),
+            required_value(b"snapsh", Value.Text(self.snapshot)),
+            required_value(b"variab", pairs(self.variables)),
+        ])
+
+    pub def decode(data: bytes) -> Result[Option[Self], str]:
+        """An obsolete text page is absent; current fields are admitted before exposing any page."""
+        if data[:4] != b"CRMB":
+            return Ok(None)
+        fields = decode_graph_row(data, PAGE, page_description(), 5)?
+        mut inputs: list[tuple[str, str, bool]] = []
+        for item in items(fields[INPUTS_FIELD].value)?:
+            values = tuple_items(item, 3)?
+            anchor = match values[INPUT_ANCHOR]:
+                Value.Boolean(found) => found
+                _ => return Err("expected graph page anchor flag")
+            inputs.append((text(values[INPUT_PATH])?, text(values[INPUT_STAMP])?, anchor))
+        return Ok(Some(GraphPageRecord(
+            identity=text(fields[IDENTITY_FIELD].value)?,
+            snapshot=text(fields[SNAPSHOT_FIELD].value)?,
+            inputs=inputs,
+            variables=read_pairs(fields[VARIABLES_FIELD].value)?,
+            answers=read_pairs(fields[ANSWERS_FIELD].value)?,
+        )))
+
+
+def page_description() -> Description:
+    """The page's fixed field identities, independently of CLI report schemas."""
+    return model_description(PAGE, "incan.graph.page/5", [
+        ModelField(identity=b"answer", name="answers", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"ident_", name="identity", storage="string"),
+        ModelField(identity=b"inputs", name="inputs", storage="list<tuple<string,string,boolean>>"),
+        ModelField(identity=b"snapsh", name="snapshot", storage="string"),
+        ModelField(identity=b"variab", name="variables", storage="list<tuple<string,string>>"),
+    ])
+
+
+def pairs(values: list[tuple[str, str]]) -> Value:
+    """Encode each ordered pair with two declared text cells."""
+    return Value.List([Value.Tuple([Value.Text(first), Value.Text(second)]) for first, second in values])
+
+
+def read_pairs(value: Value) -> Result[list[tuple[str, str]], str]:
+    """Restore one ordered text-pair lane without a named-field lookup."""
+    mut found: list[tuple[str, str]] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        found.append((text(pair[0])?, text(pair[1])?))
+    return Ok(found)
