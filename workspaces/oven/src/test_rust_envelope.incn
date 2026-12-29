@@ -1,10 +1,19 @@
 """Conformance of the local Rust facet envelope and its explicit exclusions."""
 
 from std.fs import Path
+from std.encoding.base64 import b64encode
+from std.encoding.hex import hexlify, unhexlify
+from std.hash import sha256
 from std.tempfile import TemporaryDirectory
 from std.testing import fail
 from rust::std::process import Command, Output, id
 from files import make_directory, write as write_file
+from error_text import encoding_result
+from home_paths import home
+from registry_configuration import read_registries
+from pub::registry_fixtures.ed25519_vectors import KEY_1, octets
+from rust_build import rust_compiler_command
+from toolchain import load_toolchain, rust_compiler
 from request_environment import get_or
 from manifest_intent import parse_intent
 from rust_target import decoded
@@ -14,10 +23,19 @@ from pub::incan_platform.error_text import io_result
 const PROJECT: str = "[project]\nname='envelope'\nversion='1.0.0'\n"
 const BINARY: str = "[[rust.bin]]\nname='envelope'\npath='src/main.rs'\n"
 const LIBRARY: str = """/// Return the value selected by the Loaf's features.
-pub fn value() -> u32 { if cfg!(feature = "chosen") { 42 } else { 7 } }
+pub fn value() -> Result<u32, serde_json::Error> {
+    serde_json::from_str(if cfg!(feature = "chosen") { "42" } else { "7" })
+}
 """
+const DEPENDENCY: str = """[dependencies]
+serde_json = { loaf = "crates-io/serde_json", version = "=1.0.151", features = ["raw_value", "unbounded_depth"] }
+"""
+const UNAVAILABLE: str = "https://127.0.0.1:0/missing-index"
 const PROGRAM: str = """/// Report the selected library's feature-dependent value.
-fn main() { println!("{}", envelope::value()); }
+fn main() -> Result<(), serde_json::Error> {
+    println!("{}", envelope::value()?);
+    Ok(())
+}
 """
 
 
@@ -32,8 +50,12 @@ pub def test_rust_facet_exclusions_name_the_value_and_alternative() -> Result[No
     refused("[rust]\ntype='rlib'\n", ["rust", "type"], ["rlib", "write rust.type = 'lib'"])
     refused("[rust]\ntype='dylib'\n", ["rust", "type"], ["dylib", "no stable interface", "lib"])
     # 2. Carrier products are not Rust dependency libraries in the current envelope.
-    for kind in ["cdylib", "staticlib", "unknown"]:
-        refused(f"[rust]\ntype='{kind}'\n", ["rust", "type"], [kind, "lib", "proc-macro", "rust.bin"])
+    for kind in ["cdylib", "staticlib"]:
+        refused(
+            f"[rust]\ntype='{kind}'\n", ["rust", "type"],
+            [kind, "not supported in 0.6", "lib", "proc-macro", "rust.bin"],
+        )
+    refused("[rust]\ntype='unknown'\n", ["rust", "type"], ["unknown", "lib", "proc-macro", "rust.bin"])
     # 3. Binaries are declared separately, rather than as the library's type.
     for kind in ["lib", "proc-macro"]:
         assert parse_intent(PROJECT + f"[rust]\ntype='{kind}'\n", "loaf.toml").is_ok()
@@ -75,8 +97,11 @@ pub def test_rust_facet_build_dependency_role() -> None:
     # 1. A dependency is never silently linked into the target as a substitute for a host build-script role.
     entry = "helper={loaf='helper',path='../helper'}\n"
     for key in ["build-dependencies", "rust.build-dependencies"]:
-        refused(f"[{key}]\n" + entry, key.split(".") + ["helper"], ["helper", "inert", "recorded build facts"])
-        refused(f"[{key}]\n", key.split("."), [key, "inert", "recorded build facts"])
+        refused(
+            f"[{key}]\n" + entry, key.split(".") + ["helper"],
+            ["helper", "not supported in 0.6", "inert", "recorded build facts"],
+        )
+        refused(f"[{key}]\n", key.split("."), [key, "not supported in 0.6", "inert", "recorded build facts"])
     # 2. Test requirements remain available without introducing another dependency grammar.
     assert parse_intent(PROJECT + "[envs.test.dependencies]\n" + entry, "loaf.toml").is_ok()
     refused("[rust]\nbuild-script=true\n", ["rust", "build-script"], ["true", "recorded build fact", "registry"])
@@ -88,25 +113,38 @@ pub def test_rust_facet_local_native_linkage_names_the_supported_boundary() -> N
         refused(
             f"[[rust.link]]\nname='helper'\nkind='{kind}'\n",
             ["rust", "link"],
-            ["helper", kind, "registry", "recorded link fact"],
+            ["helper", kind, "not supported in 0.6", "registry", "recorded link fact"],
         )
-    refused("[rust]\nlink=[]\n", ["rust", "link"], ["registry", "recorded link fact"])
+    refused("[rust]\nlink=[]\n", ["rust", "link"], ["not supported in 0.6", "registry", "recorded link fact"])
 
 
 pub def test_rust_facet_core_host_and_feature_selection() -> Result[None, str]:
     """
-    1. Build and run the Loaf for the selected host with its declared default feature.
-    2. Disable defaults and explicitly select the feature, requiring the corresponding program results.
+    1. Require plain and scoped compile requests to name only the pinned rustc or driver.
+    2. Build and run with a registry dependency while the configured registry route is unreachable.
+    3. Disable defaults and explicitly select the feature, requiring the corresponding program results.
+    4. Refuse an unavailable dependency by name without consulting the configured registry.
     """
+    # 1. The launcher exposes command requests, not a persisted child-program inventory.
+    require_direct_compilers()?
     mut sample = fixture()?
-    # 1. The default feature reaches rustc through the ordinary build command.
+    sample.configure_unavailable_registry()?
+    # 2. A fresh owner uses the admitted registry supply, not the unreachable endpoint.
     sample.build([])?
     sample.require_value("42")?
-    # 2. Both command-line feature selections use the same source and manifest.
+    # 3. Both command-line feature selections use the same source and manifest.
     sample.build(["--no-default-features"])?
     sample.require_value("7")?
     sample.build(["--no-default-features", "--features", "chosen"])?
     sample.require_value("42")?
+    # 4. A registry miss must stay a named refusal rather than attempting an online fallback.
+    manifest = PROJECT + BINARY + DEPENDENCY.replace("=1.0.151", "=999.0.0")
+    sample.write("loaf.toml", manifest)?
+    refused = sample.invoke([])?
+    diagnostic = decoded(refused.stdout) + decoded(refused.stderr)
+    assert not refused.status.success(), diagnostic
+    assert "crates-io/serde_json" in diagnostic and "999.0.0" in diagnostic, diagnostic
+    assert "registry was not consulted" in diagnostic, diagnostic
     return Ok(None)
 
 
@@ -154,16 +192,40 @@ model RustExample:
     scratch: TemporaryDirectory
     project: Path
     product: Option[str] = None
+    configured_home: Option[Path] = None
 
     def invoke(self, arguments: list[str]) -> Result[Output, str]:
         """Run the selected Oven with the fixture's owner and inherit its clone-only home and tools."""
         oven = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/oven")
-        return Command.new(oven)
-            .args(["build", self.project.0] + arguments)
-            .current_dir(self.project.0)
-            .env("OVEN_OWNER", "off")
-            .output()
+        mut command = Command.new(oven)
+        command.args(["build", self.project.0] + arguments).current_dir(self.project.0).env("OVEN_OWNER", "off")
+        if let Some(selected) = self.configured_home:
+            command.env("INCAN_HOME", selected.0)
+        return command.output()
             .map_err((error) => f"cannot build Rust envelope fixture: {error}")
+
+    def configure_unavailable_registry(mut self) -> Result[None, str]:
+        """Give this fixture its own operator config while sharing the selected installation's admitted units."""
+        selected = self.scratch.path().joinpath("configured-home")
+        make_directory(selected)?
+        installed = home()?
+        io_result(selected.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+        # The public key identifies this test registration; no remote publication is read or authenticated.
+        public = octets(KEY_1)?
+        header = encoding_result(unhexlify("302a300506032b6570032100"))?
+        key = b64encode(header + public)
+        registry = "sha256:" + hexlify(sha256.digest(public))
+        mut config = f"[registries.unavailable]\nkind='loaf'\ntrust='require-signature'\nid='{registry}'\n"
+        config += f"root-keys=['ed25519:{key}']\nendpoints=['{UNAVAILABLE}']\n"
+        # The view shares storage too; it does not clone or silently rebuild the installed registry supply.
+        config += f"[storage]\nroot='{get_or('INCAN_BAKERY', installed.joinpath('bakery').0)}'\n"
+        path = selected.joinpath("config.toml")
+        write_file(path, config)?
+        registrations = read_registries(path, None, self.project)?
+        assert len(registrations) == 1, "the offline fixture did not register its unreachable registry"
+        assert registrations[0].audit_urls == [UNAVAILABLE + "/audit/v2/head.comic"]
+        self.configured_home = Some(selected)
+        return Ok(None)
 
     def build(mut self, arguments: list[str]) -> Result[str, str]:
         """Build successfully and retain the one reported product rather than guessing a platform file name."""
@@ -199,12 +261,12 @@ model RustExample:
 
 
 def fixture() -> Result[RustExample, str]:
-    """Create a fresh library and binary Loaf with one default feature and no external dependency or network input."""
+    """Create a fresh library and binary Loaf with one default feature and an installed registry dependency."""
     scratch = scratch_directory()?
     project = scratch.path().joinpath("original")
     features = "[project.features]\ndefault=['chosen']\nchosen=[]\n"
     example = RustExample(scratch=scratch, project=project)
-    example.write("loaf.toml", PROJECT + features + BINARY)?
+    example.write("loaf.toml", PROJECT + features + BINARY + DEPENDENCY)?
     # Each test process supplies new source bytes, so an earlier test cannot stand in for its cold build.
     example.write("src/lib.rs", f"// fixture instance {id()}\n" + LIBRARY)?
     example.write("src/main.rs", PROGRAM)?
@@ -220,3 +282,23 @@ def refused(declaration: str, field: list[str], fragments: list[str]) -> None:
             assert error.location is not None, error.message()
             for fragment in fragments:
                 assert fragment in error.detail, error.message()
+
+
+def require_direct_compilers() -> Result[None, str]:
+    """Assert the real compiler launch seam's complete program and argv for plain and source-scoped units."""
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    arguments = ["--crate-name", "envelope", "--crate-type", "lib", "src/lib.rs"]
+    plain = rust_compiler_command(rustc, arguments, {}, false)?
+    require_compiler_request(plain, rustc, arguments)
+    scoped_arguments = ["--rust-scoped", "project", "source"] + arguments
+    scoped = rust_compiler_command(toolchain.driver, scoped_arguments, {}, false, Some(toolchain))?
+    require_compiler_request(scoped, toolchain.driver, scoped_arguments)
+    return Ok(None)
+
+
+def require_compiler_request(request: Borrowed[Command], program: str, expected: list[str]) -> None:
+    """Inspect one owned compiler request in place; a process command has no Clone implementation."""
+    assert str(request.get_program().to_string_lossy()) == program, "compiler request selected another program"
+    actual = [str(argument.to_string_lossy()) for argument in request.get_args()]
+    assert actual == expected, f"compiler request changed argv: {actual}"

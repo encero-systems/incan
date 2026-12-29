@@ -5,6 +5,7 @@ toolchain's libraries, and rustc invocation.
 
 from rust::incan_semantics_core::generated_names import component, require_file_name
 from rust::std::env::consts import OS
+from rust::std::process import Command
 from request_environment import get_or
 from native_jobs import apply_request_jobs
 from apple_sdk import sdk_link_diagnostic_pending, sdk_paths, selected_sdk, take_sdk_link_diagnostic
@@ -955,21 +956,7 @@ pub def invoke_rustc(
     not a compiled library supply for another host; that host builds its own supply natively.
     """
     held = read_view_locks(project_view_paths(extern_artifacts(arguments)))?
-    mut command = compiler_command(rustc)?
-    match driver:
-        Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
-        None =>
-            rust_environment(command)
-    for argument in arguments:
-        command.arg(argument)
-    for name in sorted([key for key in environment.keys()]):
-        value = environment[name]
-        command.env(name, value)
-    # The request's rustc processes share its LLVM jobs instead of each assuming every core.
-    apply_request_jobs(command)
-    command.env_remove("RUSTC_BOOTSTRAP")
-    if unstable:
-        command.env("RUSTC_BOOTSTRAP", "1")
+    mut command = rust_compiler_command(rustc, arguments, environment, unstable, driver)?
     invocation = arguments
     mut selected_environment = environment.clone()
     if unstable:
@@ -994,3 +981,38 @@ pub def invoke_rustc(
             if not result.exited():
                 return Err(f"rustc interrupted for {unit} ({result.terminal.describe()}):\n{diagnostic}")
             return Err(f"rustc failed for {unit}:\n{diagnostic}")
+
+
+pub def rust_compiler_command(
+    rustc: str,
+    arguments: list[str],
+    environment: Dict[str, str],
+    unstable: bool,
+    driver: Option[Toolchain] = None,
+) -> Result[Command, str]:
+    """
+    Prepare the exact direct compiler launch consumed by `invoke_rustc`, without starting it.
+
+    Plain units select the pinned rustc; scoped units select the installed driver with the caller's scoped argv.
+    1. Select the pinned compiler and the request's working directory.
+    2. Attach the unit's arguments and explicit environment.
+    3. Share the request's job budget and enable bootstrap only for declared unstable access.
+    """
+    # 1. A scoped unit uses the installed driver; ordinary units use rustc directly.
+    mut command = compiler_command(rustc)?
+    match driver:
+        Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
+        None =>
+            rust_environment(command)
+    # 2. These are the same inputs captured in the unit's compiler receipt.
+    for argument in arguments:
+        command.arg(argument)
+    for name in sorted([key for key in environment.keys()]):
+        value = environment[name]
+        command.env(name, value)
+    # 3. Each child shares the request's LLVM jobs instead of assuming every core.
+    apply_request_jobs(command)
+    command.env_remove("RUSTC_BOOTSTRAP")
+    if unstable:
+        command.env("RUSTC_BOOTSTRAP", "1")
+    return Ok(command)
