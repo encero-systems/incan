@@ -3,9 +3,10 @@
 from files import json_text
 from std.fs import Path
 from std.json import JsonValue
-from graph_cache import GraphUnit, save_observations, tree_inputs, hold_graph_views
+from graph_cache import GraphUnit, save_observations, tree_inputs, hold_graph_views, inspection_owner
 from graph_store import ROWS_ENTRY, artifact_digest
 from observation import Ledger, load_ledger
+from unit import command_project
 from unit_freshness import fingerprint
 
 
@@ -53,14 +54,14 @@ def snapshot_parts(units: list[GraphUnit], root: str) -> Result[list[str], str]:
     Published Loaves identify their published facts; an unbuilt edit to their source does not change that artifact.
     Source-backed units have already been refreshed against current inputs by the ordinary inspection preparation.
 
-    1. Load artifact observations owned by the requesting project, shared across consumer homes.
+    1. Load observations outside authored input, shared across homes when the caller belongs to a project.
     2. Retain each unit's exported digest and source root.
     3. Include current source observations for every distinct source root.
     4. Save artifact observations and return the sorted hash inputs.
     """
     held = hold_graph_views(units)?
-    # 1. Different homes can reuse artifact digests without writing into dependencies or toolchain artifacts.
-    mut ledger = artifact_observations(root)
+    # 1. A project shares its excluded output cache; standalone input keeps observations in the home.
+    mut ledger = artifact_observations(root)?
     # 2. Exported artifacts and their anchors identify the represented graph facts.
     mut parts: list[str] = []
     mut sources: list[str] = []
@@ -84,13 +85,19 @@ def snapshot_parts(units: list[GraphUnit], root: str) -> Result[list[str], str]:
     return Ok(sorted(parts))
 
 
-pub def artifact_observations(root: str) -> Ledger:
-    """Keep optional artifact digest observations in the caller's cache; missing storage still hashes exact bytes."""
+pub def artifact_observations(root: str) -> Result[Ledger, str]:
+    """
+    Keep graph digests outside authored input: in the project's excluded output cache or the standalone home's
+    inspection directory. Projects share observations across homes. An unavailable ledger still hashes exact bytes;
+    failure to resolve its owner is a command error.
+    """
     mut owner = Path(root)
     if owner.is_file():
         owner = owner.parent()
-    cache = owner.joinpath("target").joinpath("incan").joinpath("codegraph")
-    return load_ledger(cache.joinpath("snapshot-observations.crumb"), "", raw_only=true)
+    cache = match command_project(owner)?:
+        Some(project) => project.joinpath("target").joinpath("incan").joinpath("codegraph")
+        None => inspection_owner(owner)?
+    return Ok(load_ledger(cache.joinpath("snapshot-observations.crumb"), "", raw_only=true))
 
 
 pub def snapshot_status(expected: str, current: str) -> JsonValue:

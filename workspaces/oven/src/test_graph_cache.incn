@@ -1,6 +1,7 @@
 """A published graph's relationships are read by the keys a term selects; its origins and digest once."""
 
 from pub::incan_platform.names import folder_name
+from pub::incan_platform.path_components import path_below
 from source_admission_records import SOURCE_RECORD_SUFFIX, read_local_selection
 
 from std.fs import Path
@@ -27,9 +28,10 @@ from graph_cache import (
     tree_inputs,
     write_relationships,
 )
+from graph_snapshot import artifact_observations
 from graph_incan import prepared_unit
 from graph_inspection import GraphOptions, dependency_reference, prepare_inspection
-from observation import load_ledger, note_directory
+from observation import note_directory
 from scratch import scratch_directory, wait_past_tick, wait_past_ticks
 from graph_context_items import compact_line, node_item
 from graph_queries import portable_source_anchor, selection_keys
@@ -61,8 +63,14 @@ def declaration(id: str, name: str) -> JsonValue:
 
 
 pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: TestEnv) -> Result[None, str]:
-    """Keep authored inputs and assets when the project also holds a Bakery and a socket entry."""
-    # Unix socket addresses have a small path limit, even when the suite's scratch uses a long path.
+    """
+    Keep authored input observable while snapshot observations stay outside it.
+
+    1. Retain source and assets beside Bakery aliases and a socket.
+    2. Keep a standalone source's snapshot cache outside its source tree.
+    3. Exclude only manifest-owned output, preserving authored nested target directories.
+    """
+    # 1. Keep the fixture path short enough for Unix sockets while mixing authored and generated entries.
     temporary = io_result(TemporaryDirectory.try_new_with("graph", "", Some(Path("/tmp"))))?
     project = io_result(temporary.path().resolve())?
     store = project.joinpath("store")
@@ -79,15 +87,29 @@ pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: Test
     assert socket.exists(), socket.0
     observed = tree_inputs(project)?
     assert len(observed) == 4 and observed[0] == source.0 and observed[2] == asset.0, str(observed)
+    # 2. A standalone source's cache cannot become another authored input.
+    mut standalone = artifact_observations(source.0)?
+    assert not path_below(standalone.location.0, project.0)
+    _ = standalone.digest(asset)?
+    save_observations(standalone)
+    assert tree_inputs(project)? == observed
+    # 3. A manifest excludes only its own output; nested authored targets stay observable.
     write(project.joinpath("loaf.toml"), "[project]\nname = 'graph'\nversion = '1'\n")?
     for directory in ["src/target", "src/upstream/target", "target"]:
         make_directory(project.joinpath(directory))?
         write(project.joinpath(directory).joinpath("module.rs"), "authored or generated")?
     write(project.joinpath("src/upstream/Cargo.toml"), "")?
+    nested = project.joinpath("src/main.incn")
+    write(nested, "def main() -> None:\n    pass\n")?
     selected = tree_inputs(project)?
     assert project.joinpath("src/target/module.rs").0 in selected
     assert project.joinpath("target/module.rs").0 not in selected
     assert project.joinpath("src/upstream/target/module.rs").0 not in selected
+    mut artifacts = artifact_observations(nested.0)?
+    assert artifacts.location.parent() == project.joinpath("target/incan/codegraph")
+    _ = artifacts.digest(asset)?
+    save_observations(artifacts)
+    assert tree_inputs(project)? == selected
     return Ok(None)
 
 
@@ -170,20 +192,29 @@ pub def test_authored_text_carries_its_author_into_a_context_item() -> Result[No
 
 pub def test_an_export_hashes_a_settled_dependency_graph_once() -> Result[None, str]:
     """
-    An export names each dependency graph by the digest of its bytes. The digest is kept in the requesting project's
-    observations, so a settled graph is hashed by the first export only and read back by every later one.
+    Reuse a settled dependency graph's exact digest across source-file and project-directory requests.
+
+    1. Hash the graph once through the source file's observation cache.
+    2. Reopen the same cache through the project directory and reuse its digest.
     """
+    # 1. The source file selects its project's cache for the first export.
     temporary = io_result(TemporaryDirectory.try_new())?
     graph = temporary.path().joinpath("provider.incngraph")
     write(graph, "graph bytes")?
     wait_past_tick(graph)?
     unit = GraphUnit(path=graph, root=Path("@std/provider"), package="provider")
-    location = temporary.path().joinpath("observations.crumb")
-    mut first = load_ledger(location, "")
+    project = temporary.path().joinpath("project")
+    make_directory(project.joinpath("src"))?
+    write(project.joinpath("loaf.toml"), "[project]\nname = 'graph'\nversion = '1'\n")?
+    source = project.joinpath("src/main.incn")
+    write(source, "def main() -> None:\n    pass\n")?
+    mut first = artifact_observations(source.0)?
     reference = dependency_reference(unit, first)?
     assert first.hashed == 1
     save_observations(first)
-    mut second = load_ledger(location, "")
+    # 2. Selecting the directory keeps the exact same cache and reads no graph bytes again.
+    mut second = artifact_observations(project.0)?
+    assert second.location == first.location
     assert json_result(dependency_reference(unit, second)?.to_json())? == json_result(reference.to_json())?
     assert second.hashed == 0
     return Ok(None)

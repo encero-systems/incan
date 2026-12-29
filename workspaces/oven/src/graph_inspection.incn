@@ -1028,7 +1028,7 @@ def export_records(
     # 4. Every dependency keeps one graph; the answer carries only its address and content identity.
     mut header = json_result(records[0].expect_object())?
     mut references: list[JsonValue] = []
-    mut ledger = artifact_observations(root)
+    mut ledger = artifact_observations(root)?
     for unit in dependencies:
         if not unit.path.is_file():
             continue
