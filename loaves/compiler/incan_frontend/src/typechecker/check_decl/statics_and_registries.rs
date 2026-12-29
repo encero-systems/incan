@@ -14,7 +14,11 @@ impl TypeChecker {
             return;
         }
         // RFC 008: const-eval (with cycle detection + category classification).
+        let errors_before = self.errors.len();
         self.check_and_resolve_const(konst, span);
+        if self.errors.len() == errors_before {
+            self.retain_structural_const(konst);
+        }
     }
 
     /// Validate RFC 024 module-level `__derives__` metadata against the module's local trait declarations.

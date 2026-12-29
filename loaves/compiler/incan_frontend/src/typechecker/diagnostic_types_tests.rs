@@ -927,6 +927,66 @@ def retain(value: Ordered) -> Ordered:
     Ok(())
 }
 
+/// A manifest-owned program proves inherited trait and `Self` bounds through its package declarations.
+#[test]
+fn package_owned_program_preserves_supertrait_bound_identity() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        r#"
+trait Capability:
+    def capability(self) -> int: ...
+
+trait Ordered with Capability:
+    def ordered(self) -> int: ...
+
+def require_capability[T with Capability](value: T) -> T:
+    return value
+
+class Helpers:
+    @staticmethod
+    pub def require_capability[T with Capability](value: T) -> T:
+        return value
+
+def retain_ordered(value: Ordered) -> Ordered:
+    return Helpers.require_capability(require_capability(value))
+
+trait Root[T]:
+    pass
+
+def describe_root[T with Root[int]]() -> int:
+    return 42
+
+def retain[T with Root[E], E](value: T) -> Option[E]:
+    return None
+
+trait Middle[T] with Root[T]:
+    pass
+
+trait Leaf with Middle[int]:
+    @staticmethod
+    def answer() -> int:
+        return describe_root[Self]()
+
+    def value(self) -> Option[int]:
+        return retain(self)
+"#,
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(vec!["main".into()]));
+    checker.set_current_package_identity(Some("bound_project".into()));
+    checker
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(
+        checker.resolve_bound_trait_path("Root"),
+        Some((vec!["pub".into(), "bound_project".into(), "main".into()], "Root".into())),
+    );
+    assert_eq!(
+        checker.resolve_bound_trait_path("pub::external::bounds::Root"),
+        Some((vec!["pub".into(), "external".into(), "bounds".into()], "Root".into(),)),
+    );
+    Ok(())
+}
+
 /// A generic callable can obtain a requirement from a trait used in its signature (#196).
 #[test]
 fn trait_type_in_a_generic_callable_signature_supplies_its_bound() -> Result<(), Box<dyn std::error::Error>> {

@@ -351,6 +351,9 @@ pub struct ReferenceArtifacts {
 /// Additive Body IR values do not replace legacy's classification or scalar evaluation tables.
 #[derive(Debug, Default, Clone)]
 pub struct ConstArtifacts {
+    /// Producer-owned structural results of checked public constants, shared with namespace rows and importers.
+    pub(crate) structural_values:
+        std::collections::BTreeMap<String, super::super::structural_consts::StructuralConstValue>,
     /// Const category classification (RFC 008): const name -> kind.
     pub const_kinds: HashMap<String, const_eval::ConstKind>,
     /// Computed const values (when available), keyed by const name.
