@@ -120,6 +120,7 @@ fn selected_source(
         span: span.clone(),
     };
     let output = temporary(builder, result, span);
+    // SAFETY: the loop ownership proof refuses or copies every lent item that would outlive this retained cursor.
     builder.claim_declared(declaration, span)?.emit_result(
         builder,
         operands.into_iter().chain(bounds).collect(),
