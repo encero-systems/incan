@@ -28,10 +28,12 @@ use crate::native_type_identity::constructor_index;
 use crate::program_context::synthetic_program_context;
 use crate::slice_inputs::slice_element_declaration;
 
+/// The ordinary integer leaf used by the storage fixtures.
 fn integer() -> IncanType {
     IncanType::Primitive(IncanPrimitiveType::Int)
 }
 
+/// A checked builtin list containing `element`.
 fn list_of(element: IncanType) -> IncanType {
     generic("List".to_owned(), vec![element])
 }
@@ -128,7 +130,8 @@ fn lowered_in(
     lowered_as(module, body, type_arguments, tests, DecoratorFrame::Normal)
 }
 
-/// Lower `body` as [`lowered_in`] does, in the decorator `role` it has.
+/// Lower `body` in its decorator role, retaining its demanded intrinsic carriers through both declaration and body
+/// lowering as the normal entry point does.
 fn lowered_as(
     module: &BodyIrModule,
     body: &Body,
@@ -137,6 +140,15 @@ fn lowered_as(
     role: DecoratorFrame,
 ) -> Result<LoweredFrame, String> {
     let constructors = Arc::new(constructor_index(&module.nominal_declarations));
+    let mut intrinsics = Vec::new();
+    crate::options::retain_body_carriers(
+        &constructors,
+        module,
+        &mut intrinsics,
+        body,
+        "reads.incn",
+        &Default::default(),
+    )?;
     let mut program = synthetic_program_context(module, constructors);
     program.body_indices = crate::body_index::body_index(module);
     program.collect_tests("reads.incn", tests);
@@ -150,11 +162,11 @@ fn lowered_as(
         role,
     };
     selection
-        .prepare(" ", &[])
+        .prepare(" ", &intrinsics)
         .open(NamespaceBodyDemand::OrdinaryFrame {
             page_miss: "declared read fixture",
         })?
-        .lower(&mut Vec::new())
+        .lower(&mut intrinsics)
         .map_err(|why| why.to_string())
 }
 
@@ -281,7 +293,8 @@ fn a_decorated_test_binds_its_launch_policy_in_its_registered_wrapper() -> Resul
     Ok(())
 }
 
-/// A loop that changes its items borrows each one in the caller's list, whatever carrier the list stores.
+/// A loop's whole initialization determines its cursor ownership: item borrows and projected replacements preserve the
+/// borrowed cursor, while a dictionary transfer owns its native key iterator and its exit cleanup.
 #[test]
 fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
     let module = declarations();
@@ -310,6 +323,74 @@ fn a_changing_loop_declares_the_borrow_of_each_item() -> Result<(), String> {
     nested.stmts.push(nested.stmts[0].clone());
     let storage = crate::frame_storage_inputs::FrameStorage::of(&body);
     assert_eq!(storage.polls.len(), 1, "one classification per cursor slot");
+
+    // Replacing an entry through the polled cursor does not move the cursor itself.
+    let mut body = changing_loop(list_of(integer()));
+    let moved = Place::from_local(body.locals[2].id);
+    let StatementKind::Assign { place, .. } = &Arc::make_mut(&mut body.block).stmts[0].kind else {
+        return Err("fixture has no cursor initializer".into());
+    };
+    let cursor = place.clone();
+    let mut entry = cursor.clone();
+    entry.projection.push(PlaceElem::Index(Box::new(Operand::Constant(
+        incan_semantics_core::body_ir::Constant::Int(0),
+    ))));
+    push(
+        &mut body,
+        StatementKind::Assign {
+            place: entry,
+            rvalue: Rvalue::Use(Operand::place(moved, OwnershipFact::Move, true)),
+        },
+    );
+    assert!(crate::frame_storage_inputs::FrameStorage::of(&body).taking.is_empty());
+
+    // A whole dictionary initializer really does transfer ownership, and its poll yields an owned key.
+    let mut body = changing_loop(integer());
+    let dictionary = generic("Dict".into(), vec![integer(), list_of(integer())]);
+    body.locals[0].ty = dictionary.clone();
+    body.locals[1].ty = dictionary.clone();
+    body.params[0].ty = dictionary;
+    body.params[0].native_owned = true;
+    body.params[0].mutable = false;
+    let StatementKind::Assign {
+        rvalue: Rvalue::Use(Operand::Place(read)),
+        ..
+    } = &mut Arc::make_mut(&mut body.block).stmts[0].kind
+    else {
+        return Err("fixture has no dictionary initializer".into());
+    };
+    read.fact = OwnershipFact::Move;
+    read.last_use = true;
+    let StatementKind::Loop { body: nested } = &mut Arc::make_mut(&mut body.block).stmts[1].kind else {
+        return Err("fixture has no dictionary loop".into());
+    };
+    let StatementKind::IterNext {
+        iterator: Operand::Place(read),
+        ..
+    } = &mut nested.stmts[0].kind
+    else {
+        return Err("fixture has no dictionary poll".into());
+    };
+    read.fact = OwnershipFact::MutBorrow;
+    let (function, ..) = lowered(&module, &body)?;
+    assert_eq!(calls_of(&function, "std::collections::HashMap::into_keys"), 1);
+    assert_eq!(calls_of(&function, "core::iter::Iterator::next"), 1);
+    assert_eq!(calls_of(&function, "core::clone::Clone::clone"), 0);
+    assert_eq!(calls_of(&function, "incan_native_runtime::clone_dict"), 0);
+    assert!(function.locals.iter().any(|local| matches!(&local.ty,
+        PlanType::Applied(path, _) if path == "std::collections::hash_map::IntoKeys")));
+    let cursor_drops = function
+        .blocks
+        .iter()
+        .filter(|block| {
+            !block.cleanup
+                && matches!(&block.terminator.kind, TerminatorKind::Drop(place, ..)
+            if usize::try_from(place.local).ok().and_then(|slot| function.locals.get(slot))
+                .is_some_and(|local| matches!(&local.ty,
+                    PlanType::Applied(path, _) if path == "std::collections::hash_map::IntoKeys")))
+        })
+        .count();
+    assert_eq!(cursor_drops, 1, "the common loop exit drops all unvisited entries once");
     Ok(())
 }
 

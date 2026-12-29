@@ -1,4 +1,5 @@
-//! Consume checker-selected list items through the standard concrete Vec iterator, without Clone or eager polling.
+//! Consume checked list items or dictionary keys through their standard native cursors, without copies or eager
+//! polling.
 
 use incan_mir_plan_native::{
     BinaryOp, Carrier, Constant, EnumDeclaration, ExternalFunction, ListLeaf, Operand, Place, PlanType, Projection,
@@ -9,9 +10,31 @@ use crate::frame::{Builder, drop_owned, exhaust_loop, forget_owned, literal, pla
 use crate::lists::list_element;
 use crate::plan_indices::plan_index;
 
+/// The standard dictionary cursor owns both the unvisited keys and their associated values.
+const DICTIONARY_ITERATOR: &str = "std::collections::hash_map::IntoKeys";
+
+/// Preserve both native dictionary arguments in its owned key cursor; iteration yields keys, never entry pairs.
+pub(crate) fn dictionary_iterator(key: &ListLeaf, value: &ListLeaf) -> PlanType {
+    PlanType::Applied(
+        DICTIONARY_ITERATOR.into(),
+        vec![list_element(key, 1), list_element(value, 1)],
+    )
+}
+
+/// Borrow the exact key and value carriers of this compiler-selected native key cursor.
+fn dictionary_arguments(ty: &PlanType) -> Option<(&PlanType, &PlanType)> {
+    let PlanType::Applied(path, arguments) = ty else {
+        return None;
+    };
+    let [key, value] = arguments.as_slice() else {
+        return None;
+    };
+    (path == DICTIONARY_ITERATOR).then_some((key, value))
+}
+
 /// Identify owned state; the mutable polling view never enters the drop ledger.
-pub fn is_owned_list_iterator(ty: &PlanType) -> bool {
-    matches!(ty, PlanType::ListIntoIter(..))
+pub fn is_owned_iterator(ty: &PlanType) -> bool {
+    matches!(ty, PlanType::ListIntoIter(..)) || dictionary_arguments(ty).is_some()
 }
 
 /// Call the public native trait with its exact concrete Self and metadata-validated signature.
@@ -40,24 +63,45 @@ pub(crate) fn list_iterator_start(leaf: &ListLeaf, depth: i64, span: &SourceSpan
     }
 }
 
-/// Move an owned checked list into IntoIter; a caller-owned reference remains refused rather than cloned.
-pub fn initialize_owned_list_iterator(
+/// Move a checked owned collection into its consuming cursor. A borrowed or projected source cannot supply ownership.
+pub fn initialize_owned_iterator(
     builder: &mut Builder,
     target: &Place,
     source: &Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    // ---- Owned source and concrete cursor ----
     let target_type = place_type(&builder.locals, target);
-    let PlanType::ListIntoIter(leaf, depth) = &target_type else {
-        return Err("unsupported Body IR consuming list iterator destination".into());
+    let (source_type, start) = match &target_type {
+        PlanType::ListIntoIter(leaf, depth) => (
+            PlanType::List(leaf.clone(), *depth),
+            list_iterator_start(leaf, *depth, span),
+        ),
+        ty => {
+            let (key, value) = dictionary_arguments(ty).ok_or("unsupported Body IR consuming iterator destination")?;
+            let source = PlanType::Dict(
+                crate::layout_types::collection_leaf(key)?,
+                crate::layout_types::collection_leaf(value)?,
+            );
+            let declaration = ExternalFunction {
+                loan_contract: Default::default(),
+                path: "std::collections::HashMap::into_keys".into(),
+                type_arguments: crate::collections::collection_arguments(&source),
+                parameters: vec![source.clone()],
+                return_type: ty.clone(),
+                span: span.clone(),
+            };
+            (source, declaration)
+        }
     };
-    let source_type = PlanType::List(leaf.clone(), *depth);
     if source.projection != Projection::Whole || place_type(&builder.locals, source) != source_type {
-        return Err("unsupported Body IR consuming iteration of a borrowed or projected list".into());
+        return Err("unsupported Body IR consuming iteration of a borrowed or projected collection".into());
     }
+
+    // ---- Transfer into the frame's cursor ----
     iterator_call(
         builder,
-        list_iterator_start(leaf, *depth, span),
+        start,
         vec![read_place(source.clone(), true, span)],
         target.clone(),
     )?;
@@ -96,21 +140,39 @@ pub(crate) fn list_iterator_next(
     })
 }
 
-/// Move one Some payload into the loop item, or take its existing exit on None; remaining items stay owned.
-pub fn owned_list_next(
+/// Move one Some payload into the loop item, or take its existing exit on None; unvisited entries stay owned.
+pub fn owned_iterator_next(
     builder: &mut Builder,
     receiver: &Place,
     target: &Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let PlanType::ListIntoIter(leaf, depth) = place_type(&builder.locals, receiver) else {
-        return Err("unsupported Body IR consuming list poll receiver".into());
+    // ---- Cursor and item contract ----
+    let cursor = place_type(&builder.locals, receiver);
+    let (element, declaration) = match &cursor {
+        PlanType::ListIntoIter(leaf, depth) => (
+            list_element(leaf, *depth),
+            list_iterator_next(leaf, *depth, &builder.intrinsics, span)?,
+        ),
+        ty => {
+            let (key, _) = dictionary_arguments(ty).ok_or("unsupported consuming poll receiver")?;
+            let element = key.clone();
+            let declaration = ExternalFunction {
+                loan_contract: Default::default(),
+                path: "core::iter::Iterator::next".into(),
+                type_arguments: vec![cursor.clone()],
+                parameters: vec![PlanType::ScalarMutRef(vec![cursor.clone()])],
+                return_type: iterator_poll_type(&builder.intrinsics, &element)?,
+                span: span.clone(),
+            };
+            (element, declaration)
+        }
     };
-    let element = list_element(&leaf, depth);
     if place_type(&builder.locals, target) != element {
         return Err("unsupported Body IR consuming iteration item layout".into());
     }
-    let declaration = list_iterator_next(&leaf, depth, &builder.intrinsics, span)?;
+
+    // ---- Poll before handing on an item ----
     let reference = temporary(builder, declaration.parameters[0].clone(), span);
     builder.emit(plan_assign(
         reference.clone(),
@@ -157,6 +219,8 @@ pub fn owned_list_next(
         return Err("unsupported Body IR consuming poll with initialized loop-local owners".into());
     }
     exhaust_loop(builder, span);
+
+    // ---- Transfer the selected payload ----
     builder.select(selected);
     builder.owned = owners;
     drop_owned(builder, target.local, span);

@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{Body, Operand, OwnershipFact, Rvalue, Statem
 
 use crate::generators::generator_shape;
 use crate::lists::{is_builtin_iteration, list_parameter_type};
+use crate::owned_iteration::dictionary_iterator;
 use crate::pair_generators::observe_pair_slot;
 use crate::range_storage_inputs::{RangeReaders, RangeStorage};
 use crate::tuple_iterators::zip_shape;
@@ -77,7 +78,8 @@ impl FrameStorage {
                 StatementKind::Assign {
                     place,
                     rvalue: Rvalue::Use(Operand::Place(read)),
-                } if read.fact == OwnershipFact::Move => {
+                } if place.projection.is_empty() && read.fact == OwnershipFact::Move => {
+                    // A moved value stored through a cursor's entry projection does not initialize the cursor.
                     storage
                         .taking
                         .extend(place.local_id().map(|local| i64::from(local.0) + 1));
@@ -105,12 +107,13 @@ impl FrameStorage {
             return Ok(PlanType::Generator(ListLeaf::Int, 0));
         }
         if self.taking.contains(&slot) {
-            // A checked move preserves an admitted generator or zip carrier's existing ownership. Only an owned list
-            // needs the consuming list cursor representation; borrowed or unsupported carriers cannot supply it.
+            // Only a whole initializer grants consumption. A dictionary moves its keys in the map's traversal order;
+            // an entry replacement through a borrowed cursor never changes that cursor's storage.
             return match ty {
                 PlanType::List(leaf, depth) => Ok(PlanType::ListIntoIter(leaf, depth)),
+                PlanType::Dict(key, value) => Ok(dictionary_iterator(&key, &value)),
                 PlanType::Generator(..) | PlanType::ZipIterator(..) => Ok(ty),
-                _ => Err("unsupported Body IR consuming iteration outside an owned list".into()),
+                _ => Err("unsupported Body IR consuming iteration outside an owned collection".into()),
             };
         }
         if self.polls.contains(&slot) {

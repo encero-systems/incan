@@ -18,6 +18,7 @@ use crate::frame::{
     Builder, dereferenced_place, drop_owned, exhaust_loop, forget_owned, place_type, read_place, temporary,
     variant_payload_place,
 };
+use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::borrow_iteration_item;
 use crate::list_values::owned_slice_element;
 use crate::lists::is_list;
@@ -205,9 +206,9 @@ pub(crate) struct WalkedEntry {
 /// reference the walk lends for an exclusive read, and the value itself for a shared one, as a lookup returns them. A
 /// loop over `values()` reads the entry this way, and so does a loop that changes the value of its own key.
 ///
-/// A shared value is read through a copy of the walk's reference held in a whole local, as a lookup's result is: a
-/// reader that copies the value out, a tuple's fields for one, starts from that local and not from the pair the walk
-/// polled.
+/// A shared value is read through a shared reference held in a whole local. An exclusive walk lends that shared view
+/// by reborrowing its value, preserving the exclusive reference for a later entry write. A reader starts from the
+/// whole local rather than from the pair the walk polled.
 pub(crate) fn walked_value(
     builder: &mut Builder,
     container: &Place,
@@ -215,19 +216,26 @@ pub(crate) fn walked_value(
     exclusive: bool,
     span: &SourceSpan,
 ) -> Result<Option<Place>, String> {
+    // ---- Selected entry and access ----
     let Some(value) = walked_entry(builder, container, index) else {
         return Ok(None);
     };
     let reference = place_type(&builder.locals, &value);
+
+    // ---- Shared reads preserve the entry's exclusive reference ----
     match reference_contract(&reference)? {
         (_, true) if exclusive => Ok(Some(value)),
-        (referent, _) if !exclusive => {
-            let held = temporary(builder, reference, span);
-            builder.emit(plan_assign(
-                held.clone(),
-                RvalueKind::Use(read_place(value, false, span)),
-                span,
-            ));
+        (referent, writable) if !exclusive => {
+            let (view, read) = if writable {
+                (
+                    shared_receiver_type(referent.clone())?,
+                    RvalueKind::Borrow(dereferenced_place(&value, referent.clone(), span)?),
+                )
+            } else {
+                (reference, RvalueKind::Use(read_place(value, false, span)))
+            };
+            let held = temporary(builder, view, span);
+            builder.emit(plan_assign(held.clone(), read, span));
             Ok(Some(dereferenced_place(&held, referent, span)?))
         }
         _ => Ok(None),

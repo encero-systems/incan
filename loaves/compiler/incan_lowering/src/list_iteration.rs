@@ -36,7 +36,7 @@ use crate::lists::{
 };
 use crate::models::field_step_type;
 use crate::operand_borrows::borrow_str_operand;
-use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
+use crate::owned_iteration::{is_owned_iterator, owned_iterator_next};
 use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{slice_element, slice_element_place, slice_length, slice_view};
@@ -394,12 +394,12 @@ pub fn list_next(
     }
     if let SourceOperand::Place(read) = iterator {
         let candidate = scalar_place(builder, &read.place, span)?;
-        if is_owned_list_iterator(&place_type(&builder.locals, &candidate)) {
+        if is_owned_iterator(&place_type(&builder.locals, &candidate)) {
             if read.fact != OwnershipFact::MutBorrow {
                 return Err("unsupported Body IR consuming iterator poll ownership".into());
             }
             let target = list_root_place(builder, destination, span)?;
-            return owned_list_next(builder, &candidate, &target, span);
+            return owned_iterator_next(builder, &candidate, &target, span);
         }
     }
     let receiver = operand_list_place(builder, iterator, span)?;

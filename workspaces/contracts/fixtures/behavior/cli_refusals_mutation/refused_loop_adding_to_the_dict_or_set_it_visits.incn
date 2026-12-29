@@ -43,3 +43,39 @@ def main() -> None:
     for key in table:
         table[key] = table[key] + 1
     println(grow(table) + empty(table) + widen({"a"}) + replace(Holder(table={})) + measured(table))
+
+
+def readonly_control(mut values: Dict[str, int]) -> None:
+    """A readonly-shaped key traversal cannot insert another key."""
+    for name in values:
+        values[name + "!"] = 1
+
+
+def nested_control(mut candidates: Dict[str, set[str]]) -> None:
+    """A nested traversal cannot insert an outer dictionary entry."""
+    for module in candidates:
+        for slot in candidates[module]:
+            candidates["extra"] = {slot}
+
+
+def borrowed_control(mut candidates: BorrowedMut[Dict[str, set[str]]]) -> None:
+    """An explicit writable loan cannot clear a dictionary its loop visits."""
+    for module in candidates:
+        candidates.clear()
+
+
+model Slots:
+    """A dictionary owner used by the entry-replacement control."""
+    pub values: Dict[str, list[str]]
+
+
+def mutation_control(mut slots: Slots) -> None:
+    """Replacing the iterated dictionary differs from replacing its visited value."""
+    for key in slots.values:
+        slots.values = {}
+
+
+def views_control(mut slots: Slots) -> None:
+    """A direct value view cannot outlive a structural dictionary change."""
+    for value in slots.values.values():
+        slots.values.clear()
