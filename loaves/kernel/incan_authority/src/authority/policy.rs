@@ -98,6 +98,9 @@ pub fn resolve_restriction(
     })
 }
 
+/// Stable tooling diagnostic for a refused grant whose declared capability needs its full name.
+pub const UNQUALIFIED_CAPABILITY_CODE: &str = "INCAN-C0002";
+
 /// A checked grant declaration or a conflict that prevents it from being named by policy.
 #[derive(Debug, Default)]
 pub struct GrantCatalog(BTreeMap<String, Option<CapabilityGrantDeclaration>>);
@@ -109,6 +112,15 @@ pub enum GrantPolicyError {
     InvalidGrant,
     /// A policy names a capability absent from the selected executable's declarations.
     UnknownCapability(String),
+    /// A grant uses a shorter suffix of one uniquely named, checked package capability; it is still refused.
+    UnqualifiedCapability {
+        /// The unrecognized capability name supplied by the grant, without scope values.
+        written: String,
+        /// The capability's declaration name.
+        declared_name: String,
+        /// The one full policy name the grant must use.
+        qualified: String,
+    },
     /// Two distinct declarations share this spelling in the selected executable.
     AmbiguousCapability(String),
     /// An input to the catalog was not a capability declaration.
@@ -198,6 +210,7 @@ impl GrantCatalog {
                     while terms.next_if(|next| scope_continuation(next.trim_start())).is_some() {}
                     continue;
                 }
+                Err(GrantPolicyError::UnknownCapability(path)) => return Err(self.unknown_capability(path)),
                 found => found?,
             };
             let mut dimensions = BTreeSet::new();
@@ -236,6 +249,32 @@ impl GrantCatalog {
             Some(Some(declaration)) => Ok(declaration),
             Some(None) => Err(GrantPolicyError::AmbiguousCapability(path.to_owned())),
             None => Err(GrantPolicyError::UnknownCapability(path.to_owned())),
+        }
+    }
+
+    /// Explain the first fatal unknown-name error with one borrowed catalog scan. Only a unique package declaration
+    /// ending in the written name supplies a remedy; standalone, host and ambiguous declarations do not. This path
+    /// always returns an error, so a launch never repeats the scan for later grant terms.
+    fn unknown_capability(&self, written: String) -> GrantPolicyError {
+        let mut candidates = self.0.iter().filter(|(full, _)| {
+            full.strip_suffix(written.as_str())
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        });
+        let Some((full, Some(declaration))) = candidates.next() else {
+            return GrantPolicyError::UnknownCapability(written);
+        };
+        if candidates.next().is_some() {
+            return GrantPolicyError::UnknownCapability(written);
+        }
+        if !matches!(declaration.identity.origin, SymbolOrigin::Package { .. })
+            || host_capability(&declaration.identity).is_some()
+        {
+            return GrantPolicyError::UnknownCapability(written);
+        }
+        GrantPolicyError::UnqualifiedCapability {
+            written,
+            declared_name: declaration.identity.declaration_name.clone(),
+            qualified: full.to_string(),
         }
     }
 }
@@ -316,10 +355,19 @@ fn scope_value(kind: ScopeValueKind, value: &str, directory: &Path) -> Option<Sc
 }
 
 impl fmt::Display for GrantPolicyError {
+    /// Render a grant refusal without echoing scope values; a unique package-name correction gives one remedy.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidGrant => f.write_str("expected a capability grant with optional name=value scope"),
             Self::UnknownCapability(path) => write!(f, "unknown capability `{path}`"),
+            Self::UnqualifiedCapability {
+                written,
+                declared_name,
+                qualified,
+            } => write!(
+                f,
+                "{UNQUALIFIED_CAPABILITY_CODE}: unknown capability `{written}`; capability `{declared_name}` must be granted as `{qualified}`"
+            ),
             Self::AmbiguousCapability(path) => write!(f, "ambiguous capability `{path}`"),
             Self::InvalidDeclaration(path) => write!(f, "`{path}` is not a capability declaration"),
             Self::UnknownDimension { capability, dimension } => {

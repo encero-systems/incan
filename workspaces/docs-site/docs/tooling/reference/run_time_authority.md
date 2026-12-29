@@ -28,6 +28,8 @@ CAPABILITY[:DIMENSION=VALUE[,DIMENSION=VALUE]...][,GRANT]...
 
 The launch is refused, with exit `1`, before the program starts when a grant names an unknown capability, has an empty capability or a dimension without `=`, names a dimension its capability does not declare, repeats a dimension, or gives a value its dimension does not accept.
 
+A program's own capability is named `<package>.<module>.<name>` in a grant. For a manifest whose `[project].name` is `app`, a capability `inspect` in `src/main.incn` is granted as `app.main.inspect`; `main.inspect` is refused. If exactly one declared capability ends in the written name and is a package capability outside `host.*`, `INCAN-C0002` names the declared capability and the full name to write. If several declared capabilities end in the written name, the unknown-capability diagnostic gives no replacement. A standalone script with no manifest keeps its module-qualified spelling, such as `audit.inspect` for `audit.incn`. The reserved `host.*` spellings are unchanged.
+
 | Grant string | Covers |
 | --- | --- |
 | `host.env.read` | Every environment key. |

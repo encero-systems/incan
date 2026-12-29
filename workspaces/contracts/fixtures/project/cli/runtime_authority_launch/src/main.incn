@@ -1,4 +1,4 @@
-# behavior: Run and test modes govern environment and file reads and writes at the selected executable's boundaries.
+# behavior: Run and test grants govern host operations; program-owned grants include the manifest package.
 # cli-commands:
 #   run src/main.incn -- observe
 #   run src/main.incn --mode permissive -- permissive
@@ -19,6 +19,10 @@ from std.fs import Path, read_file, write_file
 from std.io import IoError
 from std.runtime import CapabilityDenied
 from std.uuid import UUID
+
+
+capability inspect:
+    description = "Inspect application state"
 
 
 def main() -> Result[None, str]:
