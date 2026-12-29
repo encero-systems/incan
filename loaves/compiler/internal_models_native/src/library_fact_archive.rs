@@ -3,6 +3,11 @@
 //! The native publication boundary owns the byte ranges. The shared Crumb library index encodes their keys and
 //! extents. A caller seeking one value reads the index and the selected range.
 
+#[path = "library_archive_forms.rs"]
+mod forms;
+/// Admission of a producer publication's registered forms without decoding record values.
+pub use forms::publication_is_current;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Seek, Write};
@@ -1082,7 +1087,8 @@ fn decode_directory(bytes: &[u8], end: u64, archive: &Path, locator: Option<&str
     {
         return Err("invalid library kind table".into());
     }
-    let (schemas, ranges) = read_schemas(&kinds, schemas_and_ranges, profile)?;
+    let mut ranges = schemas_and_ranges;
+    let schemas = forms::read_schemas(&kinds, &mut ranges, profile)?.require_current()?;
     let ranges = decode_fact_ranges(ranges)?;
     let mut checked: Vec<PublishedEntry> = Vec::with_capacity(ranges.len());
     let mut documentation = DocumentationSlots::new();
@@ -1142,39 +1148,6 @@ fn read_directory_table(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
     let length = usize::try_from(length).map_err(|error| error.to_string())?;
     let (table, data) = data.split_at_checked(length).ok_or("incomplete library symbol table")?;
     Ok((table, data))
-}
-
-/// Authenticate the stored typed and generic schemas against their registered hashes before admitting any ranges.
-fn read_schemas<'a>(
-    kinds: &[String],
-    mut data: &'a [u8],
-    profile: DirectoryProfile,
-) -> Result<(Vec<SharedSchema>, &'a [u8]), String> {
-    let mut schemas = Vec::with_capacity(kinds.len());
-    let mut generic_seen = false;
-    for name in kinds {
-        let family = RecordFamily::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == name)
-            .ok_or_else(|| format!("unknown library fact kind `{name}`"))?;
-        let expected = shared_schema(family, profile)?;
-        schemas.push(expected);
-        let Some(digest) = expected.directory_hash(profile, &mut generic_seen)? else {
-            continue;
-        };
-        let (actual, remaining) = data
-            .split_at_checked(digest.len())
-            .ok_or_else(|| format!("incomplete schema for library fact kind `{name}`"))?;
-        if actual != digest {
-            return Err(format!(
-                "unknown schema for library fact kind `{name}`: recorded {}, expected {}",
-                hexlify(actual),
-                hexlify(digest),
-            ));
-        }
-        data = remaining;
-    }
-    Ok((schemas, data))
 }
 
 /// Represent lengths independently of the compiling host's pointer width.

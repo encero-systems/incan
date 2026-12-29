@@ -4,7 +4,8 @@ from host_programs import program_name
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from native_build import runtime_root, share_seed_generations
-from relink import install_driver, paired_driver_suffix
+from relink import install_driver
+from relink_driver_identity import paired_driver_suffix
 from relink_test_rust import FixtureRustRecords, fixture_record_path, fixture_sysroot, selected_abi
 from release_support import TOOLCHAIN_DIRECTORY, digest
 from check_support import io_result, json_result, make_directory, read, required_text

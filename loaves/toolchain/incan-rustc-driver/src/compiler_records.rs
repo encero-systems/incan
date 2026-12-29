@@ -2,7 +2,7 @@
 //!
 //! The frontend owns the record models and digests. This module copies the publisher's exact values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,35 @@ mod signature_pack;
 use signature_pack::SignaturePack;
 
 const EXPORT_SCHEMA: &str = "incan.compiler-record-export/2";
+
+/// Report whether every selected library is present in the record forms this driver writes. This is the descriptor
+/// handoff boundary used before a different compiler reads seed-prepared publications. No record payload is decoded;
+/// a form miss asks its caller to prepare the unit with the reading compiler through the normal producer keys.
+pub(crate) fn library_forms(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [path] = arguments else {
+        return Err("usage: incan-rustc-driver --library-forms UNIT".into());
+    };
+    let unit = incan_driver::unit::UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let mut seen = BTreeSet::new();
+    for loaf in &unit.loaves {
+        if !seen.insert((loaf.dir.as_path(), loaf.name.as_str())) {
+            continue;
+        }
+        let manifest = loaf
+            .dir
+            .join(format!("{}.incnlib", incan_loaf_names::artifact_stem(&loaf.name)));
+        // An ambient but unused standard package need not have an artifact; the checker owns its demand.
+        if !manifest.is_file() {
+            continue;
+        }
+        if !internal_models_native::library_fact_archive::publication_is_current(&manifest)? {
+            println!("absent");
+            return Ok(());
+        }
+    }
+    println!("current");
+    Ok(())
+}
 
 /// Return the checked registry projection to the Oven inspection command that selected its library.
 pub(crate) fn registry(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {

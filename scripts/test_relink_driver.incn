@@ -16,12 +16,13 @@ from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from native_build import common_environment, private_bakery, runtime_root
 from registry_checksums import REGISTRY_CHECKSUMS
+from relink_driver_identity import paired_driver_suffix
+from relink_bootstrap_check import bootstrap_builder
 from relink import (
     CANDIDATE_HOME,
     Relink,
     bind_seed_version,
     install_driver,
-    paired_driver_suffix,
     prepare_compiler_home,
     readmit,
     refresh_compiler_home,
@@ -281,6 +282,7 @@ def require_switched_compiler_trees(installed: Path, compiler: Path, builder: Pa
     target = Path(program_name("../toolchains/.generation-proof/bin/incan"))
     io_result(installed.joinpath(program_name("bin/incan")).symlink_to(target))?
     io_result(legacy.remove_tree())?
+    assert installed_toolchain(installed)?.0 == next.0, "bootstrap seed selection requires no version directory"
 
     assert prepare_compiler_home(installed, compiler)?
     for member in ["loaves", "native", "registry"]:
@@ -888,6 +890,16 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     """An explicit seed supplies the helper while the driver and Oven build from the live tree."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
+    # A built conductor has only its primary name; its disposable home owns both names of the same payload.
+    built = root.joinpath("built").joinpath(program_name("incan"))
+    make_directory(built.parent())?
+    executable(built, "#!/bin/sh\nprintf 'described\\n'\n")?
+    named = bootstrap_builder(root.joinpath("checking"), built)?
+    oven = named.parent().joinpath(program_name("oven"))
+    assert not built.parent().joinpath(program_name("oven")).exists()
+    assert command_text(oven.0, ["describe-unit"])?.strip() == "described"
+    write(built, "one shared executable")?
+    assert read(named)? == "one shared executable" and read(oven)? == "one shared executable"
     home = observed_home(root, false)?
     relink = observed_home_relink(root, home, home_oven("unadmitted_rust"))?
     write(relink.repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "working")?
@@ -903,6 +915,21 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
     assert digest(home.joinpath(program_name("bin/incan")))? == before, "a stopped relink replaced the Oven"
     assert not home.joinpath(CANDIDATE_HOME).exists(), "a relink without this tree's Oven started a candidate"
+    # A missing record form requests the current tools; it is not exposed as a checker refusal or an installation.
+    manifest = relink.repo.joinpath("workspaces/oven/loaf.toml")
+    write(manifest, read(manifest)? + '\n[project.scripts]\ntoolchain-native = "src/toolchain_native.incn"\n')?
+    missed = home_oven("unadmitted_rust").replace(
+        '  echo bootstrap-check >> "$(dirname "$0")/requests"\n  exit 0\nfi',
+        '  echo bootstrap-check >> "$(dirname "$0")/requests"\n  exit 75\nfi',
+    )
+    assert missed != home_oven("unadmitted_rust"), "the fixture did not produce a record form miss"
+    executable(Path(relink.builder), missed)?
+    match run(relink):
+        Ok(_) => assert false, "the fixture's home Oven builds no replacement tools"
+        Err(reason) =>
+            assert "source identity requires a replacement Oven" in reason, reason
+            assert "home-bootstrap-check failed" not in reason, reason
+    assert not home.joinpath(CANDIDATE_HOME).exists(), "a record form miss opened an installation"
     return Ok(None)
 
 

@@ -10,7 +10,7 @@ from driver_evidence import DriverEvidence, driver_qualification, retain_driver_
 from driver_units_record import DRIVER_UNITS_RECORD, DriverUnits, RetainedBinary
 from portable_driver_pair import PortableBinaryFact, bind_driver_pair, read_driver_pair
 from release_support import digest, write_json
-from relink import paired_driver_suffix
+from relink_driver_identity import paired_driver_suffix
 from check_support import io_result, json_result, make_directory, read, write
 
 
