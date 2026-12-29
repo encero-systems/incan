@@ -66,6 +66,21 @@ pub enum AuthorityDenialReason {
 }
 
 impl AuthorityDenialReason {
+    /// Every denial reason, in declaration order.
+    pub const ALL: [Self; 6] = [
+        Self::NotGranted,
+        Self::OutsideCeiling,
+        Self::OutOfScope,
+        Self::BudgetExhausted,
+        Self::FixtureRequired,
+        Self::OutsideRestriction,
+    ];
+
+    /// The reason a stored spelling names, or `None` for a spelling no reason has.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.as_str() == name)
+    }
+
     /// Return the compact snapshot spelling for this denial reason.
     pub const fn as_str(self) -> &'static str {
         match self {

@@ -17,7 +17,9 @@ use incan_lang::lang::stdlib::HostCapability;
 use crate::directory::program_current_dir;
 
 mod lexical;
+mod receipts;
 
+pub use incan_authority::authority::{RECEIPT_DESCRIPTOR_CHANNEL, RUN_EVIDENCE_CHANNEL, ReceiptDescriptor};
 pub use lexical::{enter_capability_scope, poll_with_capability_scope};
 
 tokio::task_local! {
@@ -45,9 +47,19 @@ fn invocation() -> &'static StaticAuthority {
     &selected_invocation().source
 }
 
-/// Decode the launcher's channel once. A launch is contained under governed mode or a host ceiling.
+/// Decode the launcher's channel once, and adopt the receipt pipe the launcher handed, if any. A launch is
+/// contained under governed mode or a host ceiling.
 fn selected_invocation() -> &'static Invocation {
-    INVOCATION.get_or_init(|| match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {
+    INVOCATION.get_or_init(|| {
+        let selected = launcher_invocation();
+        receipts::adopt(&selected.source);
+        selected
+    })
+}
+
+/// The invocation the launcher's channel names, or a standalone one when there is none.
+fn launcher_invocation() -> Invocation {
+    match std::env::var(INVOCATION_AUTHORITY_CHANNEL) {
         Ok(encoded) => match InvocationAuthority::decode(&encoded) {
             Ok(policy) => Invocation {
                 source: policy
@@ -66,7 +78,7 @@ fn selected_invocation() -> &'static Invocation {
             contained: false,
         },
         Err(error) => panic!("cannot read launcher authority: {error}"),
-    })
+    }
 }
 
 /// Give `command` the environment a child of this program receives, and report whether it did. Outside a contained
@@ -202,7 +214,8 @@ fn readable_variable(
     source.permits(&request, restrictions)
 }
 
-/// Decide a compiler-projected provider invocation before its code runs. An empty reason denotes acceptance.
+/// Decide a compiler-projected provider invocation before its code runs. An empty reason denotes acceptance. A
+/// reporting mode's decision, allowed or refused, becomes the operation's receipt when the run keeps them.
 pub fn provider_refusal(encoded: &str, scope: &[&str]) -> String {
     let mut request: AuthorityRequest = match serde_json::from_str(encoded) {
         Ok(request) => request,
@@ -213,9 +226,7 @@ pub fn provider_refusal(encoded: &str, scope: &[&str]) -> String {
             .chunks_exact(2)
             .map(|pair| (pair[0].to_owned(), pair[1].to_owned())),
     );
-    authorize(invocation(), &request)
-        .denial_reason()
-        .map_or_else(String::new, |reason| reason.as_str().to_owned())
+    receipts::settle(authorize(invocation(), &request)).map_or_else(String::new, |reason| reason.as_str().to_owned())
 }
 
 /// Borrow the exact string carrier native scope projections already hold without moving the provider's input.

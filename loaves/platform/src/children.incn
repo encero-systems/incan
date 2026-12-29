@@ -32,7 +32,9 @@ from rust::incan_std_primitives::authority import launcher_policy as native_laun
 from loaf.probes import TreeUsage, process_tree_usage
 
 pub from rust::incan_platform_clock import (
-    CompilerPipe, join_search_path, named_program, run_program, spawn_detached, split_search_path,
+    CompilerPipe, ReportedRun, adopt_receipt_run, bind_receipt_pipe, finish_receipt_run, join_search_path,
+    launch_receipts, named_program, reporting_receipts, run_program, run_reported, spawn_detached, split_search_path,
+    standalone_receipts,
 )
 
 
@@ -282,14 +284,18 @@ pub def open_job_pool_handle(path: str) -> Result[File, Error]:
 pub def start_contained_program(
     mut command: BorrowedMut[Command], program: str, read: list[str], write: list[str], execute: list[str],
     environment: list[tuple[OsString, OsString]], stdin: Stdio, stdout: Stdio, stderr: Stdio,
-    startup: list[str] = [],
+    startup: list[str] = [], receipts: Option[File] = None,
 ) -> Result[Child, Error]:
     """
     Start the selected program with its projected physical grant and caller-owned streams. `startup` names the files
     the program loads to start, such as its shared libraries, as recorded: they are readable, and a launch is refused
     while one lies inside a write grant, where it resolves or at any folder or link its recorded path passes through.
+    `receipts` is the write end of the program's receipt pipe when a run report was asked for: the program keeps it,
+    and only it, besides its streams.
     """
-    rights = ProgramContainment(read=read, write=write, execute=execute, startup=startup, environment=environment)
+    rights = ProgramContainment(
+        read=read, write=write, execute=execute, startup=startup, environment=environment, receipts=receipts,
+    )
     return contained_program(command, program, rights, stdin, stdout, stderr)
 
 

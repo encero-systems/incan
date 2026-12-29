@@ -25,7 +25,9 @@ from compiler_worker import TestWorker
 from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
 from library_preparation import PreparedLibrary
-from pub::incan_platform.children import ChildTerminal, spawn_unmasked, terminal_from_status
+from pub::incan_platform.children import (
+    ChildTerminal, bind_receipt_pipe, spawn_unmasked, standalone_receipts, terminal_from_status,
+)
 from core_process import minimal_search_path
 from exit_status import crash_text, crashed, signal_text
 from program_authority import ProgramPolicy, rust_harness_catalog
@@ -353,9 +355,11 @@ pub model TestCase:
                     Some(made) => made
                     None => private_directory(scratch, output.stem() + ".tmp")?
                 temporary = Some((directory.0, scratch.0))
-            return selected.start(command, Stdio.null(), printed, complained, cases, temporary)
+            return selected.start(command, Stdio.null(), printed, complained, cases, temporary, receipts=true)
         if let Some(group) = cases:
             command.env(str(TEST_CASES_CHANNEL), group)
+        pipe = standalone_receipts().map_err((error) => f"cannot open the receipt pipe: {error}")?
+        bind_receipt_pipe(command, pipe).map_err((error) => f"cannot hand on the receipt pipe: {error}")?
         command.stdin(Stdio.null()).stdout(printed).stderr(complained)
         return spawn_unmasked(command).map_err((error) => f"cannot run {self.binary}: {error}")
 

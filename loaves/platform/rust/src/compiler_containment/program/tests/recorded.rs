@@ -379,6 +379,7 @@ fn recorded_native_launch() -> io::Result<()> {
             &mut command,
             program.to_string_lossy().into_owned(),
             ProgramContainment {
+                receipts: None,
                 read: Vec::new(),
                 write,
                 execute: Vec::new(),
@@ -550,6 +551,7 @@ pub(super) fn deleted_directory_probe(root: std::path::PathBuf) -> io::Result<()
             &mut command,
             "/usr/bin/true".to_owned(),
             ProgramContainment {
+                receipts: None,
                 read: Vec::new(),
                 write: Vec::new(),
                 execute: Vec::new(),

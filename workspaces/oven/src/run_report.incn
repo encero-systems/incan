@@ -1,0 +1,66 @@
+"""
+`run` and `test` with `--report json [--report-output PATH]`: the run's authority report (RFC 104). It lists the
+capabilities the run's launches requested, were granted and were refused, one typed receipt for each checked operation
+its programs attempted, what was withheld from those receipts, and its diagnostics.
+
+The command runs as its own Oven invocation, as `build --report` does, with its standard output on standard error so
+the report is the one document on stdout. That Oven gives each program it launches a receipt pipe of its own and
+records the grant it issued; when it ends, it sends what it kept on an evidence pipe, and the report is built once,
+after the command has ended. Without `--report` no pipe is made and no program records a receipt.
+"""
+
+from rust::std::env import current_exe
+from rust::std::io import stderr
+from rust::std::process import Stdio
+from std.fs import Path
+from pub::incan_platform.children import run_reported
+from pub::incan_platform.program_name import named_program
+from build_report import ReportRequest
+from exit_status import waited_status
+from files import write
+from home_paths import TOOLCHAIN
+from target_selection import host_program
+
+
+pub def reported_run(surface: str, command: str, request: ReportRequest, values: list[str]) -> Result[i32, str]:
+    """
+    Run `command` with the report options removed as its own invocation, then report it. The command's exit status is
+    the result whatever the report says. `values` names the command's options that take a value, so the entry PATH is
+    found as the command reads it.
+
+    1. Start the command as its own Oven invocation, with its standard output on standard error.
+    2. Run it with an evidence pipe, keeping what it sends up to the report's bound.
+    3. Build the report from that evidence and write it to stdout or `--report-output`.
+    """
+    # 1. On Windows the surface is the program file of that name beside this one, `oven.exe` beside `incan.exe`.
+    executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
+    mut child = named_program(str(executable.to_string_lossy()), host_program(surface))
+    child.arg(command)
+    for argument in request.remaining:
+        child.arg(argument)
+    child.stdout(Stdio.from(stderr()))
+    # 2. The evidence is read while the command runs, so the command never waits on it.
+    reported = run_reported(child).map_err((error) => f"cannot run {command}: {error}")?
+    code = waited_status(reported.status(), command, f"the {command}")
+    # 3. The report is built once, after every program of the run has ended.
+    text = reported.report_text(command, entry_operand(request.remaining, values), TOOLCHAIN, code)?
+    match request.output:
+        Some(destination) => write(Path(destination), text + "\n")?
+        None => println(text)
+    return Ok(code)
+
+
+def entry_operand(arguments: list[str], values: list[str]) -> str:
+    """The command's PATH as it reads it: its first operand before `--` that is not an option's value; `.` without."""
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            break
+        if argument in values:
+            index += 2
+            continue
+        if not argument.startswith("-"):
+            return argument
+        index += 1
+    return "."

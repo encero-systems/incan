@@ -98,10 +98,12 @@ from doctor import doctor, parse_tools
 from feature_inspection import inspect_features, parse_features
 from checked_metadata import checked_metadata, inspect_caller, parse_metadata, parse_registry
 from build_report import parse_report, reported_build
+from run_report import reported_run
 from project_source_identity import ProjectSourceIdentity, project_source_identity
 from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
 from pub::incan_platform.trace import WorkObserver
 from pub::incan_platform.store.files import observe_work
+from pub::incan_platform.children import adopt_receipt_run, finish_receipt_run
 from trace_adapter import finish as finish_trace, notice_former_compiler_variables
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -136,13 +138,18 @@ const PROOFS_FLAG_OPERAND: int = 2
 
 def main() -> None:
     """Dispatch the CLI and drain observations on normal return; explicit exits drain at their own boundary."""
+    adopt_receipt_run()
     observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
     command_line()
     finish_command()
 
 
 def finish_command() -> None:
-    """Retire the CLI's owned compiler and installation lease, including on an explicit exit."""
+    """
+    Send a reported command's evidence, then retire the CLI's owned compiler and installation lease, including on an
+    explicit exit.
+    """
+    finish_receipt_run()
     retire_native_macro_worker()
     close_request_jobs()
     close_installation_scope()
@@ -234,6 +241,12 @@ def dispatch(command: str, rest: list[str]) -> None:
     if command == "workspace":
         workspace_command(rest)
         return
+    if command in ["run", "test"]:
+        match parse_report(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(report) =>
+                if report.format is not None:
+                    finish(command, reported_run(invoked(), command, report, operand_values()))
     if command in ["run", "check", "test", "build", "fmt"]:
         match parse_selection(rest):
             Err(reason) => syntax_error(command, reason)
