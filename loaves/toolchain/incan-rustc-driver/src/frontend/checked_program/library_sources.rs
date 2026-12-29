@@ -4,7 +4,7 @@ use super::{
     CheckFailure, CompilationSession, ParsedModule, Path, PublicationFacts, RefusalReceipt, UnitKind,
     collect_modules_detailed_with_session,
 };
-use incan_driver::modules::collect_library_modules_detailed_with_vocabulary_source;
+use incan_driver::modules::{collect_library_modules_detailed_with_vocabulary_source, collect_source_metadata_modules};
 
 /// Collect the checked library and include its declared vocabulary entry when reporting source metadata.
 pub(super) fn collect_attempt(
@@ -25,9 +25,12 @@ pub(super) fn collect_attempt(
     } else {
         None
     };
-    let modules =
-        collect_library_modules_detailed_with_vocabulary_source(path.to_path_buf(), session, selected.as_deref())
-            .map_err(|failure| receipt.diagnostic(failure))?;
+    let modules = if checked_metadata {
+        collect_source_metadata_modules(path.to_path_buf(), session, selected.as_deref())
+    } else {
+        collect_library_modules_detailed_with_vocabulary_source(path.to_path_buf(), session, None)
+    }
+    .map_err(|failure| receipt.diagnostic(failure))?;
     let mut publication = PublicationFacts::new(&unit.package).for_inspection(inspection);
     if checked_metadata {
         publication = publication.for_checked_metadata();

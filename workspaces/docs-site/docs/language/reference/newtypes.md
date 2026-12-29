@@ -20,7 +20,7 @@ type Tag[T] = newtype str        # refused: T does not appear in the underlying 
 
 - `Name(value)` constructs a newtype from one positional value of its underlying type. Any other argument list, a named argument included, is refused (`INCAN-T0001`), and so is a value of another type.
 - `value.0` is the underlying value.
-- A text-backed newtype, including a chain of newtypes ending in `str` or `FrozenStr`, satisfies a shared Rust `&Path` or `&OsStr` parameter as a view of its text, without a copy. For an owned `PathBuf` or `OsString` parameter, it constructs the one owned value the callee receives from that text; it does not clone an intermediate string. The same rules apply to text itself.
+- A text-backed newtype, including a chain of newtypes ending in `str` or `FrozenStr`, satisfies a shared Rust `&Path` or `&OsStr` parameter as a view of its text, without a copy. For an owned `PathBuf` or `OsString` parameter, it constructs the one owned value the callee receives from that text; it does not clone an intermediate string. The same rules apply to text itself. A generic path or OS-string input whose bounds admit a shared reference, such as `AsRef<Path>` or `AsRef<OsStr>`, receives that view of text, a text-backed newtype or a native path value. The argument is neither transferred nor implicitly copied.
 
 ```incan
 type UserId = newtype int

@@ -474,6 +474,20 @@ impl TypeChecker {
             }
             matched => matched,
         };
+        if !matches!(target_ty, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
+            let mut root = arg_expr;
+            while let Expr::Field(base, _) = &root.node {
+                root = base;
+            }
+            if root.span != arg_expr.span
+                && self
+                    .type_info
+                    .resolved_identity(root.span)
+                    .is_some_and(|identity| identity.kind == incan_semantics_core::SemanticSourceTargetKind::Parameter)
+            {
+                self.note_native_borrow_body();
+            }
+        }
         match boundary {
             RustArgBoundaryMatch::Exact => {
                 if Self::rust_display_type_var_name(normalized.as_str()).is_some() {

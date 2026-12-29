@@ -198,23 +198,57 @@ def type_bound(bound: JsonValue) -> Result[str, str]:
 
 
 def parameters(callable: JsonValue) -> Result[str, str]:
-    """Callable parameters as a signature spells them: rest markers, `mut`, type, and `= ...` for a default."""
+    """Declaration parameters retain their passing roles, aliases, mutability, and default permission."""
+    return parameter_list(items(callable.get("params"))?, false)
+
+
+def parameter_list(references: list[JsonValue], nested: bool) -> Result[str, str]:
+    """Render declaration fields or nested SignatureParam slots with one separator per passing-role boundary."""
     mut spelled: list[str] = []
-    for parameter in items(callable.get("params"))?:
-        mut prefix = ""
+    mut accepts_named_only = false
+    for index in range(len(references)):
+        parameter = match nested:
+            true => match references[index].get("SignatureParam"):
+                None =>
+                    spelled.append(type_name(references[index])?)
+                    continue
+                Some(slot) => slot
+            false => references[index]
         kind = text_or(parameter.get("kind"), "normal")
+        mut prefix = ""
         if kind == "rest_positional":
             prefix = "*"
+            accepts_named_only = true
         elif kind == "rest_keyword":
             prefix = "**"
+        elif kind == "keyword_only" and not accepts_named_only:
+            spelled.append("*")
+            accepts_named_only = true
         if flag(parameter.get("is_mut")):
             prefix += "mut "
         mut default = ""
         if flag(parameter.get("has_default")):
             default = " = ..."
-        name = text_or(parameter.get("name"), "")
-        spelled.append(f"{prefix}{name}: {parameter_type(parameter)?}{default}")
+        mut name = text_or(parameter.get("name"), "")
+        if name != "":
+            name += ": "
+        ty = match nested:
+            true => type_name(field(parameter, "inner"))?
+            false => parameter_type(parameter)?
+        spelled.append(f"{prefix}{name}{ty}{default}")
+        if kind == "positional_only" and next_parameter_kind(references, index, nested) != "positional_only":
+            spelled.append("/")
     return Ok(", ".join(spelled))
+
+
+def next_parameter_kind(references: list[JsonValue], index: int, nested: bool) -> str:
+    """Look ahead one slot to close a contiguous positional-only group without scanning it again."""
+    if index + 1 == len(references):
+        return ""
+    parameter = match nested:
+        true => field(references[index + 1], "SignatureParam")
+        false => references[index + 1]
+    return text_or(parameter.get("kind"), "normal")
 
 
 def parameter_type(parameter: JsonValue) -> Result[str, str]:
@@ -266,18 +300,21 @@ def type_name(reference: JsonValue, signature_component: bool = false) -> Result
             return Ok(f"Callable[{type_names(arguments, True)?}] (read-only)")
         if name == "<mutable-callable>":
             return Ok(f"Callable[{type_names(arguments, True)?}] (requires mutable access)")
-        return Ok(f"{name}[{type_names(arguments)?}]")
+        return Ok(f"{name}[{type_names(arguments, name == "Callable")?}]")
     if variant == "Function":
-        signature = f"({type_names(body.get("params"))?}) -> {type_name(field(body, "return_type"))?}"
+        slots = parameter_list(items(body.get("params"))?, true)?
+        signature = f"({slots}) -> {type_name(field(body, "return_type"))?}"
         if signature_component:
             return Ok(signature)
         return Ok(f"Callable[{signature}]")
+    if variant == "SignatureParam":
+        return parameter_list([reference], true)
     if variant == "TypeToken":
         return Ok(f"Type[{type_name(field(body, "inner"))?}]")
     if variant == "Tuple":
         return Ok(f"({type_names(body.get("elements"))?})")
     if variant == "Ref":
-        return Ok(f"&{type_name(field(body, "inner"))?}")
+        return Ok(f"Borrowed[{type_name(field(body, "inner"))?}]")
     if variant == "MutParam":
         return Ok(f"mut {type_name(field(body, "inner"))?}")
     if variant == "RustPath":

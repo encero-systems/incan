@@ -100,6 +100,24 @@ fn conditional_transfers_keep_path_correct_outer_drops() -> Result<(), Box<dyn s
         );
         assert!(body.first_representation_gap().is_none());
     }
+    // A prior ordinary read keeps the parameter available on another returning branch, even beside an owned slot.
+    let _ = super::admitted(
+        r#"model Item:
+    text: str
+
+def consume(item: Item, token: Owned[str]) -> int:
+    return len(item.text)
+
+def forward(item: Item, token: Owned[str], choose: bool) -> int:
+    if choose:
+        return consume(item, token)
+    return consume(item, token)
+
+def main() -> None:
+    _ = forward(Item(text="leaf"), "owner", true)
+"#,
+    )?;
+
     Ok(())
 }
 

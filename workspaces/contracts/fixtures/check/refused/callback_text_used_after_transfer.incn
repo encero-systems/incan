@@ -1,9 +1,10 @@
-# behavior: a checked callback consumes whole local text at its immutable value slot, and a native thread takes bound and inline captures even when their bodies only read them (#3531)
+# behavior: a checked callback consumes whole local text at its immutable value slot, and a native thread takes bound and inline captures even when their bodies only read them (#3531); native by-value inputs retain real moves and refuse taking a duckborrowed field
 # expect-diagnostic: INCAN-T0126
 
-"""Refuse access to text after a checked callback or native thread takes ownership."""
+"""Refuse native and callback transfers from borrowed fields or before later uses."""
 
 from rust::std::thread import spawn
+from rust::std::mem import drop as drop_value
 
 def call_with(base: Borrowed[str], select: Callable[(str) -> Result[int, str]], proof: Owned[int] = 0) -> Result[int, str]:
     """Keep the moved local unavailable after its callback invocation."""
@@ -50,3 +51,21 @@ def inline_reader_thread() -> None:
     text = "owned"
     worker = spawn(() => len(text))
     println(text)
+
+
+model TextField:
+    """A text field stored in the caller's value."""
+
+    value: str
+
+
+def native_owned_local() -> None:
+    """A native by-value slot consumes the owned local and forbids its later use."""
+    let text: Owned[str] = "owned"
+    drop_value(text)
+    println(text)
+
+
+def native_parameter_field(value: TextField) -> None:
+    """A native owned input cannot take a field from a duckborrowed parameter."""
+    drop_value(value.value)

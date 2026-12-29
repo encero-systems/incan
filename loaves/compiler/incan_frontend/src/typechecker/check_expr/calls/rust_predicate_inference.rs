@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use incan_lang::interop::{
     RustFunctionSig, RustImplementedTrait, RustItemKind, RustTraitBound, rust_auto_trait, rust_callable_trait,
+    rust_text_path_target,
 };
 use incan_lang::lang::types::numerics::NumericTypeId;
 
@@ -342,9 +343,10 @@ impl TypeChecker {
         selected
     }
 
-    /// Prefer a native borrowed carrier only when the retained bound admits that borrow and rejects the owner.
-    /// Text and bytes keep their native views; a nominal value supplied to `&T` can bind T to a shared reference,
-    /// retaining the resulting nested loan in the checked signature. Callback outputs never acquire input loans.
+    /// Prefer a shared carrier for value path inputs, or when only a borrow satisfies a retained bound. Text-backed
+    /// newtypes use their native path view, and an already borrowed input keeps its reference depth. Other text, byte
+    /// and nominal inputs retain their existing bound-driven carrier selection. Callback outputs never acquire input
+    /// loans.
     pub(super) fn prefer_borrowed_bindings(
         &self,
         signature: &RustFunctionSig,
@@ -377,12 +379,28 @@ impl TypeChecker {
             let Some(input) = input else {
                 continue;
             };
-            let Some((owned, borrowed)) = bindings
-                .get(name)
-                .and_then(|binding| Self::borrowed_native_carrier(binding, matches!(input, ResolvedType::Ref(_))))
-            else {
-                continue;
+            let path_target = predicate
+                .type_arguments
+                .iter()
+                .find_map(|argument| rust_text_path_target(&format!("&{argument}")));
+            let Some(binding) = bindings.get(name) else { continue };
+            // A written `&P` already lends its carrier. Rebinding P to a reference would add a second reference
+            // layer; only a value input needs this path-view preference.
+            let path_value = path_target.is_some() && matches!(input, ResolvedType::TypeVar(_));
+            let text_source = path_value && self.text_path_source(binding);
+            let text_path_view = text_source
+                || (path_value && rust_text_path_target(&render_resolved_type_as_rust_arg(binding)).is_some());
+            let carriers = if text_source && !matches!(binding, ResolvedType::Str) {
+                path_target.map(|target| {
+                    (
+                        binding.clone(),
+                        ResolvedType::Ref(Box::new(ResolvedType::RustPath(target.path.into()))),
+                    )
+                })
+            } else {
+                Self::borrowed_native_carrier(binding, matches!(input, ResolvedType::Ref(_)) || text_path_view)
             };
+            let Some((owned, borrowed)) = carriers else { continue };
             if let Some(marker) = rust_auto_trait(&predicate.path) {
                 if self.native_thread_safety(&owned, marker) == Some(false)
                     && self.native_thread_safety(&borrowed, marker) == Some(true)
@@ -399,7 +417,7 @@ impl TypeChecker {
             };
             let accepts =
                 |owner: &ResolvedType| self.rust_predicate_accepts_carrier(predicate, &info.implementations, owner);
-            if !accepts(&owned) && accepts(&borrowed) {
+            if (text_path_view || !accepts(&owned)) && accepts(&borrowed) {
                 bindings.insert(name.to_owned(), borrowed);
             }
         }

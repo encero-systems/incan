@@ -202,6 +202,8 @@ struct Builder<'a> {
     view_in_tuple: bool,
     /// Checked physical carrier type when the declared result returns a native projection of its source.
     returned_payload_type: Option<ResolvedType>,
+    /// Refused native input transfers, diagnosed before any use after the call.
+    input_errors: Vec<crate::diagnostics::CompileError>,
     /// Returns that do not borrow the declared view source. These are program errors, reported by the caller.
     view_errors: Vec<crate::diagnostics::CompileError>,
     /// Alias arguments whose overlap must be decided after callable ABI settlement.
@@ -211,6 +213,7 @@ struct Builder<'a> {
 /// Source diagnostics and selected call overlaps produced while building an ownership graph.
 #[derive(Default)]
 pub(super) struct GraphReports {
+    pub(super) input_errors: Vec<crate::diagnostics::CompileError>,
     pub(super) view_errors: Vec<crate::diagnostics::CompileError>,
     pub(super) call_alias_overlaps: Vec<(Span, Vec<super::CallInputOverlap>)>,
 }
@@ -365,6 +368,7 @@ fn build_graph(
         });
     }
     let result = builder.block(body, vec![0]);
+    reports.input_errors = builder.input_errors;
     reports.view_errors = builder.view_errors;
     reports.call_alias_overlaps = builder.call_alias_overlaps;
     result?;
@@ -489,6 +493,7 @@ impl<'a> Builder<'a> {
             view_component: Vec::new(),
             view_in_tuple: false,
             returned_payload_type: None,
+            input_errors: Vec::new(),
             view_errors: Vec::new(),
             call_alias_overlaps: Vec::new(),
         }

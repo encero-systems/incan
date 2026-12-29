@@ -444,7 +444,7 @@ A closure that would outlive a place it borrows, by being returned from the body
 
 ## Native calls
 
-A native method or function's Rust signature gives each input its access: a `&self` receiver or `&T` input is `Borrowed[T]` access from existing storage, a `&mut self` receiver or `&mut T` input is exclusive access, and a value input or receiver is owned, so a non-Copy argument passed by value moves. An exclusive receiver's edits reach the caller, and calling a `&mut self` method while a shared borrow of the same value is still used is refused with `INCAN-T0126`. An associated function written on its type, as in `HashMap.new()`, takes no receiver.
+A native method or function's Rust signature gives each input its access: a `&self` receiver or `&T` input is `Borrowed[T]` access from existing storage, a `&mut self` receiver or `&mut T` input is exclusive access, and a value input or receiver is owned, so a non-Copy argument passed by value moves. An exclusive receiver's edits reach the caller, and calling a `&mut self` method while a shared borrow of the same value is still used is refused with `INCAN-T0126`. An associated function written on its type, as in `HashMap.new()`, takes no receiver. A generic path or OS-string input receives a shared view when its bounds admit that reference. A native owned input cannot take a non-Copy field from a duckborrowed parameter; the call is refused with `INCAN-T0126`. Passing an explicit `.clone()` of that field supplies an independent owned value.
 
 ```incan
 from rust::std::collections import HashMap

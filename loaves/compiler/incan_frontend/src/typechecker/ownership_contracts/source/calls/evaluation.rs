@@ -560,9 +560,9 @@ impl Builder<'_> {
         Ok(incoming)
     }
 
-    /// Constructed native path storage owns its copied text independently. Its source is read during this argument's
-    /// evaluation and is no longer borrowed by the time the following argument or callee uses the converted owner.
-    fn materialize_text_path_argument(
+    /// Read source text for an independently constructed native path owner. Refused owned inputs use the same read
+    /// for diagnostic recovery, so an invalid transfer cannot produce cascading use-after-move diagnostics.
+    fn materialize_independent_native_argument(
         &mut self,
         expression: &Spanned<Expr>,
         incoming: Vec<usize>,
@@ -600,7 +600,13 @@ impl Builder<'_> {
             ..
         } = *site;
         if self.checker.type_info.text_path_argument_owns(expression.span) {
-            return self.materialize_text_path_argument(expression, incoming);
+            return self.materialize_independent_native_argument(expression, incoming);
+        }
+        if call.kind == InputCallKind::Native
+            && checked_access == IncanInputAccess::Owned
+            && self.refuse_native_parameter_field_transfer(expression, source)
+        {
+            return self.materialize_independent_native_argument(expression, incoming);
         }
         let projecting = self.projecting_ordinary_inputs();
         let (access, mutable_copy) = if projecting {
@@ -698,6 +704,42 @@ impl Builder<'_> {
             reserved,
             view_place,
         })
+    }
+
+    /// A plain parameter lends its stored fields. A native owned slot cannot take a non-Copy field out of that
+    /// caller-owned storage. Diagnose the denied transfer at its argument; recovery reads it without recording a move.
+    /// Explicit modes and owned closure environments already carry their own checked permissions.
+    fn refuse_native_parameter_field_transfer(
+        &mut self,
+        expression: &Spanned<Expr>,
+        source: Option<&super::super::Place>,
+    ) -> bool {
+        let Some(place) = source else { return false };
+        let Root::Binding(identity) = &place.root else {
+            return false;
+        };
+        if identity.kind != incan_semantics_core::SemanticSourceTargetKind::Parameter
+            || place.projection.is_empty()
+            || self.declared_constrained_inputs.contains(&place.root)
+            || self.graph.captured_input(&place.root)
+            || self
+                .checker
+                .type_info
+                .expr_type(expression.span)
+                .is_none_or(|ty| self.copy_value(ty))
+        {
+            return false;
+        }
+        self.input_errors.push(
+            crate::diagnostics::CompileError::type_error(
+                "Cannot transfer a field of a duckborrowed parameter to an owned native input".into(),
+                expression.span,
+            )
+            .with_stable_code("INCAN-T0126")
+            .with_hint("Pass an explicit `.clone()` of the field to supply an independent owned value")
+            .with_related_span(identity.declaration_span, "this parameter lends its stored fields"),
+        );
+        true
     }
 
     /// A fresh reader in the generic result's selected input slot already owns its cursor. Evaluate its retained
