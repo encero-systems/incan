@@ -13,13 +13,14 @@ use rustc_middle::ty::{self, TyCtxt, TypeckResults};
 use crate::rust_graph_records::{id, identity, module_id, owner_id, path, span};
 
 /// Visit HIR item owners and each checked body once. Synthetic opaque lifetimes are definitions but have no HIR
-/// node, so only `definitions()` from the crate's HIR items may enter the signature visitor.
-pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
+/// node, so only `definitions()` from the crate's HIR items may enter the signature visitor. Each owned occurrence
+/// is handed to its consumer immediately; the visitor keeps no body-record collection.
+pub fn references(tcx: TyCtxt<'_>, emit: &mut dyn FnMut(CodegraphRecord)) {
     for owner in tcx.hir_crate_items(()).definitions() {
         if crate::adapter::mixed_incan_definition(tcx, owner) {
             continue;
         }
-        let mut visitor = Signature { tcx, owner, records };
+        let mut visitor = Signature { tcx, owner, emit };
         match tcx.hir_node_by_def_id(owner) {
             hir::Node::Item(item) => visitor.visit_item(item),
             hir::Node::TraitItem(item) => visitor.visit_trait_item(item),
@@ -36,7 +37,7 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
             tcx,
             owner,
             typeck: tcx.typeck(owner),
-            records,
+            emit,
         };
         visitor.visit_body(body);
     }
@@ -46,14 +47,14 @@ pub fn references(tcx: TyCtxt<'_>, records: &mut Vec<CodegraphRecord>) {
 struct Signature<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     owner: LocalDefId,
-    records: &'a mut Vec<CodegraphRecord>,
+    emit: &'a mut dyn FnMut(CodegraphRecord),
 }
 
 impl<'tcx> Visitor<'tcx> for Signature<'_, 'tcx> {
     /// Record type and trait paths in signatures; nested bodies are visited separately with their type tables.
     fn visit_path(&mut self, node: &hir::Path<'tcx>, hir_id: hir::HirId) {
         if let Some(target) = node.res.opt_def_id() {
-            self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
+            (self.emit)(CodegraphRecord::Reference(CodegraphReferenceRecord {
                 id: format!(
                     "signature-reference:{}:{}",
                     id(self.tcx, self.owner.to_def_id()),
@@ -82,7 +83,7 @@ struct Body<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     owner: LocalDefId,
     typeck: &'tcx TypeckResults<'tcx>,
-    records: &'a mut Vec<CodegraphRecord>,
+    emit: &'a mut dyn FnMut(CodegraphRecord),
 }
 
 impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
@@ -138,7 +139,7 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
     fn visit_ty(&mut self, node: &'tcx hir::Ty<'tcx, hir::AmbigArg>) {
         if let hir::TyKind::Path(qpath) = &node.kind {
             if let Some(target) = self.typeck.qpath_res(qpath, node.hir_id).opt_def_id() {
-                self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
+                (self.emit)(CodegraphRecord::Reference(CodegraphReferenceRecord {
                     id: format!(
                         "reference:{}:{}",
                         id(self.tcx, self.owner.to_def_id()),
@@ -166,7 +167,7 @@ impl<'tcx> Visitor<'tcx> for Body<'_, 'tcx> {
 impl Body<'_, '_> {
     /// Preserve a resolved reference even if its definition is external to this unit's graph.
     fn reference(&mut self, expression: &hir::Expr<'_>, target: DefId, kind: &str) {
-        self.records.push(CodegraphRecord::Reference(CodegraphReferenceRecord {
+        (self.emit)(CodegraphRecord::Reference(CodegraphReferenceRecord {
             id: format!(
                 "reference:{}:{}",
                 id(self.tcx, self.owner.to_def_id()),
@@ -189,7 +190,7 @@ impl Body<'_, '_> {
 
     /// Retain unknown function-pointer targets as `indirect`; a trait target names the requirement, not implementors.
     fn call(&mut self, expression: &hir::Expr<'_>, target: Option<DefId>, kind: &str, argument_count: usize) {
-        self.records.push(CodegraphRecord::Call(CodegraphCallRecord {
+        (self.emit)(CodegraphRecord::Call(CodegraphCallRecord {
             id: format!(
                 "call:{}:{}",
                 id(self.tcx, self.owner.to_def_id()),

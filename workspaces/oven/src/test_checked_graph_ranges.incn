@@ -7,7 +7,7 @@ from pub::incan_platform.store import (
     begin, commit, finish_frame_reads, get, keys_with_prefix, measure_frame_reads, put, read_counts, stage_delete,
 )
 from files import write
-from graph_cache import GraphUnit
+from graph_cache import GraphUnit, content_facts
 from graph_exports import portable_artifact
 from graph_incan import inspect_incan
 from graph_store import (
@@ -22,7 +22,7 @@ from unit_freshness import fingerprint
 
 pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv) -> Result[None, str]:
     """
-    1. Publish a checked graph with many declarations and compare its full and filtered projections.
+    1. Publish without changing source inputs, reuse the graph and compare full and filtered projections.
     2. Add a declaration and require every retained declaration to keep its data key.
     """
     scratch = scratch_directory()?
@@ -36,7 +36,10 @@ pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv)
         text += f"\ndef helper_{index}() -> int:\n    return {index}\n"
     write(source, text)?
     # 1. The source and portable carrier come from the normal checked graph producer.
+    inputs = content_facts(root)?
     entry = inspect_incan(source, "release", toolchain)?
+    assert content_facts(root)? == inputs, "inspection changed the source-backed inputs"
+    assert inspect_incan(source, "release", toolchain)? == entry, "unchanged inspection lost its checked export"
     assert entry.name() == ROWS_ENTRY
     graph = GraphUnit(path=portable_artifact(entry)?, root=root)
     whole = graph.read_graph(toolchain, "")?

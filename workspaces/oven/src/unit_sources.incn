@@ -132,24 +132,29 @@ pub def graph_location(project_root: str, profile: str, kind: str, entry: str) -
     Where the graphs of one entry's unit are recorded: one record per project, profile, kind and resolved entry, which
     a request capture derives without the unit's description.
     """
+    return graph_location_below(Path(project_root).joinpath("target/incan"), profile, kind, entry)
+
+
+def graph_location_below(directory: Path, profile: str, kind: str, entry: str) -> Path:
+    """Keep the existing per-entry graph key under the selected owner of mutable build state."""
     mut resolved = entry.clone()
     match Path(entry).resolve():
         Ok(found) => resolved = found.0
         # An entry that does not resolve, such as one not written yet, is located by its spelling.
         Err(_) => pass
     name = hexlify(sha256.digest(f"{profile}\n{kind}\n{resolved}".encode("utf-8")))[:24]
-    return Path(project_root).joinpath("target/incan/units/source-graphs").joinpath(f"{name}.crumb")
+    return directory.joinpath("units/source-graphs").joinpath(f"{name}.crumb")
 
 
 def unit_graph_location(unit: UnitDescription) -> Path:
-    """Project source-only and library-linked program graphs authorize different request reach."""
+    """Keep distinct source-only and library-linked reach under the unit's selected build-state owner."""
     mut kind = unit.kind.clone()
     if kind == "program" and unit.package != "":
         if unit.project_library is None:
             kind = SOURCE_PROGRAM
         else:
             kind = "linked-program"
-    return graph_location(unit.project_root, unit.profile, kind, unit.source)
+    return graph_location_below(unit.build_directory(), unit.profile, kind, unit.source)
 
 
 pub def recorded_reach(source: Path, profile: str) -> Option[SourceGraph]:
