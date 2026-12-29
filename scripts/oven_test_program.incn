@@ -8,7 +8,8 @@ the step; with it every planned invocation runs, so one run names every failure.
 invocation so a source can be excluded on its own:
 
 1. `OVEN test` for every `workspaces/oven/src/test_*.incn`, from `workspaces/oven`.
-2. `OVEN test --profile release` for every `loaves/*/*/tests/test_*.incn`, from its Loaf.
+2. `OVEN test --profile release` for every `loaves/*/*/tests/test_*.incn`, from its Loaf, and for every test of a
+   Loaf's consumer project, a `tests/*` directory with its own `loaf.toml`, from that project.
 
 Each invocation writes its own log under `EVIDENCE/oven-tests/`. `oven-tests.log` joins them in the order above, so
 it does not depend on scheduling. The passing ids must equal those `oven_test_ids.incn` expects on this host: the ids
@@ -712,13 +713,19 @@ pub def listed_tests(directory: Path) -> Result[list[Path], str]:
 
 
 pub def loaf_tests(loaves: Path) -> Result[list[Path], str]:
-    """Every `*/*/tests/test_*.incn` file under `loaves`, in byte order of the whole path."""
+    """Every `*/*/tests/test_*.incn` and consumer project `*/*/tests/*/tests/test_*.incn` file, in byte order."""
     mut found: list[Path] = []
     for group in visible_directories(loaves)?:
         for loaf in visible_directories(group)?:
-            for source in listed_tests(loaf.joinpath("tests"))?:
-                if source.is_file():
-                    found.append(source)
+            tests = loaf.joinpath("tests")
+            if not tests.is_dir():
+                continue
+            for entry in io_result(tests.iterdir())?:
+                name = entry.name()
+                if entry.is_dir() and not name.startswith(".") and entry.joinpath("loaf.toml").is_file():
+                    found.extend([source for source in listed_tests(entry.joinpath("tests"))? if source.is_file()])
+                elif name.startswith("test_") and name.endswith(".incn") and entry.is_file():
+                    found.append(entry)
     return Ok(sorted_paths(found))
 
 

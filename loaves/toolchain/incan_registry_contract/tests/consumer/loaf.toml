@@ -1,0 +1,8 @@
+# The Loaf's tests consume it as a dependency. The Loaf is scoped and has a registry id, so the shared library its own
+# test modules would link has no canonical record package identity.
+[project]
+name = "registry_contract_consumer"
+version = "0.1.0"
+
+[dependencies]
+incan_registry_contract = { path = "../.." }

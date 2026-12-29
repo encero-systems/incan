@@ -418,6 +418,33 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     return Ok(None)
 
 
+def test_a_loaf_s_consumer_project_runs_its_tests_from_that_project() -> Result[None, str]:
+    """
+    A `tests/*` directory with its own `loaf.toml` is a consumer project of its Loaf: each of its `tests/test_*.incn`
+    runs from that project, in byte order of the whole path with the Loaf's own tests. Without a manifest a `tests/*`
+    directory is no project, and its tests are not planned.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    fixture(root)?
+    loaf_b = root.joinpath("loaves/group_a/loaf_b")
+    consumer = loaf_b.joinpath("tests/consumer")
+    manifest = "[project]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+    write(root, "loaves/group_a/loaf_b/tests/consumer/loaf.toml", manifest)?
+    write(root, "loaves/group_a/loaf_b/tests/consumer/tests/test_uses.incn", "")?
+    write(root, "loaves/group_a/loaf_b/tests/plain/tests/test_ignored.incn", "")?
+    evidence = root.joinpath("evidence")
+    planned = invocations(root, evidence, evidence.joinpath("oven-tests"), 2)?
+    selected = [item for item in planned if item.loaf.startswith(loaf_b.0)]
+    assert [item.arguments for item in selected] == [
+        ["test", consumer.joinpath("tests/test_uses.incn").0, "--profile", "release"],
+        ["test", loaf_b.joinpath("tests/test_one.incn").0, "--profile", "release"],
+    ]
+    assert [item.directory for item in selected] == [consumer.0, loaf_b.0]
+    remove_worker_projects(planned)?
+    return Ok(None)
+
+
 def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> Result[None, str]:
     """Every invocation's tests make their scratch in the step's own directory, which goes with what they sealed."""
     temporary = io_result(TemporaryDirectory.try_new())?
