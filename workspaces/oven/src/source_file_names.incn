@@ -70,17 +70,25 @@ pub class SourceFileNames:
         while index < len(pending):
             directory = pending[index].clone()
             index += 1
-            if index > 1 and (skipped_directory(Path(directory).name())
+            if index > 1 and (self.skipped(directory)
                 or self.has_file(Path(directory).joinpath("loaf.toml").0)):
                 continue
             for child in self.children(directory)?:
                 path = Path(directory).joinpath(child.name).0
                 if child.directory:
-                    if recursive and not skipped_directory(child.name):
+                    if recursive:
                         pending.append(path)
                 elif matches_source_membership(child.name, extension):
                     found.append(path)
         return Ok(sorted(found))
+
+    def skipped(self, path: str) -> bool:
+        """Apply the shared directory rule using this view's manifest inventory, never an ambient virtual path."""
+        if Path(path).name() != "target":
+            return skipped_directory(path, Some(false))
+        parent = Path(path).parent()
+        manifest = self.has_file(parent.joinpath("loaf.toml").0) or self.has_file(parent.joinpath("Cargo.toml").0)
+        return skipped_directory(path, Some(manifest))
 
     pub def expanded(self, name: str, root: Path, pattern: str) -> Result[list[str], str]:
         """Expand a Clove's one-directory source pattern from names, with the ordinary portable-path refusal."""

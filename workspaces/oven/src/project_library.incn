@@ -385,16 +385,19 @@ def partition_sources(root: Path, files: list[str]) -> tuple[list[str], list[str
             continue
         if is_test_module(name):
             tests.append(file)
-        elif provides_source(place_below(file, root.0).unwrap_or("")):
+        elif provides_source(place_below(file, root.0).unwrap_or(""), root):
             provided.append(file)
     return (sorted(tests), sorted(provided))
 
 
-pub def provides_source(relative: str) -> bool:
-    """Whether a source-root relative module is eligible for ownership by the project's shared library."""
+pub def provides_source(relative: str, root: Path) -> bool:
+    """Check shared-library ownership below the physical source root, including manifest-adjacent output boundaries."""
     if not is_incan_source_name(relative) or is_test_module(Path(relative).name()):
         return false
+    # The traversal owns one small path cursor; the caller retains its root.
+    mut path = root.clone()
     for part in relative.split("/"):
-        if skipped_directory(part):
+        path = path.joinpath(part)
+        if skipped_directory(path.0):
             return false
     return true

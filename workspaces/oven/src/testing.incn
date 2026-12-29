@@ -33,7 +33,7 @@ from runner_scratch import private_directory, runner_scratch_directory
 from rust::incan_authority::authority import TEST_CASES_CHANNEL
 from intake import read_project, source_root_of
 from json_fields import array, text_field
-from observation import trace_launch
+from observation import skipped_directory, trace_launch
 from project_library import with_project_library
 from runner_options import ReportFormat, RunnerOptions
 from group_transcript import GroupCase, GroupTranscript
@@ -69,7 +69,7 @@ pub def test_sources(project: Path) -> Result[list[Path], str]:
 pub def directory_test_sources(directory: Path) -> Result[list[Path], str]:
     """
     Every test module below `directory` in stable order: `test_*.incn` and `*_test.incn` files, as 0.5.1 collects them.
-    Hidden entries, `target` output and nested Loaves, which own their tests, are not entered.
+    Hidden and vendored entries, manifest-adjacent `target` output and nested Loaves are not entered.
     """
     if not directory.is_dir():
         return Ok([])
@@ -77,8 +77,7 @@ pub def directory_test_sources(directory: Path) -> Result[list[Path], str]:
     entries = directory.iterdir().map_err((error) => f"cannot {error.message()}")?
     refuse_misnamed_entries(entries, MANIFEST_NAME)?
     for entry in entries:
-        name = entry.name()
-        if name.startswith(".") or name == "target":
+        if skipped_directory(entry.0):
             continue
         if entry.is_dir():
             if not project_file(entry.joinpath(MANIFEST_NAME))?:

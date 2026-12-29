@@ -2,6 +2,10 @@
 
 A Rust facet is a Rust compilation unit declared by `loaf.toml`. Oven selects the pinned Rust compiler and the Loaf dependency graph. `Cargo.toml`, `Cargo.lock` and a neighboring `build.rs` supply no build instructions. Oven never invokes Cargo.
 
+## Source directories
+
+Incan and Rust source walks skip hidden directories, `node_modules` and nested Loaves, whose directories contain their own `loaf.toml`. A directory named `target` is skipped only when its parent contains `loaf.toml` or `Cargo.toml`. A `target` directory elsewhere, including `src/target`, belongs to the selected source tree.
+
 ## Library and binary declarations
 
 | Key | Type and default | Contract |

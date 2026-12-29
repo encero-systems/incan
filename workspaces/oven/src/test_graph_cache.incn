@@ -73,6 +73,15 @@ pub def test_source_tree_skips_the_bakery_and_other_socket_entries(mut env: Test
     assert socket.exists(), socket.0
     observed = tree_inputs(project)?
     assert len(observed) == 4 and observed[0] == source.0 and observed[2] == asset.0, str(observed)
+    write(project.joinpath("loaf.toml"), "[project]\nname = 'graph'\nversion = '1'\n")?
+    for directory in ["src/target", "src/upstream/target", "target"]:
+        make_directory(project.joinpath(directory))?
+        write(project.joinpath(directory).joinpath("module.rs"), "authored or generated")?
+    write(project.joinpath("src/upstream/Cargo.toml"), "")?
+    selected = tree_inputs(project)?
+    assert project.joinpath("src/target/module.rs").0 in selected
+    assert project.joinpath("target/module.rs").0 not in selected
+    assert project.joinpath("src/upstream/target/module.rs").0 not in selected
     return Ok(None)
 
 

@@ -103,6 +103,26 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
         f"adopted members: {adopted.members}"
     )
     assert adopted.lock is None, "an adopted Loaf carried a lock"
+    assert_escaping_source_is_not_packed(scratch.path())?
+    return Ok(None)
+
+
+def assert_escaping_source_is_not_packed(scratch: Path) -> Result[None, str]:
+    """Publication and copy admission refuse the same escaping root before opening it or creating an archive."""
+    root = scratch.joinpath("escaping")
+    write_project(root)?
+    manifest = root.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "[rust]\n[rust.source]\nroot = '../unread-outside'\n")?
+    output = scratch.joinpath("escaping.loaf")
+    match create_source_loaf(root, scratch.joinpath("absent.lock"), output, true):
+        Ok(_) => return Err("a source Loaf packed an outside source directory")
+        Err(reason) =>
+            assert "unread-outside" in reason and "lies outside the Loaf" in reason, reason
+            assert "[rust.source] inputs" in reason and "move" in reason, reason
+    assert not output.exists(), "a refused source selection wrote an archive"
+    match loaf_entries(root):
+        Ok(_) => return Err("copy admission selected an outside source directory")
+        Err(reason) => assert "unread-outside" in reason and "lies outside the Loaf" in reason, reason
     return Ok(None)
 
 

@@ -793,17 +793,17 @@ pub model Ledger:
         """
         Take the rows of the saved document; any malformed row refuses the whole document.
 
-        1. The document is a ledger of this version, for the files this ledger keeps or its previous Incan subset.
+        1. The document is a ledger of this version and the exact source membership this ledger keeps.
         2. Each file row and each directory row is read in full.
         """
-        # 1. A single-suffix Incan ledger can still vouch for file digests, but its directory membership is incomplete.
+        # 1. An older schema or another source selector leaves the entire saved ledger unavailable.
         encoded = read_bytes(self.location)?
         envelope = read_page_envelope(encoded)?
         fields = decode_graph_row(encoded[envelope.start:envelope.end], OBSERVATION_LEDGER, ledger_description(), 3)?
         previous_extension = text(fields[LEDGER_EXTENSION_FIELD].value)?
-        refresh_membership = previous_extension == ".incn" and self.extension == INCAN_SOURCE_MEMBERSHIP
-        if previous_extension != self.extension and not refresh_membership:
-            return Err("observation ledger selects a different source extension")
+        current = self.extension + ":" + SOURCE_WALK
+        if previous_extension != current:
+            return Err("observation ledger selects a different source membership")
         # Stage both inventories before replacing any part of the old state.
         mut directories: Dict[str, DirectoryEntry] = {}
         mut files: Dict[str, FileEntry] = {}
@@ -834,10 +834,7 @@ pub model Ledger:
                 digest=read_digest(parts[FILE_DIGEST_PART], false)?,
                 code=read_digest(parts[FILE_CODE_PART], true)?,
             )
-        if refresh_membership:
-            self.directories = {}
-        else:
-            self.directories = directories
+        self.directories = directories
         self.files = files
         return Ok(None)
 
@@ -875,7 +872,8 @@ pub model Ledger:
             if Path(path).is_dir():
                 directories.extend(directory_pages(path, self.directories[path]))
         header = encode_graph_row(OBSERVATION_LEDGER, ledger_description(), [
-            required_value(b"dirs__", Value.List([])), required_value(b"extend", Value.Text(self.extension)),
+            required_value(b"dirs__", Value.List([])),
+            required_value(b"extend", Value.Text(self.extension + ":" + SOURCE_WALK)),
             required_value(b"files_", Value.List([])),
         ])?
         lanes = [PageLane(identity=b"dirs__", rows=directories), PageLane(identity=b"files_", rows=files)]
@@ -905,12 +903,25 @@ pub def entered(directory: Path) -> bool:
     vendored packages (see `skipped_directory`), and never a nested project, a directory with its own `loaf.toml`:
     that project's sources are its own, compiled against its own dependencies, as the compiler's collection has it.
     """
-    return not skipped_directory(directory.name()) and not directory.joinpath("loaf.toml").is_file()
+    return not skipped_directory(directory.0) and not directory.joinpath("loaf.toml").is_file()
 
 
-pub def skipped_directory(name: str) -> bool:
-    """Hidden directories, build output (`target`) and vendored packages (`node_modules`) are not entered."""
-    return name.startswith(".") or name == "target" or name == "node_modules"
+pub def skipped_directory(path: str, parent_manifest: Option[bool] = None) -> bool:
+    """Exclude hidden and vendored trees, and `target` only beside a manifest; virtual views supply that fact."""
+    directory = Path(path)
+    name = directory.name()
+    if name.startswith(".") or name == "node_modules":
+        return true
+    if name != "target":
+        return false
+    if let Some(present) = parent_manifest:
+        return present
+    parent = directory.parent()
+    return parent.joinpath("loaf.toml").is_file() or parent.joinpath("Cargo.toml").is_file()
+
+
+# The persisted selector binds both the suffix family and the candidate-directory policy.
+pub const SOURCE_WALK: str = "manifest-target/1"
 
 
 # Distinguish the two-suffix membership from old ledgers that retained just ".incn".
@@ -938,7 +949,7 @@ pub def children(directory: Path, extension: str, include_nested: bool = false) 
         checked += 1
         if child.is_dir():
             if include_nested:
-                if not skipped_directory(name):
+                if not skipped_directory(child.0, Some(false)):
                     directories.append(name)
             else:
                 checked += 1
@@ -953,7 +964,7 @@ pub def children(directory: Path, extension: str, include_nested: bool = false) 
 
 def ledger_description() -> Description:
     """One local observation cache. Files bind both content digests, and directories retain their immediate children."""
-    return model_description(OBSERVATION_LEDGER, "incan.oven.observations/4", [
+    return model_description(OBSERVATION_LEDGER, "incan.oven.observations/5", [
         ModelField(identity=b"dirs__", name="directories", storage=DIRECTORY_ROWS),
         ModelField(identity=b"extend", name="extension", storage="string"),
         ModelField(identity=b"files_", name="files", storage=FILE_ROWS),

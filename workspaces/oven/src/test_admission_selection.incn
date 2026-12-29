@@ -6,10 +6,15 @@ from files import make_directory, read, write
 from git_store import GitStore
 from local_admission import loaf_entries
 from loaf_source_manifest import selection_of
-from loaf_sources import loaf_source_paths, loaf_source_paths_with
-from manifest_intent import decoded_manifest
+from loaf_sources import LoafSelection, loaf_source_paths, loaf_source_paths_with
+from manifest_intent import decoded_manifest, parse_intent
 from error_text import intake_result
 from source_file_names import SourceFileNames, SourceName
+from testing import directory_test_sources
+from toolchain_archive import stage_standard_source_closure
+from intake import ManifestReader
+from rust_freshness import compilation_observations
+from toolchain import load_toolchain
 from rust_macro_files import declared_macro_inputs
 from loaf_local_graph import LocalFacet
 from observation import ObservationClock, file_digest
@@ -25,6 +30,7 @@ from source_archive_codec import archive_digest
 from source_tree_digest import tree_digest
 from toolchain import load_toolchain, rust_compiler
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.names import folder_name
 
 
 pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
@@ -44,6 +50,8 @@ pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
         "cmd/helper.rs", "cmd/main.rs", "data/bytes.bin", "data/message.txt", "extra.rs", "loaf.toml", "src/lib.rs",
     ], str(selected)
     assert_name_selection(root)?
+    assert_source_directories_stay_inside(root)?
+    verify_target_modules(root)?
     match declared_macro_inputs(root, ["extra.rs", "extra.rs"]):
         Ok(_) => return Err("a duplicate Rust source input was accepted")
         Err(reason) => assert "declared more than once" in reason, reason
@@ -75,6 +83,77 @@ pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
     return Ok(None)
 
 
+def assert_source_directories_stay_inside(root: Path) -> Result[None, str]:
+    """Reject escaped roots from both name views and preserve relative owners without changing their spelling."""
+    manifest = root.joinpath("loaf.toml")
+    snapshot = intake_result(decoded_manifest(io_result(manifest.read_bytes())?, manifest.0))?
+    outside = root.joinpath("../unread-outside")
+    for facet in ["incan", "rust", "binary"]:
+        mut selection = selection_of(root, snapshot)?
+        if facet == "incan":
+            selection.source_root = outside.0
+            selection.intent.scripts = {"main": "../unread-outside/main.incn"}
+        elif facet == "rust":
+            selection.rust_root = "../unread-outside"
+        else:
+            selection.rust_binaries = [outside.joinpath("main.rs").0]
+        for names in [SourceFileNames(), SourceFileNames(virtual=true)]:
+            match loaf_source_paths_with(selection, names):
+                Ok(_) => return Err(f"an outside {facet} source directory was selected")
+                Err(reason) =>
+                    assert "lies outside the Loaf" in reason and "unread-outside" in reason, reason
+                    assert "[rust.source] inputs" in reason and "move" in reason, reason
+    # A relative owner uses the archive's same component spelling, including its leading current directory.
+    intent = intake_result(parse_intent("[project]\nname = 'relative'\nversion = '0.1.0'\n", "./loaf.toml"))?
+    relative = LoafSelection(root=Path("."), intent=intent, source_root="./src")
+    names = SourceFileNames(virtual=true)
+    names.ensure_directory("")
+    names.add("", SourceName(name="loaf.toml", directory=false))
+    names.add("", SourceName(name="src", directory=true))
+    names.add("src", SourceName(name="lib.incn", directory=false))
+    assert loaf_source_paths_with(relative, names)? == ["./loaf.toml", "./src/lib.incn"]
+    return Ok(None)
+
+
+def verify_target_modules(root: Path) -> Result[None, str]:
+    """Physical and virtual Rust/Incan walks admit target modules and exclude manifest-adjacent build output."""
+    for directory in ["src/target", "src/upstream/target", "src/nested/src", "target"]:
+        make_directory(root.joinpath(directory))?
+    write(root.joinpath("src/upstream/Cargo.toml"), "[package]\nname = 'upstream'\n")?
+    write(root.joinpath("src/nested/loaf.toml"), "[project]\nname = 'nested'\nversion = '1'\n")?
+    for extension in [".incn", ".rs"]:
+        for directory in ["src/target", "src/upstream/target", "src/nested/src", "target"]:
+            write(root.joinpath(directory).joinpath("module" + extension), "")?
+        selected = SourceFileNames().sources(root.0, true, extension)?
+        assert root.joinpath("src/target/module" + extension).0 in selected, str(selected)
+        for directory in ["src/upstream/target", "src/nested/src", "target"]:
+            assert root.joinpath(directory).joinpath("module" + extension).0 not in selected, str(selected)
+    require_declared_reads(root, [root.joinpath("src/target/module.rs").0])?
+    observations = compilation_observations(
+        root, root.joinpath("absent.d"), [], [], load_toolchain()?, Some([]),
+    )?
+    assert root.joinpath("src/target/module.rs").0 in observations
+    assert root.joinpath("target/module.rs").0 not in observations
+    assert_name_selection(root)?
+    for directory in ["src/target", "src/upstream/target", "src/nested/src", "target"]:
+        write(root.joinpath(directory).joinpath("test_module.incn"), "")?
+    assert directory_test_sources(root)? == [root.joinpath("src/target/test_module.incn")]
+    staged = root.joinpath("target/staged")
+    stage_standard_source_closure(staged, root.parent(), [root], ManifestReader())?
+    copied = staged.joinpath("stdlib").joinpath(root.name())
+    assert copied.joinpath("src/target/module.rs").is_file()
+    assert not copied.joinpath("target/module.rs").exists()
+    assert not copied.joinpath("src/upstream/target/module.rs").exists()
+    # This virtual root has no physical counterpart; Cargo boundaries must come from its inventory.
+    virtual = SourceFileNames(virtual=true)
+    virtual.ensure_directory("virtual")
+    virtual.add("virtual", SourceName(name="Cargo.toml", directory=false))
+    virtual.add("virtual", SourceName(name="target", directory=true))
+    virtual.add("virtual/target", SourceName(name="out.rs", directory=false))
+    assert virtual.sources("virtual", true, ".rs")? == []
+    return Ok(None)
+
+
 pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None, str]:
     """Issue case 2: every header under a declared include directory travels, including unread nested headers."""
     scratch = scratch_directory()?
@@ -99,6 +178,13 @@ pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None,
         "include/unread.txt", "include/used.h", "loaf.toml", "main.c",
     ], str(selected)
     assert_name_selection(root)?
+    linked = root.joinpath("include/linked")
+    folder_name(root.joinpath("include/nested").0, linked.0)?
+    match loaf_entries(root):
+        Ok(_) => return Err("a directory link in a complete C include tree was omitted instead of refused")
+        Err(reason) =>
+            assert linked.0 in reason, reason
+            assert "C include selection crosses a directory symlink" in reason, reason
     return Ok(None)
 
 
