@@ -189,16 +189,19 @@ pub def test_a_contained_test_declaring_no_file_or_environment_access_gets_no_te
 
 pub def test_a_contained_test_may_start_its_own_program_file_and_nothing_else() -> Result[None, str]:
     """
-    A contained test launch may also start its own program file and read it, and gains nothing else: no other file, no
-    folder, no environment key and no private directory, and a file that is not a native program names no loader. An
-    uncontained one is unchanged. Under a contained starter that does not hold the two terms they are dropped and the
-    launch still resolves, and a program inside one of the launch's write grants gets neither.
+    A contained test launch may also start its own program file and read it, and gains nothing else: no other file, not
+    a copy of its program, no folder, no environment key and no private directory, and a file that is not a native
+    program names no loader. An uncontained one is unchanged. Under a contained starter that does not hold the two
+    terms they are dropped and the launch still resolves, and a program inside one of the launch's write grants gets
+    neither.
     """
     directory = scratch_directory()?
     root = directory.path().resolve().map_err((error) => error.message())?
     program = root.joinpath("harness")
     write(program, "harness")?
     write(root.joinpath("other"), "other")?
+    copy = root.joinpath("harness-copy")
+    write(copy, "harness")?
     catalog = rust_harness_catalog("debug")?
     grants = [(root.0, ["host.env.read:key=PATH"])]
     governed = ProgramPolicy(mode="governed", sources=grants)
@@ -208,6 +211,7 @@ pub def test_a_contained_test_may_start_its_own_program_file_and_nothing_else() 
     assert tested.execute == [program.0], f"a test may start {tested.execute}"
     assert program.0 in tested.read and len(tested.read) == len(plain.read) + 1, f"a test may read {tested.read}"
     assert tested.write == plain.write, f"a test may write {tested.write}"
+    assert copy.0 not in tested.read and root.0 not in tested.read, f"a test may read {tested.read}"
     assert tested.environment == plain.environment, "a test's own program changed its environment grant"
     assert len(tested.provision) == len(plain.provision), "a test's own program changed its private directory"
     observing = ProgramPolicy(mode="observe", sources=grants)
