@@ -184,7 +184,7 @@ pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None,
         Ok(_) => return Err("a directory link in a complete C include tree was omitted instead of refused")
         Err(reason) =>
             assert linked.0 in reason, reason
-            assert "C include selection crosses a directory symlink" in reason, reason
+            assert "source link is refused" in reason and root.0 in reason, reason
     return Ok(None)
 
 

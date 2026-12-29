@@ -15,7 +15,7 @@ from std.toml import TomlValue
 from manifest_models import ProjectIntent
 from loaf_source_lock import SourceLock, source_lock_entry
 from observation import Ledger, load_ledger
-from rust_macro_files import checked_macro_inputs, declared_macro_inputs
+from rust_macro_files import declared_macro_inputs
 from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames
 from workspace_inheritance import WorkspaceMembers
@@ -178,6 +178,7 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
     """
     root = selection.root
     intent = selection.intent
+    names.archive_owner(root)
     # Reject an escaping declaration before a source walk can inspect another owner's directory.
     require_source_directory(root, Path(selection.source_root))?
     rust_trees = rust_source_trees_from_names(root, selection.rust_root, selection.rust_binaries, names)
@@ -204,13 +205,11 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
             entry, selection.source_root, root.0, declared, incan, names=Some(names),
         )?)
     # 3. Rust's source inventory and every explicit macro input travel with the producer's manifest.
-    if names.virtual:
-        for path in declared_macro_inputs(root, intent.rust_macro_inputs)?:
-            if not names.has_file(path):
-                return Err(f"{root.0}: {path}: declared Rust input is missing")
-            files.append(path)
-    else:
-        files.extend(checked_macro_inputs(root, intent.rust_macro_inputs)?)
+    for path in declared_macro_inputs(root, intent.rust_macro_inputs)?:
+        names.require_parents(path)?
+        if not names.has_file(path):
+            return Err(f"{root.0}: {path}: declared Rust input is missing")
+        files.append(path)
     files.extend(selection.rust_binaries)
     for tree in rust_trees:
         files.extend(names.sources(tree.0, true, ".rs")?)
@@ -220,6 +219,8 @@ pub def loaf_source_paths_with(selection: LoafSelection, names: SourceFileNames)
         return Err(
             f"{intent.name}: oven.lock is generated from the Loaf's closure; remove it from facet source selections",
         )
+    for file in files:
+        names.require_parents(file)?
     return Ok(sorted(distinct(files)))
 
 

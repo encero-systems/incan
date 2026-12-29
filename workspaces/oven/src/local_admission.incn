@@ -27,7 +27,7 @@ from error_text import intake_result
 from rust_source_reads import unselected_input_remedy
 from toml_fields import read_manifest, required_string
 from pub::incan_platform.path_components import path_below
-from pub::incan_platform.path_places import folded_path, relative_place
+from pub::incan_platform.path_places import folded_path, is_absolute_path, relative_place
 
 
 pub def admit_local(
@@ -131,11 +131,13 @@ def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
     )
 
 
-pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
+pub def unselected_reads(diagnostics: str, source_root: str = "") -> Result[list[str], str]:
     """
-    One line for each file a failed compile could not read inside an admitted copy: the file, relative to its Loaf,
-    is not among the sources the Loaf's facets select, so the copy does not hold it. Only a compile names such a read;
-    the author can explicitly select an owner-relative Rust input in the manifest and admit that change with update.
+    One line for each file a failed compile could not read inside a source copy: its relative name, Loaf and input key.
+
+    Local admission retains the authored origin. Other pinned source trees use the failed unit's existing manifest
+    directory, never the repository root, because one tree may hold several Loaves. Only the compiler names the read;
+    no source walk or second compilation is needed.
     """
     mut lines: list[str] = []
     store = match GitStore.existing()?:
@@ -143,22 +145,51 @@ pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
         None => return Ok(lines)
     mut names: Dict[str, str] = {}
     mut origins: Dict[str, str] = {}
+    mut seen: set[str] = set()
     for part in diagnostics.split("couldn't read `")[1:]:
-        path = part.split("`")[0]
-        root, _record = match store.pinned_root(path):
+        first = part.split("\n")[0]
+        if "(os error 2)" not in first and "(os error 3)" not in first:
+            continue
+        reported = part.split("`")[0]
+        path = match source_root != "" and not is_absolute_path(reported):
+            true => Path(source_root).joinpath(reported).0
+            false => reported
+        key = folded_path("", path)
+        if key in seen:
+            continue
+        seen.add(key)
+        anchor = match source_root:
+            "" => path
+            _ => source_root
+        pinned, _record = match store.pinned_root(anchor):
             Some(found) => found
             None => continue
-        if root not in origins:
-            origins[root] = store.copy_origin(root)?.unwrap_or("")
-            if origins[root] != "":
+        if pinned not in origins:
+            origins[pinned] = store.copy_origin(pinned)?.unwrap_or("")
+            if origins[pinned] != "":
+                names[pinned] = required_string(read_manifest(Path(pinned))?, "project.name")?
+        local = origins[pinned] != ""
+        root = match local:
+            true => pinned
+            false => source_root
+        if not local:
+            # A Git source tree can contain several Loaves; the failed unit already names its exact manifest root.
+            if root == "" or not path_below(folded_path("", path), folded_path("", root)):
+                continue
+            if root not in names:
                 names[root] = required_string(read_manifest(Path(root))?, "project.name")?
-        origin = origins[root]
-        if origin == "":
-            continue
+        origin = match local:
+            true => origins[pinned]
+            false => root
         relative = relative_place(root, path)?
-        selected = f"is not among the sources the facets of the local Loaf {names[root]} at {origin} select"
+        selected = match local:
+            true => (
+                f"is not among the sources the facets of the local Loaf {names[root]} at {origin} select, "
+                + "so its admitted copy does not hold it"
+            )
+            false => f"is not part of Loaf {names[root]} at {origin}, so its source copy does not hold it"
         remedy = unselected_input_remedy(relative, origin)
-        lines.append(f"`{relative}` {selected}, so its admitted copy does not hold it; {remedy}")
+        lines.append(f"`{relative}` {selected}; {remedy}")
     return Ok(lines)
 
 

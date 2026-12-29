@@ -5,7 +5,7 @@ its file kinds remain evidence for the later archive boundary, so an unselected 
 Both views use the compiler's source-membership and directory-exclusion rules.
 """
 
-from rust::std::fs import symlink_metadata
+from rust::std::fs import read_dir, symlink_metadata
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from rust::std::ops import Deref, DerefMut
@@ -17,10 +17,11 @@ from pub::incan_platform.path_components import path_below, portable_path_proble
 
 
 pub model SourceName:
-    """One direct child: its name and whether it is a directory; other kinds remain selectable for refusal."""
+    """One enumerated child: its name, directory kind and link evidence; leaf kinds remain selectable for refusal."""
 
     pub name: str
     pub directory: bool
+    pub link: bool = false
 
 
 pub class SourceFileNames:
@@ -28,6 +29,24 @@ pub class SourceFileNames:
 
     pub virtual: bool = false
     state: Rc[RefCell[SourceDirectories]] = Rc.new(RefCell.new(SourceDirectories()))
+
+    pub def archive_owner(self, root: Path) -> None:
+        """Activate real-directory checks for this archive selection; the named Loaf root remains exempt."""
+        owner = match self.virtual:
+            true => None
+            false => Some(root.0)
+        mut held = self.state.as_ref().borrow_mut()
+        held.deref_mut().select_owner(owner)
+
+    pub def require_directory(self, directory: str) -> Result[None, str]:
+        """Check ancestors before any selection probes or enumerates a reached source directory."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().require_directory(directory)
+
+    pub def require_parents(self, path: str) -> Result[None, str]:
+        """Judge a selected file's ancestors using retained kinds, checking unlisted components only once."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().require_directory(Path(path).parent().0)
 
     pub def add(self, parent: str, child: SourceName) -> None:
         """Index one direct child once while constructing a virtual tree; no source payload is retained."""
@@ -70,11 +89,17 @@ pub class SourceFileNames:
         while index < len(pending):
             directory = pending[index].clone()
             index += 1
-            if index > 1 and (self.skipped(directory)
-                or self.has_file(Path(directory).joinpath("loaf.toml").0)):
+            if index > 1 and self.skipped(directory):
+                continue
+            self.require_directory(directory)?
+            if index > 1 and self.has_file(Path(directory).joinpath("loaf.toml").0):
                 continue
             for child in self.children(directory)?:
                 path = Path(directory).joinpath(child.name).0
+                if child.link:
+                    if not matches_source_membership(child.name, extension) and (not recursive or self.skipped(path)):
+                        continue
+                    self.require_directory(path)?
                 if child.directory:
                     if recursive:
                         pending.append(path)
@@ -92,6 +117,7 @@ pub class SourceFileNames:
 
     pub def expanded(self, name: str, root: Path, pattern: str) -> Result[list[str], str]:
         """Expand a Clove's one-directory source pattern from names, with the ordinary portable-path refusal."""
+        self.require_parents(root.joinpath(pattern).0)?
         parts = pattern.split("/")
         leaf = parts[-1]
         if "*" not in leaf and "?" not in leaf and "[" not in leaf:
@@ -124,15 +150,13 @@ pub class SourceFileNames:
             visited.add(directory)
             if not same_place(directory, root.0) and not path_below(directory, root.0):
                 return Err(f"{directory}: C include directory lies outside the Loaf at {root.0}")
+            self.require_directory(directory)?
             if not self.is_dir(directory):
                 return Err(f"{directory}: C include selection requires a directory without symlinks")
-            if not self.virtual:
-                info = symlink_metadata(directory).map_err((error) => f"{directory}: {error}")?
-                physical = Path(directory).resolve().map_err((error) => f"{directory}: {error.message()}")?
-                if info.file_type().is_symlink() or not same_place(physical.0, directory):
-                    return Err(f"{directory}: C include selection crosses a directory symlink")
             for child in self.children(directory)?:
                 path = Path(directory).joinpath(child.name).0
+                if child.link:
+                    self.require_directory(path)?
                 if child.directory:
                     pending.append(path)
                 else:
@@ -146,6 +170,16 @@ model SourceDirectories:
     directories: Dict[str, list[SourceName]] = {}
     paths: Dict[str, bool] = {}
     listed: set[str] = set()
+    owner: Option[str] = None
+    links: set[str] = set()
+    real_directories: set[str] = set()
+    checked_directories: set[str] = set()
+
+    pub def select_owner(mut self, owner: Option[str]) -> None:
+        """Scope ancestor proofs to the one selected Loaf, retaining the shared directory-kind inventory."""
+        if self.owner != owner:
+            self.checked_directories = set()
+        self.owner = owner
 
     pub def has_file(self, path: str) -> bool:
         """Look up a non-directory name without traversing unrelated directory entries."""
@@ -168,6 +202,10 @@ model SourceDirectories:
         if path not in self.paths:
             self.directories[parent].append(child)
             self.paths[path] = child.directory
+        if child.link:
+            self.links.add(folded_path("", path))
+        elif child.directory:
+            self.real_directories.add(folded_path("", path))
         if child.directory:
             self.ensure_directory(path)
 
@@ -177,13 +215,57 @@ model SourceDirectories:
             if directory not in self.directories:
                 return Err(f"{directory}: selected source directory is missing or is not a directory")
             return Ok(self.directories[directory])
+        self.require_directory(directory)?
         if directory not in self.listed:
-            children = Path(directory).iterdir().map_err((error) => f"{directory}: {error.message()}")?
+            children = read_dir(directory).map_err((error) => f"{directory}: {error}")?
             self.ensure_directory(directory)
-            for path in children:
-                self.add(directory, SourceName(name=path.name(), directory=path.is_dir()))
+            for result in children:
+                entry = result.map_err((error) => f"{directory}: {error}")?
+                kind = entry.file_type().map_err((error) => f"{directory}: {error}")?
+                path = Path(str(entry.path().to_string_lossy().into_owned()))
+                # Archive selection never follows a link to guess whether it conceals more source files.
+                directory_kind = kind.is_dir()
+                if self.owner is None and kind.is_symlink():
+                    self.add(directory, SourceName(name=path.name(), directory=path.is_dir(), link=true))
+                else:
+                    self.add(directory, SourceName(
+                        name=path.name(), directory=directory_kind, link=kind.is_symlink(),
+                    ))
             self.listed.add(directory)
         return Ok(self.directories[directory])
+
+    def require_directory(mut self, directory: str) -> Result[None, str]:
+        """Refuse the first linked ancestor before listing it, reusing enumerated kinds for walked paths."""
+        owner = match self.owner:
+            Some(root) => root
+            None => return Ok(None)
+        if same_place(directory, owner) or folded_path("", directory) in self.checked_directories:
+            return Ok(None)
+        mut pending: list[str] = []
+        # The cursor owns this short path so advancing it never mutates the caller's spelling.
+        mut current = directory.clone()
+        while not same_place(current, owner):
+            if folded_path("", current) in self.checked_directories:
+                break
+            if not path_below(current, owner):
+                return Err(f"{directory}: source directory lies outside the Loaf at {owner}")
+            pending.append(current)
+            current = Path(current).parent().0
+        for index in range(len(pending) - 1, -1, -1):
+            path = pending[index]
+            key = folded_path("", path)
+            if key not in self.links and key not in self.real_directories:
+                kind = symlink_metadata(path).map_err((error) => f"{owner}: {path}: {error}")?.file_type()
+                if kind.is_symlink():
+                    self.links.add(key)
+                elif kind.is_dir():
+                    self.real_directories.add(key)
+                else:
+                    return Err(f"{owner}: {path}: selected source parent is not a real directory")
+            if key in self.links:
+                return Err(f"{path}: source link is refused in the source archive of Loaf at {owner}")
+            self.checked_directories.add(key)
+        return Ok(None)
 
 
 def relative_child(directory: str, name: str) -> str:
