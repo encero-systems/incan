@@ -27,7 +27,9 @@ from source_loaf import create_source_loaf, read_source_loaf
 from pub::incan_platform.error_text import io_result
 
 
-pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_none() -> Result[None, str]:
+pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_none(
+    mut env: TestEnv,
+) -> Result[None, str]:
     """
     A workspace member carries only its reachable lock entries inside its archive digest, while an adopted Loaf
     carries no lock. The checked reader rejects a digest mismatch before exposing either manifest or lock bytes.
@@ -105,6 +107,7 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
     assert adopted.lock is None, "an adopted Loaf carried a lock"
     assert_escaping_source_is_not_packed(scratch.path())?
     assert_directory_links_are_not_packed(scratch.path())?
+    assert_literal_inputs_are_packed(scratch.path(), env)?
     return Ok(None)
 
 
@@ -592,4 +595,133 @@ def assert_git_member_archive(
     ), clock):
         Ok(_) => return Err("a Git workspace lock link was read")
         Err(reason) => assert "oven.lock" in reason and "Loaf member" in reason, reason
+    return Ok(None)
+
+
+def assert_literal_inputs_are_packed(scratch: Path, mut env: BorrowedMut[TestEnv]) -> Result[None, str]:
+    """All literal forms, including recursive Rust includes, travel through copy, packing and pinned Git selection."""
+    root = scratch.joinpath("literal-inputs")
+    write_project(root)?
+    manifest = root.joinpath("loaf.toml")
+    write(manifest, read(manifest)? + "[rust]\nname='literal_inputs'\ntype='lib'\n")?
+    make_directory(root.joinpath("data"))?
+    make_directory(root.joinpath("src/inline"))?
+    sources = {
+        "src/lib.rs": (
+            'pub const TEXT: &str = include_str!("../data/message.txt");\n'
+            + 'pub const BYTES: &[u8] = include_bytes!(r#"../data/bytes.bin"#);\n'
+            + '#[path = r"../extra.rs"] mod extra;\n'
+            + 'include!("../nested.rs");\n'
+            + '#[path = "inline"] #[doc = "mod"] mod named { #[path = "../../inline.rs"] mod selected; }\n'
+            + '// include_str!("../data/unread.txt")\n'
+            + '#[cfg(any())] const MISSING: &str = include_str!("../missing.txt");\n'
+        ),
+        "extra.rs": "pub fn value() -> u8 { 1 }\n",
+        "inline.rs": "pub const INLINE: u8 = 1;\n",
+        "src/inline/marker.rs": "",
+        "nested.rs": 'pub const NESTED: &str = include_str!("data/nested.txt");\n',
+        "data/message.txt": "hello",
+        "data/bytes.bin": "bytes",
+        "data/nested.txt": "nested",
+        "data/unread.txt": "not selected",
+    }
+    for path, content in sources.items():
+        write(root.joinpath(path), content)?
+    expected = [
+        "data/bytes.bin", "data/message.txt", "data/nested.txt", "extra.rs", "inline.rs", "loaf.toml",
+        "nested.rs", "src/inline/marker.rs", "src/lib.incn", "src/lib.rs",
+    ]
+    entries = loaf_entries(root)?
+    assert [entry.path for entry in entries] == expected, str([entry.path for entry in entries])
+    output = scratch.joinpath("literal-inputs.loaf")
+    packed = create_source_loaf(root, root.joinpath("oven.lock"), output, true)?
+    assert packed.members == expected and packed.digest == archive_digest(entries)?
+    assert read_source_loaf(output, packed.digest)?.members == expected
+    # A Git commit's blobs are read only at placement; its literal closure is the same as the filesystem's.
+    repository = GitFixture.init(scratch.joinpath("literal-git"))?
+    repository.write("loaf.toml", read(manifest)?)?
+    repository.write("src/lib.incn", read(root.joinpath("src/lib.incn"))?)?
+    for path, content in sources.items():
+        repository.write(path, content)?
+    commit = repository.commit("literal Rust input closure")?
+    config = scratch.joinpath("literal-gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit,
+    ), clock)?
+    tree = store.tree(pin, clock)?
+    assert archive_digest(loaf_entries(tree)?)? == packed.digest, "Git and physical literal closure differ"
+    absolute = root.joinpath("data/message.txt").0
+    repository.write("src/lib.rs", f'const ABS: &str = include_str!(r#"{absolute}"#);\n')?
+    absolute_commit = repository.commit("absolute Rust input")?
+    match store.resolved(GitRequest(
+        repository=repository.url(), kind=GitRevisionKind.Rev, revision=absolute_commit,
+    ), clock):
+        Ok(_) => return Err("a pinned Git source retained an absolute author path")
+        Err(reason) => assert "src/lib.rs:1" in reason and absolute in reason and "relative" in reason, reason
+    # An existing outside target is refused by source file and original line, before an archive is created.
+    write(scratch.joinpath("outside.txt"), "outside")?
+    write(root.joinpath("src/lib.rs"), '\n// retained line\ninclude_str!("../../outside.txt");\n')?
+    refused = scratch.joinpath("outside-input.loaf")
+    match create_source_loaf(root, root.joinpath("oven.lock"), refused, true):
+        Ok(_) => return Err("an existing outside Rust literal was packed")
+        Err(reason) =>
+            assert "src/lib.rs:3" in reason and "../../outside.txt" in reason, reason
+            assert "outside the Loaf" in reason and "move the input inside" in reason, reason
+    assert not refused.exists(), "a refused literal input wrote an archive"
+    match loaf_entries(root):
+        Ok(_) => return Err("an existing outside Rust literal was copied")
+        Err(reason) => assert "src/lib.rs:3" in reason and "../../outside.txt" in reason, reason
+    # A literal path has the same linked-leaf and linked-parent refusal as an explicitly selected source.
+    for kind in ["leaf", "parent"]:
+        link = root.joinpath("data/link-" + kind)
+        target = match kind:
+            "leaf" => root.joinpath("data/message.txt")
+            _ => root.joinpath("data")
+        io_result(link.symlink_to(target))?
+        literal = match kind:
+            "leaf" => "../data/link-leaf"
+            _ => "../data/link-parent/message.txt"
+        write(root.joinpath("src/lib.rs"), f'const LINK: &str = include_str!("{literal}");\n')?
+        match create_source_loaf(root, root.joinpath("oven.lock"), refused, true):
+            Ok(_) => return Err("a literal Rust input followed a source link")
+            Err(reason) => assert "link-" + kind in reason and "link" in reason, reason
+        assert not refused.exists(), "a refused literal source link wrote an archive"
+    write(root.joinpath("oven.lock"), "not an authored source input")?
+    write(root.joinpath("src/lib.rs"), 'const LOCK: &str = include_str!("../oven.lock");\n')?
+    match create_source_loaf(root, root.joinpath("oven.lock"), refused, true):
+        Ok(_) => return Err("a Rust literal replaced the generated closure lock")
+        Err(reason) => assert "src/lib.rs:1" in reason and "oven.lock" in reason and "generated" in reason, reason
+    assert not refused.exists(), "a refused closure-lock input wrote an archive"
+    assert_literal_traversal_is_preserved(root, refused)?
+    return Ok(None)
+
+
+def assert_literal_traversal_is_preserved(root: Path, output: Path) -> Result[None, str]:
+    """Canceled parents still reject links, and a required empty directory cannot silently disappear at placement."""
+    make_directory(root.joinpath("data/data"))?
+    write(root.joinpath("data/data/message.txt"), "the lexical path must not hide a link")?
+    source = root.joinpath("src/lib.rs")
+    write(source, 'const LINK: &str = include_str!("../data/link-parent/../data/message.txt");\n')?
+    match create_source_loaf(root, root.joinpath("oven.lock"), output, true):
+        Ok(_) => return Err("a canceled component concealed a source link")
+        Err(reason) => assert "src/lib.rs:1" in reason and "link-parent" in reason and "link" in reason, reason
+    assert not output.exists(), "a canceled source link wrote an archive"
+    make_directory(root.joinpath("src/empty"))?
+    write(source, 'const TEXT: &str = include_str!("empty/../../data/message.txt");\n')?
+    match create_source_loaf(root, root.joinpath("oven.lock"), output, true):
+        Ok(_) => return Err("a literal needed an empty directory that its consumer would not receive")
+        Err(reason) =>
+            assert "src/lib.rs:1" in reason and "src/empty" in reason and "no selected file" in reason, reason
+    assert not output.exists(), "a refused empty literal directory wrote an archive"
+    absolute = root.joinpath("data/message.txt").0
+    write(source, f'const TEXT: &str = include_str!(r#"{absolute}"#);\n')?
+    match create_source_loaf(root, root.joinpath("oven.lock"), output, true):
+        Ok(_) => return Err("an absolute Rust literal bound its consumer to the author's directory")
+        Err(reason) => assert "src/lib.rs:1" in reason and absolute in reason and "relative" in reason, reason
+    assert not output.exists(), "a refused absolute literal wrote an archive"
     return Ok(None)

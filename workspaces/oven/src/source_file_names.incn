@@ -6,6 +6,8 @@ Both views use the compiler's source-membership and directory-exclusion rules.
 """
 
 from rust::std::fs import read_dir, symlink_metadata
+from rust::std::io import ErrorKind
+from rust::std::path import Path as RustPath, PathBuf
 from rust::std::cell import RefCell
 from rust::std::rc import Rc
 from rust::std::ops import Deref, DerefMut
@@ -41,12 +43,14 @@ pub class SourceFileNames:
     pub def require_directory(self, directory: str) -> Result[None, str]:
         """Check ancestors before any selection probes or enumerates a reached source directory."""
         mut held = self.state.as_ref().borrow_mut()
-        return held.deref_mut().require_directory(directory)
+        _ = held.deref_mut().require_directory(directory)?
+        return Ok(None)
 
     pub def require_parents(self, path: str) -> Result[None, str]:
         """Judge a selected file's ancestors using retained kinds, checking unlisted components only once."""
         mut held = self.state.as_ref().borrow_mut()
-        return held.deref_mut().require_directory(Path(path).parent().0)
+        _ = held.deref_mut().require_directory(Path(path).parent().0)?
+        return Ok(None)
 
     pub def add(self, parent: str, child: SourceName) -> None:
         """Index one direct child once while constructing a virtual tree; no source payload is retained."""
@@ -71,6 +75,29 @@ pub class SourceFileNames:
             return Path(path).is_file() or Path(path).is_symlink()
         held = self.state.as_ref().borrow()
         return held.deref().has_file(folded_path("", path))
+
+    pub def literal_file(self, root: Path, path: str, origin: str) -> Result[bool, str]:
+        """Check the original path before folding: canceled components still cannot traverse a source link."""
+        mut held = self.state.as_ref().borrow_mut()
+        return held.deref_mut().literal_file(root, path, self.virtual, origin).map_err(
+            (reason) => f"{origin}: {reason}",
+        )
+
+    pub def literal_roots(self) -> list[str]:
+        """The reached Loaves whose literal paths need a final directory-placement proof."""
+        held = self.state.as_ref().borrow()
+        return held.deref().literal_roots()
+
+    pub def has_literal_directories(self) -> bool:
+        """Whether byte discovery recorded directory requirements for the archive's final placement proof."""
+        held = self.state.as_ref().borrow()
+        return held.deref().has_literal_directories()
+
+    pub def require_literal_directories(self, root: Path, files: list[str]) -> Result[None, str]:
+        """Refuse a literal whose original traversal needs an empty directory that regular-file placement omits."""
+        held = self.state.as_ref().borrow()
+        return held.deref().require_literal_directories(root, files)
+
 
     pub def is_dir(self, path: str) -> bool:
         """Recognize a directory without probing an ambient filesystem for a virtual path."""
@@ -174,6 +201,7 @@ model SourceDirectories:
     links: set[str] = set()
     real_directories: set[str] = set()
     checked_directories: set[str] = set()
+    literal_directories: Dict[str, Dict[str, str]] = {}
 
     pub def select_owner(mut self, owner: Option[str]) -> None:
         """Scope ancestor proofs to the one selected Loaf, retaining the shared directory-kind inventory."""
@@ -234,13 +262,95 @@ model SourceDirectories:
             self.listed.add(directory)
         return Ok(self.directories[directory])
 
-    def require_directory(mut self, directory: str) -> Result[None, str]:
+    pub def literal_file(
+        mut self, root: Path, path: str, virtual: bool, origin: str,
+    ) -> Result[bool, str]:
+        """Check each original parent before cancellation, then remember directories a real input needs."""
+        mut cursor = PathBuf.new()
+        mut reached = same_place("", root.0)
+        mut traversed: list[str] = []
+        for part in RustPath.new(Path(path).parent().0).iter():
+            text = str(part.to_string_lossy())
+            if text == "..":
+                if not cursor.pop():
+                    if not cursor.is_absolute():
+                        cursor.push(part)
+            elif text != ".":
+                cursor.push(part)
+            directory = str(cursor.to_string_lossy())
+            if same_place(directory, root.0):
+                reached = true
+                continue
+            if not path_below(directory, root.0):
+                if reached:
+                    return Err("the original literal traversal leaves the Loaf; move the input inside the Loaf")
+                continue
+            reached = true
+            if virtual:
+                key = folded_path("", directory)
+                if not self.is_dir(key):
+                    if self.has_file(key):
+                        return Err(f"{directory}: a literal source parent is a link or file, not a directory")
+                    return Ok(false)
+            elif not self.require_directory(directory, missing_ok=true)?:
+                return Ok(false)
+            traversed.append(folded_path("", directory))
+        selected = match virtual:
+            true => self.has_file(folded_path("", path))
+            false => match symlink_metadata(path):
+                Ok(info) => info.is_file() or info.file_type().is_symlink()
+                Err(error) =>
+                    if error.kind() == ErrorKind.NotFound:
+                        return Ok(false)
+                    return Err(f"{path}: {error}")
+        if selected and len(traversed) > 0:
+            owner = folded_path("", root.0)
+            if owner not in self.literal_directories:
+                self.literal_directories[owner] = {}
+            for directory in traversed:
+                if directory not in self.literal_directories[owner]:
+                    self.literal_directories[owner][directory] = origin
+        return Ok(selected)
+
+    pub def literal_roots(self) -> list[str]:
+        """Group placement proofs by source owner without joining neighboring Loaves' directory evidence."""
+        return sorted(list(self.literal_directories.keys()))
+
+    pub def has_literal_directories(self) -> bool:
+        """Avoid building an archive parent set when no literal target was selected."""
+        return len(self.literal_directories) > 0
+
+    pub def require_literal_directories(self, root: Path, files: list[str]) -> Result[None, str]:
+        """Every required directory must be materialized by at least one selected regular file beneath it."""
+        owner = folded_path("", root.0)
+        if owner not in self.literal_directories:
+            return Ok(None)
+        required = self.literal_directories[owner]
+        mut present: set[str] = set()
+        for file in files:
+            mut parent = Path(file).parent()
+            while not same_place(parent.0, root.0) and path_below(parent.0, root.0):
+                key = folded_path("", parent.0)
+                if key in present:
+                    break
+                present.add(key)
+                parent = parent.parent()
+        for directory in sorted(list(required.keys())):
+            if directory not in present:
+                return Err(
+                    f"{required[directory]}: its original path needs directory {directory}, "
+                    + "which has no selected file and cannot travel in a regular-file source archive; "
+                    + "use a literal path through the directories of the selected files",
+                )
+        return Ok(None)
+
+    def require_directory(mut self, directory: str, missing_ok: bool = false) -> Result[bool, str]:
         """Refuse the first linked ancestor before listing it, reusing enumerated kinds for walked paths."""
         owner = match self.owner:
             Some(root) => root
-            None => return Ok(None)
+            None => return Ok(true)
         if same_place(directory, owner) or folded_path("", directory) in self.checked_directories:
-            return Ok(None)
+            return Ok(true)
         mut pending: list[str] = []
         # The cursor owns this short path so advancing it never mutates the caller's spelling.
         mut current = directory.clone()
@@ -255,7 +365,13 @@ model SourceDirectories:
             path = pending[index]
             key = folded_path("", path)
             if key not in self.links and key not in self.real_directories:
-                kind = symlink_metadata(path).map_err((error) => f"{owner}: {path}: {error}")?.file_type()
+                info = match symlink_metadata(path):
+                    Ok(found) => found
+                    Err(error) =>
+                        if missing_ok and error.kind() == ErrorKind.NotFound:
+                            return Ok(false)
+                        return Err(f"{owner}: {path}: {error}")
+                kind = info.file_type()
                 if kind.is_symlink():
                     self.links.add(key)
                 elif kind.is_dir():
@@ -265,7 +381,7 @@ model SourceDirectories:
             if key in self.links:
                 return Err(f"{path}: source link is refused in the source archive of Loaf at {owner}")
             self.checked_directories.add(key)
-        return Ok(None)
+        return Ok(true)
 
 
 def relative_child(directory: str, name: str) -> str:
