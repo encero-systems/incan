@@ -168,6 +168,7 @@ impl TypeChecker {
     /// resolved, so Body IR lowering (#1121) can retrieve the checked callable signature for this exact declaration
     /// instead of re-resolving raw AST annotations. This revision-local span distinguishes same-name methods on
     /// different owners and same-owner overloads; persistent identity is supplied separately by the record adapter.
+    /// Parameter mutability remains part of this declaration header, matching the access its checked call sites select.
     pub(in crate::typechecker) fn prepare_method_declaration(
         &mut self,
         method: &MethodDecl,
@@ -235,12 +236,15 @@ impl TypeChecker {
             if body_has_yield && return_type.generator_element_type().is_some() {
                 self.refuse_generator_loan(&resolved_ty, param.span, "input");
             }
-            checked_params.push(CallableParam::named_with_default(
-                param.node.name.clone(),
-                resolved_ty.clone(),
-                param.node.kind,
-                param.node.default.is_some(),
-            ));
+            checked_params.push(
+                CallableParam::named_with_default(
+                    param.node.name.clone(),
+                    resolved_ty.clone(),
+                    param.node.kind,
+                    param.node.default.is_some(),
+                )
+                .with_mut(param.node.is_mut),
+            );
             self.bind_checked_callable_parameter(param, resolved_ty, slot, Some(&self_ty));
         }
 

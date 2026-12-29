@@ -24,7 +24,7 @@ impl TypeChecker {
     ) -> ResolvedType {
         let name = match base_ty {
             ResolvedType::Generic(name, _) | ResolvedType::Named(name) => name,
-            _ => return self.check_method_fallback(call, base_ty, arg_types, None),
+            _ => return self.check_method_fallback(call, base_ty, surface, arg_types, None),
         };
         let Some(info) = self.lookup_semantic_type_info(name).cloned() else {
             if matches!(base_ty, ResolvedType::Named(_))
@@ -32,10 +32,10 @@ impl TypeChecker {
             {
                 return ResolvedType::Unknown;
             }
-            return self.check_method_fallback(call, base_ty, arg_types, None);
+            return self.check_method_fallback(call, base_ty, surface, arg_types, None);
         };
         self.resolve_declared_receiver_method(call, base_ty, name, &info, surface, arg_types)
-            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, arg_types, Some(&info)))
+            .unwrap_or_else(|| self.check_method_fallback(call, base_ty, surface, arg_types, Some(&info)))
     }
 
     /// Select a member from the checked declaration, including newtype aliases and the generated enum message member.
@@ -158,6 +158,7 @@ impl TypeChecker {
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
+        surface: MemberBindingSurface,
         arg_types: &[ResolvedType],
         declaration: Option<&TypeInfo>,
     ) -> ResolvedType {
@@ -167,7 +168,7 @@ impl TypeChecker {
         if matches!(base_ty, ResolvedType::Generic(..)) && declaration.is_none() {
             return ResolvedType::Unknown;
         }
-        if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty) {
+        if let Some(result) = self.check_unresolved_type_parameter_method(call, base_ty, surface) {
             return result;
         }
         self.check_missing_method(call, base_ty, arg_types, declaration)
@@ -216,6 +217,7 @@ impl TypeChecker {
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
+        surface: MemberBindingSurface,
     ) -> Option<ResolvedType> {
         if !self.is_generic_placeholder_type(base_ty) {
             return None;
@@ -231,6 +233,9 @@ impl TypeChecker {
             }
             self.validate_reflection_magic_call(call.method, call.type_args, call.args, call.span);
             return Some(result);
+        }
+        if self.refuse_rust_bound_static_call(call, base_ty, surface) {
+            return Some(ResolvedType::Unknown);
         }
         if let Some(parameter) = self.rigid_type_param_name(base_ty)
             && call.method != trait_bounds::rust::CLONE_METHOD

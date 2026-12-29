@@ -1,0 +1,22 @@
+# behavior: A native facade preserves public models through intermediate modules and renamed reexports.
+# expect-stdout:
+#   0
+#   0
+#   0
+#   0
+
+"""Require every reexported name in the producer's actual native namespace."""
+
+from rust::records import Direct, Middle, Deep, Renamed
+
+
+def main() -> None:
+    """Use each native model as a collection element without requiring Rust field-constructor metadata."""
+    direct: list[Direct] = []
+    middle: list[Middle] = []
+    deep: list[Deep] = []
+    renamed: list[Renamed] = []
+    println(len(direct))
+    println(len(middle))
+    println(len(deep))
+    println(len(renamed))

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use incan_driver::unit::{UnitDescription, UnitKind};
-use incan_mir_plan_native::{CalleeKind, TerminatorKind};
+use incan_mir_plan_native::{CalleeKind, PlanType, TerminatorKind};
 
 use super::source_check::check_fixture_with_loaves;
 use super::{issue_fixture, issue_fixture_archive, prepare_frames};
@@ -892,4 +892,59 @@ def main() -> None:
         Err(_) => assert false
 "#;
     verify_checked_program(PROGRAM, "consuming-thread-callback")
+}
+
+/// Indexed fields execute without materializing a model just to read its selected text field.
+#[test]
+fn indexed_model_fields_compile_and_execute() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#""""Read model fields through each structural collection path."""
+
+model Leaf:
+    """Store the text selected after a second field projection."""
+
+    pub name: str
+
+
+model Item:
+    """Store a directly readable field and one nested model."""
+
+    pub name: str
+    pub leaf: Leaf
+
+
+def first_name(items: list[Item]) -> str:
+    """Return a field directly through a borrowed list element."""
+    return items[0].name
+
+
+def main() -> None:
+    """Observe direct, nested-field, sliced and nested-list projections."""
+    items = [Item(name="first", leaf=Leaf(name="inner")), Item(name="second", leaf=Leaf(name="other"))]
+    println(first_name(items))
+    println(items[0].leaf.name)
+    println(items[1:][0].name)
+    nested = [[Item(name="nested", leaf=Leaf(name="deep"))]]
+    println(nested[0][0].name)
+"#;
+    let output = verify_program_status(source, "indexed-model-fields", 0)?;
+    assert_eq!(output.stdout, b"first\ninner\nsecond\nnested\n");
+    let directory = tempfile::tempdir()?;
+    let plan = super::eager_fixture_plan(directory.path(), source, "program", &[])?;
+    let line = source
+        .lines()
+        .position(|line| line.starts_with("def first_name("))
+        .ok_or("missing field reader")?;
+    let line = i64::try_from(line + 1)?;
+    let reader = plan
+        .functions
+        .iter()
+        .find(|frame| frame.span.line == line)
+        .ok_or("missing field reader frame")?;
+    assert!(
+        reader
+            .locals
+            .iter()
+            .all(|local| !matches!(local.ty, PlanType::Model(..)))
+    );
+    Ok(())
 }

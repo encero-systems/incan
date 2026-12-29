@@ -13,12 +13,14 @@
 //! | `const_eval`  | Const-expression evaluation & builtin calls              |
 //! | `rust_module` | Retired Rust interop surface diagnostics (RFC 171)      |
 //! | `assignments` | Assignment compatibility and borrowed collection replacement |
+//! | `bound_static_calls` | Unsupported static lookup through native trait bounds |
 //! | `c_abi`       | Checked C ABI diagnostics (RFC 116)                      |
 //! | `capability_requirements` | Types lacking a derive or task capability a program needs of them |
 //! | `derive_contract` | Derive requirements and conflicts, dunder signatures, receivers of static methods |
 //! | `patterns_and_bounds` | Match-pattern literals, list-method forms, bounds owed to bounded nominals |
 
 mod assignments;
+mod bound_static_calls;
 mod c_abi;
 mod capability_requirements;
 mod const_eval;
@@ -35,6 +37,7 @@ pub use types::{
 };
 
 pub use assignments::{chained_assignment_value_has_no_one_type, iterated_place_replacement};
+pub use bound_static_calls::rust_bound_static_call;
 pub use c_abi::{public_checked_c_call_requires_private_bridge, scoped_c_string_view_escapes};
 pub use capability_requirements::{
     AUTOMATIC_DERIVE_FIELD_CODE, DerivedMember, ENTRY_ERROR_REPORT_CODE, EqualityOwner, HASHED_COLLECTION_MEMBER_CODE,
