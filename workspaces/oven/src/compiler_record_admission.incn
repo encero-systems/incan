@@ -9,8 +9,8 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.compiler_export import CompilerExportMember, decode_compiler_export
 from pub::incan_platform.store import begin, commit, stage_put
-from files import read_bytes, read_json
-from json_fields import required_items, required_text, string_value
+from files import read_bytes
+from json_fields import required_text, string_value
 from observation import file_digest
 from sealed_set import AdmissionLimits, Profile, Record, SetSpec, export_set, verify_content_revisions
 from pub::incan_worker_host.record_directory import (
@@ -20,7 +20,6 @@ from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
 
 pub const COMPILER_RECORD_PROFILE: str = "incan.compiler-records/2"
-const EXPORT_SCHEMA: str = "incan.compiler-record-export/2"
 const COMPILER_RECORD_ORIGIN: str = "installed-toolchain"
 # Packing and installation verify one sealed inventory across both shipped profiles and all standard Loaves.
 const COMPILER_RECORD_WORK_BYTES: int = 2 * 1024 * 1024 * 1024
@@ -44,7 +43,7 @@ pub model CompilerRecordPin:
 
 
 pub def convert(
-    driver: str, installed: Path, installation: Path, typed: bool = false, portable: bool = false,
+    driver: str, installed: Path, installation: Path, portable: bool = false,
 ) -> Result[CompilerRecordPin, str]:
     """
     Admit the installed Loaves' compiler records as one sealed set, converting nothing when the toolchain ships them.
@@ -58,12 +57,12 @@ pub def convert(
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
     shipped = installed.joinpath(SHIPPED_RECORDS)
     mut converted = shipped.clone()
-    if not shipped.joinpath("index.crumb").is_file() and not shipped.joinpath("index.json").is_file():
+    if not shipped.joinpath("index.crumb").is_file():
         converted = temporary.path().joinpath("converted")
         pack_stage = match portable:
             true => Some(installation)
             false => None
-        export_records(driver, installed, converted, typed, pack_stage)?
+        export_records(driver, installed, converted, pack_stage)?
     members = read_export(converted)?
     source = temporary.path().joinpath("source")
     mut source_records = begin(store_result(snapshot(source))?)
@@ -95,34 +94,15 @@ pub def convert(
     limits = AdmissionLimits(working_bytes=COMPILER_RECORD_WORK_BYTES)
     digest = store_result(export_set(view, spec, transport, limits))?
     # The sealed set now holds every shipped object, so the input export can be released.
-    if converted.0 == shipped.0:
+    if shipped.is_dir():
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
     top = publish_directory(transport, digest, records, portable)?
     return Ok(CompilerRecordPin(root=relative, digest=digest, directory=top))
 
 
 def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
-    """The declared typed index is authoritative. A predecessor index must name the same canonical object paths."""
-    index_path = directory.joinpath("index.crumb")
-    if index_path.is_file():
-        return decode_compiler_export(read_bytes(index_path)?)
-    index = read_json(directory.joinpath("index.json"))?
-    if required_text(index, "schema")? != EXPORT_SCHEMA:
-        return Err("candidate compiler returned an unsupported record export")
-    mut members: list[CompilerExportMember] = []
-    mut seen: set[str] = set()
-    for item in required_items(index, "records")?:
-        key = required_text(item, "key")?
-        revision = required_text(item, "revision")?
-        object = required_text(item, "object")?
-        if key == "" or key in seen or len(revision) != 64 or object != f"objects/{revision}":
-            return Err(f"invalid legacy compiler record export membership {key} in {directory.0}")
-        for digit in revision:
-            if digit not in "0123456789abcdef":
-                return Err(f"invalid legacy compiler record export revision {revision} for {key}")
-        members.append(CompilerExportMember(key=key, revision=revision))
-        seen.add(key)
-    return Ok(members)
+    """Decode the selected current index; a malformed current export is refused before admission."""
+    return decode_compiler_export(read_bytes(directory.joinpath("index.crumb"))?)
 
 
 def publish_directory(transport: Path, digest: str, records: list[Record], portable: bool) -> Result[str, str]:
@@ -157,7 +137,6 @@ pub def installed_records(
     driver: str,
     installation: Path,
     shipped: Option[CompilerRecordPin],
-    typed: bool = false,
 ) -> Result[CompilerRecordPin, str]:
     """
     The installation's compiler-record set: the sealed set an archive ships, verified in place, or one converted here.
@@ -190,7 +169,7 @@ pub def installed_records(
             return Ok(CompilerRecordPin(root=pin.root, digest=pin.digest, directory=top))
         if pin.directory != "":
             return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")
-    return convert(driver, installation, installation, typed)
+    return convert(driver, installation, installation)
 
 
 pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], str]:
@@ -207,12 +186,10 @@ pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], st
 
 
 def export_records(
-    driver: str, installed: Path, output: Path, typed: bool, pack_stage: Option[Path],
+    driver: str, installed: Path, output: Path, pack_stage: Option[Path],
 ) -> Result[None, str]:
     """Have the candidate compiler validate the installed manifests and export their compiler records into `output`."""
-    mut arguments = ["--compiler-records", installed.0, output.0]
-    if typed:
-        arguments.append("--crumb-index")
+    arguments = ["--compiler-records", installed.0, output.0]
     mut command = Command.new(driver)
     command.args(arguments)
     if let Some(stage) = pack_stage:

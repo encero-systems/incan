@@ -13,14 +13,10 @@ use incan_frontend::library_manifest::{
     fact_set::{LibraryPublicationHeader, PublishedFactSet},
 };
 use internal_models_native::library_fact_archive::FactExport;
-use serde::Serialize;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod signature_pack;
 use signature_pack::SignaturePack;
-
-const EXPORT_SCHEMA: &str = "incan.compiler-record-export/2";
 
 /// Report whether every selected library is present in the record forms this driver writes. This is the descriptor
 /// handoff boundary used before a different compiler reads seed-prepared publications. No record payload is decoded;
@@ -132,20 +128,10 @@ pub(crate) fn facts(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// One value the compiler validated and Oven will place in the sealed set.
-#[derive(Serialize)]
-struct ExportedRecord {
-    key: String,
-    revision: String,
-    object: String,
-}
-
 /// Copy the exact baked records of every standard Loaf below `loaves` into the portable record export.
 pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let (installed, output, typed) = match arguments {
-        [installed, output] => (installed, output, false),
-        [installed, output, flag] if flag == "--crumb-index" => (installed, output, true),
-        _ => return Err("usage: incan-rustc-driver --compiler-records INSTALLED OUTPUT [--crumb-index]".into()),
+    let [installed, output] = arguments else {
+        return Err("usage: incan-rustc-driver --compiler-records INSTALLED OUTPUT".into());
     };
     let installed = Path::new(installed);
     let output = Path::new(output);
@@ -163,7 +149,7 @@ pub(crate) fn export(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
     let staging = tempfile::Builder::new()
         .prefix(".compiler-records-")
         .tempdir_in(parent)?;
-    build_export(installed, staging.path(), typed)?;
+    build_export(installed, staging.path())?;
     publish_export(staging.path(), output)?;
     let _ = staging.keep();
     Ok(())
@@ -178,13 +164,16 @@ fn addressable_output(output: &Path, separator: char) -> io::Result<()> {
 }
 
 /// Build all selected objects and their index inside the unpublished export directory.
-fn build_export(installed: &Path, output: &Path, typed: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn build_export(installed: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // ---- Inventory: selected manifests and one shared membership roster ----
     fs::create_dir_all(output.join("objects"))?;
     let mut manifests = manifest_paths(installed)?;
     manifests.sort();
     let mut records = Vec::new();
     let mut catalogs = BTreeMap::<String, CapabilityCatalog>::new();
     let mut sharing = SignaturePack::select(installed)?;
+
+    // ---- Objects: verified library values and their profile catalogs ----
     for path in manifests {
         let marker = fs::read(&path)?;
         let manifest_digest = format!("{:x}", Sha256::digest(&marker));
@@ -206,6 +195,8 @@ fn build_export(installed: &Path, output: &Path, typed: bool) -> Result<(), Box<
             sharing.as_mut(),
         )?;
     }
+
+    // ---- Publication: finish signatures and encode the complete typed roster ----
     if let Some(sharing) = sharing {
         sharing.finish()?;
     }
@@ -214,20 +205,8 @@ fn build_export(installed: &Path, output: &Path, typed: bool) -> Result<(), Box<
         write_object(output, key, &value, &mut records)?;
     }
     records.sort_by(|left, right| left.key.cmp(&right.key));
-    if typed {
-        let members = records
-            .into_iter()
-            .map(|record| internal_models::CompilerExportMember {
-                key: record.key,
-                revision: record.revision,
-            })
-            .collect::<Vec<_>>();
-        let encoded = internal_models::encode_compiler_export(&members)?;
-        fs::write(output.join("index.crumb"), encoded)?;
-    } else {
-        let index = json!({"schema": EXPORT_SCHEMA, "records": records});
-        fs::write(output.join("index.json"), serde_json::to_vec(&index)?)?;
-    }
+    let encoded = internal_models::encode_compiler_export(&records)?;
+    fs::write(output.join("index.crumb"), encoded)?;
     Ok(())
 }
 
@@ -362,7 +341,13 @@ mod export_tests {
         assert_eq!(fs::read_dir(parent.path())?.count(), 1);
         verify_digest_gates(&malformed, &arguments, &output)?;
         export(&arguments)?;
-        assert!(output.join("index.json").is_file());
+        let encoded = fs::read(output.join("index.crumb"))?;
+        assert!(!internal_models::decode_compiler_export(&encoded)?.is_empty());
+        let mut obsolete = arguments.to_vec();
+        obsolete.push("--crumb-index".into());
+        let refusal = export(&obsolete).err().ok_or("obsolete index flag was accepted")?;
+        assert!(refusal.to_string().starts_with("usage:"));
+        assert!(!output.join("index.json").exists());
         verify_exclusive_publish(parent.path())
     }
 
@@ -371,14 +356,14 @@ mod export_tests {
     fn verify_exclusive_publish(parent: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         let staged = parent.join("staged");
         fs::create_dir(&staged)?;
-        fs::write(staged.join("index.json"), b"staged")?;
+        fs::write(staged.join("index.crumb"), b"staged")?;
         let empty = parent.join("empty");
         fs::create_dir(&empty)?;
         let file = parent.join("file");
         fs::write(&file, b"competitor")?;
         let filled = parent.join("filled");
         fs::create_dir(&filled)?;
-        fs::write(filled.join("index.json"), b"competitor")?;
+        fs::write(filled.join("index.crumb"), b"competitor")?;
         for competitor in [&empty, &file, &filled] {
             let error = publish_export(&staged, competitor)
                 .err()
@@ -390,11 +375,11 @@ mod export_tests {
                 competitor.display()
             );
         }
-        assert_eq!(fs::read(staged.join("index.json"))?, b"staged");
+        assert_eq!(fs::read(staged.join("index.crumb"))?, b"staged");
         assert_eq!(fs::read_dir(&empty)?.count(), 0);
         assert_eq!(fs::read(&file)?, b"competitor");
         assert_eq!(fs::read_dir(&filled)?.count(), 1);
-        assert_eq!(fs::read(filled.join("index.json"))?, b"competitor");
+        assert_eq!(fs::read(filled.join("index.crumb"))?, b"competitor");
         let zero = publish_export(&staged, &parent.join("free\0name"))
             .err()
             .ok_or("publish accepted a path with a zero character")?;
@@ -402,7 +387,7 @@ mod export_tests {
         let free = parent.join("free");
         publish_export(&staged, &free)?;
         assert!(!staged.exists());
-        assert_eq!(fs::read(free.join("index.json"))?, b"staged");
+        assert_eq!(fs::read(free.join("index.crumb"))?, b"staged");
         Ok(())
     }
 
@@ -475,13 +460,13 @@ mod export_tests {
         fs::create_dir_all(output.parent().ok_or("long destination has no parent")?)?;
         let staged = parent.path().join("staged");
         fs::create_dir(&staged)?;
-        fs::write(staged.join("index.json"), b"staged")?;
+        fs::write(staged.join("index.crumb"), b"staged")?;
         let refused = |competitor: &str| -> Result<(), Box<dyn std::error::Error>> {
             let error = publish_export(&staged, &output)
                 .err()
                 .ok_or_else(|| format!("publish replaced a long {competitor}"))?;
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{competitor}: {error}");
-            assert_eq!(fs::read(staged.join("index.json"))?, b"staged");
+            assert_eq!(fs::read(staged.join("index.crumb"))?, b"staged");
             Ok(())
         };
         fs::create_dir(&output)?;
@@ -493,13 +478,13 @@ mod export_tests {
         assert_eq!(fs::read(&output)?, b"competitor");
         fs::remove_file(&output)?;
         fs::create_dir(&output)?;
-        fs::write(output.join("index.json"), b"competitor")?;
+        fs::write(output.join("index.crumb"), b"competitor")?;
         refused("filled directory")?;
-        assert_eq!(fs::read(output.join("index.json"))?, b"competitor");
+        assert_eq!(fs::read(output.join("index.crumb"))?, b"competitor");
         fs::remove_dir_all(&output)?;
         publish_export(&staged, &output)?;
         assert!(!staged.exists());
-        assert_eq!(fs::read(output.join("index.json"))?, b"staged");
+        assert_eq!(fs::read(output.join("index.crumb"))?, b"staged");
         fs::remove_dir_all(verbatim_path(&root)?)?;
         Ok(())
     }
@@ -516,7 +501,7 @@ mod export_tests {
         let parent = tempfile::tempdir()?;
         let staged = parent.path().join("staged");
         fs::create_dir(&staged)?;
-        let held = staged.join("index.json");
+        let held = staged.join("index.crumb");
         fs::write(&held, b"staged")?;
         let bound = PUBLISH_PAUSE * (PUBLISH_ATTEMPTS - 1);
         let hold = |release: mpsc::Receiver<()>| -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
@@ -554,7 +539,7 @@ mod export_tests {
         publish_export(&staged, &published)?;
         releaser.join().map_err(|_| "the releaser panicked")?;
         holder.join().map_err(|_| "the holder panicked")?;
-        assert_eq!(fs::read(published.join("index.json"))?, b"staged");
+        assert_eq!(fs::read(published.join("index.crumb"))?, b"staged");
         Ok(())
     }
 
@@ -668,7 +653,7 @@ fn export_manifest(
     path: &Path,
     manifest_digest: &str,
     name: &str,
-    records: &mut Vec<ExportedRecord>,
+    records: &mut Vec<internal_models::CompilerExportMember>,
     mut catalog: Option<&mut CapabilityCatalog>,
     sharing: Option<&mut SignaturePack>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -716,7 +701,7 @@ fn write_object(
     output: &Path,
     key: String,
     bytes: &[u8],
-    records: &mut Vec<ExportedRecord>,
+    records: &mut Vec<internal_models::CompilerExportMember>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     write_verified_object(output, key, bytes, hex::encode(Sha256::digest(bytes)), records)
 }
@@ -727,7 +712,7 @@ fn write_verified_object(
     key: String,
     bytes: &[u8],
     revision: String,
-    records: &mut Vec<ExportedRecord>,
+    records: &mut Vec<internal_models::CompilerExportMember>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let object = format!("objects/{revision}");
     let path = output.join(&object);
@@ -738,6 +723,6 @@ fn write_verified_object(
     } else {
         fs::write(&path, bytes)?;
     }
-    records.push(ExportedRecord { key, revision, object });
+    records.push(internal_models::CompilerExportMember { key, revision });
     Ok(())
 }

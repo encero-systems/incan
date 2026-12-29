@@ -1,0 +1,9 @@
+[project]
+name = "compiler-export-fixture"
+version = "1.0.0"
+
+[project.scripts]
+main = "main.incn"
+
+[dependencies]
+internal_models = { path = "../../../../../loaves/compiler/internal_models" }

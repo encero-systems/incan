@@ -235,7 +235,7 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     # without them, and the target host seals them when it packs the installation again.
     if sealing != "":
         manifests = stage.parent().joinpath(f"{stage.name()}-manifests")
-        sealed = sealed_records(sealing, stage, manifests, toolchain.compiler_record_export_crumb)
+        sealed = sealed_records(sealing, stage, manifests)
         if manifests.is_dir():
             remove_dir_all(manifests.0).map_err((error) => f"cannot remove staged manifests {manifests.0}: {error}")?
         records = sealed?
@@ -683,10 +683,10 @@ def restate_archive_transport(path: Path) -> Result[tuple[str, str, str, str], s
     return Ok((facts.0, digest, archive.0, result.record_set_payload))
 
 
-def sealed_records(driver: str, stage: Path, manifests: Path, typed: bool) -> Result[CompilerRecordPin, str]:
+def sealed_records(driver: str, stage: Path, manifests: Path) -> Result[CompilerRecordPin, str]:
     """Seal the compiler records of the staged Loaves into the stage, exporting them from a view of their manifests."""
     shipped_manifests(stage, manifests)?
-    return convert(driver, manifests, stage, typed, portable=true)
+    return convert(driver, manifests, stage, portable=true)
 
 
 def stage_rust_std_dispatch(directory: Path, stage: Path) -> Result[Option[str], str]:
@@ -1222,7 +1222,7 @@ def install_unpacked(
                 return Err(f"native library {', '.join(sorted(libraries))}: {reason}")
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
-    pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?
+    pin = installed_records(toolchain.driver, stage, shipped_pin(document)?)?
     document = read_json(stage.joinpath("toolchain.json"))?
     document = replaced(document, "compiler_records", pin.to_json())?
     write_json(stage.joinpath("toolchain.json"), document)?

@@ -75,7 +75,7 @@ pub def rust_record_digest(cache: str) -> str:
 
 pub def needs_program_rust_records(unit: Borrowed[UnitDescription], reach: Borrowed[SourceGraph]) -> Result[bool, str]:
     """Whether the program can demand Rust facts beyond its compiler generation."""
-    roots = [required_text(item, "crate")? for item in reach.imports.unwrap_or([])]
+    roots = [item.crate_name for item in reach.imports.unwrap_or([])]
     mutable_roots = [root for root in roots + unit.rust_crates if root not in ["std", "core", "alloc"]]
     return Ok(unit.rust_public_records or len(mutable_roots) > 0)
 
@@ -91,7 +91,7 @@ pub def bind_program_rust_records(
         None => return Ok(unit)
     if not needs_program_rust_records(unit, reach)?:
         return Ok(unit)
-    roots = [required_text(item, "crate")? for item in reach.imports.unwrap_or([])]
+    roots = [item.crate_name for item in reach.imports.unwrap_or([])]
     demand = sorted([surface for surface in reach.surfaces.values()])
     prior_index = match previous:
         Some(snapshot) => snapshot.index

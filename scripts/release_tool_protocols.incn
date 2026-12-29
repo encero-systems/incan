@@ -18,6 +18,9 @@ pub const PROTOCOL_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src",
     "loaves/compiler/internal_models_native/src",
     "workspaces/oven/src/installation_capability.incn",
+    # Retiring an old writer is a form change even when its replacement codec already existed in the seed.
+    "loaves/toolchain/incan-rustc-driver/src/compiler_records.rs",
+    "workspaces/oven/src/search_index.incn",
 ]
 const PREFIX: str = "\"incan."
 

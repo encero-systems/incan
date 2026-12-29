@@ -4,54 +4,32 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::SEARCH_INDEX_SCHEMA;
 use crate::error::{CliError, CliResult};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyIndex {
-    schema: String,
-    search: Vec<PathBuf>,
-}
-
-/// Reads a search index's directories after checking that its bytes hash to the digest its file is named by. A
-/// `.crumb` file is decoded as a Crumb and refused above 64 MiB; any other is read as the legacy JSON index.
+/// Read only the typed index, bounded at 64 MiB, after authenticating its exact bytes against its content name.
+/// Old retained paths are discarded by Oven before a unit selects an index; malformed selected bytes are refused.
 pub(super) fn read_search_index(path: &Path) -> CliResult<Vec<PathBuf>> {
-    let current = path.extension().and_then(|e| e.to_str()) == Some("crumb");
-    let bytes = if current {
-        let file = fs::File::open(path).map_err(|e| failed(path, e))?;
-        let limit = 64 * 1024 * 1024;
-        if file.metadata().map_err(|e| failed(path, e))?.len() > limit {
-            return Err(failed(path, "Crumb index exceeds 64 MiB"));
-        }
-        let mut bytes = Vec::new();
-        file.take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| failed(path, e))?;
-        if !u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
-            return Err(failed(path, "Crumb index exceeds 64 MiB"));
-        }
-        bytes
-    } else {
-        fs::read(path).map_err(|e| failed(path, e))?
-    };
+    let file = fs::File::open(path).map_err(|error| failed(path, error))?;
+    let limit = 64 * 1024 * 1024;
+    if file.metadata().map_err(|error| failed(path, error))?.len() > limit {
+        return Err(failed(path, "Crumb index exceeds 64 MiB"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| failed(path, error))?;
+    if !u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
+        return Err(failed(path, "Crumb index exceeds 64 MiB"));
+    }
     let named = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
     if hex::encode(Sha256::digest(&bytes)) != named {
         return Err(failed(path, "does not match the digest it is named by"));
     }
-    if current {
-        return internal_models::decode_search_paths(&bytes)
-            .map(|paths| paths.into_iter().map(PathBuf::from).collect())
-            .map_err(|error| failed(path, error));
-    }
-    let index: LegacyIndex = serde_json::from_slice(&bytes).map_err(|error| failed(path, error))?;
-    if index.schema != SEARCH_INDEX_SCHEMA {
-        return Err(failed(path, "unsupported legacy search index schema"));
-    }
-    Ok(index.search)
+    internal_models::decode_search_paths(&bytes)
+        .map(|paths| paths.into_iter().map(PathBuf::from).collect())
+        .map_err(|error| failed(path, error))
 }
 
 /// Builds the failure that names the unreadable search index and why it was refused.
@@ -61,8 +39,9 @@ fn failed(path: &Path, reason: impl std::fmt::Display) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Digest, PathBuf, SEARCH_INDEX_SCHEMA, Sha256, fs, read_search_index};
+    use super::{Digest, PathBuf, Sha256, fs, read_search_index};
 
+    /// Admit current paths only, preserving exact names, bounds and content authentication.
     #[test]
     fn search_roots_preserve_generation_and_digest() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
@@ -73,16 +52,23 @@ mod tests {
         fs::write(&path, &bytes)?;
         assert_eq!(read_search_index(&path)?, expected);
 
-        let old = serde_json::to_vec(&serde_json::json!({"schema":SEARCH_INDEX_SCHEMA, "search":roots}))?;
+        let old = br#"{"schema":"incan.search-index/1","search":["/old"]}"#;
         let legacy = scratch.path().join(format!("{:x}.json", Sha256::digest(&old)));
         fs::write(&legacy, &old)?;
-        assert_eq!(read_search_index(&legacy)?, expected);
+        assert!(read_search_index(&legacy).is_err());
         let crossed = legacy.with_extension("crumb");
         fs::write(&crossed, &old)?;
         assert!(read_search_index(&crossed).is_err());
         fs::write(&path, &old)?;
         assert!(read_search_index(&path).is_err());
-        assert!(internal_models::encode_search_paths(&vec!["z".to_owned(), "a".to_owned()]).is_err());
+        assert!(internal_models::encode_search_paths(&["z".to_owned(), "a".to_owned()]).is_err());
+        let truncated = &bytes[..bytes.len() - 1];
+        let broken = scratch.path().join(format!("{:x}.crumb", Sha256::digest(truncated)));
+        fs::write(&broken, truncated)?;
+        assert!(read_search_index(&broken).is_err());
+        let oversized = scratch.path().join("oversized.crumb");
+        fs::File::create(&oversized)?.set_len(64 * 1024 * 1024 + 1)?;
+        assert!(read_search_index(&oversized).is_err());
         Ok(())
     }
 }

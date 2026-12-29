@@ -12,7 +12,7 @@ from std.encoding.hex import hexlify
 from std.hash import sha256
 from pub::internal_models.unit_document import encode_unit_document
 from home import unit_ledger
-from json_fields import array_value, required_items, required_text, string_value
+from json_fields import array_value, required_items, string_value
 from graph_queries import text
 from loaf_local_graph import unique
 from manifest_vocabulary import manifest_vocabulary
@@ -308,7 +308,7 @@ pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph
     mut imported_abi = take(selected.rust_fact_imported_abi)
     if let Some(collected) = graph:
         if let Some(imports) = collected.imports:
-            requested = set([required_text(item, "crate")? for item in imports])
+            requested = set([item.crate_name for item in imports])
             facades = [native for native in facades if native.name in requested]
             if len(requested) == 0:
                 imported_abi = ""

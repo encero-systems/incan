@@ -519,7 +519,7 @@ fn print_failure(message: &str) {
     }
 }
 
-/// Print the authored Incan sources under one path as a JSON list, the files a formatting run selects, and return
+/// Write the authored Incan sources under one path as a typed path list, the files a formatting run selects, and return
 /// status zero. A short-lived process and the resident worker share this exact path.
 pub(crate) fn source_files(arguments: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
     let [path] = arguments else {
@@ -527,7 +527,14 @@ pub(crate) fn source_files(arguments: &[String]) -> Result<i32, Box<dyn std::err
     };
     let path = std::path::absolute(path)?;
     let files = command_format::source_files(&path).map_err(|error| error.message)?;
-    println!("{}", serde_json::to_string(&files)?);
+    use std::io::Write;
+    let paths = files
+        .iter()
+        .map(|path| rust_imports::source_path(path))
+        .collect::<Result<_, _>>()?;
+    std::io::stdout().write_all(&internal_models::encode_source_files(&internal_models::SourceFiles {
+        paths,
+    })?)?;
     Ok(0)
 }
 

@@ -367,7 +367,7 @@ Every field is present. An optional field holds `None` when absent.
 | `rust_admission_refusals` | List of records | Local Rust crates whose facts checked metadata may not read, each with `crate`, `reason` (`missing` or `stale`), the `changed` input kinds and the `linked` path to it. |
 | `externs` | List of records | Exact native bindings, each with string `name` and `path`. |
 | `search`, `rust_abi` | Lists of strings | Additional native search directories and Rust ABI cache paths. |
-| `search_index` | Optional string | The toolchain generation's search index path. The default index is `incan.search-index/1` JSON. When `INCAN_DESCRIBE_SEARCH_INDEX=crumb` is set and the selected compiler supports it, the index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. `search` lists directories beyond this index. |
+| `search_index` | Optional string | The toolchain generation's search index path. The index is `incan.search-index/2` Crumb. The filename contains the SHA-256 of the file bytes. The compiler refuses indexes larger than 64 MiB or whose bytes do not match that digest. `search` lists directories beyond this index. |
 | `graph_rust_demand` | Optional string | The selected Rust record set the compiler reads. |
 | `toolchain_access` | Record | The rustc-internal access the Loaf declares: lists of strings `unstable_features`, `toolchain_components` and `sysroot_dependencies`. |
 
