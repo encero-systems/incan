@@ -236,8 +236,11 @@ impl BodyBuilder<'_, '_> {
                     let place = self.lower_expr_to_place(expression, scope, out);
                     self.authenticate_input_place(&place, &root, &fields, &elements)?;
                     let place = self.through_borrow_local(place, argument.access);
-                    if argument.access == IncanInputAccess::Inferred && argument.copies_if_overlapping {
-                        // Keep the checked ordinary read available for call-copy settlement before its owner moves.
+                    if argument.access == IncanInputAccess::Inferred
+                        && (argument.ordinary_read || argument.copies_if_overlapping)
+                    {
+                        // Preserve the source's ordinary value settlement. A classified read does not need an
+                        // overlapping second input to retain its independent-read authority.
                         self.source_place_operand(place, &ty, hir_span(expression.span))
                     } else {
                         self.explicit_place_operand(place, &ty, argument.access, expression)?

@@ -32,7 +32,7 @@ pub class Sha256Hasher with ByteDigestHasher:
 
     pub def update_view(mut self, view: MappedView) -> None:
         """Add the bytes of `view` without copying them out of the mapping."""
-        Digest.update(self.handle, view.0)
+        Digest.update(self.handle, view.0.as_bytes())
 
     def finalize_bytes(mut self) -> bytes:
         """Return the current digest and reset this handle for another byte stream."""

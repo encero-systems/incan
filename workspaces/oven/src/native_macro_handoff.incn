@@ -753,18 +753,19 @@ def start_exchange(parent: Path) -> Result[tuple[TemporaryDirectory, Option[File
 
 
 pub def start_pipe(
-    mut command: BorrowedMut[Command], grant: CompilerGrant, mode: MacroMode,
+    mut command: BorrowedMut[Command], grant: Borrowed[CompilerGrant], mode: MacroMode,
 ) -> Result[tuple[int, Arc[Mutex[Option[CompilerPipe]]]], str]:
     """
     Move the native child into the same owned, shared slot used by Oven's other process handles. A governed compiler
     runs its own job only and never reaches the request's pool: it lives across the compiles it serves, and its job
-    pipe is fixed at its start, so any tokens it took would stay out of the pool while it sits idle.
+    pipe is fixed at its start, so any tokens it took would stay out of the pool while it sits idle. The caller retains
+    the grant receipt; the native start receives its own lists while this function borrows that receipt.
     """
     if mode == MacroMode.Governed:
         withhold_request_jobs(command)
-        compiler = CompilerPipe.governed(command, grant.read, grant.directories, grant.write, grant.execute).map_err(
-            (error) => str(error),
-        )?
+        compiler = CompilerPipe.governed(
+            command, grant.read.clone(), grant.directories.clone(), grant.write.clone(), grant.execute.clone(),
+        ).map_err((error) => str(error))?
         return Ok((int(compiler.pid()), Arc.new(Mutex.new(Some(compiler)))))
     compiler = CompilerPipe.relaxed(command).map_err((error) => str(error))?
     return Ok((int(compiler.pid()), Arc.new(Mutex.new(Some(compiler)))))

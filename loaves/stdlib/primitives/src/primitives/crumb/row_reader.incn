@@ -33,7 +33,8 @@ pub class RowSet:
         description its root reaches differs from the one it was written with.
         """
         bytes_left, elements_left = budget.codec_allowance()
-        admission = self.native.item_view(view.0, bytes_left, elements_left, budget.depth_allowance())
+        # The native admission retains a shared mapping anchor; the original view remains available below.
+        admission = self.native.item_view(view.0.clone(), bytes_left, elements_left, budget.depth_allowance())
         budget.charge_bytes(admission.bytes_charged).map_err((e) => primitive(e, admission.offset))?
         budget.charge_elements(admission.elements_charged).map_err((e) => primitive(e, admission.offset))?
         if not admission.admitted():
@@ -149,7 +150,8 @@ def admit(
     mut budget: Budget,
 ) -> Result[tuple[RowSet, int], BinaryError]:
     """Hand the native codec the view's bytes, each supplied description D-encoded, and the registered kinds."""
-    mut request = RowRequest.from_view(view.0, require_sealed, exact)
+    # Clone the shared anchor, without copying the mapped bytes the request retains.
+    mut request = RowRequest.from_view(view.0.clone(), require_sealed, exact)
     # Native admission receives only the allowance left after preparing the caller's descriptions.
     for description in supplied:
         budget.charge_elements(1).map_err((e) => primitive(e, 0))?

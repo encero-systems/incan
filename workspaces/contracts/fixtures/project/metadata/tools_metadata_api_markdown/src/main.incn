@@ -1,4 +1,4 @@
-# behavior: API Markdown renders checked module-qualified types (#3863), overload bounds, and multiple bounds (#1033)
+# behavior: API Markdown preserves checked types (#3863), bounds, and rich callable slots (#1033)
 # cli-commands:
 #   tools metadata api src/main.incn --format markdown
 # expect-stdout:
@@ -24,6 +24,18 @@
 #
 #   ```incan
 #   pub type CandidatePath = Path
+#   ```
+#
+#   ### `Renderer`
+#
+#   ```incan
+#   pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str] (read-only)
+#   ```
+#
+#   ### `VariadicRender`
+#
+#   ```incan
+#   pub type VariadicRender = Callable[(text: str, /, *rest: str, limit: int = ..., **options: int) -> str] (read-only)
 #   ```
 #
 #   ### `open_path`
@@ -79,6 +91,10 @@ pub const LIMIT: int = 3
 pub const FALLBACK: Option[fs.Path] = None
 
 pub type CandidatePath = fs.Path
+
+pub type Renderer = Callable[(text: str, /, *, limit: int = ...) -> str]
+
+pub type VariadicRender = Callable[(text: str, /, *rest: str, limit: int = ..., **options: int) -> str]
 
 pub def open_path(value: fs.Path) -> fs.Path:
     """Return a path."""

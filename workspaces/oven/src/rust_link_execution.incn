@@ -22,7 +22,9 @@ pub def compile_link_object(invocation: LinkInvocation) -> Result[ArchiveObject,
         return Err(f"{invocation.program.0}: selected compiler executable changed before launch")
     mut command = Command.new(invocation.program.0)
     command.current_dir(invocation.cwd.0)
-    command.args(invocation.arguments)
+    # The command retains its argument text while the invocation keeps its source list.
+    for argument in invocation.arguments:
+        command.arg(argument)
     clear_environment(command)
     command.env("LC_ALL", "C")
     command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())

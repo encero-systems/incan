@@ -106,13 +106,13 @@ pub def view_bytes(view: MappedView) -> bytes:
 
 
 pub def view_request(view: MappedView, sealed: bool, strict: bool) -> RowRequest:
-    """Start a native row request over the view's immutable backing without copying it."""
-    return RowRequest.from_view(view.0, sealed, strict)
+    """Retain a shared mapping anchor for the request without copying the immutable bytes."""
+    return RowRequest.from_view(view.0.clone(), sealed, strict)
 
 
 pub def item_view(dictionary: Borrowed[RowAdmission], view: MappedView, bytes: int, elements: int, depth: int) -> RowAdmission:
-    """Admit one bare item over the view's immutable backing, under the dictionary `dictionary` admitted."""
-    return dictionary.item_view(view.0, bytes, elements, depth)
+    """Admit one bare item under the dictionary, retaining a shared anchor without copying its mapped bytes."""
+    return dictionary.item_view(view.0.clone(), bytes, elements, depth)
 
 
 pub def row_count(rows: RowSet) -> int:

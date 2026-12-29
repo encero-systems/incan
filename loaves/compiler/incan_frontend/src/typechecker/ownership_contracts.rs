@@ -527,7 +527,8 @@ impl TypeChecker {
             ordinary_places,
         );
         self.native_borrow_pass = false;
-        let view_refused = !reports.view_errors.is_empty();
+        let view_refused = !reports.view_errors.is_empty() || !reports.input_errors.is_empty();
+        self.errors.extend(reports.input_errors);
         self.errors.extend(reports.view_errors);
         let output = self.settled_input_flow(
             graph,

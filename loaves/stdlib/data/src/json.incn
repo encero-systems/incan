@@ -476,7 +476,7 @@ pub type JsonValue = newtype RustJsonValue with Index[str, Option[JsonValue]], I
 
     pub def equals(self, other: JsonValue) -> bool:
         """Return deterministic structural equality."""
-        return self.0.equals(other.0)
+        return self.0 == other.0
 
 
 pub def parse(source: str) -> Result[JsonValue, JsonError]:

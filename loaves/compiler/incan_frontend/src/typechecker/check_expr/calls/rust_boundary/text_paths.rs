@@ -41,7 +41,7 @@ impl TypeChecker {
 
     /// Follow the checked newtype declarations, substituting their own generic inputs once per layer. Cycles are
     /// already refused at declaration checking; the visited set also closes this query on incomplete declarations.
-    fn text_path_source(&self, argument: &ResolvedType) -> bool {
+    pub(in crate::typechecker::check_expr::calls) fn text_path_source(&self, argument: &ResolvedType) -> bool {
         let mut value = argument.clone();
         let mut visited = std::collections::HashSet::new();
         loop {

@@ -231,6 +231,18 @@ pub fn collect_library_modules_detailed_with_vocabulary_source(
     collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
 }
 
+/// Check the same source set for metadata with its authored entry identity, before checking fixes declaration paths.
+/// Ordinary library publication keeps its canonical package root; inspection retains a selected `main` as `main`.
+pub fn collect_source_metadata_modules(
+    path: PathBuf,
+    session: &CompilationSession,
+    selected_vocabulary_source: Option<&Path>,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
+    let seeds = library_seeds::metadata_source_seeds(&path, session, selected_vocabulary_source)
+        .map_err(CliDiagnosticFailure::from)?;
+    collect_seeded_library(path, session, seeds, &mut SourceGraphReads::default())
+}
+
 /// Report library roots and source reads from the same collection that supplies modules to the checker.
 /// A failed collection retains the reads and probes made before the diagnostic.
 pub fn collect_library_source_graph(
