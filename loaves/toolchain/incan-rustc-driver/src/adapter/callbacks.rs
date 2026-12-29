@@ -23,8 +23,9 @@ fn replace_plan(tcx: TyCtxt<'_>, active: &mut Arc<PlanReader>, plan: Plan, infer
 
 impl Callbacks {
     /// Declare checked callables before their program entries, retaining typed function-span failures across fatal
-    /// errors. A program groups callables into fixed modules by stable compiler definition identity: rustc forms
-    /// codegen units per module without repartitioning unrelated definitions as files or declaration counts change.
+    /// errors. A program or a library groups callables into fixed modules by stable compiler definition identity:
+    /// rustc forms codegen units per module without repartitioning unrelated definitions as files or declaration
+    /// counts change.
     pub(super) fn declare_callables(
         &self,
         compiler: &interface::Compiler,

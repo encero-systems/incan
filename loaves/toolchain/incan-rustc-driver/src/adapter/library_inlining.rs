@@ -21,7 +21,7 @@ pub(super) fn cross_crate_inlinable(tcx: TyCtxt<'_>, def: LocalDefId) -> bool {
     if options.incremental.is_some()
         || options.unstable_opts.inline_mir == Some(false)
         || tcx.def_kind(def) != DefKind::Fn
-        || !tcx.parent(def.to_def_id()).is_crate_root()
+        || !super::rustc_queries::placeholders::unit_scope(tcx, def.to_def_id())
         || !tcx.visibility(def).is_public()
         || tcx.generics_of(def).requires_monomorphization(tcx)
         || !tcx.is_mir_available(def)

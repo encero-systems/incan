@@ -310,7 +310,21 @@ pub(crate) fn partition_module(index: usize, items: Vec<Box<ast::Item>>, span: S
     scope.vis.kind = ast::VisibilityKind::Inherited;
     let mut contents: ThinVec<Box<ast::Item>> = ThinVec::with_capacity(items.len() + 1);
     contents.push(scope);
-    contents.extend(items);
+    // A private callable is visible to its crate, as it would be at the root, so the root's glob below names it for
+    // every caller in the crate: a Rust facet or a bridge calls a library's open callable by its root path.
+    contents.extend(items.into_iter().map(|mut callable| {
+        if matches!(callable.vis.kind, ast::VisibilityKind::Inherited) {
+            callable.vis.kind = ast::VisibilityKind::Restricted {
+                path: Box::new(ast::Path::from_ident(rustc_span::Ident::new(
+                    rustc_span::symbol::kw::Crate,
+                    span,
+                ))),
+                id: ast::DUMMY_NODE_ID,
+                shorthand: true,
+            };
+        }
+        callable
+    }));
     let module = item(
         ast::ItemKind::Mod(
             ast::Safety::Default,

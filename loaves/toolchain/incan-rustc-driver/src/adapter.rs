@@ -121,8 +121,7 @@ struct Callbacks {
     codegen_started: Option<std::time::Instant>,
     /// The link's uniquely issued file and any earlier group admitted under the same private holder.
     completed_objects: Option<(std::fs::File, BTreeMap<String, stable_link::PreviousObject>)>,
-    /// A program has no consumers of its item paths, so its callables may live in per-file modules. A library's paths
-    /// are published, and a test harness selects each test by its module path.
+    /// Whether the unit's callables live in the fixed partition modules, see [`groups_callables`].
     partition: bool,
     /// Record-backed definitions and tracked inputs transferred to the compiler thread at session creation.
     reader: Option<Arc<PlanReader>>,
@@ -182,7 +181,7 @@ pub(crate) fn compile_positioned_fixture(
             injected_bodies,
             report,
             compact_definitions,
-            kind == UnitKind::Program,
+            groups_callables(kind),
         )
         .map_err(DriverError::Invocation)
     })
@@ -200,6 +199,14 @@ fn validate_compile_plan(
     write_validation_report(&declarations, &plan.functions, kind)?;
     validation::validate(&declarations, &plan.functions, kind != UnitKind::Program)?;
     validate_crate_name(crate_name)
+}
+
+/// Whether a unit's callables are grouped into the fixed partition modules and re-exported at the crate root. A
+/// program's and a library's are: rustc forms a codegen unit per module, so an edit to one function leaves the code of
+/// the other partitions as it was, and the root re-export keeps every path a library publishes. A test harness selects
+/// each test by its module path, so a test unit keeps the root layout.
+fn groups_callables(kind: UnitKind) -> bool {
+    kind != UnitKind::Test
 }
 
 /// Observe one completed native unit on the request thread that owns the invocation trace.
