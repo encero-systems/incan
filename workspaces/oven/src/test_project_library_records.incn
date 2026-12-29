@@ -4,7 +4,8 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from files import make_directory, read_bytes, write
+from files import make_directory, read, read_bytes, write
+from json_fields import required_text
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from home import dependency_artifact_dir
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -155,6 +156,59 @@ pub def test_an_entry_body_edit_rebuilds_only_the_library_body() -> Result[None,
     if bakery.joinpath("CURRENT").is_file():
         stop_example_engine(binary, bakery)?
     return outcome
+
+
+pub def test_a_refused_library_leaves_its_first_error_in_the_programs_report() -> Result[None, str]:
+    """
+    A library module outside a program's reach never stops that program, and the build says why it went without the
+    library.
+
+    1. A module nothing imports is refused: the program runs, and its report and trace name the library's first error.
+    2. The next command, whose inputs are unchanged, runs the program it already built.
+    3. With the module mended the program links the library again through its records.
+    """
+    scratch = scratch_directory()?
+    project = scratch.path().joinpath("project")
+    bakery = scratch.path().joinpath("bakery")
+    trace = scratch.path().joinpath("trace")
+    make_directory(trace)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    make_project(project, 7)?
+    outcome = run_beside_a_refused_library(binary, project, bakery, trace)
+    if bakery.joinpath("CURRENT").is_file():
+        stop_example_engine(binary, bakery)?
+    return outcome
+
+
+def run_beside_a_refused_library(binary: str, project: Path, bakery: Path, trace: Path) -> Result[None, str]:
+    """Run the program beside a refused module, again unchanged, and after the module is mended."""
+    # 1. The warning-free module has one error, on its second line.
+    write(project.joinpath("src/extra.incn"), "pub def extra() -> int:\n    return \"invalid\"\n")?
+    completed = Command
+        .new(binary)
+        .args(["run", project.joinpath("src/main.incn").0, "--engine-report"])
+        .current_dir(project.0)
+        .env("INCAN_BAKERY", bakery.0)
+        .env("OVEN_ENGINE_BINARY", binary)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    assert completed.status.success(), "a refused library stopped a program outside the refusal's reach"
+    reuse = required_text(command_proof(completed.stdout)?, "checker_reuse")?
+    assert reuse.startswith("whole-unit: shared library refused: route_edit library: type error: "), reuse
+    assert "extra.incn:2:" in reuse, reuse
+    mut traced = false
+    for file in io_result(trace.glob("engine-oven-*.jsonl"))?:
+        if "whole-unit compile (shared library refused: route_edit library: type error: " in read(file)?:
+            traced = true
+    assert traced, "no trace event carries the library's refusal"
+    # 2. An unchanged command reuses the program without asking for the library.
+    assert run_program(binary, project, bakery)? == b"7\n"
+    # 3. `run_counts` refuses a unit compiled without records.
+    write(project.joinpath("src/extra.incn"), "pub def extra() -> int:\n    return 11\n")?
+    write_provider(project, 9)?
+    _ = run_counts(binary, project, bakery, "src/main.incn", "9\n")?
+    return Ok(None)
 
 
 def count_own_entry_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:

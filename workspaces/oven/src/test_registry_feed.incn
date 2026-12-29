@@ -25,7 +25,7 @@ from store_path_conversion import claim, snapshot
 from registry_observation_record import ObservationRecord
 from registry_trust import StatementKind, statement_payload
 from registry_feed import FeedReader, VerifiedAudit, segment_file
-from registry_feed_fixtures import FeedFixture, verify_line_form
+from test_registry_feed_fixtures import FeedFixture, verify_line_form
 from registry_feed_lines import FeedEnvelope
 from scratch import scratch_directory
 

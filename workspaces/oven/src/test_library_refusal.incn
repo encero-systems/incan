@@ -1,0 +1,34 @@
+"""A refused shared library is named by the first error its compiler printed."""
+
+from library_refusal import first_error
+
+
+pub def test_the_first_error_is_named_with_its_place() -> None:
+    """Warnings before the error are passed over, and later errors are not reported."""
+    diagnostics = """warning: unused import
+  --> /work/src/early.incn:1:1
+    |
+
+error: Unknown `pub::` library `fixtures`
+  --> /work/src/late.incn:7:1
+    |
+  7 | from pub::fixtures import Writer
+
+type error: Unknown symbol 'Writer'
+  --> /work/src/late.incn:9:5
+"""
+    assert first_error(diagnostics, 1) == "error: Unknown `pub::` library `fixtures` at /work/src/late.incn:7:1"
+
+
+pub def test_each_error_kind_opens_a_refusal() -> None:
+    """A checker's, a parser's and the native compiler's error headlines are all recognized."""
+    for headline in [
+        "type error: wrong", "syntax error: unexpected", "error[E0308]: mismatched types", "error: failed",
+    ]:
+        assert first_error(f"warning: earlier\n{headline}\n", 1) == headline
+
+
+pub def test_a_refusal_without_an_error_headline_still_has_a_reason() -> None:
+    """Another message is named by its first line, and a silent compiler by the code it exited with."""
+    assert first_error("\ncannot open the unit\nmore\n", 1) == "cannot open the unit"
+    assert first_error("", 101) == "the compiler exited with 101 and printed no diagnostic"

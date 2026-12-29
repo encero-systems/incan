@@ -662,7 +662,7 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 | `body_ir_evaluations` | Integer | Fresh executable owner frames and fallback owners reported by compiler-output admission; checking-only pairs contribute zero. |
 | `native_bakes` | Integer | Successful native units published by this request. |
 | `reusable_declarations`, `all_declarations` | Integers | The declarations the checker could reuse, and all declarations it checked. |
-| `checker_reuse` | String | The checker's summary, `N/M reusable declarations`. |
+| `checker_reuse` | String | The checker's summary, `N/M reusable declarations`, or `whole-unit: REASON` for a unit compiled whole. When a program's shared project library was refused, the reason names that library and its first error. |
 | `artifact_refusals` | Object | Each checked-artifact family the checker could not record for reuse, with its count. |
 | `source_stats`, `source_reads`, `source_hashes`, `source_listings` | Integers | Editable-input operations counted by request capture, including configuration and the toolchain pin. |
 | `epoch_reads` | Integer | `1` when the request's source epoch was read from the bakery rather than taken from its own capture, otherwise `0`. |

@@ -189,10 +189,10 @@ def prepared_unit(
     mut toolchain = toolchain_for(unit)?
     io_result(output.mkdir(true, true))?
     toolchain.console = output.joinpath("preparation").0
-    ready, code = prepare_project_library(unit, toolchain)?
-    if code != 0:
-        return Err(project_library_refusal(code))
-    return Ok((prepare_native(ready, toolchain)?, toolchain))
+    linked = prepare_project_library(unit, toolchain)?
+    if linked.code != 0:
+        return Err(project_library_refusal(linked.code))
+    return Ok((prepare_native(linked.unit, toolchain)?, toolchain))
 
 
 def test_operands(options: Options, runner: RunnerOptions, output: Path) -> Result[list[JsonValue], str]:
