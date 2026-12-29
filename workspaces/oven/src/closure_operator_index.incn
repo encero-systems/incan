@@ -20,7 +20,6 @@ pub def selected_operator_index(index: str, admitted: RegistryUnits) -> Result[S
     if not document.is_file() or document.is_symlink():
         return Err(f"{index}: the explicitly selected index has no physical registry public root")
     reader = IndexReader.open(root)?
-    reader.require_operator_schema()?
     issuer = "sha256:" + reader.authority.registry
     verified = configured_root(issuer, reader.authority.root)?
     if installed_loaves_pub(issuer, admitted)?:

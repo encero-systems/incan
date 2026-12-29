@@ -51,9 +51,12 @@ pub def declare_tree_registry(
 
 
 pub def registry_publication_context(
-    context: NativeContext, scratch: Option[TemporaryDirectory],
+    context: NativeContext, scratch: Borrowed[Option[TemporaryDirectory]],
 ) -> NativeContext:
-    """Reuse a transition's staged index and source plan in later supply publication without staging either again."""
+    """
+    Reuse a transition's staged index and source plan in later supply publication without staging either again.
+    Borrow the scratch owner so the caller retains its files until publication and its lock children finish.
+    """
     if let Some(directory) = scratch:
         mut publication = context.clone()
         publication.lane = directory.path()

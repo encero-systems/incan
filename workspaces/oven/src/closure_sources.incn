@@ -290,11 +290,9 @@ def selected_manifest(
         return Err(f"{source.loaf} {source.version}: source registry differs from selected index issuer")
     names = source.loaf.split("/")
     mut found: list[IndexRow] = []
-    mut version_rows = 0
     for value in package.records:
         if value.version()? != source.version:
             continue
-        version_rows += 1
         if value.revision()? == source.revision:
             found.append(value)
     if len(found) != 1:
@@ -308,15 +306,9 @@ def selected_manifest(
     if checksum != source.checksum:
         return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")
     directory = names + [source.version]
-    locator = line.manifest()?
-    if locator is None:
-        # The original bake fixture names one immutable current revision with a conventional manifest.
-        if version_rows != 1 or line.name()? is not None:
-            return Err(f"{source.loaf} {source.version}: selected revision has no manifest locator")
-        return input_file(index.root, directory + ["loaf.toml"])
     if line.name()? != Some(source.loaf):
         return Err(f"{source.loaf} {source.version}: selected index row names a different Loaf")
-    parts = locator.unwrap_or("").split("/")
+    parts = line.manifest()?.unwrap_or("").split("/")
     if len(parts) <= len(directory) or parts[:len(directory)] != directory or parts[-1] != "loaf.toml":
         return Err(f"{source.loaf} {source.version}: manifest locator leaves the selected Loaf version")
     for part in parts:

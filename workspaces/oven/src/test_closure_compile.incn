@@ -3,10 +3,10 @@
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
-from closure_fixture import LOAVES_PUB, archived, indexed, produce_closure, registry_entry, rooted
+from closure_fixture import LOAVES_PUB, archived, index_record, indexed, produce_closure, registry_entry, rooted
 from closure_operator_index import selected_operator_index
 from rust_registry import read_registry_units
-from pub::incan_registry_contract import ClosureResult, ClosureUnit, RecordCodec, ROOT_FILE
+from pub::incan_registry_contract import ClosureResult, ClosureUnit, PackageIndex, RecordCodec, ROOT_FILE
 from codegen import SOURCE_PREFIX
 from files import make_directory, read, read_bytes, write
 from lock_format import (
@@ -173,8 +173,9 @@ def conflicting_revisions(
     historical = index.joinpath("crates-io/tiny-a/1.0.0/r1/loaf.toml")
     make_directory(historical.parent())?
     write(historical, read(current)?)?
-    line = "{\"adopted\": {\"revision\": 2}, \"cksum\": \"" + first + "\", \"vers\": \"1.0.0\"}\n"
-    write(index.joinpath("index/crates-io/tiny-a"), line)?
+    io_result(index.joinpath("index/crates-io/tiny-a").write_bytes(PackageIndex.comic([
+        index_record("crates-io/tiny-a", "1.0.0", first, 2, "crates-io/tiny-a/1.0.0/loaf.toml"),
+    ])?))
     return expected_refusal(
         root,
         [lock, other],
@@ -208,11 +209,8 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     target = host_triple(rust_compiler(toolchain))?
     admitted = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
     assert selected_operator_index(index.0, admitted)?.issuer == LOAVES_PUB
-    typed_index = root.joinpath("typed-index")
-    rooted(typed_index, typed=true)?
-    assert selected_operator_index(typed_index.0, admitted)?.issuer == LOAVES_PUB
     linked_index = root.joinpath("linked-index")
-    rooted(linked_index, typed=true)?
+    rooted(linked_index)?
     invalid = root.joinpath("invalid-root-bytes")
     write(invalid, "not a registry root")?
     public_root = linked_index.joinpath(ROOT_FILE)
