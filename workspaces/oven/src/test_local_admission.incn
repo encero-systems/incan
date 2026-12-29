@@ -231,6 +231,9 @@ pub def test_the_digest_follows_the_selected_bytes_only() -> Result[None, str]:
     leaf(first, "7")?
     leaf(second, "7")?
     digest = archive_digest(loaf_entries(first)?)?
+    assert digest == "sha256:4df5d4e24fd5be47a16842c620062e0d1994c0b12809821053471d2ed7df17a9", (
+        "the existing no-include fixture archive changed"
+    )
     assert archive_digest(loaf_entries(second)?)? == digest, "identical Loaves in two places differ"
     assert "docs/notes.md" not in names(loaf_entries(first)?), "a file no facet selects was archived"
     write(first.joinpath("docs/notes.md"), "edited notes\n")?

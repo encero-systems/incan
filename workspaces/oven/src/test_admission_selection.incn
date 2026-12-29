@@ -1,6 +1,7 @@
 """Static source closure and author/consumer refusals for Rust includes and C include directories."""
 
 from std.fs import Path
+from rust::incan_std_primitives::crumb import scalar_text
 from rust::incan_std_testing import TestEnv
 from files import make_directory, read, write
 from git_store import GitStore
@@ -34,7 +35,7 @@ from pub::incan_platform.names import folder_name
 
 
 pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
-    """Explicit text, binary and path-module inputs travel in the archive; unread neighboring files stay out."""
+    """Literal and explicit Rust inputs share one archive entry; unrelated neighboring files stay out."""
     scratch = scratch_directory()?
     root = scratch.path()
     rust_project(root, true)?
@@ -47,11 +48,19 @@ pub def test_rust_inputs_outside_the_source_tree() -> Result[None, str]:
     ))?
     selected = [entry.path for entry in loaf_entries(root)?]
     assert selected == [
-        "cmd/helper.rs", "cmd/main.rs", "data/bytes.bin", "data/message.txt", "extra.rs", "loaf.toml", "src/lib.rs",
+        "cmd/helper.rs", "cmd/main.rs", "data/bytes.bin", "data/message.txt", "extra.rs", "inline.rs", "loaf.toml",
+        "nested.rs", "src/inline/marker.rs", "src/lib.rs",
     ], str(selected)
-    assert_name_selection(root)?
+    # Literal and explicitly declared paths converge to one sorted entry, including a recursive include.
+    rust_project(root, false)?
+    inferred = [entry.path for entry in loaf_entries(root)?]
+    assert inferred == [
+        "data/bytes.bin", "data/message.txt", "extra.rs", "inline.rs", "loaf.toml", "nested.rs",
+        "src/inline/marker.rs", "src/lib.rs",
+    ], str(inferred)
     assert_source_directories_stay_inside(root)?
     verify_target_modules(root)?
+    assert_literal_tokens(root)?
     match declared_macro_inputs(root, ["extra.rs", "extra.rs"]):
         Ok(_) => return Err("a duplicate Rust source input was accepted")
         Err(reason) => assert "declared more than once" in reason, reason
@@ -190,27 +199,42 @@ pub def test_c_include_directory_is_a_static_archive_selection() -> Result[None,
 
 pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut env: TestEnv) -> Result[None, str]:
     """
-    1. The author's ordinary Rust build refuses an undeclared include by file, Loaf and manifest declaration.
-    2. A consumer of a never-built Loaf gets the same remedy, pointing at its author's manifest.
-    3. Declaring the files closes one archive; its copy builds with the author's directory gone.
+    1. Literal inputs close the never-built producer's admitted copy, which builds without declarations.
+    2. A computed include still requires an explicit input, with the original author's declaration remedy.
+    3. Explicit declarations close that archive and preserve unchanged-build reuse.
     """
     scratch = scratch_directory()?
     env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
     root = scratch.path().joinpath("author")
     rust_project(root, false)?
     origin = io_result(root.resolve())?
-    # 1. rustc can read the original file, but the Loaf cannot claim an undeclared source closure.
-    assert_refused_build(origin, origin, scratch.path())?
-    # 2. Admission is closed without compiling; the never-built producer omitted the include.
+    # 1. Static admission includes every literal form before the producer has been built.
     store = GitStore.selected()?
     mut clock = ObservationClock()
+    literal_digest = store.admit(origin, "late", loaf_entries(origin)?, clock)?
+    literal_copy = match store.admitted(origin.0, literal_digest)?:
+        Some(found) => found
+        None => return Err("the literal admitted copy is missing")
+    _ = build_rust(literal_copy, scratch.path())?
+    assert build_rust(literal_copy, scratch.path())?, "the literal copy did not reuse its stored unit"
+    # 2. A computed path is outside static discovery and keeps the existing declaration remedy.
+    source = origin.joinpath("src/lib.rs")
+    write(source, read(source)?.replace('include_str!("../data/message.txt")',
+        'include_str!(concat!("../data/", "computed.txt"))'))?
+    write(origin.joinpath("data/computed.txt"), "computed input")?
+    assert_refused_build(origin, origin, scratch.path(), "data/computed.txt")?
+    # 2. Admission is closed without compiling; the never-built producer omitted the include.
     missing = store.admit(origin, "late", loaf_entries(origin)?, clock)?
     copy = match store.admitted(origin.0, missing)?:
         Some(found) => found
         None => return Err("the first admitted copy is missing")
-    assert_refused_build(copy, origin, scratch.path(), "extra.rs")?
+    assert_refused_build(copy, origin, scratch.path(), "data/computed.txt")?
     # 3. All explicit files travel under the ordinary archive digest; builds cannot extend it.
+    computed = read(source)?
     rust_project(origin, true)?
+    write(source, computed)?
+    manifest = origin.joinpath("loaf.toml")
+    write(manifest, read(manifest)?.replace("'extra.rs']", "'extra.rs', 'data/computed.txt']"))?
     _ = build_rust(origin, scratch.path())?
     assert build_rust(origin, scratch.path())?, "an unchanged declared producer did not reuse its stored unit"
     entries = loaf_entries(origin)?
@@ -228,7 +252,7 @@ pub def test_undeclared_rust_reads_are_refused_at_the_author_and_consumer(mut en
 
 def rust_project(root: Path, declared: bool) -> Result[None, str]:
     """Write the saved external-include probe, declaring the existing static inputs only when requested."""
-    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("src/inline"))?
     make_directory(root.joinpath("data"))?
     inputs = match declared:
         true => "[rust.source]\ninputs = ['data/message.txt', 'data/bytes.bin', 'extra.rs']\n"
@@ -240,7 +264,12 @@ def rust_project(root: Path, declared: bool) -> Result[None, str]:
         "pub const TEXT: &str = include_str!(\"../data/message.txt\");\n"
         + "pub const BYTES: &[u8] = include_bytes!(\"../data/bytes.bin\");\n"
         + "#[path = \"../extra.rs\"] mod extra;\npub fn value() -> u8 { extra::value() }\n"
+        + 'include!(r"../nested.rs");\n'
+        + '#[path = "inline"] #[doc = "mod"] mod named { #[path = "../../inline.rs"] mod selected; }\n'
     ))?
+    write(root.joinpath("inline.rs"), "pub const INLINE: u8 = 1;\n")?
+    write(root.joinpath("src/inline/marker.rs"), "")?
+    write(root.joinpath("nested.rs"), 'pub const NESTED: &str = include_str!(r#"data/message.txt"#);\n')?
     write(root.joinpath("data/message.txt"), "selected text")?
     write(root.joinpath("data/bytes.bin"), "selected bytes")?
     write(root.joinpath("extra.rs"), "pub fn value() -> u8 { 1 }\n")?
@@ -293,4 +322,30 @@ def assert_name_selection(root: Path) -> Result[None, str]:
     selection = selection_of(root, snapshot)?
     actual = loaf_source_paths_with(selection, names)?
     assert actual == loaf_source_paths(selection)?, "source archive policies diverged"
+    return Ok(None)
+
+
+def assert_literal_tokens(root: Path) -> Result[None, str]:
+    """Commented, quoted and missing forms do not select files; nested/raw literal forms deduplicate normally."""
+    source = root.joinpath("src/lib.rs")
+    original = read(source)?
+    write(root.joinpath("data/comment.txt"), "not selected")?
+    write(root.joinpath("data/unicode.txt"), "selected through Rust whitespace")?
+    spacing = scalar_text(8206i64).ok_or("the direction-mark scalar is missing")?
+    write(source, original + (
+        '// include_str!("../data/comment.txt")\n'
+        + '/* outer /* include_bytes!("../data/comment.txt") */ include!("../data/comment.txt") */\n'
+        + 'const QUOTED: &str = r###"include_str!("../data/comment.txt")"###;\n'
+        + "const CHARACTER: char = '\"';\n"
+        + '#[cfg(any())] const MISSING: &str = include_str!("../absent-directory/absent.txt");\n'
+        + 'const RAW: &str = include_str! ( r##"../data/message.txt"## , );\n'
+        + 'const ESCAPED: &str = include_str!("../data/mess\\x61ge.txt");\n'
+        + f'const UNICODE: &str = include_str{spacing}!{spacing}("../data/unicode.txt");\n'
+        + '#[cfg(any())] const COMPUTED: &str = include_str!(concat!("../data/", "comment.txt"));\n'
+    ))?
+    selected = [entry.path for entry in loaf_entries(root)?]
+    assert "data/comment.txt" not in selected and "data/absent.txt" not in selected, str(selected)
+    assert "data/unicode.txt" in selected, "Rust whitespace hid a literal input"
+    assert len([name for name in selected if name == "data/message.txt"]) == 1, str(selected)
+    write(source, original)?
     return Ok(None)

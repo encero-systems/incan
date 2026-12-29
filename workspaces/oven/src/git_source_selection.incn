@@ -1,11 +1,12 @@
 """Project a Git name inventory through the ordinary source archive selector before reading selected blobs."""
 
 from std.fs import Path
+from rust::std::rc import Rc
 from files import make_directory
 from git_loaf_selection import member_directories, missing_root, selected_loaf
 from git_sources import GitRequest
 from loaf_source_manifest import selection_with
-from loaf_sources import LoafSelection, loaf_source_paths_with
+from loaf_sources import LoafSelection, loaf_source_paths_with, order_source_entries
 from manifest_intent import ManifestSnapshot
 from manifest_models import LocalDependency, ManifestEvidence
 from std.hash import sha256
@@ -20,6 +21,7 @@ from manifest_errors import IntakeError, IntakeErrorKind
 from manifest_fields import refusal
 from source_archive_codec import TarEntry, checked_paths
 from source_file_names import SourceFileNames, SourceName
+from rust_source_literals import rust_literal_inputs
 from workspace_version import VersionDocument, VersionLookup
 from workspace_inheritance import workspace_members
 from error_text import intake_result, toml_result
@@ -33,6 +35,13 @@ pub model GitMember:
 
     pub mode: str
     pub object: str
+
+
+model GitSourceOwner:
+    """One reached Loaf's immutable source boundary and diagnostic name, shared by its selected file handles."""
+
+    root: Path
+    name: str
 
 
 model GitLockSelection:
@@ -138,7 +147,8 @@ pub class GitSourceSelection with VersionLookup:
         # 2. A manifest and its dependency paths are evaluated once, even in a diamond or cycle.
         mut pending = [chosen.root]
         mut visited: set[str] = set()
-        mut selected: Dict[str, str] = {"loaf.toml": chosen.name}
+        chosen_owner = Rc.new(GitSourceOwner(root=chosen.root, name=chosen.name))
+        mut selected: Dict[str, Rc[GitSourceOwner]] = {"loaf.toml": chosen_owner}
         mut selections: list[GitLockSelection] = []
         mut index = 0
         while index < len(pending):
@@ -150,10 +160,11 @@ pub class GitSourceSelection with VersionLookup:
             source = self.manifest(directory)?
             workspace = self.ancestors(directory)?
             if let Some(manifest) = workspace:
-                selected[manifest] = chosen.name
+                selected[manifest] = chosen_owner.clone()
             snapshot = source.snapshot(directory.joinpath("loaf.toml").0)
             selection = selection_with(directory, snapshot, self, self.names)?
             name = selection.intent.name
+            owner = Rc.new(GitSourceOwner(root=directory, name=name))
             selections.append(GitLockSelection(
                 root=directory, name=name, version=selection.intent.version,
                 owner=self.lock_owner(selection, workspace)?,
@@ -163,18 +174,41 @@ pub class GitSourceSelection with VersionLookup:
                 relative = repository_path(file, self.root)?
                 if place_below(file, directory.0) is None:
                     return Err(f"Loaf {name}: {relative}: source lies outside its Loaf")
-                selected[relative] = name
+                selected[relative] = owner.clone()
             self.path_dependencies(directory, name, selection.intent.dependencies, pending)?
             for environment in selection.intent.environment_local_dependencies.values():
                 self.path_dependencies(directory, name, environment, pending)?
-        # 3. Manifests keep the original snapshot; source bytes are opened only after the complete selection exists.
+        # 3. Manifests reuse their snapshot; each selected payload read extends the literal Rust input closure.
         mut entries: list[TarEntry] = []
-        for path in sorted(list(selected.keys())):
-            member = self.regular(path, selected[path])?
+        mut pending_files = sorted(list(selected.keys()))
+        mut file_index = 0
+        while file_index < len(pending_files):
+            path = pending_files[file_index]
+            file_index += 1
+            owner = selected[path].clone()
+            member = self.regular(path, owner.as_ref().name)?
             data = self.content(path, member)?
+            inputs = rust_literal_inputs(owner.as_ref().root, self.root.joinpath(path).0, data, self.names)?
             entries.append(TarEntry(path=path, executable=member.mode == "100755", data=data))
+            for input in inputs:
+                relative = repository_path(input, self.root)?
+                if relative not in selected:
+                    selected[relative] = owner.clone()
+                    pending_files.append(relative)
+        if self.names.has_literal_directories():
+            required = set(self.names.literal_roots())
+            mut grouped: Dict[str, list[str]] = {}
+            for entry in entries:
+                owner = folded_path("", selected[entry.path].as_ref().root.0)
+                if owner in required:
+                    if owner not in grouped:
+                        grouped[owner] = []
+                    grouped[owner].append(self.root.joinpath(entry.path).0)
+            for owner in sorted(list(required)):
+                self.names.require_literal_directories(Path(owner), grouped[owner])?
         # 4. A workspace lock is read and parsed once, then sliced through the shared archive rule per Loaf.
         self.closure_locks(selections, entries)?
+        order_source_entries(entries)?
         return checked_paths(entries)
 
     def path_dependencies(

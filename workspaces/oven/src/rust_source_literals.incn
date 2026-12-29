@@ -1,0 +1,351 @@
+"""Discover literal Rust file inputs without compiling or interpreting conditions and macro expansions."""
+
+from rust::incan_std_primitives::crumb import scalar_text
+from rust::std::primitive import u32 as RustU32
+from rust::std::str import from_utf8
+from std.fs import Path
+from source_file_names import SourceFileNames
+from pub::incan_platform.path_components import place_below
+from pub::incan_platform.path_places import folded_path, is_absolute_path
+
+
+model RustToken:
+    """One comment-free token, with decoded string text and its original source line."""
+
+    text: str
+    line: int
+    literal: bool = false
+
+    pub def is_syntax(self, text: str) -> bool:
+        """Keep quoted text from impersonating punctuation or a keyword in the lexical input forms."""
+        return not self.literal and self.text == text
+
+
+pub def rust_literal_inputs(
+    root: Path, file: str, data: Borrowed[bytes], names: SourceFileNames,
+) -> Result[list[str], str]:
+    """
+    Select existing literal include and path-attribute targets relative to their containing file.
+
+    1. Decode one borrowed payload into a scalar index and discard comments during tokenization.
+    2. Recognize literal forms with their original lines and inline module directories.
+    3. Prove each original traversal, then select existing targets within the same Loaf.
+
+    The caller lends bytes from its one payload read. Comments and other string/character contents cannot supply
+    syntax. Missing targets and computed expressions confer no selection. Existing escapes fail before placement;
+    in-Loaf targets retain the shared inventory's parent/link checks, including explicit paths outside walked trees.
+    """
+    if not file.endswith(".rs"):
+        return Ok([])
+    # 1. Tokenization owns only this file's temporary scalar index and token list.
+    source = str(from_utf8(data).map_err((error) => f"{file}: Rust source is not UTF-8: {error}")?)
+    mut scanner = RustTokens(source=[character for character in source])
+    tokens = scanner.tokens().map_err((reason) => f"{file}:{scanner.line}: {reason}")?
+    # 2. Syntax and inline scope are recognized without expanding macros or evaluating conditions.
+    mut selected: list[str] = []
+    mut scopes = RustScopes()
+    for index in range(len(tokens)):
+        scopes.observe(tokens, index)
+        token = tokens[index]
+        mut attribute = false
+        mut literal: Option[RustToken] = None
+        if not token.literal and token.text in ["include_str", "include_bytes", "include"]:
+            if index + 4 < len(tokens) and tokens[index + 1].is_syntax("!"):
+                opening = match tokens[index + 2].literal:
+                    true => ""
+                    false => tokens[index + 2].text
+                closing = match opening:
+                    "(" => ")"
+                    "[" => "]"
+                    "{" => "}"
+                    _ => ""
+                mut end = index + 4
+                if tokens[end].is_syntax(","):
+                    end += 1
+                if closing != "" and end < len(tokens) and tokens[end].is_syntax(closing):
+                    literal = Some(tokens[index + 3])
+        elif token.is_syntax("#") and index + 5 < len(tokens):
+            if (tokens[index + 1].is_syntax("[") and tokens[index + 2].is_syntax("path")
+                and tokens[index + 3].is_syntax("=") and tokens[index + 5].is_syntax("]")):
+                if not scopes.inline_attribute(index):
+                    literal = Some(tokens[index + 4])
+                    attribute = true
+        if let Some(input) = literal:
+            if not input.literal:
+                continue
+            origin = f"{file}:{token.line}: Rust input `{input.text}`"
+            if is_absolute_path(input.text) or (attribute and scopes.absolute_directory()):
+                return Err(
+                    f"{origin}: an absolute source path cannot move with a copied Loaf; "
+                    + "use paths relative to the containing Rust file and inline module",
+                )
+            bases = match attribute:
+                true => scopes.path_bases(file)
+                false => [Path(file).parent().0]
+            # 3. Check raw components before lexical folding can conceal a link or an empty directory.
+            for base in bases:
+                original = Path(base).joinpath(input.text).0
+                path = folded_path("", original)
+                # Missing cfg-dependent paths remain rustc's responsibility, even outside this Loaf.
+                if place_below(path, folded_path("", root.0)) is None:
+                    if names.has_file(original) or names.is_dir(original):
+                        return Err(
+                            f"{file}:{token.line}: Rust input `{input.text}` resolves outside the Loaf at {root.0}; "
+                            + "move the input inside the Loaf",
+                        )
+                    continue
+                if names.literal_file(root, original, origin)?:
+                    if path == folded_path(root.0, "oven.lock"):
+                        return Err(
+                            f"{file}:{token.line}: Rust input `{input.text}` selects oven.lock, which is generated "
+                            + "from the Loaf's closure; move this input to an authored file inside the Loaf",
+                        )
+                    selected.append(path)
+    return Ok(selected)
+
+
+class RustScopes:
+    """Track inline module directories through lexical braces, without evaluating configuration or macro bodies."""
+
+    openings: Dict[int, str] = {}
+    attributes: set[int] = set()
+    braces: list[bool] = []
+    directories: list[str] = []
+
+    pub def inline_attribute(self, index: int) -> bool:
+        """An inline module's path attribute names its directory rather than an input file."""
+        return index in self.attributes
+
+    pub def observe(mut self, tokens: list[RustToken], index: int) -> None:
+        """Associate literal directory attributes and module names with their opening lexical brace."""
+        token = tokens[index]
+        if token.is_syntax("#") and index + 5 < len(tokens):
+            if (tokens[index + 1].is_syntax("[") and tokens[index + 2].is_syntax("path")
+                and tokens[index + 3].is_syntax("=") and tokens[index + 4].literal
+                and tokens[index + 5].is_syntax("]")):
+                mut next = index + 6
+                while next < len(tokens):
+                    if not tokens[next].literal and tokens[next].text in ["mod", ";", "{", "}"]:
+                        break
+                    next += 1
+                if let Some(opening) = inline_module(tokens, next):
+                    self.openings[opening] = tokens[index + 4].text
+                    self.attributes.add(index)
+        if let Some(opening) = inline_module(tokens, index):
+            if opening not in self.openings:
+                name = tokens[opening - 1].text
+                self.openings[opening] = name
+        if token.is_syntax("{"):
+            module = index in self.openings
+            self.braces.append(module)
+            if module:
+                self.directories.append(self.openings[index])
+        elif token.is_syntax("}") and len(self.braces) > 0:
+            if self.braces.pop():
+                _ = self.directories.pop()
+
+    pub def absolute_directory(self) -> bool:
+        """Whether an inline directory attribute would bind a selected input to the author's absolute location."""
+        for directory in self.directories:
+            if is_absolute_path(directory):
+                return true
+        return false
+
+    pub def path_bases(self, file: str) -> list[str]:
+        """Select inline directory contexts for ordinary and explicitly located module files.
+
+        A non-mod.rs file can be a crate root, an explicitly located module, or an ordinary module.
+        Without compiling, both ownership contexts remain possible, just as both cfg branches remain possible.
+        Only existing literal targets in these contexts join the closure; no directory itself is selected.
+        """
+        path = Path(file)
+        mut bases = [path.parent().0]
+        if len(self.directories) > 0 and path.name() != "mod.rs":
+            bases.append(path.parent().joinpath(path.stem()).0)
+        for directory in self.directories:
+            bases = [Path(base).joinpath(directory).0 for base in bases]
+        return bases
+
+
+def inline_module(tokens: list[RustToken], index: int) -> Option[int]:
+    """Locate a named inline module's opening brace, including a raw module identifier."""
+    if index >= len(tokens) or not tokens[index].is_syntax("mod"):
+        return None
+    mut opening = index + 2
+    if opening + 2 < len(tokens) and tokens[index + 1].is_syntax("r") and tokens[opening].is_syntax("#"):
+        opening += 2
+    if opening < len(tokens) and tokens[opening].is_syntax("{"):
+        return Some(opening)
+    return None
+
+
+class RustTokens:
+    """Own one file's scalar index and discard nested comments before recognizing literal input forms."""
+
+    # One transient scalar index keeps cursor operations linear, including on non-ASCII source text.
+    pub source: list[str]
+    offset: int = 0
+    pub line: int = 1
+
+    def advance(mut self, count: int = 1) -> None:
+        """Consume source characters while retaining original line numbers for admission diagnostics."""
+        for index in range(self.offset, self.offset + count):
+            if index < len(self.source) and self.source[index] == "\n":
+                self.line += 1
+        self.offset += count
+
+    pub def tokens(mut self) -> Result[list[RustToken], str]:
+        """Tokenize identifiers and punctuation; quoted contents never reenter the syntax stream."""
+        mut found: list[RustToken] = []
+        while self.offset < len(self.source):
+            pair = "".join(self.source[self.offset:self.offset + 2])
+            current = self.source[self.offset].clone()
+            if rust_whitespace(current):
+                self.advance()
+            elif pair == "//":
+                while self.offset < len(self.source) and self.source[self.offset] != "\n":
+                    self.advance()
+            elif pair == "/*":
+                self.comment()?
+            else:
+                line = self.line.clone()
+                if let Some(token) = self.quoted()?:
+                    found.append(token)
+                elif identifier_character(current) or current == "_":
+                    start = self.offset.clone()
+                    while self.offset < len(self.source):
+                        character = self.source[self.offset]
+                        if not identifier_character(character) and character != "_":
+                            break
+                        self.advance()
+                    found.append(RustToken(text="".join(self.source[start:self.offset]), line=line))
+                else:
+                    found.append(RustToken(text=current, line=line))
+                    self.advance()
+        return Ok(found)
+
+    def comment(mut self) -> Result[None, str]:
+        """Skip a complete nested block comment, refusing malformed Rust rather than selecting its contents."""
+        mut depth = 1
+        self.advance(2)
+        while self.offset < len(self.source) and depth > 0:
+            pair = "".join(self.source[self.offset:self.offset + 2])
+            if pair == "/*":
+                depth += 1
+                self.advance(2)
+            elif pair == "*/":
+                depth -= 1
+                self.advance(2)
+            else:
+                self.advance()
+        if depth != 0:
+            return Err("unterminated Rust block comment")
+        return Ok(None)
+
+    def quoted(mut self) -> Result[Option[RustToken], str]:
+        """Consume raw, ordinary, byte and C strings and character literals; only Rust text strings select paths."""
+        start = self.offset.clone()
+        mut cursor = start.clone()
+        mut text = true
+        if "".join(self.source[cursor:cursor + 1]) in ["b", "c"]:
+            text = false
+            cursor += 1
+        if "".join(self.source[cursor:cursor + 1]) == "r":
+            cursor += 1
+            hashes = cursor.clone()
+            while "".join(self.source[cursor:cursor + 1]) == "#":
+                cursor += 1
+            if "".join(self.source[cursor:cursor + 1]) == '"':
+                suffix = '"' + "".join(self.source[hashes:cursor])
+                content = cursor + 1
+                mut end = content.clone()
+                while end < len(self.source) and "".join(self.source[end:end + len(suffix)]) != suffix:
+                    end += 1
+                if end >= len(self.source):
+                    return Err("unterminated Rust raw string")
+                value = match text:
+                    true => "".join(self.source[content:end])
+                    false => ""
+                token = RustToken(text=value, line=self.line, literal=text)
+                self.advance(end + len(suffix) - start)
+                return Ok(Some(token))
+        # A leading apostrophe without a closing character quote is a lifetime, not a string.
+        cursor = start
+        if not text:
+            cursor += 1
+        quote = "".join(self.source[cursor:cursor + 1])
+        if quote != '"' and quote != "'":
+            return Ok(None)
+        if quote == "'":
+            mut next = cursor + 2
+            if "".join(self.source[cursor + 1:cursor + 2]) == "\\":
+                next += 1
+                while next < len(self.source) and "".join(self.source[next:next + 1]) != "'":
+                    next += 1
+            if "".join(self.source[next:next + 1]) != "'":
+                return Ok(None)
+            self.advance(next + 1 - start)
+            return Ok(Some(RustToken(text="", line=self.line)))
+        line = self.line.clone()
+        self.advance(cursor + 1 - start)
+        mut value: list[str] = []
+        while self.offset < len(self.source):
+            character = self.source[self.offset].clone()
+            self.advance()
+            if character == '"':
+                content = match text:
+                    true => "".join(value)
+                    false => ""
+                return Ok(Some(RustToken(text=content, line=line, literal=text)))
+            if character == "\\":
+                value.append(self.escape()?)
+            else:
+                value.append(character)
+        return Err("unterminated Rust string")
+
+    def escape(mut self) -> Result[str, str]:
+        """Decode Rust string escapes, including Unicode, ASCII hexadecimal and escaped-line whitespace."""
+        character = "".join(self.source[self.offset:self.offset + 1])
+        self.advance()
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+        if character in escapes:
+            return Ok(escapes[character])
+        if character in ["\r", "\n"]:
+            while self.offset < len(self.source) and self.source[self.offset] in [" ", "\t", "\r", "\n"]:
+                self.advance()
+            return Ok("")
+        mut digits = ""
+        if character == "x":
+            digits = "".join(self.source[self.offset:self.offset + 2])
+            self.advance(2)
+        elif character == "u" and "".join(self.source[self.offset:self.offset + 1]) == "{":
+            self.advance()
+            while self.offset < len(self.source) and self.source[self.offset] != "}":
+                if self.source[self.offset] != "_":
+                    digits += self.source[self.offset]
+                self.advance()
+            self.advance()
+        else:
+            return Err("invalid Rust string escape")
+        code = RustU32.from_str_radix(digits, 16).map_err((_) => "invalid Rust string escape")?
+        # A u32 is exactly representable in i64; the existing helper returns text without an Option[char] boundary.
+        match scalar_text(int(code).saturating_resize[i64]()):
+            Some(value) => return Ok(value)
+            None => return Err("invalid Rust Unicode escape")
+
+
+def identifier_character(character: str) -> bool:
+    """Keep whole identifiers together so a suffix cannot masquerade as an include macro name."""
+    return not rust_whitespace(character) and character not in "!#[]{}()=;:,.+-*/%&|^~<>?\\\"'"
+
+
+def rust_whitespace(character: str) -> bool:
+    """Discard whitespace outside quotes, including Rust's two direction-mark whitespace characters."""
+    if character in [" ", "\t", "\r", "\n", "\x0b", "\x0c"]:
+        return true
+    if character > "\x7f":
+        if character.strip() == "":
+            return true
+        encoded = character.encode()
+        return encoded == b"\xe2\x80\x8e" or encoded == b"\xe2\x80\x8f"
+    return false

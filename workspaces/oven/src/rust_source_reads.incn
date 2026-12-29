@@ -7,6 +7,9 @@ from loaf_sources import rust_source_trees
 from manifest_fields import RUST_MACRO_INPUTS
 from observation import entered
 from rust_macro_files import checked_macro_inputs
+from rust_source_literals import rust_literal_inputs
+from source_file_names import SourceFileNames
+from rust::std::fs import symlink_metadata
 from rust_fact_out import PreparedOut
 from rust_manifest import read_binaries
 from error_text import toml_result
@@ -108,6 +111,11 @@ pub def require_declared_reads(
         return Err("unit identity refused: dependency scan does not name the selected Rust test root")
     if len(missing) == 0:
         return Ok(None)
+    # Only a previously unselected read needs literal discovery; ordinary tree-only reuse does no new reads.
+    literal = literal_read_closure(project, paths, selection)?
+    missing = [path for path in missing if folded_path(project.0, path) not in literal]
+    if len(missing) == 0:
+        return Ok(None)
     # 3. A copied Loaf's diagnostic sends its author to the original manifest, never the immutable copy.
     origin = GitStore.authored_path(project.0)?
     name = required_string(document, "project.name")?
@@ -131,3 +139,39 @@ pub def unselected_input_remedy(relative: str, origin: str) -> str:
         f'write inputs = ["{relative}"] under [rust.source] in {origin}/loaf.toml, '
         + "keeping any other inputs, then run `oven update NAME` from the consumer"
     )
+
+
+def literal_read_closure(
+    project: Path, paths: list[str], mut selection: RustReadSelection,
+) -> Result[set[str], str]:
+    """Authorize captured reads through the same static literal rule as packing, rooted only at declared Rust files.
+
+    This lazy path runs only when tree and explicit input checks miss. It scans each reached Rust file once and
+    retains names only. Compiler observations still key every actual input, so no additional input identity or
+    persistent cache is introduced and ordinary tree-only builds keep their previous reuse path.
+    """
+    names = SourceFileNames()
+    names.archive_owner(project)
+    mut pending: list[str] = []
+    mut selected: set[str] = set()
+    for path in paths:
+        absolute = folded_path(project.0, path)
+        if absolute.endswith(".rs") and selection.contains(absolute) and absolute not in selected:
+            selected.add(absolute)
+            pending.append(absolute)
+    mut index = 0
+    while index < len(pending):
+        file = pending[index]
+        index += 1
+        names.require_parents(file)?
+        data = Path(file).read_bytes().map_err((error) => f"{file}: {error.message()}")?
+        for input in rust_literal_inputs(project, file, data, names)?:
+            if input in selected:
+                continue
+            info = symlink_metadata(input).map_err((error) => f"{input}: {error}")?
+            if info.file_type().is_symlink() or not info.is_file():
+                return Err(f"{input}: Rust literal input must be a regular file without links")
+            selected.add(input)
+            if input.endswith(".rs"):
+                pending.append(input)
+    return Ok(selected)
