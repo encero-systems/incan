@@ -27,11 +27,13 @@ from features import FeatureRequest
 from request_environment import EnvironmentEntry, begin_environment, end_environment
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from rust_testing import build_rust_tests
+from rust_manifest import rust_facet
 from rust_test_source_fixtures import verify_conventional_test_units, verify_test_source_selection
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_units import build_rust
-from rust_build import RustBuild, facet_slot, ordered, rust_output
+from rust_build import RustBuild, facet_slot, ordered, rust_output, rust_library_view
+from rust_manifest import rust_facet
 from rust_registry import read_registry_units
 from rust_scheduler import RustUnitSchedule
 from rust_compile_memory import (
@@ -679,9 +681,9 @@ def verify_incremental_revert(request: RustBuild, helper: Path, original: str, p
     if rust_iteration_enabled(request.profile, get_or("INCAN_RUST_INCREMENTAL", "")):
         root = io_result(helper.resolve())?
         facet = local_facet(root.0, DependencyDomain.Target, "helper")
-        slot = facet_slot(facet, request.profile)
+        declared = rust_facet(facet.project, true, request.manifests)?
         output = rust_output(project, request.profile)
-        directory = output.joinpath(component(f"helper-{slot}"))
+        directory = rust_library_view(output, facet, declared, request.profile)
         # A bakery hit needs no local rustc scratch; its retained producer proof still excludes scratch flags.
         assert "incremental=" not in read(directory.joinpath("library.portable-inputs"))?
     source = helper.joinpath("src/lib.rs")

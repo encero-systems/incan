@@ -7,7 +7,9 @@ from std.environ import get_or
 from std.fs import Path
 from c_facet import CCompile, CConfiguration, CFacet
 from c_interop import CArtifactKind, CInteropArtifact, CInteropTarget, LinkedArchive, target_triple, linked_archives
-from clove_units import CloveConfigurationUnit, CloveUnit, clove_unit, select_clove_compiles
+from clove_units import (
+    CloveConfigurationUnit, CloveUnit, clove_configuration_directory, clove_unit, select_clove_compiles,
+)
 from files import read, write
 from rust_target import target_configuration, triple_configuration
 from scratch import scratch_directory
@@ -21,6 +23,7 @@ from pub::incan_platform.error_text import io_result
 
 def clove(root: str, identity: str, definitions: list[str]) -> CloveUnit:
     """One Clove with one compiled configuration under `root`."""
+    directory = clove_configuration_directory(root, "shim", "default", build_host()).joinpath("debug")
     return CloveUnit(
         name="shim",
         root=root,
@@ -33,7 +36,7 @@ def clove(root: str, identity: str, definitions: list[str]) -> CloveUnit:
             CloveConfigurationUnit(
                 name="default",
                 definitions=definitions,
-                archive=f"{root}/target/incan/cloves/shim/default/debug/libshim.a",
+                archive=directory.joinpath("libshim.a").0,
                 identity=identity,
             ),
         ],

@@ -1,6 +1,7 @@
 """Count regular-object work on one ordinary same-path development link."""
 
 from rust::std::env::consts import OS
+from rust::incan_semantics_core::generated_names import component
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
@@ -19,6 +20,7 @@ from json_fields import required_text, string_value
 from pub::incan_platform.error_text import io_result
 from bakery_registration import canonical_digest
 from shared_link import library_witness
+from incan_units import executable_view
 from runtime_source_positions import DEBUG_BUNDLE_TRACE
 from rust::std::fs import read_link
 from bakery import candidate_facts, fact_member
@@ -404,7 +406,7 @@ def verify_library_positions(project: Path, bakery: Path, binary: str) -> Result
         reported = len(tested[1].split(f"--> {library}")) - 1
         assert reported == 2, f"each failing {profile} test reports the authored line: {tested[1]}"
     # 2. A direct run is libtest's default parallel run, which captures each test's output into its own section.
-    tests = project.joinpath("target/incan/debug/tests/test_positions/positions")
+    tests = executable_view(project, "debug", f"tests/{component("test_positions")}", component("positions"))
     require_mapped_positions(read_bytes(tests)?)?
     run = probe_output(Command.new(tests.0), project, bakery)?
     assert expected not in run[1], f"a direct run prints an expected failure: {run[1]}"
@@ -761,6 +763,9 @@ def trace_names(trace: Path) -> Result[list[str], str]:
 
 def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableObject, greeting: CallableObject) -> Result[EditLink, str]:
     """Count only regular staged source hashes issued by the new program linker."""
+    crate_name = component("main")
+    main_prefix = f"{crate_name}.{main.group}."
+    greeting_prefix = f"{crate_name}.{greeting.group}."
     mut found: list[EditLink] = []
     for entry in io_result(trace.iterdir())?:
         if not entry.is_file() or entry.name() in seen or not entry.name().startswith("engine-compiler-"):
@@ -782,9 +787,10 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
             path = Path(string_value(fields["input"])?)
             if not regular_link_operand(root, path):
                 continue
-            if path.name().startswith(f"main.{main.group}."):
+            name = path.name()
+            if name.startswith(main_prefix):
                 main_count += 1
-            if path.name().startswith(f"main.{greeting.group}."):
+            if name.startswith(greeting_prefix):
                 greeting_count += 1
         if ran and greeting_count > 0:
             found.append(EditLink(main=main, greeting=greeting, main_hashes=main_count, greeting_hashes=greeting_count))

@@ -157,11 +157,15 @@ pub def test_a_build_whose_unit_state_is_gone_yields_its_one_output() -> Result[
 
 
 def native_output_name(program: Path) -> Result[str, str]:
-    """The private native output directory a program's build keeps in its project's unit state."""
+    """The sole native output of this fresh single-entry fixture; its bounded scope name stays opaque."""
+    mut outputs: list[str] = []
     for entry in io_result(program.joinpath("target/incan/units").iterdir())?:
-        if entry.name().startswith(".consumer.") and entry.name().endswith(".rustc-output"):
-            return Ok(entry.name())
-    return Err(f"{program.0} keeps no private native output")
+        name = entry.name()
+        if entry.is_dir() and name.endswith(".rustc-output"):
+            outputs.append(name)
+    if len(outputs) == 1:
+        return Ok(outputs[0])
+    return Err(f"{program.0} keeps {len(outputs)} private native outputs")
 
 
 def hold(lock: Path, root: Path) -> Result[Child, str]:

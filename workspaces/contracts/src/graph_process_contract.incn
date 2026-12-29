@@ -319,7 +319,7 @@ def check_feedback_expiry(
     write(source, before)?
     if len(expired?) != 0:
         return Err("changed source retained stale feedback")
-    mut label = "provider::helper"
+    mut label = "relationships::provider::helper"
     if source.name().endswith(".rs"):
         label = "rust_relationships::provider::helper"
     else:

@@ -395,7 +395,9 @@ fn check_typed_signature_transport() -> Result<(), Box<dyn std::error::Error>> {
 
     let root = tempfile::tempdir()?;
     let loaves = root.path().join("loaves");
-    let profile = loaves.join("prices/release");
+    let profile = loaves
+        .join(incan_semantics_core::generated_names::component("prices"))
+        .join("release");
     fs::create_dir_all(&profile)?;
     let path = profile.join("prices.incnlib");
     let library = manifest(PRICES, "0.1.0")?;

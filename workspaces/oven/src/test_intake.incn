@@ -241,6 +241,7 @@ def verify_test_path_environment() -> Result[None, str]:
     write(support.joinpath("lib.incn"), source)?
     tested = describe(entry, "debug", FeatureRequest(), purpose=ActivationPurpose.Test)?
     observed = [(loaf.key, loaf.name) for loaf in tested.loaves if loaf.is_dependency()]
+    # The normal root facet keeps its own namespace instead of becoming another dependency binding.
     assert observed == [("helper", "support")], f"test unit selected local Loaves {observed}"
     features = [facet.features for facet in tested.facets if facet.package == "support"]
     assert features == [["extra"]], f"test dependency selected features {features}"

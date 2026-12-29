@@ -34,8 +34,6 @@ const PROJECT_ONLY_MANIFEST: str = "[project]\nname = \"{name}\"\nversion = \"0.
 const STAGED_TREE: str = ".fixture-tree"
 # A fixture that exercises the compiler's own standard source namespace owns this private source root.
 const STANDARD_SOURCE_PROJECT: str = "stdlib/source"
-# The test that obtains its own temporary directory from the built-in harness fixtures.
-const BUILTIN_SCRATCH_CASE: str = "testing/fixtures/test_builtin_fixtures"
 const LOAF_MANIFEST: str = "loaf.toml"
 const MAIN_SOURCE: str = "main.incn"
 const OVEN_LOCK: str = "oven.lock"
@@ -61,9 +59,7 @@ pub model Fixture:
         return f"{self.family}/{self.area}/{self.name}"
 
     pub def launch_environment(self, project: Path) -> list[str]:
-        """Select fixture-owned temporary paths and standard sources for cases that declare them."""
-        if self.case_name() == BUILTIN_SCRATCH_CASE:
-            return [f"TMPDIR={project.0}"]
+        """Select standard sources for cases that declare them."""
         if self.standard_library_source():
             return [f"INCAN_STDLIB={project.parent().0}"]
         return []
@@ -369,7 +365,7 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
         # A test file runs from the project's `tests/` directory; the project has no program of its own.
         collect(fixture.entry, f"tests/{fixture.name}.incn", files, fixture.input)?
         manifest = PROJECT_ONLY_MANIFEST.replace("{name}", fixture.name)
-        manifest += test_authority(fixture)
+        manifest += testing_authority(fixture)
     elif fixture.shape == "module":
         collect_fixture(fixture, "src", files)?
     else:
@@ -383,20 +379,12 @@ pub def fixture_files(fixture: Fixture) -> Result[Dict[str, bytes], str]:
     return Ok(files)
 
 
-def test_authority(fixture: Fixture) -> str:
-    """Select the launch policy for cases that access staged files or invoke the installed toolchain."""
-    name = fixture.case_name()
-    if name == "testing/outcomes/test_compiler_lock_identity":
+def testing_authority(fixture: Fixture) -> str:
+    """Keep the compiler-identity control in its explicitly observational mode."""
+    if fixture.case_name() == "testing/outcomes/test_compiler_lock_identity":
         # The child Oven builds and tests a project through the installed compiler, linker, and Bakery.
         return "\n[tool.incan.authority.environments.test]\nmode = \"observe\"\n"
-    scratch = name == BUILTIN_SCRATCH_CASE
-    filesystem = name in ["testing/std/test_file_lock", "testing/std/test_file_mapping"]
-    if not scratch and not filesystem:
-        return ""
-    mut grants = ["\"host.fs.read:path=.\"", "\"host.fs.write:path=.\""]
-    if scratch:
-        grants.append("\"host.env.read:key=TMPDIR\"")
-    return "\n[tool.incan.authority.environments.test]\nallow = [" + ", ".join(grants) + "]\n"
+    return ""
 
 
 def collect_fixture(fixture: Fixture, relative: str, mut files: Dict[str, bytes]) -> Result[None, str]:
