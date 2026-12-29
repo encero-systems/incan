@@ -1,16 +1,16 @@
 # Install and run Incan
 
-Use an Incan 0.6 executable with a toolchain archive from the same build for your host.
-
 ## Install a published release
 
-```bash
---8<-- "_snippets/commands/direct_install.sh"
-export PATH="$HOME/.local/bin:$PATH"
-incan --version
-```
+Open the [latest stable release](https://github.com/encero-systems/incan/releases/latest) and follow its installation instructions for your platform. Run `incan --version` in the shell where you will use Incan.
 
-The script at `incan.io` pins the selected release's GitHub downloads by digest. It checks the digests before running the downloaded launcher, which verifies the archive signature before installation. If you want to verify the launcher itself before running it, use an independently installed copy of Cosign.
+## Use the 0.6 preview
+
+For a project that requires a specific 0.6 build, check the version before continuing. The latest stable release may be older than the preview used in this guide.
+
+Find the matching build in [Incan releases](https://github.com/encero-systems/incan/releases). Use the launcher and toolchain archive from the same build for your host. If the build is unpublished, obtain both files from the build provider. A source checkout alone cannot supply them.
+
+If you already have the matching launcher and archive for a development build, [install the archive](#install-a-toolchain-archive). For a signed release, verify the files first.
 
 ### Verify the release before running the launcher
 
