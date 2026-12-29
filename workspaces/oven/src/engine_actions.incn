@@ -4,6 +4,7 @@ from rust::incan_semantics_core::source_modules import is_incan_source_name
 from bakery_registration import Registration
 from unit_rust import view_library
 from engine_library_records import LinkedLibrary
+from library_refusal import take_library_refusal
 from project_library import RootUnit
 from provider_body_work import ProviderBodyCount
 from std.fs import Path
@@ -184,7 +185,8 @@ def settled_program_library(
     Compile the shared library that `program` links through its own records, as a tested project's library is, so an
     edit checks and lowers only what it changed. Its records and Fact are published in the home graph before the
     program is prepared; the capture stays the program's to publish. What it prints is dropped: the program replays the
-    warnings of an accepted library, and reports only what it reaches of a refused one.
+    warnings of an accepted library, and prints only what it reaches of a refused one, whose first error the build's
+    report and trace carry.
     """
     mut library = program.clone()
     library.root = RootUnit.ProgramLibrary
@@ -214,7 +216,7 @@ def library_attempts(
             attempts.reruns += 1
             continue
         if produced.code != 0:
-            return Ok(LinkedLibrary(refused=true))
+            return Ok(LinkedLibrary(refusal=take_library_refusal(produced.code, console)?))
         linked = LinkedLibrary(
             bodies=ProviderBodyCount(
                 observed=Some(produced.body_evaluations), incomplete=produced.incomplete_provider_proof,

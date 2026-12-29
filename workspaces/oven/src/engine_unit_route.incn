@@ -1,10 +1,18 @@
 """Whether the records producer can give a unit per-declaration records, or why the engine compiles it whole."""
 
 from callable_products import desugared_by_a_dependency
+from compiler_captured_sources import source_origin
 from compiler_rust_records import supports_rust_records
 from engine_unit_options import decode_unit_options
 from toolchain import Toolchain
 from unit import UnitDescription
+
+
+pub def verify_scheduled_origin(unit: Borrowed[UnitDescription], scheduled: str) -> Result[None, str]:
+    """Refuse before graph production if a manifest edit changed the authority the coordinator reserved."""
+    if scheduled != "" and scheduled != source_origin(unit):
+        return Err("the unit's package name changed before settlement; submit a new request")
+    return Ok(None)
 
 
 pub def whole_unit_reason(ready: UnitDescription, toolchain: Toolchain, unit_options: str) -> Result[str, str]:

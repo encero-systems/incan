@@ -63,7 +63,7 @@ from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain, toolchain_directory
 from unit import UnitDescription, describe, with_c_abi_target
 from engine_unit_options import decode_unit_options
-from engine_unit_route import whole_unit_reason
+from engine_unit_route import verify_scheduled_origin, whole_unit_reason
 from clove_units import serve_c_compiler
 from unit_compiler import (
     CheckerRecordCounts, checker_record_report_path,
@@ -837,7 +837,7 @@ pub def prepare_program(
             None => asked
         _ => root_library(asked, root, captured)?
     shared = planned.project_library is not None
-    if linked.refused:
+    if linked.refusal != "":
         planned = without_project_library(planned)
     work = match count_providers:
         true => Some(ProviderBodyWork(supported=toolchain.supports_provider_body_count))
@@ -853,7 +853,7 @@ pub def prepare_program(
     record_work(Operation.EngineGraphStaging, "program-native-dependencies", preparing_dependencies)
     toolchain.console = console
     toolchain.request_console = None
-    mut ready = prepared?
+    mut ready, library_refusal = prepared?
     provider_bodies = match work:
         Some(providers) => providers.total()
         None => ProviderBodyTotal()
@@ -861,7 +861,7 @@ pub def prepare_program(
         return Err(ready.trust_stop)
     mut whole = whole_unit_reason(ready, toolchain, unit_options)?
     if whole == "" and shared and ready.project_library is None:
-        whole = "shared library refused"
+        whole = f"shared library refused: {ready.package} library: {linked.refusal}{library_refusal}"
     mut key: Option[Key] = None
     mut reach: Option[SourceGraph] = None
     mut rust_graph: Option[Snapshot] = None
@@ -897,19 +897,12 @@ pub def prepare_program(
 
 def prepare_program_unit(
     view: str, planned: UnitDescription, toolchain: Toolchain, work: Option[ProviderBodyWork],
-) -> Result[UnitDescription, str]:
-    """Produce the program's shared library and dependencies in their existing dependency order."""
+) -> Result[tuple[UnitDescription, str], str]:
+    """Produce the program's shared library, or why it was refused, and dependencies in their dependency order."""
     library = begin_work()
-    described, _ = prepare_project_library(planned, toolchain, work)?
+    bound = prepare_project_library(planned, toolchain, work)?
     record_work(Operation.EngineGraphStaging, "native-project-library", library)
-    return prepared_for(view, described, toolchain, work)
-
-
-def verify_scheduled_origin(unit: Borrowed[UnitDescription], scheduled: str) -> Result[None, str]:
-    """Refuse before graph production if a manifest edit changed the authority the coordinator reserved."""
-    if scheduled != "" and scheduled != source_origin(unit):
-        return Err("the unit's package name changed before settlement; submit a new request")
-    return Ok(None)
+    return Ok((prepared_for(view, bound.unit, toolchain, work)?, bound.refusal))
 
 
 def requested_unit(

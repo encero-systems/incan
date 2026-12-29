@@ -17,6 +17,16 @@ from loaf.unit_freshness import unit_key
 from unit_rust import keyed_library_is_sealed, prepare_native, with_callable_products
 
 
+pub model LinkingUnit:
+    """A unit bound to its project's shared library, or left to its own source reach when the library was refused."""
+
+    pub unit: UnitDescription
+    # A required library's nonzero compiler status.
+    pub code: i32 = 0
+    # Why the compiler refused a program's library; empty when the program links it or has none.
+    pub refusal: str = ""
+
+
 pub model PreparedLibrary:
     """
     A library's native preparation, the exact description it was prepared from, and what preparing it printed. The

@@ -10,7 +10,7 @@ from pub::incan_registry_contract.statement import StatementKind as FileKind
 from registry_feed import (
     FeedObservation, FeedReader, HEAD_BYTES, PackagePosition, SEGMENT_BYTES, VerifiedAudit, segment_file,
 )
-from registry_feed_fixtures import FeedFixture, TestKey
+from test_registry_feed_fixtures import FeedFixture, TestKey
 from registry_feed_lines import FeedTransition, transition_seed
 from registry_observation_record import ObservationRecord
 from registry_trust import VerifiedStatement

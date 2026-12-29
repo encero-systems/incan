@@ -4,7 +4,7 @@ from pub::incan_registry_contract.audit_feed import AdvisoryAction, Envelope
 from pub::incan_registry_contract.common import Subject
 from registry_advisory import audit_advisories
 from registry_feed import FeedReader
-from registry_feed_fixtures import FeedFixture
+from test_registry_feed_fixtures import FeedFixture
 from scratch import scratch_directory
 
 const PUBLISHED: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

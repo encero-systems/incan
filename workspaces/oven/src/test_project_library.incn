@@ -8,7 +8,7 @@ from engine_protocol_fixtures import json_text_is
 from error_text import intake_result
 from files import make_directory, parse_json, read, write
 from incan_units import program_binary
-from intake import ManifestReader, intake
+from intake import ManifestReader, intake, read_project
 from json_fields import required_int
 from library_crate import DISTINCT_LIBRARY_PREFIX, project_library_crate
 from lowering_record_fixtures import command_proof, stop_example_engine
@@ -322,6 +322,26 @@ pub def test_a_nested_project_keeps_its_modules_out_of_the_enclosing_shared_libr
     own_tests, own = source_modules(tool)?
     assert own_tests == [tool.joinpath("src/test_tool.incn").0]
     assert own == [tool.joinpath("src/main.incn").0]
+    return Ok(None)
+
+
+pub def test_no_shared_module_of_oven_imports_a_test_dependency() -> Result[None, str]:
+    """
+    Oven's two programs link one shared library of every module but the tests, compiled without the test environment.
+    A helper that imports a Loaf only that environment provides belongs to the tests, by its file name: in any other
+    module it refuses the library, and each program is then compiled whole after every edit.
+    """
+    intent = intake_result(read_project(Path(".")))?.intent
+    production = [dependency.alias for dependency in intent.dependencies]
+    tested = [dependency.alias for dependency in intent.environment_local_dependencies["test"]]
+    only_tests = [alias for alias in tested if alias not in production]
+    assert len(only_tests) > 0, "Oven's test environment adds no Loaf"
+    _, provided = source_modules(Path("src"))?
+    for module in provided:
+        for line in read(Path(module))?.split("\n"):
+            for alias in only_tests:
+                imported = line.startswith(f"from pub::{alias}") or line.startswith(f"import pub::{alias}")
+                assert not imported, f"{module} imports the test dependency {alias}"
     return Ok(None)
 
 
