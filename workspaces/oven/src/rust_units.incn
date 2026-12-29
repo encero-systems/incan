@@ -28,7 +28,7 @@ from native_references import native_anchors, rust_native_document
 pub from native_references import closure_search, native_search
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from observation import trace
-from native_jobs import WorkerJobs
+from native_jobs import WorkerJobs, set_unit_job_limit
 from publication import publish
 from request_environment import rust_environment
 from rust_activation import DependencyDomain, TargetConfiguration
@@ -49,7 +49,7 @@ from rust_freshness import (
     inputs_unchanged,
 )
 from rust_graph_refresh import retain_rust_library_graph
-from rust_library_identity import installed_symbols, rust_library_producer_key
+from rust_library_identity import baked_key, installed_symbols, rust_library_producer_key
 pub from rust_library_identity import rust_library_graph_key
 from rust_library_items import (
     graph_members, publish_rust_graph, record_graph_observation, registry_crates,
@@ -104,10 +104,11 @@ from rust_build import (
 )
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, blocking_unit, scheduler_executable
-from rust_compile_memory import CompileMemory, SerialSampler, UnitMemoryStore, directly_compiled
+from rust_compile_memory import CompileMemory, SerialSampler, UnitCompilePlan, UnitMemoryStore, directly_compiled
 from rust_scheduler_workers import ActiveRustUnits, RunningUnit
 from rust_unit_receipts import (
-    baked_caller_plan, read_receipt, publish_registry_receipt, publish_worker_inputs, read_worker_inputs,
+    baked_caller_plan, ordered_search_before, read_receipt, publish_registry_receipt, publish_worker_inputs,
+    read_worker_inputs,
 )
 from apple_sdk import defer_sdk_link_diagnostic
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
@@ -162,19 +163,23 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
     callers = plan_callers(facets)?
     # 2. The outer Rust-project route prepares ready dependencies concurrently. The final pass verifies the exact
     #    producer identities it will link and reports the work done on behalf of this command.
-    mut scheduled: Dict[str, bool] = {}
-    if (
-        build_request.rust_facet_dependencies
+    memory = UnitMemoryStore.for_request(build_request)?
+    parallel = (
+        len(facets) > 2 and build_request.rust_facet_dependencies
         and get_or("INCAN_RUST_SCHEDULER", "") != "serial"
         and build_request.schedule_rust_units
-    ):
-        scheduled = schedule_rust_dependencies(facets, build_request, root, output, callers)?
+    )
+    plans = {facet.key(): memory.plan(facet, parallel and not (
+        facet.project == root.0 and facet.domain == DependencyDomain.Target
+    ))? for facet in facets}
+    mut scheduled: Dict[str, bool] = {}
+    if parallel:
+        scheduled = schedule_rust_dependencies(facets, build_request, root, output, callers, memory, plans)?
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
     mut reports: list[str] = []
     mut search: list[str] = []
     mut binaries: list[str] = []
-    memory = UnitMemoryStore.for_request(build_request)?
     for pending in facets:
         facet = callers.select(pending)
         blocker = blocking_unit(facet, failed)
@@ -184,15 +189,22 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
             continue
         # Dependencies were watched by their scheduler; the serial root owns its own sampler until completion.
         native_root = facet.project == root.0 and facet.domain == DependencyDomain.Target
-        sampler: Option[SerialSampler] = match native_root and directly_compiled(facet, build_request.manifests)?:
+        plan = plans[pending.key()]
+        if native_root or facet.key() not in scheduled:
+            plan.report(facet)
+        observed = native_root and directly_compiled(facet, build_request.manifests)?
+        previous_limit = set_unit_job_limit(plan.limit_jobs)?
+        sampler: Option[SerialSampler] = match observed:
             true => Some(SerialSampler.start())
             false => None
         outcome = unit_outputs(
             facet, root, output, build_request, built, search, scheduled.get(facet.key(), true), callers,
         )
+        restored_limit = set_unit_job_limit(previous_limit)
         measured: Option[CompileMemory] = match sampler:
             Some(watching) => watching.finish()?
             None => None
+        _ = restored_limit?
         match outcome:
             Err(reason) =>
                 failed[facet.key()] = facet.project
@@ -202,7 +214,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
                 if let Some(library) = unit:
                     if not library.reused and library.loaf == "":
                         if let Some(usage) = measured:
-                            memory.record(facet, usage)?
+                            memory.for_width(plan.jobs).record(facet, usage, plan.limit_jobs)?
                     built[facet.key()] = library
                     search = search + [library.directory] + library.search
                 for program in programs:
@@ -237,6 +249,7 @@ def schedule_rust_dependencies(
     root: Path,
     output: Path,
     callers: CallerPlan,
+    memory: UnitMemoryStore, plans: Dict[str, UnitCompilePlan],
 ) -> Result[Dict[str, bool], str]:
     """
     Compile graph-ready dependencies in isolated one-facet workers, then return for serial identity integration.
@@ -254,7 +267,7 @@ def schedule_rust_dependencies(
     io_result(output.mkdir(true, true))?
     exchange = io_result(TemporaryDirectory.try_new_with("oven-rust-units-", "", Some(output)))?
     mut active = ActiveRustUnits()
-    result = settle_rust_dependencies(dependencies, request, exchange.path(), active, callers)
+    result = settle_rust_dependencies(dependencies, request, exchange.path(), active, callers, memory, plans)
     for item in active.workers.values():
         # An operational error can return before the other children are reaped. The exchange still belongs to them.
         _ = item.child.borrow_mut().wait()
@@ -267,10 +280,10 @@ def settle_rust_dependencies(
     directory: Path,
     mut active: BorrowedMut[ActiveRustUnits],
     callers: CallerPlan,
+    memory: UnitMemoryStore, plans: Dict[str, UnitCompilePlan],
 ) -> Result[Dict[str, bool], str]:
     """Settle the admitted graph and return completed units' reuse status in graph order."""
-    memory = UnitMemoryStore.for_request(request)?
-    reservations = [memory.reservation(facet)? for facet in dependencies]
+    reservations = [plans[facet.key()].reservation_bytes for facet in dependencies]
     mut schedule = RustUnitSchedule.start(dependencies, reservations)
     mut built: Dict[str, BuiltUnit] = {}
     mut failed: Dict[str, str] = {}
@@ -288,8 +301,13 @@ def settle_rust_dependencies(
                 reasons[facet.key()] = f"{facet.project}: blocked by {blocker}"
                 schedule.finish(position)?
                 continue
+            plan = plans[facet.key()]
             schedule.report_admission(facet, reservations[position])
-            active.workers[position] = start_scheduled_unit(position, facet, request, built, directory, callers, share)?
+            plan.report(facet)
+            selected_jobs = share.limited(plan.limit_jobs)
+            active.workers[position] = start_scheduled_unit(
+                position, facet, request, built, directory, callers, selected_jobs,
+            )?
         if schedule.done():
             break
         if schedule.stalled():
@@ -313,7 +331,7 @@ def settle_rust_dependencies(
                         Ok(unit) =>
                             if not unit.reused and unit.loaf == "":
                                 if let Some(measured) = item.observation.completed():
-                                    memory.for_width(item.width).record(facet, measured)?
+                                    memory.for_width(item.width).record(facet, measured, plans[facet.key()].limit_jobs)?
                                     trace(
                                         f"Rust unit {facet.key()} peak_bytes={measured.peak_bytes} "
                                         + f"elapsed_ms={measured.elapsed_ms}",
@@ -407,18 +425,6 @@ pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, reply: 
     outcome = prepare_unit_library(facet, declared, output, worker_request, built, search, callers)
     streams = collect_console(reply.0)?
     return Ok(RustWorkerReply(outcome=outcome, output=streams[0], errors=streams[1]))
-
-
-def ordered_search_before(facets: list[LocalFacet], selected: str, built: Dict[str, BuiltUnit]) -> list[str]:
-    """Recreate the serial search order before one selected facet from completed keyed receipts."""
-    mut search: list[str] = []
-    for facet in facets:
-        if facet.key() == selected:
-            break
-        if facet.key() in built:
-            unit = built[facet.key()]
-            search = search + [unit.directory] + unit.search
-    return search
 
 
 def admitted_generation(facets: list[LocalFacet], request: RustBuild) -> Result[RustBuild, str]:
@@ -1134,28 +1140,6 @@ def refresh_baked_rust_graph(
             ),
         ),
     )
-
-
-def baked_key(
-    facet: LocalFacet,
-    directory: Path,
-    arguments: list[str],
-    environment: Dict[str, str],
-    request: RustBuild,
-    toolchain: Toolchain,
-    source_root: str,
-) -> Result[Option[Key], str]:
-    """The native key and observations, when the dependency evidence admits reusable publication."""
-    match rust_library_producer_key(facet, directory, arguments, environment, request, toolchain, source_root=source_root):
-        Err(reason) =>
-            if directory.joinpath("library.d").is_file():
-                trace(f"unit {facet.project}: dependency evidence names no baked identity: {reason}")
-            return Ok(None)
-        Ok(key) =>
-            if key.refusal != "":
-                trace(f"unit {facet.project}: dependency evidence names no baked identity: {key.refusal}")
-                return Ok(None)
-            return Ok(Some(key))
 
 
 def compile_incan_library(

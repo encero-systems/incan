@@ -1,0 +1,127 @@
+"""Borrow a capped uncontained compiler's spare jobs and return them only after its process is known to have ended."""
+
+from rust::std::fs import File
+from rust::std::io import Error, ErrorKind, Read, Write
+from rust::std::mem import drop
+from rust::std::process import Command, Output
+from rust::std::sync import Arc, Mutex
+from rust::std::string import String as RustString
+from native_jobs import JobPool, apply_request_jobs, governed_jobs_ended, limited_request_jobs
+from observation import trace
+
+# The existing contained-pipe bound also bounds the token buffer of an uncontained lease.
+const MOST_SPARE_JOBS: int = 512
+
+
+pub model CompilerJobLease:
+    """One shared take-once token owner; copies share the parent handle and cannot return borrowed jobs twice."""
+
+    private: JobPool
+    parent: Arc[Mutex[Option[File]]]
+    held: Arc[Mutex[Option[bytes]]]
+    jobs: int
+
+    @staticmethod
+    pub def start(parent: Arc[Mutex[Option[File]]], share: int) -> Result[CompilerJobLease, Error]:
+        """Take spare bytes without waiting and create their private pipe; setup failure returns the borrowed bytes."""
+        taken = take_tokens(parent, min([max([0, share]), MOST_SPARE_JOBS]))?
+        jobs = len(taken) + 1
+        private = match JobPool.limited(jobs):
+            Ok(pool) => pool
+            Err(reason) =>
+                return_tokens(parent, taken)
+                return Err(Error.other(reason))
+        return Ok(CompilerJobLease(
+            private=private, parent=parent.clone(), held=Arc.new(Mutex.new(Some(taken))), jobs=jobs,
+        ))
+
+    pub def apply(mut self, mut command: BorrowedMut[Command]) -> None:
+        """Give this one compiler only its borrowed jobs; the pool name remains operational, never an identity input."""
+        flags = self.private.flags()
+        command.env("CARGO_MAKEFLAGS", flags).env("MAKEFLAGS", flags)
+        trace(f"native unit job lease: jobs={self.jobs}")
+
+    pub def finish(mut self, ended: bool) -> str:
+        """Close known ends once; uncertain ends retain their pipe and return its flags for explicit cleanup."""
+        mut held = match self.held.lock():
+            Ok(slot) => slot
+            Err(_) =>
+                trace("cannot release native unit jobs: token owner lock is poisoned")
+                if ended:
+                    self.private.close()
+                    return ""
+                return self.private.flags()
+        if not ended:
+            if let Some(taken) = held.as_ref():
+                flags = self.private.flags()
+                trace(f"native unit jobs kept: {len(taken)} spare jobs, since the compiler end is unknown; {flags}")
+                return flags
+            return ""
+        if let Some(taken) = held.take():
+            self.private.close()
+            return_tokens(self.parent, taken)
+        return ""
+
+
+def take_tokens(parent: Arc[Mutex[Option[File]]], share: int) -> Result[bytes, Error]:
+    """Read at most the allowed spare bytes under the request's existing checked nonblocking handle."""
+    mut held = parent.lock().map_err((_) => Error.other("the native job pool lock is poisoned"))?
+    if let Some(pool) = held.as_mut():
+        mut taken: bytes = b""
+        mut reader = Read.by_ref(pool).take(share.saturating_resize[u64]())
+        read = reader.read_to_end(taken)
+        drop(reader)
+        if let Err(error) = read:
+            if error.kind() != ErrorKind.WouldBlock:
+                if let Err(lost) = pool.write_all(taken):
+                    trace(f"cannot return native unit jobs after a failed read: {lost}")
+                return Err(error)
+        return Ok(taken)
+    return Err(Error.other("the native job pool has no checked handle"))
+
+
+def return_tokens(parent: Arc[Mutex[Option[File]]], taken: bytes) -> None:
+    """Return this lease's exact bytes through the original shared handle, tracing any loss separately."""
+    mut held = match parent.lock():
+        Ok(slot) => slot
+        Err(_) =>
+            trace("cannot return native unit jobs: pool lock is poisoned")
+            return
+    if let Some(pool) = held.as_mut():
+        if let Err(error) = pool.write_all(taken):
+            trace(f"cannot return {len(taken)} native unit jobs: {error}")
+    else:
+        trace(f"cannot return {len(taken)} native unit jobs: pool was closed")
+
+
+pub def capture_limited_compiler(mut command: BorrowedMut[Command]) -> Result[Output, Error]:
+    """
+    Capture an ordinary compiler with its retained memory cap, leaving uncapped launches unchanged.
+
+    1. Borrow the allowed spare tokens and hand over a private job pipe.
+    2. Wait for the compiler through the ordinary capture API.
+    3. Release the pipe and tokens once; an uncertain process end cannot lend jobs still in use.
+    """
+    # 1. Only a selected memory cap adds a lease, never an unknown unit's default launch.
+    selected = limited_request_jobs().map_err((reason) => Error.other(reason))?
+    match selected:
+        None => return command.output()
+        Some((parent, share)) =>
+            lease = CompilerJobLease.start(parent, share)
+            mut owned = match lease:
+                Ok(value) => value
+                Err(error) =>
+                    governed_jobs_ended()
+                    return Err(error)
+            owned.apply(command)
+            # 2. Preserve the compiler's output and the original I/O error kind.
+            result = command.output()
+            # 3. A copied lease cannot return the same tokens again.
+            retained = owned.finish(result.is_ok())
+            # A reused command must name the request pool, never the private pipe just removed.
+            apply_request_jobs(command)
+            governed_jobs_ended()
+            if let Err(error) = result:
+                detail = RustString.from(f"{error}; private native job pool retained for cleanup: {retained}")
+                return Err(Error.new(error.kind(), detail))
+            return result

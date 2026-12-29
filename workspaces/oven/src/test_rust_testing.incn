@@ -38,7 +38,7 @@ from rust_registry import read_registry_units
 from rust_scheduler import RustUnitSchedule
 from rust_compile_memory import (
     CompileMemory, CompileObservation, SerialSampler, UnitMemoryStore,
-    UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, default_reservation,
+    UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, UNIT_COMPILE_BYTES, default_reservation,
 )
 from pub::incan_platform.probes import TreeUsage
 from rust_target import decoded
@@ -368,6 +368,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     make_directory(Path(unknown.project))?
     write(Path(unknown.project).joinpath("main.rs"), "fn main() {}\n")?
     verify_target_source_reservation(root.joinpath("sized"), memory)?
+    verify_unit_codegen_budget(root.joinpath("job-budget"), memory)?
     # 1. Reservations use the last compile's process-tree peak with a 25 percent margin.
     memory.record(frontend, CompileMemory(peak_bytes=9 * 1073741824, elapsed_ms=1200))?
     memory.record(companion, CompileMemory(peak_bytes=2 * 1073741824, elapsed_ms=100))?
@@ -444,7 +445,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     encoded = read_bytes(memory.path(frontend))?
     make_directory(Path(frontend.project))?
     wrong_kind = encode_imports("other record", [])?
-    for damaged in [b"not a compile memory row", encoded[:12], wrong_kind]:
+    for damaged in [b"not a compile memory row", encoded[:12], b"rumem1\x00" + encoded[7:], wrong_kind]:
         io_result(memory.path(frontend).write_bytes(damaged))?
         assert memory.read(frontend)? is None
         assert memory.reservation(frontend)? == UNKNOWN_RELEASE_BYTES
@@ -455,6 +456,38 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     unusable.output = root.joinpath("unusable")
     make_directory(unusable.path(frontend))?
     assert unusable.read(frontend).is_err(), "a filesystem failure was treated as an unreadable form"
+    return Ok(None)
+
+
+def verify_unit_codegen_budget(root: Path, context: UnitMemoryStore) -> Result[None, str]:
+    """Select jobs from real retained rows, keeping fair-share widths separate from persistent memory caps."""
+    wide = context.for_width(18)
+    above = scheduling_facet(root.joinpath("above").0)
+    below = scheduling_facet(root.joinpath("below").0)
+    unknown = scheduling_facet(root.joinpath("unknown").0)
+    for facet in [above, below, unknown]:
+        make_directory(Path(facet.project))?
+        write(Path(facet.project).joinpath("main.incn"), "def value() -> int:\n    return 1\n")?
+    wide.record(above, CompileMemory(peak_bytes=UNIT_COMPILE_BYTES + 1073741824, elapsed_ms=30))?
+    wide.record(below, CompileMemory(peak_bytes=1073741824, elapsed_ms=30))?
+    reduced = wide.plan(above)?
+    assert reduced.jobs == 4 and reduced.limit_jobs == 4, "an oversized compile kept its full LLVM width"
+    assert reduced.measured_jobs == 18
+    assert reduced.reservation_bytes > UNIT_COMPILE_BYTES, "an unmeasured narrow peak reduced the reservation"
+    assert wide.plan(below)?.jobs == 18, "a fitting compile lost the default"
+    assert wide.plan(unknown)?.jobs == 18, "an unmeasured compile lost the default"
+    serial = wide.plan(scheduling_facet("unmaterialized"), false)?
+    assert serial.reservation_bytes == 0, "a serial unit computed an unused admission estimate"
+    # The next successful narrowed compile retains the cap rather than alternating with the wide default.
+    narrow = wide.for_width(2)
+    narrow.record(above, CompileMemory(peak_bytes=1073741824, elapsed_ms=30), reduced.limit_jobs)?
+    still_bounded = wide.plan(above)?
+    assert still_bounded.jobs == 4 and still_bounded.limit_jobs == 4
+    assert still_bounded.reservation_bytes == UNKNOWN_RELEASE_BYTES, "a two-job peak reserved four jobs"
+    # A temporary fair share, without an over-budget observation, cannot permanently narrow an ordinary unit.
+    narrow.record(below, CompileMemory(peak_bytes=1073741824, elapsed_ms=30))?
+    assert wide.plan(below)?.jobs == 18
+    assert wide.plan(below)?.reservation_bytes == UNKNOWN_RELEASE_BYTES
     return Ok(None)
 
 

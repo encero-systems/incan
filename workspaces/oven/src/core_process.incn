@@ -16,7 +16,8 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from files import open_stream
 from home_paths import home, release_directory, written_home
-from native_jobs import governed_jobs_ended, withhold_request_jobs
+from native_jobs import governed_jobs_ended, require_unit_job_share, withhold_request_jobs
+from native_job_lease import capture_limited_compiler
 from observation import trace
 from request_environment import issuing_executable, temporary_root
 from pub::incan_platform.children import (
@@ -77,6 +78,7 @@ pub def capture_compiler(
     pool's path, whatever it was given before; a share given for an uncontained start is released unused.
     """
     if let Some(selected) = grant:
+        require_unit_job_share(jobs.is_some()).map_err((reason) => Error.other(reason))?
         withhold_request_jobs(command)
         started = match jobs:
             Some(taken) => capture_with_jobs(command, selected, taken)
@@ -91,7 +93,7 @@ pub def capture_compiler(
         ))
     if let Some(_) = jobs:
         governed_jobs_ended()
-    output = command.output()?
+    output = capture_limited_compiler(command)?
     return Ok(
         CompilerOutput(terminal=terminal_from_status(output.status), stdout=output.stdout, stderr=output.stderr),
     )

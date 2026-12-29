@@ -1,6 +1,10 @@
 """The request's LLVM job pool: its size follows the memory budget and the kernel's mapping limit."""
 
 from rust::std::mem import drop
+from rust::std::io import ErrorKind, Read, Write
+from rust::std::sync import Arc, Mutex
+from pub::incan_platform.children import open_job_pool_handle
+from native_job_lease import CompilerJobLease
 from rust::std::process import Command
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -9,6 +13,7 @@ from macro_policy import MacroMode
 from native_jobs import (
     RUSTC_ANALYSIS_BYTES, RUSTC_JOB_BYTES, WorkerJobs, apply_request_jobs, close_request_jobs, governed_jobs,
     governed_jobs_ended, governed_share, job_share, job_tokens, join_request_jobs, pool_flags, request_job_flags,
+    require_unit_job_share, set_unit_job_limit,
 )
 from pub::incan_platform.error_text import io_result
 from native_macro_handoff import start_pipe
@@ -56,6 +61,9 @@ def test_a_contained_compile_takes_its_share_of_the_round() -> None:
     assert job_share(0, 0, 1) == 0
     assert WorkerJobs.pooled(18, "/pool/jobs").admitted(2, 1).taken_share() == 5
     assert WorkerJobs().admitted(0, 1).taken_share() == 0
+    assert WorkerJobs.pooled(18, "/pool/jobs").admitted(0, 1).limited(4).taken_share() == 3
+    assert WorkerJobs.pooled(18, "/pool/jobs").admitted(2, 1).limited(0).taken_share() == 5
+    assert WorkerJobs.pooled(18, "/pool/jobs").admitted(17, 1).limited(4).taken_share() == 0
 
 
 def test_no_pool_gives_no_governed_share_and_no_flags() -> None:
@@ -74,16 +82,18 @@ def test_no_pool_gives_no_governed_share_and_no_flags() -> None:
 
 def test_a_worker_s_pool_travels_in_one_start_argument() -> None:
     """The hand-over reads back as written, a pipe path may hold colons, and anything else is refused."""
-    jobs = WorkerJobs.pooled(18, "/pool/a:b", 5)
-    assert jobs.operand() == "5:18:/pool/a:b"
+    jobs = WorkerJobs.pooled(18, "/pool/a:b", 5).limited(4)
+    assert jobs.operand() == "3:18:4:/pool/a:b"
     match WorkerJobs.from_operand(jobs.operand()):
-        Ok(back) => assert back.operand() == "5:18:/pool/a:b" and back.held_tokens() == 18 and back.taken_share() == 5
+        Ok(back) =>
+            assert back.operand() == "3:18:4:/pool/a:b"
+            assert back.held_tokens() == 18 and back.taken_share() == 3
         Err(reason) => assert false, reason
     assert WorkerJobs().operand() == "-"
     match WorkerJobs.from_operand("-"):
         Ok(none) => assert none.operand() == "-" and none.held_tokens() == 0
         Err(reason) => assert false, reason
-    for refused in ["", "x:18:/pool", "5:18:", "5:/pool", "5::/pool", "5:0:/pool"]:
+    for refused in ["", "x:18:0:/pool", "5:18:0:", "5:18:/pool", "5::0:/pool", "5:0:0:/pool", "5:18:x:/pool"]:
         assert WorkerJobs.from_operand(refused).is_err(), refused
 
 
@@ -174,6 +184,55 @@ def test_a_governed_compile_reaches_the_pool_only_through_its_private_pipe() -> 
         environment = decoded(output.stdout)
         assert "fifo:" not in environment, environment
         assert ("--jobserver-auth=" in environment) == shared, environment
+    # A memory cap reaches both capture forms and releases its temporary pipe and global tokens.
+    flags = request_job_flags()
+    fifo = flags.split("fifo:")[1]
+    before = available_jobs(fifo)?
+    bound = min([2, before + 1])
+    previous = set_unit_job_limit(bound)?
+    assert set_unit_job_limit(-1).is_err(), "an invalid cap changed the unit scope"
+    assert require_unit_job_share(false).is_err(), "a missing share silently bypassed the unit memory cap"
+    for contained in [false, true]:
+        mut command = Command.new("/usr/bin/env")
+        apply_request_jobs(command)
+        grant = match contained:
+            true => Some(CompilerGrant(read=[], write=[], execute=["/usr/bin/env"]))
+            false => None
+        jobs = match contained:
+            true => governed_jobs()
+            false => None
+        output = capture_compiler(command, grant, jobs).map_err((error) => str(error))?
+        environment = decoded(output.stdout)
+        assert f"-j{bound} --jobserver-auth=" in environment, "a memory cap did not reach the compiler"
+        if not contained:
+            for name, value in command.get_envs():
+                if str(name.to_string_lossy()) in ["CARGO_MAKEFLAGS", "MAKEFLAGS"]:
+                    match value:
+                        Some(set) => assert str(set.to_string_lossy()) == flags
+                        None => assert false, "a completed compile removed the request's job flags"
+            for line in environment.split("\n"):
+                if line.startswith("CARGO_MAKEFLAGS="):
+                    assert not Path(line.split("fifo:")[1]).exists(), "a completed compile kept its private pipe"
+        assert available_jobs(fifo)? == before, "a completed compile changed the request's spare job count"
+    _ = set_unit_job_limit(previous)?
+    # Copies share one token owner; finishing both cannot mint an extra job.
+    parent = Arc.new(Mutex.new(Some(open_job_pool_handle(fifo).map_err((error) => str(error))?)))
+    mut lease = CompilerJobLease.start(parent, 1).map_err((error) => str(error))?
+    mut copied = lease.clone()
+    lease.finish(true)
+    copied.finish(true)
+    assert available_jobs(fifo)? == before, "a copied lease returned the same token twice"
+    # An uncertain end keeps its pipe valid and keeps borrowed jobs out of the parent pool.
+    mut uncertain = CompilerJobLease.start(parent, 1).map_err((error) => str(error))?
+    retained = uncertain.finish(false)
+    kept = min([1, before])
+    assert available_jobs(fifo)? == before - kept
+    private_pipe = Path(retained.split("fifo:")[1])
+    assert private_pipe.exists(), "an uncertain compiler lost its job pipe before opening it"
+    # This fixture started no child, so the test itself supplies the later end proof.
+    _ = uncertain.finish(true)
+    assert not private_pipe.exists()
+    assert available_jobs(fifo)? == before
     close_request_jobs()
     return Ok(None)
 
@@ -196,3 +255,18 @@ def test_a_retained_compiler_leaves_every_spare_token_to_the_compiles_after_it()
     environment = decoded(output.stdout)
     assert f"-j{spare + 1} --jobserver-auth=" in environment, environment
     return Ok(None)
+
+
+
+def available_jobs(fifo: str) -> Result[int, str]:
+    """Count idle pool bytes without waiting and put back exactly what this test borrowed."""
+    mut pool = open_job_pool_handle(fifo).map_err((error) => str(error))?
+    mut taken: bytes = b""
+    mut reader = Read.by_ref(pool).take(4096u64)
+    read = reader.read_to_end(taken)
+    drop(reader)
+    if let Err(error) = read:
+        if error.kind() != ErrorKind.WouldBlock:
+            return Err(str(error))
+    pool.write_all(taken).map_err((error) => str(error))?
+    return Ok(len(taken))

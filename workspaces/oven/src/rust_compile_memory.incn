@@ -15,7 +15,7 @@ from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store.record_rows import StoreRow
 from pub::incan_platform.probes import TreeUsage, process_tree_usage
 from engine_resources import USAGE_SAMPLE_MS
-from native_jobs import WorkerJobs
+from native_jobs import RUSTC_ANALYSIS_BYTES, RUSTC_JOB_BYTES, WorkerJobs
 from files import make_directory
 from observation import skipped_directory
 from build_state import read_build_state
@@ -38,7 +38,70 @@ pub const UNKNOWN_RELEASE_BYTES: int = 12884901888
 pub const UNKNOWN_DEBUG_BYTES: int = 8589934592
 const RELEASE_BYTES_PER_SOURCE_BYTE: int = 4096
 const DEBUG_BYTES_PER_SOURCE_BYTE: int = 2048
-const MEMORY_SHAPE: str = "incan.rust-unit-compile-memory/1"
+const MEMORY_SHAPE: str = "incan.rust-unit-compile-memory/2"
+# One compile's expected process-tree peak, independent of the host-wide admission budget.
+pub const UNIT_COMPILE_BYTES: int = 6442450944
+
+
+pub model UnitCompilePlan:
+    """One decoded unit's reservation and operational job cap; none of these change its producer identity."""
+
+    pub reservation_bytes: int
+    pub jobs: int
+    pub limit_jobs: int = 0
+    pub measured_jobs: int = 0
+    pub peak_bytes: int = 0
+
+    pub def report(self, facet: LocalFacet) -> None:
+        """Record the selected concurrency beside its reservation, including the evidence and unit budget."""
+        mut expected = 0
+        if self.limit_jobs > 0 and self.measured_jobs > 0:
+            expected = RUSTC_ANALYSIS_BYTES + self.jobs * measured_job_bytes(self.peak_bytes, self.measured_jobs)
+        trace(
+            f"Rust unit plan {facet.key()} reservation={self.reservation_bytes} jobs={self.jobs} "
+            + f"job_limit={self.limit_jobs} measured_jobs={self.measured_jobs} peak_bytes={self.peak_bytes} "
+            + f"unit_budget={UNIT_COMPILE_BYTES} expected_bytes={expected}",
+        )
+        if expected > UNIT_COMPILE_BYTES:
+            trace(f"Rust unit {facet.key()}: the minimum job width does not establish its memory budget")
+
+
+model MeasuredUnit:
+    """The last observation's allowed width, distinct from a memory cap carried across later narrower fair shares."""
+
+    pub memory: CompileMemory
+    pub jobs: int
+    pub limit_jobs: int
+
+
+def memory_job_limit(peak: int, jobs: int, previous: int) -> int:
+    """
+    Keep the default below budget, or retain an existing cap; an over-budget observation can only narrow it.
+
+    The fixed analysis and per-job estimates are conservative floors, not a claim that the unit scales linearly.
+    A measured job cost may raise the floor. One job remains possible even when analysis alone would not fit;
+    that minimum never constitutes proof of the budget. Job supply changes neither partitioning nor optimization.
+    """
+    if peak <= UNIT_COMPILE_BYTES or jobs <= 0:
+        return previous
+    per_job = measured_job_bytes(peak, jobs)
+    fit = max([1, (UNIT_COMPILE_BYTES - RUSTC_ANALYSIS_BYTES) // per_job])
+    reduced = min([jobs, fit])
+    if previous > 0:
+        return min([previous, reduced])
+    return reduced
+
+
+def measured_job_bytes(peak: int, jobs: int) -> int:
+    """Use at least the existing per-job estimate; a larger retained peak raises its own estimated job cost."""
+    return max([RUSTC_JOB_BYTES, (peak - RUSTC_ANALYSIS_BYTES + jobs - 1) // jobs])
+
+
+def capped_jobs(default: int, limit: int) -> int:
+    """Keep the request's default unless a retained memory cap selects fewer jobs."""
+    if limit == 0:
+        return default
+    return min([max([1, default]), limit])
 
 
 @derive(Eq)
@@ -81,7 +144,7 @@ pub model UnitMemoryStore:
         ))
 
     pub def for_width(self, workers: int) -> UnitMemoryStore:
-        """Scope a worker's peak to its fixed LLVM width; a later wider admission must use the conservative default."""
+        """Select the width whose peak is recorded or read; a later wider reservation remains conservative."""
         # Only the small context strings are copied; the output records and compiler payload stay in place.
         mut selected = self.clone()
         selected.workers = workers
@@ -95,11 +158,11 @@ pub model UnitMemoryStore:
         """A different compiler, machine, target or source owner cannot lend this unit a smaller reservation."""
         return fingerprint([
             str(MEMORY_SHAPE), self.profile, self.compiler, self.target, self.machine,
-            facet.project, facet_slot(facet, self.profile), str(self.workers),
+            facet.project, facet_slot(facet, self.profile),
         ])
 
-    pub def read(self, facet: LocalFacet) -> Result[Option[CompileMemory], str]:
-        """Reuse a decoded, valid peak for this context; unreadable forms use the conservative default."""
+    def measured(self, facet: LocalFacet) -> Result[Option[MeasuredUnit], str]:
+        """Decode this facet slot once; a different context or an earlier representation supplies no observation."""
         path = self.path(facet)
         restored = read_build_state(path, (data) => store_result(memory_row().decode(path.name(), data)))?
         cells = match restored:
@@ -108,24 +171,72 @@ pub model UnitMemoryStore:
         context = text(cells[0])?
         peak = number(cells[1])?
         elapsed = number(cells[2])?
-        if peak <= 0 or elapsed < 0:
+        jobs = number(cells[3])?
+        limit = number(cells[4])?
+        if peak <= 0 or elapsed < 0 or jobs < -1 or limit < 0:
             return Err(f"invalid compile memory in {path.0}")
         if context != self.context(facet)?:
             return Ok(None)
-        return Ok(Some(CompileMemory(peak_bytes=peak, elapsed_ms=elapsed)))
+        return Ok(Some(MeasuredUnit(
+            memory=CompileMemory(peak_bytes=peak, elapsed_ms=elapsed), jobs=jobs, limit_jobs=limit,
+        )))
+
+    pub def read(self, facet: LocalFacet) -> Result[Option[CompileMemory], str]:
+        """Read an exact-width observation; a narrow worker never lends its peak to a wider admission."""
+        if let Some(previous) = self.measured(facet)?:
+            if previous.jobs == self.workers:
+                return Ok(Some(previous.memory))
+        return Ok(None)
 
     pub def reservation(self, facet: LocalFacet) -> Result[int, str]:
-        """Use the last matching compile with its margin; otherwise size the conservative profile default."""
+        """Use the last matching width with its margin; otherwise size the conservative profile default."""
         if let Some(previous) = self.read(facet)?:
             return Ok(previous.reservation())
         return Ok(default_reservation(self.profile, source_bytes(Path(facet.project))?))
 
-    pub def record(self, facet: LocalFacet, memory: CompileMemory) -> Result[None, str]:
-        """Atomically replace this slot only after an observed real compile succeeds."""
-        if memory.peak_bytes <= 0 or memory.elapsed_ms < 0:
-            return Err("a successful compile needs a positive measured peak and a nonnegative elapsed time")
+    pub def plan(self, facet: LocalFacet, reserve: bool = true) -> Result[UnitCompilePlan, str]:
+        """
+        Choose the unit's jobs and reservation from one retained observation.
+
+        1. Keep the current default for unknown and below-budget uncapped work.
+        2. Carry a memory cap independently of temporary scheduler shares.
+        3. Reuse a peak only when its allowed width covers the selected width.
+        4. A serial unit needs no fallback admission estimate or source-size walk.
+        """
+        previous = self.measured(facet)?
+        if let Some(observed) = previous:
+            limit = memory_job_limit(observed.memory.peak_bytes, observed.jobs, observed.limit_jobs)
+            jobs = capped_jobs(self.workers, limit)
+            if jobs > 0 and observed.jobs >= jobs:
+                return Ok(UnitCompilePlan(
+                    reservation_bytes=observed.memory.reservation(), jobs=jobs, limit_jobs=limit,
+                    measured_jobs=observed.jobs, peak_bytes=observed.memory.peak_bytes,
+                ))
+            return Ok(UnitCompilePlan(
+                reservation_bytes=self.fallback_reservation(facet, reserve)?,
+                jobs=jobs, limit_jobs=limit, measured_jobs=observed.jobs, peak_bytes=observed.memory.peak_bytes,
+            ))
+        return Ok(UnitCompilePlan(
+            reservation_bytes=self.fallback_reservation(facet, reserve)?,
+            jobs=self.workers,
+        ))
+
+    def fallback_reservation(self, facet: LocalFacet, reserve: bool) -> Result[int, str]:
+        """Only a concurrent admission needs the conservative source-size estimate of an unmeasured width."""
+        if not reserve:
+            return Ok(0)
+        return Ok(default_reservation(self.profile, source_bytes(Path(facet.project))?))
+
+    pub def record(self, facet: LocalFacet, memory: CompileMemory, limit_jobs: int = 0) -> Result[None, str]:
+        """Replace this one slot after a real compile, preserving its memory cap across narrower fair shares."""
+        if memory.peak_bytes <= 0 or memory.elapsed_ms < 0 or limit_jobs < 0:
+            return Err("a successful compile needs positive memory, nonnegative elapsed time and a valid job cap")
         path = self.path(facet)
-        cells = [Value.Text(self.context(facet)?), memory_integer(memory.peak_bytes), memory_integer(memory.elapsed_ms)]
+        limit = memory_job_limit(memory.peak_bytes, self.workers, limit_jobs)
+        cells = [
+            Value.Text(self.context(facet)?), memory_integer(memory.peak_bytes), memory_integer(memory.elapsed_ms),
+            memory_integer(self.workers), memory_integer(limit),
+        ]
         data = store_result(memory_row().encode(path.name(), cells))?
         make_directory(self.output)?
         return publish_binary(path, data)
@@ -242,7 +353,8 @@ def source_bytes(project: Path) -> Result[int, str]:
 
 
 def memory_row() -> StoreRow:
-    """Describe context, peak bytes and elapsed milliseconds as typed Crumb fields, matched by field identity."""
-    return StoreRow.define(b"rumem1\x00", MEMORY_SHAPE, [
+    """Keep the observation and its independent job cap in typed fields; earlier representations are absent."""
+    return StoreRow.define(b"rumem2\x00", MEMORY_SHAPE, [
         ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
+        ("jobs", "i64"), ("limit_jobs", "i64"),
     ])
