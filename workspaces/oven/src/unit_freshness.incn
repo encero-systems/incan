@@ -20,13 +20,13 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import encode_graph_row
 from pub::internal_models.unit_document import encode_unit_document
 from codegen import DARWIN_UUID_SALT, SOURCE_PREFIX, TOOLCHAIN_PREFIX, native_arguments, native_executable_arguments
-from files import json_text, read_json
 from json_fields import required_text
 from generated_members import MEMBER_FORMAT, producer_identity
 from home import unit_ledger
 from loaf_local_graph import unique
 from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
+from std.vocab._registration import decode_prepared_registration, registration_semantic_bytes
 from macro_policy import RELAXED_MACRO_REFUSAL, macro_cache_policy
 from observation import Ledger, ReachRead, load_ledger, observe, trace
 from rust_macro_inputs import declared_macro_inputs
@@ -59,7 +59,6 @@ from project_library import program_executable_name
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from request_environment import get_or
-from error_text import json_result
 from target_link import platform_identity
 from target_selection import output_profile, targets_apple
 
@@ -852,23 +851,10 @@ def source_scope_entry(unit: UnitDescription) -> Path:
 
 pub def vocabulary_facts(path: Path) -> Result[str, str]:
     """Identify prepared vocabulary semantics and producer identities, excluding worker payload checksums and locations."""
-    prepared = read_json(path)?
-    worker = json_result(prepared.require("worker"))?
-    mut provider = JsonValue.null()
-    if not worker.is_null():
-        provider = JsonValue.object(
-            {"kind": JsonValue.string(required_text(worker, "artifact_kind")?), "unit": JsonValue.string(
-                required_text(worker, "unit_identity")?,
-            ), "abi": json_result(worker.require("abi_version"))?},
-        )
-    facts = JsonValue.object(
-        {"module": JsonValue.string(required_text(prepared, "crate_path")?), "package": JsonValue.string(
-            required_text(prepared, "package_name")?,
-        ), "registration": JsonValue.string(required_text(prepared, "unit_identity")?), "metadata": json_result(
-            prepared.require("metadata"),
-        )?, "worker": provider},
-    )
-    return fingerprint([json_text(facts)?])
+    data = path.read_bytes().map_err((error) => f"cannot {error.message()}")?
+    prepared = decode_prepared_registration(data).map_err((error) => f"invalid vocabulary {path.0}: {error}")?
+    semantic = registration_semantic_bytes(prepared)?
+    return fingerprint([hexlify(sha256.digest(semantic))])
 
 
 pub def loaf_identities(unit: UnitDescription) -> Result[list[str], str]:

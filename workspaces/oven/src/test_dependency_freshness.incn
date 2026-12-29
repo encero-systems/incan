@@ -15,6 +15,11 @@ from json_fields import required_items, required_text
 from bakery import bakery, library_directory
 from observation import file_digest
 from vocabulary import published_workers, stage_vocabulary
+from vocabulary_record_fixtures import prepared_registration
+from publication import publish_binary
+from std.vocab._registration import (
+    PREPARED_REGISTRATION_MEMBER, PreparedVocabularyWorker, encode_prepared_registration,
+)
 from native_closure_input import NativeClosureInput, native_bindings
 from rust_units import closure_search
 from standalone_rust import published_bindings
@@ -922,9 +927,11 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
     registration_id = fingerprint(["registration producer"])?
     record_payload(worker, "sha256:" + worker_id)?
     digest = file_digest(worker)?
-    metadata = scratch.joinpath("vocabulary/registration.json")
-    prepared = f"{{\"crate_path\":\"syntax.incn\",\"package_name\":\"app\",\"unit_identity\":\"{registration_id}\",\"metadata\":{{}},\"worker\":{{\"artifact_kind\":\"NativeWorker\",\"abi_version\":1,\"relative_path\":\"vocab-worker\",\"unit_identity\":\"{worker_id}\",\"sha256\":\"{digest}\"}}}}"
-    write(metadata, prepared)?
+    metadata = scratch.joinpath("vocabulary").joinpath(PREPARED_REGISTRATION_MEMBER)
+    mut prepared = prepared_registration(registration_id, Some(PreparedVocabularyWorker(
+        abi_version=1, relative_path="vocab-worker", unit_identity=worker_id, sha256=digest,
+    )))
+    publish_binary(metadata, encode_prepared_registration(prepared)?)?
     mut unit = setup.unit
     unit.vocab = Some(metadata.0)
     before = unit_key(unit, setup.toolchain)?
@@ -933,7 +940,10 @@ def verify_worker_publication(scratch: Path) -> Result[None, str]:
     carried = directory.joinpath("vocab-worker")
     record(directory.joinpath("library.inputs"), before, [carried], published_workers(unit, directory)?)?
     assert published_identity(carried)? == "sha256:" + worker_id
-    write(metadata, prepared.replace(digest, fingerprint(["another payload"])?))?
+    prepared.worker = Some(PreparedVocabularyWorker(
+        abi_version=1, relative_path="vocab-worker", unit_identity=worker_id, sha256=fingerprint(["another payload"])?,
+    ))
+    publish_binary(metadata, encode_prepared_registration(prepared)?)?
     assert unit_key(unit, setup.toolchain)?.digest == before.digest
     match stage_vocabulary(unit, scratch.joinpath("refused")):
         Ok(_) =>

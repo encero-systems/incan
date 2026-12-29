@@ -5,6 +5,7 @@ description = "The compiler's shared record contracts: canonical checker records
 
 [dependencies]
 incan_publication_codec = { path = "../../kernel/incan_publication_codec" }
+incan_vocab = { path = "../../kernel/incan_vocab" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_platform = { path = "../../platform" }

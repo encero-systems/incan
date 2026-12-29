@@ -5,6 +5,7 @@ from native_build import BOOTSTRAP_OMITTED_STANDARD, NativeContext, project_name
 from check_support import io_result, make_directory, read, write
 from release_git import command_text
 from relink_seed_dependencies import match_seed_dependencies
+from relink_tree_standard import TREE_STANDARD
 
 
 pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"
@@ -82,7 +83,9 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
         "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
     )?
     directories = seed_directories.split("\n")
-    sources = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    modules = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    # A listed Loaf keeps this tree's sources and manifest, as the checkout's HEAD and working changes hold them.
+    sources = [directory for directory in modules if directory[:-len("/src")] not in TREE_STANDARD]
     if len(sources) == 0:
         return Err(f"the seed has no standard module sources at {seed}")
     if not root.exists():

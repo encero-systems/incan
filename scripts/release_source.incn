@@ -40,6 +40,7 @@ from release_receipts import phase
 from relink import seed_candidate_toolchain, withdraw_seed_providers
 from relink_driver_identity import bind_seed_version
 from relink_seed_standard import seed_standard_context
+from relink_tree_standard import require_tree_standard
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
     "loaves/compiler/internal_models/src/checker_records.incn",
@@ -141,6 +142,7 @@ pub def prepare_source_closure(run: ReleaseRun, transition: RegistryPinTransitio
     seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
     require_archive_writer(run.paths.source, seed_toolchain)?
     require_seed_manifest_forms(run, conductor)?
+    require_tree_standard(run.paths.source, run.seed_home, seed_toolchain)?
     seed = seed_tool_context(run)?
     helper = build_support_tool(seed, run.seed_home)?
     return Ok(SourceTools(context=stage_driver_context(run, conductor), seed_repo=seed.repo, helper=helper))

@@ -15,6 +15,7 @@ from release_git import SEED_GENERATION_SOURCES, require_commit
 from relink_seed_search import SeedSourceRules
 from relink_seed_search import native_sources_changed as compare_sources
 from relink_seed_search import select_seed_source as match_sources
+from relink_tree_standard import tree_standard_changed
 
 
 model EntrySeedRules with SeedSourceRules:
@@ -63,5 +64,10 @@ pub def select_seed_source(
 
 
 pub def native_sources_changed(repo: Path, toolchain: Path) -> Result[bool, str]:
-    """Compare the live producer files through the same proof binding as ancestor selection."""
+    """
+    Compare the live producer files through the same proof binding as ancestor selection, and the standard Loaves the
+    bootstrap compiles from this tree with the installed ones: a build that reads their new declarations needs them.
+    """
+    if tree_standard_changed(repo, toolchain)?:
+        return Ok(true)
     return compare_sources[EntrySeedRules](repo, toolchain, EntrySeedRules())

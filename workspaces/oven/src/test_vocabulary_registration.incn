@@ -6,10 +6,8 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from api_markdown import api_markdown
 from pub::internal_models.unit_document import read_unit_document_text
-from files import json_text, make_directory, parse_json, read, write
-from json_fields import required_items
+from files import json_text, make_directory, read, write
 from library_publication import read_library_header
 from lowering_record_fixtures import stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -17,6 +15,24 @@ from std.testing import fixture as test_fixture
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.program_name import named_program
 from target_selection import host_program
+from vocabulary import (
+    host_registration, read_prepared_registration, stage_vocabulary, unsupported_registration_schema, view_registration,
+)
+from bakery import claim, seal, staging
+from observation import file_digest
+from pub::internal_models import native_registration_metadata
+from vocabulary_record_fixtures import prepared_registration
+from publication import publish_binary
+from std.primitives.vocab import (
+    ClauseSurface, DeclarationSurface, DslSurface, VocabRegistration,
+)
+from std.primitives.vocab._versions import VOCAB_SYNTAX_VERSION
+from std.vocab._registration import (
+    PREPARED_REGISTRATION_MEMBER, PreparedVocabularyWorker, decode_prepared_registration, decode_registration_result,
+    encode_prepared_registration, encode_registration_result, registration_result, registration_semantic_bytes,
+)
+from freshness_fixtures import fixture as unit_fixture
+from unit_freshness import vocabulary_facts
 
 
 pub def test_vocabulary_registration_is_shared_and_reused() -> Result[None, str]:
@@ -28,6 +44,102 @@ pub def test_vocabulary_registration_is_shared_and_reused() -> Result[None, str]
             failures.append(f"{variant}: {error}")
     if len(failures) > 0:
         return Err("\n".join(failures))
+    return Ok(None)
+
+
+pub def test_vocabulary_preparation_records() -> Result[None, str]:
+    """
+    1. Round-trip a live registration and its prepared worker evidence through the shared models.
+    2. Refuse malformed current records and preserve schema diagnostics and semantic identities.
+    3. Treat the earlier host record and earlier publication member as absent, then select the current pair.
+    4. Select no worker from leftovers when the prepared record declares none.
+    """
+    scratch = scratch_directory()?
+    registration_identity = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    worker_identity = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    first_digest = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    next_digest = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    # 1. A recursive descriptor exercises the actual shared model, rather than a generic metadata cell.
+    declaration = DeclarationSurface.new("query").with_clause(ClauseSurface.expr_list("SELECT"))
+    surface = DslSurface.always_on().with_declaration(declaration)
+    registration = VocabRegistration().with_surface(surface).with_desugarer()
+    live = registration_result(registration)
+    result_bytes = encode_registration_result(live)?
+    restored = decode_registration_result(result_bytes)?
+    assert encode_registration_result(restored)? == result_bytes
+    assert len(restored.keyword_registrations) == 1 and restored.desugarer_abi.is_some()
+    native = native_registration_metadata(restored)?
+    assert len(native.keyword_registrations) == 1 and native.dsl_surfaces[0].declarations[0].keyword == "query"
+    mut prepared = prepared_registration(registration_identity, Some(PreparedVocabularyWorker(
+        unit_identity=worker_identity, abi_version=VOCAB_SYNTAX_VERSION,
+        relative_path="vocab-worker", sha256=first_digest,
+    )))
+    # The refusal probe mutates its own descriptor copy, leaving the live result available to the pair probe.
+    prepared.metadata = restored.clone()
+    encoded = encode_prepared_registration(prepared)?
+    assert encode_prepared_registration(decode_prepared_registration(encoded)?)? == encoded
+    # 2. A wrong response type and truncated current bytes remain refusals.
+    assert decode_registration_result(encoded).is_err()
+    assert decode_prepared_registration(result_bytes).is_err()
+    assert decode_prepared_registration(encoded[:-1]).is_err()
+    semantic = registration_semantic_bytes(prepared)?
+    prepared.worker = Some(PreparedVocabularyWorker(
+        unit_identity=worker_identity, abi_version=VOCAB_SYNTAX_VERSION,
+        relative_path="moved", sha256=next_digest,
+    ))
+    assert registration_semantic_bytes(prepared)? == semantic
+    mut setup = unit_fixture(scratch.path().joinpath("unit"))?
+    path = scratch.path().joinpath(PREPARED_REGISTRATION_MEMBER)
+    setup.unit.vocab = Some(path.0)
+    prepared.metadata.metadata_version = 999
+    publish_binary(path, encode_prepared_registration(prepared)?)?
+    assert unsupported_registration_schema(setup.unit)?.is_some()
+    publish_binary(path, encoded[:-1])?
+    # Every reader of a damaged record names the file to remove.
+    match unsupported_registration_schema(setup.unit):
+        Ok(_) => assert false, "a truncated registration was accepted"
+        Err(reason) => assert path.0 in reason, reason
+    match vocabulary_facts(path):
+        Ok(_) => assert false, "a truncated registration was identified"
+        Err(reason) => assert path.0 in reason, reason
+    # 3. Host-first cross-target selection has exactly the same missing-member boundary.
+    host_directory = setup.unit.build_directory().joinpath("vocabulary")
+    make_directory(host_directory)?
+    write(host_directory.joinpath("registration.json"), "{\"metadata\":{},\"worker\":null}")?
+    assert host_registration(setup.unit).is_err()
+    host_record = host_directory.joinpath(PREPARED_REGISTRATION_MEMBER)
+    publish_binary(host_record, encode_prepared_registration(prepared_registration(
+        registration_identity,
+    ))?)?
+    assert host_registration(setup.unit)?.vocab == Some(host_record.0)
+    store = scratch.path().joinpath("registration-store")
+    earlier_claim = claim(store, "earlier registration")?
+    earlier = staging(store, "earlier registration")?
+    write(earlier.joinpath("registration.json"), "{\"metadata\":{},\"worker\":null}")?
+    _ = seal(store, "earlier registration", earlier, "vocabulary", "vocabulary\tapp", [], "old form")?
+    assert not view_registration(store, "earlier registration", scratch.path().joinpath("old-view"))?
+    current_claim = claim(store, "current registration")?
+    current = staging(store, "current registration")?
+    write(current.joinpath("desugar"), "selected worker")?
+    mut pair = prepared_registration(registration_identity, Some(PreparedVocabularyWorker(
+        unit_identity=worker_identity, abi_version=VOCAB_SYNTAX_VERSION, relative_path="vocab-worker",
+        sha256=file_digest(current.joinpath("desugar"))?,
+    )))
+    pair.metadata = live
+    publish_binary(current.joinpath(PREPARED_REGISTRATION_MEMBER), encode_prepared_registration(pair)?)?
+    _ = seal(store, "current registration", current, "vocabulary", "vocabulary\tapp", [], "current pair")?
+    viewed = scratch.path().joinpath("new-view")
+    assert view_registration(store, "current registration", viewed)?
+    assert read(viewed.joinpath("desugar"))? == "selected worker"
+    assert read_prepared_registration(viewed.joinpath(PREPARED_REGISTRATION_MEMBER))?.worker.is_some()
+    # 4. Stale executable bytes cannot authorize a worker for a record whose worker is absent.
+    write(path.parent().joinpath("desugar"), "leftover worker")?
+    publish_binary(path, encode_prepared_registration(prepared_registration(
+        registration_identity,
+    ))?)?
+    output = scratch.path().joinpath("library")
+    stage_vocabulary(setup.unit, output)?
+    assert not output.joinpath("vocab-worker").is_file()
     return Ok(None)
 
 
@@ -154,36 +266,43 @@ def verify_registration_readers(sandbox: Path, variant: str) -> Result[None, str
     registration = read(fixture().joinpath(variant + ".incn"))?
     project = provider(sandbox.joinpath("native"), variant, registration)?
     store = sandbox.joinpath("bakery")
+    # The earlier stored member has no reader: an ordinary build produces one current record beside it.
+    older = project.joinpath("target/incan/vocabulary/registration.json")
+    make_directory(older.parent())?
+    write(older, "{\"metadata\":{},\"worker\":null}")?
     built = native_build(project, store)?
     assert built.succeeded, built.errors
     # The library header declares the vocabulary and its worker. Its descriptors are the recorded registration's, which
     # the compiler publishes as the Loaf's vocabulary record.
     published = vocabulary_of(project.joinpath(f"target/incan/loaves/{component("queries")}/debug/queries.incnlib"))?
     assert published.get("metadata_version") is not None, "the library publication declared no vocabulary"
-    recorded = project.joinpath("target/incan/vocabulary/registration.json")
+    recorded = project.joinpath("target/incan/vocabulary").joinpath(PREPARED_REGISTRATION_MEMBER)
     mut entry = "loaf.vocab"
     if variant == "string-expression":
         entry = "loaf.vocabulary.registration"
     assert f"from {entry} import library_vocab" in read(recorded.parent().joinpath("main.incn"))?
     assert f"from {entry} import desugar" in read(recorded.parent().joinpath("worker.incn"))?
-    before = read(recorded)?
-    produced = parse_json(before)?
-    assert produced.get("unit_identity") is not None, "published vocabulary omitted its native registration identity"
-    native = produced.require("metadata").map_err((error) => f"{recorded.0}: {error.message()}")?
-    assert len(required_items(native, "dsl_surfaces")?) > 0, "published vocabulary omitted its surfaces"
+    before = io_result(recorded.read_bytes())?
+    produced = read_prepared_registration(recorded)?
+    assert read(older)? == "{\"metadata\":{},\"worker\":null}", "the old form was consumed or rewritten"
+    assert len(produced.unit_identity) == 64, "published vocabulary omitted its native registration identity"
+    assert len(produced.metadata.dsl_surfaces) > 0, "published vocabulary omitted its surfaces"
+    assert produced.metadata.desugarer_abi.is_some() and produced.worker.is_some()
+    adapter = read(recorded.parent().joinpath("main.incn"))?
+    assert "write_registration" in adapter and "registration_metadata" not in adapter
+    assert len(adapter.split("library_vocab()")) == 2, "registration ran to obtain a second representation"
 
     executable = recorded.parent().joinpath("register")
     io_result(executable.rename(sandbox.joinpath("first-registration")))?
     checked = provider_check(project, store)?
     assert checked.succeeded, checked.errors
     assert not executable.is_file(), "the unchanged check rebuilt the registration program"
-    assert read(recorded)? == before, "the unchanged check changed the registration record"
+    assert io_result(recorded.read_bytes())? == before, "the unchanged check changed the registration record"
 
     docs = metadata(project, store)?
     assert docs.succeeded, docs.errors
-    empty_api: Dict[str, JsonValue] = {}
-    expected = api_markdown(JsonValue.object(empty_api), Some(native))?.split("## Vocabulary")[1]
-    assert docs.output.endswith("## Vocabulary" + expected), "Markdown differs from the published grammar"
+    expected = read(fixture().joinpath(variant + ".vocabulary.md"))? + "\n"
+    assert docs.output.endswith(expected), "Markdown differs from the published grammar"
 
     consumer = consumer_of(sandbox.joinpath("checked"), variant, registration)?
     dependent = metadata(consumer, store)?

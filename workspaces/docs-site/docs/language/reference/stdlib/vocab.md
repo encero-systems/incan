@@ -16,7 +16,7 @@ from std.vocab import DesugarRequest, DesugarResponse, DesugarOutput, DesugarErr
 
 The field tables below give every model's public fields and Incan constructor defaults. A field without a default is required. Wire decoding also validates the response shape and can refuse omitted fields. Builder methods return the model named by their section; `Self` denotes that type. List-appending builders preserve argument order. Factory spellings must contain at least one whitespace-separated token.
 
-`registration_metadata(registration: VocabRegistration) -> JsonValue` encodes the registration and its derived keyword groups. `EmbeddedFragmentSubmode`, `ScopedSurfaceReceiver`, `DesugarRequest`, `DesugarResponse`, `DesugarBatchRequest`, and `DesugarBatchResponse` provide `to_json(self) -> str` and `from_json(source: str) -> Result[Self, str]`. Invalid input returns an error string.
+`registration_metadata(registration: VocabRegistration) -> JsonValue` encodes the registration and its derived keyword groups. `write_registration(registration: VocabRegistration) -> Result[None, str]` writes the registration and its derived keyword groups to standard output as one typed record, and returns an error string when encoding or writing fails. `EmbeddedFragmentSubmode`, `ScopedSurfaceReceiver`, `DesugarRequest`, `DesugarResponse`, `DesugarBatchRequest`, and `DesugarBatchResponse` provide `to_json(self) -> str` and `from_json(source: str) -> Result[Self, str]`. Invalid input returns an error string.
 
 ## Registration
 

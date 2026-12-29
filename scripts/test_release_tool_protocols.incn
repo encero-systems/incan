@@ -6,7 +6,7 @@ from check_support import io_result, make_directory, read, repository_from_worki
 from release_git import command_text
 from driver_evidence import retained_receipt_name
 from release_tool_protocols import (
-    changed_protocols, protocol_names, seed_writes_earlier_receipts, tool_protocol_changes,
+    PROTOCOL_SOURCES, changed_protocols, protocol_names, seed_writes_earlier_receipts, tool_protocol_changes,
 )
 
 const CHECKER: str = "pub const CHECKER_PROFILE: &str = \"incan.checker-free-functions/25\";\n"
@@ -77,6 +77,20 @@ def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not()
         write(writer, "# the typed shared codec is the only writer now\n")?
         assert tool_protocol_changes(root, seed_commit)? == [f"incan.retired-{name}/1"]
         write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    # The standard vocabulary Loaf declares the registration record's form, outside the compiler model directories.
+    repository = repository_from_working_directory()?
+    vocabulary_paths = [path for path in PROTOCOL_SOURCES if path.endswith("/_registration.incn")]
+    assert len(vocabulary_paths) == 1
+    vocabulary_path = vocabulary_paths[0]
+    vocabulary_source = read(repository.joinpath(vocabulary_path))?
+    vocabulary_forms = protocol_names(vocabulary_source)
+    assert len(vocabulary_forms) > 0
+    make_directory(root.joinpath(vocabulary_path).parent())?
+    write(root.joinpath(vocabulary_path), vocabulary_source)?
+    _ = command_text("git", ["-C", root.0, "add", "."])?
+    assert tool_protocol_changes(root, seed_commit)? == vocabulary_forms
+    _ = command_text("git", ["-C", root.0, "commit", "-q", "-m", "current schema"])?
+    assert tool_protocol_changes(root, "HEAD")? == []
     return Ok(None)
 
 

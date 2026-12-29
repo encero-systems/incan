@@ -8,8 +8,10 @@ from std.tempfile import TemporaryDirectory
 from std.toml import TomlValue
 from check_support import io_result, make_directory, read, toml_result, write
 from release_git import command_text
+from native_build import NativeContext
 from relink_seed_dependencies import match_seed_dependencies
-from relink_seed_standard import carry_working_changes, clone_relink_source
+from relink_seed_standard import carry_working_changes, clone_relink_source, seed_standard_context
+from relink_tree_standard import TREE_STANDARD, require_tree_standard, tree_standard_changed
 
 # The seed's standard module sources, which the checkout holds from the seed, never from the working tree.
 const SEED_SOURCES: FrozenList[str] = ["loaves/stdlib/primitives/src"]
@@ -163,6 +165,80 @@ def commit_all(repository: Path, message: str) -> Result[None, str]:
     identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@localhost", "-c", "commit.gpgsign=false"]
     _ = git(repository, identity + ["commit", "-q", "-m", message])?
     return Ok(None)
+
+
+def test_a_listed_loaf_comes_from_this_tree_and_any_other_from_the_seed() -> Result[None, str]:
+    """
+    1. The projection gives a listed Loaf this tree's modules, a new one among them, and its manifest.
+    2. An unlisted Loaf has the seed's modules alone.
+    3. The installed library stands in for a listed Loaf only while its modules are the installed ones.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    repository = root.joinpath("repository")
+    make_directory(repository)?
+    _ = git(repository, ["init", "-q"])?
+    loaves = [loaf for loaf in TREE_STANDARD] + ["loaves/stdlib/primitives"]
+    installed = root.joinpath("installed")
+    for loaf in loaves:
+        name = loaf.split("/")[2]
+        for place in [repository.joinpath(loaf), installed.joinpath("stdlib").joinpath(name)]:
+            put(place, "loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.1.0"\n')?
+            put(place, "src/lib.incn", "def seed() -> None:\n    pass\n")?
+    commit_all(repository, "seed")?
+    seed = git(repository, ["rev-parse", "HEAD"])?.strip()
+    assert not tree_standard_changed(repository, installed)?
+    for loaf in loaves:
+        name = loaf.split("/")[2]
+        put(repository, f"{loaf}/loaf.toml", f'[project]\nname = "std/{name}"\nversion = "0.2.0"\n')?
+        put(repository, f"{loaf}/src/lib.incn", "def tree() -> None:\n    pass\n")?
+        put(repository, f"{loaf}/src/records.incn", "def record() -> None:\n    pass\n")?
+    commit_all(repository, "tree")?
+    context = NativeContext(
+        repo=repository, lane=root.joinpath("lane"), home=root.joinpath("home"), builder="",
+        stdlib=repository.joinpath("loaves/stdlib").0, evidence=root, timings=root.joinpath("timings.tsv"),
+        jobs=1, memory=0, timeout_seconds=1,
+    )
+    projected = seed_standard_context(context, seed, installed.joinpath("stdlib"))?.repo
+    # 1. One generation for a listed Loaf: modules and manifest are both this tree's.
+    for loaf in TREE_STANDARD:
+        assert "def tree()" in read(projected.joinpath(loaf).joinpath("src/lib.incn"))?
+        assert projected.joinpath(loaf).joinpath("src/records.incn").is_file()
+        assert 'version = "0.2.0"' in read(projected.joinpath(loaf).joinpath("loaf.toml"))?
+    # 2. The tree's new module of any other Loaf is absent.
+    assert "def seed()" in read(projected.joinpath("loaves/stdlib/primitives/src/lib.incn"))?
+    assert not projected.joinpath("loaves/stdlib/primitives/src/records.incn").exists()
+    # 3. The change asks for a rebuilt library.
+    assert tree_standard_changed(repository, installed)?
+    return Ok(None)
+
+
+def test_a_listed_loaf_the_seed_cannot_compile_alone_is_refused_by_name() -> Result[None, str]:
+    """A listed Loaf with a dependency, or one the seed's check refuses, stops the bootstrap and says how to go on."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    repository = temporary.path().joinpath("repository")
+    home = temporary.path().joinpath("home")
+    installed = home.joinpath("installed")
+    make_directory(installed)?
+    loaf = TREE_STANDARD[0]
+    seed = home.joinpath("bin/incan")
+    put(home, "bin/incan", "#!/bin/sh\necho 'unknown form' >&2\nexit 1\n")?
+    _ = command_text("chmod", ["+x", seed.0])?
+    put(repository, f"{loaf}/loaf.toml", '[project]\nname = "std/listed"\n')?
+    put(repository, f"{loaf}/src/lib.incn", "def tree() -> None:\n    pass\n")?
+    unread = refused_text(require_tree_standard(repository, home, installed))
+    assert loaf in unread and "unknown form" in unread and "TREE_STANDARD" in unread, unread
+    put(repository, f"{loaf}/loaf.toml", '[project]\nname = "std/listed"\n\n[dependencies]\ncodec = "1"\n')?
+    linked = refused_text(require_tree_standard(repository, home, installed))
+    assert loaf in linked and "[dependencies]" in linked and "unknown form" not in linked, linked
+    return Ok(None)
+
+
+def refused_text(outcome: Result[None, str]) -> str:
+    """The refusal's text, or nothing when the call was accepted."""
+    match outcome:
+        Ok(_) => return ""
+        Err(reason) => return reason
 
 
 def committed_pair(root: Path) -> Result[tuple[Path, Path], str]:
