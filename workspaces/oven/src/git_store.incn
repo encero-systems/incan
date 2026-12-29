@@ -11,19 +11,27 @@ from rust::std::io import ErrorKind
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from files import json_text, make_directory, read_json, write
+from files import make_directory
 from git_sources import GIT_ARCHIVE_PROFILE, GitRequest, GitRevisionKind, revision_key
 from git_source_selection import GitMember, GitSourceSelection
 from home_paths import bakery
-from json_fields import required_text
 from observation import ObservationClock, settle_source_publication, trace
-from publication import publish
+from publication import publish_binary
 from request_environment import GIT_CONFIG_INPUTS, environment_value
 from source_archive_codec import TarEntry, archive_digest
 from source_archive_stage import write_entries
 from source_tree_digest import tree_digest
+from source_admission_records import (
+    SOURCE_RECORD_SUFFIX,
+    GitSourceRecord,
+    LocalSourceRecord,
+    LocalSelectionRecord,
+    read_git_source,
+    read_local_source_identity,
+    read_local_selection,
+)
+pub from source_admission_records import LOCAL_RECORD
 from source_store_scope import retain_sources
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.path_places import joined_place, place_parts
@@ -39,7 +47,6 @@ const STAGES: str = "stages"
 # Local Loaves admitted by copy, one generation per original directory and archive digest.
 pub const LOCAL: str = "local"
 pub const LOCAL_SOURCE: str = "source"
-pub const LOCAL_RECORD: str = "record.json"
 # Which digest each admitted local Loaf's directory is admitted at, for consumers no lock pins.
 const CURRENT: str = "current"
 # Where a path below `trees` names its repository key and its commit; the rest is its place in the tree.
@@ -138,7 +145,7 @@ pub class GitStore:
                     damaged.append(source_layout_damage(repository, reason))
                     continue
             for tree in commits:
-                record = repository.joinpath(tree.name() + ".json")
+                record = repository.joinpath(tree.name() + SOURCE_RECORD_SUFFIX)
                 if let Some(reason) = self.verify_tree(tree, record):
                     damaged.append(reason)
         return damaged
@@ -233,7 +240,7 @@ pub class GitStore:
         if let Some(place) = place_below(directory, trees.0):
             parts = place.split("/")
             if len(parts) >= 2:
-                record = trees.joinpath(parts[0]).joinpath(parts[1] + ".json")
+                record = trees.joinpath(parts[0]).joinpath(parts[1] + SOURCE_RECORD_SUFFIX)
                 return Some((trees.joinpath(parts[0]).joinpath(parts[1]).0, record.0))
         if let Some(copy) = self.local_source_root(directory):
             return Some((copy.0, local_record(copy).0))
@@ -259,7 +266,10 @@ pub class GitStore:
             None => return Ok(None)
         if len(parts) < LOCATION_PARTS:
             return Ok(None)
-        record = self.root.joinpath(TREES).joinpath(parts[REPOSITORY_PART]).joinpath(f"{parts[COMMIT_PART]}.json")
+        record = (
+            self.root.joinpath(TREES).joinpath(parts[REPOSITORY_PART])
+            .joinpath(parts[COMMIT_PART] + SOURCE_RECORD_SUFFIX)
+        )
         match self.record_at(record)?:
             None => return Ok(None)
             Some(found) =>
@@ -306,15 +316,11 @@ pub class GitStore:
         target = self.tree_path(pin.repository, pin.commit, pin.loaf)
         if not target.is_dir():
             self.place(target, entries).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
-        origin = JsonValue.object(
-            {
-                "repository": JsonValue.string(pin.repository),
-                "commit": JsonValue.string(pin.commit),
-                "digest": JsonValue.string(digest),
-            },
-        )
+        elif tree_digest(target)? != digest:
+            return Err(source_damage(target, digest, "unrecorded source differs from the selected archive"))
+        origin = GitSourceRecord(repository=pin.repository, commit=pin.commit, digest=digest)
         receipt = self.record_path(pin.repository, pin.commit, pin.loaf)
-        publish(receipt, json_text(origin)?)?
+        publish_binary(receipt, origin.encode()?)?
         settle_source_publication(clock, receipt)?
         trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
         return Ok(digest)
@@ -334,12 +340,18 @@ pub class GitStore:
     pub def admitted(self, directory: str, digest: str) -> Result[Option[Path], str]:
         """Return the copy for this origin and digest when its immutable admission is present."""
         copy = self.local_generation(directory, digest).joinpath(LOCAL_SOURCE)
-        if let Some(found) = self.record_at(local_record(copy))?:
-            if found.digest != digest or found.repository != directory:
-                return Err(f"local admission at {copy.parent().0} does not name {directory} at {digest}")
-            if copy.is_dir():
-                return Ok(Some(copy))
+        if self.local_admission(copy, directory, digest)? is not None and copy.is_dir():
+            return Ok(Some(copy))
         return Ok(None)
+
+    def local_admission(self, copy: Path, directory: str, digest: str) -> Result[Option[GitOrigin], str]:
+        """Read one already located copy's proof, retaining it even when its tree needs reconstruction."""
+        origin = match self.record_at(local_record(copy))?:
+            None => return Ok(None)
+            Some(found) => found
+        if origin.digest != digest or origin.repository != directory:
+            return Err(f"local admission at {copy.parent().0} does not name {directory} at {digest}")
+        return Ok(Some(origin))
 
     pub def copy_origin(self, path: str) -> Result[Option[str], str]:
         """Where the local Loaf whose admitted copy is at `path` was admitted from; `None` for any other path."""
@@ -437,16 +449,10 @@ pub class GitStore:
         """
         digest = archive_digest(entries)?
         self.place_local(origin.0, digest, entries)?
-        current = JsonValue.object(
-            {
-                "directory": JsonValue.string(origin.0),
-                "name": JsonValue.string(name),
-                "digest": JsonValue.string(digest),
-            },
-        )
+        current = LocalSelectionRecord(directory=origin.0, name=name, digest=digest)
         make_directory(self.root.joinpath(LOCAL).joinpath(CURRENT))?
         receipt = self.current_record(origin.0)
-        publish(receipt, json_text(current)?)?
+        publish_binary(receipt, current.encode()?)?
         settle_source_publication(clock, receipt)?
         trace(f"local Loaf admitted from {origin.0} ({digest})")
         return Ok(digest)
@@ -460,12 +466,12 @@ pub class GitStore:
     pub def remembered(self, directory: str) -> Result[Option[tuple[str, str]], str]:
         """The name and digest this Bakery admits the local Loaf at `directory` at, when it admitted one there."""
         record = self.current_record(directory)
-        if not record.is_file():
+        value = match read_local_selection(record)?:
+            None => return Ok(None)
+            Some(found) => found
+        if value.directory != directory:
             return Ok(None)
-        value = read_json(record)?
-        if required_text(value, "directory")? != directory:
-            return Ok(None)
-        return Ok(Some((required_text(value, "name")?, required_text(value, "digest")?)))
+        return Ok(Some((value.name, value.digest)))
 
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
@@ -476,24 +482,29 @@ pub class GitStore:
 
     def place_local(self, directory: str, digest: str, entries: list[TarEntry]) -> Result[None, str]:
         """Publish the complete admission once. Rebuild a missing source tree without replacing its record."""
-        if self.admitted(directory, digest)? is not None:
-            return Ok(None)
         generation = self.local_generation(directory, digest)
-        if local_record(generation.joinpath(LOCAL_SOURCE)).is_file():
-            return self.place(generation.joinpath(LOCAL_SOURCE), entries)
+        target = generation.joinpath(LOCAL_SOURCE)
+        if self.local_admission(target, directory, digest)? is not None:
+            if target.is_dir():
+                return Ok(None)
+            # The current proof remains valid while its missing tree is restored from the same selected archive.
+            return self.place(target, entries)
+        record = LocalSourceRecord(
+            repository=directory, digest=digest, files=[entry.path for entry in entries],
+        )
+        # An obsolete admission is absent. Reprove an existing copy before publishing its new typed proof.
+        if target.is_dir():
+            if tree_digest(target)? != digest:
+                return Err(source_damage(target, digest, "unrecorded source differs from the selected archive"))
+            return publish_binary(local_record(target), record.encode()?)
+        if generation.is_dir():
+            self.place(target, entries)?
+            return publish_binary(local_record(target), record.encode()?)
         stage = self.tree_stage()?
         staged = stage.path().joinpath("admission")
         source = staged.joinpath(LOCAL_SOURCE)
-        record = JsonValue.object(
-            {
-                "repository": JsonValue.string(directory),
-                "commit": JsonValue.string(""),
-                "digest": JsonValue.string(digest),
-                "files": JsonValue.array([JsonValue.string(entry.path) for entry in entries]),
-            },
-        )
         write_tree(source, entries)?
-        write(local_record(source), json_text(record)?)?
+        publish_binary(local_record(source), record.encode()?)?
         place_directory(staged, generation)?
         if self.admitted(directory, digest)? is None:
             return Err(f"local admission at {generation.0} is incomplete")
@@ -523,19 +534,17 @@ pub class GitStore:
 
     def record_at(self, record: Path) -> Result[Option[GitOrigin], str]:
         """Read one tree's record: its repository, commit and digest."""
-        if not record.is_file():
-            return Ok(None)
-        value = read_json(record)?
-        return Ok(
-            Some(
-                GitOrigin(
-                    repository=required_text(value, "repository")?,
-                    commit=required_text(value, "commit")?,
-                    digest=required_text(value, "digest")?,
-                    location="",
-                ),
-            ),
-        )
+        if record.name() == LOCAL_RECORD:
+            match read_local_source_identity(record)?:
+                None => return Ok(None)
+                Some((repository, digest)) => return Ok(Some(GitOrigin(
+                    repository=repository, commit="", digest=digest, location="",
+                )))
+        match read_git_source(record)?:
+            None => return Ok(None)
+            Some(found) => return Ok(Some(GitOrigin(
+                repository=found.repository, commit=found.commit, digest=found.digest, location="",
+            )))
 
     def tree_path(self, repository: str, commit: str, loaf: Option[str] = None) -> Path:
         """Locate the immutable selection by repository, full commit and selecting Loaf."""
@@ -543,7 +552,10 @@ pub class GitStore:
 
     def record_path(self, repository: str, commit: str, loaf: Option[str] = None) -> Path:
         """Where the record of an extracted tree lives, beside the tree."""
-        return self.root.joinpath(TREES).joinpath(selection_key(repository, loaf)).joinpath(f"{commit}.json")
+        return (
+            self.root.joinpath(TREES).joinpath(selection_key(repository, loaf))
+            .joinpath(commit + SOURCE_RECORD_SUFFIX)
+        )
 
     def local_generation(self, directory: str, digest: str) -> Path:
         """Locate the immutable generation named by the archive digest and its original directory."""
@@ -575,7 +587,7 @@ pub class GitStore:
     def current_record(self, directory: str) -> Path:
         """Where the digest a local Loaf's directory is admitted at is recorded, keyed by that directory."""
         key = hexlify(sha256.digest(directory.encode()))
-        return self.root.joinpath(LOCAL).joinpath(CURRENT).joinpath(key + ".json")
+        return self.root.joinpath(LOCAL).joinpath(CURRENT).joinpath(key + SOURCE_RECORD_SUFFIX)
 
 
 def local_record(copy: Path) -> Path:
@@ -733,8 +745,8 @@ def source_directories(root: Path, records: bool = false) -> Result[list[Path], 
         return Ok([])
     mut names: set[str] = set()
     for path in io_result(root.iterdir())?:
-        if records and path.name().endswith(".json") and (path.is_symlink() or path.is_file()):
-            names.add(path.name()[:-5])
+        if records and path.name().endswith(SOURCE_RECORD_SUFFIX) and (path.is_symlink() or path.is_file()):
+            names.add(path.name()[:-len(SOURCE_RECORD_SUFFIX)])
         elif path.is_symlink() or path.is_dir():
             names.add(path.name())
     return Ok([root.joinpath(name) for name in sorted(names)])

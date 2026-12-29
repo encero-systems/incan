@@ -616,6 +616,8 @@ def read_units(current: Snapshot, retain_payloads: bool) -> Result[UnitInventory
                     units.ownership.remember(payload_frame(entry.key, location), unit_payloads(variants)).map_err(
                         store_failure,
                     )?
+                if len(variants) == 0:
+                    continue
                 units.facts[variants[0].fact.identity] = [variant.fact for variant in variants]
     return Ok(units)
 
@@ -678,7 +680,7 @@ def unit_payloads(variants: Borrowed[list[UnitVariant]]) -> list[str]:
 
 
 def checked_variants(key: str, value: bytes) -> Result[list[UnitVariant], StoreError]:
-    """Decode complete unit payload ownership before collection can unlink anything."""
+    """Return no ownership for an older unit form; validate every current fact before collection can unlink."""
     variants = decode_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
     for variant in variants:
         if record_key(variant.fact.identity) != key:

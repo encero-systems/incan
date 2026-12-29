@@ -1,17 +1,22 @@
 """Typed checked graph range selection and reuse across a source edit."""
 
 from rust::incan_std_testing import TestEnv
+from std.fs import Path
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import finish_frame_reads, keys_with_prefix, measure_frame_reads, read_counts
+from pub::incan_platform.store import (
+    begin, commit, finish_frame_reads, get, keys_with_prefix, measure_frame_reads, put, read_counts, stage_delete,
+)
 from files import write
 from graph_cache import GraphUnit
 from graph_exports import portable_artifact
 from graph_incan import inspect_incan
-from graph_store import ROWS_ENTRY, open_rows, project_rows
+from graph_store import (
+    ROWS_ENTRY, artifact_digest, open_rows, prepare_rows, project_rows, retained_rows, row_location, selected_export,
+)
 from graph_store_ranges import ROW_PREFIX
 from home_paths import BAKERY_OVERRIDE
 from scratch import scratch_directory
-from toolchain import load_toolchain
+from toolchain import Toolchain, load_toolchain
 from unit_freshness import fingerprint
 
 
@@ -67,4 +72,26 @@ pub def test_checked_graph_kind_selection_reads_only_its_range(mut env: TestEnv)
     for key in declarations:
         assert key in current, f"an existing declaration changed its data key {key}"
     assert project_rows(entry, root, "", "", toolchain)? == whole
+    check_obsolete_selection(edited, GraphUnit(path=portable_artifact(edited)?, root=root), toolchain)?
+    return Ok(None)
+
+
+def check_obsolete_selection(entry: Path, graph: GraphUnit, toolchain: Toolchain) -> Result[None, str]:
+    """An earlier owner selection is absent and the current producer rebuilds it with typed rows and origins."""
+    selected = open_rows(entry)?
+    mut older = begin(selected)
+    stage_delete(older, "incan.codegraph/9\torigins")
+    older = put(older, "incan.codegraph/1\torigins", b"[]")
+    historical = store_result(commit(older))?
+    digest = artifact_digest(entry)?
+    location = entry.parent().joinpath("obsolete-rows")
+    write(location, row_location(historical, digest))?
+    assert retained_rows(location)? is None
+    assert selected_export(historical)? is None
+    rebuilt = prepare_rows(historical, graph.path, "replacement export", digest, toolchain)?
+    current = store_result(commit(rebuilt))?
+    write(location, row_location(current, digest))?
+    assert retained_rows(location)? is not None
+    assert selected_export(current)? == Some("replacement export")
+    assert store_result(get(current, "incan.codegraph/1\torigins"))? is None
     return Ok(None)

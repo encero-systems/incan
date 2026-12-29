@@ -1,6 +1,5 @@
 """Bakery unit records: their codec and store keys, and the claim and staging paths every bakery module names."""
 
-from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.fs import Path
@@ -10,7 +9,6 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, field_value, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as integer_field, items, number, text, tuple_items
 from files import json_text
-from json_fields import required_items, required_text, string_value
 from pub::incan_platform.store.files import StoreError
 from rust_macro_files import macro_receipt_name
 
@@ -145,13 +143,8 @@ pub def layout_fact_text(fact: Fact, provenance: str) -> Result[str, str]:
 
 
 pub def decode_fact(value: bytes) -> Result[Fact, str]:
-    """A unit record, or why `value` is not one."""
-    if value[:4] == b"CRMB":
-        return read_unit(value).map_err((reason) => f"unit record: {reason}")
-    # Previously baked units and immutable library layouts retain their original snapshot.
-    text = RustString.from_utf8(value).map_err((error) => f"unit record is not UTF-8: {error}")?
-    document = JsonValue.parse(str(text)).map_err((error) => f"unit record: {error.message()}")?
-    return fact_document(document).map_err((reason) => f"unit record: {reason}")
+    """Decode a current typed unit record; an older encoding supplies no fact."""
+    return read_unit(value).map_err((reason) => f"unit record: {reason}")
 
 
 def variants_description() -> Description:
@@ -210,9 +203,11 @@ pub def encode_unit_variants(variants: list[UnitVariant]) -> Result[bytes, str]:
 
 pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
     """
-    Read either an old unit fact or a canonical set of independently digest-pinned unit facts; a value that is
-    neither names why it is not each.
+    Read a current typed fact or its independently digest-pinned variants. An older non-Crumb form is absent;
+    malformed current records still name why they cannot be decoded.
     """
+    if value[:4] != b"CRMB":
+        return Ok([])
     single = match decode_fact(value):
         Ok(fact) => return Ok([UnitVariant(fact=fact, encoded=value)])
         Err(reason) => reason
@@ -283,48 +278,6 @@ def canonical_payload_digest(digest: str) -> bool:
         if character not in "0123456789abcdef":
             return false
     return true
-
-
-def fact_document(document: JsonValue) -> Result[Fact, str]:
-    """Read a decoded unit record; any missing field refuses it."""
-    if required_text(document, "schema")? != UNIT_SCHEMA:
-        return Err("another record schema")
-    mut files: list[FactFile] = []
-    for entry in required_items(document, "payload")?:
-        files.append(fact_file_entry(entry)?)
-    mut reaches: list[str] = []
-    for item in required_items(document, "reaches")?:
-        reaches.append(string_value(item)?)
-    return Ok(
-        Fact(
-            identity=required_text(document, "identity")?,
-            kind=required_text(document, "kind")?,
-            name=required_text(document, "name")?,
-            reaches=reaches,
-            files=files,
-        ),
-    )
-
-
-def fact_file_entry(entry: JsonValue) -> Result[FactFile, str]:
-    """One payload entry of a unit record."""
-    mut size = -1
-    match entry.get("size"):
-        Some(value) =>
-            match value.as_int():
-                Some(found) => size = found
-                None => return Err("size")
-        None => return Err("size")
-    mut program = false
-    match entry.get("program"):
-        Some(value) =>
-            match value.as_bool():
-                Some(found) => program = found
-                None => return Err("program")
-        None => return Err("program")
-    return Ok(
-        FactFile(path=required_text(entry, "path")?, digest=required_text(entry, "sha256")?, size=size, program=program),
-    )
 
 
 pub def claim_file(store: Path, identity: str) -> Path:

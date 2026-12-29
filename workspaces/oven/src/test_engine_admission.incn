@@ -1,0 +1,27 @@
+"""A compiler installation identity is admitted again when only its earlier record form remains."""
+
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import begin, commit, get, put
+from engine_client import admitted_installation, record_installation
+from scratch import scratch_directory
+from store_path_conversion import snapshot
+
+
+pub def test_older_compiler_installation_admission_is_absent_and_recomputed() -> Result[None, str]:
+    """A retired installation row is absent and explicit admission publishes the current typed identity."""
+    temporary = scratch_directory()?
+    store = temporary.path().joinpath("store")
+    view = "compiler"
+    key = "incan.engine.installation\tfixture"
+    selected = store_result(snapshot(store, view))?
+    obsolete = b'{"admission":"placement","compiler":"obsolete compiler"}'
+    _ = store_result(commit(put(begin(selected), key, obsolete)))?
+    assert admitted_installation(store, view, key, "placement")? is None
+    assert record_installation(store, view, key, "placement", "current compiler")? == "current compiler"
+    assert admitted_installation(store, view, key, "placement")? == Some("current compiler")
+    assert admitted_installation(store, view, key, "different placement")? is None
+    stored = store_result(get(store_result(snapshot(store, view))?, key))?
+    match stored:
+        Some(raw) => assert raw[:4] == b"CRMB"
+        None => return Err("compiler admission was not republished")
+    return Ok(None)
