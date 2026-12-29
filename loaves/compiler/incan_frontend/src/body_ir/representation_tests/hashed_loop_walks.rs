@@ -205,16 +205,55 @@ def replaced(mut table: dict[str, int]) -> int:
     for key in table:
         table[key] = table[key] + 1
     return len(table)
+
+def lists_sorted() -> dict[str, list[int]]:
+    mut table: dict[str, list[int]] = {"x": [2, 1]}
+    for key in table:
+        table[key] = sorted(table[key])
+    return table
+
+model Slots:
+    pub values: dict[str, list[int]]
+    pub total: int
+
+def fields_sorted() -> Slots:
+    mut slots = Slots(values={"x": [2, 1]}, total=0)
+    for key in slots.values:
+        slots.values[key] = sorted(slots.values[key])
+        slots.total += 1
+    return slots
 "#;
 
 /// An exclusive walk starts from a reborrow of its loop's exclusive reference, moved into the walk: an exclusive
 /// reference cannot be copied, and the native plan refuses a copy of one.
 #[test]
 fn an_exclusive_walk_starts_from_a_moved_reborrow() -> Result<(), Box<dyn std::error::Error>> {
-    use incan_mir_plan_native::{CalleeKind, OperandKind, TerminatorKind};
+    use incan_mir_plan_native::{
+        CalleeKind, OperandKind, PlanType, Projection, RvalueKind, StatementKind, TerminatorKind,
+    };
     let plan = super::borrowed_plans::lowered(CHANGED_VALUES)?;
     let mut failures = Vec::new();
-    for name in ["widened", "local_grown", "replaced"] {
+    // A shared read before replacement must reborrow the value, never copy its exclusive reference out of the poll.
+    for frame in &plan.functions {
+        for block in &frame.blocks {
+            for statement in &block.statements {
+                if let StatementKind::Assign(_, value) = &statement.kind
+                    && let RvalueKind::Use(operand) = &value.kind
+                    && let OperandKind::Copy(place) = &operand.kind
+                    && let Projection::Fields(fields) = &place.projection
+                    && fields
+                        .last()
+                        .is_some_and(|field| field.dereferences == 0 && matches!(field.ty, PlanType::ListMutRef(..)))
+                {
+                    failures.push(format!(
+                        "{} copies the visited value's exclusive list reference",
+                        frame.name
+                    ));
+                }
+            }
+        }
+    }
+    for name in ["widened", "local_grown", "replaced", "lists_sorted", "fields_sorted"] {
         let starts: Vec<_> = plan
             .functions
             .iter()

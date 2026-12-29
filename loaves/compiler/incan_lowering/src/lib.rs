@@ -172,7 +172,7 @@ mod operators;
 mod option_tests;
 mod optional_text_equality;
 mod options;
-mod owned_lists;
+mod owned_iteration;
 mod owner_implementations;
 mod pair_generators;
 mod parallel_ranges;

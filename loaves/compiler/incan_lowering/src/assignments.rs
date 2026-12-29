@@ -41,7 +41,7 @@ use crate::model_values::compare_models;
 use crate::numerics::{integer_carrier, numeric_carrier, numeric_zero, sized_numeric};
 use crate::operators::scalar_rvalue;
 use crate::options::replace_owned_destination;
-use crate::owned_lists::initialize_owned_list_iterator;
+use crate::owned_iteration::{initialize_owned_iterator, is_owned_iterator};
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{
     frozen_operand, lower_none_assignment, lower_option_construction, lower_result_construction,
@@ -380,7 +380,7 @@ fn assign_stored_value(
 ) -> Result<(), String> {
     crate::static_generator_loans::propagate(builder, &target, value, span)?;
     match &builder.locals[table_position(target.local)].ty {
-        PlanType::ListIntoIter(..) => {
+        ty if target.projection == Projection::Whole && is_owned_iterator(ty) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {
                 return Err("unsupported Body IR consuming iterator initialization".into());
             };
@@ -388,7 +388,7 @@ fn assign_stored_value(
                 return Err("unsupported Body IR consuming iterator without retained taking".into());
             }
             let source = scalar_place(builder, &read.place, span)?;
-            return initialize_owned_list_iterator(builder, &target, &source, span);
+            return initialize_owned_iterator(builder, &target, &source, span);
         }
         PlanType::ZipIteratorMutRef(..) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {

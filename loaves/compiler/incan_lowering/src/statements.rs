@@ -462,6 +462,7 @@ fn constant_boolean(builder: &Builder, operand: &Operand) -> Option<bool> {
 
 /// Lower a normalized loop, retaining invariant scalar checkpoints across backedges and releasing them on exit.
 fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: &SourceSpan) -> Result<(), String> {
+    // ---- Loop frame and body ----
     let enclosing_positions = text_positions::enter(builder, body, span)?;
     let header = builder.new_block(span);
     let after = builder.new_block(span);
@@ -482,6 +483,8 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
     builder.loops.pop();
     builder.loop_owners.pop();
     builder.loop_scopes.pop();
+
+    // ---- Common exits ----
     let ends = builder.loop_exit_blocks.pop().unwrap_or_default();
     let owners = builder.loop_exit_owners.pop().unwrap_or_default();
     finish_fallthrough(builder, header, span);
@@ -490,7 +493,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         builder.owned = join_branch_owners(builder, after, &ends, &owners, span)?;
     }
     builder.select(after);
-    // Exhaustion and break share this exit; drop the iterator once, including any unvisited items.
+    // ---- Release iterator storage after exhaustion or break ----
     for statement in &body.stmts {
         if let SourceStatementKind::IterNext {
             iterator: SourceOperand::Place(read),
@@ -498,7 +501,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         } = &statement.kind
         {
             let receiver = scalar_place(builder, &read.place, span)?;
-            if let PlanType::ListIntoIter(..) = place_type(&builder.locals, &receiver) {
+            if crate::owned_iteration::is_owned_iterator(&place_type(&builder.locals, &receiver)) {
                 drop_owned(builder, receiver.local, span);
             }
             crate::static_loop_loans::release(builder, receiver.local, span);

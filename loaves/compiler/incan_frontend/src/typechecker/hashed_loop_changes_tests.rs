@@ -70,8 +70,17 @@ fn a_loop_cannot_change_the_entries_it_visits() -> Result<(), Box<dyn std::error
             method("self.held.reset()"),
             "Cannot add to or remove from 'self.held.table' while iterating 'self.held.table'",
         ),
+        (
+            "def run(mut candidates: dict[str, set[str]]) -> None:\n    for module in candidates:\n        for slot in candidates[module]:\n            candidates[\"extra\"] = {slot}\n".into(),
+            "Cannot add to or remove from 'candidates' while iterating 'candidates'",
+        ),
+        (
+            "def run(mut candidates: BorrowedMut[dict[str, set[str]]]) -> None:\n    for module in candidates:\n        candidates.clear()\n".into(),
+            "Cannot add to or remove from 'candidates' while iterating 'candidates'",
+        ),
     ] {
         let errors = errors(&source)?;
+        assert_eq!(errors.len(), 1, "one diagnostic per structural change: {source}\n{errors:?}");
         let refusals: Vec<_> = errors
             .iter()
             .filter(|error| error.stable_code() == Some("INCAN-T0121"))

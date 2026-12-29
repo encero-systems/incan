@@ -1,4 +1,4 @@
-# behavior: dictionaries own independent set values through insertion, default lookup and persistent replacement
+# behavior: dictionaries own independent set values and support readonly, nested, explicit borrowed, own-key replacement and view loops; a moved entry value never consumes its cursor
 # expect-stdout:
 #   true
 #   false
@@ -27,3 +27,77 @@ def main() -> None:
     println(2 in saved)
     println(2 in current)
     println(9 in groups.get(8, {9}))
+    assert readonly({"a": 1}) == 1
+    assert nested() == 4
+    assert borrowed() == 4
+    assert mutation().values["a"] == ["a", "b"]
+    assert sibling().total == 2
+    assert ordered({"a": ["b", "a"]})["a"] == ["a", "b"]
+    assert views() == 4
+
+
+def readonly(values: Dict[str, int]) -> int:
+    """Sum entries while a plain parameter lends its dictionary."""
+    mut total = 0
+    for name in values:
+        total += values[name]
+    return total
+
+
+def nested() -> int:
+    """Walk dictionary keys and their nested set values."""
+    candidates: Dict[str, set[str]] = {"module": {"slot"}}
+    mut total = 0
+    for module in candidates:
+        for slot in candidates[module]:
+            total += len(slot)
+    return total
+
+
+def borrowed() -> int:
+    """Keep both levels of a nested traversal explicitly borrowed."""
+    candidates: Dict[str, set[str]] = {"module": {"slot"}}
+    let eligible: Borrowed[Dict[str, set[str]]] = candidates
+    mut total = 0
+    for module in eligible:
+        let slots: Borrowed[set[str]] = eligible[module]
+        for slot in slots:
+            total += len(slot)
+    return total
+
+
+model Slots:
+    """An owner with a dictionary and a disjoint mutable counter."""
+    pub values: Dict[str, list[str]] = {}
+    pub total: int = 0
+
+
+def mutation() -> Slots:
+    """Replace each visited list without transferring the borrowed dictionary cursor."""
+    mut slots = Slots(values={"a": ["b", "a"]})
+    for key in slots.values:
+        slots.values[key] = sorted(slots.values[key])
+    return slots
+
+
+def sibling() -> Slots:
+    """Change a field beside the dictionary while its entries remain borrowed."""
+    mut slots = Slots(values={"a": ["b", "a"]})
+    for key in slots.values:
+        slots.total += len(slots.values[key])
+    return slots
+
+
+def ordered(values: Borrowed[Dict[str, list[str]]]) -> Dict[str, list[str]]:
+    """Produce sorted entry values through an explicit borrowed transform."""
+    return {key: sorted(values[key]) for key in values.keys()}
+
+
+def views() -> int:
+    """Walk a dictionary's key view and a sorted copy of each nested set."""
+    candidates: Dict[str, set[str]] = {"module": {"slot"}}
+    mut total = 0
+    for module in candidates.keys():
+        for slot in sorted(candidates[module]):
+            total += len(slot)
+    return total
