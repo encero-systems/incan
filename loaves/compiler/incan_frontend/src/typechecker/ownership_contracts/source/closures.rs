@@ -209,11 +209,10 @@ impl Builder<'_> {
         Ok(value.incoming)
     }
 
-    /// Evaluate checked captures in order from the invocation's shared transfer facts. Only a reusable ordinary
-    /// inline value may snapshot a non-Copy capture; consuming results transfer it at construction. Copies of the
-    /// outer value still preserve dependencies held inside that value. A thread-bound native environment uses the
-    /// storage already selected by the bound checker, so its captures move even when its invocation only reads
-    /// them.
+    /// Evaluate captures from the invocation's transfer facts and their source permissions. Only a reusable ordinary
+    /// inline value may snapshot a non-Copy capture; consuming results transfer it at construction. Copies preserve
+    /// dependencies held inside the value. Thread-bound native storage moves even read-only captures, while a loan or a
+    /// nontransferable receiver still requires an independent clone before construction.
     fn evaluate_closure_captures(
         &mut self,
         closure: &Spanned<Expr>,
@@ -282,7 +281,12 @@ impl Builder<'_> {
                     through: None,
                 },
             };
-            let retained_place = path.through.is_some() || self.borrowed_inputs.contains(&path.place.root);
+            let retained_place = path.through.is_some()
+                || self
+                    .graph
+                    .permissions
+                    .get(&path.place.root)
+                    .is_some_and(|permission| !permission.transferable);
             let can_snapshot = !retained_place
                 && !capture.writes
                 && self.checker.is_clone_type(&capture.ty)
@@ -305,7 +309,7 @@ impl Builder<'_> {
             let transfers_capture = !self.copy_value(&capture.ty) && (consumes_capture || owns_environment);
             if transfers_capture && retained_place {
                 return Err(refuse(&format!(
-                    "Callable capture '{}' borrows its source; take an Owned input or bind an independent .clone() before constructing the Callable",
+                    "Callable capture '{}' borrows its source; bind an independent .clone() before constructing the Callable and capture that binding",
                     identity.declaration_name,
                 )));
             }
