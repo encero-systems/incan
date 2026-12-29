@@ -1,0 +1,13 @@
+# behavior: A direct shared-owner argument lends its native payload without copying or consuming the owner
+# expect-stdout:
+
+from rust::std::rc import Rc
+from rust::std::time import Duration
+
+
+def main() -> None:
+    """Lend the duration repeatedly while retaining its unique shared owner."""
+    owner = Rc.new(Duration.from_secs(3))
+    assert Duration.as_secs(owner) == 3
+    assert Duration.as_secs(owner) == 3
+    assert Rc.strong_count(owner) == 1

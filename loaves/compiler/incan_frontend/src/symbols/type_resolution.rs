@@ -1,6 +1,7 @@
 //! Resolution of source type annotations and rendering of checked types as Rust arguments.
 
 use crate::ast::Spanned;
+use incan_semantics_core::RuntimeCarrier;
 
 use super::{
     CallableParam, CollectionTypeId, ResolvedType, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind,
@@ -435,6 +436,10 @@ fn render_rust_arg<'a>(
         ResolvedType::Trait(identity) => identity.declaration_name.clone(),
         ResolvedType::TypeVar(name) => name.clone(),
         ResolvedType::Generic(name, args) => {
+            // Precision and scale constrain source values; Rust sees their one registered decimal carrier.
+            if numerics::decimal_constructor_from_str(name).is_some() {
+                return RuntimeCarrier::Decimal.path().to_owned();
+            }
             if collections::from_str(name.as_str()) == Some(CollectionTypeId::Tuple) {
                 return render_rust_tuple(args, nested);
             }

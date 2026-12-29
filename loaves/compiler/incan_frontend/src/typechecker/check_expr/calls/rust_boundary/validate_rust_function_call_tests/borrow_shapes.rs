@@ -21,7 +21,7 @@ fn rust_identity_prewarm_keeps_foreign_wrappers_distinct() {
 /// An owned Rust value at a `&T` or `&mut T` parameter records a shared or mutable borrow coercion, while an argument
 /// that already is that reference matches exactly.
 #[test]
-fn rust_concrete_reference_parameters_record_the_required_borrow_shape() {
+fn rust_concrete_reference_parameters_record_the_required_borrow_shape() -> Result<(), Box<dyn std::error::Error>> {
     let checker = TypeChecker::new();
     let header = ResolvedType::RustPath("demo::Header".to_string());
 
@@ -41,6 +41,8 @@ fn rust_concrete_reference_parameters_record_the_required_borrow_shape() {
         checker.rust_arg_boundary_match(&ResolvedType::RefMut(Box::new(header)), "&mut demo::Header"),
         RustArgBoundaryMatch::Exact
     );
+    super::native_argument_storage::shared_owner_arguments()?;
+    Ok(())
 }
 
 /// Native collection namespaces keep structural identity, public nominal owners remain import-independent, and

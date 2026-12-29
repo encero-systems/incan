@@ -6,7 +6,7 @@ use super::{ResolvedType, TypeChecker, TypeInfo};
 /// that imports them by `rust::` path (the runtime's frozen text observation) relies on: mapping them to Incan frozen
 /// values would make `str(value)` lower to the runtime's own formatting call.
 #[test]
-fn frozen_carriers_named_by_rust_path_stay_native() {
+fn frozen_carriers_named_by_rust_path_stay_native() -> Result<(), Box<dyn std::error::Error>> {
     let checker = TypeChecker::new();
     for display in [
         "incan_std_primitives::frozen::FrozenStr",
@@ -16,6 +16,8 @@ fn frozen_carriers_named_by_rust_path_stay_native() {
         assert_eq!(checker.native_rust_signature_type(display, ""), native, "{display}");
         assert_eq!(checker.resolved_type_from_rust_display(display), native, "{display}");
     }
+    super::native_argument_storage::known_native_parameters()?;
+    Ok(())
 }
 
 /// A compiled library's source-named layout (`<crate>::__incan_layout_<carrier>::<Name>`) is the source declaration
