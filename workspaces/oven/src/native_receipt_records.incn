@@ -1,0 +1,109 @@
+"""One typed Crumb receipt of a native build, with distinct inspection and worker caller selections."""
+
+from std.fs import Path
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import items
+from native_record_codec import decode_field, decode_record, encode_record
+from native_unit_records import (
+    BINDING_TYPE, NativeBinding, NativeCallerVerification, binding_descriptions, optional_value, record_fields,
+)
+from native_plan_records import (
+    PLAN_TYPE, SELECTION_TYPE, NativeCallerPlan, WorkerCallerSelection, plan_descriptions,
+)
+from rust_build import BuiltUnit
+
+
+const RECEIPT_ROW: bytes = b"nrcpt_\x00"
+
+
+pub model NativeUnitReceipt:
+    """The complete native binding roster and the caller facts selected for this build or scheduled request."""
+
+    pub units: list[NativeBinding]
+    pub plan: Option[NativeCallerPlan] = None
+    pub selection: Option[WorkerCallerSelection] = None
+
+    @staticmethod
+    pub def retain(
+        built: Dict[str, BuiltUnit], plan: Option[NativeCallerPlan] = None,
+        selection: Option[WorkerCallerSelection] = None,
+    ) -> Result[NativeUnitReceipt, str]:
+        """Collect one binding per completed unit in the build's deterministic key order."""
+        mut units: list[NativeBinding] = []
+        for key in sorted([key for key in built.keys()]):
+            units.append(NativeBinding.retain(key, built[key])?)
+        return Ok(NativeUnitReceipt(units=units, plan=plan, selection=selection))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode each fact under its declared identity, with no report JSON in the stored value."""
+        mut plan = Value.NoneValue
+        if let Some(selected) = self.plan:
+            plan = Value.Some([selected.value()])
+        mut selection = Value.NoneValue
+        if let Some(selected) = self.selection:
+            selection = Value.Some([selected.value()])
+        return encode_record(RECEIPT_ROW, receipt_descriptions(), Value.Record([
+            required_value(b"plan__", plan),
+            required_value(b"select", selection),
+            required_value(b"units_", Value.List([unit.value() for unit in self.units])),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[NativeUnitReceipt, str]:
+        """Read only the current typed form; memo admission turns every earlier form into a miss."""
+        fields = record_fields(decode_record(data, RECEIPT_ROW, receipt_descriptions())?)?
+        mut plan: Option[NativeCallerPlan] = None
+        if let Some(selected) = optional_value(fields[b"plan__"])?:
+            plan = Some(NativeCallerPlan.restore(selected)?)
+        mut selection: Option[WorkerCallerSelection] = None
+        if let Some(selected) = optional_value(fields[b"select"])?:
+            selection = Some(WorkerCallerSelection.restore(selected)?)
+        units = restored_units(fields[b"units_"])?
+        return Ok(NativeUnitReceipt(units=units, plan=plan, selection=selection))
+
+    @staticmethod
+    pub def decode_units(data: bytes) -> Result[list[NativeBinding], str]:
+        """Admit a current receipt while restoring only its bindings, without allocating unused report maps."""
+        return restored_units(decode_field(data, RECEIPT_ROW, receipt_descriptions(), b"units_")?)
+
+    pub def selected(
+        self, path: Path, keyed: bool, mut verification: NativeCallerVerification = NativeCallerVerification(),
+    ) -> Result[Dict[str, BuiltUnit], str]:
+        """Validate the complete receipt's bindings with this consumer's shared caller admissions."""
+        return selected_units(self.units, path, keyed, verification)
+
+
+pub def selected_units(
+    units: list[NativeBinding], path: Path, keyed: bool,
+    mut verification: NativeCallerVerification = NativeCallerVerification(),
+) -> Result[Dict[str, BuiltUnit], str]:
+    """Keep content refusals outside representation admission for either a full receipt or its roster projection."""
+    mut result: Dict[str, BuiltUnit] = {}
+    for binding in units:
+        key = match keyed:
+            true => binding.key
+            false => binding.crate_name
+        if key in result:
+            return Err(f"{path.0}: ambiguous native library {binding.crate_name}")
+        if Path(binding.artifact).is_file():
+            result[key] = binding.selected(verification)?
+    return Ok(result)
+
+
+def restored_units(value: Value) -> Result[list[NativeBinding], str]:
+    """Restore the selected native binding roster once in its stored order."""
+    mut units: list[NativeBinding] = []
+    for item in items(value)?:
+        units.append(NativeBinding.restore(item)?)
+    return Ok(units)
+
+
+def receipt_descriptions() -> list[Description]:
+    """Bind the receipt and every reachable nested model to their exact current schemas."""
+    return [model_description(RECEIPT_ROW, "incan.oven.native-unit-receipt/1", [
+        ModelField(identity=b"plan__", name="plan", storage=f"option<{PLAN_TYPE}>"),
+        ModelField(identity=b"select", name="selection", storage=f"option<{SELECTION_TYPE}>"),
+        ModelField(identity=b"units_", name="units", storage=f"list<{BINDING_TYPE}>"),
+    ])] + binding_descriptions() + plan_descriptions()

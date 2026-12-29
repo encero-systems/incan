@@ -1,21 +1,16 @@
 """Carry exactly one finished Rust unit's receipt or complete refusal back to its scheduler."""
 
 from std.fs import Path
-from std.json import JsonValue
 from rust::std::io import Write, stderr, stdout
 from rust::std::process import ExitStatus
 from rust::std::string import String as RustString
 from apple_sdk import accept_sdk_link_diagnostic, worker_sdk_link_diagnostic
 from compiler_worker import show_compiler_warnings
-from files import json_text, read_json
-from json_fields import field, required_flag, required_text
-from publication import publish
+from publication import publish_binary
 from rust_build import BuiltUnit
-from rust_unit_receipts import receipt_document, receipt_units
-
-
-const REPLY_SCHEMA: str = "incan.rust-unit-reply/1"
-const SDK_LINK_DIAGNOSTIC: str = "sdk_link_diagnostic"
+from native_unit_records import NativeBinding
+from native_worker_records import NativeWorkerCompletion
+from build_state import read_build_state
 
 
 pub model RustWorkerReply:
@@ -31,21 +26,16 @@ pub def publish_worker_reply(path: Path, key: str, completion: Result[RustWorker
     reply = match completion:
         Ok(completed) => completed
         Err(reason) => RustWorkerReply(outcome=Err(reason))
-    mut fields = {
-        "schema": JsonValue.string(REPLY_SCHEMA),
-        "key": JsonValue.string(key),
-        "output": JsonValue.string(reply.output),
-        "errors": JsonValue.string(reply.errors),
-    }
-    sdk_diagnostic = worker_sdk_link_diagnostic()
-    if sdk_diagnostic != "":
-        fields[SDK_LINK_DIAGNOSTIC] = JsonValue.string(sdk_diagnostic)
+    mut record = NativeWorkerCompletion(
+        key=key, output=reply.output, errors=reply.errors, sdk_diagnostic=worker_sdk_link_diagnostic(),
+        unit=None, refusal=None, reused=false,
+    )
     match reply.outcome:
         Ok(unit) =>
-            fields["receipt"] = receipt_document({key: unit}, true)
-            fields["reused"] = JsonValue.bool(unit.reused)
-        Err(reason) => fields["refusal"] = JsonValue.string(reason)
-    return publish(path, json_text(JsonValue.object(fields))?)
+            record.unit = Some(NativeBinding.retain(key, unit)?)
+            record.reused = unit.reused
+        Err(reason) => record.refusal = Some(reason)
+    return publish_binary(path, record.encode()?)
 
 
 pub def completed_scheduled_unit(path: Path, key: str, status: ExitStatus) -> Result[BuiltUnit, str]:
@@ -65,30 +55,36 @@ pub def completed_scheduled_unit(path: Path, key: str, status: ExitStatus) -> Re
             return Ok(unit)
 
 
-def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
-    """Require the admitted unit's result and distinguish an invalid reply from a compiler refusal."""
-    reply = read_json(path)?
-    if required_text(reply, "schema")? != REPLY_SCHEMA or required_text(reply, "key")? != key:
+pub def read_worker_reply(path: Path, key: str) -> Result[RustWorkerReply, str]:
+    """Require the admitted unit's current typed result, keeping malformed replies distinct from compiler refusals."""
+    record = match worker_completion(path)?:
+        Some(found) => found
+        None => return Err("the Rust worker published no current completion")
+    if record.key != key:
         return Err("the Rust worker replied for a different unit or protocol")
-    output = required_text(reply, "output")?
-    errors = required_text(reply, "errors")?
-    outcome = worker_outcome(reply, path, key)?
-    if reply.contains_key(SDK_LINK_DIAGNOSTIC):
-        diagnostic = accept_sdk_link_diagnostic(required_text(reply, SDK_LINK_DIAGNOSTIC)?)
+    outcome = worker_outcome(record, key)?
+    if record.sdk_diagnostic != "":
+        diagnostic = accept_sdk_link_diagnostic(record.sdk_diagnostic)
         show_compiler_warnings(diagnostic.encode(), "")?
-    return Ok(RustWorkerReply(outcome=outcome, output=output, errors=errors))
+    return Ok(RustWorkerReply(outcome=outcome, output=record.output, errors=record.errors))
 
 
-def worker_outcome(reply: JsonValue, path: Path, key: str) -> Result[Result[BuiltUnit, str], str]:
-    """Separate the unit's own failure from a missing or invalid reply."""
-    if reply.contains_key("refusal"):
-        if reply.contains_key("receipt") or reply.contains_key("reused"):
+def worker_outcome(record: NativeWorkerCompletion, key: str) -> Result[Result[BuiltUnit, str], str]:
+    """Separate the unit's own failure from a missing, contradictory or invalid binding."""
+    if let Some(reason) = record.refusal:
+        if record.unit is not None or record.reused:
             return Err("the Rust worker replied with both a refusal and a receipt")
-        return Ok(Err(required_text(reply, "refusal")?))
-    receipt = field(reply, "receipt", []).map_err((_) => "the Rust worker published no receipt")?
-    units = receipt_units(receipt, path, true)?
-    if len(units) != 1 or key not in units:
+        return Ok(Err(reason))
+    binding = match record.unit:
+        Some(found) => found
+        None => return Err("the Rust worker published no receipt")
+    if binding.key != key or not Path(binding.artifact).is_file():
         return Err("the Rust worker published no usable receipt for its admitted unit")
-    mut unit = units[key].clone()
-    unit.reused = required_flag(reply, "reused")?
+    mut unit = binding.selected()?
+    unit.reused = record.reused
     return Ok(Ok(unit))
+
+
+pub def worker_completion(path: Path) -> Result[Option[NativeWorkerCompletion], str]:
+    """Look up only a current completion; an earlier form follows exactly the missing-record path."""
+    return read_build_state(path, (data) => NativeWorkerCompletion.decode(data))

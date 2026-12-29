@@ -7,7 +7,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from codegen import rust_iteration
 from features import FeatureRequest
-from files import json_text, make_directory, parse_json, read
+from files import make_directory, parse_json, read
 from git_store import GitStore
 from graph_cache import GraphUnit, cache_file, graph_view_stamp, is_unchecked, tree_inputs
 from graph_incan import (
@@ -27,7 +27,6 @@ from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
 from library_publication import read_library_header
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
-from publication import publish
 from observation import file_metadata, note_variable, settle_watched_publication, trace
 from rust_activation import DependencyDomain
 from rust_bakery import stored_library
@@ -35,7 +34,8 @@ from rust_units import build_dependencies, compile_library, compile_rust_library
 from rust_metadata_admission import (
     RustAdmissions, RustMetadataInputs, admitted_rust_libraries, published_local_rust_library,
 )
-from rust_unit_receipts import read_receipt, receipt_document
+from rust_unit_receipts import read_receipt, read_receipt_bindings, publish_receipt
+from native_receipt_records import selected_units
 from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output, support_producers
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
@@ -80,7 +80,7 @@ model GraphPreparation:
 
 def receipt_path(root: Path, request: RustBuild) -> Path:
     """Where Oven's last build of the project recorded the libraries it built."""
-    return rust_output(root, request.profile).joinpath("units.json")
+    return rust_output(root, request.profile).joinpath("units.crumb")
 
 
 def native_closure(root: Path, request: RustBuild) -> Result[list[str], str]:
@@ -111,12 +111,12 @@ def native_units(
     digest = fingerprint(native_inputs(facets, request, toolchain, previous)?)?
     entry = Path(f"{cache_file(digest)?.0}.native")
     # 3. A cached preparation must still supply every required graph before it can be returned.
-    if entry.is_file():
-        if let Some(complete) = complete_native_units(root, facets, request, read_receipt(entry, true)?)?:
+    if let Some(units) = read_receipt_bindings(entry)?:
+        if let Some(complete) = complete_native_units(root, facets, request, selected_units(units, entry, true)?)?:
             return Ok(complete)
     # 4. What is prepared is cached under the key, with each library's unit key, for the next inspection.
     built = build_native_units(root, facets, request, toolchain, previous)?
-    publish(entry, json_text(receipt_document(built, true))?)?
+    publish_receipt(entry, built)?
     return Ok(built)
 
 def complete_native_units(

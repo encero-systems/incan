@@ -1,0 +1,104 @@
+"""Native build records preserve typed facts and replace earlier storage without admitting its contents."""
+
+from files import json_text, parse_json, read_bytes, write
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+from native_receipt_records import NativeUnitReceipt
+from native_plan_records import NativeCallerPlan, WorkerCallerSelection
+from native_worker_records import NativeWorkerCompletion
+from native_unit_records import NativeBinding
+from rust_build import BuiltUnit
+from rust_unit_receipts import (
+    publish_receipt, read_receipt, read_receipt_bindings, publish_worker_inputs, read_worker_inputs,
+)
+from rust_worker_reply import RustWorkerReply, publish_worker_reply, read_worker_reply, worker_completion
+
+
+pub def test_native_receipts_and_worker_completions() -> Result[None, str]:
+    """
+    1. Treat the earlier receipt as absent and replace it with a complete typed native binding.
+    2. Round-trip distinct caller report and worker selections without changing the report's bytes.
+    3. Ignore earlier completion storage and publish a fresh typed success or refusal, rejecting invalid results.
+    """
+    temporary = scratch_directory()?
+    root = temporary.path()
+    artifact = root.joinpath("library.rlib")
+    write(artifact, "native library")?
+    unit = BuiltUnit(
+        crate_name="library", artifact=artifact.0, directory=root.0, search=["first", "second"],
+        loaf="sample/library", covered_by="authority", native_crate="native", native_artifact="native.rlib",
+        reused=true,
+    )
+    # 1. No reader of the previous filename or its contents can supply a binding.
+    old = root.joinpath("units.json")
+    path = root.joinpath("units.crumb")
+    write(old, "earlier receipt is never opened")?
+    assert len(read_receipt(path)?) == 0
+    io_result(path.write_bytes(b'{"schema":"incan.rust-units/1","units":[]}'))?
+    assert len(read_receipt(path)?) == 0
+    assert read_receipt_bindings(path)?.is_none(), "an earlier empty roster supplied a current cache hit"
+    publish_receipt(path, {})?
+    assert read_receipt_bindings(path)?.is_some(), "a current empty roster was treated as absent"
+    publish_receipt(path, {"facet": unit})?
+    assert read_bytes(path)?[:4] == b"CRMB"
+    restored = read_receipt(path, true)?
+    assert len(restored) == 1 and restored["facet"].search == unit.search
+    assert restored["facet"].native_artifact == unit.native_artifact
+    assert restored["facet"].loaf == unit.loaf and restored["facet"].covered_by == unit.covered_by
+    assert not restored["facet"].reused, "a build receipt retained a transient reuse flag"
+    assert read_receipt(path)?["library"].artifact == artifact.0
+    current = read_bytes(path)?
+    io_result(path.write_bytes(current[:len(current) - 1]))?
+    assert len(read_receipt(path)?) == 0
+    publish_receipt(path, {"first": unit, "second": unit})?
+    assert read_receipt(path).is_err(), "duplicate native bindings passed content admission"
+    # 2. Selection and report facts have separate types and retain their existing observable projection.
+    plan = NativeCallerPlan(
+        uses={"consumer": {"alias": {"item": "src/lib.rs:3"}}}, libraries={}, standard={},
+        retained={"facet": {"alias": (
+            "sample/library", "library.rlib", "retained for migration and artifact inspection",
+        )}},
+    )
+    expected = json_text(parse_json(
+        '{"uses":{"consumer":{"alias":{"item":"src/lib.rs:3"}}},"libraries":{},"standard":{},'
+        + '"migration_native_bindings":{"facet":{"alias":{"package":"sample/library",'
+        + '"artifact":"library.rlib","status":"retained for migration and artifact inspection"}}}}',
+    )?)?
+    encoded = NativeUnitReceipt.retain({"facet": unit}, Some(plan))?.encode()?
+    decoded = NativeUnitReceipt.decode(encoded)?
+    match decoded.plan:
+        Some(selected) => assert json_text(selected.report()?)? == expected
+        None => return Err("a typed receipt lost its caller report")
+    selection = WorkerCallerSelection(users=plan.uses, providers={"provider": {"item": "site"}})
+    callers = selection.selected()
+    inputs = root.joinpath("worker.inputs.crumb")
+    publish_worker_inputs(inputs, {"facet": unit}, callers)?
+    selected, dependency_receipt = read_worker_inputs(inputs)?
+    dependencies = dependency_receipt.selected(inputs, true)?
+    assert selected.users.equals(callers.users) and selected.providers.equals(callers.providers)
+    assert len(dependencies) == 1 and dependencies["facet"].artifact == artifact.0
+    # 3. A scheduler always launches the work again when no current completion is present.
+    earlier = root.joinpath("worker.result.json")
+    reply = root.joinpath("worker.result.crumb")
+    write(earlier, "earlier completion is never opened")?
+    assert worker_completion(reply)?.is_none()
+    io_result(reply.write_bytes(b'{"schema":"incan.rust-unit-reply/1","key":"facet","refusal":"old"}'))?
+    assert worker_completion(reply)?.is_none()
+    publish_worker_reply(reply, "facet", Ok(RustWorkerReply(outcome=Ok(unit), output="output", errors="errors")))?
+    completed = read_worker_reply(reply, "facet")?
+    assert completed.output == "output" and completed.errors == "errors"
+    match completed.outcome:
+        Ok(built) => assert built.reused and built.artifact == artifact.0
+        Err(reason) => return Err(reason)
+    assert read_worker_reply(reply, "other").is_err()
+    publish_worker_reply(reply, "facet", Err("complete refusal"))?
+    match read_worker_reply(reply, "facet")?.outcome:
+        Err(reason) => assert reason == "complete refusal"
+        Ok(_) => return Err("a compiler refusal became a native binding")
+    invalid = NativeWorkerCompletion(
+        key="facet", output="", errors="", sdk_diagnostic="", unit=Some(NativeBinding.retain("facet", unit)?),
+        refusal=Some("contradiction"), reused=false,
+    )
+    io_result(reply.write_bytes(invalid.encode()?))?
+    assert read_worker_reply(reply, "facet").is_err()
+    return Ok(None)
