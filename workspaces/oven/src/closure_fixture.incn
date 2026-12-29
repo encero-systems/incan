@@ -6,7 +6,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
-from pub::incan_registry_contract import AdoptedProvenance, IndexVersion, ROOT_FILE, RegistryRoot
+from pub::incan_registry_contract import AdoptedProvenance, IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot
 from files import make_directory, read_bytes, write
 from lock_format import LockDependency, LockFeatures, LockLoaf
 from source_archive_codec import TarEntry, write_archive
@@ -14,13 +14,6 @@ from pub::incan_platform.error_text import io_result
 
 # The registry identity of loaves.pub: the digest of its public root.
 pub const LOAVES_PUB: str = "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"
-# The registry public root of loaves.pub, which the installed archive writer entry was issued under.
-const LOAVES_PUB_ROOT: str = """{
-  "registry": "b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
-  "root": "ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo=",
-  "schema": "loaves.pub/root/1"
-}
-"""
 
 
 pub def archived(directory: Path, sources: Path) -> Result[str, str]:
@@ -48,26 +41,25 @@ def tree_entries(directory: Path, prefix: str) -> Result[list[TarEntry], str]:
     return Ok(entries)
 
 
-pub def rooted(index: Path, typed: bool = false) -> Result[None, str]:
+pub def rooted(index: Path) -> Result[None, str]:
     """Give the fixture index the public root of the registry the installed toolchain admits."""
     keys = index.joinpath("keys")
     make_directory(keys)?
-    if typed:
-        return io_result(index.joinpath(ROOT_FILE).write_bytes(RegistryRoot(
-            registry=LOAVES_PUB[7:], root="ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo=",
-        ).comic()?))
-    return write(keys.joinpath("root.json"), LOAVES_PUB_ROOT)
+    return io_result(index.joinpath(ROOT_FILE).write_bytes(RegistryRoot(
+        registry=LOAVES_PUB[7:], root="ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo=",
+    ).comic()?))
 
 
 pub def indexed(index: Path, name: str, version: str, manifest: str, checksum: str) -> Result[None, str]:
-    """Publish one Loaf version's index line and manifest at revision 1."""
+    """Publish one Loaf version's typed index record and manifest at revision 1."""
     published = index.joinpath(f"crates-io/{name}/{version}/loaf.toml")
     make_directory(published.parent())?
     write(published, manifest)?
-    line = "{\"adopted\": {\"revision\": 1}, \"cksum\": \"" + checksum + "\", \"vers\": \"" + version + "\"}\n"
-    lines = index.joinpath(f"index/crates-io/{name}")
-    make_directory(lines.parent())?
-    return write(lines, line)
+    sparse = index.joinpath(f"index/crates-io/{name}")
+    make_directory(sparse.parent())?
+    return io_result(sparse.write_bytes(PackageIndex.comic([
+        index_record(f"crates-io/{name}", version, checksum, 1, f"crates-io/{name}/{version}/loaf.toml"),
+    ])?))
 
 
 pub def index_record(name: str, version: str, checksum: str, revision: int, manifest: str) -> IndexVersion:

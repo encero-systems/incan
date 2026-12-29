@@ -1,15 +1,23 @@
-"""Verify that a release refuses a pinned source archive the staged index does not issue, before it reuses anything."""
+"""Verify release index pin admission and source-plan lifetime through registry supply publication."""
 
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import io_result, json_result, make_directory, read, write
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
+from fixture_programs import fixture_program
 from registry_index_reader import index_root_member
+from native_build import NativeContext
+from registry_checksums import PreparedRegistrySupply
+from relink_registry import registry_publication_context
+from release_registry_supply import publish_registry_supply
+from release_helpers import read_json
+from release_support import write_json
 from release_registry_index import RegistryIndex, RegistryIndexPins, enroll_index, reopen_index
 from release_archive_writer import ArchiveUnit, ArchiveWriterPlan, read_index_root, require_index_members
 from pub::incan_registry_contract import (
-    AdoptedProvenance, IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot,
+    AdoptedProvenance, IndexDependency, IndexVersion, PackageIndex, ROOT_FILE, RegistryRequest, RegistryRoot,
 )
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 
 const ISSUED: str = "sha256:739d61914760698da196897b332a2e77024f66424cdd21ba22149c8419db12d8"
 const WITHDRAWN: str = "sha256:220fa57c20f81fa0018e0f4a6f45f5ff4170d53e24e70281e9ec4b91ca0e5b5d"
@@ -46,22 +54,6 @@ pub def index_version(
     )
 
 
-def staged_json(root: Path, pins: str) -> Result[RegistryIndex, str]:
-    """The JSON-era fixture retained until the reader-only release has been rebuilt."""
-    make_directory(root.joinpath("index/crates-io"))?
-    make_directory(root.joinpath("keys"))?
-    write(root.joinpath("keys/root.json"), '{"registry":"issuer","root":"fixture-key"}')?
-    write(root.joinpath("index/crates-io/tower"),
-        '{"vers":"0.5.3","cksum":"' + ISSUED + '","adopted":{"revision":1},"yanked":false,"deps":[]}\n')?
-    document = JsonValue.object({
-        "source_archives": json_result(JsonValue.parse(pins))?, "checksums": JsonValue.object({}),
-    })
-    selected, _ = RegistryIndexPins.read(document)?.select(
-        root, "sha256:issuer", read_index_root(root, "sha256:issuer")?,
-    )?
-    return Ok(selected)
-
-
 def pin(checksum: str, revision: str) -> str:
     """The release's pin of tower 0.5.3."""
     return '{"crates-io/tower":{"0.5.3":{"registry":"r","revision":"' + revision + '","checksum":"' + checksum + '"}}}'
@@ -75,14 +67,7 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     """
     scratch = io_result(TemporaryDirectory.try_new())?
     assert index_root_member([ROOT_FILE])? == ROOT_FILE
-    assert index_root_member(["keys/root.json"])? == "keys/root.json"
     assert index_root_member([]).is_err()
-    assert index_root_member([ROOT_FILE, "keys/root.json"]).is_err()
-    legacy = staged_json(scratch.path().joinpath("json"), pin(ISSUED, "1"))?
-    legacy.refuse_stale_pins()?
-    match staged_json(scratch.path().joinpath("json-withdrawn"), pin(WITHDRAWN, "1"))?.refuse_stale_pins():
-        Ok(_) => return Err("a JSON-era withdrawn pin was accepted")
-        Err(message) => assert f"pinned {WITHDRAWN}, issued {ISSUED}" in message, message
     # 1. The issued archive.
     staged(scratch.path().joinpath("same"), pin(ISSUED, "1"))?.refuse_stale_pins()?
     # 2. The archive the registry withdrew when it reissued the version in place.
@@ -125,3 +110,65 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     reopened.refuse_stale_pins()?
     assert reopened.root_key == "fixture-key"
     return Ok(None)
+
+
+def test_a_pin_transition_keeps_its_source_plan_through_the_supply_lock_inputs() -> Result[None, str]:
+    """
+    The pin transition's temporary owner keeps its admitted index and source plan alive until the later supply lock
+    reads them. The plan the lock child names holds the exact pinned candidate, without another staging or write.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    index, pins, scratch = transition_index(root)?
+    lane = index.root.parent().parent()
+    plan = lane.joinpath("registry-release-supply/target-sources.json")
+    original = read(plan)?
+    builder = fixture_program(root, "registry-lock-inputs")?
+    context = NativeContext(
+        repo=root, lane=root, home=root.joinpath("candidate"), builder=builder.0, stdlib="",
+        evidence=root, timings=root.joinpath("timings.tsv"), jobs=1, memory=0, timeout_seconds=30,
+    )
+    toolchain = context.toolchain_directory()
+    make_directory(toolchain)?
+    write_json(toolchain.joinpath("toolchain.json"), JsonValue.object({
+        "registry_units": JsonValue.string("closure.json"), "externs": JsonValue.array([]),
+    }))?
+    write_json(toolchain.joinpath("closure.json"), JsonValue.object({"units": JsonValue.array([])}))?
+    request = RegistryRequest(loaf="crates-io/tower", requirement="0.5.3", features=[])
+    supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[RegistryOffer(
+        request=request, version="0.5.3", defines_default=true,
+    )])
+    # Match the relink and target-support handoff, then run ordinary supply preparation into the lock child.
+    publication = registry_publication_context(context, scratch)
+    assert publication.lane.0 == lane.0
+    match publish_registry_supply(publication, "fixture-target", supply, Some(index)):
+        Ok(_) => return Err("the lock-input fixture unexpectedly published a closure")
+        Err(reason) => assert "registry lock inputs checked" in reason, reason
+    named = Path(read(root.joinpath("registry-supply-lock-project-0.log"))?.strip().split("\n")[0])
+    assert named.0 == plan.0 and named.is_file(), named.0
+    assert read(named)? == original, "supply publication rewrote the transition's source plan"
+    document = read_json(named)?
+    assert required_text(document, "index")? == index.root.0
+    candidates = required_items(document, "candidates")?
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    for key, value in [("loaf", "crates-io/tower"), ("version", "0.5.3"), ("revision", "1"), ("checksum", ISSUED)]:
+        assert required_text(candidate, key)? == value, key
+    assert index.root.joinpath(ROOT_FILE).is_file()
+    return Ok(None)
+
+
+def transition_index(root: Path) -> Result[tuple[RegistryIndex, JsonValue, Option[TemporaryDirectory]], str]:
+    """Return the transition's prepared typed fixture and its sole temporary owner, as declare_tree_registry does."""
+    scratch = io_result(TemporaryDirectory.try_new_with("registry-transition-", "", Some(root)))?
+    preparation = scratch.path().joinpath("registry-release-supply")
+    index = staged(preparation.joinpath("index"), pin(ISSUED, "1"))?
+    pins = JsonValue.object({
+        "source_archives": index.archives,
+        "checksums": JsonValue.object({}),
+    })
+    _selected, sources = RegistryIndexPins.read(pins)?.select(index.root, index.issuer, read_index_root(
+        index.root, index.issuer,
+    )?)?
+    write_json(preparation.joinpath("target-sources.json"), sources)?
+    return Ok((index, pins, Some(scratch)))

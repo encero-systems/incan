@@ -448,13 +448,12 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
     return Ok(None)
 
 
-def revision_fixture(root: Path, typed: bool = true) -> Result[TargetSources, str]:
+def revision_fixture(root: Path) -> Result[TargetSources, str]:
     """Issue two immutable revisions with separate archives and explicit sparse manifest locators."""
     index = root.joinpath("index")
-    rooted(index, typed=typed)?
+    rooted(index)?
     mut records: list[IndexVersion] = []
     mut candidates: list[LockedSource] = []
-    mut rows: list[str] = []
     for revision in [1, 2]:
         relative = f"crates-io/tiny-a/1.0.0/r{revision}/loaf.toml"
         manifest = index.joinpath(relative)
@@ -467,16 +466,9 @@ def revision_fixture(root: Path, typed: bool = true) -> Result[TargetSources, st
             loaf="crates-io/tiny-a", version="1.0.0", issuer=LOAVES_PUB, revision=revision, checksum=checksum,
         ))
         records.append(index_record("crates-io/tiny-a", "1.0.0", checksum, revision, relative))
-        rows.append(
-            '{"name":"crates-io/tiny-a","vers":"1.0.0","adopted":{"revision":' + str(revision)
-            + '},"cksum":"' + checksum + '","manifest":"' + relative + '","yanked":false}\n',
-        )
     sparse = index.joinpath("index/crates-io/tiny-a")
     make_directory(sparse.parent())?
-    if typed:
-        io_result(sparse.write_bytes(PackageIndex.comic(records)?))?
-    else:
-        write(sparse, "".join(rows))?
+    io_result(sparse.write_bytes(PackageIndex.comic(records)?))?
     return Ok(TargetSources(index=SourceIndex(root=index, issuer=LOAVES_PUB), candidates=candidates))
 
 
@@ -500,16 +492,12 @@ pub def test_issued_revisions_preserve_an_existing_exact_lock() -> Result[None, 
     """A second revision preserves every old lock byte and replays its exact manifest and archive."""
     scratch = scratch_directory()?
     fixture = scratch.path()
-    for typed in [false, true]:
-        directory = fixture.joinpath(str(typed))
-        make_directory(directory)?
-        plan = revision_fixture(directory, typed=typed)?
-        assert_revision_replay(directory, plan)?
-    return Ok(None)
+    plan = revision_fixture(fixture)?
+    return assert_revision_replay(fixture, plan)
 
 
 def assert_revision_replay(fixture: Path, plan: TargetSources) -> Result[None, str]:
-    """Keep the old lock and replay exact source bytes for either root-selected index format."""
+    """Keep the old lock and replay exact source bytes from the typed index."""
     root = fixture.joinpath("app")
     app(root, "0.1.0")?
     add_revision_dependency(root)?
