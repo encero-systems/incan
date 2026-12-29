@@ -1118,8 +1118,7 @@ def print_description(options: Options) -> None:
     source = Path(options.path)
     if let Err(reason) = command_project(source, report_retired=true):
         fail(f"oven describe-unit: {reason}", 1)
-    consumer_crumb = get_or("INCAN_DESCRIBE_SEARCH_INDEX", "") == "crumb"
-    match describe_native(source, options.profile, options.request, options.unattended, consumer_crumb):
+    match describe_native(source, options.profile, options.request, options.unattended):
         Err(reason) => fail(f"oven describe-unit: {reason}", 1)
         Ok(unit) =>
             if unit.trust_stop != "":

@@ -65,20 +65,20 @@ pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() ->
     manifests = root.joinpath("shipped-manifests")
     shipped_manifests(stage, manifests)?
     local_installation = root.joinpath("local-installation")
-    local_pin = convert(driver, manifests, local_installation, true)?
+    local_pin = convert(driver, manifests, local_installation)?
     expected = store_result(verify(
         local_installation.joinpath(local_pin.root), local_pin.digest, compiler_record_profile(),
     ))?
     assert len(expected.records) > 0, "the real producer exported no compiler records"
     compare_records(root.joinpath("local-bakery"), local_installation, local_pin, expected)?
-    bundle_pin = convert(driver, manifests, stage, true, portable=true)?
+    bundle_pin = convert(driver, manifests, stage, portable=true)?
     assert bundle_pin.digest == local_pin.digest, "packing changed the admitted compiler-set identity"
     packed = root.joinpath("toolchain.tar")
     contents.write_archive(packed, {})?
     installation = root.joinpath("bundle-installation")
     make_directory(installation)?
     run_command("tar", ["-xf", packed.0, "-C", installation.0])?
-    installed = installed_records(driver, installation, Some(bundle_pin), true)?
+    installed = installed_records(driver, installation, Some(bundle_pin))?
     assert installed.digest == bundle_pin.digest and installed.directory == bundle_pin.directory
     # 3. Verify incoming objects, every logical member and all stable producer fields, not container bytes.
     compare_records(root.joinpath("bundle-bakery"), installation, installed, expected)?
@@ -86,7 +86,7 @@ pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() ->
     # The shipped pin alone cannot prove that the Loaf's repacked companions still export those same facts.
     reopened_manifests = root.joinpath("reopened-manifests")
     shipped_manifests(installation, reopened_manifests)?
-    reopened = convert(driver, reopened_manifests, root.joinpath("reopened-installation"), true)?
+    reopened = convert(driver, reopened_manifests, root.joinpath("reopened-installation"))?
     assert reopened.digest == local_pin.digest, "the unpacked producer companions exported another compiler set"
     println(f"local and bundle: {len(expected.records)} records, compiler set {local_pin.digest}")
     println(f"builder selection (local only): {original.builder_identity}")

@@ -1,11 +1,16 @@
 """A source edit that leaves a file's imports as they were keeps the unit's recorded source graph without collecting it."""
 
 from std.fs import Path
-from files import read
+from files import make_directory, read
 from observation import load_ledger
 from scratch import scratch_directory
-from unit_sources import source_graph
+from unit_sources import graph_location, source_graph
 from freshness_fixtures import fixture, make_executable, write
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.source_discovery import (
+    SourceGraphReply, SourceCollection, SourceSurface, SourceSurfaces,
+    encode_source_graph_reply, encode_source_surfaces,
+)
 
 
 pub def test_an_edit_that_keeps_a_file_s_imports_keeps_its_source_graph() -> Result[None, str]:
@@ -28,21 +33,30 @@ pub def test_an_edit_that_keeps_a_file_s_imports_keeps_its_source_graph() -> Res
     requests = root.joinpath("requests")
     mode = root.joinpath("mode")
     write(requests, "")?
-    write(mode, "h1")?
-    mut report = '{"read":["' + main + '","' + helper.0 + '"],"absent":["' + absent.0 + '"],"complete":true,"imports":[],'
-    report += '"surfaces":[{"path":"' + main + '","surface":"m1"},{"path":"' + helper.0 + '","surface":"h1"}]}'
+    graph_reply = root.joinpath("graph.crumb")
+    first_surface = encode_source_surfaces(SourceSurfaces(surfaces=[SourceSurface(path=helper.0, surface="h1")]))?
+    io_result(mode.write_bytes(first_surface))?
+    io_result(graph_reply.write_bytes(encode_source_graph_reply(SourceGraphReply(
+        read=[main, helper.0], absent=[absent.0], roots=None,
+        collection=Some(SourceCollection(imports=[], surfaces=[
+            SourceSurface(path=main, surface="m1"), SourceSurface(path=helper.0, surface="h1"),
+        ])),
+    ))?))?
     mut script = "#!/bin/sh\n[ \"$1\" = --rust-imports ] || exit 2\ncase \"${3:-}\" in\n"
-    script += "--source-graph)\n  printf g >> '" + requests.0 + "'\n  printf '%s' '" + report + "'\n  ;;\n"
+    script += "--source-graph)\n  printf g >> '" + requests.0 + "'\n  cat '" + graph_reply.0 + "'\n  ;;\n"
     script += "--source-surfaces)\n  printf s >> '" + requests.0 + "'\n"
     script += "  [ \"$4\" = '" + helper.0 + "' ] && [ \"$#\" -eq 4 ] || exit 3\n"
-    script += "  printf '{\"surfaces\":[{\"path\":\"" + helper.0 + "\",\"surface\":\"%s\"}]}' \"$(cat '" + mode.0 + "')\"\n"
-    script += "  ;;\n*) exit 2 ;;\nesac\n"
+    script += "  cat '" + mode.0 + "'\n  ;;\n*) exit 2 ;;\nesac\n"
     driver = Path(setup.toolchain.driver)
     write(driver, script)?
     make_executable(driver)?
     mut project = load_ledger(root.joinpath("ledgers").joinpath("project.crumb"))
     scope = "compiler description"
-    # 1. The first request collects the graph, and an unchanged one asks nothing.
+    # 1. A retired reply is absent; one collection writes the current form, then an unchanged request asks nothing.
+    name = graph_location(root.0, setup.unit.profile, "source-program", main).name()
+    retained = setup.unit.build_directory().joinpath("units/source-graphs").joinpath(name)
+    make_directory(retained.parent())?
+    io_result(retained.write_bytes(b'{"read":[],"absent":[],"complete":true}'))?
     match source_graph(setup.unit, setup.toolchain, scope, project)?:
         Some(graph) => assert graph.read == [main, helper.0]
         None => return Err("the counted compiler's graph was not taken")
@@ -64,13 +78,26 @@ pub def test_an_edit_that_keeps_a_file_s_imports_keeps_its_source_graph() -> Res
     seen = read(requests)?
     assert seen == "gs", f"the kept graph was not recorded with the edited digest: {seen}"
     # 3. An edit that changes the surface collects the graph again, and so does a created absent path.
-    write(mode, "h2")?
+    io_result(mode.write_bytes(encode_source_surfaces(
+        SourceSurfaces(surfaces=[SourceSurface(path=helper.0, surface="h2")]),
+    )?))?
     write(helper, "def value() -> int:\n    return 3\n")?
     assert source_graph(setup.unit, setup.toolchain, scope, project)? is not None
     seen = read(requests)?
     assert seen == "gssg", f"requests: {seen}"
+    # A malformed current surface response refuses without a graph fallback or a second query.
+    io_result(mode.write_bytes(first_surface[:len(first_surface) - 1]))?
+    write(helper, "def value() -> int:\n    return 4\n")?
+    assert source_graph(setup.unit, setup.toolchain, scope, project).is_err()
+    assert read(requests)? == "gssgs"
     write(absent, "def other() -> None:\n    pass\n")?
     assert source_graph(setup.unit, setup.toolchain, scope, project)? is not None
     seen = read(requests)?
-    assert seen == "gssgg", f"requests: {seen}"
+    assert seen == "gssgsg", f"requests: {seen}"
+    # Collection may refuse before reading a source. That valid partial reply keeps the ordinary listing route.
+    io_result(graph_reply.write_bytes(encode_source_graph_reply(SourceGraphReply(
+        read=[], absent=[], roots=None, collection=None,
+    ))?))?
+    assert source_graph(setup.unit, setup.toolchain, scope, project)? is None
+    assert read(requests)? == "gssgsgg"
     return Ok(None)

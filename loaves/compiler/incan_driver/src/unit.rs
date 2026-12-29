@@ -14,7 +14,6 @@ use search_index::read_search_index;
 use crate::error::{CliError, CliResult};
 
 /// The compatibility schema of JSON search indexes published by an earlier compiler generation.
-pub const SEARCH_INDEX_SCHEMA: &str = "incan.search-index/1";
 
 /// The entry contract of a compilation unit; all kinds share source analysis and Body IR lowering.
 ///

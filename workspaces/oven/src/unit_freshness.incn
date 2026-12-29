@@ -14,6 +14,7 @@ from pub::internal_models.library_fact_archive import (
 from pub::internal_models.native_body_reads import NATIVE_BODY_READS_PROFILE
 from std.hash import sha256
 from std.json import JsonValue
+from pub::internal_models.source_discovery import RustImportRequest
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
@@ -385,7 +386,7 @@ pub def collected_program_reach(
     return Ok((graph, take(project.reads)))
 
 
-pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[JsonValue]], str]:
+pub def graph_imports(unit: UnitDescription, toolchain: Toolchain) -> Result[Option[list[RustImportRequest]], str]:
     """
     The Rust crate requests recorded with the unit's current source graph under the scope `unit_key` reads, when the
     compiler reported them: the requests `--rust-imports` prints for the same files, compiler and description.

@@ -1,0 +1,130 @@
+"""Parser-owned import requests and source surfaces shared by both discovery endpoints."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text
+
+const IMPORT: bytes = b"rimprq\x00"
+const SURFACE: bytes = b"srcsrf\x00"
+pub const IMPORT_TYPE: str = "record@72696d707271"
+pub const SURFACE_TYPE: str = "record@737263737266"
+
+
+pub model RustImportRequest:
+    """One written Rust crate import, before registry or native artifact selection."""
+
+    pub crate_name: str
+    pub version: Option[str]
+    pub features: list[str]
+    pub source: str
+
+    pub def value(self) -> Value:
+        """Bind the import's facts by stable field identity, including an absent version."""
+        version = match self.version:
+            None => Value.NoneValue
+            Some(value) => Value.Some([Value.Text(value)])
+        return Value.Record([
+            required_value(b"crate_", Value.Text(self.crate_name)),
+            required_value(b"featur", strings_value(self.features)),
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"versio", version),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[RustImportRequest, str]:
+        """Restore a schema-admitted request without interpreting its dependency intent."""
+        fields = record_fields(value)?
+        version = optional_field(fields[b"versio"])?
+        mut requested: Option[str] = None
+        if let Some(item) = version:
+            requested = Some(text(item)?)
+        return Ok(RustImportRequest(
+            crate_name=text(fields[b"crate_"])?, version=requested,
+            features=read_strings(fields[b"featur"])?, source=text(fields[b"source"])?,
+        ))
+
+
+pub model SourceSurface:
+    """The collection contribution digest of exactly one source file."""
+
+    pub path: str
+    pub surface: str
+
+    pub def value(self) -> Value:
+        """Retain the path and its digest as separate typed fields."""
+        return Value.Record([
+            required_value(b"path__", Value.Text(self.path)),
+            required_value(b"surfac", Value.Text(self.surface)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[SourceSurface, str]:
+        """Restore one admitted surface entry without dropping malformed fields."""
+        fields = record_fields(value)?
+        return Ok(SourceSurface(path=text(fields[b"path__"])?, surface=text(fields[b"surfac"])?))
+
+
+pub def import_description() -> Description:
+    """The single wire declaration of a Rust import's four facts."""
+    return model_description(IMPORT, "incan.discovery.rust-import/1", [
+        ModelField(identity=b"crate_", name="crate_name", storage="string"),
+        ModelField(identity=b"featur", name="features", storage="list<string>"),
+        ModelField(identity=b"source", name="source", storage="string"),
+        ModelField(identity=b"versio", name="version", storage="option<string>"),
+    ])
+
+
+pub def surface_description() -> Description:
+    """The single wire declaration of a file's collection digest."""
+    return model_description(SURFACE, "incan.discovery.source-surface/1", [
+        ModelField(identity=b"path__", name="path", storage="string"),
+        ModelField(identity=b"surfac", name="surface", storage="string"),
+    ])
+
+
+pub def strings_value(values: list[str]) -> Value:
+    """Keep the order and exact spelling of a typed path or feature list."""
+    return Value.List([Value.Text(value) for value in values])
+
+
+pub def read_strings(value: Value) -> Result[list[str], str]:
+    """Require every admitted list member to be text."""
+    mut result: list[str] = []
+    for item in items(value)?:
+        result.append(text(item)?)
+    return Ok(result)
+
+
+pub def optional_field(value: Value) -> Result[Option[Value], str]:
+    """Require the option's exact cardinality before exposing its payload."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(values) =>
+            if len(values) == 1:
+                return Ok(Some(values[0]))
+        _ => pass
+    return Err("invalid discovery option")
+
+
+pub def record_fields(value: Value) -> Result[dict[bytes, Value], str]:
+    """Index schema-admitted fields once for a domain model's restoration."""
+    match value:
+        Value.Record(fields) => return Ok({field.identity: field.value for field in fields})
+        _ => return Err("expected discovery record")
+
+
+pub def read_requests(value: Value) -> Result[list[RustImportRequest], str]:
+    """Restore import requests in collection order."""
+    mut result: list[RustImportRequest] = []
+    for item in items(value)?:
+        result.append(RustImportRequest.restore(item)?)
+    return Ok(result)
+
+
+pub def read_surfaces(value: Value) -> Result[list[SourceSurface], str]:
+    """Restore each file's surface without silently omitting malformed entries."""
+    mut result: list[SourceSurface] = []
+    for item in items(value)?:
+        result.append(SourceSurface.restore(item)?)
+    return Ok(result)

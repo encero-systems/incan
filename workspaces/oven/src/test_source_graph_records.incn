@@ -4,9 +4,15 @@ from std.fs import Path
 from std.json import JsonValue
 from engine_capture import BuildEpoch, Declarations, InputSelection
 from engine_epoch_records import encode_epoch, read_epoch
-from source_graph_records import decode_imports, decode_scopes, encode_imports, encode_scopes
+from source_graph_records import SourceRead, SourceScope, decode_imports, decode_scopes, encode_imports, encode_scopes
+from pub::internal_models.source_discovery import (
+    RustImportRequest, RustImportRequests, SourceSurface, SourceSurfaces,
+    SourceCollection, SourceGraphReply, SourceFiles,
+    encode_rust_import_requests, decode_rust_import_requests, encode_source_graph_reply, decode_source_graph_reply,
+    encode_source_surfaces, decode_source_surfaces, encode_source_files, decode_source_files, source_surface_digest,
+)
 from error_text import json_result
-from files import make_directory, parse_json, write
+from files import make_directory, write
 from pub::incan_platform.error_text import io_result
 from scratch import scratch_directory
 from unit_sources import graph_location, recorded_linked_reach
@@ -19,8 +25,10 @@ from target_selection import build_host
 from rust_freshness import library_key, recorded_rust_source_removed
 from freshness_fixtures import fixture
 from trace_adapter import count_work, finish_counting
-from json_fields import array_value
-from record_pages import frame_end
+from record_pages import frame_end, write_paged_record
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
 
 
 pub def test_source_graph_and_import_projections() -> Result[None, str]:
@@ -30,30 +38,43 @@ pub def test_source_graph_and_import_projections() -> Result[None, str]:
     3. Preserve bounded large pages and complete epoch inventories.
     """
     # 1. Reach queries omit imports; full graphs retain their exact presence and values.
-    old = parse_json(
-        """[{"scope":"a","absent":["missing"],"read":[{"path":"a.incn","digest":"abcd"}]},
-      {"scope":"b","absent":[],"read":[],"imports":[]},
-      {"scope":"c","absent":[],"read":[],"imports":[{"crate":"one","version":null,"features":[],"source":"foo"},
-        {"crate":"two","version":"1","features":["fast"],"source":"bar"}]}]""",
-    )?
-    scopes = array_value(old)?
+    records = [
+        RustImportRequest(crate_name="one", version=None, features=[], source="foo"),
+        RustImportRequest(crate_name="two", version=Some("1"), features=["fast"], source="bar"),
+    ]
+    scopes = [
+        SourceScope(scope="a", absent=["missing"], read=[SourceRead(path="a.incn", digest="abcd")]),
+        SourceScope(scope="b", imports=Some([])),
+        SourceScope(scope="c", imports=Some(records)),
+    ]
     encoded = encode_scopes(scopes)?
     assert encoded[:4] == b"CRMB"
-    assert JsonValue.array(decode_scopes(encoded, true)?).equals(old)
+    restored = decode_scopes(encoded, true)?
+    assert len(restored) == 3
+    assert [item.scope for item in restored] == ["a", "b", "c"]
+    first = restored[0]
+    second = restored[1]
+    third = restored[2]
+    assert first.absent == ["missing"]
+    assert [(item.path, item.digest) for item in first.read] == [("a.incn", "abcd")]
+    assert first.imports is None
+    assert len(second.imports.unwrap_or([])) == 0
+    assert second.imports is not None
+    assert request_facts(third.imports.unwrap_or([])) == request_facts(records)
+    assert encode_scopes(restored)? == encoded
     reach = decode_scopes(encoded, false)?
     assert len(reach) == 3
     for graph in reach:
-        assert graph.get("imports") is None
-    imports = json_result(scopes[2].require("imports"))?
-    records = array_value(imports)?
+        assert graph.imports is None
     row = encode_imports("identity", records)?
     assert row[:4] == b"CRMB"
     assert decode_imports(row, "another")? is None
     match decode_imports(row, "identity")?:
-        Some(restored) =>
-            assert JsonValue.array(restored).equals(imports)
-        None => return Err("Rust imports were absent under their retained identity")
+        Some(found) => assert request_facts(found) == request_facts(records)
+        None => return Err("current Rust import record was absent")
     assert decode_imports(encoded, "identity").is_err()
+    prove_discovery_replies(records)?
+    prove_retired_graph_form()?
     # 2. Only unreadable state is absent; readable invalid content still refuses.
     prove_project_memo_admission(encoded, row)?
     prove_native_receipt_admission()?
@@ -175,10 +196,8 @@ def prove_large_scope() -> Result[None, str]:
     """Keep more than a Crumb row of source paths in independently bounded frames."""
     prefix = "".join(list.repeat("directory/", 4096))
     digest = "".join(list.repeat("ab", 32))
-    reads = [JsonValue.object({"path": JsonValue.string(f"{prefix}source-{index}.incn"),
-        "digest": JsonValue.string(digest)}) for index in range(1700)]
-    graph = JsonValue.object({"scope": JsonValue.string("large"), "read": JsonValue.array(reads),
-        "absent": JsonValue.array([]), "imports": JsonValue.array([])})
+    reads = [SourceRead(path=f"{prefix}source-{index}.incn", digest=digest) for index in range(1700)]
+    graph = SourceScope(scope="large", read=reads, imports=Some([]))
     encoded = encode_scopes([graph])?
     mut offset = 0
     mut last_start = 0
@@ -192,7 +211,17 @@ def prove_large_scope() -> Result[None, str]:
         frames += 1
     assert len(encoded) > 67108864 and largest < 67108864 and frames > 1
     restored = decode_scopes(encoded, true)?
-    assert len(restored) == 1 and restored[0].equals(graph)
+    assert len(restored) == 1
+    found = restored[0]
+    assert found.scope == "large"
+    actual = found.read
+    assert len(actual) == len(reads)
+    for index in range(len(reads)):
+        item = actual[index]
+        expected = reads[index]
+        assert item.path == expected.path
+        assert item.digest == expected.digest
+    assert found.imports is not None and len(found.imports.unwrap_or([])) == 0
     assert decode_scopes(encoded[:len(encoded) - 1], true).is_err()
     assert decode_scopes(encoded[:last_start], true).is_err()
     println(f"source graph: {len(encoded)} bytes, {frames} frames, largest {largest} bytes")
@@ -216,3 +245,86 @@ def prove_epoch_inventory() -> Result[None, str]:
     assert encode_epoch(restored)? == encoded
     assert read_epoch(encoded[:header]).is_err()
     return Ok(None)
+
+
+def prove_discovery_replies(requests: list[RustImportRequest]) -> Result[None, str]:
+    """Round-trip every current reply, preserve partial collection, and refuse malformed current frames."""
+    imports = RustImportRequests(requests=requests)
+    surface = SourceSurface(path="main.incn", surface="digest")
+    surfaces = SourceSurfaces(surfaces=[surface])
+    files = SourceFiles(paths=["main.incn", "with spaces/helper.incn"])
+    collection = SourceCollection(imports=requests, surfaces=[surface])
+    graph = SourceGraphReply(
+        read=files.paths, absent=["missing"], roots=Some(["main.incn"]), collection=Some(collection),
+    )
+    refused = SourceGraphReply(read=["main.incn"], absent=["missing"], roots=None, collection=None)
+    imports_data = encode_rust_import_requests(imports)?
+    graph_data = encode_source_graph_reply(graph)?
+    surfaces_data = encode_source_surfaces(surfaces)?
+    files_data = encode_source_files(files)?
+    assert request_facts(decode_rust_import_requests(imports_data)?.requests) == request_facts(requests)
+    found = decode_source_graph_reply(graph_data)?
+    assert found.read == files.paths and found.absent == ["missing"] and found.roots == Some(["main.incn"])
+    match found.collection:
+        Some(completed) =>
+            assert request_facts(completed.imports) == request_facts(requests)
+            assert surface_facts(completed.surfaces) == [("main.incn", "digest")]
+        None => return Err("completed source collection was absent")
+    assert encode_source_graph_reply(found)? == graph_data
+    refused_data = encode_source_graph_reply(refused)?
+    incomplete = decode_source_graph_reply(refused_data)?
+    assert incomplete.read == ["main.incn"] and incomplete.absent == ["missing"]
+    assert incomplete.roots is None and incomplete.collection is None
+    assert encode_source_graph_reply(incomplete)? == refused_data
+    assert surface_facts(decode_source_surfaces(surfaces_data)?.surfaces) == [("main.incn", "digest")]
+    assert decode_source_files(files_data)?.paths == files.paths
+    assert decode_rust_import_requests(imports_data[:len(imports_data) - 1]).is_err()
+    assert decode_source_graph_reply(graph_data[:len(graph_data) - 1]).is_err()
+    assert decode_source_surfaces(surfaces_data[:len(surfaces_data) - 1]).is_err()
+    assert decode_source_files(files_data[:len(files_data) - 1]).is_err()
+    assert decode_source_files(imports_data).is_err()
+    digest = source_surface_digest(["helper.incn"], ["missing"], requests, ["one::value"])?
+    assert source_surface_digest(["helper.incn"], ["missing"], requests, ["one::value"])? == digest
+    assert source_surface_digest(["helper.incn", "other.incn"], ["missing"], requests, ["one::value"])? != digest
+    assert source_surface_digest(["helper.incn"], ["missing"], [], ["one::value"])? != digest
+    return Ok(None)
+
+
+def prove_retired_graph_form() -> Result[None, str]:
+    """Reject former paged graph and import forms before exposing any of their rows."""
+    fields = [
+        ModelField(identity=b"import", name="imports_by_scope",
+            storage="list<option<list<tuple<string,option<string>,list<string>,string>>>>"),
+        ModelField(identity=b"reach_", name="reach_by_scope",
+            storage="list<tuple<string,list<tuple<string,string>>,list<string>>>"),
+        ModelField(identity=b"surfac", name="surfaces_by_scope", storage="list<list<tuple<string,string>>>"),
+    ]
+    root = b"srcgrp\x00"
+    old = model_description(root, "incan.oven.source-graph/4", fields)
+    header = encode_graph_row(root, old, [
+        required_value(b"import", Value.List([])), required_value(b"reach_", Value.List([])),
+        required_value(b"surfac", Value.List([])),
+    ])?
+    encoded = write_paged_record(header, [])?
+    assert decode_scopes(encoded, true).is_err()
+    imports = b"srcimp\x00"
+    old_imports = model_description(imports, "incan.oven.rust-imports/2", [
+        ModelField(identity=b"ident_", name="identity", storage="string"),
+        ModelField(identity=b"import", name="imports",
+            storage="list<tuple<string,option<string>,list<string>,string>>"),
+    ])
+    imports_header = encode_graph_row(imports, old_imports, [
+        required_value(b"ident_", Value.Text("identity")), required_value(b"import", Value.List([])),
+    ])?
+    assert decode_imports(write_paged_record(imports_header, [])?, "identity").is_err()
+    return Ok(None)
+
+
+def request_facts(requests: list[RustImportRequest]) -> list[tuple[str, Option[str], list[str], str]]:
+    """Compare all import facts without requiring an equality capability on the production model."""
+    return [(item.crate_name, item.version, item.features, item.source) for item in requests]
+
+
+def surface_facts(surfaces: list[SourceSurface]) -> list[tuple[str, str]]:
+    """Compare every surfaced path and digest as primitive facts."""
+    return [(item.path, item.surface) for item in surfaces]

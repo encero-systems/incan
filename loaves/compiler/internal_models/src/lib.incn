@@ -1,4 +1,4 @@
-"""The compiler's shared record contracts, one module per contract; none names Oven, a worker or a native compiler object. Implemented in Rust by `internal_models_native`; this module keeps the reference import path."""
+"""Shared compiler records and source-authored codecs, with native bindings for existing record implementations."""
 
 pub from rust::internal_models_native import (
     MappedView, PreparedWireReader,
@@ -280,3 +280,10 @@ pub from compiled_body_rows import compiled_namespace_row_suffix, compiled_owner
 
 
 pub from namespace_auxiliary import prepare_namespace_warnings, prepare_namespace_callable_evidence
+
+pub from source_discovery_types import RustImportRequest, SourceSurface
+pub from source_discovery import (
+    RustImportRequests, SourceCollection, SourceGraphReply, SourceSurfaces, SourceFiles,
+    encode_rust_import_requests, decode_rust_import_requests, encode_source_graph_reply, decode_source_graph_reply,
+    encode_source_surfaces, decode_source_surfaces, encode_source_files, decode_source_files, source_surface_digest,
+)

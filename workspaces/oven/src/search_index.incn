@@ -13,7 +13,6 @@ from pub::internal_models.toolchain_search import encode_search_paths
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from files import json_text
 from home import home, written_home
 from loaf_local_graph import unique
 from publication import publish_binary
@@ -24,10 +23,8 @@ from registry_units import RegistryUnits
 from toolchain import Toolchain, toolchain_file
 from frozen_inputs import observation as frozen_observation
 
-const SCHEMA: str = "incan.search-index/1"
 
-
-pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = None, allow_crumb: bool = true) -> Result[str, str]:
+pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = None) -> Result[str, str]:
     """
     The path of the toolchain generation's search index, published when the generation has none yet.
     A caller that already read the registry supplies it, so first publication does not repeat that reading.
@@ -41,20 +38,16 @@ pub def search_index(toolchain: Toolchain, registry: Option[RegistryUnits] = Non
     # Staged and synthetic toolchains have no admission page yet.
     if frozen_observation(description) is None and len(toolchain.compiler_facts) == len(toolchain.rust_abi) + 1:
         return Err("search index requires the admitted toolchain generation")
-    current = toolchain.search_index_crumb and allow_crumb
-    mut profile = "search-index/1"
-    if current:
-        profile = "search-index/2"
-    selection = f"{profile} {registry_identity(toolchain)}"
+    selection = f"search-index/2 {registry_identity(toolchain)}"
     # 2. An index never changes once published, so a retained path is used while the file is there.
     mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
     if let Some(value) = receipt.recalled():
         if let Some(path) = value.as_str():
-            if Path(path).is_file():
+            if path.endswith(".crumb") and Path(path).is_file():
                 return Ok(path)
     # 3. The same directories always publish the same bytes, and so the same path.
     receipt.before_read()
-    path = published_index(toolchain, registry, current)?
+    path = published_index(toolchain, registry)?
     receipt.retain(JsonValue.string(path))
     return Ok(path)
 
@@ -68,7 +61,7 @@ def registry_identity(toolchain: Toolchain) -> str:
     return "no registry closure"
 
 
-def published_index(toolchain: Toolchain, available: Option[RegistryUnits], current: bool) -> Result[str, str]:
+def published_index(toolchain: Toolchain, available: Option[RegistryUnits]) -> Result[str, str]:
     """
     Publish the sorted, distinct directories of the toolchain's crates and of its registry units in one document named
     by its SHA-256, unless that document already exists.
@@ -81,17 +74,9 @@ def published_index(toolchain: Toolchain, available: Option[RegistryUnits], curr
             None => read_registry_units(registry)?
         directories = directories + known.search
     paths = unique(directories)
-    mut encoded: bytes = b""
-    mut suffix = ".crumb"
-    if current:
-        encoded = encode_search_paths(paths)?
-    else:
-        # An older bootstrap compiler reads only its v1 public unit contract.
-        suffix = ".json"
-        listed = JsonValue.array([JsonValue.string(directory) for directory in paths])
-        encoded = json_text(JsonValue.object({"schema": JsonValue.string(SCHEMA), "search": listed}))?.encode("utf-8")
+    encoded = encode_search_paths(paths)?
     digest = hexlify(sha256.digest(encoded))
-    path = home()?.joinpath("cache").joinpath("search-indexes").joinpath(digest + suffix)
+    path = home()?.joinpath("cache").joinpath("search-indexes").joinpath(digest + ".crumb")
     if not path.is_file():
         _ = written_home()?
         path.parent().mkdir(true, true).map_err((error) => f"{path.parent().0}: {error.message()}")?

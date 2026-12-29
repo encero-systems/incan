@@ -8,7 +8,13 @@ from home_paths import home
 from retained_reading_records import DESUGARER, ReadingKind
 from observation import PROVEN_STAMP_PREFIX, observe, observed_metadata
 from publication import place
-from retained_readings import INSTALLED_DIGEST, installed_content, recall, retain_content, retain_placed_digest
+from retained_readings import (
+    INSTALLED_DIGEST, file_reading, installed_content, recall, retain_content, retain_placed_digest,
+)
+from pub::internal_models.toolchain_search import decode_search_paths
+from registry_units import RegistryUnits
+from search_index import search_index
+from toolchain import Toolchain, toolchain_file
 from scratch import scratch_directory
 from files import json_text, parse_json, read_bytes
 from pub::incan_platform.error_text import io_result
@@ -39,7 +45,7 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
         DESUGARER: JsonValue.object({"new_field": JsonValue.string("preserve")}),
     })})
     assert ReadingKind.Vocabulary.encode("file", "selector", "stamp", future).is_err()
-    return Ok(None)
+    return verify_search_generation()
 
 
 def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
@@ -156,3 +162,41 @@ def reading_path(source: Path) -> Result[Path, str]:
     """Where the home keeps the installed digest retained for `source`."""
     name = hexlify(sha256.digest(f"{source.0}\n{INSTALLED_DIGEST}".encode("utf-8")))[:32]
     return Ok(home()?.joinpath("cache").joinpath("retained-readings").joinpath(name + ".crumb"))
+
+
+def verify_search_generation() -> Result[None, str]:
+    """Discard old retained paths, publish one typed index, then reuse it until the selected generation changes."""
+    scratch = scratch_directory()?
+    registry = scratch.path().joinpath("registry")
+    io_result(registry.write_bytes(b"caller supplies the decoded registry"))?
+    known = RegistryUnits(units=[], search=["/registry", "/same"])
+    toolchain = Toolchain(
+        driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=["/same", "/own"],
+        registry_units=registry.0, registry_units_identity=registry.0,
+    )
+    description = toolchain_file()?
+    old = scratch.path().joinpath("old.json")
+    io_result(old.write_bytes(b'{"schema":"incan.search-index/1","search":["/old"]}'))?
+    # The current selection also refuses an older retained path: it cannot select a JSON index by accident.
+    selection = "search-index/2 " + registry.0
+    mut receipt = file_reading(description, selection, ReadingKind.SearchPath)?
+    receipt.before_read()
+    receipt.retain(JsonValue.string(old.0))
+    assert receipt.recalled() is not None, "the fixture did not retain the old path"
+    current = search_index(toolchain, Some(known))?
+    assert current.endswith(".crumb") and current != old.0
+    encoded = read_bytes(Path(current))?
+    assert decode_search_paths(encoded)? == ["/own", "/registry", "/same"]
+    assert Path(current).name() == hexlify(sha256.digest(encoded)) + ".crumb"
+    stamp = observe(Path(current))?.stamp
+    # The invalid registry bytes would refuse decoding if this read did not reuse the complete selected generation.
+    assert search_index(toolchain)? == current
+    assert observe(Path(current))?.stamp == stamp, "the unchanged generation wrote its index again"
+    mut changed = toolchain.clone()
+    changed.registry_units_identity = registry.0 + "-next"
+    other = RegistryUnits(units=[], search=["/new-registry"])
+    selected = search_index(changed, Some(other))?
+    assert selected != current
+    assert decode_search_paths(read_bytes(Path(selected))?)? == ["/new-registry", "/own", "/same"]
+    assert search_index(changed)? == selected
+    return Ok(None)
