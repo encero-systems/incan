@@ -22,6 +22,8 @@ concurrency:
   group: release-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Each host names its image, so an image change is a commit. The Linux bundle was built on ubuntu-24.04 and links against
+# its glibc; the release-script tests need its GNU coreutils, which Ubuntu 26.04 replaces with another implementation.
 jobs:
   qualification:
     name: Release (${{ matrix.target }})
@@ -29,9 +31,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          - runner: xcode-27
             target: aarch64-apple-darwin
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
@@ -57,6 +59,19 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Select the Xcode of the pinned bundle on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The seed's installer accepts only the macOS SDK the pinned bundle was built with, which this Xcode carries.
+          developer=/Applications/Xcode_27.2.app/Contents/Developer
+          DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-build-version
+          printf 'DEVELOPER_DIR=%s\n' "$developer" >> "$GITHUB_ENV"
+      - name: Install GNU timeout on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The release-script tests start GNU `timeout` by name; neither macOS nor the image's package list has one.
+          brew install coreutils
+          timeout --version
       - name: Free disk on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -310,9 +325,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-26
+          - runner: xcode-27
             target: aarch64-apple-darwin
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
@@ -338,6 +353,19 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Select the Xcode of the pinned bundle on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The seed's installer accepts only the macOS SDK the pinned bundle was built with, which this Xcode carries.
+          developer=/Applications/Xcode_27.2.app/Contents/Developer
+          DEVELOPER_DIR="$developer" xcrun --sdk macosx --show-sdk-build-version
+          printf 'DEVELOPER_DIR=%s\n' "$developer" >> "$GITHUB_ENV"
+      - name: Install GNU timeout on macOS
+        if: runner.os == 'macOS'
+        run: |
+          # The release-script tests start GNU `timeout` by name; neither macOS nor the image's package list has one.
+          brew install coreutils
+          timeout --version
       - name: Free disk on Linux
         if: runner.os == 'Linux'
         shell: bash
