@@ -1,0 +1,6 @@
+[project]
+name = 'early_rust'
+version = '0.1.0'
+[rust]
+name = 'early_rust'
+type = 'lib'

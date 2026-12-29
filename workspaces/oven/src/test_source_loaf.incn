@@ -104,6 +104,7 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
     )
     assert adopted.lock is None, "an adopted Loaf carried a lock"
     assert_escaping_source_is_not_packed(scratch.path())?
+    assert_directory_links_are_not_packed(scratch.path())?
     return Ok(None)
 
 
@@ -123,6 +124,70 @@ def assert_escaping_source_is_not_packed(scratch: Path) -> Result[None, str]:
     match loaf_entries(root):
         Ok(_) => return Err("copy admission selected an outside source directory")
         Err(reason) => assert "unread-outside" in reason and "lies outside the Loaf" in reason, reason
+    return Ok(None)
+
+
+def assert_directory_links_are_not_packed(scratch: Path) -> Result[None, str]:
+    """Both a walked ancestor and an explicit input's linked component fail before writing an archive."""
+    outside = scratch.joinpath("outside-link-inputs")
+    make_directory(outside)?
+    write(outside.joinpath("module.rs"), "pub const VALUE: u8 = 1;\n")?
+    write(outside.joinpath("message.txt"), "outside the selected Loaf\n")?
+    for kind in ["ancestor", "declared"]:
+        root = scratch.joinpath("link-" + kind)
+        write_project(root)?
+        link = match kind:
+            "declared" => root.joinpath("assets/linked")
+            _ => root.joinpath("src/linked")
+        mut manifest = "[rust]\n"
+        if kind == "declared":
+            make_directory(root.joinpath("assets"))?
+            manifest += "[rust.source]\ninputs = ['assets/linked/message.txt']\n"
+        else:
+            write(root.joinpath("src/lib.rs"), "pub const VALUE: u8 = 0;\n")?
+        write(root.joinpath("loaf.toml"), read(root.joinpath("loaf.toml"))? + manifest)?
+        io_result(link.symlink_to(outside))?
+        output = scratch.joinpath("link-" + kind + ".loaf")
+        match create_source_loaf(root, scratch.joinpath("absent.lock"), output, true):
+            Ok(_) => return Err("a directory link was followed while packing a source Loaf")
+            Err(reason) =>
+                assert link.0 in reason and root.0 in reason and "source link is refused" in reason, reason
+        assert not output.exists(), "a refused directory link produced an archive"
+        match loaf_entries(root):
+            Ok(_) => return Err("copy admission followed a source directory link")
+            Err(reason) => assert link.0 in reason and "source link is refused" in reason, reason
+        io_result(link.unlink())?
+        if kind == "ancestor":
+            io_result(link.symlink_to(outside.joinpath("absent-target")))?
+            match loaf_entries(root):
+                Ok(_) => return Err("a source link with no target kind was silently omitted")
+                Err(reason) => assert link.0 in reason and "source link is refused" in reason, reason
+            io_result(link.unlink())?
+        # A caller's chosen Loaf root itself can be an alias; only descendants are judged.
+        alias = scratch.joinpath("alias-" + kind)
+        io_result(alias.symlink_to(root))?
+        if kind == "ancestor":
+            _ = loaf_entries(alias)?
+    # Excluded directory names and nonrecursive neighbors cannot select anything behind their links.
+    ignored = scratch.joinpath("ignored-links")
+    write_project(ignored)?
+    write(ignored.joinpath("loaf.toml"), read(ignored.joinpath("loaf.toml"))? + (
+        "[project.scripts]\nmain = 'main.incn'\n"
+    ))?
+    write(ignored.joinpath("main.incn"), "def main() -> None:\n    println(0)\n")?
+    make_directory(ignored.joinpath("src/vendor"))?
+    write(ignored.joinpath("src/vendor/Cargo.toml"), "[package]\nname = 'vendor'\n")?
+    for name in ["src/.hidden", "src/node_modules", "src/vendor/target", "notes"]:
+        io_result(ignored.joinpath(name).symlink_to(outside))?
+    assert [entry.path for entry in loaf_entries(ignored)?] == ["loaf.toml", "main.incn", "src/lib.incn"]
+    root_output = scratch.joinpath("root-output-link")
+    make_directory(root_output)?
+    write(root_output.joinpath("loaf.toml"), (
+        "[project]\nname = 'root_output'\nversion = '0.1.0'\n[project.scripts]\nmain = 'main.incn'\n"
+    ))?
+    write(root_output.joinpath("main.incn"), "def main() -> None:\n    println(0)\n")?
+    io_result(root_output.joinpath("target").symlink_to(outside))?
+    assert [entry.path for entry in loaf_entries(root_output)?] == ["loaf.toml", "main.incn"]
     return Ok(None)
 
 
@@ -161,11 +226,13 @@ pub def test_a_member_archives_only_its_workspace_lock_closure(mut env: TestEnv)
     copy = match store.admitted(member.0, digest)?:
         Some(found) => found
         None => return Err("the member's archive was not admitted")
-    notes = unselected_reads(f"couldn't read `{copy.0}/src/../data/input.txt`")?
+    notes = unselected_reads(f"couldn't read `{copy.0}/src/../data/input.txt`: missing (os error 2)")?
     assert len(notes) == 1 and "data/input.txt" in notes[0] and member.0 in notes[0], f"{notes}"
     assert 'inputs = ["data/input.txt"] under [rust.source]' in notes[0], notes[0]
     assert "oven update NAME" in notes[0], notes[0]
-    escaped = unselected_reads(f"couldn't read `{copy.0}/../outside`")?
+    relative = "couldn't read `src/../data/input.txt`: missing (os error 2)"
+    assert unselected_reads(relative, copy.0)? == notes, "relative compiler paths lost the admitted Loaf"
+    escaped = unselected_reads(f"couldn't read `{copy.0}/../outside`: missing (os error 2)")?
     assert len(escaped) == 1 and "move this file inside" in escaped[0], f"{escaped}"
     assert 'inputs = ["../outside"]' not in escaped[0], escaped[0]
     archived = read_lock(lock_file(copy))?
@@ -496,6 +563,14 @@ def assert_git_member_archive(
     tree = store.tree(pin, clock)?
     assert io_result(tree.joinpath("member/oven.lock").read_bytes())? == archived_lock_bytes(expected)?
     assert not tree.joinpath("other").exists() and not tree.joinpath("dep").exists()
+    member_root = tree.joinpath("member")
+    missing = f"couldn't read `{member_root.0}/src/../data/message.txt`: missing (os error 2)"
+    notes = unselected_reads(missing + "\n" + missing, member_root.0)?
+    denied = f"couldn't read `{member_root.0}/src/lib.incn`: Permission denied (os error 13)"
+    assert len(unselected_reads(denied, member_root.0)?) == 0
+    assert len(notes) == 1 and "`data/message.txt` is not part of Loaf member" in notes[0], f"{notes}"
+    assert f'under [rust.source] in {member_root.0}/loaf.toml' in notes[0], notes[0]
+    assert len(unselected_reads(f"couldn't read `{tree.0}/outside.txt`: missing (os error 2)", member_root.0)?) == 0
     consumer = root.joinpath("git-member-consumer")
     make_directory(consumer.joinpath("src"))?
     write(consumer.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?

@@ -1,0 +1,14 @@
+# behavior: a never-built Rust source Loaf copy names an omitted compile-time input and its declaration (#3731)
+# cli-commands:
+#   oven build src/main.incn
+# expect-exit: 1
+# expect-stderr-contains:
+#   couldn't read
+#   Loaf early_rust
+#   inputs = ["data/message.txt"] under [rust.source]
+
+from rust::early import TEXT
+
+def main() -> None:
+    """Use the dependency whose source copy omits its compile-time text."""
+    println(TEXT)

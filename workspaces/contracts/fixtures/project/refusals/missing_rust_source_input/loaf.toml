@@ -1,0 +1,7 @@
+[project]
+name = 'missing_rust_source_input'
+version = '0.1.0'
+[project.scripts]
+main = 'src/main.incn'
+[dependencies]
+early = { loaf = 'early_rust', path = 'deps/early' }
