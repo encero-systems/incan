@@ -1095,13 +1095,21 @@ fn checked_graph_callable_outputs(
 
 impl crate::typechecker::TypeChecker {
     /// Attribute enumerations to the selected body view, after speculative method choices have been discarded.
+    /// A source receiver keeps its checked module or owning package origin; a frozen dependency cannot supply source
+    /// membership.
     fn checked_method_lookups(&self, owner: crate::ast::Span) -> Option<Vec<CheckedMethodLookup>> {
         let body = self.checked_body(owner)?;
         let mut result = BTreeSet::new();
         for (span, call) in &body.calls().resolved_method_calls {
             let lookup = call.lookup.as_ref()?;
-            let incan_semantics_core::SymbolOrigin::Module(module) = &lookup.receiver.origin else {
-                return None;
+            let module = match &lookup.receiver.origin {
+                incan_semantics_core::SymbolOrigin::Module(module) => module,
+                incan_semantics_core::SymbolOrigin::Package { library, module_path }
+                    if self.symbols.package_identity() == Some(library.as_str()) =>
+                {
+                    module_path
+                }
+                _ => return None,
             };
             let mut members = Vec::with_capacity(lookup.candidates.len());
             for candidate in &lookup.candidates {

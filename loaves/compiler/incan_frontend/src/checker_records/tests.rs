@@ -739,41 +739,45 @@ fn checked_owner_records_publish_only_direct_dependencies() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Adding a third specialization changes the exact receiver membership while preserving the two prior members.
+/// Adding a specialization changes exact receiver membership for scripts and package-owned callers, preserving prior
+/// members.
 #[test]
 fn checked_overload_reader_names_the_candidates_it_consulted() -> Result<(), Box<dyn std::error::Error>> {
     let first = "trait Describe[T]:\n    def describe(self, value: T) -> str\n\nmodel Describable with Describe[str], Describe[int]:\n    def describe(self, value: str) -> str:\n        return \"item\"\n    def describe(self, value: int) -> str:\n        return \"integer\"\n";
     let third = "    def describe(self, value: FrozenStr) -> str:\n        return \"frozen\"\n";
     let reader = "\ndef read_description(item: Describable, message: str) -> str:\n    return item.describe(message)\n";
-    let mut prior = Vec::new();
-    for (source, count) in [
-        (format!("{first}{reader}"), 2),
-        (
-            format!(
-                "{}{third}{reader}",
-                first.replace("Describe[int]:", "Describe[int], Describe[FrozenStr]:")
+    for package in [None, Some("method_consumer")] {
+        let mut prior = Vec::new();
+        for (source, count) in [
+            (format!("{first}{reader}"), 2),
+            (
+                format!(
+                    "{}{third}{reader}",
+                    first.replace("Describe[int]:", "Describe[int], Describe[FrozenStr]:")
+                ),
+                3,
             ),
-            3,
-        ),
-    ] {
-        let parsed = program(&source)?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_module_path(Some(vec!["main".to_owned()]));
-        checker
-            .check_test_program(&parsed)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let span = parsed.declarations.last().ok_or("missing reader")?.span;
-        let reads = checker
-            .checked_method_lookups(span)
-            .ok_or("incomplete method-membership evidence")?;
-        assert_eq!(reads.len(), 1, "missing read for {count} declarations");
-        let read = reads.first().ok_or("missing overload set")?;
-        assert_eq!(read.receiver, "Describable");
-        assert_eq!(read.method, "describe");
-        assert_eq!(read.module, ["main"]);
-        assert_eq!(read.candidates.len(), count);
-        assert!(prior.iter().all(|member| read.candidates.contains(member)));
-        prior = read.candidates.clone();
+        ] {
+            let parsed = program(&source)?;
+            let mut checker = TypeChecker::new();
+            checker.set_current_module_path(Some(vec!["main".to_owned()]));
+            checker.set_current_package_identity(package.map(str::to_owned));
+            checker
+                .check_test_program(&parsed)
+                .map_err(|errors| format!("{errors:?}"))?;
+            let span = parsed.declarations.last().ok_or("missing reader")?.span;
+            let reads = checker
+                .checked_method_lookups(span)
+                .ok_or("incomplete method-membership evidence")?;
+            assert_eq!(reads.len(), 1, "missing read for {count} declarations");
+            let read = reads.first().ok_or("missing overload set")?;
+            assert_eq!(read.receiver, "Describable");
+            assert_eq!(read.method, "describe");
+            assert_eq!(read.module, ["main"]);
+            assert_eq!(read.candidates.len(), count);
+            assert!(prior.iter().all(|member| read.candidates.contains(member)));
+            prior = read.candidates.clone();
+        }
     }
     Ok(())
 }
