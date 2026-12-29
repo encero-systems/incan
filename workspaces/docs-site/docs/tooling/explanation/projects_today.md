@@ -16,7 +16,7 @@ Oven prepares path libraries before their consumers. Unchanged executables can b
 
 ## Project-owned and installed artifacts
 
-Executables belong under the project's `target/incan/<profile>/bin/`. Active path dependency artifacts belong under the root consumer's `target/incan/loaves/<package>/<profile>/`. Standard-package artifacts belong in the selected toolchain home.
+Executables belong under the project's `target/incan/<profile>/bin/`. Active path dependency artifacts belong under the root consumer's `target/incan/loaves/<generated-package>/<profile>/`. Standard-package artifacts belong in the selected toolchain home. [Build artifact storage](generated_build_storage.md) explains generated names; `oven describe-unit PATH` reports the selected Loaf directories.
 
 This separates source ownership from reusable native outputs. Editing an artifact is not an edit to its source. Source and manifests remain the inputs to subsequent compilation.
 

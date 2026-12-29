@@ -63,7 +63,8 @@ Everything is written below the output directory:
 | --- | --- |
 | `bundle/incan`, `bundle/incan-lsp`, `bundle/toolchain.tar.zst` | The release for your host |
 | `receipt.comic` | The typed receipt: outcome, phase, counts, Oven test totals, digests, installed identity, and the step and gate records a continued run reused; it says `running` while a phase works, and a failed phase leaves a refused receipt |
-| `timings.tsv`, `memory.tsv` | Time and memory per phase |
+| `timings.tsv` | Elapsed time per release phase |
+| `ci/run.*/memory.tsv` | Installed-verification memory observations |
 | `steps/*.comic` | The record of each completed step |
 | Per-phase logs | The complete output of each phase |
 | `ci/run.*/` | Evidence from verifying the installed archive |
