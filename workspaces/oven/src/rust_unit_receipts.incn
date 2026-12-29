@@ -160,3 +160,15 @@ pub def read_receipt_bindings(path: Path) -> Result[Option[list[NativeBinding]],
 def current_receipt(path: Path) -> Result[Option[NativeUnitReceipt], str]:
     """Look up current facts for inspection or worker inputs; earlier forms are absent, as missing files are."""
     return read_build_state(path, (data) => NativeUnitReceipt.decode(data))
+
+
+pub def ordered_search_before(facets: list[LocalFacet], selected: str, built: Dict[str, BuiltUnit]) -> list[str]:
+    """Recreate the serial search order before one selected facet from completed keyed receipts."""
+    mut search: list[str] = []
+    for facet in facets:
+        if facet.key() == selected:
+            break
+        if facet.key() in built:
+            unit = built[facet.key()]
+            search = search + [unit.directory] + unit.search
+    return search

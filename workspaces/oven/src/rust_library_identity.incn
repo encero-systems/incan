@@ -3,6 +3,7 @@
 from std.fs import Path
 from pub::internal_models.library_fact_archive import ARCHIVE_RECEIPT_MODEL
 from pub::internal_models.rust_fact_sets import RUST_FACT_SET_LAYOUT
+from observation import trace
 from files import read
 from loaf_local_graph import LocalFacet
 from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint, native_library_compiler_fingerprint
@@ -116,3 +117,27 @@ def library_kind(arguments: list[str]) -> Result[str, str]:
         if arguments[index] == "--crate-type":
             return Ok(arguments[index + 1])
     return Err("Rust library compiler arguments have no crate type")
+
+
+pub def baked_key(
+    facet: LocalFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    source_root: str,
+) -> Result[Option[Key], str]:
+    """The native key and observations, when the dependency evidence admits reusable publication."""
+    match rust_library_producer_key(
+        facet, directory, arguments, environment, request, toolchain, source_root=source_root,
+    ):
+        Err(reason) =>
+            if directory.joinpath("library.d").is_file():
+                trace(f"unit {facet.project}: dependency evidence names no baked identity: {reason}")
+            return Ok(None)
+        Ok(key) =>
+            if key.refusal != "":
+                trace(f"unit {facet.project}: dependency evidence names no baked identity: {key.refusal}")
+                return Ok(None)
+            return Ok(Some(key))

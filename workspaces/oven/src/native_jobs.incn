@@ -29,10 +29,10 @@ from decimal_text import digits_only
 from observation import trace
 
 const GIB: int = 1073741824
-# What one rustc holds before its LLVM jobs start: the frontend's release test harness, the largest crate on the
-# hand-written route, holds 4.68 GB with one job running after its single-threaded analysis.
+# What one rustc holds before its LLVM jobs start: the largest measured release test harness on the
+# hand-written route holds 4.68 GB with one job running after its single-threaded analysis.
 pub const RUSTC_ANALYSIS_BYTES: int = 5 * GIB
-# What each further LLVM job adds to that process with 256 codegen units (80 MB a job on the frontend's harness),
+# What each further LLVM job adds to that process with 256 codegen units (80 MB a job on the measured harness),
 # rounded up to cover the larger units of a smaller crate.
 pub const RUSTC_JOB_BYTES: int = 268435456
 # Memory mappings per GiB that a rustc holds on Linux.
@@ -109,7 +109,7 @@ def request_limits() -> Result[ResourceLimits, str]:
     return ResourceLimits.select(HostReading.observe(), BudgetSettings.from_environment()?)
 
 
-class JobPool:
+pub class JobPool:
     """One named pipe that holds the request's spare LLVM job tokens; each rustc also runs one job of its own."""
 
     tokens: int = 0
@@ -124,6 +124,8 @@ class JobPool:
     given_share: int = -1
     # Contained compiles of this process running now.
     running: int = 0
+    # A retained unit memory cap, distinct from the round's temporary fair share; zero keeps the default.
+    unit_limit: int = 0
     # Why the request's pool could not be opened; its rustc processes then run without one.
     unavailable: str = ""
 
@@ -140,7 +142,7 @@ class JobPool:
         tokens = job_tokens(limits.cpu_tokens, limits.memory_bytes, mapping_limit())
         return self.create(tokens, limits.describe())
 
-    def create(mut self, tokens: int, why: str) -> Result[None, str]:
+    def create(mut self, tokens: int, why: str, shares: bool = true) -> Result[None, str]:
         """Make a fresh pipe in a private folder and fill it with the spare of `tokens`."""
         scratch = TemporaryDirectory.try_new().map_err((error) => f"cannot create the job pool: {error.message()}")?
         directory = scratch.persist().map_err((error) => f"cannot keep the job pool: {error.message()}")?
@@ -160,12 +162,22 @@ class JobPool:
             pipe.write_all(RustString.from(spare).into_bytes()).map_err((error) => f"cannot fill the job pool: {error}")?
         trace(f"native job pool opened: tokens={tokens} {why}")
         self.hold(pipe)?
-        match open_job_pool_handle(fifo):
-            Ok(taker) => self.share_through(taker)?
-            Err(error) => trace(f"native job shares off: cannot open the job pool without blocking: {error}")
+        if shares:
+            match open_job_pool_handle(fifo):
+                Ok(taker) => self.share_through(taker)?
+                Err(error) => trace(f"native job shares off: cannot open the job pool without blocking: {error}")
         self.tokens = tokens
         self.fifo = fifo
         return Ok(None)
+
+    @staticmethod
+    pub def limited(tokens: int) -> Result[JobPool, str]:
+        """Own a private compiler pipe until its lease closes it; a partial failed creation leaves no directory."""
+        mut pool = JobPool()
+        if let Err(reason) = pool.create(tokens, "unit compile memory cap", shares=false):
+            pool.close()
+            return Err(reason)
+        return Ok(pool)
 
     def give_up(mut self, reason: str) -> None:
         """Run the request's rustc processes without a pool, tracing why once."""
@@ -173,13 +185,13 @@ class JobPool:
         self.unavailable = reason
         trace(f"native job pool unavailable: {reason}")
 
-    pub def join(mut self, tokens: int, fifo: str, share: int) -> Result[None, str]:
+    pub def join(mut self, tokens: int, fifo: str, share: int, limit: int) -> Result[None, str]:
         """
         Use the pool a parent scheduler opened, without filling or removing it. A pool that cannot be joined is
         replaced by a private one of the worker's share, its own job included, so its rustc processes never run wider
         than its scheduler allowed; only when that cannot be made either is the pool given up.
         """
-        if let Err(reason) = self.joined_pool(tokens, fifo, share):
+        if let Err(reason) = self.joined_pool(tokens, fifo, share, limit):
             self.close()
             private = min([share + 1, tokens])
             trace(f"native job pool private: tokens={private}, since the parent's could not be joined: {reason}")
@@ -188,7 +200,7 @@ class JobPool:
             return Err(reason)
         return Ok(None)
 
-    def joined_pool(mut self, tokens: int, fifo: str, share: int) -> Result[None, str]:
+    def joined_pool(mut self, tokens: int, fifo: str, share: int, limit: int) -> Result[None, str]:
         """
         Open and hold a parent's pool through one checked open: the platform refuses anything but a named pipe before
         this process or any rustc reads or writes it, and the held handle is a copy of that same checked handle.
@@ -200,6 +212,7 @@ class JobPool:
         trace(f"native job pool joined: tokens={tokens} share={share} fifo={fifo}")
         self.joined = true
         self.given_share = share
+        self.unit_limit = limit
         self.tokens = tokens
         self.fifo = fifo
         return Ok(None)
@@ -216,15 +229,42 @@ class JobPool:
         taking.replace(taker)
         return Ok(None)
 
+    pub def select_limit(mut self, limit: int) -> Result[int, str]:
+        """Set one unit scope, preserving an independent scalar snapshot for the caller to restore."""
+        if limit < 0:
+            return Err("a unit compile memory cap must be nonnegative")
+        # Copy one integer, rather than retaining a read-only alias of the field this scope updates.
+        previous = self.unit_limit.clone()
+        self.unit_limit = limit
+        return Ok(previous)
+
+    pub def require_share(self, available: bool) -> Result[None, str]:
+        """A selected memory cap must refuse a contained launch whose checked job share is unavailable."""
+        if self.unit_limit > 0 and not available:
+            return Err("cannot enforce the unit compile memory cap without a checked job share")
+        return Ok(None)
+
+    pub def limited_jobs(mut self) -> Result[Option[tuple[Arc[Mutex[Option[File]]], int]], str]:
+        """Share the existing checked pool owner with a capped launch; no descriptor is copied or transferred."""
+        if self.unit_limit <= 0:
+            return Ok(None)
+        share = match governed_share(self.flags() != "", self.tokens, self.running, 1, self.given_share):
+            Some(given) => bounded_share(given, self.unit_limit)
+            None => return Err("cannot enforce the unit compile memory cap without its job pool")
+        self.running += 1
+        return Ok(Some((self.taker.clone(), share)))
+
     pub def contained(mut self, ready: int) -> Option[tuple[File, int]]:
         """
         A handle that never blocks and the share for a contained compile starting now, beside `ready` units starting in
         the same round (itself included); None without a pool or without that handle. A worker takes the share its
         scheduler gave it.
         """
-        share = match governed_share(self.flags() != "", self.tokens, self.running, ready, self.given_share):
+        mut share = match governed_share(self.flags() != "", self.tokens, self.running, ready, self.given_share):
             Some(share) => share
             None => return None
+        if self.unit_limit > 0:
+            share = min([share, self.unit_limit - 1])
         mut handle: Option[File] = None
         match self.taker.lock():
             Ok(taking) =>
@@ -244,7 +284,7 @@ class JobPool:
         """The pool as a scheduler hands it to the workers it starts, opened first; empty without one."""
         if self.flags() == "":
             return WorkerJobs()
-        return WorkerJobs.pooled(self.tokens, self.fifo)
+        return WorkerJobs.pooled(self.tokens, self.fifo, limit=self.unit_limit)
 
     pub def contained_ended(mut self) -> None:
         """One contained compile that took a share has ended."""
@@ -270,6 +310,7 @@ class JobPool:
         self.joined = false
         self.given_share = -1
         self.running = 0
+        self.unit_limit = 0
 
 
 static POOL: JobPool = JobPool()
@@ -278,6 +319,21 @@ static POOL: JobPool = JobPool()
 pub def request_job_flags() -> str:
     """The make flags of the request's job pool; empty when it has none."""
     return POOL.flags()
+
+
+pub def set_unit_job_limit(limit: int) -> Result[int, str]:
+    """Select a unit's memory cap and return its previous scope; enforcing it belongs to the compiler start."""
+    return POOL.select_limit(limit)
+
+
+pub def require_unit_job_share(available: bool) -> Result[None, str]:
+    """Validate the contained compiler's supplied share before starting work under a retained memory cap."""
+    return POOL.require_share(available)
+
+
+pub def limited_request_jobs() -> Result[Option[tuple[Arc[Mutex[Option[File]]], int]], str]:
+    """A capped uncontained launch borrows the same pool as a governed launch; uncapped launches stay unchanged."""
+    return POOL.limited_jobs()
 
 
 pub def governed_jobs(ready: int = 1) -> Option[tuple[File, int]]:
@@ -335,11 +391,12 @@ pub class WorkerJobs:
     tokens: int = 0
     fifo: str = ""
     share: int = 0
+    limit: int = 0
 
     @staticmethod
-    pub def pooled(tokens: int, fifo: str, share: int = 0) -> WorkerJobs:
+    pub def pooled(tokens: int, fifo: str, share: int = 0, limit: int = 0) -> WorkerJobs:
         """A hand-over of the pool of `tokens` at `fifo`, with `share` extra jobs for each contained compile."""
-        return WorkerJobs(tokens=tokens, fifo=fifo, share=share)
+        return WorkerJobs(tokens=tokens, fifo=fifo, share=share, limit=limit)
 
     @staticmethod
     pub def for_request() -> WorkerJobs:
@@ -351,7 +408,15 @@ pub class WorkerJobs:
         What each of the `ready` workers starting in one round takes beside the `running` ones still running at the poll
         before it (`job_share`). A unit blocked by a failed dependency starts no worker and is not counted.
         """
-        return WorkerJobs(tokens=self.tokens, fifo=self.fifo, share=job_share(self.tokens - 1, running, ready))
+        return WorkerJobs(
+            tokens=self.tokens, fifo=self.fifo, share=job_share(self.tokens - 1, running, ready), limit=self.limit,
+        )
+
+    pub def limited(self, limit: int) -> WorkerJobs:
+        """Apply a unit's retained memory cap after its round's fair share, without altering unknown units."""
+        selected = combined_limit(self.limit, limit)
+        share = bounded_share(self.share, selected)
+        return WorkerJobs(tokens=self.tokens, fifo=self.fifo, share=share, limit=selected)
 
     pub def held_tokens(self) -> int:
         """The pool's tokens; zero without a pool."""
@@ -367,13 +432,13 @@ pub class WorkerJobs:
         by a private one of the worker's share, and traced.
         """
         if self.fifo != "":
-            _ = POOL.join(self.tokens, self.fifo, self.share)
+            _ = POOL.join(self.tokens, self.fifo, self.share, self.limit)
 
     pub def operand(self) -> str:
-        """The hand-over as one start argument, `SHARE:TOKENS:FIFO`, or `-` without a pool."""
+        """The hand-over as one start argument, `SHARE:TOKENS:LIMIT:FIFO`, or `-` without a pool."""
         if self.fifo == "":
             return NO_POOL
-        return f"{self.share}:{self.tokens}:{self.fifo}"
+        return f"{self.share}:{self.tokens}:{self.limit}:{self.fifo}"
 
     @staticmethod
     pub def from_operand(value: str) -> Result[WorkerJobs, str]:
@@ -381,13 +446,29 @@ pub class WorkerJobs:
         if value == NO_POOL:
             return Ok(WorkerJobs())
         parts = value.split(":")
-        refused = f"a worker's job pool must be SHARE:TOKENS:FIFO or {NO_POOL}, not `{value}`"
-        if len(parts) < 3:
+        refused = f"a worker's job pool must be SHARE:TOKENS:LIMIT:FIFO or {NO_POOL}, not `{value}`"
+        if len(parts) < 4:
             return Err(refused)
-        fifo = ":".join(parts[2:])
-        for number in [parts[0], parts[1]]:
+        fifo = ":".join(parts[3:])
+        for number in [parts[0], parts[1], parts[2]]:
             if number == "" or not digits_only(number) or len(number) > 9:
                 return Err(refused)
         if fifo == "" or int(parts[1]) == 0:
             return Err(refused)
-        return Ok(WorkerJobs(tokens=int(parts[1]), fifo=fifo, share=int(parts[0])))
+        return Ok(WorkerJobs(tokens=int(parts[1]), fifo=fifo, share=int(parts[0]), limit=int(parts[2])))
+
+
+def combined_limit(previous: int, selected: int) -> int:
+    """Combine nested memory scopes, where zero contributes no cap."""
+    if previous == 0:
+        return selected
+    if selected == 0:
+        return previous
+    return min([previous, selected])
+
+
+def bounded_share(share: int, limit: int) -> int:
+    """Keep a fair share unless a memory cap leaves fewer spare jobs beside the compiler's own job."""
+    if limit == 0:
+        return share
+    return min([share, limit - 1])
