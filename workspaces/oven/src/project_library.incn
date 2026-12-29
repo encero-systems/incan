@@ -5,6 +5,7 @@ links it, and the compiler reads the unit's project-local imports of those modul
 unit compiles only its own modules.
 """
 
+from rust::incan_loaf_names import native_crate_name
 from rust::incan_semantics_core::source_modules import is_incan_source_name, source_module_candidate_names
 from std.fs import Path
 from pub::incan_platform.path_components import place_below
@@ -14,6 +15,7 @@ from intake import read_project
 from observation import entered, skipped_directory
 from publication import publish
 from rust_activation import ActivationPurpose
+from rust_manifest import rust_facet
 from unit import UnitDescription, UnitLoaf, project_root_of
 from error_text import intake_result
 from pub::incan_platform.error_text import io_result
@@ -45,7 +47,8 @@ pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] 
     Both leave out the same test modules, so the programs and tests of one project and profile link one library unit.
     A test unit whose entry batches further modules keeps compiling its whole source graph, as does a program with
     further program entries, each of which must stay a module of the program, a unit that registers a vocabulary, one
-    of a standard package, and one whose source root holds no module beside its tests and its own entry.
+    of a standard package, one whose source root holds no module beside its tests and its own entry, and one whose
+    project's own Rust crate has the package's native crate name, which the shared library would also take.
     """
     if unit.vocab_entry != None:
         return Ok(unit)
@@ -62,6 +65,10 @@ pub def with_project_library(unit: UnitDescription, captured: Option[list[str]] 
             return Ok(unit)
     tests, provided = source_modules(Path(unit.source_root), captured)?
     if len([path for path in provided if path != unit.source]) == 0:
+        return Ok(unit)
+    # The unit binds its project's own Rust crate under that crate's name, and one unit cannot link two crates by it.
+    own = rust_facet(unit.project_root, false, unit.manifests)?
+    if own.kind != "" and own.crate_name == native_crate_name(unit.package):
         return Ok(unit)
     mut linked = unit.clone()
     linked.project_library = Some(library_key(unit.package))

@@ -1,0 +1,8 @@
+"""A test module that reads the Loaf's `main` module and its own Rust crate."""
+
+from main import doubled
+from rust::test_runs_a_loaf_with_its_own_rust_crate import seven
+
+
+def test_both() -> None:
+    assert doubled() == seven() * 2
