@@ -16,6 +16,9 @@ const PROVIDER: &str = concat!(
     "pub class Outer:\n    inner: Inner\n\n    pub def count(self) -> int:\n        return self.inner.size()\n\n",
     "pub def total(values: Borrowed[list[int]], proof: Owned[int] = 0) -> int:\n    mut sum = 0\n",
     "    for value in values:\n        sum = sum + value\n    return sum + proof\n",
+    "\npub const ANSWER: int = 6 * 7\n",
+    "pub const SUMMARY: str = \"stable\"\n",
+    "pub const FORMS: FrozenList[str] = [\"a\", \"b\"]\n",
 );
 
 /// The parsed program of `source`.

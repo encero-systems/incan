@@ -331,12 +331,12 @@ impl TypeCheckInfo {
     /// Borrow an already evaluated scalar for executable or API publication. Attribute metadata still sees its
     /// original limited scalar projection through `const_value`.
     pub(crate) fn evaluated_const_scalar(&self, name: &str) -> Option<&ConstValue> {
-        self.const_value(name)
-            .or_else(|| match self.consts.baked_values.get(name)?.as_ref() {
-                crate::typechecker::BakedConst::Scalar(ConstValue::Float(value)) if !value.is_finite() => None,
-                crate::typechecker::BakedConst::Scalar(value) => Some(value),
-                _ => None,
-            })
+        self.const_value(name).or_else(|| {
+            crate::typechecker::const_eval::published_const_scalar(
+                None,
+                self.consts.baked_values.get(name).map(AsRef::as_ref),
+            )
+        })
     }
 
     /// Return the recorded Rust-boundary argument coercion for the expression at `span`, if any.

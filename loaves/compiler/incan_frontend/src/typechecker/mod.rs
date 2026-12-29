@@ -97,6 +97,7 @@ mod native_storage;
 mod native_thread_safety;
 mod native_trait_evidence;
 mod native_trait_regions;
+mod structural_consts;
 pub(crate) use native_storage::native_frozen_constructor;
 mod namespace_resolution;
 pub(crate) use namespace_resolution::ResolvedNamespaceMemberKind;
@@ -918,8 +919,7 @@ pub struct TypeChecker {
     /// Registry structural values of dependency source modules' `pub const` declarations, keyed by canonical identity
     /// and computed in the declaring module's scope. A descriptor naming an imported const records this value, as one
     /// naming a local const records its own; a const that is not structural keeps its refusal.
-    pub dependency_registry_consts:
-        HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>,
+    pub dependency_registry_consts: HashMap<CanonicalSymbolId, structural_consts::StructuralConstValue>,
     /// The digest of each dependency source module's const declarations, keyed by each `pub const` it declares. A
     /// program checked with its dependency semantics publishes it in its const facts (#3617).
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,

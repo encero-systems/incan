@@ -239,7 +239,7 @@ pub struct ModuleDependencyInterface {
     /// Checked registry definition owned by this provider, when present.
     registry_definitions: Option<DependencyRegistryDefinitions>,
     /// Provider-owned structural registry constants.
-    registry_consts: Arc<HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>>,
+    registry_consts: Arc<HashMap<CanonicalSymbolId, crate::typechecker::structural_consts::StructuralConstValue>>,
     /// The digest of the provider's const declarations, keyed by each of its public consts.
     const_witnesses: Arc<HashMap<CanonicalSymbolId, [u8; 32]>>,
     /// The key the provider's own check gave each of its methods, signature included.
@@ -406,7 +406,7 @@ impl TypeChecker {
             nested_table("member_symbols", &self.dependency_member_symbols),
             nested_table("member_type_aliases", &self.dependency_member_type_aliases),
             map_table("registry_definitions", &self.dependency_registry_definitions),
-            map_table("registry_consts", &self.dependency_registry_consts),
+            checked_namespace::structural_const_table(&self.dependency_registry_consts, |_| true),
             nested_table(
                 "member_partial_projections",
                 &self.dependency_member_partial_projections,
@@ -700,15 +700,6 @@ impl TypeChecker {
         Some(interface)
     }
 
-    /// Use the registered dependency path when present and otherwise the current module's path or name.
-    fn provider_seal_path(&self, module_name: &str) -> Vec<String> {
-        self.dependency_module_path_segments
-            .get(module_name)
-            .cloned()
-            .or_else(|| self.current_module_path.clone())
-            .unwrap_or_else(|| vec![module_name.to_string()])
-    }
-
     /// Build the current checked module's dependency tables and publish its own checked input contracts before
     /// selecting that provider's partition.
     fn prepare_current_provider_seal(
@@ -975,7 +966,7 @@ impl TypeChecker {
                 module_name,
                 &self.dependency_registry_definitions,
             ),
-            filtered_map_table("registry_consts", &self.dependency_registry_consts, |identity| {
+            checked_namespace::structural_const_table(&self.dependency_registry_consts, |identity| {
                 identity_owned_by(identity, &module_path)
             }),
             nested_module_table(

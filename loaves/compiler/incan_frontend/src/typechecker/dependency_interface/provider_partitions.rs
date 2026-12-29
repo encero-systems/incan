@@ -12,7 +12,7 @@ use super::{
 /// interface while the checker keeps the live inventories.
 #[derive(Default)]
 pub(super) struct ProviderFacts {
-    pub(super) registry_consts: HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>,
+    pub(super) registry_consts: HashMap<CanonicalSymbolId, crate::typechecker::structural_consts::StructuralConstValue>,
     pub(super) const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
     pub(super) member_keys: BTreeMap<CanonicalSymbolId, String>,
     pub(super) declaration_nominal_scopes: HashMap<CanonicalSymbolId, Arc<DeclarationScope>>,

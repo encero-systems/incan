@@ -238,9 +238,8 @@ impl TypeChecker {
             .or_else(|| self.dependency_member_identity(&ImportPath::simple(module.to_vec()), name))
     }
 
-    /// Retain the declaration selected by a visible trait binding before a lexical facade spelling is recorded in a
-    /// bound.
-    pub(super) fn checked_trait_source_target(&self, name: &str) -> Option<(Vec<String>, String)> {
+    /// Project the checked declaration selected by a trait binding for bound collection and implication.
+    pub(in crate::typechecker) fn checked_trait_source_target(&self, name: &str) -> Option<(Vec<String>, String)> {
         let symbol = self.symbols.lookup(name)?;
         let identity = self.symbols.identity_of(symbol)?;
         self.canonical_trait_source_target(identity)

@@ -15,6 +15,8 @@ use crate::numeric_conversions::table_position;
 use crate::typechecker::nominal_names::DeclarationScope;
 use incan_semantics_core::{SemanticRegistrySubjectKind, SemanticRegistryValue};
 
+mod constants;
+pub(super) use constants::snapshot as structural_const_table;
 mod declarations;
 mod member_identities;
 mod publication;
@@ -23,7 +25,7 @@ mod row_facts;
 mod wire;
 use declarations::{
     OVERLOAD_KEY_SEPARATOR, declaration_identity_keys, declared_identity, namespace_declaration_name,
-    namespace_declaration_span, namespace_declaration_symbol, namespace_exports, namespace_numeric_const,
+    namespace_declaration_span, namespace_exports,
 };
 pub(crate) use member_identities::NamespaceMemberIdentities;
 use publication::NamespacePublicationSource;
@@ -45,7 +47,7 @@ pub(crate) use wire::{
 struct RestoredDeclarations {
     symbols: HashMap<String, SymbolKind>,
     reexports: HashMap<String, DependencyMemberReexport>,
-    registry_consts: HashMap<CanonicalSymbolId, Result<SemanticRegistryValue, String>>,
+    registry_consts: HashMap<CanonicalSymbolId, crate::typechecker::structural_consts::StructuralConstValue>,
     symbol_rows: Vec<(Symbol, Option<CanonicalSymbolId>)>,
 }
 
@@ -86,6 +88,12 @@ pub struct CheckedNamespaceInterface {
     compiled_types: BTreeMap<String, NamespaceCompiledType>,
     /// Allowed subject kinds of checked public registry statics, in binding order. The API owns their static types.
     registry_subjects: Vec<(String, Vec<SemanticRegistrySubjectKind>)>,
+    /// Immutable structural payloads produced by this module's own checker, shared with its live interface.
+    structural_consts: BTreeMap<String, Arc<SemanticRegistryValue>>,
+    /// The original constant and module are retained in each nonstructural refusal, independently of its type.
+    const_refusals: BTreeMap<String, String>,
+    /// The producer's existing const-declaration witness; consumers never reconstruct it from source.
+    const_witness: Vec<u8>,
 }
 
 /// A typed publication frame travels inside the namespace's exact source and dependency identity.
@@ -109,7 +117,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 27;
+    pub const SCHEMA: u32 = 28;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -204,6 +212,7 @@ impl CheckedNamespaceInterface {
             .map(|(name, definition)| (name.clone(), definition.subjects.clone()))
             .collect();
         registry_subjects.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        let (structural_consts, const_refusals, const_witness) = constants::capture(program, checker, &api);
         let mut retained = Self {
             schema: Self::SCHEMA,
             publication_inputs: None,
@@ -224,6 +233,9 @@ impl CheckedNamespaceInterface {
             compiled_providers,
             compiled_types,
             registry_subjects,
+            structural_consts,
+            const_refusals,
+            const_witness,
         };
         // A partial ownership projection cannot replace the ordinary provider. Compare the projected contracts
         // with the completed source check before this namespace is made available for future builds.
@@ -469,7 +481,7 @@ impl CheckedNamespaceInterface {
             member_type_aliases: Arc::clone(&type_aliases),
             registry_definitions,
             registry_consts: Arc::new(registry_consts),
-            const_witnesses: Arc::default(),
+            const_witnesses: Arc::new(self.restore_const_witnesses()?),
             member_keys: Arc::new(
                 self.members
                     .values()
@@ -505,104 +517,6 @@ impl CheckedNamespaceInterface {
             state: Default::default(),
         };
         Ok(interface)
-    }
-
-    /// Restore checked declaration rows in source order. Unmaterialized aliases retain their exact facade links.
-    /// A reexport span belongs to this declaring namespace, while its target retains its canonical owner.
-    fn restore_declared_symbols(
-        &self,
-        converter: &mut TypeChecker,
-        foreign_aliases: &HashMap<String, String>,
-        keys: &[String],
-    ) -> Result<RestoredDeclarations, String> {
-        let mut symbols = HashMap::new();
-        let mut reexports = HashMap::new();
-        let mut registry_consts = HashMap::new();
-        let mut symbol_rows = Vec::new();
-        let mut overload_sets = self.overload_sets(converter, foreign_aliases, keys)?;
-        let mut local_aliases = Vec::new();
-        for (declaration, key) in self.api.declarations.iter().zip(keys) {
-            let name = namespace_declaration_name(declaration)
-                .ok_or("checked namespace interface contains an unsupported declaration")?;
-            // An overload set is installed once, where its first member is declared, as the checker declared it.
-            if key != name {
-                if let Some(overloads) = overload_sets.remove(name) {
-                    let span = overloads.first().map(|overload| overload.span).unwrap_or_default();
-                    let kind = SymbolKind::FunctionOverloads(overloads);
-                    symbols.insert(name.to_owned(), kind.clone());
-                    symbol_rows.push((
-                        Symbol {
-                            name: name.to_owned(),
-                            kind,
-                            span,
-                            scope: 0,
-                        },
-                        None,
-                    ));
-                }
-                continue;
-            }
-            let identity = self
-                .identities
-                .get(key)
-                .ok_or_else(|| format!("checked namespace declaration `{name}` has no identity"))?
-                .clone();
-            let kind = namespace_declaration_symbol(converter, declaration, &identity);
-            let Some(mut kind) = kind else {
-                let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
-                    return Err(format!("checked namespace declaration `{name}` has no semantic symbol"));
-                };
-                let Some((target_name, target_module)) = alias.target_path.split_last() else {
-                    return Err(format!("checked namespace alias `{name}` has no target"));
-                };
-                if target_module.is_empty() {
-                    local_aliases.push(row_facts::LocalAlias {
-                        name: name.to_owned(),
-                        target: target_name.clone(),
-                        identity,
-                        span: namespace_declaration_span(declaration),
-                    });
-                    continue;
-                }
-                reexports.insert(
-                    name.to_owned(),
-                    DependencyMemberReexport {
-                        target_module: alias_target_module(target_module),
-                        target_name: target_name.clone(),
-                        declaration_origin: self.reexport_origin(),
-                        declaration_span: namespace_declaration_span(declaration),
-                    },
-                );
-                continue;
-            };
-            converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, foreign_aliases);
-            if let Some(members) = self.members.get(name) {
-                members.restore(&mut kind, declaration);
-            }
-            converter.record_api_nominal_type_param_bounds(declaration, &identity);
-            if let Some(value) = namespace_numeric_const(declaration) {
-                registry_consts.insert(identity.clone(), Ok(value));
-            }
-            symbols.insert(name.to_owned(), kind.clone());
-            symbol_rows.push((
-                Symbol {
-                    name: name.to_owned(),
-                    kind,
-                    span: namespace_declaration_span(declaration),
-                    scope: 0,
-                },
-                Some(identity),
-            ));
-        }
-        self.restore_library_capabilities(&mut symbols, &mut symbol_rows)?;
-        let mut restored = RestoredDeclarations {
-            symbols,
-            reexports,
-            registry_consts,
-            symbol_rows,
-        };
-        self.install_local_aliases(local_aliases, &mut restored);
-        Ok(restored)
     }
 
     /// The names the interface exports and the identity of each single declaration. Every member of an overload set
@@ -766,6 +680,7 @@ impl CheckedNamespaceInterface {
 
     /// Refuse crossed module identities, duplicate names and schema drift before installation.
     fn validate(&self) -> Result<(), String> {
+        self.validate_constants()?;
         if self
             .publication
             .as_ref()
@@ -924,6 +839,8 @@ mod import_refusals;
 #[cfg(test)]
 mod overloads;
 
+#[cfg(test)]
+mod constant_tests;
 #[cfg(test)]
 mod package_row_tests;
 

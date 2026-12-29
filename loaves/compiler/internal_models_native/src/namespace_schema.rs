@@ -24,6 +24,10 @@ const CANONICAL_DECLARATION_NAME: &[u8] = b"\xd6\x3b\xda\xbe\x07\xa6";
 const CANONICAL_DECLARATION_SPAN: &[u8] = b"\xbb\xf0\x73\xbf\x62\xdc";
 const CANONICAL_SPAN_START: &[u8] = b"\xa2\xf1\xbb\x14\xfa\xae";
 
+#[path = "namespace_schema/checked_namespace.rs"]
+mod checked_namespace;
+pub(crate) use checked_namespace::checked_namespace_interface_description;
+
 #[path = "namespace_schema/publication.rs"]
 mod publication;
 #[path = "namespace_schema/publication_inputs.rs"]

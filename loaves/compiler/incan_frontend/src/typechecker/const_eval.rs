@@ -102,6 +102,12 @@ pub(crate) enum BakedConst {
 }
 
 impl ConstEvalResult {
+    /// Borrow the scalar this initializer will publish, including when another constant evaluated it before its own
+    /// declaration check. Nonfinite baked floats keep their existing non-publication boundary.
+    pub(crate) fn published_scalar(&self) -> Option<&ConstValue> {
+        published_const_scalar(self.value.as_ref(), self.baked.as_deref())
+    }
+
     /// Read a folded scalar for aggregate storage without changing scalar publication.
     fn baked_scalar(&self) -> Option<&ConstValue> {
         self.value.as_ref().or_else(|| match self.baked.as_deref() {
@@ -127,6 +133,19 @@ impl ConstEvalResult {
             }
         }
     }
+}
+
+/// Select the same published scalar from either a current evaluator result or completed declaration facts. This does
+/// not evaluate an initializer or authorize facts from another module.
+pub(crate) fn published_const_scalar<'a>(
+    scalar: Option<&'a ConstValue>,
+    baked: Option<&'a BakedConst>,
+) -> Option<&'a ConstValue> {
+    scalar.or_else(|| match baked {
+        Some(BakedConst::Scalar(ConstValue::Float(value))) if !value.is_finite() => None,
+        Some(BakedConst::Scalar(value)) => Some(value),
+        _ => None,
+    })
 }
 
 /// Borrow known frozen text without reconstructing or copying the value.
