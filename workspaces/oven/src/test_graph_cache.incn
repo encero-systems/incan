@@ -10,6 +10,9 @@ from std.json import JsonValue, parse
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.ipc import LocalListener
 from files import make_directory, read, read_bytes, write
+from graph_control import decode_origins, encode_projection, origins_shape, projection_shape
+from std.primitives.crumb.values import IntegerValue, Value
+from pub::incan_platform.error_text import store_result
 from json_fields import required_text
 from freshness_fixtures import write as write_fixture
 from graph_cache import (
@@ -342,9 +345,32 @@ pub def test_one_reading_covers_each_graphs_origins_once() -> Result[None, str]:
     read = origin_reads(units)
     assert [unit.path.0 for unit in read] == [first.0, second.0]
     assert origins_arguments(read) == ["--read-codegraph-origins", first.0, second.0]
-    origin = "{\"kind\":\"package\",\"library\":\"std.primitives\"}"
-    answer = f"{{\"graph\":\"{first.0}\",\"origins\":[{origin}]}}\n{{\"graph\":\"{second.0}\",\"origins\":[]}}\n"
-    origins = parse_origins(answer)?
+    first_reply = Value.Tuple([
+        Value.Text(first.0), Value.NoneValue,
+        Value.List([Value.Tuple([Value.Text("std.primitives"), Value.List([])])]),
+    ])
+    second_reply = Value.Tuple([Value.Text(second.0), Value.NoneValue, Value.List([])])
+    answer = store_result(origins_shape().encode("origins fixture", [Value.List([first_reply, second_reply])]))?
+    origins = parse_origins(answer, [first.0, second.0])?
+    assert parse_origins(answer, [first.0]).is_err()
+    duplicates = store_result(origins_shape().encode("duplicate fixture", [Value.List([first_reply, first_reply])]))?
+    assert decode_origins(duplicates).is_err()
+    incompatible = Value.Tuple([
+        Value.Text(first.0), Value.Some([Value.Integer(IntegerValue.Unsigned(7u128))]), Value.List([]),
+    ])
+    versioned = store_result(origins_shape().encode("version fixture", [Value.List([incompatible])]))?
+    assert decode_origins(versioned)?[0].incompatible_version == Some(7)
+    assert parse_origins(versioned, [first.0]).is_err()
+    contradictory = Value.Tuple([
+        Value.Text(first.0), Value.Some([Value.Integer(IntegerValue.Unsigned(7u128))]),
+        Value.List([Value.Tuple([Value.Text("std.primitives"), Value.List([])])]),
+    ])
+    invalid = store_result(origins_shape().encode("contradictory fixture", [Value.List([contradictory])]))?
+    assert decode_origins(invalid).is_err()
+    assert decode_origins(answer[:len(answer) - 1]).is_err()
+    assert decode_origins(encode_projection({"declaration": ["id"]})?).is_err()
+    selected = encode_projection({"declaration": ["id", "stable_identity"]})?
+    assert len(store_result(projection_shape().decode("projection fixture", selected))?) == 1
     assert len(origins[first.0]) == 1
     origin_document = json_result(parse(origins[first.0][0]))?
     assert origin_document.get("library") is not None

@@ -6,10 +6,13 @@ from rust::std::io import Read, Seek, SeekFrom
 from rust::std::path import Path as RustPath
 from rust::std::string import String as RustString
 from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from graph_control import decode_origins, encode_projection
 from std.fs.locking import FileLock
 from rust::std::rc import Rc
 from view_lock import project_view, read_view_locks
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from bakery import bakery, claim
 from files import json_text, make_directory, parse_json, read
 from home import home, written_home
@@ -23,7 +26,6 @@ from unit_freshness import artifact_identity, fingerprint
 from frozen_inputs import observation as frozen_observation
 
 from error_text import json_result
-from json_fields import array_value
 from pub::incan_platform.path_components import path_below, path_within, place_below
 
 # The prepared form of a published graph's relationships; a change to its files or keys selects new entries.
@@ -106,12 +108,16 @@ pub model GraphUnit:
             return self.path
         return unchecked_marker(self.path)
 
-    pub def read_graph(self, toolchain: Toolchain, group: str, fields: str = "", identity: str = "") -> Result[str, str]:
+    pub def read_graph(
+        self, toolchain: Toolchain, group: str, fields: Dict[str, list[str]] = {}, identity: str = "",
+    ) -> Result[str, str]:
         """Decode indexed records with an optional field projection; only storage runs, never checking or codegen."""
         held = hold_graph_views([self])?
         return self.read_held_graph(toolchain, group, fields, identity)
 
-    def read_held_graph(self, toolchain: Toolchain, group: str, fields: str, identity: str = "") -> Result[str, str]:
+    def read_held_graph(
+        self, toolchain: Toolchain, group: str, fields: Dict[str, list[str]], identity: str = "",
+    ) -> Result[str, str]:
         """Decode one graph while its caller holds the view, through the child's exit."""
         if self.path.name() == ROWS_ENTRY:
             return project_rows(self.path, self.root, group, fields, toolchain, identity)
@@ -120,9 +126,15 @@ pub model GraphUnit:
         mut command = driver_command(toolchain)?
         for argument in ["--read-codegraph", self.path.0, self.root.0, group]:
             command.arg(argument)
-        if fields != "":
-            command.arg(fields)
+        mut projection_hold: Option[TemporaryDirectory] = None
+        if len(fields) != 0:
+            temporary = io_result(TemporaryDirectory.try_new())?
+            projection = temporary.path().joinpath("projection.crumb")
+            _ = io_result(projection.write_bytes(encode_projection(fields)?))?
+            command.arg(projection.0)
+            projection_hold = Some(temporary)
         result = command.output().map_err((error) => str(error))?
+        _ = projection_hold
         if not result.status.success():
             return Err(output_text(result.stderr)?)
         return output_text(result.stdout)
@@ -148,7 +160,7 @@ pub model GraphUnit:
         if not location.is_file():
             held = claim(bakery()?, fingerprint(["graph-relationships", name])?)?
             if not location.is_file():
-                write_relationships(location, self.read_held_graph(toolchain, kind, "")?)?
+                write_relationships(location, self.read_held_graph(toolchain, kind, {})?)?
                 trace(f"graph relationships prepared {self.path.0} {kind}")
         # 3. Only the relationships the keys can select are read.
         return relationship_candidates(location, keys)
@@ -248,19 +260,14 @@ pub def origins_arguments(units: list[GraphUnit]) -> list[str]:
     return ["--read-codegraph-origins"] + [unit.path.0 for unit in units]
 
 
-pub def parse_origins(answer: str) -> Result[Dict[str, list[str]], str]:
-    """Each graph's origin records, one JSON text each, from the driver's one line per graph."""
+pub def parse_origins(answer: bytes, expected: list[str]) -> Result[Dict[str, list[str]], str]:
+    """Require complete current-form batch coverage before rendering the selected public origin records."""
+    replies = decode_origins(answer)?
+    if set([reply.graph for reply in replies]) != set(expected):
+        return Err("the shipped reader did not qualify every graph in its batch")
     mut origins: Dict[str, list[str]] = {}
-    for line in answer.split("\n"):
-        if line == "":
-            continue
-        document = parse(line).map_err((error) => f"graph origins answer: {error.message()}")?
-        graph = text(document, "graph")
-        mut records: list[str] = []
-        listed = document.get("origins").unwrap_or(JsonValue.array([]))
-        for record in array_value(listed)?:
-            records.append(json_text(record)?)
-        origins[graph] = records
+    for reply in replies:
+        origins[reply.graph] = reply.records()?
     return Ok(origins)
 
 
@@ -272,7 +279,7 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
     mut artifacts: list[GraphUnit] = []
     for unit in read:
         if unit.path.name() == ROWS_ENTRY:
-            lines = project_rows(unit.path, unit.root, "origins", "", toolchain)?.split("\n")
+            lines = project_rows(unit.path, unit.root, "origins", {}, toolchain)?.split("\n")
             committed[unit.path.0] = [line for line in lines if line != ""]
         else:
             artifacts.append(unit)
@@ -284,14 +291,14 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
     result = command.output().map_err((error) => str(error))?
     if not result.status.success():
         return Err(output_text(result.stderr)?)
-    origins = parse_origins(output_text(result.stdout)?)?
+    origins = parse_origins(result.stdout, [unit.path.0 for unit in artifacts])?
     for path in origins.keys():
         committed[path] = origins[path]
     return Ok(committed)
 
 
 pub def output_text(content: bytes) -> Result[str, str]:
-    """Graph query output is a UTF-8 protocol; invalid bytes refuse instead of silently replacing characters."""
+    """Published graph query output is UTF-8; invalid bytes refuse instead of silently replacing characters."""
     value = RustString.from_utf8(content).map_err((error) => f"graph reader returned non-UTF-8 output: {error}")?
     return Ok(str(value))
 

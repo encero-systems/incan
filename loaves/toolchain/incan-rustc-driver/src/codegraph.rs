@@ -87,8 +87,7 @@ fn unchecked_note(records: &[CodegraphRecord], project_root: &Path) -> Option<St
     Some(note)
 }
 
-/// Read the origins section of each graph given, in one process: one JSON line per graph, naming it and listing its
-/// origin records, so a request that follows many graphs' origins starts one reader instead of one per graph.
+/// Read each graph's typed package origins once and return one complete private batch envelope.
 pub fn read_origins(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let report_incompatible = arguments
         .first()
@@ -101,18 +100,21 @@ pub fn read_origins(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     if paths.is_empty() {
         return Err("usage: --read-codegraph-origins GRAPH...".into());
     }
-    let mut output = BufWriter::new(std::io::stdout().lock());
+    let mut replies = Vec::with_capacity(paths.len());
     for path in paths {
-        let answer = match incan_codegraph::artifact::read_origins(Path::new(path)) {
-            Ok(origins) => serde_json::json!({ "graph": path, "origins": origins }),
-            Err(GraphArtifactError::Version(version)) if report_incompatible => {
-                serde_json::json!({ "graph": path, "incompatible_version": version })
-            }
+        let (origins, incompatible_version) = match incan_codegraph::artifact::read_package_origins(Path::new(path)) {
+            Ok(origins) => (origins, None),
+            Err(GraphArtifactError::Version(version)) if report_incompatible => (Vec::new(), Some(version)),
             Err(error) => return Err(format!("cannot read codegraph origins of {path}: {error}").into()),
         };
-        serde_json::to_writer(&mut output, &answer)?;
-        writeln!(output)?;
+        replies.push(incan_codegraph::artifact::GraphOriginReply {
+            graph: path.clone(),
+            origins,
+            incompatible_version,
+        });
     }
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    output.write_all(&incan_codegraph::artifact::encode_graph_origins(replies)?)?;
     output.flush()?;
     Ok(())
 }
@@ -142,29 +144,36 @@ pub fn store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Render selected committed typed records, refusing any arguments beyond the input, source root and field map.
+/// Render committed typed records with an optional current-form field selector; omission selects every field.
 pub fn read_store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let [input, root, fields] = arguments else {
-        return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON".into());
+    let [input, root, ..] = arguments else {
+        return Err("usage: --read-codegraph-store-rows INPUT ROOT [PROJECTION]".into());
+    };
+    if arguments.len() > 3 {
+        return Err("usage: --read-codegraph-store-rows INPUT ROOT [PROJECTION]".into());
+    }
+    let fields = match arguments.get(2) {
+        Some(path) => incan_codegraph::artifact::read_graph_projection(Path::new(path))?,
+        None => BTreeMap::new(),
     };
     let file = BufReader::new(std::fs::File::open(input)?);
     let mut output = BufWriter::new(std::io::stdout().lock());
-    incan_codegraph::artifact::project_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
+    incan_codegraph::artifact::project_store_rows(file, Path::new(root), &fields, &mut output)?;
     output.flush()?;
     Ok(())
 }
 
-/// Decode a portable Loaf graph for a requested JSON projection. An optional per-kind field map trims transport after
-/// wire validation; query semantics and the field selection remain in Oven.
+/// Decode a portable Loaf graph for its published JSONL projection. An optional typed per-kind field map trims fields
+/// after wire validation; query semantics and the field selection remain in Oven.
 pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [path, root, group, ..] = arguments else {
-        return Err("usage: --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON]".into());
+        return Err("usage: --read-codegraph GRAPH ROOT GROUP [PROJECTION]".into());
     };
     if arguments.len() > 4 {
-        return Err("usage: --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON]".into());
+        return Err("usage: --read-codegraph GRAPH ROOT GROUP [PROJECTION]".into());
     }
     let fields = match arguments.get(3) {
-        Some(document) => serde_json::from_str::<BTreeMap<String, Vec<String>>>(document)?,
+        Some(path) => incan_codegraph::artifact::read_graph_projection(Path::new(path))?,
         None => BTreeMap::new(),
     };
     // The origins come from the row ahead of the record columns; every other group reads the columns it selects.
@@ -187,24 +196,32 @@ pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    /// Reject removed modes and every wrong arity before opening the input or decoding the field map.
+    /// Reject removed modes and wrong arities; an omitted selector uses the typed empty field map.
     #[test]
-    fn store_row_projection_requires_exactly_three_arguments() {
-        let arguments = ["missing-input", ".", "{}", "legacy", "extra"].map(str::to_owned);
-        for count in [0, 1, 2, 4, 5] {
+    fn store_row_projection_accepts_only_an_optional_typed_selector() {
+        let arguments = ["missing-input", ".", "projection.crumb", "legacy", "extra"].map(str::to_owned);
+        for count in [0, 1, 4, 5] {
             let error = super::read_store_rows(&arguments[..count])
                 .err()
                 .map(|error| error.to_string());
             assert_eq!(
                 error.as_deref(),
-                Some("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON")
+                Some("usage: --read-codegraph-store-rows INPUT ROOT [PROJECTION]")
             );
         }
-        let unknown = ["missing-input", ".", "{}", "unknown"].map(str::to_owned);
+        let default_error = super::read_store_rows(&arguments[..2])
+            .err()
+            .map(|error| error.to_string());
+        assert!(default_error.is_some());
+        assert_ne!(
+            default_error.as_deref(),
+            Some("usage: --read-codegraph-store-rows INPUT ROOT [PROJECTION]")
+        );
+        let unknown = ["missing-input", ".", "projection.crumb", "unknown"].map(str::to_owned);
         let error = super::read_store_rows(&unknown).err().map(|error| error.to_string());
         assert_eq!(
             error.as_deref(),
-            Some("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON")
+            Some("usage: --read-codegraph-store-rows INPUT ROOT [PROJECTION]")
         );
     }
 }

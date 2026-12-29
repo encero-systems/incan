@@ -283,6 +283,46 @@ fn every_record_kind_round_trips_through_its_typed_columns() -> Result<(), Box<d
     super::project_store_rows(transfer.as_slice(), Path::new("."), &Default::default(), &mut projected)?;
     assert_eq!(json_lines(&projected)?, expected);
     let selected = BTreeMap::from([("declaration".to_owned(), vec!["record".to_owned(), "name".to_owned()])]);
+    let projection = super::encode_graph_projection(&selected)?;
+    assert_eq!(super::decode_graph_projection(&projection)?, selected);
+    assert!(super::decode_graph_projection(&projection[..projection.len() - 1]).is_err());
+    let mut trailing = projection;
+    trailing.push(0);
+    assert!(super::decode_graph_projection(&trailing).is_err());
+    let replies = vec![
+        super::GraphOriginReply {
+            graph: "selected graph".into(),
+            incompatible_version: None,
+            origins: vec![("std.primitives".into(), vec!["path with spaces".into()])],
+        },
+        super::GraphOriginReply {
+            graph: "older graph".into(),
+            incompatible_version: Some(7),
+            origins: vec![],
+        },
+    ];
+    let batch = super::encode_graph_origins(replies)?;
+    let decoded = super::decode_graph_origins(&batch)?;
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].graph, "selected graph");
+    assert_eq!(decoded[0].incompatible_version, None);
+    assert_eq!(
+        decoded[0].origins,
+        vec![("std.primitives".into(), vec!["path with spaces".into()])]
+    );
+    assert_eq!(decoded[1].graph, "older graph");
+    assert_eq!(decoded[1].incompatible_version, Some(7));
+    assert!(decoded[1].origins.is_empty());
+    assert!(super::decode_graph_origins(&batch[..batch.len() - 1]).is_err());
+    assert!(super::decode_graph_projection(&batch).is_err());
+    assert!(
+        super::encode_graph_origins(vec![super::GraphOriginReply {
+            graph: "contradictory".into(),
+            incompatible_version: Some(7),
+            origins: vec![("provider".into(), vec![])],
+        }])
+        .is_err()
+    );
     projected.clear();
     super::project_store_rows(transfer.as_slice(), Path::new("."), &selected, &mut projected)?;
     assert_eq!(
@@ -622,12 +662,20 @@ fn a_layout_8_graph_reads_as_its_own_compiler_read_it() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Origin reads stop before record columns; private projection files admit only their complete current form.
 #[test]
 fn a_graph_file_answers_its_origins_from_the_bytes_ahead_of_its_records() -> Result<(), Box<dyn std::error::Error>> {
     let encoded = encode_graph(&origin_records()?, Path::new("."))?;
     let graph = GraphArtifact::decode(&encoded)?;
     let directory = std::env::temp_dir().join(format!("incan-codegraph-origins-{}", std::process::id()));
     std::fs::create_dir_all(&directory)?;
+    let request = directory.join("projection.crumb");
+    let fields = BTreeMap::from([("declaration".to_owned(), vec!["name".to_owned()])]);
+    let projection = super::encode_graph_projection(&fields)?;
+    std::fs::write(&request, &projection)?;
+    assert_eq!(super::read_graph_projection(&request)?, fields);
+    std::fs::write(&request, &projection[..projection.len() - 1])?;
+    assert!(super::read_graph_projection(&request).is_err());
     let whole = directory.join("whole.incngraph");
     std::fs::write(&whole, &encoded)?;
     assert_eq!(super::read_origins(&whole)?, graph.origins()?);

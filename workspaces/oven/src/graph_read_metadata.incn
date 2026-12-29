@@ -5,7 +5,7 @@ from error_text import json_result
 from graph_cache import GraphUnit
 from graph_identity import keyed
 from graph_queries import text
-from files import json_text, parse_json
+from files import parse_json
 from json_fields import required_items, string_value
 from observation import Ledger
 from toolchain import Toolchain
@@ -27,8 +27,7 @@ pub def dependency_reference(unit: GraphUnit, mut ledger: Ledger) -> Result[Json
 
 pub def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[JsonValue], str]:
     """Read only identity columns from published declarations; dependency payloads never enter an export."""
-    columns = [JsonValue.string(field) for field in ["record", "id", "kind", "stable_identity"]]
-    fields = json_text(JsonValue.object({"declaration": JsonValue.array(columns)}))?
+    fields = {"declaration": ["record", "id", "kind", "stable_identity"]}
     mut records: list[JsonValue] = []
     for unit in paths:
         mut package = unit.package.clone()

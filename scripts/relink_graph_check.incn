@@ -22,12 +22,9 @@ pub def check_primitives_graphs(toolchain: Path) -> Result[None, str]:
         graph = toolchain.joinpath(f"loaves/{stem}/{profile}/{stem}.incngraph")
         if not graph.is_file():
             continue
-        answer = command_text(driver, ["--read-codegraph-origins", "--report-incompatible", graph.0])?
-        indexed = json_result(JsonValue.parse(answer.strip()))?
-        # A graph written in an older layout belongs to that generation's reader.
-        if indexed.get("incompatible_version") is not None:
-            continue
-        origins = json_result(indexed.require("origins").and_then((value) => value.expect_array()))?
+        # This fixture can check BASE as well as NEW. Published origin records keep the same public contract.
+        answer = command_text(driver, ["--read-codegraph", graph.0, ".", "origins"])?
+        origins = [json_result(JsonValue.parse(line))? for line in answer.split("\n") if line.strip() != ""]
         # 2. This projection reads record columns independently of the indexed origins envelope.
         records = command_text(driver, ["--read-codegraph", graph.0, ".", "reference,call,import"])?
         compare_origins(origins, records).map_err((error) => f"{graph.0}: {error}")?

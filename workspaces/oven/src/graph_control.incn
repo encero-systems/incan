@@ -1,0 +1,178 @@
+"""Typed private graph controls; public graph records keep their published JSONL representation."""
+
+from std.json import JsonValue
+from std.primitives.crumb.values import IntegerValue, Value
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store.record_rows import StoreRow
+from pub::internal_models.graph_crumb_fields import items, text, tuple_items
+from files import json_text
+from json_fields import required_items, required_text, string_value
+from pub::incan_platform.native_source_evidence import fingerprint
+
+
+pub def projection_shape() -> StoreRow:
+    """Declare per-kind field selections independently of command-line or JSON serialization."""
+    return StoreRow.define(b"cgproj\x00", "incan.codegraph.projection/1", [
+        ("kinds", "list<tuple<string,list<string>>>"),
+    ])
+
+
+pub def encode_projection(fields: Dict[str, list[str]]) -> Result[bytes, str]:
+    """Write one selector per kind in deterministic order for the driver's bounded current-form reader."""
+    kinds = [Value.Tuple([
+        Value.Text(kind), Value.List([Value.Text(field) for field in fields[kind]]),
+    ]) for kind in sorted([kind for kind in fields.keys()])]
+    return store_result(projection_shape().encode("graph projection", [Value.List(kinds)]))
+
+
+pub def origins_shape() -> StoreRow:
+    """Declare graph paths, explicit layout refusals and typed compiler-resolved package origins."""
+    return StoreRow.define(b"cgborg\x00", "incan.codegraph.batch-origins/1", [
+        ("graphs", "list<tuple<string,option<u32>,list<tuple<string,list<string>>>>>"),
+    ])
+
+
+pub model GraphOriginReply:
+    """One qualified graph's origins, or its explicitly reported incompatible layout."""
+
+    pub graph: str
+    pub incompatible_version: Option[int] = None
+    pub origins: list[tuple[str, list[str]]] = []
+
+    pub def records(self) -> Result[list[str], str]:
+        """Render origins at the existing public record boundary, preserving lexical output order."""
+        if self.incompatible_version is not None:
+            return Err(f"incompatible graph origins: {self.graph}")
+        lines = [json_text(JsonValue.object({
+            "kind": JsonValue.string("package"),
+            "library": JsonValue.string(library),
+            "module_path": JsonValue.array([JsonValue.string(segment) for segment in path]),
+        }))? for library, path in self.origins]
+        return Ok(sorted(lines))
+
+
+pub def decode_origins(answer: bytes) -> Result[list[GraphOriginReply], str]:
+    """
+    Admit one complete current-form batch and reject duplicate or contradictory replies.
+    1. Authenticate the sole model before projecting any graph.
+    2. Preserve incompatible versus successful empty origins as distinct alternatives.
+    """
+    # 1. The schema bounds all fields before they become selection evidence.
+    fields = store_result(origins_shape().decode("graph origins", answer))?
+    mut replies: list[GraphOriginReply] = []
+    mut seen: set[str] = set()
+    for row in items(fields[0])?:
+        cells = tuple_items(row, 3)?
+        graph = text(cells[0])?
+        if graph in seen:
+            return Err(f"the shipped reader answered twice for {graph}")
+        seen.add(graph)
+        mut version: Option[int] = None
+        match cells[1]:
+            Value.NoneValue => pass
+            Value.Some(values) =>
+                if len(values) != 1:
+                    return Err("invalid graph layout refusal")
+                version = Some(unsigned(values[0])?)
+            _ => return Err("invalid graph layout refusal")
+        # 2. No incompatible response may carry origins that would be used as qualified facts.
+        mut origins: list[tuple[str, list[str]]] = []
+        for origin in items(cells[2])?:
+            pair = tuple_items(origin, 2)?
+            origins.append((text(pair[0])?, [text(segment)? for segment in items(pair[1])?]))
+        if version is not None and len(origins) != 0:
+            return Err(f"incompatible graph carries origins: {graph}")
+        replies.append(GraphOriginReply(graph=graph, incompatible_version=version, origins=origins))
+    return Ok(replies)
+
+
+model CanonicalIdentity:
+    """The independently typed facts of a compiler-proven declaration's private index address."""
+
+    namespace: str
+    origin_kind: str
+    library: str
+    origin_path: list[str]
+    declaration_name: str
+    declaration_kind: str
+    scope_discriminant: Option[int]
+    span_start: int
+    span_end: int
+
+    pub def key(self) -> Result[str, str]:
+        """Frame every identity fact separately, including the path's segment and optional scope boundaries."""
+        scope = match self.scope_discriminant:
+            Some(value) => str(value)
+            None => "none"
+        return fingerprint([
+            self.namespace, self.origin_kind, self.library, fingerprint(self.origin_path)?,
+            self.declaration_name, self.declaration_kind, scope, str(self.span_start), str(self.span_end),
+        ])
+
+
+pub def identity_key(value: Value) -> Result[str, str]:
+    """Read the transfer's canonical tuple once, then index its named identity facts."""
+    cells = tuple_items(value, 9)?
+    mut scope: Option[int] = None
+    match cells[6]:
+        Value.NoneValue => pass
+        Value.Some(values) =>
+            if len(values) != 1:
+                return Err("invalid canonical identity scope")
+            scope = Some(unsigned(values[0])?)
+        _ => return Err("invalid canonical identity scope")
+    return CanonicalIdentity(
+        namespace=text(cells[0])?, origin_kind=text(cells[1])?, library=text(cells[2])?,
+        origin_path=[text(segment)? for segment in items(cells[3])?], declaration_name=text(cells[4])?,
+        declaration_kind=text(cells[5])?, scope_discriminant=scope,
+        span_start=unsigned(cells[7])?, span_end=unsigned(cells[8])?,
+    ).key()
+
+
+pub def public_identity_key(identity: JsonValue) -> Result[str, str]:
+    """Adapt the published canonical-identity JSON argument once at its public input boundary."""
+    origin = match identity.get("origin"):
+        Some(value) => value
+        None => return Err("canonical identity has no origin")
+    kind = required_text(origin, "kind")?
+    mut path: list[str] = []
+    mut library = ""
+    if kind == "package":
+        library = required_text(origin, "library")?
+        path = [string_value(segment)? for segment in required_items(origin, "module_path")?]
+    elif kind in ["module", "rust_crate"]:
+        path = [string_value(segment)? for segment in required_items(origin, "path")?]
+    elif kind != "builtin":
+        return Err("invalid canonical identity origin")
+    span = match identity.get("declaration_span"):
+        Some(value) => value
+        None => return Err("canonical identity has no span")
+    mut scope: Option[int] = None
+    if let Some(value) = identity.get("scope_discriminant"):
+        if not value.is_null():
+            scope = Some(public_count(value)?)
+    return CanonicalIdentity(
+        namespace=required_text(identity, "namespace")?, origin_kind=kind, library=library, origin_path=path,
+        declaration_name=required_text(identity, "declaration_name")?,
+        declaration_kind=required_text(identity, "declaration_kind")?, scope_discriminant=scope,
+        span_start=public_count(span.get("start").unwrap_or(JsonValue.null()))?,
+        span_end=public_count(span.get("end").unwrap_or(JsonValue.null()))?,
+    ).key()
+
+
+def unsigned(value: Value) -> Result[int, str]:
+    """Read an admitted unsigned count without truncating malformed current-form values."""
+    match value:
+        Value.Integer(IntegerValue.Unsigned(count)) =>
+            match count.try_resize[int]():
+                Some(found) => return Ok(found)
+                None => return Err("graph control integer exceeds int")
+        _ => return Err("expected unsigned graph control integer")
+
+
+def public_count(value: JsonValue) -> Result[int, str]:
+    """Keep the published input's nonnegative integer as a typed canonical identity fact."""
+    count = value.expect_int().map_err((error) => error.message())?
+    if count < 0:
+        return Err("negative canonical identity count")
+    return Ok(count)
