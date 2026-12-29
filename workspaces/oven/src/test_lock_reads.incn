@@ -30,7 +30,9 @@ from project_lock import LockCommand, ensure_project_lock, lock_project, locked_
 from observation import observe
 from scratch import scratch_directory
 from target_source_lock import TARGET_SOURCES, TargetSources, lock_target_sources, target_sources
-from pub::incan_registry_contract import IndexVersion, PackageIndex, ROOT_FILE, RegistryRoot
+from pub::incan_registry_contract import (
+    IndexVersion, OvenResolution, PackageIndex, RecordCodec, ROOT_FILE, RegistryRoot,
+)
 from toolchain import load_toolchain
 from unit import describe
 from unix_source_mode import set_unix_source_mode
@@ -245,10 +247,12 @@ def refresh_source_carrier(root: Path) -> Result[None, str]:
     _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true)?
     _ = lock_target_sources(LockCommand(path=root.0, check=true), plan)?
     refreshed = observe(path)?.stamp
-    resolution = observe(root.joinpath("source-resolution.json"))?.stamp
+    resolution = observe(root.joinpath("source-resolution.comic"))?.stamp
+    decoded = RecordCodec.one[OvenResolution](read_bytes(root.joinpath("source-resolution.comic"))?)?
+    assert len(decoded.units) == 0 and decoded.reused_roots.is_none()
     assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
     assert observe(path)?.stamp == refreshed, "an unchanged source lock was written again"
-    assert observe(root.joinpath("source-resolution.json"))?.stamp == resolution, "an unchanged resolution was written"
+    assert observe(root.joinpath("source-resolution.comic"))?.stamp == resolution, "an unchanged resolution was written"
     return Ok(None)
 
 
@@ -517,6 +521,16 @@ def assert_revision_replay(fixture: Path, plan: TargetSources) -> Result[None, s
     assert not lock_target_sources(LockCommand(path=root.0), plan)?.changed
     assert read_bytes(lock_path(root))? == original, "the second revision rewrote the exact lock"
     source = selected_revision(root)?
+    resolution_path = root.joinpath("source-resolution.comic")
+    resolution = RecordCodec.one[OvenResolution](read_bytes(resolution_path)?)?
+    assert len(resolution.units) == 1 and resolution.reused_roots.is_none()
+    demand = resolution.units[0]
+    assert demand.loaf == source.loaf and demand.version == source.version
+    assert demand.archive_digest == source.checksum and demand.domain == "target"
+    assert demand.features == ["default"] and demand.target_predicates == []
+    before_resolution = read_bytes(resolution_path)?
+    _ = lock_target_sources(LockCommand(path=root.0), plan)?
+    assert read_bytes(resolution_path)? == before_resolution
     staged = stage_sources(
         {source.key(): source}, fixture.joinpath("sources"), plan.index, fixture, set_unix_source_mode,
     )?

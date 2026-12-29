@@ -14,7 +14,6 @@ from rust_activation import TargetConfiguration
 from rust_source import crate_identifier
 from toolchain_types import Toolchain
 
-pub const CLOSURE_DOCUMENT: str = "incan.oven.closure/1"
 # A closure compiles its host-domain units, which run while units are compiled, in one profile whatever profile it
 # compiles its target-domain units in, as the installed registry holds them: so the units of both profiles record
 # the same build of each procedural macro, and a lookup by name finds one build of it.

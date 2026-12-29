@@ -6,8 +6,9 @@ from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from closure_fixture import archived, indexed, installed_oven, items, produce_closure, registry_entry, rooted, text
-from files import make_directory, parse_json, read, write
+from closure_fixture import archived, indexed, installed_oven, produce_closure, registry_entry, rooted
+from files import make_directory, read, read_bytes, write
+from pub::incan_registry_contract import ClosureResult, RecordCodec
 from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
 from observation import file_digest
 from rust_target import compiler_version, host_triple
@@ -111,12 +112,12 @@ def published(root: Path, loaf: Path, target: str) -> Result[tuple[Path, Path, P
 
 def linked_library(result: Path) -> Result[tuple[Path, str], str]:
     """The compiled Rust library of `crates-io/linked` and its payload digest from the closure document."""
-    document = parse_json(read(result.joinpath("closure.json"))?)?
-    assert len(items(document, "refused")?) == 0, "the producer refused the linked Loaf"
+    document = RecordCodec.one[ClosureResult](read_bytes(result.joinpath("closure.comic"))?)?
+    assert len(document.refused) == 0, "the producer refused the linked Loaf"
     mut libraries: list[tuple[Path, str]] = []
-    for unit in items(document, "units")?:
-        if text(unit, "loaf")? == "crates-io/linked":
-            libraries.append((result.joinpath(text(unit, "artifact")?), text(unit, "payload_digest")?))
+    for unit in document.units:
+        if unit.loaf == "crates-io/linked":
+            libraries.append((result.joinpath(unit.artifact), unit.payload_digest))
     assert len(libraries) == 1, f"{len(libraries)} linked units"
     return Ok(libraries[0])
 

@@ -4,13 +4,11 @@ from std.encoding.base64 import b64decode, b64encode
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.toml import TomlValue
-from ecdsa import Curve
 from files import read
 from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Key, KeyKind, Root, pin
 from storage_policy import parse_duration
 from trust_policy import organization_config, refuse_project_config, user_config
-from x509 import expect as der_expect, public_key as ec_public_key
 from error_text import encoding_result
 
 const ED25519_SPKI_HEADER: str = "302a300506032b6570032100"
@@ -126,22 +124,20 @@ pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
 
 
 def spki_key(kind: str, der: bytes) -> Result[Key, str]:
-    """Decode the configured SubjectPublicKeyInfo using its exact key algorithm."""
-    if kind == "ed25519":
-        if len(der) != 44 or hexlify(der[:12]) != ED25519_SPKI_HEADER:
-            return Err("the registry root public key is not Ed25519 SubjectPublicKeyInfo")
-        return Ok(Key(kind=KeyKind.Ed25519, material=der[12:]))
-    if kind not in ["ecdsa-p256", "ecdsa-p384"]:
-        return Err(f"unsupported registry root key algorithm {kind}")
-    info = der_expect(der, 0, len(der), 48)?
-    if info.end != len(der):
-        return Err("bytes follow the registry root SubjectPublicKeyInfo")
-    key = ec_public_key(der, 0, len(der))?
-    if kind == "ecdsa-p256" and key.curve == Curve.P256:
-        return Ok(Key(kind=KeyKind.EcdsaP256, material=key.point))
-    if kind == "ecdsa-p384" and key.curve == Curve.P384:
-        return Ok(Key(kind=KeyKind.EcdsaP384, material=key.point))
-    return Err("the registry root public key does not match its declared curve")
+    """
+    Decode the configured Ed25519 SubjectPublicKeyInfo.
+
+    RFC 125 registries sign with Ed25519 alone; a root of another algorithm could never authorize a signing key, so
+    it is refused here rather than at every feed read.
+    """
+    if kind in ["ecdsa-p256", "ecdsa-p384"]:
+        return Err(f"registry root key algorithm {kind} is not supported: registries sign with Ed25519, so pin the "
+            + "registry's `ed25519:` root key")
+    if kind != "ed25519":
+        return Err(f"unsupported registry root key algorithm {kind}; pin the registry's `ed25519:` root key")
+    if len(der) != 44 or hexlify(der[:12]) != ED25519_SPKI_HEADER:
+        return Err("the registry root public key is not Ed25519 SubjectPublicKeyInfo")
+    return Ok(Key(kind=KeyKind.Ed25519, material=der[12:]))
 
 
 def audit_url(base: str) -> Result[str, str]:
@@ -154,7 +150,7 @@ def audit_url(base: str) -> Result[str, str]:
     mut trimmed: str = base.clone()
     while trimmed.endswith("/"):
         trimmed = trimmed[:len(trimmed) - 1]
-    return Ok(trimmed + "/audit/v1.json")
+    return Ok(trimmed + "/audit/v2/head.comic")
 
 
 def max_age(table: Dict[str, TomlValue]) -> Result[int, str]:

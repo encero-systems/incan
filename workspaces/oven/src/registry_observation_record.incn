@@ -1,0 +1,84 @@
+"""One home-owned Crumb observation; published fields keep their contract-derived binary identities."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from std.primitives.crumb.typed_value import EncodedCrumb, decode, encode_bytes, operation_budget
+from std.primitives.reflection import Reconstruct
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import (
+    decode_graph_row, encode_graph_row, integer, items, number, text, tuple_items,
+)
+from pub::incan_registry_contract.audit_feed import FeedHead, FeedSegment
+from registry_feed import FeedObservation, PackagePosition
+
+const OBSERVATION: bytes = b"regaud\x00"
+const RECORD: str = "incan.oven.registry-audit-observation/3"
+
+
+pub class ObservationRecord:
+    """Store the verified head and security projection without a second published-wire codec."""
+
+    @staticmethod
+    pub def write(value: FeedObservation) -> Result[bytes, str]:
+        """Encode each contract-owned root once; the outer record owns only the local migration floor."""
+        mut work = operation_budget().map_err((error) => error.message())?
+        head = encode_bytes[FeedHead](value.head, work).map_err((error) => error.message())?
+        projection = FeedSegment(registry=value.head.registry, first_sequence=1,
+            previous_head=value.transition_floor, envelopes=value.security)
+        security = encode_bytes[FeedSegment](projection, work).map_err((error) => error.message())?
+        positions = [Value.Tuple([Value.Text(row.package), integer(row.sequence)]) for row in value.positions]
+        return encode_graph_row(OBSERVATION, description(), [
+            required_value(b"floor_", Value.Text(value.transition_floor)),
+            required_value(b"head__", Value.Binary(head)),
+            required_value(b"secure", Value.Binary(security)),
+            required_value(b"posits", Value.List(positions)),
+        ])
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[FeedObservation, str]:
+        """Reject malformed local records and reconstruct every retained field through its declared contract."""
+        cells = decode_graph_row(data, OBSERVATION, description(), 4)?
+        # A record's fields come back in canonical order, so each is found by its identity.
+        mut fields: Dict[bytes, Value] = {}
+        for cell in cells:
+            fields[cell.identity] = cell.value
+        for identity in [b"floor_", b"head__", b"secure", b"posits"]:
+            if identity not in fields:
+                return Err("the retained registry observation is missing a field")
+        floor = text(fields[b"floor_"])?
+        head = typed[FeedHead](fields[b"head__"])?
+        security = typed[FeedSegment](fields[b"secure"])?
+        positions = package_positions(fields[b"posits"])?
+        if security.registry != head.registry or security.previous_head != floor or security.first_sequence != 1:
+            return Err("the retained registry projection does not match its head")
+        return Ok(FeedObservation(head=head, security=security.envelopes, transition_floor=floor,
+            positions=positions))
+
+
+def description() -> Description:
+    """Describe the local record separately from the immutable publisher's contract models."""
+    return model_description(OBSERVATION, RECORD, [
+        ModelField(identity=b"floor_", name="transition_floor", storage="string"),
+        ModelField(identity=b"head__", name="head", storage="binary"),
+        ModelField(identity=b"secure", name="security", storage="binary"),
+        ModelField(identity=b"posits", name="positions", storage="list<tuple<string,i64>>"),
+    ])
+
+
+def typed[T with Reconstruct](value: Value) -> Result[T, str]:
+    """Own one bounded typed binary decode at the local persistence boundary."""
+    raw = match value:
+        Value.Binary(data) => data
+        _ => return Err("the registry observation contains a nonbinary contract record")
+    mut work = operation_budget().map_err((error) => error.message())?
+    encoded = EncodedCrumb.read(raw, work).map_err((error) => error.message())?
+    return decode[T](encoded, work).map_err((error) => error.message())
+
+
+def package_positions(value: Value) -> Result[list[PackagePosition], str]:
+    """Read each package's latest event position; the feed reader checks their order and range."""
+    mut rows: list[PackagePosition] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        rows.append(PackagePosition(package=text(pair[0])?, sequence=number(pair[1])?))
+    return Ok(rows)

@@ -1,0 +1,124 @@
+"""
+Read the conducting Oven's handoffs and project them into the existing toolchain registry.
+
+An Oven of this tree writes typed records (`closure.comic`, `source-resolution.comic`) read through the registry
+contract. A seed Oven that predates them, the published seed of a release or the home a relink starts from, writes the
+earlier JSON documents. The file the conducting Oven wrote names its form.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_registry_contract import ClosureResult, ClosureUnit, OvenResolution, RecordCodec
+from check_support import io_result, json_result, required_items
+from registry_checksums import is_sha256
+from release_helpers import read_json
+
+
+pub def seed_handoff(directory: Path, name: str) -> Result[bool, str]:
+    """
+    Whether the Oven that ran in `directory` wrote handoff `name` in the seed's JSON form (`name.json`) rather than as
+    a typed record (`name.comic`). Exactly one of the two must be there; neither, or both, is refused.
+    """
+    typed = directory.joinpath(f"{name}.comic").is_file()
+    seed = directory.joinpath(f"{name}.json").is_file()
+    if typed == seed:
+        return Err(f"{directory.0}: the conducting Oven must write exactly one of {name}.comic and {name}.json")
+    return Ok(seed)
+
+
+pub def seed_release_roots(path: Path) -> Result[Dict[str, list[str]], str]:
+    """The lock-keyed producer roots of a seed Oven's JSON closure document."""
+    document = json_result(read_json(path)?.require("release_roots"))?
+    mut roots: Dict[str, list[str]] = {}
+    for lock in json_result(document.expect_object())?.keys():
+        roots[lock] = [json_result(item.expect_str())? for item in required_items(document, lock)?]
+    return Ok(roots)
+
+
+pub def read_resolution(path: Path) -> Result[OvenResolution, str]:
+    """Admit the candidate's source demands and optional profile roots as one typed record."""
+    return RecordCodec.one[OvenResolution](io_result(path.read_bytes())?)
+        .map_err((reason) => f"{path.0}: {reason}")
+
+
+pub def read_closure(path: Path) -> Result[ClosureResult, str]:
+    """Admit the candidate's complete producer result before selecting its locks or native products."""
+    return RecordCodec.one[ClosureResult](io_result(path.read_bytes())?)
+        .map_err((reason) => f"{path.0}: {reason}")
+
+
+pub def reused_roots(resolution: OvenResolution) -> Result[Dict[str, list[str]], str]:
+    """Index profile roots once, refusing duplicates and incomplete release reuse evidence."""
+    rows = match resolution.reused_roots:
+        Some(value) => value
+        None => return Err("the registry resolution omitted its reused roots")
+    mut roots: Dict[str, list[str]] = {}
+    for row in rows:
+        if row.profile in roots:
+            return Err("the registry resolution repeated a reused-roots profile")
+        roots[row.profile] = row.entries
+    for profile in ["debug", "release"]:
+        if profile not in roots:
+            return Err(f"the registry resolution omitted reused roots for {profile}")
+    return Ok(roots)
+
+
+pub def release_roots(closure: ClosureResult) -> Result[Dict[str, list[str]], str]:
+    """Index the lock-keyed producer roots once before any source graph looks up its exact lock digest."""
+    rows = match closure.release_roots:
+        Some(value) => value
+        None => return Err("the registry publisher omitted its release roots")
+    mut roots: Dict[str, list[str]] = {}
+    for row in rows:
+        if row.lock in roots:
+            return Err("the registry publisher repeated a release-roots lock")
+        roots[row.lock] = row.entries
+    return Ok(roots)
+
+
+pub def closure_document(closure: ClosureResult) -> Result[JsonValue, str]:
+    """Project typed input into the existing internal toolchain registry; no JSON transport is read or written here."""
+    mut externs: Dict[str, JsonValue] = {}
+    for row in closure.externs:
+        if not is_sha256(row.payload_digest):
+            return Err("the registry publisher returned a malformed payload digest")
+        if row.unit in externs:
+            return Err("the registry publisher repeated an extern unit")
+        externs[row.unit] = JsonValue.object({
+            "path": JsonValue.string(row.path), "payload_digest": JsonValue.string(row.payload_digest[7:]),
+        })
+    return Ok(JsonValue.object({
+        "schema": JsonValue.string("incan.oven.closure/1"),
+        "profile": JsonValue.string(closure.profile),
+        "toolchain": JsonValue.object({
+            "compiler": JsonValue.string(closure.toolchain.compiler),
+            "rustc": JsonValue.string(closure.toolchain.rustc),
+            "target": JsonValue.string(closure.toolchain.target),
+        }),
+        "locks": JsonValue.array([JsonValue.string(lock) for lock in closure.locks]),
+        "units": JsonValue.array([unit_document(unit) for unit in closure.units]),
+        "externs": JsonValue.object(externs),
+        "refused": JsonValue.array([JsonValue.object({
+            "loaf": JsonValue.string(row.loaf), "version": JsonValue.string(row.version),
+            "reason": JsonValue.string(row.reason),
+        }) for row in closure.refused]),
+    }))
+
+
+def unit_document(unit: ClosureUnit) -> JsonValue:
+    """Preserve the installed registry's decimal revision, empty refusal and native payload digest spelling."""
+    refusal = match unit.refusal:
+        Some(reason) => reason
+        None => ""
+    mut fields = {key: JsonValue.string(value) for key, value in [
+        ("entry", unit.entry), ("unit", unit.unit), ("payload_digest", unit.payload_digest),
+        ("loaf", unit.loaf), ("version", unit.version), ("registry", unit.registry), ("revision", str(unit.revision)),
+        ("checksum", unit.checksum), ("domain", unit.domain), ("kind", unit.kind), ("profile", unit.profile),
+        ("target", unit.target), ("name", unit.name), ("crate_hash", unit.crate_hash), ("artifact", unit.artifact),
+        ("refusal", refusal),
+    ]}
+    fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in unit.features])
+    fields["dependencies"] = JsonValue.array([
+        JsonValue.object({"entry": JsonValue.string(edge.entry)}) for edge in unit.dependencies
+    ])
+    return JsonValue.object(fields)

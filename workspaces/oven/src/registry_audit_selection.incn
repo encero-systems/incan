@@ -3,7 +3,7 @@
 from std.json import JsonValue
 from lock_format import OvenLock
 from registry_advisory import VerifiedAdvisory, active_advisories
-from registry_audit_wire import VerifiedAudit
+from registry_feed import VerifiedAudit
 from registry_checkpoint import Checkpoint
 from files import json_text
 

@@ -1,0 +1,38 @@
+"""Verify the shared contract against RFC 8032 and malformed public inputs."""
+
+from pub::records import Ed25519Verifier, verify_ed25519 as verify
+from ed25519_vectors import KEY_1, KEY_2, SIGNATURE_1, SIGNATURE_2, changed, octets
+
+
+pub def test_verifies_rfc_8032_ed25519_signatures() -> Result[None, str]:
+    """The empty and one-octet RFC 8032 messages verify under their published keys."""
+    assert verify(octets(KEY_1)?, b"", octets(SIGNATURE_1)?)
+    assert verify(octets(KEY_2)?, octets("72")?, octets(SIGNATURE_2)?)
+    first = Ed25519Verifier.create(octets(KEY_1)?)?
+    second = Ed25519Verifier.create(octets(KEY_2)?)?
+    for _ in range(4):
+        assert first.verify(b"", octets(SIGNATURE_1)?)
+        assert second.verify(octets("72")?, octets(SIGNATURE_2)?)
+        assert not first.verify(octets("72")?, octets(SIGNATURE_2)?)
+        assert not second.verify(b"", octets(SIGNATURE_1)?)
+    return Ok(None)
+
+
+pub def test_refuses_changed_or_malformed_ed25519_material() -> Result[None, str]:
+    """A changed key, message or signature and malformed lengths are refused."""
+    key = octets(KEY_2)?
+    message = octets("72")?
+    signature = octets(SIGNATURE_2)?
+    assert not verify(changed(key), message, signature)
+    assert not verify(key, changed(message), signature)
+    assert not verify(key, message, changed(signature))
+    assert not verify(key[0:31], message, signature)
+    assert not verify(key, message, signature[0:63])
+    held = Ed25519Verifier.create(key)?
+    assert not held.verify(changed(message), signature)
+    assert not held.verify(message, changed(signature))
+    assert not held.verify(message, signature[0:63])
+    assert Ed25519Verifier.create(key[0:31]).is_err()
+    assert Ed25519Verifier.create(octets("".join(list.repeat("00", 32)))?).is_err()
+    assert not held.verify(message, octets("".join(list.repeat("00", 64)))?)
+    return Ok(None)

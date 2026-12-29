@@ -1,0 +1,6 @@
+n_909cb584693c00.RegistryRoot = Record { root: string, registry: string }
+
+n_909cb584693c00.RegistryRoot << (
+    root="ed25519:MCowBQYDK2VwAyEAdi1gBs7GNboy8DTGjYLNh88Rm9kAEc/cGgkvyVo7/Bc=",
+    registry="536f6f457622b1b5b12d0ef0f52d9bf3d79424fc8af5110bded606bcbeeec512",
+)

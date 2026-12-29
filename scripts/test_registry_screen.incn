@@ -3,13 +3,17 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract import (
+    OvenResolution, RecordCodec, RegistryRequest, ResolutionRoots, ResolutionUnit,
+)
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import io_result, json_result, make_directory, required_items, required_text, write
 from registry_resolution_screen import screen_registry
 from registry_supply import qualify_registry_modes
 from release_helpers import read_json
 from release_registry_supply import installed_links
+from release_registry_index import RegistryIndex
+from release_registry_records import read_resolution, reused_roots, seed_handoff, seed_release_roots
 
 
 def libc_row(entry: str, profile: str, features: str) -> str:
@@ -61,7 +65,7 @@ def test_four_equal_entries_qualify_one_per_mode_and_the_next_generation_keeps_i
     # 2. The next generation keeps it.
     second = screen_registry(offers, qualified, {}, target, set())?
     assert list(second.entries.keys()) == ["a"]
-    return Ok(None)
+    return assert_resolution_records()
 
 
 def test_a_linked_entry_is_qualified_before_an_equal_or_narrower_one_and_each_profile_has_one() -> Result[None, str]:
@@ -206,4 +210,54 @@ def test_a_host_build_and_a_target_build_of_one_offer_are_each_qualified() -> Re
     assert qualified_modes(qualified)? == {
         "host-build": both_modes, "target-linked": both_modes, "cc-lowest": ["lowest"], "cc-newest": ["newest"],
     }
+    return Ok(None)
+
+
+def assert_resolution_records() -> Result[None, str]:
+    """The candidate reads typed source demands and indexes both profiles, including empty and malformed roots."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    path = temporary.path().joinpath("source-resolution.comic")
+    issuer = "sha256:" + "".join(list.repeat("1", 64))
+    checksum = "sha256:" + "".join(list.repeat("2", 64))
+    unit = ResolutionUnit(loaf="crates-io/libc", version="0.2.190", archive_digest=checksum, domain="target",
+        features=["std"], target_predicates=[])
+    debug = ResolutionRoots(profile="debug", entries=["debug-root"])
+    release = ResolutionRoots(profile="release", entries=[])
+    resolution = OvenResolution(units=[unit], reused_roots=Some([release, debug]))
+    io_result(path.write_bytes(RecordCodec.comic([resolution])?))?
+    saved = read_resolution(path)?
+    assert reused_roots(saved)? == {"debug": ["debug-root"], "release": []}
+    pins = JsonValue.object({"crates-io/libc": JsonValue.object({"0.2.190": JsonValue.object({
+        "registry": JsonValue.string(issuer), "revision": JsonValue.string("3"),
+        "checksum": JsonValue.string(checksum),
+    })})})
+    index = RegistryIndex(
+        root=temporary.path(), issuer=issuer, archives=pins, alternatives={}, packages={}, root_key="",
+    )
+    selected = index.locked_archives(path)?
+    assert len(selected) == 1 and selected[0].loaf == unit.loaf and selected[0].version == unit.version
+    assert selected[0].revision == "3" and selected[0].checksum == checksum
+    mut wrong = unit.clone()
+    wrong.archive_digest = issuer
+    io_result(path.write_bytes(RecordCodec.comic([OvenResolution(units=[wrong], reused_roots=None)])?))?
+    assert index.locked_archives(path).is_err()
+    for roots in [None, Some([debug]), Some([debug, release, debug])]:
+        assert reused_roots(OvenResolution(units=[], reused_roots=roots)).is_err()
+    io_result(path.write_bytes(RecordCodec.comic([resolution, resolution])?))?
+    assert read_resolution(path).is_err()
+    return assert_handoff_forms(temporary.path())
+
+
+def assert_handoff_forms(root: Path) -> Result[None, str]:
+    """The file the conducting Oven wrote names its handoff form; neither or both is refused."""
+    directory = root.joinpath("handoffs")
+    make_directory(directory)?
+    assert seed_handoff(directory, "closure").is_err()
+    write(directory.joinpath("closure.json"), '{"release_roots": {"sha256:1": ["a"], "sha256:2": []}}')?
+    assert seed_handoff(directory, "closure")?
+    assert seed_release_roots(directory.joinpath("closure.json"))? == {"sha256:1": ["a"], "sha256:2": []}
+    write(directory.joinpath("closure.comic"), "")?
+    assert seed_handoff(directory, "closure").is_err()
+    io_result(directory.joinpath("closure.json").unlink())?
+    assert not seed_handoff(directory, "closure")?
     return Ok(None)

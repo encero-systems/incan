@@ -1,0 +1,74 @@
+"""Measure verification of distinct public fixtures after loading and decoding them once."""
+
+from rust::std::env import args
+from std.fs import Path
+from std.datetime import Instant
+from ed25519_vectors import octets
+from pub::records import Ed25519Verifier, verify_ed25519
+
+
+model VerificationCase:
+    """One public message and signature, decoded before the measured loop."""
+
+    message: bytes
+    signature: bytes
+
+
+def main() -> Result[None, str]:
+    """
+    Measure a TSV fixture whose first line is the public key and subsequent lines are message/signature hex.
+
+    1. Load and decode the requested distinct cases outside the measured interval.
+    2. Verify each case once and require the expected number of accepted signatures.
+    3. Print the elapsed nanoseconds and case count for an external comparison.
+    """
+    arguments: list[str] = [str(word) for word in args()]
+    if len(arguments) != 5:
+        return Err("usage: ed25519_bench FIXTURE COUNT valid|invalid held|once")
+    if arguments[3] not in ["valid", "invalid"]:
+        return Err("the benchmark expectation must be valid or invalid")
+    # 1. Fixture IO and hex decoding are outside the measured verification interval.
+    text = read(Path(arguments[1]))?
+    rows = text.strip().split("\n")
+    key = octets(rows[0])?
+    count = int(arguments[2])
+    if count <= 0 or count >= len(rows):
+        return Err("the benchmark count must select available distinct cases")
+    mut cases: list[VerificationCase] = []
+    for row in rows[1:count + 1]:
+        fields = row.split("\t")
+        if len(fields) != 2:
+            return Err("a benchmark row must contain message and signature hex")
+        cases.append(VerificationCase(message=octets(fields[0])?, signature=octets(fields[1])?))
+
+    # 2. Every valid and invalid case reaches the same verification entry point.
+    mut accepted = 0
+    start = Instant.now()
+    if arguments[4] == "held":
+        verifier = Ed25519Verifier.create(key)?
+        for sample in cases:
+            if verifier.verify(sample.message, sample.signature):
+                accepted += 1
+    elif arguments[4] == "once":
+        for sample in cases:
+            if verify_ed25519(key, sample.message, sample.signature):
+                accepted += 1
+    else:
+        return Err("the benchmark mode must be held or once")
+    elapsed = start.elapsed().total_nanoseconds()
+    mut expected = 0
+    if arguments[3] == "valid":
+        expected = count
+    if accepted != expected:
+        return Err(f"verification accepted {accepted} cases; expected {expected}")
+
+    # 3. The external harness retains each run and computes time per verification.
+    println(f"mode={arguments[4]} count={count} accepted={accepted} elapsed_ns={elapsed}")
+    return Ok(None)
+
+
+def read(path: Path) -> Result[str, str]:
+    """Read the public benchmark fixture without hiding an IO failure."""
+    match path.read_text("utf-8", "strict"):
+        Ok(text) => return Ok(text)
+        Err(error) => return Err(error.message())

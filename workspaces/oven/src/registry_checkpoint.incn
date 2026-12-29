@@ -3,6 +3,8 @@
 from registry_trust import Signature, StatementKind, Trust, verify_statement
 
 pub const DEFAULT_MAX_AGE_SECONDS: int = 7 * 24 * 60 * 60
+# How far a checkpoint may be dated after this machine's clock, for clocks that disagree by a little.
+pub const FUTURE_SKEW_SECONDS: int = 5 * 60
 
 
 pub model Checkpoint:
@@ -41,8 +43,11 @@ pub def verify_checkpoint(
             return Err("the registry checkpoint conflicts with the observed log head")
         if checkpoint.timestamp < previous.timestamp:
             return Err("the registry checkpoint is older than the observed checkpoint")
-    if checkpoint.timestamp > now:
-        return Err("the registry checkpoint is dated in the future")
+    if checkpoint.timestamp > now + FUTURE_SKEW_SECONDS:
+        return Err(
+            "the registry checkpoint is dated more than five minutes after this machine's clock; "
+            + "check the clock, then fetch the registry again",
+        )
     if online and now - checkpoint.timestamp > max_age_seconds:
         return Err("the registry checkpoint is older than the configured freshness bound")
     return Ok(checkpoint)
@@ -59,7 +64,7 @@ def checkpoint_payload(checkpoint: Checkpoint) -> bytes:
     return text.encode("utf-8")
 
 
-def digest(text: str) -> bool:
+pub def digest(text: str) -> bool:
     """Return whether text is one lowercase SHA-256 spelling."""
     if len(text) != 64:
         return false

@@ -1,6 +1,6 @@
 # Registry publication records
 
-This pure Incan Loaf defines the registry's published record models and one typed COMIC codec. Production sources perform no IO or signature verification. The supplied publisher models live in `common`, `events`, `event_*`, `statement`, `audit_feed`, `asset_manifest`, `policy`, `catalog`, `graph`, and `c_sysroot`. `registry_models` defines the real root and sparse index. Hosted workflow records are listed below.
+This pure Incan Loaf defines the registry's published record models and one typed COMIC codec. Production sources perform no IO. `ed25519` holds the one signature verification shared with Oven: `verify_ed25519(key, message, signature)` and `Ed25519Verifier.create(key)`, which decodes a key once for many signatures. It handles public values only and never signs. The supplied publisher models live in `common`, `events`, `event_*`, `statement`, `audit_feed`, `asset_manifest`, `policy`, `catalog`, `graph`, and `c_sysroot`. `registry_models` defines the real root and sparse index. Hosted workflow records are listed below.
 
 `RecordCodec.comic[T with Walk](values: list[T]) -> Result[bytes, str]` prints an ordered document with shared descriptions. `RecordCodec.read[T with Reconstruct](data: bytes) -> Result[list[T], str]` restores only the requested declared type. For example:
 

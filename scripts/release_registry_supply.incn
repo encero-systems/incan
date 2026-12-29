@@ -23,6 +23,9 @@ from release_git import command_text
 from release_helpers import read_json, replace_json
 from release_paths import placed_path
 from release_registry_index import RegistryIndex, enroll_index, prepare_index, quoted
+from release_registry_records import (
+    read_closure, read_resolution, release_roots, reused_roots, seed_handoff, seed_release_roots,
+)
 from release_support import digest, write_json
 
 const GENERATION: str = "registry-release-supply"
@@ -207,7 +210,7 @@ def refresh_locks(
 
 
 model RegistryLock:
-    """An authenticated source graph and its existing installed roots by profile."""
+    """An authenticated source graph and profile roots; `seed` marks a resolution in the seed Oven's JSON form."""
 
     path: Path
     digest: str
@@ -216,6 +219,7 @@ model RegistryLock:
     mode: str
     resolution: Path
     reused: Dict[str, list[str]]
+    seed: bool = false
 
 
 model RegistryPublication:
@@ -251,7 +255,7 @@ def resolve_and_publish(
         if len(missing) > 0:
             requested = [missing[key] for key in sorted(list(missing.keys()))]
             result = compile_profile(context, root, oven, index, requested, target, profile, rustc, environment)?
-            compiled = published_roots(result.closure, requested)?
+            compiled = published_roots(result, requested)?
             producers.append(result)
         for lock in locks:
             for entry in profile_roots(lock, profile, compiled):
@@ -341,7 +345,7 @@ def stage_locked_archives(
     """Stage each authenticated source once for the locks with native work pending."""
     mut archives: Dict[str, ArchiveUnit] = {}
     for lock in locks:
-        for unit in index.locked_archives(lock.resolution)?:
+        for unit in index.locked_archives(lock.resolution, seed=lock.seed)?:
             archives[unit.checksum] = unit
     if len(archives) > 0:
         enroll_index(context.home, index)?
@@ -380,24 +384,36 @@ def lock_carrier(
     document = TomlValue.parse(text).map_err((error) => f"{lock.0}: {error.message()}")?
     compiler = document.get[str]("toolchain.identity").map_err((error) => f"{lock.0}: {error.message()}")?
     graph = document.get[str]("graph").map_err((error) => f"{lock.0}: {error.message()}")?
-    resolution = project.joinpath("source-resolution.json")
-    roots = json_result(read_json(resolution)?.require("reused_roots"))?
-    reused = {
-        profile: [json_result(item.expect_str())? for item in required_items(roots, profile)?]
-        for profile in ["debug", "release"]
-    }
+    seed = seed_handoff(project, "source-resolution")?
+    mut resolution = project.joinpath("source-resolution.comic")
+    mut reused: Dict[str, list[str]] = {}
+    if seed:
+        resolution = project.joinpath("source-resolution.json")
+        roots = json_result(read_json(resolution)?.require("reused_roots"))?
+        reused = {
+            profile: [json_result(item.expect_str())? for item in required_items(roots, profile)?]
+            for profile in ["debug", "release"]
+        }
+    else:
+        reused = reused_roots(read_resolution(resolution)?)?
     return Ok(RegistryLock(
         path=lock, digest=digest(lock)?, compiler=compiler, graph=graph, mode=mode,
-        resolution=resolution, reused=reused,
+        resolution=resolution, reused=reused, seed=seed,
     ))
 
 
-def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str, list[str]], str]:
+def published_roots(
+    producer: RegistryProducerSelection, locks: list[RegistryLock],
+) -> Result[Dict[str, list[str]], str]:
     """Bind each missing source graph to the producer's actual root identities for its exact lock bytes."""
-    document = json_result(read_json(closure)?.require("release_roots"))?
+    document = match producer.seed:
+        true => seed_release_roots(producer.closure)?
+        false => release_roots(read_closure(producer.closure)?)?
     mut roots: Dict[str, list[str]] = {}
     for lock in locks:
-        entries = [json_result(item.expect_str())? for item in required_items(document, "sha256:" + lock.digest)?]
+        entries = match document.get("sha256:" + lock.digest):
+            Some(value) => value
+            None => return Err(f"{lock.path.0}: the registry publisher omitted the selected lock")
         if len(entries) != 1:
             return Err(f"{lock.path.0}: the registry publisher did not produce one selected root")
         roots[lock.graph] = entries
@@ -423,8 +439,12 @@ def compile_profile(
     for lock in locks:
         if digest(lock.path)? != lock.digest or lock.compiler != compiler:
             return Err(f"{lock.path.0}: registry locks changed or selected different compilers")
+    seed = seed_handoff(output, "closure")?
+    document = match seed:
+        true => "closure.json"
+        false => "closure.comic"
     return Ok(RegistryProducerSelection(
-        closure=output.joinpath("closure.json"),
+        closure=output.joinpath(document), seed=seed,
         lock_sha256=[lock.digest for lock in locks],
         compiler=compiler,
         rustc=rustc,

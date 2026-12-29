@@ -1,0 +1,333 @@
+"""Authenticate segmented registry COMIC feeds while reusing verified sealed prefixes."""
+
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.fs import Path
+from pub::incan_registry_contract import FileStatement, RecordCodec, Event, EventFile
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from pub::incan_registry_contract.audit_feed import (
+    Checkpoint as FeedCheckpoint, Envelope, FeedHead, FeedSegment, SEGMENT_SIZE, SegmentSummary, Statement, Transition,
+)
+from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS, digest, verify_checkpoint
+from registry_feed_lines import FeedEnvelope, transition_seed
+from registry_feed_state import FeedState, event_digest, event_file, event_subject, signature
+from registry_advisory import VerifiedAdvisory
+from registry_revocation import VerifiedRevocation
+from registry_trust import Root, StatementKind, VerifiedStatement, verify_digest
+from files import read_bytes
+from pub::incan_platform.error_text import io_result
+
+
+# A head is one COMIC document within the codec's allowance; a segment holds at most `SEGMENT_SIZE` bounded envelopes.
+pub const HEAD_BYTES: int = 67108864
+pub const SEGMENT_BYTES: int = 4194304
+# A file statement is one small record beside its file.
+pub const STATEMENT_BYTES: int = 65536
+
+
+pub model PackagePosition:
+    """The feed sequence of the latest event envelope about one package, `scope/name`."""
+
+    pub package: str
+    pub sequence: int
+
+
+pub model FeedObservation:
+    """The Bakery-owned verified prefix, signed head and security projection needed for bounded replay."""
+
+    pub head: FeedHead
+    pub security: list[Envelope]
+    pub transition_floor: str
+    # Sorted by package; an index statement older than its package's position is stale.
+    pub positions: list[PackagePosition] = []
+
+
+pub model VerifiedAudit:
+    """Authenticated findings released only after the checkpoint, ancestry and transition verify."""
+
+    pub registry: str
+    pub checkpoint: Checkpoint
+    pub advisories: list[VerifiedAdvisory]
+    pub revocations: list[VerifiedRevocation]
+    pub observation: FeedObservation
+    pub authority: FeedState
+
+
+pub class FeedReader:
+    """Bind every document, segment and observation to one operator-pinned root."""
+
+    pub root: Root
+
+    pub def read(
+        self, directory: Path, observed: Option[FeedObservation], now: int,
+        online: bool = true, max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS, floor: int = 0,
+    ) -> Result[VerifiedAudit, str]:
+        """Read a local served-base mirror; segment IO stays lazy, and no file is read before its size is checked."""
+        head = bounded_read(directory.joinpath("audit/v2/head.comic"), HEAD_BYTES, "feed head")?
+        return self.verify(head, (number) => bounded_read(directory.joinpath(segment_file(number)), SEGMENT_BYTES,
+            "feed segment"), observed, now, online, max_age_seconds, floor)
+
+    pub def verify(
+        self, data: bytes, fetch: Callable[(int) -> Result[bytes, str]], observed: Option[FeedObservation], now: int,
+        online: bool = true, max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS, floor: int = 0,
+    ) -> Result[VerifiedAudit, str]:
+        """
+        1. Admit the typed head, migration floor and previously authenticated authority projection.
+        2. Compare sealed summaries and fetch only segments intersecting or extending the observed prefix.
+        3. Authenticate the transition and final checkpoint before releasing findings or an observation.
+        """
+        # 1. The root comes from configuration; a served document cannot choose it.
+        head = RecordCodec.one[FeedHead](data)?
+        checkpoint = header(self.root, head)?
+        mut state = FeedState(root=self.root)
+        mut length = 0
+        mut previous: Option[Checkpoint] = None
+        seed = transition_seed(self.root.registry, head.transition)?
+        saved_prefix = observed
+        if saved_prefix is None and checkpoint.length < floor:
+            return Err(f"the registry feed ends at length {checkpoint.length}, short of the {floor} envelopes this "
+                + "toolchain was released with; the copy is older than the toolchain's own, so fetch the registry "
+                + "again or use another mirror")
+        if let Some(saved) = saved_prefix:
+            if not same_transition(saved.head.transition, head.transition) or saved.transition_floor != seed:
+                return Err("the registry head conflicts with the observed transition")
+            prior_checkpoint = header(self.root, saved.head)?
+            previous = Some(prior_checkpoint)
+            length = prior_checkpoint.length
+            if checkpoint.length < length:
+                return Err("the registry checkpoint rolls back the observed log length")
+            state = restored(self.root, saved)?
+            prior_signed = signed_checkpoint(saved.head)?
+            prior_signer = state.active(prior_signed.key, "checkpoint")?
+            _ = verify_checkpoint(prior_signer, prior_checkpoint, signature(prior_signed.signature)?,
+                None, now, online=false)?
+        # The evolving chain needs its own 64-byte value while the durable migration floor stays fixed.
+        mut chain = seed.clone()
+        mut prefix_checked = length == 0
+
+        # 2. Each fetched segment owns one decode lifetime; sealed predecessors are compared without opening them.
+        for index in range(len(head.segments)):
+            summary = head.segments[index]
+            end = summary.first_sequence + summary.count - 1
+            if let Some(saved) = saved_prefix:
+                if end <= length and summary.count == SEGMENT_SIZE:
+                    if index >= len(saved.head.segments) or not same_summary(summary, saved.head.segments[index]):
+                        return Err("the registry sealed segment conflicts with the observed prefix")
+                    chain = summary.head
+                    if end == length:
+                        prefix_checked = true
+                    continue
+            raw = fetch(index + 1)?
+            if len(raw) > SEGMENT_BYTES:
+                return Err(f"registry feed segment {index + 1} is over its {SEGMENT_BYTES}-byte limit; fetch it again")
+            if "sha256:" + hexlify(sha256.digest(raw)) != summary.digest:
+                return Err("the registry segment bytes do not match the head digest")
+            segment = RecordCodec.one[FeedSegment](raw)?
+            if segment.registry != self.root.registry or segment.first_sequence != summary.first_sequence:
+                return Err("the registry segment identity or first sequence does not match its summary")
+            if segment.previous_head != chain or len(segment.envelopes) != summary.count:
+                return Err("the registry segment prefix or count does not match its summary")
+            for offset in range(len(segment.envelopes)):
+                envelope = segment.envelopes[offset]
+                sequence = summary.first_sequence + offset
+                fields = FeedEnvelope(value=envelope)
+                if fields.sequence() != sequence:
+                    return Err(f"the registry audit event sequence must be {sequence}")
+                lines = fields.accumulator_lines(chain)?
+                chain = hexlify(sha256.digest(lines.encode("utf-8")))
+                if sequence == length:
+                    if let Some(prior) = previous:
+                        if chain != prior.head:
+                            return Err("the registry checkpoint conflicts with the observed log prefix")
+                    prefix_checked = true
+                if sequence > length:
+                    state.admit(envelope)?
+            if chain != summary.head:
+                return Err("the registry segment accumulator does not match its summary")
+        if not prefix_checked or chain != checkpoint.head:
+            return Err("the registry feed accumulator does not match the signed log head")
+
+        # 3. Only a fully verified extension may become the durable observation.
+        if state.transition(head.transition)? != seed:
+            return Err("the registry transition seed is inconsistent")
+        signer = state.active(signed_checkpoint(head)?.key, "checkpoint")?
+        verified = verify_checkpoint(signer, checkpoint, signature(signed_checkpoint(head)?.signature)?,
+            previous, now, max_age_seconds, online)?
+        observation = FeedObservation(head=head, security=state.security.clone(), transition_floor=seed,
+            positions=positions(state.latest))
+        return Ok(VerifiedAudit(registry=self.root.registry, checkpoint=verified, advisories=state.advisories,
+            revocations=state.revocations, authority=state, observation=observation))
+
+    pub def retained(self, saved: FeedObservation, now: int) -> Result[VerifiedAudit, str]:
+        """Reauthenticate cached security facts and the checkpoint, with only the online age bound omitted."""
+        state = restored(self.root, saved)?
+        checkpoint = header(self.root, saved.head)?
+        signed = signed_checkpoint(saved.head)?
+        signer = state.active(signed.key, "checkpoint")?
+        verified = verify_checkpoint(signer, checkpoint, signature(signed.signature)?, None, now, online=false)?
+        return Ok(VerifiedAudit(registry=self.root.registry, checkpoint=verified, advisories=state.advisories,
+            revocations=state.revocations, observation=saved, authority=state))
+
+    pub def file_statement(
+        self, audit: VerifiedAudit, data: bytes, payload: bytes, kind: FileKind, path: str,
+    ) -> Result[VerifiedStatement, str]:
+        """
+        Verify one fetched file by the statement served beside it.
+
+        1. Check the statement's registry, kind and position, and that its digest is the fetched bytes'.
+        2. Verify its signature over the path the caller fetched, so a statement for another file is refused.
+        3. Refuse an index signed before the latest event about its package: a stale copy could hide a yank.
+        """
+        # 1. A manifest or policy keeps its early statement while its bytes do not change.
+        value = RecordCodec.one[FileStatement](data).map_err((reason) => f"{path}.statement: {reason}")?
+        if value.registry != self.root.registry or audit.registry != self.root.registry or value.kind != kind:
+            return Err(f"{path}.statement: the registry file statement has the wrong registry or kind")
+        if value.sequence < 1 or value.sequence > audit.checkpoint.length:
+            return Err(f"{path}.statement: the statement lies outside the verified checkpoint; "
+                + "fetch the registry again")
+        actual = hexlify(sha256.digest(payload))
+        if value.payload_sha256 != actual:
+            return Err(f"{path}: the file does not match its signed statement; fetch it again")
+        # 2. The verifier supplies the path; the statement itself holds none.
+        signer = audit.authority.signer_at(value.key, value.sequence)?
+        selected = match kind:
+            FileKind.Index => StatementKind.Index
+            FileKind.Manifest => StatementKind.Manifest
+            FileKind.Policy => StatementKind.Policy
+        verified = verify_digest(signer, selected, value.sequence, actual, signature(value.signature)?, path=Some(path))
+            .map_err((reason) => f"{path}: {reason}")?
+        # 3. Index statements are signed again whenever an event changes their package.
+        if kind == FileKind.Index:
+            if not path.startswith("index/"):
+                return Err(f"{path}: an index statement must name a file below index/")
+            package = path[6:]
+            if let Some(latest) = audit.authority.latest.get(package):
+                if latest > value.sequence:
+                    return Err(f"{path}: the index was signed at feed length {value.sequence}, before the event at "
+                        + f"sequence {latest} that changed {package}; this copy is stale, so fetch the registry "
+                        + "again or use another mirror")
+        return Ok(verified)
+
+    pub def event(self, audit: VerifiedAudit, statement: Statement, payload: bytes) -> Result[Event, str]:
+        """Bind fetched event bytes and their closed payload kind to an authenticated feed statement."""
+        if (audit.registry != self.root.registry or statement.sequence < 1
+            or statement.sequence > audit.checkpoint.length):
+            return Err("the registry event lies outside the authenticated checkpoint")
+        event_file(statement.file, statement.kind.value(), statement.event_id,
+            audit.authority.log_position(statement.sequence))?
+        named = event_subject(statement.kind, statement.subject)?
+        signer = audit.authority.signer_at(statement.key, statement.sequence)?
+        actual = hexlify(sha256.digest(payload))
+        if event_digest(statement.event_id)? != actual:
+            return Err("the registry event digest does not match the fetched file")
+        _ = verify_digest(signer, StatementKind.Event, statement.sequence, actual, signature(statement.signature)?,
+            subject=Some(named))?
+        event = EventFile.read(statement.kind.value(), payload)?
+        match event:
+            Event.Advisory(_) => return Err("an advisory requires its own registry envelope")
+            _ => return Ok(event)
+
+
+def signed_checkpoint(head: FeedHead) -> Result[FeedCheckpoint, str]:
+    """An unsigned head never establishes a trust observation."""
+    match head.checkpoint:
+        Some(value) => return Ok(value)
+        None => return Err("the registry feed has no signed checkpoint")
+
+
+def header(root: Root, head: FeedHead) -> Result[Checkpoint, str]:
+    """Validate complete segment coverage and digest spellings before any segment IO."""
+    if head.registry != root.registry:
+        return Err("the audit document does not match the pinned registry")
+    signed = signed_checkpoint(head)?
+    mut length = 0
+    for index in range(len(head.segments)):
+        segment = head.segments[index]
+        if segment.first_sequence != length + 1 or segment.count < 1 or segment.count > SEGMENT_SIZE:
+            return Err("the registry segment summary has a sequence gap or invalid count")
+        if index < len(head.segments) - 1 and segment.count != SEGMENT_SIZE:
+            return Err("a nonfinal registry segment is not sealed")
+        if not digest(segment.head):
+            return Err("the registry segment summary head is malformed")
+        _ = event_digest(segment.digest)?
+        length += segment.count
+    if length != signed.length:
+        return Err("the returned audit segments do not match the signed log length")
+    if let Some(transition) = head.transition:
+        if transition.signature is None:
+            return Err("the registry transition is unsigned")
+        if signed.length < transition.previous_length:
+            return Err("the returned audit segments do not match the signed log length")
+        if signed.timestamp < transition.previous_timestamp:
+            return Err("the registry checkpoint predates its transition floor")
+    return Ok(Checkpoint(head=signed.head, length=signed.length, timestamp=signed.timestamp))
+
+
+def restored(root: Root, saved: FeedObservation) -> Result[FeedState, str]:
+    """Recheck signatures in the authenticated Bakery projection without decoding earlier segment documents."""
+    checkpoint = header(root, saved.head)?
+    mut state = FeedState(root=root)
+    mut sequence = 0
+    for envelope in saved.security:
+        fields = FeedEnvelope(value=envelope)
+        position = fields.sequence()
+        if position <= sequence or position > checkpoint.length:
+            return Err("the retained registry security projection is out of sequence")
+        match envelope:
+            Envelope.Statement(_) => return Err("the retained registry projection contains an ordinary statement")
+            _ => pass
+        _ = fields.accumulator_lines("")?
+        state.admit(envelope)?
+        sequence = position
+    if state.transition(saved.head.transition)? != saved.transition_floor:
+        return Err("the retained registry transition floor does not verify")
+    mut previous = ""
+    for position in saved.positions:
+        if position.package <= previous or position.sequence < 1 or position.sequence > checkpoint.length:
+            return Err("the retained registry package positions are out of order")
+        previous = position.package.clone()
+        state.latest[position.package] = position.sequence
+    return Ok(state)
+
+
+def positions(latest: Dict[str, int]) -> list[PackagePosition]:
+    """The latest event sequence of each package, sorted by package for one canonical record."""
+    return [PackagePosition(package=package, sequence=latest[package]) for package in sorted(latest.keys())]
+
+
+pub def bounded_read(path: Path, limit: int, what: str) -> Result[bytes, str]:
+    """Read a registry file only after its size is within `limit`, so an oversized copy is never held in memory."""
+    size = io_result(io_result(path.stat())?.size())?
+    if size > limit:
+        return Err(f"{path.0}: the registry {what} is {size} bytes, over its {limit}-byte limit; the copy is "
+            + "damaged or is not this registry's, so fetch it again")
+    data = read_bytes(path)?
+    if len(data) > limit:
+        return Err(f"{path.0}: the registry {what} grew past its {limit}-byte limit while it was read; fetch it again")
+    return Ok(data)
+
+
+def same_summary(left: SegmentSummary, right: SegmentSummary) -> bool:
+    """Every sealed-summary field is part of the prefix reuse key."""
+    return (left.first_sequence == right.first_sequence and left.count == right.count
+        and left.head == right.head and left.digest == right.digest)
+
+
+pub def segment_file(number: int) -> str:
+    """Name a segment below the served base with the publisher's six-digit convention."""
+    digits = str(number)
+    return "audit/v2/segments/" + "".join(list.repeat("0", max([0, 6 - len(digits)]))) + digits + ".comic"
+
+
+def same_transition(left: Option[Transition], right: Option[Transition]) -> bool:
+    """Presence and every signed transition field are immutable after a segmented observation."""
+    match left:
+        None => return right is None
+        Some(prior) =>
+            match right:
+                None => return false
+                Some(current) => return (prior.previous_feed == current.previous_feed
+                    and prior.previous_head == current.previous_head
+                    and prior.previous_length == current.previous_length
+                    and prior.previous_timestamp == current.previous_timestamp and prior.key == current.key
+                    and prior.signature == current.signature)

@@ -1,17 +1,14 @@
 """Pinned RFC 125 registry roots, delegated signing keys and signed registry statements."""
 
 from std.encoding.hex import hexlify
-from std.hash import sha256, sha384
-from ecdsa import Curve, verify as verify_ecdsa
-from ed25519 import verify as verify_ed25519
+from std.hash import sha256
+from pub::incan_registry_contract import Ed25519Verifier
 
 
 pub enum KeyKind(str):
-    """Registry key algorithms Oven verifies."""
+    """Registry key algorithms Oven verifies: RFC 125 registries sign with Ed25519 alone."""
 
     Ed25519 = "ed25519"
-    EcdsaP256 = "ecdsa-p256"
-    EcdsaP384 = "ecdsa-p384"
 
 
 pub enum StatementKind(str):
@@ -20,6 +17,7 @@ pub enum StatementKind(str):
     Event = "event"
     Index = "index"
     Manifest = "manifest"
+    Policy = "policy"
     Checkpoint = "checkpoint"
 
 
@@ -31,26 +29,26 @@ pub model Key:
 
 
 pub model Signature:
-    """A signature: `raw` for Ed25519, or the two integers for ECDSA."""
+    """A raw 64-byte Ed25519 signature."""
 
     pub raw: bytes
-    pub r: bytes
-    pub s: bytes
 
 
 pub model Root:
-    """A root key whose digest matches the operator-pinned registry identity."""
+    """A root key whose digest matches the operator-pinned registry identity, with its one held verifier."""
 
     pub registry: str
     pub key: Key
+    pub verifier: Ed25519Verifier
 
 
 pub model Trust:
-    """A registry key authorized by the pinned root."""
+    """A registry key authorized by the pinned root, with its one held verifier for every signature it made."""
 
     pub registry: str
     pub key: Key
     pub key_id: str
+    pub verifier: Ed25519Verifier
 
 
 pub model VerifiedStatement:
@@ -70,7 +68,7 @@ pub def pin(expected_registry: str, root_key: Key) -> Result[Root, str]:
     identifier = key_identifier(root_key)
     if expected_registry != identifier:
         return Err("the registry root key does not match its pinned identity")
-    return Ok(Root(registry=identifier, key=root_key))
+    return Ok(Root(registry=identifier, key=root_key, verifier=key_verifier(root_key)?))
 
 
 pub def delegate(root: Root, signing_key: Key, signature: Signature) -> Result[Trust, str]:
@@ -78,9 +76,10 @@ pub def delegate(root: Root, signing_key: Key, signature: Signature) -> Result[T
     if not valid_key(signing_key):
         return Err("the registry signing key is malformed")
     payload = delegation_payload(root.registry, signing_key)
-    if not verifies(root.key, payload, signature):
+    if not verifies(root.verifier, payload, signature):
         return Err("the registry root did not authorize its signing key")
-    return Ok(Trust(registry=root.registry, key=signing_key, key_id=key_identifier(signing_key)))
+    return Ok(Trust(registry=root.registry, key=signing_key, key_id=key_identifier(signing_key),
+        verifier=key_verifier(signing_key)?))
 
 
 pub def verify_statement(
@@ -94,8 +93,27 @@ pub def verify_statement(
     if sequence < 0:
         return Err("a registry statement has a negative sequence")
     digest = hexlify(sha256.digest(payload))
-    signed = statement_payload(trust.registry, trust.key_id, kind, sequence, digest)
-    if not verifies(trust.key, signed, signature):
+    return verify_digest(trust, kind, sequence, digest, signature)
+
+
+pub def verify_digest(
+    trust: Trust, kind: StatementKind, sequence: int, digest: str, signature: Signature,
+    path: Option[str] = None, subject: Option[StatementSubject] = None,
+) -> Result[VerifiedStatement, str]:
+    """
+    Verify an already computed payload digest; fetched file bytes must be checked against it separately.
+
+    A file statement signs the path the caller asked for, and an ordinary event statement signs its event's subject.
+    """
+    if sequence < 0:
+        return Err("a registry statement has a negative sequence")
+    if len(digest) != 64:
+        return Err("the registry statement payload digest is malformed")
+    for char in digest:
+        if char not in "0123456789abcdef":
+            return Err("the registry statement payload digest is malformed")
+    signed = statement_payload(trust.registry, trust.key_id, kind, sequence, digest, path, subject)?
+    if not verifies(trust.verifier, signed, signature):
         return Err("the registry statement signature does not verify")
     return Ok(
         VerifiedStatement(
@@ -118,7 +136,7 @@ pub def verify_root_revocation(
     """Verify a delegated-key revocation under the pinned root, never under the delegated key itself."""
     if sequence < 0 or key_id == "" or reason == "" or "\n" in reason or "\r" in reason:
         return Err("the registry signing-key revocation is malformed")
-    if not verifies(root.key, root_revocation_payload(root.registry, key_id, sequence, reason), signature):
+    if not verifies(root.verifier, root_revocation_payload(root.registry, key_id, sequence, reason), signature):
         return Err("the registry root did not authorize the signing-key revocation")
     return Ok(None)
 
@@ -146,17 +164,34 @@ pub def delegation_payload(registry: str, key: Key) -> bytes:
     return text.encode("utf-8")
 
 
-pub def statement_payload(registry: str, key_id: str, kind: StatementKind, sequence: int, digest: str) -> bytes:
-    """Canonical signed envelope for one registry statement payload."""
-    text = (
-        "incan-registry-statement-v1\n" +
-        f"registry={registry}\n" +
-        f"key={key_id}\n" +
-        f"kind={kind.value()}\n" +
-        f"sequence={sequence}\n" +
-        f"payload-sha256={digest}\n"
-    )
-    return text.encode("utf-8")
+pub model StatementSubject:
+    """The signed subject of an ordinary event: `package` is `<scope>/<name>`, or `<scope>/` for a scope-only event."""
+
+    pub package: str
+    pub version: str
+
+
+pub def statement_payload(
+    registry: str, key_id: str, kind: StatementKind, sequence: int, digest: str,
+    path: Option[str] = None, subject: Option[StatementSubject] = None,
+) -> Result[bytes, str]:
+    """
+    Canonical signed lines of one registry statement.
+
+    A file statement adds `path=` after `kind=`; an ordinary event statement adds `package=` and `version=` after
+    `sequence=`. Advisory, revocation and checkpoint statements add neither.
+    """
+    mut lines = ["incan-registry-statement-v1", f"registry={registry}", f"key={key_id}", f"kind={kind.value()}"]
+    if let Some(file) = path:
+        lines.append(f"path={file}")
+    lines.append(f"sequence={sequence}")
+    if let Some(named) = subject:
+        lines += [f"package={named.package}", f"version={named.version}"]
+    lines.append(f"payload-sha256={digest}")
+    for line in lines:
+        if "\n" in line or "\r" in line:
+            return Err("a registry statement path or subject must be a single line")
+    return Ok(("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def key_identifier(key: Key) -> str:
@@ -166,24 +201,14 @@ def key_identifier(key: Key) -> str:
 
 def valid_key(key: Key) -> bool:
     """Reject public-key encodings that cannot belong to their declared algorithm."""
-    match key.kind:
-        KeyKind.Ed25519 => return len(key.material) == 32
-        KeyKind.EcdsaP256 => return len(key.material) == 65 and int(key.material[0]) == 4
-        KeyKind.EcdsaP384 => return len(key.material) == 97 and int(key.material[0]) == 4
+    return len(key.material) == 32
 
 
-def verifies(key: Key, payload: bytes, signature: Signature) -> bool:
-    """Verify one canonical payload under its declared key algorithm."""
-    match key.kind:
-        KeyKind.Ed25519 =>
-            if len(signature.r) != 0 or len(signature.s) != 0:
-                return false
-            return verify_ed25519(key.material, payload, signature.raw)
-        KeyKind.EcdsaP256 =>
-            if len(signature.raw) != 0:
-                return false
-            return verify_ecdsa(Curve.P256, key.material, sha256.digest(payload), signature.r, signature.s)
-        KeyKind.EcdsaP384 =>
-            if len(signature.raw) != 0:
-                return false
-            return verify_ecdsa(Curve.P384, key.material, sha384.digest(payload), signature.r, signature.s)
+pub def key_verifier(key: Key) -> Result[Ed25519Verifier, str]:
+    """Prepare the one verifier a key's signatures are checked with; a key that cannot verify is refused here."""
+    return Ed25519Verifier.create(key.material).map_err((reason) => f"the registry key {key_identifier(key)}: {reason}")
+
+
+pub def verifies(verifier: Ed25519Verifier, payload: bytes, signature: Signature) -> bool:
+    """Verify one canonical payload under a key's held verifier."""
+    return verifier.verify(payload, signature.raw)

@@ -19,10 +19,16 @@ pub model Advisory:
     pub action: AdvisoryAction
     pub reason: str
     pub sequence: int
+    # A withdrawal's own event id is `identifier`; this names the advisory event it clears.
+    pub withdraws: Option[str] = None
 
 
 pub model VerifiedAdvisory:
-    """An advisory event authenticated by a root-delegated registry key."""
+    """
+    An advisory event authenticated by a root-delegated registry key.
+
+    `identifier` is the advisory it is about: a publication's own event id, or the one a withdrawal clears.
+    """
 
     pub registry: str
     pub identifier: str
@@ -39,12 +45,15 @@ pub def verify_advisory(trust: Trust, advisory: Advisory, signature: Signature) 
         return Err("the registry advisory has a negative sequence")
     if not plain(advisory.identifier) or not plain(advisory.package) or not plain(advisory.version) or not plain(advisory.reason):
         return Err("the registry advisory is malformed")
+    if let Some(withdrawn) = advisory.withdraws:
+        if not plain(withdrawn):
+            return Err("the registry advisory is malformed")
     payload = advisory_payload(advisory)
     _ = verify_statement(trust, StatementKind.Event, advisory.sequence, payload, signature)?
     return Ok(
         VerifiedAdvisory(
             registry=trust.registry,
-            identifier=advisory.identifier,
+            identifier=advisory.withdraws.unwrap_or(advisory.identifier),
             package=advisory.package,
             version=advisory.version,
             action=advisory.action,
@@ -97,6 +106,8 @@ def advisory_payload(advisory: Advisory) -> bytes:
         f"action={advisory.action.value()}\n" +
         f"reason={advisory.reason}\n"
     )
+    if let Some(withdrawn) = advisory.withdraws:
+        return (text + f"withdraws={withdrawn}\n").encode("utf-8")
     return text.encode("utf-8")
 
 

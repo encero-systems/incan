@@ -24,3 +24,6 @@ incan_mir_plan = { path = "../../loaves/compiler/incan_mir_plan" }
 # Oven integration tests start compiler workers and communicate over local sockets.
 [tool.incan.authority.environments.test]
 mode = "permissive"
+
+[envs.test.dependencies]
+registry_fixtures = { path = "../../loaves/toolchain/incan_registry_contract/tests/fixture_writer" }

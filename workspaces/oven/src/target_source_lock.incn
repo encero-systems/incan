@@ -15,13 +15,14 @@ The index projection's public root names the issuing registry; every candidate i
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract import OvenResolution, RecordCodec, ResolutionRoots
 from std.tempfile import TemporaryDirectory
 from registry_index_reader import IndexReader
 from pub::incan_platform.error_text import io_result
 from bootstrap_source_activation import source_for
 from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
 from intake import ManifestReader
-from files import json_text, read, read_json
+from files import read_bytes, read_json
 from home_paths import TOOLCHAIN
 from json_fields import required_items, required_text
 from loaf_local_graph import (
@@ -36,7 +37,7 @@ from lock_format import (
     LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
 )
 from project_lock import LockCommand, LockResult, reconcile_source_lock, relative_path, root_project, selected_mode
-from publication import publish
+from publication import publish_binary
 from project_files import discover_project_file
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
@@ -45,7 +46,6 @@ from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
-from error_text import json_result
 
 pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
 const PLAN_SCHEMA: str = "incan.target-sources/1"
@@ -120,26 +120,26 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
         return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=false))
     if changed:
         write_lock(path, lock)?
-    mut report = issued_source_resolution(lock)?
+    mut report = issued_source_resolution(lock)
     if let Some(upstream) = plan.upstream:
         report = release_resolution(report, lock, toolchain.registry_units, configuration.triple, upstream)?
-    resolution = root.joinpath("source-resolution.json")
-    if not resolution.is_file() or read(resolution)? != report:
-        publish(resolution, report)?
+    resolution = root.joinpath("source-resolution.comic")
+    encoded = RecordCodec.comic([report])?
+    if not resolution.is_file() or read_bytes(resolution)? != encoded:
+        publish_binary(resolution, encoded)?
     return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=changed))
 
 
-def release_resolution(report: str, lock: OvenLock, closure: str, target: str, upstream: JsonValue) -> Result[str, str]:
+def release_resolution(
+    report: OvenResolution, lock: OvenLock, closure: str, target: str, upstream: JsonValue,
+) -> Result[OvenResolution, str]:
     """Keep the plan's exact previously compiled root entries beside its ordinary source archive demands."""
     registry = read_registry_units(Path(closure), use_project_lock=false)?
-    mut roots: Dict[str, JsonValue] = {}
+    mut roots: list[ResolutionRoots] = []
     for profile in ["debug", "release"]:
         reuse: ReleaseRegistryReuse = release_registry_reuse(lock, registry, upstream, target, profile)?
-        roots[profile] = JsonValue.array([JsonValue.string(entry) for entry in reuse.root_entries()])
-    document = json_result(JsonValue.parse(report).and_then((value) => value.expect_object()))?
-    mut fields = document.clone()
-    fields["reused_roots"] = JsonValue.object(roots)
-    return json_text(JsonValue.object(fields))
+        roots.append(ResolutionRoots(profile=profile, entries=reuse.root_entries()))
+    return Ok(OvenResolution(units=report.units, reused_roots=Some(roots)))
 
 
 def carrier_lock(
