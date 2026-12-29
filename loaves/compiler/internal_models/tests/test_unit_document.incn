@@ -31,6 +31,7 @@ pub def test_unit_document() -> Result[None, str]:
         project_root="/p",
         source_root="/p/src",
         package="unit-fixture",
+        native_crate="unit_fixture",
         standalone_script=false,
         registry_id=Some("test"),
         version="1.0.0",
@@ -41,7 +42,7 @@ pub def test_unit_document() -> Result[None, str]:
         active_features=["fast"],
         loaves=[UnitLoafRecord(
             key="key", name="l", dir="/loaves/l", standard=false, toolchain_provided=true, source_root=Some("/l/src"),
-            admitted_copy=true,
+            admitted_copy=true, native_crate="__incan_lib_l",
         )],
         rust_crates=[],
         contract_models=[],
@@ -88,5 +89,5 @@ pub def test_unit_document() -> Result[None, str]:
     assert decode_unit_document(b"{}").is_err()
     text = unit_document_text(encoded)?
     assert "graph_rust_demand" in text and "demanded-graph.rustabi" in text, text
-    assert unit_schema() == "incan.compiler-unit/4"
+    assert unit_schema() == "incan.compiler-unit/5"
     return Ok(None)

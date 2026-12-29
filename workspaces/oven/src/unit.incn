@@ -1,6 +1,6 @@
 """
 The unit description (DD-0008): everything the compiler knows about one unit, as Oven describes it. The compiler reads
-no manifest; it reads this. `record()` builds the typed unit record (`incan.compiler-unit/4`) the compiler decodes.
+no manifest; it reads this. `record()` builds the typed unit record (`incan.compiler-unit/5`) the compiler decodes.
 """
 
 from request_environment import get_or
@@ -21,6 +21,7 @@ from git_store import GitStore
 from home import StandardPackage, dependency_artifact_dir, standard_artifact_dir, standard_packages
 from intake import LocalIntake, LocalProject, ManifestReader, intake, read_project, source_root_of
 from rust_manifest import RustFacet
+from library_crate import project_library_crate
 from workspace_inheritance import stands_alone
 from loaf_local_graph import LocalDemand, LocalFacet, root_purpose
 from rust::std::io import Write, stdout
@@ -47,6 +48,8 @@ pub model UnitLoaf:
     # package's name.
     pub key: str
     pub name: str
+    # The crate its producer compiles its library as (`library_crate`), which the unit binds and the compiler reads.
+    pub native_crate: str
     # Its artifact directory for the unit's profile.
     pub dir: str
     pub standard: bool
@@ -66,7 +69,7 @@ pub model UnitLoaf:
 
     pub def native_library(self) -> Path:
         """Locate the archive under the publisher's native crate name."""
-        return Path(self.dir).joinpath(f"lib{native_crate_name(self.name)}.rlib")
+        return Path(self.dir).joinpath(f"lib{self.native_crate}.rlib")
 
     pub def native_closure(self) -> Path:
         """Locate the closure under the publisher's artifact stem."""
@@ -82,6 +85,7 @@ pub model UnitLoaf:
             toolchain_provided=self.toolchain_provided,
             source_root=self.source_root,
             admitted_copy=self.admitted_copy,
+            native_crate=self.native_crate,
         )
 
 
@@ -118,6 +122,9 @@ pub model UnitDescription:
     # The selected member and authored project are keyed by the same immutable library directory the Loaf links.
     pub provider_call_shapes: Dict[str, tuple[str, FactFile]] = {}
     pub package: str
+    # The crate the project's Incan library is compiled as (`library_crate`); empty outside a project, where a library
+    # takes the package's native crate name.
+    pub library_crate: str = ""
     pub standalone_script: bool = false
     pub version: str
     pub profile: str
@@ -262,6 +269,24 @@ pub model UnitDescription:
                 return Ok(captured[path.0].text)
         return io_result(path.read_text("utf-8", "strict"))
 
+    pub def native_crate(self) -> str:
+        """The crate this unit is compiled as: its project's library crate for a library, else its package's."""
+        if self.kind == "library":
+            return self.library_native_crate()
+        return self.package_native_crate()
+
+    pub def library_native_crate(self) -> str:
+        """The crate the project's Incan library is compiled as, which every unit linking that library binds."""
+        if self.library_crate != "":
+            return self.library_crate
+        return self.package_native_crate()
+
+    def package_native_crate(self) -> str:
+        """The package's native crate name, or the source's for a unit outside any project."""
+        if self.package != "":
+            return native_crate_name(self.package)
+        return native_crate_name(Path(self.source).stem())
+
     pub def text(self) -> Result[str, str]:
         """The unit record as COMIC text, which `oven describe-unit` prints and the compiler also reads."""
         return unit_document_text(encode_unit_document(self.record())?)
@@ -296,6 +321,7 @@ pub model UnitDescription:
             project_root=self.project_root,
             source_root=self.source_root,
             package=self.package,
+            native_crate=self.native_crate(),
             standalone_script=self.standalone_script,
             registry_id=self.registry_id,
             version=self.version,
@@ -461,7 +487,10 @@ def standard_loaves(
     for found in packages:
         if found.name != package:
             directory = standard_artifact_dir(found.name, profile)?
-            loaves.append(UnitLoaf(key=found.name, name=found.name, dir=directory.0, standard=true))
+            loaves.append(UnitLoaf(
+                key=found.name, name=found.name, native_crate=native_crate_name(found.name), dir=directory.0,
+                standard=true,
+            ))
             if found.name == "std/db" and package != "incan_platform":
                 # The database's checked export resolves types in the platform's public package namespace.
                 interface = directory.joinpath(f'{artifact_stem(found.name)}.incnlib')
@@ -472,7 +501,8 @@ def standard_loaves(
                     platform = standard_artifact_dir("incan_platform", profile)?
                     source = Path(found.root).parent().parent().joinpath("platform/src")
                     loaves.append(UnitLoaf(
-                        key="incan_platform", name="incan_platform", dir=platform.0, standard=false,
+                        key="incan_platform", name="incan_platform", native_crate=native_crate_name("incan_platform"),
+                        dir=platform.0, standard=false,
                         toolchain_provided=true, source_root=Some(source.0),
                     ))
     return Ok(loaves)
@@ -599,6 +629,7 @@ def project_unit(
             source_root=source_root_of(own)?,
             preparation=preparation,
             package=own.intent.name,
+            library_crate=project_library_crate(own.intent.name, own.root, reader)?,
             registry_id=own.intent.registry_id,
             version=own.intent.version,
             profile=profile,
@@ -698,7 +729,7 @@ def project_loaves(
             direct[key] = None
             project = intake_result(read_project(Path(edge.project), reader))?
             if project.intent.name not in ambient:
-                if let Some(loaf) = authored_dependency(project, edge.alias, artifact_root, profile)?:
+                if let Some(loaf) = authored_dependency(project, edge.alias, artifact_root, profile, reader)?:
                     direct[key] = Some(len(loaves))
                     loaves.append(loaf)
         if key not in seen:
@@ -712,7 +743,7 @@ def project_loaves(
         if key not in direct and facet.project != own.root:
             project = intake_result(read_project(Path(facet.project), reader))?
             if project.intent.name not in ambient:
-                if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile)?:
+                if let Some(loaf) = authored_dependency(project, project.intent.name, artifact_root, profile, reader)?:
                     loaves.append(loaf)
         for edge in facet.local:
             if edge.domain != DependencyDomain.Target:
@@ -728,7 +759,7 @@ def project_loaves(
 
 
 def authored_dependency(
-    project: Borrowed[LocalProject], alias: str, artifact_root: str, profile: str,
+    project: Borrowed[LocalProject], alias: str, artifact_root: str, profile: str, reader: ManifestReader,
 ) -> Result[Option[UnitLoaf], str]:
     """Describe the Incan facade only when this project has the library entry its producer builds."""
     root = source_root_of(project)?
@@ -737,7 +768,8 @@ def authored_dependency(
     name = project.intent.name
     directory = dependency_artifact_dir(artifact_root, name, profile)
     return Ok(Some(UnitLoaf(
-        key=alias, name=name, dir=directory.0, standard=false, source_root=Some(root),
+        key=alias, name=name, native_crate=project_library_crate(name, project.root, reader)?, dir=directory.0,
+        standard=false, source_root=Some(root),
         registry_id=project.intent.registry_id, admitted_copy=GitStore.admitted_copy(root)?,
     )))
 

@@ -1,6 +1,6 @@
 """Authenticate current Loaf positions and place the executable image that carries them."""
 
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from std.io import BytesIO, Endian
@@ -41,7 +41,7 @@ pub def library_position_sources(unit: Borrowed[UnitDescription], toolchain: Bor
     mut entries: set[str] = set()
     for loaf in unit.loaves:
         manifest = Path(loaf.dir).joinpath(f"{artifact_stem(loaf.name)}.incnlib")
-        entries.add(f"{native_crate_name(loaf.name)}\t{manifest.0}")
+        entries.add(f"{loaf.native_crate}\t{manifest.0}")
     return sorted([entry for entry in entries])
 
 

@@ -1,0 +1,6 @@
+"""The Loaf's Incan library, compiled beside its own Rust crate."""
+
+
+pub def eleven() -> int:
+    """A value the consumer reads from the Loaf's Incan library."""
+    return 11

@@ -46,7 +46,9 @@ pub def test_a_checked_source_selection_resolves_each_native_path_once() -> Resu
             )},
         )
         write(directory.joinpath(f"{artifact_stem(name)}.native.json"), json_text(closure)?)?
-        loaves.append(UnitLoaf(key=name, name=name, dir=directory.0, standard=name != scoped))
+        loaves.append(UnitLoaf(
+            key=name, name=name, native_crate=native_crate_name(name), dir=directory.0, standard=name != scoped,
+        ))
     mut unit = setup.unit.clone()
     unit.loaves = loaves
     facade = scoped_dir.joinpath(f"lib{scoped_crate}.rlib")
@@ -167,7 +169,7 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     )
     write(directory.joinpath("facet.native.json"), json_text(closure)?)?
     mut unit = setup.unit.clone()
-    unit.loaves = [UnitLoaf(key="facet", name="facet", dir=directory.0, standard=false)]
+    unit.loaves = [UnitLoaf(key="facet", name="facet", native_crate="facet", dir=directory.0, standard=false)]
     initial = retain_callable_products(unit, setup.toolchain)?
     publish_facet(manifest, abi, "facet_native::encode_key(text: &str, limit: usize) -> Vec<u8>\nfacet_native::decode_key(bytes: &[u8]) -> String\n")?
     resigned = retain_callable_products(unit, setup.toolchain)?
@@ -199,7 +201,7 @@ pub def test_a_changed_loaf_body_file_changes_the_lowering_context() -> Result[N
     )
     write(directory.joinpath("generic.native.json"), json_text(closure)?)?
     mut unit = setup.unit.clone()
-    unit.loaves = [UnitLoaf(key="generic", name="generic", dir=directory.0, standard=false)]
+    unit.loaves = [UnitLoaf(key="generic", name="generic", native_crate="generic", dir=directory.0, standard=false)]
     initial = retain_callable_products(unit, setup.toolchain)?
     again = retain_callable_products(unit, setup.toolchain)?
     write(bodies, "edited generic bodies")?

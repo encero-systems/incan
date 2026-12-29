@@ -121,6 +121,7 @@ fn documentation_slots_follow_the_admitted_directory() -> Result<(), String> {
         name: "unrelated".to_owned(),
         value: encode_library_metadata(LibraryMetadata {
             name: "unrelated".to_owned(),
+            native_crate: "unrelated".to_owned(),
             version: "0.1.0".to_owned(),
             incan_version: "test".to_owned(),
             manifest_format: 1,
@@ -262,6 +263,7 @@ fn fact_set_bytes(name: &str) -> Result<Vec<u8>, String> {
         name: name.to_owned(),
         value: encode_library_metadata(LibraryMetadata {
             name: name.to_owned(),
+            native_crate: name.to_owned(),
             version: "0.1.0".to_owned(),
             incan_version: "test".to_owned(),
             manifest_format: 1,

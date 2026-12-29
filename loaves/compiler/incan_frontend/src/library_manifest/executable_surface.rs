@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use incan_loaf_names::native_crate_name;
+use incan_loaf_names::linked_crate_name;
 use incan_semantics_core::body_ir::RuntimeCallableBinding;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
@@ -45,7 +45,7 @@ pub fn own_public_identities(manifest: &LibraryManifest) -> BTreeSet<CanonicalSy
 
 /// Bind the native ABI spelling of each root function the Loaf declares to its separate canonical package identity.
 pub fn runtime_bindings(manifest: &LibraryManifest) -> Vec<RuntimeCallableBinding> {
-    let crate_name = native_crate_name(&manifest.name);
+    let crate_name = linked_crate_name(&manifest.name);
     manifest
         .contract_metadata
         .identity_graph

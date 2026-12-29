@@ -109,7 +109,7 @@ impl PublishedSource {
     pub fn native_file(&self, library: &str) -> String {
         format!(
             "source/loaves/{}/{}",
-            incan_loaf_names::native_crate_name(library),
+            incan_loaf_names::linked_crate_name(library),
             self.file
         )
     }

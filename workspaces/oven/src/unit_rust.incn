@@ -1,6 +1,6 @@
 """Bind the shared local graph's exact artifacts to a compiler unit description (DD-0008)."""
 
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from unit_library_reuse import registered_library, reused_library
 pub from unit_library_reuse import keyed_library_is_sealed
@@ -206,23 +206,12 @@ def rebase_loaves(declared: list[UnitLoaf], providers: list[Tuple[str, str]]) ->
     """Preserve declared aliases while binding every selected source provider to the graph's single artifact."""
     mut result: list[UnitLoaf] = []
     for loaf in declared:
-        mut directory = loaf.dir.clone()
+        mut rebased = loaf.clone()
         if loaf.is_dependency():
             for name, prepared in providers:
                 if name == loaf.name:
-                    directory = prepared
-        result.append(
-            UnitLoaf(
-                key=loaf.key,
-                name=loaf.name,
-                dir=directory,
-                standard=loaf.standard,
-                toolchain_provided=loaf.toolchain_provided,
-                source_root=loaf.source_root,
-                registry_id=loaf.registry_id,
-                admitted_copy=loaf.admitted_copy,
-            ),
-        )
+                    rebased.dir = prepared
+        result.append(rebased)
     return result
 
 
@@ -662,7 +651,7 @@ def seal_library(
     # 4. Publication can add an indexed Rust ABI cache, and the new manifest decides whether a vocabulary worker
     #    belongs to the completed set; a partial set is never sealed.
     certify_body_reads(staged, body_base(key, false)?)?
-    artifacts = published_artifact_files(staged, library.package)?
+    artifacts = published_artifact_files(staged, library.package, library.native_crate())?
     for artifact in artifacts:
         if not artifact.is_file():
             _ = staged.remove_tree()
@@ -794,7 +783,7 @@ def compile_unbaked(
     if compiled.code != 0:
         return Ok(compiled)
     borrowed = [worker.0 for worker in published_workers(library, staged)?]
-    for artifact in published_artifact_files(staged, library.package)?:
+    for artifact in published_artifact_files(staged, library.package, library.native_crate())?:
         if not artifact.is_file():
             return Err(f"compiler did not publish {artifact.0}")
         if artifact.0 not in borrowed:
@@ -996,7 +985,10 @@ def with_toolchain_crates(described: UnitDescription, toolchain: Toolchain) -> U
         if native.name != unit.package and available(directory.joinpath(f"{native.name}.incnlib")):
             if native.name not in [loaf.name for loaf in unit.loaves]:
                 unit.loaves.append(
-                    UnitLoaf(key=native.name, name=native.name, dir=directory.0, standard=false, toolchain_provided=true),
+                    UnitLoaf(
+                        key=native.name, name=native.name, native_crate=native.name, dir=directory.0, standard=false,
+                        toolchain_provided=true,
+                    ),
                 )
     return unit
 
@@ -1029,7 +1021,7 @@ def link_loaf(
 
     During bootstrap only already compiled standard packages may be linked.
     """
-    linked = native_crate_name(loaf.name)
+    linked = loaf.native_crate
     library = loaf.native_library()
     if loaf.standard and not available(library):
         return Ok((described, []))

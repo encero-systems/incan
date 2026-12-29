@@ -54,7 +54,7 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     first = reconcile(scratch.path(), setup)?
     verify_closure_readings(scratch.path().joinpath("closure.json"))?
     verify_toolchain_interface_admission(scratch.path(), setup.toolchain)?
-    dependency = artifact_files(Path(setup.unit.loaves[0].dir), "dep")?
+    dependency = artifact_files(Path(setup.unit.loaves[0].dir), "dep", "dep")?
     write(dependency[0], "dependency rebuilt with different code")?
     record_payload(dependency[0], fingerprint(["rebuilt dependency"])?)?
     record_payload(dependency[1], fingerprint(["rebuilt dependency"])?)?
@@ -63,7 +63,7 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     assert rebuilt.hashed == 0
     verify_compiled_dependency(scratch.path().joinpath("rebuilt-dependency"))?
     verify_library_consumers(scratch.path().joinpath("library-consumers"))?
-    standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std")?
+    standard_artifacts = artifact_files(Path(setup.unit.loaves[1].dir), "std", "std")?
     publish_manifest(standard_artifacts[1], "std", "standard package recompiled")?
     record_payload(standard_artifacts[1], fingerprint(["rebuilt standard"])?)?
     recompiled = reconcile(scratch.path(), setup)?
@@ -73,11 +73,11 @@ pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     manifest = standard.joinpath("std.incnlib")
     worker = LibraryDesugarer(artifact_kind=Some("NativeWorker"))
     publish_manifest(manifest, "std", "standard package recompiled", Some(worker))?
-    assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std")?]
+    assert "vocab-worker" in [artifact.name() for artifact in artifact_files(standard, "std", "std")?]
     publish_manifest(manifest, "std", "standard package recompiled")?
-    assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std")?]
+    assert "vocab-worker" not in [artifact.name() for artifact in artifact_files(standard, "std", "std")?]
     write(manifest, "malformed manifest")?
-    match artifact_files(standard, "std"):
+    match artifact_files(standard, "std", "std"):
         Ok(_) =>
             assert false, "a malformed manifest cannot authorize an incomplete artifact set"
         Err(_) => pass
@@ -1043,7 +1043,8 @@ def compiled_library_members(scratch: Path) -> Result[Path, str]:
     assert output.status.success(), decoded(output.stderr)
     members = scratch.joinpath("real-library-members")
     make_directory(members)?
-    for member in published_artifact_files(project.joinpath(f"target/incan/loaves/{component("app")}/debug"), "app")?:
+    published = project.joinpath(f"target/incan/loaves/{component("app")}/debug")
+    for member in published_artifact_files(published, "app", "app")?:
         io_result(members.joinpath(member.name()).write_bytes(read_bytes(member)?))?
     return Ok(members)
 

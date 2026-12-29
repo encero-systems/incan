@@ -55,6 +55,7 @@ def read_loaf(record: UnitLoafRecord) -> UnitLoaf:
     return UnitLoaf(
         key=record.key,
         name=record.name,
+        native_crate=record.native_crate,
         dir=record.dir,
         standard=record.standard,
         toolchain_provided=record.toolchain_provided,

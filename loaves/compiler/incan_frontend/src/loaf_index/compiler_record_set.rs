@@ -42,7 +42,7 @@ use declaration_records::NAMED_FAMILIES;
 pub(super) use declaration_records::{names_record, read_declaration, read_scoped};
 use internal_models_native::library_documentation::decode_library_documentation;
 use internal_models_native::library_fact_archive::decode_documentation_sections;
-use internal_models_native::library_metadata::decode_library_metadata;
+use internal_models_native::library_metadata::{LibraryMetadata, decode_library_metadata};
 use inventory::{Metadata, read_summary};
 pub(super) use inventory::{admit_capabilities, summary};
 pub(super) use runtime_bindings::read_runtime_bindings;
@@ -442,13 +442,7 @@ fn read_surface_in(
             "compiler-record metadata requires exactly one value".to_owned(),
         )
     })?;
-    if metadata.name != name {
-        return Err(unreadable(
-            dir,
-            name,
-            format!("compiler records name the Loaf `{}`", metadata.name),
-        ));
-    }
+    admit_identity(&metadata, dir, name)?;
     surface.version = metadata.version;
     let found = (Arc::new(surface), metadata.manifest_digest);
     set.surfaces
@@ -742,13 +736,7 @@ fn decode_manifest(
 ) -> Result<(LibraryManifest, String), LoafIndexError> {
     let metadata = decode_library_metadata(&single_value(&mut families, "metadata", name, dir)?, name)
         .map_err(|error| unreadable(dir, name, error))?;
-    if metadata.name != name {
-        return Err(unreadable(
-            dir,
-            name,
-            format!("compiler records name the Loaf `{}`", metadata.name),
-        ));
-    }
+    admit_identity(&metadata, dir, name)?;
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let vocab = optional_value(&mut families, "vocabulary", name, dir)?
         .map(|value| VocabExports::decode_fact_value(&value, name))
@@ -1161,6 +1149,28 @@ fn record_failure(key: &str, reason: String) -> String {
 }
 
 /// Attach record failures to the corresponding ordinary Loaf artifact path.
+/// Admit a library record only for the Loaf the unit names, compiled as the crate the unit's description records.
+fn admit_identity(metadata: &LibraryMetadata, dir: &Path, name: &str) -> Result<(), LoafIndexError> {
+    if metadata.name != name {
+        return Err(unreadable(
+            dir,
+            name,
+            format!("compiler records name the Loaf `{}`", metadata.name),
+        ));
+    }
+    match incan_loaf_names::recorded_crate(name) {
+        Some(linked) if linked != metadata.native_crate => Err(unreadable(
+            dir,
+            name,
+            format!(
+                "compiler records name the crate `{}`, the unit links `{linked}`",
+                metadata.native_crate
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn unreadable(dir: &Path, name: &str, reason: String) -> LoafIndexError {
     LoafIndexError::Unreadable {
         path: dir.join(format!("{}.incnlib", incan_loaf_names::artifact_stem(name))),

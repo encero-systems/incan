@@ -169,7 +169,7 @@ pub def describe_standard(
     publish_unit_document(record, ready, Some(toolchain))?
     println(record.0)
     if include_crate_name:
-        println(native_crate_name(ready.package))
+        println(ready.native_crate())
     return Ok(None)
 
 

@@ -111,7 +111,7 @@ def verify_library_body_inputs(scratch: Path) -> Result[None, str]:
     library.kind = "library"
     original = unit_key(library, setup.toolchain)?
     assert original.body_base != "", "a native library has no consumer-body envelope"
-    dependency = artifact_files(Path(library.loaves[0].dir), "dep")?
+    dependency = artifact_files(Path(library.loaves[0].dir), "dep", "dep")?
     receipt_path = facts_path(dependency[1])
     mut receipt = FactSetReceipt.decode(read_bytes(receipt_path)?)?
     receipt.codegen_facts = fingerprint(["edited generic body"])?
@@ -362,8 +362,8 @@ def ordinary_unit() -> UnitDescription:
         declared_features=["extra"],
         active_features=["extra"],
         loaves=[
-            UnitLoaf(key="dep", name="dep", dir="/checkout/project/target/dep", standard=false),
-            UnitLoaf(key="std", name="std", dir="/home/loaves/std/debug", standard=true),
+            UnitLoaf(key="dep", name="dep", native_crate="dep", dir="/checkout/project/target/dep", standard=false),
+            UnitLoaf(key="std", name="std", native_crate="std", dir="/home/loaves/std/debug", standard=true),
         ],
         rust_crates=["regex"],
         contract_models=[],
@@ -697,7 +697,7 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
         after = io_result(attempts.read_text("utf-8", "strict"))?
         assert after == before + "xx", mode
     write(source, "refuse with missing artifact")?
-    linked = artifact_files(Path(setup.unit.loaves[0].dir), "dep")?
+    linked = artifact_files(Path(setup.unit.loaves[0].dir), "dep", "dep")?
     io_result(linked[0].unlink())?
     incomplete = unit_key(setup.unit, setup.toolchain)?
     before_missing = io_result(attempts.read_text("utf-8", "strict"))?
@@ -1183,7 +1183,7 @@ def verify_record_identity() -> Result[None, str]:
     left = crate_name(unit)
     unit.package = "scope/a-catalog"
     assert crate_name(unit) != left
-    files = artifact_files(Path("/not-present"), unit.package)?
+    files = artifact_files(Path("/not-present"), unit.package, unit.native_crate())?
     assert files[0].name() == f"lib{crate_name(unit)}.rlib"
     assert files[1].name() == f"{crate_name(unit)}.incnlib"
     return Ok(None)

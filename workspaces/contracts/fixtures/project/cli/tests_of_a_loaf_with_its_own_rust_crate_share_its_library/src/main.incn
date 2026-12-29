@@ -1,0 +1,14 @@
+# behavior: two tests of a Loaf that has Incan modules and its own Rust crate named after the package each read its modules and that crate, beside its program, linked through the project's one shared library (once compiled per unit beside the crate, or refused with `Rust crate ... names conflicting artifacts`).
+# cli-commands:
+#   test .
+# expect-stdout-contains:
+#   test_left.incn::test_left PASSED
+#   test_right.incn::test_right PASSED
+
+from alpha import one
+from beta import two
+from rust::tests_of_a_loaf_with_its_own_rust_crate_share_its_library import seven
+
+
+def main() -> None:
+    println(one() + two() + seven())

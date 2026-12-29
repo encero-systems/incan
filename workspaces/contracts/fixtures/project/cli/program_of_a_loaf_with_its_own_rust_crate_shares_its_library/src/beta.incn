@@ -1,0 +1,8 @@
+"""A module of the shared library that reads another one."""
+
+from alpha import one
+
+
+pub def two() -> int:
+    """Twice the first value."""
+    return one() * 2

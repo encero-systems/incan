@@ -9,9 +9,9 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-/// The record's model version. Each kind's model is named `incan.compiler-unit/4/<kind>`; a toolchain manifest names
+/// The record's model version. Each kind's model is named `incan.compiler-unit/5/<kind>`; a toolchain manifest names
 /// this version as the unit schema its compiler reads, and Oven writes units only for a compiler that names its own.
-pub const UNIT_RECORD_PROFILE: &str = "incan.compiler-unit/4";
+pub const UNIT_RECORD_PROFILE: &str = "incan.compiler-unit/5";
 
 /// One stored field: its name in the model, its six-byte selector and its storage type.
 struct Field {
@@ -71,6 +71,7 @@ const DESCRIPTOR: &[Field] = &[
     f("vocabulary", b"f00037", "boolean"),
     f("rust_admission_refusals", b"f00038", "list<record@756e69747266>"),
     f("standalone_script", b"f00039", "boolean"),
+    f("native_crate", b"f00040", "string"),
 ];
 
 /// The `unit_loaf` record, in selector order.
@@ -82,6 +83,7 @@ const LOAF: &[Field] = &[
     f("standard", b"f00004", "boolean"),
     f("toolchain_provided", b"f00005", "boolean"),
     f("admitted_copy", b"f00006", "boolean"),
+    f("native_crate", b"f00007", "string"),
 ];
 
 /// The `native_crate` record, in selector order.
@@ -251,6 +253,8 @@ pub struct UnitRecord {
     pub project_root: String,
     pub source_root: String,
     pub package: String,
+    /// The native crate this unit is compiled as: its producer's choice, which every reader takes as recorded.
+    pub native_crate: String,
     pub standalone_script: bool,
     pub registry_id: Option<String>,
     pub version: String,
@@ -293,6 +297,7 @@ crate::incan_debug::incan_debug!(UnitRecord {
     project_root,
     source_root,
     package,
+    native_crate,
     standalone_script,
     registry_id,
     version,
@@ -336,6 +341,8 @@ pub struct UnitLoafRecord {
     pub source_root: Option<String>,
     /// Whether the Loaf's source is a copy Oven admitted from a local directory, which `oven update` refreshes.
     pub admitted_copy: bool,
+    /// The native crate the Loaf's producer compiled its library as, which the unit binds and names its items by.
+    pub native_crate: String,
 }
 crate::incan_debug::incan_debug!(UnitLoafRecord {
     key,
@@ -344,7 +351,8 @@ crate::incan_debug::incan_debug!(UnitLoafRecord {
     standard,
     toolchain_provided,
     source_root,
-    admitted_copy
+    admitted_copy,
+    native_crate
 });
 
 /// One exact native library bound to the crate alias the unit names.
@@ -617,6 +625,7 @@ impl UnitRecord {
                         .collect::<Result<_, _>>()?,
                 ),
                 Value::Boolean(self.standalone_script),
+                text_value(&self.native_crate),
             ],
         ))
     }
@@ -665,6 +674,7 @@ impl UnitRecord {
             vocabulary: fields.flag()?,
             rust_admission_refusals: fields.list(UnitRustRefusalRecord::read)?,
             standalone_script: fields.flag()?,
+            native_crate: fields.text()?,
         })
     }
 }
@@ -682,6 +692,7 @@ impl UnitLoafRecord {
                 Value::Boolean(self.standard),
                 Value::Boolean(self.toolchain_provided),
                 Value::Boolean(self.admitted_copy),
+                text_value(&self.native_crate),
             ],
         )
     }
@@ -697,6 +708,7 @@ impl UnitLoafRecord {
             standard: fields.flag()?,
             toolchain_provided: fields.flag()?,
             admitted_copy: fields.flag()?,
+            native_crate: fields.text()?,
         })
     }
 }
@@ -918,7 +930,7 @@ pub fn decode_unit_document(encoded: &[u8]) -> Result<UnitRecord, String> {
 }
 
 /// The dotted COMIC name each model's text path starts with: the model version, spelled as a COMIC name.
-const UNIT_RECORD_TEXT_PATH: &str = "incan.compiler_unit.v4";
+const UNIT_RECORD_TEXT_PATH: &str = "incan.compiler_unit.v5";
 
 /// Every model with its six-byte selector and its COMIC path, the root's first, for the COMIC view.
 fn text_models() -> Vec<(Vec<u8>, String, Description)> {

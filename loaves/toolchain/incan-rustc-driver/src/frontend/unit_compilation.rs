@@ -6,8 +6,8 @@ use std::sync::Mutex;
 use super::{
     Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
     NativeUnionDeclaration, Path, PathBuf, PreparedSurface, RefusalReceipt, UnitCompiled, UnitDescription, UnitKind,
-    callable_products, census_complete, check_compilation_source, checked_program, native_crate_name,
-    parse_dependencies, prepare_loaf_publication, publish_native_unions,
+    callable_products, census_complete, check_compilation_source, checked_program, parse_dependencies,
+    prepare_loaf_publication, publish_native_unions,
 };
 use incan_driver::loaf_publication::{LoafPublicationStage, StagedLoafPublication};
 
@@ -181,6 +181,7 @@ pub(super) fn compile_unit(
     let mut timing = crate::native_timing::Timing::requested();
     let unit_path = Path::new(&arguments[0]);
     let (unit, description) = UnitDescription::read_with_bytes(unit_path).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     timing.mark("unit_descriptor");
     let source_path = unit.source.clone();
     let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
@@ -461,7 +462,7 @@ impl<'a> UnitIntake<'a> {
         let overflow_checks = unit.profile != "release";
         let loaves = unit.loaves.clone();
         let published_search = unit.own_search.clone();
-        let loaf_links = unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
+        let loaf_links = unit.loaves.iter().map(|loaf| loaf.native_crate.clone()).collect();
         let access = unit.toolchain_access.clone();
         let cloves = unit.cloves.clone();
         let program = check_compilation_source(

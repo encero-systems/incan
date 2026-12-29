@@ -366,8 +366,8 @@ impl LoafCallable {
     }
 }
 
-/// The single native-name projection shared by publication, retained bodies and Oven.
-pub use incan_loaf_names::native_crate_name as loaf_crate_name;
+/// The native crate the unit's map records for a library's package: the crate its producer compiled.
+pub use incan_loaf_names::linked_crate_name as loaf_crate_name;
 
 /// The native item of a module-level nominal declaration in its owning Loaf.
 pub fn loaf_item_path(canonical: &CanonicalSymbolId) -> Option<String> {

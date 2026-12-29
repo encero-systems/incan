@@ -643,6 +643,7 @@ impl LibraryManifest {
         let rust_abi_cache_digest = self.rust_abi.as_ref().and_then(|abi| abi.cache_digest.clone());
         LibraryMetadata {
             name: self.name.clone(),
+            native_crate: incan_loaf_names::linked_crate_name(&self.name),
             version: self.version.clone(),
             incan_version: self.incan_version.clone(),
             manifest_format: self.publication_format(),

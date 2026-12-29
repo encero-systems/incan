@@ -1,7 +1,6 @@
 """Write and compile one prepared unit through the installed compiler, without resolving dependencies."""
 
 from rust::incan_semantics_core::generated_names import component
-from rust::incan_loaf_names import native_crate_name
 from rust::std::process import Stdio
 from rust::std::fs import remove_dir_all
 from rust::std::mem import take
@@ -733,10 +732,8 @@ pub def plan_record_report_path(unit: UnitDescription, key: Key) -> Path:
 
 
 pub def crate_name(unit: UnitDescription) -> str:
-    """Name the compiled crate from its package, or its source stem for a projectless unit."""
-    if unit.package != "":
-        return native_crate_name(unit.package)
-    return native_crate_name(Path(unit.source).stem())
+    """Name the compiled crate as the unit description records it."""
+    return unit.native_crate()
 
 
 pub def write_unit(

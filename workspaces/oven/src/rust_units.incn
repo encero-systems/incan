@@ -36,11 +36,12 @@ from rust_test_edges import production_facet
 from rust_target import target_configuration
 from toml_fields import read_manifest, required_string
 from toolchain import NativeCrate, Toolchain
-from unit_freshness import Key, fingerprint, record, reusable, staleness
-from rust_freshness import RELAXED_MACRO_REFUSAL, has_macro_grant
+from unit_freshness import Key, archive_receipt_current, fingerprint, record, reusable, staleness
+from library_crate import incan_library_crate
 from unit_publication import record_payload
 from rust_macro_files import macro_receipt_name, verify_macro_sdk
 from rust_freshness import (
+    RELAXED_MACRO_REFUSAL, has_macro_grant,
     compilation_observations,
     dependency_arguments,
     dependency_inputs,
@@ -53,7 +54,6 @@ from rust_library_items import (
     graph_members, publish_rust_graph, record_graph_observation, registry_crates,
 )
 from rust_library_item_paths import declaration_set
-from unit_freshness import archive_receipt_current
 from registry_units import RegistryUnits
 from rust_portable import portable_reusable, portable_staleness, record_portable
 from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
@@ -1172,7 +1172,7 @@ def compile_incan_library(
     # 1. The graph's profile and features identify the provider; its dependencies must expose Incan facades.
     root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
     directory = dependency_artifact_dir(root.0, declared.package, request.profile)
-    compiled_name = native_crate_name(declared.package)
+    compiled_name = incan_library_crate(declared.package, declared)
     artifact = directory.joinpath(f"lib{compiled_name}.rlib")
     providers = provider_dependencies(facet, request, built)?
     mut bindings = facet_bindings(facet, providers, request.registry)?

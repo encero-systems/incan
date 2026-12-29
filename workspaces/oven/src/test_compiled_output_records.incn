@@ -197,6 +197,7 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
             UnitLoaf(
                 key="provider",
                 name="provider",
+                native_crate="provider",
                 dir=scratch.path().joinpath("provider-artifact").0,
                 standard=false,
                 source_root=Some(provider_root.0),
@@ -787,7 +788,10 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     shadow = root.joinpath("linked-provider-shadow")
     folder_name(root.joinpath("provider/src").0, shadow.0)?
     unit.loaves.append(
-        UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
+        UnitLoaf(
+            key="shadow", name="shadow", native_crate="shadow", dir=unit.loaves[0].dir, standard=false,
+            source_root=Some(shadow.0),
+        ),
     )
     shadowed = provider.joinpath("lib.incan")
     io_result(shadowed.write_text("pub def shadowed() -> int:\n    return 99\n", "utf-8", "strict", None))?
@@ -864,6 +868,7 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
         UnitLoaf(
             key=library,
             name=library,
+            native_crate=library,
             dir=project.joinpath("library-artifact").0,
             standard=false,
             source_root=Some(source.0),
@@ -1131,7 +1136,7 @@ def verify_selected_publication_work() -> Result[None, str]:
     write(provider, provider_text)?
     unit = UnitDescription(source=main.0, project_root=project.0, source_root=main.parent().0,
         package="publication", version="0.1.0", profile="debug", declared_features=[], active_features=[],
-        loaves=[UnitLoaf(key="provider", name="provider", dir=provider.parent().parent().0,
+        loaves=[UnitLoaf(key="provider", name="provider", native_crate="provider", dir=provider.parent().parent().0,
             standard=false, source_root=Some(provider.parent().0))],
         rust_crates=[], contract_models=[], c_headers=[])
     empty = store_result(store_snapshot(memory_root()))?

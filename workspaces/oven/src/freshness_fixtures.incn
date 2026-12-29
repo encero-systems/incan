@@ -109,7 +109,7 @@ pub def publish_manifest(
 
 def publish_loaf(directory: Path, name: str, text: str) -> Result[None, str]:
     """Write the complete artifact set of a Loaf, its manifest as the compiler publishes one."""
-    for artifact in artifact_files(directory, name)?:
+    for artifact in artifact_files(directory, name, name)?:
         if artifact.name().endswith(".incnfacts"):
             continue
         if artifact.name().endswith(".incnlib"):
@@ -152,8 +152,8 @@ pub def fixture(scratch: Path) -> Result[Fixture, str]:
         declared_features=[],
         active_features=[],
         loaves=[
-            UnitLoaf(key="dep", name="dep", dir=dependency.0, standard=false),
-            UnitLoaf(key="std", name="std", dir=standard.0, standard=true),
+            UnitLoaf(key="dep", name="dep", native_crate="dep", dir=dependency.0, standard=false),
+            UnitLoaf(key="std", name="std", native_crate="std", dir=standard.0, standard=true),
         ],
         rust_crates=[],
         contract_models=[],
