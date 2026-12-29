@@ -3,7 +3,9 @@
 //! For each program it launched, one frame: the launcher's own record of the grant it issued ([`LaunchRecord`]) and the
 //! bytes it kept from that program's receipt pipe, with whether it stopped keeping them. When it ends, one last frame
 //! with how many programs it launched. The frames and their records are those of [`crate::receipt_records`]; a reader
-//! that finds no last frame knows the launcher's evidence is missing.
+//! that finds no last frame knows the launcher's evidence is missing. An Oven that runs a workspace selection hands its
+//! channel to each member's Oven in turn: it names the whole selection first, then says which member that is before it
+//! starts and once it has ended.
 
 use incan_crumb_codec::crumb::hash::{Field, Value};
 
@@ -39,7 +41,12 @@ const PROGRAM_FIELDS: [(&[u8], &str, &str); 10] = [
 
 const RUN_KEY: &[u8] = b"rcrund\0";
 const RUN_MODEL: &str = "incan.runtime.run-evidence/1";
-const RUN_FIELDS: [(&[u8], &str, &str); 1] = [(b"lnchd_", "launched", "u64")];
+const RUN_FIELDS: [(&[u8], &str, &str); 4] = [
+    (b"lnchd_", "launched", "option<u64>"),
+    (b"selctd", "selected", "option<list<string>>"),
+    (b"begins", "begins", "option<string>"),
+    (b"member", "member", "option<string>"),
+];
 
 /// The launcher's record of the grant it issued to one program, as the report shows it: every grant rendered by the
 /// receipts' redaction rule, so a path, host or executable shows its dimension alone.
@@ -97,13 +104,57 @@ pub struct DeliveredProgram {
     pub silent: Option<String>,
 }
 
-/// A run's evidence as the report reads it.
+/// The programs one Oven launched, as it counted them and as their frames arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Launches {
+    /// How many the Oven says it launched, when its last frame arrived.
+    pub counted: Option<u64>,
+    /// How many programs' frames arrived.
+    pub reported: u64,
+}
+
+/// What is missing of one Oven's launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchGap {
+    /// The Oven ended without its last frame.
+    NoCount,
+    /// A launched program's frame did not arrive.
+    Fewer,
+}
+
+impl Launches {
+    /// What is missing, or `None` when every launched program's frame arrived.
+    pub fn gap(&self) -> Option<LaunchGap> {
+        match self.counted {
+            None => Some(LaunchGap::NoCount),
+            Some(counted) => (counted != self.reported).then_some(LaunchGap::Fewer),
+        }
+    }
+}
+
+/// One member of a workspace selection: its name, and what its own Oven launched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberEvidence {
+    /// The member's project name.
+    pub name: String,
+    /// The programs its Oven launched, or `None` when the evidence does not show that it started.
+    pub launches: Option<Launches>,
+}
+
+impl MemberEvidence {
+    /// Whether every program its Oven launched arrived.
+    pub fn is_whole(&self) -> bool {
+        self.launches.is_some_and(|launches| launches.gap().is_none())
+    }
+}
+
+/// What a run's evidence says beside the programs it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunEvidence {
-    /// Every program the launcher reported, in launch order, whatever order their frames came in.
-    pub programs: Vec<DeliveredProgram>,
-    /// How many programs the launcher says it launched, when its last frame arrived.
-    pub launched: Option<u64>,
+    /// The members of a workspace selection, in the order they run, those that did not start included.
+    pub members: Vec<MemberEvidence>,
+    /// What the command's own Oven launched: nothing, where it ran a selection's members.
+    pub launches: Launches,
     /// Why reading stopped before the end, when it did.
     pub refused: Option<String>,
     /// Whether the run's evidence was over [`RUN_EVIDENCE_BYTES`], so the report stopped keeping it.
@@ -142,43 +193,132 @@ pub fn encode_program(program: DeliveredProgram) -> Result<Vec<u8>, String> {
 
 /// Encode the launcher's last frame: how many programs it launched.
 pub fn encode_run_end(launched: u64) -> Result<Vec<u8>, String> {
-    encode_frame(
-        &evidence_channel(),
-        vec![(RUN_KEY, vec![unsigned(launched)])],
-        PROGRAM_FRAME_BYTES,
-    )
+    encode_run(EvidenceFrame::Launched(launched))
 }
 
-/// Read a run's evidence once. `over` says the report stopped keeping the stream at [`RUN_EVIDENCE_BYTES`]. Reading
-/// stops at the first frame that is not one the launcher writes; what came before is kept.
-pub fn read_run_evidence(data: &[u8], over: bool) -> RunEvidence {
+/// Encode what an Oven that runs a workspace selection says before anything else: the members it selected, in the order
+/// it runs them, so one that never starts is known to be missing.
+pub fn encode_selection(names: Vec<String>) -> Result<Vec<u8>, String> {
+    encode_run(EvidenceFrame::Selected(names))
+}
+
+/// Encode what an Oven that runs a workspace selection says before it starts the Oven of the member `name`, so evidence
+/// that breaks off inside that Oven's own frame is still that member's.
+pub fn encode_member_start(name: String) -> Result<Vec<u8>, String> {
+    encode_run(EvidenceFrame::MemberBegins(name))
+}
+
+/// Encode what an Oven that runs a workspace selection says once the Oven of the member `name` has ended, so what that
+/// Oven sent, all of it or not, is that member's.
+pub fn encode_member_end(name: String) -> Result<Vec<u8>, String> {
+    encode_run(EvidenceFrame::MemberEnded(name))
+}
+
+/// Encode one frame about a run, which says one thing.
+fn encode_run(frame: EvidenceFrame) -> Result<Vec<u8>, String> {
+    let (mut launched, mut selected, mut begins, mut ended) = (None, None, None, None);
+    match frame {
+        EvidenceFrame::Program(program) => return encode_program(program),
+        EvidenceFrame::Launched(count) => launched = Some(unsigned(count)),
+        EvidenceFrame::Selected(names) => selected = Some(texts(&names)),
+        EvidenceFrame::MemberBegins(name) => begins = Some(Value::Text(name)),
+        EvidenceFrame::MemberEnded(name) => ended = Some(Value::Text(name)),
+    }
+    let values = vec![
+        optional(launched),
+        optional(selected),
+        optional(begins),
+        optional(ended),
+    ];
+    encode_frame(&evidence_channel(), vec![(RUN_KEY, values)], PROGRAM_FRAME_BYTES)
+}
+
+/// Read a run's evidence once, handing `program` each launched program as its frame is read, in the order their pipes
+/// ended, so only one program's bytes are decoded at a time, with how many members ended before it. Each member's Oven
+/// counts its programs from 1; here they are numbered on across members. `over` says the report stopped keeping the
+/// stream at [`RUN_EVIDENCE_BYTES`]. Reading stops at the first frame that is not one the launcher writes; what came
+/// before is kept. A member still running where the evidence ends is listed without a count, and a selected member that
+/// had not started by then without launches.
+pub fn read_run_evidence(data: &[u8], over: bool, mut program: impl FnMut(usize, DeliveredProgram)) -> RunEvidence {
     let channel = evidence_channel();
     let mut evidence = RunEvidence {
         over,
         ..RunEvidence::default()
     };
+    // The last place of the members read, and the last place seen.
+    let (mut before, mut last) = (0_u64, 0_u64);
+    let (mut selected, mut running) = (Vec::new(), None);
     let mut frames = Frames::new(data, PROGRAM_FRAME_BYTES);
     while let Some(frame) = frames.next_frame() {
-        let read = frame.and_then(|envelope| decode_frame(&channel, envelope, EVIDENCE_ELEMENTS));
-        let mut records = match read {
-            Ok(records) => records.into_iter(),
+        let read = frame
+            .and_then(|envelope| decode_frame(&channel, envelope, EVIDENCE_ELEMENTS))
+            .and_then(evidence_frame);
+        match read {
+            Ok(EvidenceFrame::Program(mut delivered)) => {
+                delivered.place = before.saturating_add(delivered.place);
+                last = last.max(delivered.place);
+                evidence.launches.reported += 1;
+                program(evidence.members.len(), delivered);
+            }
+            Ok(EvidenceFrame::Launched(launched)) => {
+                last = last.max(before.saturating_add(launched));
+                evidence.launches.counted = Some(launched);
+            }
+            Ok(EvidenceFrame::Selected(names)) => selected = names,
+            Ok(EvidenceFrame::MemberBegins(name)) => running = Some(name),
+            // The member's own frames came before this one.
+            Ok(EvidenceFrame::MemberEnded(name)) => {
+                running = None;
+                before = last;
+                evidence.members.push(MemberEvidence {
+                    name,
+                    launches: Some(std::mem::take(&mut evidence.launches)),
+                });
+            }
             Err(reason) => {
                 evidence.refused = Some(format!("evidence frame at byte {}: {reason}", frames.position));
                 break;
             }
-        };
-        let added = match (records.next(), records.next()) {
-            (Some((0, fields)), None) => restore_program(fields).map(|program| evidence.programs.push(program)),
-            (Some((1, fields)), None) => restore_run_end(fields).map(|launched| evidence.launched = Some(launched)),
-            _ => Err("an evidence frame holds one record".to_owned()),
-        };
-        if let Err(reason) = added {
-            evidence.refused = Some(format!("evidence frame at byte {}: {reason}", frames.position));
-            break;
         }
     }
-    evidence.programs.sort_by_key(|program| program.place);
+    if let Some(name) = running {
+        // Only the selecting Oven says that a member ended, so whatever this one counted, its turn is not known whole.
+        let launches = Launches {
+            counted: None,
+            ..std::mem::take(&mut evidence.launches)
+        };
+        evidence.members.push(MemberEvidence {
+            name,
+            launches: Some(launches),
+        });
+    }
+    let started = evidence.members.len();
+    evidence.members.extend(
+        selected
+            .into_iter()
+            .skip(started)
+            .map(|name| MemberEvidence { name, launches: None }),
+    );
     evidence
+}
+
+/// One frame of a run's evidence.
+enum EvidenceFrame {
+    Program(DeliveredProgram),
+    Launched(u64),
+    Selected(Vec<String>),
+    MemberBegins(String),
+    MemberEnded(String),
+}
+
+/// Restore the one record a frame holds.
+fn evidence_frame(records: Vec<(usize, Vec<Field>)>) -> Result<EvidenceFrame, String> {
+    let mut records = records.into_iter();
+    match (records.next(), records.next()) {
+        (Some((0, fields)), None) => restore_program(fields).map(EvidenceFrame::Program),
+        (Some((1, fields)), None) => restore_run(fields),
+        _ => Err("an evidence frame holds one record".to_owned()),
+    }
 }
 
 /// The evidence channel's two descriptions, a program's first.
@@ -233,9 +373,20 @@ fn named_value(value: Value) -> Result<(String, String, String), String> {
     }
 }
 
-/// Restore the launcher's last frame.
-fn restore_run_end(fields: Vec<Field>) -> Result<u64, String> {
-    number(Fields::new(fields).take(b"lnchd_")?)
+/// Restore a frame about the run, which says one thing.
+fn restore_run(fields: Vec<Field>) -> Result<EvidenceFrame, String> {
+    let mut fields = Fields::new(fields);
+    let launched = option(fields.take(b"lnchd_")?)?.map(number).transpose()?;
+    let selected = option(fields.take(b"selctd")?)?.map(text_list).transpose()?;
+    let begins = option(fields.take(b"begins")?)?.map(text).transpose()?;
+    let member = option(fields.take(b"member")?)?.map(text).transpose()?;
+    match (launched, selected, begins, member) {
+        (Some(launched), None, None, None) => Ok(EvidenceFrame::Launched(launched)),
+        (None, Some(names), None, None) => Ok(EvidenceFrame::Selected(names)),
+        (None, None, Some(name), None) => Ok(EvidenceFrame::MemberBegins(name)),
+        (None, None, None, Some(name)) => Ok(EvidenceFrame::MemberEnded(name)),
+        _ => Err("a run frame says one thing".to_owned()),
+    }
 }
 
 #[cfg(test)]

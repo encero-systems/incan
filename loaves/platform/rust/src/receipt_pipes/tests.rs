@@ -3,8 +3,8 @@ use std::process::Command;
 
 use incan_authority::authority::InvocationAuthority;
 use incan_authority::receipt_records::{BatchHeader, PROGRAM_RECEIPT_BYTES, encode_batch};
-use incan_authority::run_evidence::{LaunchRecord, RUN_EVIDENCE_BYTES, read_run_evidence};
-use incan_authority::run_report::{ReportEnvelope, report_document};
+use incan_authority::run_evidence::{LaunchRecord, RUN_EVIDENCE_BYTES};
+use incan_authority::run_report::{ReportEnvelope, run_report};
 use incan_std_primitives::file::pipe_files;
 use serde_json::{Value, json};
 
@@ -108,14 +108,23 @@ fn contained_receipt_probe() -> std::io::Result<()> {
 
 /// The report of the evidence `run` sends.
 fn report_of(run: RunReceipts<Vec<u8>>) -> std::io::Result<Value> {
-    let evidence = run.finish()?;
+    serde_json::from_str(&report_text(&run.finish()?)?).map_err(std::io::Error::other)
+}
+
+/// The text of the report of `evidence`.
+fn report_text(evidence: &[u8]) -> std::io::Result<String> {
     let envelope = ReportEnvelope {
         command: "test",
         entrypoint: "tests",
         toolchain_version: "0.0.0-test",
         exit_code: 0,
     };
-    Ok(report_document(read_run_evidence(&evidence, false), &envelope))
+    let mut report = run_report(evidence, false, &envelope).map_err(std::io::Error::other)?;
+    let mut parts = Vec::new();
+    while let Some(lines) = report.next_lines().map_err(std::io::Error::other)? {
+        parts.push(lines);
+    }
+    Ok(parts.join("\n"))
 }
 
 /// The launch record of an observe launch with no grant.
@@ -344,5 +353,123 @@ fn a_silent_program_whose_pipe_is_still_held_is_incomplete() -> std::io::Result<
     drop(held);
     assert_eq!(document["complete"], json!(false));
     assert_eq!(document["programs"][0]["records"], json!(true));
+    Ok(())
+}
+
+/// Set for the member probe that is killed before its last frame.
+const KILLED_MEMBER: &str = "INCAN_TEST_KILLED_MEMBER";
+
+/// This test binary started as the Oven of one member, which runs [`member_oven_probe`].
+fn member_oven(killed: bool) -> std::io::Result<Command> {
+    let (_, module) = module_path!().split_once("::").ok_or(std::io::ErrorKind::InvalidData)?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["--exact", &format!("{module}::member_oven_probe"), "--ignored"]);
+    command.stdout(std::process::Stdio::null());
+    if killed {
+        command.env(KILLED_MEMBER, "1");
+    }
+    Ok(command)
+}
+
+/// The evidence a selecting Oven's run of `members` sends: each member's name, and whether its Oven is killed.
+fn selected_evidence(members: &[(&str, bool)]) -> std::io::Result<Vec<u8>> {
+    let (mut reader, writer) = pipe_files()?;
+    let run = RunReceipts::new(writer)?;
+    run.members_selected(members.iter().map(|(name, _)| (*name).to_owned()).collect())?;
+    for (name, killed) in members {
+        let mut command = member_oven(*killed)?;
+        super::hand_on(&run, &mut command, name)?;
+        assert_eq!(command.status()?.success(), !killed);
+        run.member_ended(name);
+    }
+    drop(run.finish()?);
+    let mut evidence = Vec::new();
+    reader.read_to_end(&mut evidence)?;
+    Ok(evidence)
+}
+
+/// Each member's Oven takes up the pipe it is handed in turn: both members' programs and receipts are in one report.
+#[test]
+fn members_send_their_evidence_on_one_pipe_in_turn() -> std::io::Result<()> {
+    let text = report_text(&selected_evidence(&[("app", false), ("tool", false)])?)?;
+    let document: Value = serde_json::from_str(&text)?;
+    assert_eq!(document["complete"], json!(true), "{text}");
+    let ids = document["receipts"]
+        .as_array()
+        .map(|receipts| receipts.iter().map(|receipt| receipt["id"].clone()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert_eq!(ids, [json!("1.1"), json!("2.1")]);
+    assert_eq!(document["members"][1]["member"], json!("tool"));
+    Ok(())
+}
+
+/// A member whose Oven is killed before its last frame makes the report incomplete and is named in it.
+#[test]
+fn a_killed_member_is_named_and_the_report_is_incomplete() -> std::io::Result<()> {
+    let text = report_text(&selected_evidence(&[("broken", true), ("whole", false)])?)?;
+    let document: Value = serde_json::from_str(&text)?;
+    assert_eq!(document["complete"], json!(false));
+    assert_eq!(document["members"][1]["complete"], json!(true), "{text}");
+    assert_eq!(
+        document["diagnostics"][0]["message"],
+        json!("member broken: the Oven that ran it did not report the programs it launched")
+    );
+    Ok(())
+}
+
+/// A selecting Oven that ends normally before it starts a selected member leaves a report that names that member.
+#[test]
+fn a_selected_member_that_never_starts_is_named() -> std::io::Result<()> {
+    let run = RunReceipts::new(Vec::new())?;
+    run.members_selected(vec!["app".to_owned(), "tool".to_owned()])?;
+    let document = report_of(run)?;
+    assert_eq!(document["complete"], json!(false));
+    let messages = document["diagnostics"].to_string();
+    for name in ["app", "tool"] {
+        assert!(
+            messages.contains(&format!("member {name}: it was not started")),
+            "{messages}"
+        );
+    }
+    Ok(())
+}
+
+/// A selection of one member reports, byte for byte, what that member's own run reports.
+#[test]
+fn a_selection_of_one_member_reports_as_its_own_run() -> std::io::Result<()> {
+    let (mut reader, writer) = pipe_files()?;
+    let mut command = member_oven(false)?;
+    let (value, pipe) = super::descriptor_channel(writer)?;
+    command.env(RUN_EVIDENCE_CHANNEL, value);
+    super::keep_descriptor(&mut command, pipe);
+    assert!(command.status()?.success());
+    drop(command);
+    let mut plain = Vec::new();
+    reader.read_to_end(&mut plain)?;
+    let plain = report_text(&plain)?;
+    assert!(plain.contains("\"complete\": true"), "{plain}");
+    assert_eq!(report_text(&selected_evidence(&[("app", false)])?)?, plain);
+    Ok(())
+}
+
+/// Run as a member's Oven for the tests above: take up the evidence pipe, launch one program that makes a checked
+/// operation, and send what it recorded, or be killed before the last frame.
+#[test]
+#[ignore = "started as a member's Oven by the tests above"]
+fn member_oven_probe() -> std::io::Result<()> {
+    super::adopt_receipt_run();
+    let pipe = super::standalone_receipts()?.ok_or_else(|| std::io::Error::other("no evidence pipe was handed on"))?;
+    let (_, module) = module_path!().split_once("::").ok_or(std::io::ErrorKind::InvalidData)?;
+    let mut program = Command::new(std::env::current_exe()?);
+    program.args(["--exact", &format!("{module}::hosted_operation_probe"), "--ignored"]);
+    program.env_remove(incan_authority::authority::INVOCATION_AUTHORITY_CHANNEL);
+    bind_receipt_pipe(&mut program, Some(pipe))?;
+    assert!(program.status()?.success());
+    drop(program);
+    if std::env::var_os(KILLED_MEMBER).is_some() {
+        // SAFETY: the signal ends this process, which the starting test expects.
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+    super::finish_receipt_run();
     Ok(())
 }

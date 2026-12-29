@@ -167,6 +167,21 @@ impl ScopeValue {
         }
     }
 
+    /// This dimension as a reader keeps it under the launcher's `plan`, by the rule of [`Self::under_plan`]: a value
+    /// that is not shown is dropped.
+    pub fn shown_under(mut self, capability: &str, plan: &PlanValues) -> Self {
+        let (shown, sensitivity) = self.under_plan(capability, plan);
+        if shown.is_none() {
+            self.value = None;
+        }
+        Self { sensitivity, ..self }
+    }
+
+    /// The dimension's name and its value, moved out.
+    pub fn into_parts(self) -> (String, Option<String>) {
+        (self.dimension, self.value)
+    }
+
     /// Refuse cleartext a sensitivity forbids.
     fn validate(&self) -> Result<(), ReceiptContractViolation> {
         if self.value.is_some() && self.sensitivity != ScopeSensitivity::Public {

@@ -8,6 +8,10 @@
 //! launcher's own record of the grant it issued and the bytes it kept) and lets the bytes go. When that Oven ends it
 //! stops the drains still open and sends how many programs it launched; the first Oven builds the report from that.
 //!
+//! `run` and `test` with a workspace selection run each member as an Oven of its own, one after another. The selecting
+//! Oven names the selection, hands its evidence pipe to each in turn, says which member starts and which ended, and
+//! launches no program itself.
+//!
 //! Fixed ceilings in the launching Oven, however many programs it launches: at most 64 pipes drained at once, each
 //! on its own thread with a 64 KiB read buffer; at most 4 MiB kept of one program and 64 MiB of all the pipes open at
 //! once; one program's evidence frame encoded at a time. A program launched while 64 pipes are open gets no pipe and
@@ -27,7 +31,7 @@ use std::process::{Command, ExitStatus};
 
 use incan_authority::authority::{InvocationAuthority, LaunchAuthority};
 use incan_authority::run_evidence::LaunchRecord;
-use incan_authority::run_report::{ReportEnvelope, run_report_text};
+use incan_authority::run_report::{ReportEnvelope, RunReport, run_report};
 use incan_std_primitives::authority::{RECEIPT_DESCRIPTOR_CHANNEL, RUN_EVIDENCE_CHANNEL};
 
 #[cfg(unix)]
@@ -94,6 +98,55 @@ pub fn finish_receipt_run() {
     }
 }
 
+/// Say which workspace members this Oven selected, in the order it runs them, when it runs a reported command. A member
+/// named here that never starts makes the report incomplete.
+pub fn select_receipt_members(names: Vec<String>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(run) = run()
+        && let Some(receipts) = lock(run).as_ref()
+    {
+        return receipts.members_selected(names);
+    }
+    drop(names);
+    Ok(())
+}
+
+/// Hand this Oven's evidence pipe to `command`, the Oven that runs the member `name` of a workspace selection, when
+/// this Oven runs a reported command. That Oven sends its programs' evidence itself, so this one must wait for it
+/// before it hands the pipe to another or writes to it: one Oven writes at a time. Every other program started here
+/// still gets none.
+pub fn hand_on_receipt_run(command: &mut Command, name: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(run) = run()
+        && let Some(receipts) = lock(run).as_ref()
+    {
+        hand_on(receipts, command, name)?;
+    }
+    let _ = (command, name);
+    Ok(())
+}
+
+/// Give `command` the evidence pipe of `receipts`, and say that it runs the member `name`.
+#[cfg(unix)]
+fn hand_on(receipts: &RunReceipts<File>, command: &mut Command, name: &str) -> io::Result<()> {
+    let (value, pipe) = descriptor_channel(receipts.evidence_pipe()?)?;
+    receipts.member_begins(name)?;
+    command.env(RUN_EVIDENCE_CHANNEL, value);
+    keep_descriptor(command, pipe);
+    Ok(())
+}
+
+/// Say that the Oven of the selected member `name`, which this Oven's pipe was handed to, has ended.
+pub fn finish_member_receipts(name: &str) {
+    #[cfg(unix)]
+    if let Some(run) = run()
+        && let Some(receipts) = lock(run).as_ref()
+    {
+        receipts.member_ended(name);
+    }
+    let _ = name;
+}
+
 /// What a reported command's Oven delivered: its exit status and the evidence it sent.
 pub struct ReportedRun {
     status: ExitStatus,
@@ -107,21 +160,21 @@ impl ReportedRun {
         self.status
     }
 
-    /// The run's report as one JSON document.
-    pub fn report_text(
-        &self,
+    /// The run's report, one JSON document its caller takes a few lines at a time. The evidence is let go once read.
+    pub fn report(
+        self,
         command: &str,
         entrypoint: &str,
         toolchain_version: &str,
         exit_code: i32,
-    ) -> Result<String, String> {
+    ) -> Result<RunReport, String> {
         let envelope = ReportEnvelope {
             command,
             entrypoint,
             toolchain_version,
             exit_code,
         };
-        run_report_text(&self.evidence, self.over, &envelope)
+        run_report(&self.evidence, self.over, &envelope)
     }
 }
 

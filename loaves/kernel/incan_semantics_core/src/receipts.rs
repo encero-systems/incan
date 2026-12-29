@@ -5,5 +5,7 @@ pub use incan_authority::receipts::{
     OperationReceipt, PlanValues, ReceiptContractViolation, ReceiptFacts, ReceiptStatus, ScopeSensitivity, ScopeValue,
     grant_text,
 };
-pub use incan_authority::run_evidence::{DeliveredProgram, LaunchRecord, RunEvidence, read_run_evidence};
-pub use incan_authority::run_report::{RUN_REPORT_SCHEMA_VERSION, ReportEnvelope, report_document, run_report_text};
+pub use incan_authority::run_evidence::{
+    DeliveredProgram, LaunchRecord, Launches, MemberEvidence, RunEvidence, read_run_evidence,
+};
+pub use incan_authority::run_report::{RUN_REPORT_SCHEMA_VERSION, ReportEnvelope, RunReport, run_report};
