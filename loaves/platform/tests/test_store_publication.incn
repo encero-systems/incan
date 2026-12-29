@@ -1,18 +1,67 @@
 """Verify exact same-view publication when staged writes overlap or compare different bases."""
 
-from rust::std::mem import drop
+from rust::std::mem import drop, take
+from rust::std::rc import Rc
 from std.tempfile import TemporaryDirectory
 from loaf.error_text import io_result, store_io_result, store_result
 from loaf.store import (
-    EXPECT_ABSENT, begin, begin_compared, commit, commit_group, commit_pinned, get, put, snapshot, stage_put,
+    EXPECT_ABSENT, PublicationOrder, SnapshotAdmission, begin, begin_compared, commit, commit_group, commit_pinned,
+    get, put, snapshot, stage_put,
 )
 from loaf.store.collection import collect_layouts
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, Write
+from loaf.store.pending import stage_remove_binding
+from loaf.store.segment_data import StagedValue
+from loaf.store.staged_values import stage_value
+from loaf.store.stage import place_delta
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.memory import root
 from loaf.store.disk import root as disk_root
 from loaf.store.files import observe_work
 from loaf.store.release_state import release_directory
 from loaf.trace import Clock, Operation, WorkObserver, begin as begin_span
+
+
+pub def test_a_publication_releases_written_payloads_before_index_staging() -> Result[None, str]:
+    """The delta handoff releases write owners before returning metadata; consuming commits drain their group."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    store = disk_root(scratch.path().0).managed()
+    initial = store_result(commit(put(begin(store_result(snapshot(store))?), "removed", b"old")))?
+    retained = StagedValue.create(b"an independently retained immutable payload")
+    mut transaction = begin(initial)
+    stage_value(transaction, "inline", retained)
+    weak = Rc.downgrade(transaction.writes[0])
+    mut frames = take(transaction.writes)
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    assert store_result(order.home())?.index == initial.index
+    # This is the production segment boundary, before any PageWriter or index staging exists.
+    entries = store_result(place_delta(store, store.joinpath("publication-staging/custody"), frames))?
+    assert len(frames) == 0 and weak.upgrade().is_none(), "the installed delta retained its write payload"
+    assert len(entries) == 1 and entries[0].key == "inline"
+    assert retained.copy_payload() == b"an independently retained immutable payload"
+    order.release()
+
+    transaction.writes.append(Rc.new(Write.create(
+        key="shared", kind=KIND_VALUE, value=b"shared payload", expect=EXPECT_ANY, shared=true,
+    )))
+    store_result(stage_remove_binding(transaction, "removed"))?
+    shared = Rc.downgrade(transaction.writes[0])
+    mut publishing = [transaction]
+    mut confirmed = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    selected = store_result(confirmed.commit_consuming(publishing))?.snapshot
+    assert len(publishing) == 0 and shared.upgrade().is_none(), "a consuming commit kept its write owners"
+    assert store_result(get(selected, "shared"))? == Some(b"shared payload")
+    assert store_result(get(selected, "removed"))? is None
+    assert retained.copy_payload() == b"an independently retained immutable payload"
+    mut branch = begin(selected)
+    branch.fork = "copy"
+    mut forks = [branch]
+    mut fork_order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store)))?
+    _ = store_result(fork_order.commit_consuming(forks))?
+    assert len(forks) == 0, "a fork retained its consumed transaction group"
+    copied = store_result(snapshot(store, "copy"))?
+    assert store_result(get(copied, "shared"))? == Some(b"shared payload")
+    return Ok(None)
 
 
 pub def test_group_checks_every_same_view_comparison() -> Result[None, str]:

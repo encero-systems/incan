@@ -20,8 +20,10 @@ from memory_budget import (
     measurements_report,
     measurements_tsv,
     observe_oven,
+    observe_command,
     parse_options,
     process_tree,
+    command_processes,
     shipped_native_inputs,
 )
 from release_residents import ReleaseResidents
@@ -229,6 +231,9 @@ def test_options_refuse_missing_or_nonpositive_values() -> Result[None, str]:
     assert refusal(["/usr/bin/true"]) == "OVEN and OUT are required"
     assert refusal(["/usr/bin/true", "out", "--fast"]) == "unknown option `--fast`"
     assert refusal(["/usr/bin/true", "out", "--runs", "0"]) == "--runs needs a positive integer"
+    match observe_command(["/usr/bin/true"]):
+        Err(reason) => assert "COMMAND DIRECTORY LOG PREFIX" in reason
+        Ok(_) => return Err("accepted a command observation without its evidence paths")
     return Ok(None)
 
 
@@ -241,6 +246,19 @@ def test_process_rows_and_tree_keep_only_current_descendants() -> Result[None, s
     assert [row.pid for row in tree] == [30, 10, 20]
     assert tree[0].footprint == 300
     assert tree[0].lifetime_peak == 330
+    reparented = parse_process_table(
+        "30\t1\t310\t340\t390\tworker\n10\t1\t100\t110\t150\toven\n40\t1\t400\t440\t480\tother\n",
+    )
+    held = command_processes(reparented, 10, tree)
+    assert [row.pid for row in held] == [30, 10], "a proven worker was lost when its parent ended"
+    assert [row.pid for row in command_processes(reparented, 10, [])] == [10]
+    absent = [row for row in reparented if row.pid != 30]
+    remaining = command_processes(absent, 10, held)
+    assert [row.pid for row in command_processes(reparented, 10, remaining)] == [10]
+    reused = parse_process_table("30\t1\t100\t110\t150\tworker\n10\t1\t100\t110\t150\toven\n")
+    assert [row.pid for row in command_processes(reused, 10, held)] == [10]
+    renamed = parse_process_table("30\t1\t310\t340\t390\tother\n10\t1\t100\t110\t150\toven\n")
+    assert [row.pid for row in command_processes(renamed, 10, held)] == [10]
     return Ok(None)
 
 

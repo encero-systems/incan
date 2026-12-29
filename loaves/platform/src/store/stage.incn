@@ -1,6 +1,7 @@
 """Place one transaction's changed frames and index paths before publication."""
 
 from rust::std::rc import Rc
+from rust::std::mem import drop, take
 from loaf.store import Lookup, Snapshot, install_segment, read_frame
 from loaf.store.codec import KIND_REMOVE, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries
 from loaf.store.files import StoreError, begin_work, failure, index_failure, publication_boundary, record_work
@@ -16,7 +17,7 @@ from loaf.trace.schema import Operation
 
 
 pub def stage_view(
-    root: Path, latest: Snapshot, pending: PendingWrites, observed: Borrowed[RecordObservations],
+    root: Path, latest: Snapshot, mut pending: PendingWrites, observed: Borrowed[RecordObservations],
     staged: Path, writer: PageWriter,
 ) -> Result[str, StoreError]:
     """
@@ -24,20 +25,31 @@ pub def stage_view(
 
     1. Place the new frames, when there are any.
     2. Resolve removals and shared frames, then derive journal revisions from the staged entries.
-    3. Merge every change into the existing index in one pass.
+    3. Merge payload-free index metadata in one pass; the caller retains placement and snapshot leases.
     """
-    # 1. The pending commit owns its writes. The unmanaged path encodes that list directly.
-    let writes: Borrowed[list[Rc[Write]]] = pending.writes
+    # 1. Take the only publication-owned write list; never clear bytes under an external immutable handle.
+    mut writes = take(pending.writes)
     mut changes: list[Entry] = []
     if root.managed_layouts or pending.removes_bindings:
-        frames = [write.clone() for write in writes if write.as_ref().kind != KIND_REMOVE and not write.as_ref().shared]
-        changes = place_delta(root, staged, frames)?
-        # 2. A removed key leaves no encoded value or tombstone in the next index.
+        mut frames: list[Rc[Write]] = []
+        mut bindings: list[Rc[Write]] = []
         for write in writes:
-            if write.as_ref().kind == KIND_REMOVE:
-                changes.append(Entry(key=write.as_ref().key, location=None, child=""))
-            elif write.as_ref().shared:
+            let value: Borrowed[Write] = write.as_ref()
+            if value.kind == KIND_REMOVE or value.shared:
+                bindings.append(write.clone())
+            else:
+                frames.append(write.clone())
+        drop(writes)
+        changes = place_delta(root, staged, frames)?
+        # 2. Only shared bindings and payload-free removals remain after the inline segment is installed.
+        while len(bindings) > 0:
+            write = bindings.pop()
+            let value: Borrowed[Write] = write.as_ref()
+            if value.kind == KIND_REMOVE:
+                changes.append(Entry(key=value.key.clone(), location=None, child=""))
+            else:
                 changes.append(shared_entry(root, staged, write)?)
+        drop(bindings)
     else:
         changes = place_delta(root, staged, writes)?
     # 3. Journal rows and the selected records become visible through the same index root.
@@ -46,21 +58,25 @@ pub def stage_view(
         if len(journal) > 0:
             journal_data, journal_frames = encoded_frames(journal)?
             history = install_segment(root, staged.joinpath("journal.seg"), journal_data)?
+            drop(journal_data)
             changes.extend(leaf_entries(journal_frames, history))
+        drop(journal)
     paging = begin_work()
     index = insert(root, latest.index, writer, changes).map_err(index_failure)?
     record_work(Operation.StorePagesStage, staged.value, paging)
     publication_boundary("pages-staged")
     return Ok(index)
 
-def place_delta(root: Path, staged: Path, frames: Borrowed[list[Rc[Write]]]) -> Result[list[Entry], StoreError]:
-    """Place changed frame bodies once and return the entries for the next index root."""
+pub def place_delta(root: Path, staged: Path, mut frames: list[Rc[Write]]) -> Result[list[Entry], StoreError]:
+    """Install frames once, drain their owning list, and return only entries before the caller stages index pages."""
     if len(frames) == 0:
         return Ok([])
     staging = begin_work()
     data, encoded = encoded_frames(frames)?
     delta = staged.joinpath("delta.seg")
     segment = install_segment(root, delta, data)?
+    drop(data)
+    drop(take(frames))
     record_work(Operation.StoreDeltaStage, delta.value, staging)
     publication_boundary("segment-installed")
     return Ok(leaf_entries(encoded, segment))

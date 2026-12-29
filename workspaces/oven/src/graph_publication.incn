@@ -57,9 +57,11 @@ pub def published_program(
     mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
     """
-    Publish the request's views under one switch. The graph transaction is reconciled with the current view before
-    the writer lock, then committed under it while the view still has the root it was reconciled with. A stale input
-    leaves the independent evaluations available to the next attempt, and the request runs again.
+    Publish the request's views under one switch, releasing the confirmed retry group before store staging.
+
+    1. Reconcile the graph transaction against the current root outside the writer lock.
+    2. Confirm that root under the lock, then transfer the group and its reconciled graph member to the store.
+    3. Reconcile again only when another writer moved the root; stale inputs leave only independent evaluations.
     """
     let selected: Borrowed[Option[Snapshot]] = produced.graph_base
     base = match selected:
@@ -71,40 +73,44 @@ pub def published_program(
         return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
     mut current = store_result(admission.open())?
     while true:
-        reconciled = reconciled_graph(base, current, group[graph], run, produced, attempts)?
-        match reconciled.transaction:
-            None =>
-                # The held evaluations were checked against `current`; they are kept only while it is still the root.
-                if let Some(held) = reconciled.held:
-                    mut holding = [held]
-                    kept = publish_unmoved(admission, holding, "", false, run, counters, produced, Some(current.index))?
-                    if let Some(publication) = kept.published:
-                        observe_release_maintenance(publication)
-                return Ok(None)
-            Some(transaction) =>
-                mut attempt = group.clone()
-                attempt[graph] = transaction
-                root = Some(current.index)
-                locked = publish_unmoved(admission, attempt, view, proofs, run, counters, produced, root)?
-                if let Some(published) = locked.published:
-                    return Ok(Some(published))
-                match locked.moved:
-                    Some(latest) => current = latest
-                    None => return Err(f"publication for request {run} neither committed nor moved. Report this error.")
+        # 1. Retain the original group only while another root can still require reconciliation.
+        mut reconciled = reconciled_graph(base, current, group[graph], run, produced, attempts)?
+        if reconciled.transaction.is_none():
+            # The held evaluations were checked against `current`; keep them only while it is still the root.
+            if let Some(held) = reconciled.held:
+                mut holding = [held]
+                kept = publish_unmoved(admission, holding, "", false, run, counters, produced, Some(current.index))?
+                if let Some(publication) = kept.published:
+                    observe_release_maintenance(publication)
+            return Ok(None)
+        # 2. Confirmation chooses between retaining the original group and transferring it once.
+        root = Some(current.index)
+        locked = publish_unmoved(
+            admission, group, view, proofs, run, counters, produced, root,
+            graph, take(reconciled.transaction),
+        )?
+        if let Some(published) = locked.published:
+            return Ok(Some(published))
+        # 3. Only another writer's move sends this original group around again.
+        match locked.moved:
+            Some(latest) => current = latest
+            None => return Err(f"publication for request {run} neither committed nor moved. Report this error.")
 
 
 pub def publish_unmoved(
     mut admission: SnapshotAdmission, mut group: list[Transaction], view: str, proofs: bool,
     run: str, counters: CaptureCounters, produced: Borrowed[ProgramOutcome], expected: Option[str],
+    graph: int = -1, mut replacement: Option[Transaction] = None,
 ) -> Result[LockedPublication, str]:
     """
     Take the writer lock and commit `group` while the home view still has the `expected` root. What stays under the
     lock is what the commit's revision decides: the check of that root, the request's proof report, which records the
     revision it is published on, and the commit itself. When another writer switched the view, release the lock at
-    once and return its root, so the caller reconciles against it without holding anyone up.
+    once and return its root without changing `group`. On confirmation, install `replacement` when supplied and
+    drain `group` into the store; no retry owner survives staging.
     """
     mut order = store_result(PublicationOrder.acquire(admission))?
-    locked = confirmed_commit(order, group, view, proofs, run, counters, produced, expected)
+    locked = confirmed_commit(order, group, view, proofs, run, counters, produced, expected, graph, replacement)
     order.release()
     return locked
 
@@ -112,15 +118,21 @@ pub def publish_unmoved(
 def confirmed_commit(
     mut order: BorrowedMut[PublicationOrder], mut group: list[Transaction], view: str, proofs: bool,
     run: str, counters: CaptureCounters, produced: Borrowed[ProgramOutcome], expected: Option[str],
+    graph: int, mut replacement: Option[Transaction],
 ) -> Result[LockedPublication, str]:
-    """Under the writer lock: confirm the reconciled root, add the proof report, and commit."""
+    """Keep the retry group on a moved root; after confirmation replace its graph member and transfer custody."""
     if let Some(root) = expected:
         latest = store_result(order.home())?
         if latest.index != root:
             return Ok(LockedPublication(moved=Some(latest)))
+    if let Some(transaction) = take(replacement):
+        if graph < 0 or graph >= len(group):
+            return Err(f"publication for request {run} has no graph member to replace. Report this error.")
+        group[graph] = transaction
     if proofs and produced.incomplete_provider_proof == "":
         group.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
-    published = store_result(order.commit(take(group), view))?
+    mut publishing = take(group)
+    published = store_result(order.commit_consuming(publishing, view))?
     return Ok(LockedPublication(published=Some(published)))
 
 

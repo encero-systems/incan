@@ -1,0 +1,27 @@
+"""Observe publication workspace at phase boundaries through the existing opt-in reasoning channel."""
+
+from rust::std::process import id
+from pub::incan_platform.probes import current_footprint, current_live_allocated
+from observation import reasoning_traced, trace
+
+
+pub def observe_staging_memory(boundary: str) -> None:
+    """
+    Report physical footprint and live allocation ownership without changing publication or allocator policy.
+
+    1. Leave ordinary invocations free of OS probe reads.
+    2. Read each existing OS probe once at the named publication boundary.
+    3. Record unavailable readings explicitly through the existing reasoning channel.
+    """
+    # 1. Phase observation is opt-in and does not change request success.
+    if not reasoning_traced():
+        return
+    # 2. Footprint and live allocated bytes describe different costs; retain both.
+    footprint = match current_footprint():
+        Ok(value) => str(value)
+        Err(reason) => f"unavailable:{reason}"
+    live = match current_live_allocated():
+        Ok(value) => str(value)
+        Err(reason) => f"unavailable:{reason}"
+    # 3. A missing probe is evidence, never a publication refusal.
+    trace(f"staging-memory: process={id()} boundary={boundary} footprint={footprint} live={live}")
