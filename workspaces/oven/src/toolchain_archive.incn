@@ -1216,7 +1216,10 @@ def install_unpacked(
     native = stage.joinpath("native")
     if native.is_dir():
         for receipt in io_result(native.rglob(macro_receipt_name()))?:
-            verify_macro_sdk(receipt, sysroot.root())?
+            if let Some(reason) = verify_macro_sdk(receipt, sysroot.root())?:
+                libraries = [entry.name() for entry in io_result(receipt.parent().iterdir())?
+                             if is_native_library(entry.name())]
+                return Err(f"native library {', '.join(sorted(libraries))}: {reason}")
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
     pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?

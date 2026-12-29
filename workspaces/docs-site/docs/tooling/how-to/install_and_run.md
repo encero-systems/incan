@@ -39,6 +39,8 @@ Proceed after both commands report successful verification. For the archive inst
 
 The release installer verifies the archive signature, then checks Rust 1.98.0 and `rustc-dev` before unpacking. If a prerequisite is missing, the installer prints the `rustup` command to run. It verifies the staged driver against the local sysroot before publishing the toolchain.
 
+On macOS, any installed version of Apple's macOS SDK will do; it need not match the SDK used to build the toolchain. Installing a toolchain whose native libraries record only SDK identity documents also works without an SDK. Install Xcode or Command Line Tools to build programs that link against Apple's macOS SDK.
+
 A refusal before publication leaves the existing toolchain in place. If moving the staged toolchain into place or preparing it there fails, the installer attempts to restore the previous installation. Use a separate `INCAN_HOME` to test an archive in its own home.
 
 ## Create and exercise a project

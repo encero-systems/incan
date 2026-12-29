@@ -1,24 +1,113 @@
 """Verify that governed Apple producers can use only the bytes their SDK receipts name."""
 
+from rust::std::env import current_exe
 from rust::std::env::consts import OS
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.error_text import io_result
 from apple_sdk import sdk_root
-from apple_sdk_receipt import SDK_SETTINGS, read_sdk_receipt
+from apple_sdk_receipt import SDK_SETTINGS, SdkMember, SdkReceipt, decode_sdk_receipt, read_sdk_receipt
+from apple_sdk_receipt import sdk_identity_receipt
 from codegen import DARWIN_UUID_SALT
 from core_process import capture_compiler
 from files import make_directory, read, write
 from macro_policy import MacroAuthority
 from observation import file_digest
 from rust_macro_compiler import capture_selected_macro_compiler
-from rust_macro_files import macro_sdk_receipt
+from rust_macro_files import macro_sdk_receipt, verify_macro_sdk
 from rust_macro_inputs import MacroArtifacts
 from rust_target import decoded
 from scratch import scratch_directory
 from toolchain import Toolchain, load_toolchain
 from unit_transport import read_unit_document
+
+
+pub def test_identity_only_sdk_receipts_accept_another_sdk_and_no_sdk() -> Result[None, str]:
+    """Authenticate identity-only evidence before any discovery, including with another SDK and no developer tools."""
+    receipt_path = get_or("OVEN_TEST_SDK_RECEIPT", "")
+    if receipt_path != "":
+        assert verify_macro_sdk(Path(receipt_path), "")? is None
+        return Ok(None)
+    scratch = scratch_directory()?
+    root = scratch.path()
+    recorded_sdk = root.joinpath("recorded")
+    selected_sdk = root.joinpath("selected")
+    write_test_sdk(recorded_sdk, "1.0", "recorded")?
+    write_test_sdk(selected_sdk, "2.0", "selected")?
+    recorded = sdk_identity_receipt(recorded_sdk)?
+    assert not recorded.uses_sdk_files()
+    receipt = write_test_receipt_bytes(root, recorded.encode()?)?
+    executable = str(current_exe().map_err((error) => str(error))?.display())
+    for selected in [selected_sdk.0, ""]:
+        mut command = Command.new(executable)
+        command.args(["--exact", "test_identity_only_sdk_receipts_accept_another_sdk_and_no_sdk", "--nocapture"])
+        command.env("OVEN_TEST_SDK_RECEIPT", receipt.0).env("DEVELOPER_DIR", root.joinpath("absent").0)
+        if selected == "":
+            command.env_remove("SDKROOT")
+        else:
+            command.env("SDKROOT", selected)
+        output = command.output().map_err((error) => str(error))?
+        assert output.status.success(), decoded(output.stderr) + decoded(output.stdout)
+        assert "1 passed" in decoded(output.stdout), decoded(output.stdout)
+    # The bypass never authorizes missing, modified or malformed evidence.
+    io_result(macro_sdk_receipt(receipt).write_bytes(b"corrupt"))?
+    match verify_macro_sdk(receipt, ""):
+        Ok(_) => return Err("identity-only evidence bypassed its receipt digest")
+        Err(reason) => assert "digest differs" in reason, reason
+    write_test_receipt_bytes(root, b"corrupt")?
+    assert verify_macro_sdk(receipt, "").is_err()
+    _ = io_result(macro_sdk_receipt(receipt).unlink())?
+    assert verify_macro_sdk(receipt, "").is_err()
+    return Ok(None)
+
+
+pub def test_sdk_header_receipts_require_the_same_sdk_and_member_bytes() -> Result[None, str]:
+    """Keep exact SDK comparison for a recorded header, including changed bytes under an unchanged identity."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    original = root.joinpath("original")
+    other = root.joinpath("other")
+    write_test_sdk(original, "1.0", "first")?
+    write_test_sdk(other, "2.0", "second")?
+    header = "usr/include/example.h"
+    make_directory(original.joinpath(header).parent())?
+    write(original.joinpath(header), "first header")?
+    identity = sdk_identity_receipt(original)?
+    recorded = SdkReceipt(
+        name=identity.name, version=identity.version, build=identity.build,
+        members=identity.members + [SdkMember(path=header, digest=file_digest(original.joinpath(header))?)],
+    )
+    receipt = decode_sdk_receipt(recorded.encode()?)?
+    assert receipt.uses_sdk_files()
+    receipt.validate(original)?
+    published = write_test_receipt_bytes(root, receipt.encode()?)?
+    assert verify_macro_sdk(published, "")? is not None
+    match receipt.validate(other):
+        Ok(_) => return Err("header evidence accepted a different SDK")
+        Err(reason) => assert "expected macosx 1.0 (first); selected macosx 2.0 (second)" in reason, reason
+    write(original.joinpath(header), "changed header")?
+    match receipt.validate(original):
+        Ok(_) => return Err("header evidence accepted changed member bytes")
+        Err(reason) => assert header in reason, reason
+    return Ok(None)
+
+
+def write_test_sdk(root: Path, version: str, build: str) -> Result[None, str]:
+    """Make the two identity documents without relying on an installed Apple SDK."""
+    system = root.joinpath("System/Library/CoreServices/SystemVersion.plist")
+    make_directory(system.parent())?
+    write(root.joinpath(SDK_SETTINGS), '{"CanonicalName":"macosx","Version":"' + version + '"}')?
+    return write(system, "<plist><dict><key>ProductBuildVersion</key><string>" + build + "</string></dict></plist>")
+
+
+def write_test_receipt_bytes(root: Path, encoded: bytes) -> Result[Path, str]:
+    """Bind supplied companion bytes so malformed decoding is tested separately from a digest mismatch."""
+    receipt = root.joinpath("macro-compiler.json")
+    sdk = macro_sdk_receipt(receipt)
+    io_result(sdk.write_bytes(encoded))?
+    write(receipt, '{"sdk":"' + sdk.name() + '","sdk_digest":"' + file_digest(sdk)? + '"}')?
+    return Ok(receipt)
 
 
 pub def test_governed_producers_link_with_only_receipted_apple_sdk_members() -> Result[None, str]:
@@ -77,6 +166,7 @@ def prove_sdk_view(
     root = product.parent()
     receipt = root.joinpath("macro-compiler.json")
     compile_with_sdk(toolchain, sdk, compiler, arguments, selection, root, receipt, reads, unit_driver)?
+    assert verify_macro_sdk(receipt, toolchain.sysroot)? is None
     original = file_digest(product)?
     observed = read_sdk_receipt(macro_sdk_receipt(receipt))?
     minimal = root.joinpath(sdk.name())

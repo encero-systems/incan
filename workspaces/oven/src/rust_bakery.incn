@@ -118,7 +118,8 @@ pub def baked_rust(
                 return Ok(false)
             place_rust_view(store, fact, directory, private_test_view)?
             if requires_macro_receipt:
-                verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)?
+                if verify_macro_sdk(directory.joinpath(macro_receipt_name()), sysroot)? is not None:
+                    return Ok(false)
             registration.commit([identity])?
             return Ok(true)
 
