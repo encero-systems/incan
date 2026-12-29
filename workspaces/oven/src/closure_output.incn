@@ -2,34 +2,32 @@
 
 from rust::std::fs import copy as copy_file
 from std.fs import Path
-from std.json import JsonValue
+from pub::incan_registry_contract import (
+    ClosureDependency, ClosureExtern, ClosureRefusal, ClosureResult, ClosureRoots, ClosureUnit,
+    RecordCodec,
+)
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.path_components import names_no_entry
 from closure_compile import (
-    CLOSURE_DOCUMENT, ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
+    ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
     HOST_UNIT_PROFILE, NativeClosureContext, complete_closure,
 )
 from closure_sources import StagedSource
-from files import json_text, make_directory
+from files import make_directory
 from observation import file_digest
 from publication import place
 from unit_publication import publication
 from pub::incan_platform.error_text import io_result
 
 
-pub model ClosureToolchain:
-    """The current compiler identity, version and target under the ordinary installed selection."""
-
-    pub rustc: str
-    pub target: str
-    pub compiler: str
+pub from pub::incan_registry_contract import ClosureCompiler as ClosureToolchain
 
 
 model PackedUnit:
     """A compiled unit's artifact name and the record published beside it."""
 
     artifact: str
-    record: JsonValue
+    record: ClosureUnit
 
 
 model FactRefusal:
@@ -78,33 +76,27 @@ def require_absent(path: Path) -> Result[None, str]:
 
 
 def write_result(
-    directory: Path, profile: str, toolchain: ClosureToolchain, result: CompletedClosure, refused: list[JsonValue],
+    directory: Path, profile: str, toolchain: ClosureToolchain, result: CompletedClosure, refused: list[ClosureRefusal],
 ) -> Result[None, str]:
-    """Write the existing closure document, relative entry manifests and verified portable artifacts."""
-    mut units: list[JsonValue] = []
-    mut externs: Dict[str, JsonValue] = {}
+    """Write typed closure and entry records beside the verified portable artifacts."""
+    mut units: list[ClosureUnit] = []
+    mut externs: list[ClosureExtern] = []
     for unit in result.units:
         packed = write_unit(directory, unit, profile, toolchain.target)?
         units.append(packed.record)
-        externs[unit.unit] = JsonValue.object(
-            {"path": JsonValue.string(packed.artifact), "payload_digest": JsonValue.string(unit.library.digest[7:])},
-        )
-    binding = JsonValue.object(
-        {"rustc": JsonValue.string(toolchain.rustc), "target": JsonValue.string(toolchain.target),
-         "compiler": JsonValue.string(toolchain.compiler)},
-    )
-    mut fields = {
-        "schema": JsonValue.string(CLOSURE_DOCUMENT), "profile": JsonValue.string(profile), "toolchain": binding,
-        "locks": JsonValue.array([JsonValue.string(lock.digest) for lock in result.locks]),
-        "units": JsonValue.array(units), "externs": JsonValue.object(externs), "refused": JsonValue.array(refused),
-    }
-    roots = {
-        lock.digest: JsonValue.array([JsonValue.string(entry) for entry in lock.roots])
-        for lock in result.locks if len(lock.roots) > 0
-    }
+        externs.append(ClosureExtern(unit=unit.unit, path=packed.artifact, payload_digest=unit.library.digest))
+    by_lock = {lock.digest: lock.roots for lock in result.locks if len(lock.roots) > 0}
+    roots = [ClosureRoots(lock=key, entries=by_lock[key]) for key in sorted(by_lock.keys())]
+    mut release_roots: Option[list[ClosureRoots]] = None
     if len(roots) > 0:
-        fields["release_roots"] = JsonValue.object(roots)
-    return write_verified_json(directory.joinpath("closure.json"), JsonValue.object(fields))
+        release_roots = Some(roots)
+    record = ClosureResult(
+        profile=profile,
+        toolchain=toolchain,
+        locks=[lock.digest for lock in result.locks], units=units, externs=externs, refused=refused,
+        release_roots=release_roots,
+    )
+    return write_verified_record(directory.joinpath("closure.comic"), RecordCodec.comic([record])?)
 
 
 def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -> Result[PackedUnit, str]:
@@ -127,7 +119,7 @@ def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -
     verify_library_publication(unit)?
     relative = root + library
     record = unit_record(unit, profile, target, relative)
-    write_verified_json(artifacts.parent().joinpath("artifact.json"), record)?
+    write_verified_record(artifacts.parent().joinpath("artifact.comic"), RecordCodec.comic([record])?)
     return Ok(PackedUnit(artifact=relative, record=record))
 
 
@@ -152,9 +144,9 @@ def copy_product(file: ProductFile, target: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) -> JsonValue:
+def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) -> ClosureUnit:
     """
-    Encode precisely the original portable Unit row, including a decimal-string revision. A row names the triple its
+    Encode precisely the original portable Unit row, including a numeric revision. A row names the triple its
     unit was compiled for: in a cross build, a host-domain unit's is the build host's, not the closure's target.
     """
     source = unit.binding.source
@@ -164,23 +156,17 @@ def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) ->
     mut built_as = profile.clone()
     if unit.binding.domain == "host":
         built_as = HOST_UNIT_PROFILE
-    mut fields: Dict[str, JsonValue] = {}
-    for key, value in [
-        ("entry", unit.unit), ("unit", unit.unit), ("payload_digest", unit.library.digest),
-        ("loaf", source.loaf), ("version", source.version), ("registry", source.issuer),
-        ("revision", str(source.revision)), ("checksum", source.checksum), ("domain", unit.binding.domain),
-        ("kind", unit.kind), ("profile", built_as), ("target", compiled_for), ("name", unit.metadata_name),
-        ("crate_hash", unit.crate_hash), ("artifact", relative), ("refusal", ""),
-    ]:
-        fields[key] = JsonValue.string(value)
-    fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in unit.binding.features])
-    fields["dependencies"] = JsonValue.array(
-        [JsonValue.object({"entry": JsonValue.string(edge.unit)}) for edge in unit.edges],
+    return ClosureUnit(
+        entry=unit.unit, unit=unit.unit, payload_digest=unit.library.digest,
+        loaf=source.loaf, version=source.version, registry=source.issuer,
+        revision=source.revision, checksum=source.checksum, domain=unit.binding.domain,
+        kind=unit.kind, profile=built_as, target=compiled_for, name=unit.metadata_name,
+        crate_hash=unit.crate_hash, artifact=relative, refusal=None, features=unit.binding.features,
+        dependencies=[ClosureDependency(entry=edge.unit) for edge in unit.edges],
     )
-    return JsonValue.object(fields)
 
 
-def refused_rows(result: CompletedClosure) -> list[JsonValue]:
+def refused_rows(result: CompletedClosure) -> list[ClosureRefusal]:
     """Retain one legacy refusal row per Loaf version while preserving every demand in the checked result."""
     mut rows: Dict[str, FactRefusal] = {}
     for lock in result.locks:
@@ -195,20 +181,18 @@ def refused_rows(result: CompletedClosure) -> list[JsonValue]:
                     mut row = rows[key].clone()
                     row.reasons.add(reason)
                     rows[key] = row
-    mut selected: list[JsonValue] = []
+    mut selected: list[ClosureRefusal] = []
     for key in sorted([key for key in rows.keys()]):
         row = rows[key]
         reasons = sorted([reason for reason in row.reasons])
         selected.append(
-            JsonValue.object({"loaf": JsonValue.string(row.loaf), "version": JsonValue.string(row.version),
-                              "reason": JsonValue.string(" | ".join(reasons))}),
+            ClosureRefusal(loaf=row.loaf, version=row.version, reason=" | ".join(reasons)),
         )
     return selected
 
 
-def write_verified_json(path: Path, document: JsonValue) -> Result[None, str]:
+def write_verified_record(path: Path, encoded: bytes) -> Result[None, str]:
     """Check the actual private manifest bytes that will be made visible by the final rename."""
-    encoded = json_text(document)?.encode("utf-8")
     path.write_bytes(encoded).map_err((error) => f"{path.0}: {error.message()}")?
     saved = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
     if saved != encoded:

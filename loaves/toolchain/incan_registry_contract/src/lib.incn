@@ -30,3 +30,6 @@ pub from oven_resolution import OvenResolution, ResolutionRoots, ResolutionUnit
 
 pub from record_reader import RecordTypeReader
 pub from record_writer import RecordWriter
+
+pub from ed25519 import verify as verify_ed25519
+pub from ed25519 import Ed25519Verifier

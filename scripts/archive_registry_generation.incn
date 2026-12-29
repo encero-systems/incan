@@ -10,13 +10,14 @@ from check_support import io_result, json_result, required_items
 from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
 from release_paths import placed_path
+from release_registry_records import closure_document, read_closure
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
 
 
 pub model RegistryProducerSelection:
-    """One publisher result with the exact issued locks, compiler, target and profile that produced it."""
+    """One publisher result and its invocation identity; `seed` marks a result in the seed Oven's JSON form."""
 
     pub closure: Path
     pub lock_sha256: list[str]
@@ -24,6 +25,7 @@ pub model RegistryProducerSelection:
     pub rustc: str
     pub target: str
     pub profile: str
+    pub seed: bool = false
 
 
 pub model PreparedRegistryGeneration:
@@ -79,7 +81,10 @@ pub def prepare_registry_generation(
         if key not in retired:
             products[key] = prior_entries[key].external
     for producer in producers:
-        result = read_json(producer.closure)?
+        # A seed Oven, which predates typed records, wrote the earlier JSON document.
+        result = match producer.seed:
+            true => read_json(producer.closure)?
+            false => closure_document(read_closure(producer.closure)?)?
         require_compiled_selection(result, producer)?
         new = checksummed_closure(result, pins)?
         entries = registry_entries(new, producer.closure.parent())?

@@ -13,6 +13,9 @@ from registry_pin_transition import OfferedRequest, prepare_registry_transition,
 from release_helpers import read_json
 from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
+from registry_record_fixture import write_publisher
+from pub::incan_registry_contract import ClosureRoots, RecordCodec
+from release_registry_records import closure_document, read_closure, release_roots
 
 const TARGET: str = "aarch64-apple-darwin"
 const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
@@ -99,11 +102,18 @@ pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_i
     write_closure(producer.joinpath("closure.json"), [unit_row(producer, "crates-io/itoa", "source/src/lib.rs", none)?])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug",
+        target=TARGET, profile="debug", seed=true,
     )
     match prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition)):
         Ok(_) => return Err("a unit compiled again under its retired key was admitted")
         Err(reason) => assert "reused the retired registry entry" in reason, reason
+    # An Oven of this tree writes the same kind of result as a typed record, projected into the toolchain registry.
+    typed = root.joinpath("typed-publisher")
+    mut issued = json_result(unit_row(typed, "crates-io/itoa", "source/src/lib.rs", none)?.expect_object())?
+    issued["registry"] = JsonValue.string(CHECKSUM)
+    issued["revision"] = JsonValue.string("1")
+    write_publisher(typed, [JsonValue.object(issued)], "debug", TARGET, CHECKSUM)?
+    assert_publisher_records(typed)?
     return Ok(None)
 
 
@@ -200,7 +210,7 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     write_closure(producer.joinpath("closure.json"), [published])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug",
+        target=TARGET, profile="debug", seed=true,
     )
     prepared = prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition))?
     receipts = prepared.issued_entries
@@ -308,7 +318,7 @@ pub def test_a_moved_library_compiled_again_under_its_identity_is_bound_to_the_n
     write_closure(producer.joinpath("closure.json"), [rebuilt])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug",
+        target=TARGET, profile="debug", seed=true,
     )
     prepare_registry_generation(candidate, "refreshed", [selection], moved, transition=Some(transition))?
     generation = read_json(candidate.joinpath("refreshed/closure.json"))?
@@ -476,3 +486,40 @@ def unit_row(registry: Path, loaf: str, compiled: str, linked: list[str]) -> Res
         "artifact": JsonValue.string(artifact), "features": JsonValue.array([]),
         "dependencies": JsonValue.array(dependencies),
     }))
+
+
+def assert_publisher_records(root: Path) -> Result[None, str]:
+    """Typed results preserve internal fields and exact lock roots; malformed keyed lists never overwrite evidence."""
+    path = root.joinpath("closure.comic")
+    mut result = read_closure(path)?
+    row = result.units[0]
+    document = closure_document(result)?
+    projected = required_items(document, "units")?[0]
+    assert required_text(projected, "entry")? == row.entry
+    assert required_text(projected, "payload_digest")? == row.payload_digest
+    assert required_text(projected, "revision")? == str(row.revision)
+    assert required_text(projected, "refusal")? == ""
+    externs = json_result(json_result(document.require("externs"))?.expect_object())?
+    assert required_text(externs[row.entry], "payload_digest")? == row.payload_digest[7:]
+    assert release_roots(result).is_err()
+    roots = ClosureRoots(lock=CHECKSUM, entries=[row.entry])
+    result.release_roots = Some([ClosureRoots(lock="another-lock", entries=[]), roots])
+    io_result(path.write_bytes(RecordCodec.comic([result])?))?
+    saved = read_closure(path)?
+    assert release_roots(saved)? == {CHECKSUM: [row.entry], "another-lock": []}
+    io_result(path.write_bytes(RecordCodec.comic([result, result])?))?
+    assert read_closure(path).is_err()
+    result.release_roots = Some([roots, roots])
+    assert release_roots(result).is_err()
+    result.release_roots = None
+    mut invalid = result.clone()
+    mut invalid_extern = invalid.externs[0].clone()
+    invalid_extern.payload_digest = "unknown:" + row.payload_digest[7:]
+    invalid.externs = [invalid_extern]
+    assert closure_document(invalid).is_err()
+    result.externs.append(result.externs[0])
+    assert closure_document(result).is_err()
+    # Restore the original valid producer fixture for the generation's own refusal check.
+    result.externs = result.externs[:1]
+    io_result(path.write_bytes(RecordCodec.comic([result])?))?
+    return Ok(None)

@@ -8,11 +8,11 @@ scalar arithmetic is Montgomery multiplication; points are Jacobian with Montgom
 
 from std.encoding.hex import unhexlify
 from error_text import encoding_result
-from montgomery import (
+from pub::incan_registry_contract.montgomery import (
     LIMB_BITS, Modulus, add_modular, bit_of, compare, from_montgomery, inverted, is_zero,
     modulus, multiply, subtract_modular, subtracted, to_montgomery,
 )
-from montgomery import number_big as number
+from pub::incan_registry_contract.montgomery import number_big as number
 
 
 

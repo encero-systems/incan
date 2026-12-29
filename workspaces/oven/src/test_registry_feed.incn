@@ -1,0 +1,486 @@
+"""Segmented typed registry feeds preserve trust and observation refusals."""
+
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify, unhexlify
+from pub::incan_registry_contract import EventFile, FileStatement, RecordCodec
+from pub::incan_registry_contract.audit_feed import (
+    AdvisoryAction, Envelope, EventKind, FeedHead, FeedSegment, REASON_BYTES, SEGMENT_SIZE,
+    RevocationKind as WireRevocationKind,
+)
+from pub::incan_registry_contract.statement import StatementKind as FileKind
+from files import make_directory, read_bytes, write
+from std.encoding.base64 import b64encode
+from error_text import encoding_result
+from registry_configuration import read_registries
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity
+from registry_audit_selection import NO_REGISTRY_ORIGIN, audit_json, audit_locked_registries, audit_text
+from registry_advisory import audit_advisories
+from registry_checkpoint import DEFAULT_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS
+from registry_revocation import RevocationKind as TrustRevocationKind, require_not_revoked
+from pub::incan_platform.error_text import store_result
+from pub::incan_platform.store import begin, commit, put
+from registry_observation import retain_audit, retained_audit
+from store_path_conversion import claim, snapshot
+from registry_observation_record import ObservationRecord
+from registry_trust import StatementKind, statement_payload
+from registry_feed import FeedReader, VerifiedAudit, segment_file
+from registry_feed_fixtures import FeedFixture, verify_line_form
+from registry_feed_lines import FeedEnvelope
+from scratch import scratch_directory
+
+const PUBLISHED: str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+pub def test_segmented_feed_authenticates_all_envelope_variants() -> Result[None, str]:
+    """Admit an independently signed fixture through the shared codec and verifier."""
+    verify_line_form()?
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    observed = reader.read(fixture.directory, None, fixture.now)?
+    # A registry born on the segmented feed has no transition and starts at the zero accumulator.
+    mut native = fixture.clone()
+    native.transition = None
+    _ = native.publish(native.events, native.now)?
+    assert reader.read(native.directory, None, native.now).is_ok()
+    first_segment = RecordCodec.read[FeedSegment](read_bytes(native.directory.joinpath(segment_file(1)))?)?[0]
+    assert first_segment.previous_head == "".join(list.repeat("0", 64))
+    native_observation = reader.read(native.directory, None, native.now)?.observation
+    assert reader.read(native.directory, Some(native_observation), native.now).is_ok()
+    _ = fixture.publish(fixture.events, fixture.now)?
+    refused(reader.read(fixture.directory, Some(native_observation), fixture.now),
+        "observed transition")?
+    _ = native.publish(native.events, native.now)?
+    # The presence of a transition is immutable after a segmented observation.
+    refused(reader.read(native.directory, Some(observed.observation), native.now),
+        "observed transition")?
+    assert observed.checkpoint.length == 6
+    assert len(observed.advisories) == 1
+    assert len(observed.revocations) == 1
+    return Ok(None)
+
+
+pub def test_segmented_feed_refuses_untrusted_authority_and_sequence() -> Result[None, str]:
+    """Every envelope is checked at its position even when a delegated key signs a fresh complete checkpoint."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    mut bad = fixture.events.clone()
+    # A sequence repeat cannot be legitimized by a new checkpoint.
+    for sequence in [1, 3, -1]:
+        mut wrong_sequence = fixture.events.clone()
+        wrong_sequence[1] = fixture.statement(sequence)?
+        refused_feed(fixture, wrong_sequence, "event sequence")?
+    # A root cannot delegate itself, nor can a key be delegated twice or after permanent revocation.
+    bad = fixture.events + [fixture.delegation(7, fixture.root_key)?]
+    refused_feed(fixture, bad, "root cannot be a delegated")?
+    refused_feed(fixture, fixture.events + [fixture.delegation(7, fixture.replacement)?], "duplicate delegation")?
+    refused_feed(fixture, fixture.events + [fixture.delegation(7, fixture.online)?], "permanently revoked")?
+    # A revoked event key and a never-delegated key cannot sign an append.
+    refused_feed(fixture, fixture.events + [fixture.statement(7)?], "signing key is revoked")?
+    mut statement = match fixture.statement(2)?:
+        Envelope.Statement(value) => value
+        _ => return Err("fixture did not make a statement")
+    statement.key = "".join(list.repeat("c", 64))
+    bad = fixture.events.clone()
+    bad[1] = Envelope.Statement(statement)
+    refused_feed(fixture, bad, "no active root delegation")?
+    statement.key = fixture.online.identity()
+    statement.event_id = "sha256:malformed"
+    bad = fixture.events.clone()
+    bad[1] = Envelope.Statement(statement)
+    refused_feed(fixture, bad, "digest is malformed")?
+    # Root signatures and delegated signatures are independent requirements.
+    mut delegation = match fixture.events[0]:
+        Envelope.Delegate(value) => value
+        _ => return Err("fixture did not make a delegation")
+    delegation.signature = "".join(list.repeat("00", 64))
+    bad = fixture.events.clone()
+    bad[0] = Envelope.Delegate(delegation)
+    refused_feed(fixture, bad, "root did not authorize")?
+    mut revocation = match fixture.events[5]:
+        Envelope.RevokeKey(value) => value
+        _ => return Err("fixture did not make a key revocation")
+    revocation.signature = "".join(list.repeat("00", 64))
+    bad = fixture.events.clone()
+    bad[5] = Envelope.RevokeKey(revocation)
+    refused_feed(fixture, bad, "root did not authorize the signing-key revocation")?
+    mut advisory = match fixture.events[2]:
+        Envelope.Advisory(value) => value
+        _ => return Err("fixture did not make an advisory")
+    advisory.signature = "".join(list.repeat("00", 64))
+    bad = fixture.events.clone()
+    bad[2] = Envelope.Advisory(advisory)
+    refused_feed(fixture, bad, "statement signature does not verify")?
+    # The wire never folds a public key or signature's case.
+    delegation.key = "".join(list.repeat("AA", 32))
+    bad = fixture.events.clone()
+    bad[0] = Envelope.Delegate(delegation)
+    refused_feed(fixture, bad, "lowercase hexadecimal")?
+    return Ok(None)
+
+
+pub def test_segmented_feed_refuses_bad_head_segment_and_closed_wire() -> Result[None, str]:
+    """Require exact models, complete coverage, exact byte digests, segment accumulators and the final signed head."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    base = fixture.publish(fixture.events, fixture.now)?
+    mut head = base.clone()
+    head.registry = "".join(list.repeat("0", 64))
+    refused(check(fixture, head), "does not match the pinned registry")?
+    head = base.clone()
+    head.checkpoint = None
+    refused(check(fixture, head), "no signed checkpoint")?
+    head = base.clone()
+    head.segments[0].count = 5
+    refused(check(fixture, head), "signed log length")?
+    head = base.clone()
+    head.segments[0].first_sequence = 2
+    refused(check(fixture, head), "sequence gap")?
+    head = base.clone()
+    head.segments[0].digest = "sha256:" + "".join(list.repeat("0", 64))
+    refused(check(fixture, head), "head digest")?
+    head = base.clone()
+    head.segments[0].head = "".join(list.repeat("0", 64))
+    refused(check(fixture, head), "accumulator")?
+    head = base.clone()
+    signed = match head.checkpoint:
+        Some(value) => value
+        None => return Err("missing checkpoint")
+    mut changed = signed.clone()
+    changed.head = "".join(list.repeat("0", 64))
+    head.checkpoint = Some(changed)
+    refused(check(fixture, head), "signed log head")?
+    # A changed raw document remains refused even when the head's transport digest is updated.
+    raw = read_bytes(fixture.directory.joinpath(segment_file(1)))?
+    text = raw.decode("utf-8").map_err((error) => str(error))?
+    parts = text.split(" << (")
+    assert len(parts) == 2
+    for damaged in [parts[0] + " << (unknown=1)\n",
+        parts[0] + " << (" + parts[1].replace("Statement(", "UnknownEnvelope(")]:
+        assert damaged != text, "ineffective wire mutation"
+        data = damaged.encode("utf-8")
+        mut wire_head = base.clone()
+        wire_head.segments[0].digest = "sha256:" + hexlify(sha256.digest(data))
+        assert FeedReader(root=fixture.root).verify(RecordCodec.comic([wire_head])?,
+            (_) => Ok(data.clone()), None, fixture.now).is_err()
+    return Ok(None)
+
+
+pub def test_segmented_feed_preserves_freshness_rollback_and_transition_floor() -> Result[None, str]:
+    """Online age, offline ancestry, checkpoint signatures and the one-time transition floor all remain enforced."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    first = reader.read(fixture.directory, None, fixture.now)?
+    assert reader.read(fixture.directory, None, fixture.now + DEFAULT_MAX_AGE_SECONDS + 1).is_err()
+    assert reader.read(fixture.directory, None, fixture.now + DEFAULT_MAX_AGE_SECONDS + 1, false).is_ok()
+    # A clock up to five minutes behind the registry's still reads; beyond that the checkpoint is refused.
+    assert reader.read(fixture.directory, None, fixture.now - FUTURE_SKEW_SECONDS).is_ok()
+    refused(reader.read(fixture.directory, None, fixture.now - FUTURE_SKEW_SECONDS - 1), "five minutes after")?
+    assert reader.read(fixture.directory, None, fixture.now, max_age_seconds=-1).is_err()
+    migration = match fixture.transition:
+        Some(value) => value
+        None => return Err("missing fixture transition")
+    mut unsigned = migration.clone()
+    unsigned.signature = None
+    mut unsigned_head = fixture.publish(fixture.events, fixture.now)?
+    unsigned_head.transition = Some(unsigned)
+    refused(check(fixture, unsigned_head), "transition is unsigned")?
+    # A signature-only change must be refused against the segmented observation too.
+    unsigned.signature = Some("".join(list.repeat("00", 64)))
+    unsigned_head.transition = Some(unsigned)
+    refused(reader.verify(RecordCodec.comic([unsigned_head])?, (_) => Err("must not fetch"),
+        Some(first.observation), fixture.now), "observed transition")?
+    # A valid complete fork is refused against the observed prefix, including in offline mode.
+    mut fork = fixture.events.clone()
+    fork[2] = fixture.advisory(3, AdvisoryAction.Publish, "changed finding")?
+    _ = fixture.publish(fork, fixture.now)?
+    assert reader.read(fixture.directory, None, fixture.now).is_ok()
+    refused(reader.read(fixture.directory, Some(first.observation), fixture.now, false),
+        "observed log prefix")?
+    # A newer signed checkpoint remains subject to timestamp monotonicity and the saved transition.
+    _ = fixture.publish(fixture.events, fixture.now - 1)?
+    refused(reader.read(fixture.directory, Some(first.observation), fixture.now, false),
+        "older than the observed")?
+    mut head = fixture.publish(fixture.events, fixture.now)?
+    mut invalid_signature = match head.transition:
+        Some(value) => value
+        None => return Err("missing transition")
+    invalid_signature.signature = Some("".join(list.repeat("00", 64)))
+    head.transition = Some(invalid_signature)
+    refused(check(fixture, head), "transition signature")?
+    head = fixture.publish(fixture.events, fixture.now)?
+    mut changed_floor = match head.transition:
+        Some(value) => value
+        None => return Err("missing transition")
+    changed_floor.previous_head = "".join(list.repeat("0", 64))
+    head.transition = Some(changed_floor)
+    refused(reader.verify(RecordCodec.comic([head])?, (n) => read_bytes(fixture.directory.joinpath(segment_file(n))),
+        Some(first.observation), fixture.now), "observed transition")?
+    head = fixture.publish(fixture.events, fixture.now)?
+    mut signed = match head.checkpoint:
+        Some(value) => value
+        None => return Err("missing checkpoint")
+    signed.key = fixture.online.identity()
+    head.checkpoint = Some(signed)
+    refused(check(fixture, head), "checkpoint signing key is revoked")?
+    signed.key = fixture.replacement.identity()
+    signed.signature = "".join(list.repeat("00", 64))
+    head.checkpoint = Some(signed)
+    refused(check(fixture, head), "statement signature does not verify")?
+    return Ok(None)
+
+
+pub def test_segmented_feed_advisory_revocation_and_reason_bounds() -> Result[None, str]:
+    """Exact-version advisory withdrawal and permanent artifact/publisher refusals retain their existing effect."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    active = reader.read(fixture.directory, None, fixture.now)?
+    assert audit_advisories("example/loaf", "1.2.3", active.advisories).is_err()
+    assert audit_advisories("example/loaf", "1.2.4", active.advisories).is_ok()
+    assert require_not_revoked(TrustRevocationKind.Artifact, "fixture-artifact", active.revocations).is_err()
+    mut publisher_events = fixture.events.clone()
+    publisher_events[3] = fixture.revocation(4, WireRevocationKind.Publisher)?
+    _ = fixture.publish(publisher_events, fixture.now)?
+    publisher = reader.read(fixture.directory, None, fixture.now)?
+    assert require_not_revoked(TrustRevocationKind.Publisher, "fixture-artifact", publisher.revocations).is_err()
+    mut events = fixture.events.clone()
+    events[3] = fixture.advisory(4, AdvisoryAction.Withdraw, "fixed", withdraws=Some(PUBLISHED))?
+    _ = fixture.publish(events, fixture.now)?
+    cleared = reader.read(fixture.directory, Some(active.observation), fixture.now)
+    # Replacing history is refused; the same withdrawal in a fresh authenticated history clears the finding.
+    assert cleared.is_err()
+    fresh = reader.read(fixture.directory, None, fixture.now)?
+    assert audit_advisories("example/loaf", "1.2.3", fresh.advisories).is_ok()
+    # A publication names no withdrawn advisory, and a withdrawal must name one.
+    events = fixture.events.clone()
+    events[2] = fixture.advisory(3, AdvisoryAction.Publish, "finding", withdraws=Some(PUBLISHED))?
+    refused_feed(fixture, events, "publication cannot name")?
+    events = fixture.events.clone()
+    events[2] = fixture.advisory(3, AdvisoryAction.Withdraw, "fixed")?
+    refused_feed(fixture, events, "does not name the advisory")?
+    for value in ["", "".join(list.repeat("x", REASON_BYTES + 1)), "".join(list.repeat("é", REASON_BYTES // 2 + 1))]:
+        mut oversized = fixture.events.clone()
+        oversized[2] = fixture.advisory(3, AdvisoryAction.Publish, value)?
+        refused_feed(fixture, oversized, "reason")?
+    # Every string field contributes one unambiguous line to the accumulator.
+    mut advisory = match fixture.events[2]:
+        Envelope.Advisory(value) => value
+        _ => return Err("missing advisory")
+    advisory.file = "000003-advisory-example\nloaf.comic"
+    assert FeedEnvelope(value=Envelope.Advisory(advisory)).accumulator_lines("".join(list.repeat("0", 64))).is_err()
+    return Ok(None)
+
+
+pub def test_segmented_feed_skips_sealed_predecessors_and_checks_partial_prefix() -> Result[None, str]:
+    """A second observation must succeed when opening the earlier sealed segment would fail."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    mut events = fixture.events[:5]
+    for sequence in range(6, SEGMENT_SIZE + 1):
+        events.append(fixture.statement(sequence, sequence - 3)?)
+    _ = fixture.publish(events, fixture.now)?
+    reader = FeedReader(root=fixture.root)
+    first = reader.read(fixture.directory, None, fixture.now)?
+    assert first.checkpoint.length == SEGMENT_SIZE
+    events.append(fixture.key_revocation(SEGMENT_SIZE + 1, fixture.online)?)
+    head = fixture.publish(events, fixture.now)?
+    # This fetcher makes a forbidden open an explicit failure, rather than merely counting a convenient path.
+    advanced = reader.verify(RecordCodec.comic([head])?, (n) => after_first(fixture.directory, n),
+        Some(first.observation), fixture.now)?
+    assert advanced.checkpoint.length == SEGMENT_SIZE + 1
+    assert len(advanced.advisories) == 1
+    mut incomplete = head.clone()
+    incomplete.segments[0].count = SEGMENT_SIZE - 1
+    refused(check(fixture, incomplete), "nonfinal registry segment is not sealed")?
+    mut changed = head.clone()
+    changed.segments[0].digest = "sha256:" + "".join(list.repeat("0", 64))
+    refused(reader.verify(RecordCodec.comic([changed])?, (n) => after_first(fixture.directory, n),
+        Some(first.observation), fixture.now), "sealed segment conflicts")?
+    # An unsealed observed segment is still required: its prefix is compared before any append is admitted.
+    assert reader.verify(RecordCodec.comic([head])?, (_) => Err("required segment unavailable"),
+        Some(advanced.observation), fixture.now).is_err()
+    return Ok(None)
+
+
+pub def test_segmented_feed_observation_in_the_earlier_form_is_not_found() -> Result[None, str]:
+    """An observation under the earlier form's key is never read: the home has none and walks the feed again."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    store = scratch.path().joinpath("bakery")
+    earlier = f"incan.oven.registry-audit-observation/2:{fixture.root.registry}"
+    held = store_result(claim(store, earlier))?
+    view = store_result(snapshot(store))?
+    store_result(commit(put(begin(view), earlier, b"an observation in the earlier form")))?
+    assert retained_audit(store, fixture.root, fixture.now).is_err()
+    first = retain_audit(store, fixture.root, fixture.directory, fixture.now)?
+    assert retained_audit(store, fixture.root, fixture.now)?.checkpoint.head == first.checkpoint.head
+    return Ok(None)
+
+pub def test_segmented_feed_observation_is_atomic_typed_and_offline() -> Result[None, str]:
+    """A refused newer response leaves the prior typed observation readable without opening any feed document."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    store = scratch.path().joinpath("bakery")
+    assert retained_audit(store, fixture.root, fixture.now).is_err()
+    first = retain_audit(store, fixture.root, fixture.directory, fixture.now)?
+    bytes = ObservationRecord.write(first.observation)?
+    decoded = ObservationRecord.read(bytes)?
+    assert decoded.transition_floor == first.observation.transition_floor
+    assert ObservationRecord.read(b"malformed observation").is_err()
+    mut corrupt = decoded.clone()
+    mut corrupt_checkpoint = match corrupt.head.checkpoint:
+        Some(value) => value
+        None => return Err("missing retained checkpoint")
+    corrupt_checkpoint.signature = "".join(list.repeat("00", 64))
+    corrupt.head.checkpoint = Some(corrupt_checkpoint)
+    assert FeedReader(root=fixture.root).retained(corrupt, fixture.now).is_err()
+    mut fork = fixture.events.clone()
+    fork[2] = fixture.advisory(3, AdvisoryAction.Publish, "different finding")?
+    _ = fixture.publish(fork, fixture.now)?
+    assert retain_audit(store, fixture.root, fixture.directory, fixture.now).is_err()
+    saved = retained_audit(store, fixture.root, fixture.now + DEFAULT_MAX_AGE_SECONDS + 1)?
+    assert saved.checkpoint.head == first.checkpoint.head
+    _ = fixture.publish(fixture.events[:5], fixture.now)?
+    refused(retain_audit(store, fixture.root, fixture.directory, fixture.now), "rolls back")?
+    return Ok(None)
+
+
+pub def test_segmented_file_statements_bind_digest_kind_key_and_sequence() -> Result[None, str]:
+    """Typed file statements preserve signatures and replace embedded event payloads with fetched-byte checks."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    for kind in [FileKind.Index, FileKind.Manifest, FileKind.Policy]:
+        selected = match kind:
+            FileKind.Index => StatementKind.Index
+            FileKind.Manifest => StatementKind.Manifest
+            FileKind.Policy => StatementKind.Policy
+        # No event names this package, so only digest, kind, key and position decide.
+        path = match kind:
+            FileKind.Index => "index/other/loaf"
+            FileKind.Manifest => "other/loaf/1.0.0/loaf.toml"
+            FileKind.Policy => "catalog/policy.comic"
+        payload = b"fetched file bytes"
+        digest = hexlify(sha256.digest(payload))
+        signed = statement_payload(fixture.root.registry, fixture.online.identity(), selected, 2, digest, Some(path))?
+        mut statement = FileStatement(registry=fixture.root.registry, key=fixture.online.identity(), kind=kind,
+            sequence=2, payload_sha256=digest, signature=fixture.online.sign(signed)?)
+        data = RecordCodec.comic[FileStatement]([statement])?
+        assert reader.file_statement(audit, data, payload, kind, path).is_ok()
+        assert reader.file_statement(audit, data, b"changed", kind, path).is_err()
+        if kind != FileKind.Policy:
+            assert reader.file_statement(audit, data, payload, FileKind.Policy, path).is_err()
+        statement.sequence = 6
+        assert reader.file_statement(audit, RecordCodec.comic([statement])?, payload, kind, path).is_err()
+        statement.sequence = 2
+        statement.key = "".join(list.repeat("c", 64))
+        assert reader.file_statement(audit, RecordCodec.comic([statement])?, payload, kind, path).is_err()
+        statement.key = fixture.online.identity()
+        statement.sequence = 7
+        foreign = RecordCodec.comic[FileStatement]([statement])?
+        assert reader.file_statement(audit, foreign, payload, kind, path).is_err()
+        statement.sequence = 2
+        statement.registry = "".join(list.repeat("0", 64))
+        assert reader.file_statement(audit, RecordCodec.comic[FileStatement]([statement])?, payload, kind,
+            path).is_err()
+    empty = RecordCodec.comic[FileStatement]([])?
+    assert reader.file_statement(audit, empty, b"", FileKind.Index, "index/a/b").is_err()
+    statement = match fixture.events[1]:
+        Envelope.Statement(value) => value
+        _ => return Err("missing ordinary statement")
+    event = reader.event(audit, statement, fixture.payload)?
+    assert EventFile.comic(event)? == fixture.payload
+    assert "Logged" not in fixture.payload.decode("utf-8").map_err((error) => str(error))?
+    assert reader.event(audit, statement, b"changed payload").is_err()
+    mut wrong = statement.clone()
+    wrong.kind = EventKind.Adopt
+    wrong.file = "000002-adopt-example-loaf-1.2.3.comic"
+    assert reader.event(audit, wrong, fixture.payload).is_err()
+    return Ok(None)
+
+
+def check(fixture: FeedFixture, head: FeedHead) -> Result[VerifiedAudit, str]:
+    """Fetch only the segments requested by the production verifier."""
+    return FeedReader(root=fixture.root).verify(RecordCodec.comic([head])?,
+        (n) => read_bytes(fixture.directory.joinpath(segment_file(n))), None, fixture.now)
+
+
+def refused_feed(fixture: FeedFixture, events: list[Envelope], expected: str) -> Result[None, str]:
+    """A freshly signed head does not waive per-envelope authentication."""
+    head = fixture.publish(events, fixture.now)?
+    return refused(check(fixture, head), expected)
+
+
+def refused(result: Result[VerifiedAudit, str], expected: str) -> Result[None, str]:
+    """Require the precise refusal boundary under test."""
+    match result:
+        Ok(_) => return Err("admitted a feed that should refuse " + expected)
+        Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def after_first(directory: Path, number: int) -> Result[bytes, str]:
+    """A sealed earlier segment must not even be opened by the incremental reader."""
+    if number == 1:
+        return Err("opened a sealed earlier segment")
+    return read_bytes(directory.joinpath(segment_file(number)))
+
+
+pub def test_segmented_audit_projection_and_operator_configuration() -> Result[None, str]:
+    """Keep exact registry/version coverage, disclosed uncovered origins and independent operator pins."""
+    scratch = scratch_directory()?
+    fixture = FeedFixture.create(scratch.path())?
+    registry = "sha256:" + fixture.root.registry
+    reader = FeedReader(root=fixture.root)
+    audit = reader.read(fixture.directory, None, fixture.now)?
+    leaves = [
+        LockLoaf(name="example/loaf", version="1.2.3", origin="registry", registry=registry, entry="registry"),
+        LockLoaf(name="example/loaf", version="1.2.3", origin="toolchain", entry="toolchain"),
+        LockLoaf(name="example/loaf", version="1.2.3", origin="path", path="dep", entry="path"),
+    ]
+    root = LockLoaf(name="fixture", version="1.0.0", origin="root", dependencies=[
+        LockDependency(key=leaf.entry, loaf=leaf.name, version=leaf.version, entry=leaf.entry) for leaf in leaves
+    ])
+    mut lock = OvenLock(format=1, mode="lowest", graph="", toolchain=LockToolchain(version="0.6.0"),
+        loaves=[root] + leaves)
+    lock.graph = graph_identity(lock)?
+    report = audit_locked_registries(lock, [audit])?
+    assert len(report.advisories) == 1
+    assert len([row for row in report.coverage if row.covered]) == 1
+    assert len([row for row in report.coverage if row.reason == NO_REGISTRY_ORIGIN]) == 2
+    for origin in ["template", "mix", "asset"]:
+        assert origin + " origins: not covered" in audit_text(report)
+    assert '"schema_version"' in audit_json(report)?
+    assert audit_locked_registries(lock, [audit, audit]).is_err()
+    # The organization owns the pin and age policy; a user's mirror adds transport only.
+    project = scratch.path().joinpath("project")
+    make_directory(project)?
+    organization = scratch.path().joinpath("organization.toml")
+    user = scratch.path().joinpath("user.toml")
+    spki = encoding_result(unhexlify("302a300506032b6570032100"))? + fixture.root_key.public
+    config = ('[registries.fixture]\nkind = "loaf"\ntrust = "require-signature"\n'
+        + 'id = "' + registry + '"\nroot-keys = ["ed25519:' + b64encode(spki) + '"]\n')
+    write(organization, config + 'endpoints = ["https://registry.invalid"]\ncheckpoint-max-age = "4d"\n')?
+    write(user, config + 'endpoints = ["https://mirror.invalid/base/"]\ncheckpoint-max-age = "1d"\n')?
+    registrations = read_registries(user, Some(organization), project)?
+    assert len(registrations) == 1 and registrations[0].max_age_seconds == 345600
+    assert registrations[0].audit_urls == ["https://registry.invalid/audit/v2/head.comic",
+        "https://mirror.invalid/base/audit/v2/head.comic"]
+    write(user, config.replace(fixture.root.registry, fixture.root.registry.upper())
+        + 'endpoints = ["https://mirror.invalid"]\n')?
+    assert read_registries(user, None, project).is_err()
+    # An ECDSA root could never delegate a signing key, so its configuration is refused when read.
+    p256 = "ecdsa-p256:" + b64encode(encoding_result(unhexlify("3059301306072a8648ce3d020106082a8648ce3d030107034200"
+        + "04" + "".join(list.repeat("11", 64))))?)
+    write(user, config.replace("ed25519:" + b64encode(spki), p256) + 'endpoints = ["https://mirror.invalid"]\n')?
+    match read_registries(user, None, project):
+        Ok(_) => return Err("an ECDSA registry root was admitted")
+        Err(reason) => assert "ecdsa-p256 is not supported" in reason, reason
+    inside = project.joinpath("config.toml")
+    write(inside, config + 'endpoints = ["https://mirror.invalid"]\n')?
+    assert read_registries(inside, None, project).is_err()
+    return Ok(None)

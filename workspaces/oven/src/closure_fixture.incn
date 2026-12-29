@@ -6,7 +6,6 @@ from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
-from std.json import JsonValue
 from pub::incan_registry_contract import AdoptedProvenance, IndexVersion, ROOT_FILE, RegistryRoot
 from files import make_directory, read_bytes, write
 from lock_format import LockDependency, LockFeatures, LockLoaf
@@ -133,13 +132,3 @@ pub def produce_closure(
     stdout = from_utf8(result.stdout).map_err((error) => str(error))?
     stderr = from_utf8(result.stderr).map_err((error) => str(error))?
     return Ok((result.status.code().unwrap_or(-1), str(stdout), str(stderr)))
-
-
-pub def text(value: JsonValue, key: str) -> Result[str, str]:
-    """One required JSON string."""
-    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => f"{key}: {error.message()}")
-
-
-pub def items(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
-    """One required JSON array."""
-    return value.require(key).and_then((field) => field.expect_array()).map_err((error) => f"{key}: {error.message()}")

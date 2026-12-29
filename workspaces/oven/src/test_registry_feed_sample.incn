@@ -1,0 +1,86 @@
+"""Read the registry tool's signed test-key publications without regenerating or rewriting them."""
+
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from pub::incan_registry_contract import RecordCodec, RegistryRoot
+from pub::incan_registry_contract.audit_feed import FeedHead, FeedSegment, SegmentSummary
+from registry_configuration import configured_root
+from registry_feed import FeedObservation, FeedReader
+from registry_feed_lines import FeedEnvelope, transition_seed
+from registry_feed_state import FeedState
+from files import read_bytes
+
+
+pub def test_registry_tool_feed_head_and_available_segments() -> Result[None, str]:
+    """
+    1. Pin the supplied root and admit the unmodified head and its transition with no prior observation.
+    2. Authenticate segments 1, 2 and 144 through the reader's authority and accumulator operations.
+    3. Verify the transition and signed checkpoint using the available authenticated security projection.
+
+    Segments 3 through 143 are absent. Their envelopes and the continuity through that middle are not proven.
+    """
+    # 1. These exact bytes were produced by the registry tool using test keys.
+    directory = Path("tests/fixtures/registry-feed")
+    publication = RegistryRoot.read(read_bytes(directory.joinpath("root"))?)?
+    root = configured_root("sha256:" + publication.registry, publication.root)?
+    data = read_bytes(directory.joinpath("head.comic"))?
+    head = RecordCodec.one[FeedHead](data).map_err((error) => "head.comic: " + error)?
+    assert len(head.segments) == 144
+    signed = match head.checkpoint:
+        Some(value) => value
+        None => return Err("head.comic: missing checkpoint")
+    assert signed.length == 14339
+    floor = transition_seed(root.registry, head.transition)?
+    mut state = FeedState(root=root)
+    mut chain = floor.clone()
+    # 2. The last segment starts at summary 143's head, whose intervening envelopes are unavailable.
+    for number in [1, 2, 144]:
+        summary = head.segments[number - 1]
+        if number == 144:
+            chain = head.segments[number - 2].head
+        raw = sample_segment(directory, number)?
+        assert "sha256:" + hexlify(sha256.digest(raw)) == summary.digest, "segment digest"
+        segment = RecordCodec.one[FeedSegment](raw)
+            .map_err((error) => f"segment {number}: {error}")?
+        chain = verify_available_segment(segment, summary, state, chain)?
+    assert chain == signed.head
+    # 3. Retained admission uses the production reader's transition and checkpoint signature verification.
+    assert state.transition(head.transition)? == floor
+    verified = FeedReader(root=root).retained(FeedObservation(head=head, security=state.security,
+        transition_floor=floor), signed.timestamp)?
+    assert verified.checkpoint.length == signed.length and verified.checkpoint.head == chain
+    # A fresh full read validates the first two segments and then reports the explicitly missing middle.
+    match FeedReader(root=root).verify(data, (n) => sample_segment(directory, n), None, signed.timestamp):
+        Ok(_) => return Err("sample unexpectedly supplied the missing middle")
+        Err(reason) => assert reason == "sample omits segments 3 through 143", reason
+    return Ok(None)
+
+
+def sample_segment(directory: Path, number: int) -> Result[bytes, str]:
+    """Fetch only supplied documents; the missing middle is an explicit test-fixture boundary."""
+    if number > 2 and number < 144:
+        return Err("sample omits segments 3 through 143")
+    digits = str(number)
+    name = "".join(list.repeat("0", 6 - len(digits))) + digits + ".comic"
+    return read_bytes(directory.joinpath("segments").joinpath(name))
+
+
+def verify_available_segment(
+    segment: FeedSegment, summary: SegmentSummary, mut state: FeedState, previous: str,
+) -> Result[str, str]:
+    """Exercise the reader's sequence, signed-envelope and accumulator code on one available segment."""
+    assert segment.registry == state.root.registry
+    assert segment.first_sequence == summary.first_sequence
+    assert segment.previous_head == previous
+    assert len(segment.envelopes) == summary.count
+    # The evolving accumulator owns 64 bytes; the summary's preceding head remains immutable.
+    mut chain = previous.clone()
+    for offset in range(len(segment.envelopes)):
+        envelope = segment.envelopes[offset]
+        fields = FeedEnvelope(value=envelope)
+        assert fields.sequence() == summary.first_sequence + offset
+        chain = hexlify(sha256.digest(fields.accumulator_lines(chain)?.encode("utf-8")))
+        state.admit(envelope)?
+    assert chain == summary.head
+    return Ok(chain)

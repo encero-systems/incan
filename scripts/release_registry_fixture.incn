@@ -17,6 +17,7 @@ from release_git import command_text
 from release_helpers import read_json
 from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
+from registry_record_fixture import write_publisher
 
 const ISSUER: str = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 const OLD_ARCHIVE: str = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -101,13 +102,13 @@ pub def assert_stage_registry_pin_transition(
             assert toml_result(carrier.get[str]("dependencies.published_1.loaf"))? == MOVED
         output = root.joinpath(profile)
         rows = registry_rows(profile, NEW_ARCHIVE, "candidate", reused_entry, revision, domain)?
-        write_registry(output, rows, profile)?
+        write_registry(output, rows, profile, producer=true)?
         entries = [required_text(row, "entry")? for row in rows]
         expected_closure.extend(entries)
         if profile == "release":
             expected_selection.extend(entries)
         producers.append(RegistryProducerSelection(
-            closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
+            closure=output.joinpath("closure.comic"), lock_sha256=[UPSTREAM[7:]],
             compiler="fixture", rustc="fixture", target=TARGET, profile=profile,
         ))
     generation = "candidate-registry"
@@ -253,9 +254,9 @@ def assert_registry_refresh(
     """Replace matching compiled bindings without a pin transition and keep the unrelated selection."""
     output = root.joinpath("refresh")
     rows = registry_rows("release", NEW_ARCHIVE, "refresh", reused_entry)?
-    write_registry(output, rows, "release")?
+    write_registry(output, rows, "release", producer=true)?
     producer = RegistryProducerSelection(
-        closure=output.joinpath("closure.json"), lock_sha256=[UPSTREAM[7:]],
+        closure=output.joinpath("closure.comic"), lock_sha256=[UPSTREAM[7:]],
         compiler="fixture", rustc="fixture", target=TARGET, profile="release",
     )
     generation = "refreshed-registry"
@@ -352,6 +353,7 @@ def registry_policy(archive: str, moved_revision: str = "1") -> JsonValue:
 
 def write_registry(
     root: Path, units: list[JsonValue], profile: str, selected_units: Option[list[JsonValue]] = None,
+    producer: bool = false,
 ) -> Result[None, str]:
     """Place portable fixture payloads, the compiled result and its exact selection."""
     mut externs: Dict[str, JsonValue] = {}
@@ -364,6 +366,8 @@ def write_registry(
         externs[entry] = JsonValue.object({
             "path": JsonValue.string(location), "payload_digest": JsonValue.string(digest(artifact)?),
         })
+    if producer:
+        return write_publisher(root, units, profile, TARGET, UPSTREAM)
     selected = [
         JsonValue.object({
             "entry": JsonValue.string(required_text(unit, "entry")?),

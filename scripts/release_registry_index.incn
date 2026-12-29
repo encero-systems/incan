@@ -9,6 +9,7 @@ from native_build import NativeContext
 from release_archive_writer import ArchiveUnit, archive_unit, read_index_root, stage_registry_index
 from release_helpers import manifest_string, read_json
 from release_support import write_json
+from release_registry_records import read_resolution
 
 
 pub model RegistryIndex:
@@ -21,14 +22,25 @@ pub model RegistryIndex:
     pub packages: Dict[str, IndexPackage]
     pub root_key: str
 
-    pub def locked_archives(self, resolution: Path) -> Result[list[ArchiveUnit], str]:
+    pub def locked_archives(self, resolution: Path, seed: bool = false) -> Result[list[ArchiveUnit], str]:
         """Bind the ordinary lock's selected sources to committed archive pins before any fetch."""
         mut units: list[ArchiveUnit] = []
-        for row in required_items(read_json(resolution)?, "units")?:
-            unit = archive_unit(row, self.archives, self.issuer)?
-            if manifest_string(row, "archive_digest")? != unit.checksum:
-                return Err(f"{unit.loaf} {unit.version}: the issued lock source differs from its release pin")
-            units.append(unit)
+        if seed:
+            # A seed Oven, which predates typed records, wrote the earlier JSON document.
+            for row in required_items(read_json(resolution)?, "units")?:
+                unit = archive_unit(row, self.archives, self.issuer)?
+                if manifest_string(row, "archive_digest")? != unit.checksum:
+                    return Err(f"{unit.loaf} {unit.version}: the issued lock source differs from its release pin")
+                units.append(unit)
+        else:
+            for row in read_resolution(resolution)?.units:
+                coordinate = JsonValue.object({
+                    "loaf": JsonValue.string(row.loaf), "version": JsonValue.string(row.version),
+                })
+                unit = archive_unit(coordinate, self.archives, self.issuer)?
+                if row.archive_digest != unit.checksum:
+                    return Err(f"{unit.loaf} {unit.version}: the issued lock source differs from its release pin")
+                units.append(unit)
         return Ok(units)
 
     pub def refuse_stale_pins(self) -> Result[None, str]:

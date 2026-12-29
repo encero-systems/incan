@@ -1,0 +1,1169 @@
+n_0bfb15de872000.Subject = Record { version: string, scope: string, name: string }
+
+n_10df8e636b5400.Advisory = Record {
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    reason: string
+    subject: n_0bfb15de872000.Subject
+    action: n_b549e3449d1600.AdvisoryAction
+    sequence: i64
+    withdraws: string? = None
+}
+
+n_184ca9251ebf00.FeedSegment = Record {
+    envelopes: list<n_e8c7eaf15f5600.Envelope>
+    registry: string
+    first_sequence: i64
+    previous_head: string
+}
+
+n_3690d1421bb100.Delegation = Record {
+    signature: string
+    key: string
+    key_kind: n_de36a1505a6d00.KeyKind
+    sequence: i64
+}
+
+n_3ee18c361ed400.EventKind = Enum { Adopt, Fact, Yank, Unyank, Asset, Publish, TrustedPublisher, Attest }
+
+n_56f7c82c654f00.KeyRevocation = Record { signature: string, key: string, reason: string, sequence: i64 }
+
+n_939ee7cae26c00.Revocation = Record {
+    kind: n_9640d311b74b00.RevocationKind
+    signature: string
+    key: string
+    target: string
+    reason: string
+    sequence: i64
+}
+
+n_9640d311b74b00.RevocationKind = Enum { Publisher, Artifact }
+
+n_aa1bdd5d447b00.Statement = Record {
+    kind: n_3ee18c361ed400.EventKind
+    signature: string
+    key: string
+    file: string
+    event_id: string
+    subject: n_0bfb15de872000.Subject
+    sequence: i64
+}
+
+n_b549e3449d1600.AdvisoryAction = Enum { Withdraw, Publish }
+
+n_de36a1505a6d00.KeyKind = Enum { Ed25519 }
+
+n_e8c7eaf15f5600.Envelope = Enum {
+    Statement(item_0: n_aa1bdd5d447b00.Statement)
+    RevokeKey(item_0: n_56f7c82c654f00.KeyRevocation)
+    Delegate(item_0: n_3690d1421bb100.Delegation)
+    Revoke(item_0: n_939ee7cae26c00.Revocation)
+    Advisory(item_0: n_10df8e636b5400.Advisory)
+}
+
+n_184ca9251ebf00.FeedSegment << (
+    envelopes=[
+        Delegate(
+            (
+                "3fff6e6e1cf7f74b8293831a5d4df3acb27ca0d7bb4875a5656ca4433b82b4e09ae9e602b4b16fbd8009f2d74247e26ec1cd549baa18275e3a1d199c14780a0d",
+                "dd449b149f45fcb8d05a3598bfd2eed8591e381775ae3799e81caac95cb992b0",
+                Ed25519,
+                1,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "0d0dcdc8f7242c3658cf99cf4e7ab7cde45d6ce01d6840550a4e629c192a778072d7e51271b82e10f248e383fd3526d8381b93913e41777366465ee9171b0d04",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000001-publish-crates-io-libm-0.2.16.comic",
+                "sha256:415445124b331bcba2e2d0b42b819ffed69cd889204db40f37992fbdb79e4155",
+                ("0.2.16", "crates-io", "libm"),
+                2,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "e45acf5de2cb49ef1de99b3145f6bddb028d9d4771cb77888b428dda63e34a57090eea4e85b20de1950df1f19580b9014a8bb74d605d8ebb5361bb9f0b019606",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000002-fact-crates-io-libm-0.2.16.comic",
+                "sha256:ee10427d6ca4feb2a2e1781da91504166ec58c0cf760efce551132b538bccec8",
+                ("0.2.16", "crates-io", "libm"),
+                3,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "1e40b00dc07aa50bfb93be8833a884c0699c7345b81ed36bef89f7d15e27130b2e61cec069bd621fdfb82db17d88291ea6aa509d1e754873312ff450f47d9d08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000003-fact-crates-io-libm-0.2.16.comic",
+                "sha256:47268abb4da73aff30260b6407f309cd8cc05e59f69082655b4af8b51b4b7619",
+                ("0.2.16", "crates-io", "libm"),
+                4,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "de8f8873704e47c8531c3134df562b69b7b42d99d503512b8f7bfd88a743e540975b1c4e7f3ff78c0af47cfabc3fed2b805e67a64201cb11c58c2c4ca734c607",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000004-publish-crates-io-proc-macro2-1.0.106.comic",
+                "sha256:17916177e06286e0aad03fb535968630d4c64c4c736dfbb08ba2284d09566d26",
+                ("1.0.106", "crates-io", "proc-macro2"),
+                5,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "de60e4a7fef6000f8ea198770f6f8540b15c4be08474f072ed9b29bbe3f247f1fac84b6e51411bc2842ab8c5806d67a792140ad43a714050eb78f3a339cfb508",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000005-fact-crates-io-proc-macro2-1.0.106.comic",
+                "sha256:f6849ca7671a57a12cfd057b53f0d690d5dbf0b5ac962cb557d1ca9de56206b0",
+                ("1.0.106", "crates-io", "proc-macro2"),
+                6,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "5b372f3dd7a19437970abe0e73d5d35a24a830a726e71d388c2f9a6744b10a9842494cc3b077e246cb185e4ef36e246267ea8736d638efdb52f403e292c5680d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000006-publish-crates-io-serde-1.0.228.comic",
+                "sha256:e7aa0a14d7dfcc4668dff6157ee05a72c5c1b47886208f260582605dfad1dda9",
+                ("1.0.228", "crates-io", "serde"),
+                7,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "f9b3cdb8f64bb51d975f9ad57affc479d67e26484d0721d9dc4d8837d73dda6cc29c85a75fd3e1a01864653d342cdd30840d6e9f0604ba0b57705040871cea05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000007-fact-crates-io-serde-1.0.228.comic",
+                "sha256:0ce0c8fe60602d636d3a4c0d0bea0a503ebe86ee787afb052a56f1a1f4c204f8",
+                ("1.0.228", "crates-io", "serde"),
+                8,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "255ec582cee5a84fed2fb1c083a77429f274f6827ae65fc93bd4480aa16ef9e9cdc3fa350d6eaa707761be4b10aacdc650c28ac3e90486bfe48ba0b35b8d090a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000008-publish-crates-io-serde_core-1.0.228.comic",
+                "sha256:9c32444fb70d6862032d7a0456e3026f6ddcceaef3a31bc0e48f1f433076f25a",
+                ("1.0.228", "crates-io", "serde_core"),
+                9,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "73fb8e06c5d6d3e3e36a24e4c58cdad8fba0eb783c9a0daa32e0c50840724dc7e0ac9f418ee5c71533b1fbdd66682fb1ec0efe5f9f80818ae08cd5036ba7dc0e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000009-fact-crates-io-serde_core-1.0.228.comic",
+                "sha256:d1cecaa404b67834ad7e59f3c57ad7970a8b57d4190b8e94203a940a580bde79",
+                ("1.0.228", "crates-io", "serde_core"),
+                10,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "9caeb7643ba8e00fa37fd5fec74e2ecbfb328e35af8e3b612e347e5b70c18e8231fc66beb7c6c420592107f37df0e547613d48e85ef23b12d34c8725f3483e00",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000010-publish-crates-io-adler2-2.0.1.comic",
+                "sha256:d0918733fd8333cfb4f4e0fbadb0a17bb3a1e4f414141a080b0878a3c0f54e7d",
+                ("2.0.1", "crates-io", "adler2"),
+                11,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "690419d259047afaa64056fc9ee140affd59330d4b4175c3ac74a33b97f8b76aaccefb803a9002186177974df8fe088c4da493b41d242fed5e4d09eaaefb720b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000011-fact-crates-io-adler2-2.0.1.comic",
+                "sha256:08fa6da1237676113cc6968b2d64967d998fc9906c355cb0d851b0e90eaa1ba2",
+                ("2.0.1", "crates-io", "adler2"),
+                12,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "881d0be53e2c625a5a045cfa027fc75c36bd16a12bc4747efc6da60f38499fa0b425d6806be61a946b6e5a670852add668d891d70dd73f805f57a5360140080f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000012-fact-crates-io-adler2-2.0.1.comic",
+                "sha256:3612e4f1cbe62f989870dd2b848f75e82f21dacfbecd6b8343724ced3fd53b13",
+                ("2.0.1", "crates-io", "adler2"),
+                13,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "bbca094fec9167e69688e8af68d13262698153e2c789091707ecc05ee56376da6bdc7a642c8751d137e033e927d113632240f13c6ef3dd0f183513363b85d10f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000013-publish-crates-io-aho-corasick-1.1.4.comic",
+                "sha256:a4bfa3e089e023d8c212217e2d059361fac4d5fedac7491f9a900b0fc0be3be6",
+                ("1.1.4", "crates-io", "aho-corasick"),
+                14,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "d877c2dc0a60cab96395a931a0a0f9f4e0a7b7a020fc5e5f853543aaca704b1efddb421fab2582dfdb1bfbf983786f37a1b07b45f9122f852e736361cf582d0e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000014-fact-crates-io-aho-corasick-1.1.4.comic",
+                "sha256:08f28e659c2342ee7231b4504a3c0c5147acfdac14dad445c41f50179940ece7",
+                ("1.1.4", "crates-io", "aho-corasick"),
+                15,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "5e7128b9407897898e0449b22db0086f83303557b617a0adb88850cd62292738df9a9653ddc4bdb6da5e852913a2c6f2a2d19a8236895acb467679257969dd05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000015-fact-crates-io-aho-corasick-1.1.4.comic",
+                "sha256:0f1c8755422d3f2989bf4a321510fae0d6d721b920a48012fd6758e3bd811877",
+                ("1.1.4", "crates-io", "aho-corasick"),
+                16,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "20d4a88ce948ed42837003fd094019902e6904c25124b88ebd7b55fcc970e6d592fc0132f0ea00311e14ffe06e964fd5c783ed73f3d88608ceb5c9e27249620e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000016-publish-crates-io-arrayref-0.3.9.comic",
+                "sha256:be7e1f0b69390756486ce7707e360942f6b16833f97845fecffceb515b048634",
+                ("0.3.9", "crates-io", "arrayref"),
+                17,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "e0863742bd4fdae0f23e8befd536f1f526fb2b835a0947b408e004d2e7825b255ee73907da98c889821221e7408bddc2e75fe3a833464a21e977e9b1e6fd000e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000017-fact-crates-io-arrayref-0.3.9.comic",
+                "sha256:8b5d104a38bcf2e35a789f83c4c18bf2059b3fed0d7c84fdd8f61ef8e7c706c8",
+                ("0.3.9", "crates-io", "arrayref"),
+                18,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "11fa9a612426085038e7179f78b560164c7dc4c97d519bd7a5c4b1b10503a626ce9111cd8d765b069485f532cce178c3e19e3dda65b90ada60aed89172a82002",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000018-fact-crates-io-arrayref-0.3.9.comic",
+                "sha256:c4db0f63c6c9ffc05be6577d465b9787a7295c8906caa9e7657d1fc2f3d4320a",
+                ("0.3.9", "crates-io", "arrayref"),
+                19,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "f18de8d1af6d32f09d3a6ad35d9bbdba4a71c96d71997f28a693a4df49a9ca1b17d20597ce54e6ea58c0bab2477b46248dd6b4db011f5fe0f893ea247f5d0102",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000019-publish-crates-io-arrayvec-0.7.6.comic",
+                "sha256:63d07f584ef4ba1228a6299f2b1e6b7e66235229ca26fa36906ea218fc949d67",
+                ("0.7.6", "crates-io", "arrayvec"),
+                20,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "f05662aed13a945eb1a9c9746e4ccf41b79977b444e4372a16068855bec06a0b6f933737eb34e2f8f383198d29185ff3a0fae3aef6a88ac614137599b105f604",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000020-fact-crates-io-arrayvec-0.7.6.comic",
+                "sha256:13abefd64821691f61917153845f0164dd40cfd7ddecd9c4449e3d1150e3b8ad",
+                ("0.7.6", "crates-io", "arrayvec"),
+                21,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "b32f842e0e3f76c3df196213c17185baa0feb00464b61320d3d0259471b3586b481936402d16a8f4037ab0ddb0922198e028ffda8e0104dbe70b8fe29ee9d900",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000021-fact-crates-io-arrayvec-0.7.6.comic",
+                "sha256:6f71a85ac17882955eee498f861b8fa6ca9d3086f48b57cd23b65e8099a3a2ac",
+                ("0.7.6", "crates-io", "arrayvec"),
+                22,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "23cfec70fc12bbba2c618bafd340f15c9590f94b81e21ee6312c02beb6857e6a1ed5a257f9f1cdabe318c5b26ad04a8860f4502d1da47a3880069a1cdbd34008",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000022-publish-crates-io-atomic-waker-1.1.2.comic",
+                "sha256:af91b1b5a37d2de85c939896b137e0127450c7fdc6fe9c13358dfd99c9b3974e",
+                ("1.1.2", "crates-io", "atomic-waker"),
+                23,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "eb6d0f9e4b923edd60e29951c17a3d06db0f45ff9a16d7833dd337a6acdc5f4c93ccf500391ff477c5eae02fe6390e752bee7ca446358d39fc70808fb3d0e308",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000023-fact-crates-io-atomic-waker-1.1.2.comic",
+                "sha256:6b41bc23b5721308692f0e262e3c1ee4262c8e4521765c3d2eb8dcd614a2341c",
+                ("1.1.2", "crates-io", "atomic-waker"),
+                24,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "587e2fdc320973ff280c93fea691186901f763f8ab19a6a4e8aed4406be1634340b904081b11d4441d9dfdabb98b16bd71eb54456573698bf9a09bad5c44830a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000024-fact-crates-io-atomic-waker-1.1.2.comic",
+                "sha256:cc2699d66bdf0b1660160f2d4c108d63b4e238125be3053b8c693623aa7003d1",
+                ("1.1.2", "crates-io", "atomic-waker"),
+                25,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "a15a686c209ac44a18194316037f49a50ad9386bf739da5640b8aea549dc570b391f481eff725fa448aa57e90ea28f95fb223653a6085e2fe9fcac555992e50e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000025-publish-crates-io-axum-0.8.8.comic",
+                "sha256:30d2832a8c8a2f2a869f3e57ee11cdd4e2c4e90401c17961d7a02542cc11ebb1",
+                ("0.8.8", "crates-io", "axum"),
+                26,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "7f6a64ee335b60304a3bf290ba5fe78f0b2e5f5137031e17ba986fdbb3b2832ad1b5ca60524e607e319aa4dc165f9373f32bbdd0fd440addc2dada6746d95c05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000026-fact-crates-io-axum-0.8.8.comic",
+                "sha256:7418b4c43e8d646619f0856640298d64342c4f194309bdb62e17474d2f512d43",
+                ("0.8.8", "crates-io", "axum"),
+                27,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "164335e9fbcebc688f7ac6d2690a5f040f286b630d0994f54f79b16ceb29596904e59d33e3fb88c9f67591525ab295b1d3013da4326a544a20d91fc98eef990d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000027-fact-crates-io-axum-0.8.8.comic",
+                "sha256:3ee2aa3114bb43e71fc127f6b3b38d4445c8fe2c994952dcbfe53879480c7c94",
+                ("0.8.8", "crates-io", "axum"),
+                28,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "6ba0f40f708e4b16d4029c3394e9cd8f376756f4db377cc31079a880fe3f2eca5cbba59b264a2afd12c645bb03fe2047655b39b23d4d89de012fe2423e00720d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000028-publish-crates-io-axum-core-0.5.6.comic",
+                "sha256:3c58ed82f28ff7f079a0520d3e9f578fa8fa54134fb6fab3dfbe74331ae66fe2",
+                ("0.5.6", "crates-io", "axum-core"),
+                29,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "d182aabd732ab279e86237aee9be9c241d99cce9a4b29b21dd16cb7bad15cf2608982cb67d7e6efed694c71eaf6d2ca39e171dbfdf80f9414bd94b3a684feb0b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000029-fact-crates-io-axum-core-0.5.6.comic",
+                "sha256:0863d7b9b92b13001bf85b5b70402c1bb1ee8de76e08ddcf367e8a1fb5b16b4b",
+                ("0.5.6", "crates-io", "axum-core"),
+                30,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "040737277869579e2581d0e0578f068abcf246697fb931fdd2ea38db4c52dbf8caffe0c238bee5e74c5fc5d90cae112050945b5b1a12f8e1df7115fee364e20a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000030-fact-crates-io-axum-core-0.5.6.comic",
+                "sha256:791a79d0539fb581dad63af58646ef3a3e56dba5a92c1bcda1eeee88bf3c7197",
+                ("0.5.6", "crates-io", "axum-core"),
+                31,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "557ec5e5bd36151d9fe9cad5cc78571e1935cf4acf572b346b9be8c0dde3c75d9e8271cf1a3fe3a6120c13ee638d07770290e6bb5bf7c95d9da895ca5e69f802",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000031-publish-crates-io-bitflags-1.3.2.comic",
+                "sha256:aa46266262b81e9e2fb16a92bb2a76a2ef38c6673a01fb3f287832f07af3103a",
+                ("1.3.2", "crates-io", "bitflags"),
+                32,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "6de6e2873c2e600222f4111e65d6b403eb6a3fd39af5be69a2766a78c46d6324b0b8ed7aa4e5baa448411023af3f4ab63b7c029347ffdbd10f24bef83191ab01",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000032-fact-crates-io-bitflags-1.3.2.comic",
+                "sha256:99def8669285f78ff11dea62b7a43749bba195a6a063c99e680bb0e1962a26fe",
+                ("1.3.2", "crates-io", "bitflags"),
+                33,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "501459a0ccfd10585c08110381b1aa2f8ad31424fe039d2644428c671cc266efdb4f362af2e9f6f3314aba188a66dd6d3d600746e27c155de34688156bfd5e01",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000033-fact-crates-io-bitflags-1.3.2.comic",
+                "sha256:037a7c79378901db5dfd8a3a92ed0514d932810765f773729e2484b0cf1b91e8",
+                ("1.3.2", "crates-io", "bitflags"),
+                34,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "293b978d4806cbb9eb8a9b9bf002b8598ff781a990f982520fe3c653d84a7278be0874d56263e69eca3b8782e8544cecb0020f9ff71313b850be15597e372403",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000034-publish-crates-io-bitflags-2.11.0.comic",
+                "sha256:fe69516b23a915874b96dc319e4bff755e66d9d47edeaf6d8655c81e93c2ca05",
+                ("2.11.0", "crates-io", "bitflags"),
+                35,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "340767770fc4782eaa7928d2107b447f08bdf2cf33d7845aae04462a3415f6c78cd4967f047c5affc187080521ce7ce07d3239af4e8d48580b0a06f0b55e3606",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000035-fact-crates-io-bitflags-2.11.0.comic",
+                "sha256:eee8893aeda29c84a9149a79d12269b1b585beb353823fd3699e5e5681ec1ff4",
+                ("2.11.0", "crates-io", "bitflags"),
+                36,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "16165752bcbd1f028062b0ddb4755c9a886e8c49fdc3a2a775bc895517387a850ae45721cfe28f10c0cb65f44212a973a7736ef4872600d3968107dadb068b08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000036-fact-crates-io-bitflags-2.11.0.comic",
+                "sha256:1c2942d77c314d95c91faedd606d067c01cc7686b821d64e939764de35213569",
+                ("2.11.0", "crates-io", "bitflags"),
+                37,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "297ad8e0fde041b57bf9ca1fcc52564fab8eca419e82029eec3ab4655082df319d9927153f68fbe871fc2ef626c64347b96262f5e148b149e43eb09df1aebd05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000037-publish-crates-io-blake2-0.10.6.comic",
+                "sha256:752a20b23682e12e15b68a8c69b119a2bab7ce45e368c5cd078f7969d73732de",
+                ("0.10.6", "crates-io", "blake2"),
+                38,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "9fe1425ee189f29679c7d084521b78ddd02c1451e0d1b438a765c50eeb73f1706bee7c158dd5d664aeba7e91c5c6d1b19c4138d8a12e72f1367fd3226fc6870a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000038-fact-crates-io-blake2-0.10.6.comic",
+                "sha256:4f822d174b0456e2d4ff96d97ebf6ca0bf9f3eba71d93f2aa77bb99f4a2674d9",
+                ("0.10.6", "crates-io", "blake2"),
+                39,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "d90d5e160bcc92bcb3d97d6da09b5f20431a5919b953664b090fbc359314e6b18834da3f310aada9a97479d5496a5695099b9eaa07d6249e22e29a41a992b809",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000039-fact-crates-io-blake2-0.10.6.comic",
+                "sha256:3f31c666d6ae413624edd04d4f0b01a3f3d603d4e439854d9d81c51fbf4ba252",
+                ("0.10.6", "crates-io", "blake2"),
+                40,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "9e579aa988e19e51fe87dc024e35c64a4fd702f5d0e11246235e2cf0fc2e729333bf91d05a0c81f1aec7606ff3688a80f6309a75c6f95db90c585b21e538f200",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000040-publish-crates-io-block-buffer-0.10.4.comic",
+                "sha256:2d164d8056c64b9a9b0e3ad86cd65399b9cf2ad889602e820a0b26a5b024cecb",
+                ("0.10.4", "crates-io", "block-buffer"),
+                41,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "17080413a1e04c4721f0904ee738c93d7a3b7048f318e4a6c47bbcfd6b1433a3d4a8c696f06ff9843d33dbdba3bd1950f9d637f7f745913f749282b8fd6a0502",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000041-fact-crates-io-block-buffer-0.10.4.comic",
+                "sha256:519408df3630320ae01f4b8f853a5dc77b6e6da37d2ed0327b0fb70574dd5480",
+                ("0.10.4", "crates-io", "block-buffer"),
+                42,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "5146e85547ac30dcff4dee3435d992a6a3415d49ff3c9f6be20870cf0fd33b91751e14cbb4c399e9453c1c25c9ef01fb0063e0dc2aac6121bfd35020aee3410b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000042-fact-crates-io-block-buffer-0.10.4.comic",
+                "sha256:75fb2031499228a2efa918173b0605065ab8f36bd415a2a6e448b47f403384d5",
+                ("0.10.4", "crates-io", "block-buffer"),
+                43,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "e21352e9e2329e7000b730e3be04a1cfe86b7622077ddae44e5faf87da9b072501fc59561d961ca6aaf49b38614d5751dc73eb57222f428adf47629b2c25180d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000043-publish-crates-io-byteorder-1.5.0.comic",
+                "sha256:643ef6f8538080647b34070ec9d946a695de2e641b4fef82f473da3485c6ec9b",
+                ("1.5.0", "crates-io", "byteorder"),
+                44,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "c843ab619fe29be2306c22807e058884df8fca18e6bb9cc72cac85c076914661efcff65d05826a5b4d0194d63f238ee9cb959992de6fb2cd30be7e12f301250e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000044-fact-crates-io-byteorder-1.5.0.comic",
+                "sha256:8b0009c3a6b8520635ef891cc4d71192ba3afdd1cb2eeb3f1c033161b8d720df",
+                ("1.5.0", "crates-io", "byteorder"),
+                45,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "49f41ea7bdbbeb5be139b51697cb604c6ee36aee18eb6d8229465e9250b8da0aa34d7e44c316efd583b3211991f54a7274086b878ea25ba77d9b618f858f2006",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000045-fact-crates-io-byteorder-1.5.0.comic",
+                "sha256:c93f4f17a0382ffa88746152eef3b9d94f3af3340eebab61744679690cc83622",
+                ("1.5.0", "crates-io", "byteorder"),
+                46,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "db724b04e18bbad1fc44195256332865ccb4424398498b54a93525227ca1e791d1a2e68a17004ecaecfe7460917db46a9f4d303c2a206b4868dcb2c18f87ce02",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000046-publish-crates-io-bytes-1.11.1.comic",
+                "sha256:e5b1c5e2af7a9fc6d6f734029422541e3d9b09fd894276722c854b940f97e442",
+                ("1.11.1", "crates-io", "bytes"),
+                47,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "83757be649278cf6fc75d53f19748bf4f0403aaf1ffed9707d78f769d4f6774d80238cecf11fbb98afee73a783b4b05e955f029338a2e5e4661af99b41d7b103",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000047-fact-crates-io-bytes-1.11.1.comic",
+                "sha256:a8e9522630d2c42ca4cc6943eaf86ae6312ea9707d011bde2a6cb7ed6ae590b4",
+                ("1.11.1", "crates-io", "bytes"),
+                48,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "ff80a5a6f12632e6c6b161ea96030c3bf34d4b379c65cc480a6cbc46c5353ba0cc777e968b432d00d55acc3860826fae1acfa5fac584f41f1f2c0c6adb938d07",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000048-fact-crates-io-bytes-1.11.1.comic",
+                "sha256:38439f82ae28055957fdf962def11e8cf8b26b87ae8eec5ab362aad6550586d5",
+                ("1.11.1", "crates-io", "bytes"),
+                49,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "69f494ed724d7c50cb25c8243aa9e888e19d6c7109a58d9f72856bc0751d47faf35c4e2c3d76dd8cfe18f0257cce2bacfa9532c02299d1a071793dc5fc63b90a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000049-publish-crates-io-bzip2-0.6.1.comic",
+                "sha256:f739219deec30b8a4110a5339bfee4b5f5c9113649903510fb6fb063f0d49f37",
+                ("0.6.1", "crates-io", "bzip2"),
+                50,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "834a45df415b7400bf71709632d5dca58ee853a984f01304f3be51489e103e36e3aaa92ccc3034e0d0b2987617d8cdb7d1c948ee95c3dcdce53e34d278063a02",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000050-fact-crates-io-bzip2-0.6.1.comic",
+                "sha256:0248777dcb44ffc2cbefca09a33ecd7875270eab4996775b3a969d7720a977c0",
+                ("0.6.1", "crates-io", "bzip2"),
+                51,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "1c0c59a2bd683dbb8eb5edb659231e1dee09f11dd5e3365dc07782125ce058d030dc61d0e8b77d675dce85da34859e7c05f9e65b8aabc407ac41bf79eacdae0c",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000051-fact-crates-io-bzip2-0.6.1.comic",
+                "sha256:0af9c247f631b553d5cb2aec0360fceef7bcd9443d267b52aa85b3727fe43f42",
+                ("0.6.1", "crates-io", "bzip2"),
+                52,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "3b780fe8743e94989fdd865d8e20343f7a533b79cf2cd0fbc5521367f7d7c05b14f772a27111c51bcdefec9ec618e80fb40f4959a311963b74a0f7e92da0e90d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000052-publish-crates-io-cc-1.2.57.comic",
+                "sha256:a1f5865d96f5987b54ba08d50c586d29395dcdefc511fba0615db4bb762fb9d9",
+                ("1.2.57", "crates-io", "cc"),
+                53,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "ad60b6ebb2c694aba8be51acc746a91621be2dff65df417c17e7f2f6a20a94210e3aced5c7e62a19cf887b69680896b21ace720e30a473ff6ba4e7d5f219b104",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000053-fact-crates-io-cc-1.2.57.comic",
+                "sha256:746a2098bf20d20e749b48f1ad5feb8fd5d6a5850f6e52a8052761cbdd51fb1d",
+                ("1.2.57", "crates-io", "cc"),
+                54,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "11b2b9a299f490dbfb4f6cf4eba4886b3522b0f12c844eacfc9a98c0248328814040cdaf6934b26d275cd9dc9c5076864251fd4208bb2ed90bf8915793617a04",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000054-fact-crates-io-cc-1.2.57.comic",
+                "sha256:f6b6c94a32cc0612d4677ac59e2b7d469fbe5ffa8fe2e21a566bd64e2a3e3ac5",
+                ("1.2.57", "crates-io", "cc"),
+                55,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "b87900507892641b0985df9be8eac083ac9b8fa6390df4b9d96aa87dd9c7a43b4cb37229e7613db0f92c816ee5842bc7d2d21fc26878b74e25fc61805eda360e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000055-publish-crates-io-cfg-if-1.0.4.comic",
+                "sha256:08d474ee7a40b8237345b45588b494e8f13ea140b49835374006cc0ce3bf3bf1",
+                ("1.0.4", "crates-io", "cfg-if"),
+                56,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "0da849e0c89173d7f5d700f5382691ee963143533774573ca3f4baa0585df5a1dae89a09ba0d9b560a8201e8ee4106cf7793a230e1bfde1d58544ef6bb1fe903",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000056-fact-crates-io-cfg-if-1.0.4.comic",
+                "sha256:c99f9774b59d70f3c327b703acb34d1aca53ea92d45a5ed43b4f28cb36a8213a",
+                ("1.0.4", "crates-io", "cfg-if"),
+                57,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "6b16fcb1a9117bbfadf16e6d2a1127f22671474958ec19a767ce550602cc72f235e06e1764781a864b3e71a825b0bac44e579e56218f058964bd0c99a0ebf104",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000057-fact-crates-io-cfg-if-1.0.4.comic",
+                "sha256:aca9e97b498e786e1a4c28492dfc869effb624d75dd8ae6347f2a8767d839926",
+                ("1.0.4", "crates-io", "cfg-if"),
+                58,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "6ec537f45247b070f87287a3c890f1e10111dd4c92935f9954da94dcaeb5961d4f40d7d3faee1ed070452f74a46bbcd5145c9b0c5cf42063ac4bcb10f8539c08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000058-publish-crates-io-constant_time_eq-0.4.2.comic",
+                "sha256:3a3c2929b5bb410bf7e534c84c25809c0bb275a0a7839ad846bff41f26c1915e",
+                ("0.4.2", "crates-io", "constant_time_eq"),
+                59,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "1628be22dabea008a338656956677b703c9d913a66e285dc4239911378bbbc32d01eb848aaf70593cc3ef69d6337e54e7cdec9871d80f2ce95a71b0909f85009",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000059-fact-crates-io-constant_time_eq-0.4.2.comic",
+                "sha256:3562cdacd77afbbabf5afe8a6a0ca3c11cef83cca34d0c23f44e329787342601",
+                ("0.4.2", "crates-io", "constant_time_eq"),
+                60,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "8f03c59ab4bfb43c482d27f138290704b21defd19d4ae6abaf2b2093733e86ad05a5c5ae2773a138e9e30cb1c75017a4a493bb161beb386ac1f10ab5af10d909",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000060-fact-crates-io-constant_time_eq-0.4.2.comic",
+                "sha256:c64b47f2cb20c73a4d93fd134c02d750ed017fad988bc35f10c66b548b50c8e7",
+                ("0.4.2", "crates-io", "constant_time_eq"),
+                61,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "e41d6d6b7ac28ac9f64687897bf10eaaa651e99be1a4fee34a72cfc0aa5594c2a0c446ecdfcc52d9ece4a5835da2fe31e874d11ffe0673d0326d238616ba4f07",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000061-publish-crates-io-cpufeatures-0.2.17.comic",
+                "sha256:a49061e60b02c7617fb3b6f9fa8ee06ee8281d8271c6614a2320bc317c2c6f53",
+                ("0.2.17", "crates-io", "cpufeatures"),
+                62,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "2973334bccb8ebb44ba17217d03e6a31a97121d7692954b6b5565df5915ea16ba07afe883ef8ca2cfe5c80521e5e46e504d9e8da3d01c4d56de786064346380a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000062-fact-crates-io-cpufeatures-0.2.17.comic",
+                "sha256:92f0434b63fd72e190beeaf357f188e5e2bfdfb80171ed5d85e497e17ad2f412",
+                ("0.2.17", "crates-io", "cpufeatures"),
+                63,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "dd4d03dc34bfc34919f5c27e20e0f675bb32fcfaa0e40bc2c1b45431827194f2c038705dc72508c93279b2768028703397ac95d4c837f5fe170391eea41e2f05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000063-fact-crates-io-cpufeatures-0.2.17.comic",
+                "sha256:60ca839a5c42db31942ee8cc28f23f0b2b9f20d117ed1ecf1f3de846eadefdb7",
+                ("0.2.17", "crates-io", "cpufeatures"),
+                64,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "752583968c682a6209679a5449f4f01f64f42c18908b50d5f10fe7473e1cc7aa8d6e403fc70dbf9f522313be044f339f26eee08a2e2fb676f6c931289346d306",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000064-publish-crates-io-crc32fast-1.5.0.comic",
+                "sha256:4229477fb1bbeba6b415ca6f386eb4b14def2dbeeecc3f23f265918808efaa19",
+                ("1.5.0", "crates-io", "crc32fast"),
+                65,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "7e2b6aac9cf463ba932f98468da44c7ba63246364abd56e21c551dbc78b855fa49187fcb7c301cf8edc99059f2ae998f699dc4131e54bad6a619ccc90bfa7b07",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000065-fact-crates-io-crc32fast-1.5.0.comic",
+                "sha256:05323bd23a2e2acbce85959e434f01068044d0def77263cd402670064f91e2f3",
+                ("1.5.0", "crates-io", "crc32fast"),
+                66,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "b6fe06781873f2501d335225f17d4cd6fdc5f09ef4cfcdba4a834a5779a28612a161c8b53bbfa88d38fea97621f3f35c4f7a93bf130ab973b70106633b14930a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000066-fact-crates-io-crc32fast-1.5.0.comic",
+                "sha256:ea7d302b42f9c7929383fdcebc499ed1cc18f1b7047807a414249a6344770230",
+                ("1.5.0", "crates-io", "crc32fast"),
+                67,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "ec219bea395a94a25eb6e0f9057eb0825951aeefb142baef8b91890fbc5537c7df16cdcff2607b178bba6489e4d590248509f51bcc49793e9a1cc2a2829d7505",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000067-publish-crates-io-crypto-common-0.1.7.comic",
+                "sha256:eaa7b4c249b7f535128c337f536bd129147dfb612662a0931a36afce119b1313",
+                ("0.1.7", "crates-io", "crypto-common"),
+                68,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "bd8ebce8c21a197cf03865cf05e52e51ed1b69f8dd5ab7f54d036a25201fdfecbd37322a98bc151bde82079318d48aad869b1438cea1b6acde9fbdb6347fc601",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000068-fact-crates-io-crypto-common-0.1.7.comic",
+                "sha256:2ab0f4e0d836135406efa9399d03da8e93f23577334883663752e911994f5f24",
+                ("0.1.7", "crates-io", "crypto-common"),
+                69,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "5a15db934a2389f1588cb0b0edf6d6d3de755363a036319a157fa3b3c2348ae3d96e761a3a3a7555020e8e00844b6d8c6767e4d5e5223ba3cd6c652dddf50905",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000069-fact-crates-io-crypto-common-0.1.7.comic",
+                "sha256:dbd4264cf0c496e8ef972e926ff1e92168d0a1b1e617e204e8a530f6f2a4bba9",
+                ("0.1.7", "crates-io", "crypto-common"),
+                70,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "3f86498a905313db3e736f298bea8789c945468e700702ea0df17872785290e8bababff3fc24be61c42543c75e2594e73737756aaf8e809a57feb7b3c9638b0e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000070-publish-crates-io-digest-0.10.7.comic",
+                "sha256:ee99f7b8515febfbb883422e2ac262178eabda3e519d1a398a9874be57031741",
+                ("0.10.7", "crates-io", "digest"),
+                71,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "3196ea632fdbdb3cebd2cdfd26e73455360bd510cd163f496c5bc388e02cf08fbf8e379e202307c15301e7321be2415a1e4a9ab124827b219a07fc7a3265400c",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000071-fact-crates-io-digest-0.10.7.comic",
+                "sha256:fffb844e74e5679499e9f781adbc3c3a355e11551fe945afdf26ed6786fa8061",
+                ("0.10.7", "crates-io", "digest"),
+                72,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "137aebc8fe75c74dc812b05b400b79924c94f694546fa47d398636bcff0887e8115e9af0c4ccd162462669e20b03d9f1d270a317248a4484d55ad3e03d80e103",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000072-fact-crates-io-digest-0.10.7.comic",
+                "sha256:955563d8df71038a22fe642fabd0066b9e08b4edcb65638624c0505e64324985",
+                ("0.10.7", "crates-io", "digest"),
+                73,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "cd38ae4a43f703ee611c9817b0d6545d62280fa9cb890e528e894e2027c2a025c2a84000793f0da7301edde3135253d5918f18adce37a6d7dd9ff35de5816902",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000073-publish-crates-io-encoding_rs-0.8.35.comic",
+                "sha256:b7df2c5f2e1bcebc8c377e0788ec3146f1efa37d4ca827956547d269bd4e96a0",
+                ("0.8.35", "crates-io", "encoding_rs"),
+                74,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "110406f4c85c8cfcb374dcc6e3137dd59e25662bc30efc207d803740b6b21ea3a140309c21792245b6bee3759c22bc5d0dec7f43216175d757ad843e5d2b2f05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000074-fact-crates-io-encoding_rs-0.8.35.comic",
+                "sha256:d224de9322a8088a5046906bc193d7fb0faabfdb787961c36abf60df6ba459f1",
+                ("0.8.35", "crates-io", "encoding_rs"),
+                75,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "e10661ef1455666055ce0dee71288751b7ecee0a20f546995ec77c8d4dfdf4970448b90d6682912e4849f696adb2b25e1b90c95af8ef30ddbb744fe72f36af00",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000075-fact-crates-io-encoding_rs-0.8.35.comic",
+                "sha256:17e8e43c1b15b453f807c1ed79033979c189efe0b01e33b2ec43240c224a0467",
+                ("0.8.35", "crates-io", "encoding_rs"),
+                76,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "96c80e24f487f7da654872c07baaa8b5d78e30c1f84c4db974f5637517aeea12e2f875fe5ab4c2fe396c3fc22ec9857f8ddb2f403595f64ffa6e670c7d819606",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000076-publish-crates-io-equivalent-1.0.2.comic",
+                "sha256:c0616df544024414a664643cd6b96eda5d4fab2491dfd559fe42570b594cad3e",
+                ("1.0.2", "crates-io", "equivalent"),
+                77,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "954c83b2ecadbde57d43926b2040496b037a8e614e1f6912c32a2351054d1dcde56b9bedac6aa68d7740a009391f53492c77008b279fdfa3bf2487d8df9ca90e",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000077-fact-crates-io-equivalent-1.0.2.comic",
+                "sha256:4f9bd8e2d49375a095bc9dd5954200d495a7ccd7252000bbeec39d601598cfea",
+                ("1.0.2", "crates-io", "equivalent"),
+                78,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "96139abf32053e491e7e1ca9767f97a5ec392bc3e2596e8fd05d7779871bc167eac0c21d6c308dc8c6a016d97f8d872cfacf8a15779c257f274fc4d8aae83505",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000078-fact-crates-io-equivalent-1.0.2.comic",
+                "sha256:5c631640ef3fe3dd7ede95712769ee3c8a43a56a2136831c2e0d7843b65a3343",
+                ("1.0.2", "crates-io", "equivalent"),
+                79,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "36fb7ccb60b4ce5efbc7e218e62cda93fb325e7fd9c5c6ae4f76ef755ceed04f014227c92c57f77715555dc7294e1f2c6980eae1c9f9ef3ab66d7b5f73a7b00f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000079-publish-crates-io-errno-0.3.14.comic",
+                "sha256:39b88769bf14f6a2764c1a160b28ef394ac43c7423aa9703235a79e1a8c6bf12",
+                ("0.3.14", "crates-io", "errno"),
+                80,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "c0fdca0ba1bd6a0b0a228e46ab7dc99a1871680c4dd286d2c922aa0e91e75d1f53a51f8b45b24863aa4d01df9451a355c6b2c7d2d3d2002899edc09ed9313b05",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000080-fact-crates-io-errno-0.3.14.comic",
+                "sha256:3fd265d520dbfe2b7f56d1ac23db2c7125ec9cb9830f1439f8e5fe1c7d4f38a4",
+                ("0.3.14", "crates-io", "errno"),
+                81,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "c556fef5877b18c145ad3564a8b3a47e7d699b0284f4de0b2066c20c1ca94417bc602e3aa05c72cd24c04ea7f404bbfe0bc8fbaa0e74acd0414c615e27d33903",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000081-fact-crates-io-errno-0.3.14.comic",
+                "sha256:79e25eb2f30b7d85c62d1ec96f33746532693a5e7b0cfc4a6515e74d1a987ada",
+                ("0.3.14", "crates-io", "errno"),
+                82,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "c3fe7f109f91ff63cb9671b7895d3eb92428948ade34439c7b6dd689eedb7ccd041e2617b57e3b3ec5789dde460609d59a7ba28b6db478d55ace20026e1a440d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000082-publish-crates-io-fastrand-2.3.0.comic",
+                "sha256:dc5f7cf3359b7e24ea905f5a6436b1923fbaef055b257d8df125190b2df0eb49",
+                ("2.3.0", "crates-io", "fastrand"),
+                83,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "1d2a00ba1b1e52d3c73ab516bcdfcf91bdab712a0607c849b850026d5d87c3f66fb7dac254e666ee2f503f7924e08bcac9132b0dbd4a913a676553936769ad08",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000083-fact-crates-io-fastrand-2.3.0.comic",
+                "sha256:19142b35756bf3926c1720d59b69a2996ae64568e74c3a160ea275adb948ba2d",
+                ("2.3.0", "crates-io", "fastrand"),
+                84,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "802b537d4d0dc2d56643af1ff82198ac91d90f44a05ea52e568328724d693e29d956223b1ec44edfb61d78332e3d58caf0bf6590cbf386b0536b63ab6bbf3b0d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000084-fact-crates-io-fastrand-2.3.0.comic",
+                "sha256:dddd895cca7d6df80584f7c137e684e2d09717c41b527aa54acfe4ec9a06f4e4",
+                ("2.3.0", "crates-io", "fastrand"),
+                85,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "83b3db0b420f70e2ce9a59a073b6781fe6df0f2054be7d7602ec8097f210cbd7829f10e5be49c5c319a6cc0fd912aa798920dc74f541926970a79b619544b101",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000085-publish-crates-io-find-msvc-tools-0.1.9.comic",
+                "sha256:1e2ca0692a9a1bb7f4f989c3369dedbad83c52d9da9f22fa1f0f2ad575af578b",
+                ("0.1.9", "crates-io", "find-msvc-tools"),
+                86,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "ebeb58959f4a821f9959fefd290d405a2dc492d023e4b8a6dc36f2f2f4e279c8501b37ac76d982bfdf27aa8d869672e886972ac76c040035e7b0d2f06c92fe04",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000086-fact-crates-io-find-msvc-tools-0.1.9.comic",
+                "sha256:719141a58d5b99d0607e572b8c615037901540ee127b80ad9a667ed08b8277f4",
+                ("0.1.9", "crates-io", "find-msvc-tools"),
+                87,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "0ff746067ca2ff0ec855aa161b285dced865f50c807edd74d82e4301a2cbb7a46f1b05125c040415102539779637e49196dae7ac1ce484c5a3c3949eb5eba10b",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000087-fact-crates-io-find-msvc-tools-0.1.9.comic",
+                "sha256:b2e20c0537b0c405b6a86db4a987968702b59c27d4fe2f00701a06893e6cdbcb",
+                ("0.1.9", "crates-io", "find-msvc-tools"),
+                88,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "b6f7cf5bcf5dfc95b10e3ce151ea7b209bad8c95d345771796d433e6b9b0087278bc709092f47368985479ff3f98aa9a8a49bbc8e1930292a184f70bed82f308",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000088-publish-crates-io-flate2-1.1.9.comic",
+                "sha256:54af5ef8f71723d0db9b7bf80e497a4a3031d71a44bdd36594f43d81c6196c28",
+                ("1.1.9", "crates-io", "flate2"),
+                89,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "d2bd6cd455cd948f366767fb11ae5dde64510fc4d85d3b9cfae08036f369d5366c2497980962f07b59efb96a4cdabed93f4ddc0b28912457c80aad8d6b10850a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000089-fact-crates-io-flate2-1.1.9.comic",
+                "sha256:a1561868b43337d3f6fda5895db4bff38e724251a279feb258c986978977d1f2",
+                ("1.1.9", "crates-io", "flate2"),
+                90,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "1048e147b30a65731d98876c95940dc47a5420fd80cf72b55c37bb2ff03e8a4adc8147cf5794726acc51163da3c330b5cc9193f4984449f2a95cf54b2ab2ce02",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000090-fact-crates-io-flate2-1.1.9.comic",
+                "sha256:6fcbb95fe6408fc7cdfd31bd7d14f81322d8c5a0f9dce216c4abedb4cceaa7ca",
+                ("1.1.9", "crates-io", "flate2"),
+                91,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "0b8de1a8112e4c254d6002819bef544e092667d9ecd20c03eb82bc00f840c384dff1b922a9181b4c3767bf7a32e26ead6d6fe66cfa09d58c869c449459232800",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000091-publish-crates-io-form_urlencoded-1.2.2.comic",
+                "sha256:30676bb1588eba3387e7781ed23dd4fc8a6adde16d35cadb997abc2331d26aa1",
+                ("1.2.2", "crates-io", "form_urlencoded"),
+                92,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "17f2fe779889556cdc5656bb77d274ce6ee0e0d8d3ebfb2c49d26058e23a0bd4529b597c52ceb24b6e72447a1161b89e6a303e26e661bd76f5a9d86beca50a02",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000092-fact-crates-io-form_urlencoded-1.2.2.comic",
+                "sha256:32ba4ad045a0ad6803767f806058f3655ca5b48e8eb692aa9d31b031289d3b6b",
+                ("1.2.2", "crates-io", "form_urlencoded"),
+                93,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "b25f4f6ea5b45453e29c894c000bb005b94114b4ee3ee3613a6bd67c2a7f124357924f3a477a1e6d362fe9183115275210fa1b3635cf2c1784be9a270914ed0c",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000093-fact-crates-io-form_urlencoded-1.2.2.comic",
+                "sha256:c37aa4205f0167decb643b4b58b24da94c6599726c5f584a1a4600413167c569",
+                ("1.2.2", "crates-io", "form_urlencoded"),
+                94,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "cd5405ac34f663d7c95210361992ec03c879645583bdc8b24c90903fcf18b29310a7405190cd8c392b314ef5bf921e8caa77dc80ad682517e155123fd31b840d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000094-publish-crates-io-futures-channel-0.3.32.comic",
+                "sha256:42e1f246d150b3d044d6aa0e11645612ca38d38cfe388c3598f5a24e4aec7bed",
+                ("0.3.32", "crates-io", "futures-channel"),
+                95,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "37059f8d8b8e189dde8a74191ecfdc12dced204f3176f84c2797d5846c809da019d0c94412d5adf34dedd010ee28cc2b62c01472688a03b874dd1f26b4ac4f0a",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000095-fact-crates-io-futures-channel-0.3.32.comic",
+                "sha256:da09076b8e5e67e90924a7ec98eb09b1b3ccf7c54ed0f9edd124fb506bcbff55",
+                ("0.3.32", "crates-io", "futures-channel"),
+                96,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "966825056d9b7bf7fa1cf4c46aa593fd7813174ee5cdcb264cc2afad7ade0ba19ad7f1a2f301d4161e449f21903c1ef96fc8a0d75acc46bb343f1c581095f604",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000096-fact-crates-io-futures-channel-0.3.32.comic",
+                "sha256:0220e629e828d5544dbdf415ebb0310f2cc0aab92bb1966d47041ce803c84da8",
+                ("0.3.32", "crates-io", "futures-channel"),
+                97,
+            ),
+        ),
+        Statement(
+            (
+                Publish,
+                "c7910db6208fbbf3f1f4a4b8fbac58a62eb742f81b1d82139edefe9fb6855fa4a294b804bc322824ecf987f8b6a83f17a422be043cafd6cea3fb2edc8d7d490f",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000097-publish-crates-io-futures-core-0.3.32.comic",
+                "sha256:86f8b7e3240047f46df3ab725da39f3ab84dcff08e4b484e46cfa86120572d66",
+                ("0.3.32", "crates-io", "futures-core"),
+                98,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "72ff19370df71a03b9ccbbf85b118726b9a7e2ebb80ff8bfc0a43b158666367b20af2d3be5f4ee570693fee36537ebe34538b2a599efa82e6694ae6084ae030d",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000098-fact-crates-io-futures-core-0.3.32.comic",
+                "sha256:d3c0c96a95965b3a198bea55c8449e49d1994ec145b06b9d9430bcae20eff502",
+                ("0.3.32", "crates-io", "futures-core"),
+                99,
+            ),
+        ),
+        Statement(
+            (
+                Fact,
+                "0cff22b2b43c730b15055aa67c73138f8674ba6e943494f994e628b3c8a5c8c2bdbe7945d432ab26746ed6366e9c7c313ffdd0a0f0075670215aaaf90f6d0b00",
+                "da06a72b68508bdf6845fcb9b8a91cad520f82221d1e33d8d04f6736aabfce33",
+                "000099-fact-crates-io-futures-core-0.3.32.comic",
+                "sha256:4c33dd7c7c561f4da3b6091693525c518835d5310ab0c00d2beee3a4faf38010",
+                ("0.3.32", "crates-io", "futures-core"),
+                100,
+            ),
+        ),
+    ],
+    registry="536f6f457622b1b5b12d0ef0f52d9bf3d79424fc8af5110bded606bcbeeec512",
+    first_sequence=1,
+    previous_head="457a3f46284c2d915e7090c11fd131e32e1c7e6c6725da4901271885f9661d1b",
+)
