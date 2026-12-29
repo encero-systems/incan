@@ -208,9 +208,9 @@ pub(crate) fn write_witness(
         ));
     }
     let libraries = witness_libraries(inputs, carriers, store, darwin)?;
-    let bytes = serde_json::to_vec(&serde_json::json!({"schema": "incan.native-shared/2", "libraries": libraries}))
-        .map_err(|error| refusal(&error.to_string()))?;
-    fs::write(format!("{}.native-shared.json", output.display()), bytes).map_err(io_error)
+    let bytes = internal_models::encode_native_loader_witness(&internal_models::NativeLoaderWitness { libraries })
+        .map_err(|error| refusal(&error))?;
+    fs::write(format!("{}.native-shared.crumb", output.display()), bytes).map_err(io_error)
 }
 
 /// The carrier publisher names its already verified bytes by digest. Other dylibs use the generation digest memo.
@@ -219,8 +219,8 @@ fn witness_libraries(
     carriers: &[(String, PathBuf)],
     store: &Path,
     darwin: bool,
-) -> Result<Vec<serde_json::Value>, DriverError> {
-    let mut libraries = BTreeMap::new();
+) -> Result<Vec<internal_models::NativeLoaderLibrary>, DriverError> {
+    let mut libraries = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = &input.0;
         let filename = path
@@ -241,12 +241,18 @@ fn witness_libraries(
         } else {
             content_identity(store, input)?
         };
-        let library = serde_json::json!({"name": name, "path": path, "sha256": digest});
-        if libraries.insert(name, library).is_some() {
-            return Err(refusal("duplicate selected dynamic library loader name"));
-        }
+        let library = internal_models::NativeLoaderLibrary {
+            name,
+            path: wire::path(path)?,
+            sha256: digest,
+        };
+        libraries.push(library);
     }
-    Ok(libraries.into_values().collect())
+    libraries.sort_by(|left, right| left.name.cmp(&right.name));
+    if libraries.windows(2).any(|pair| pair[0].name == pair[1].name) {
+        return Err(refusal("duplicate selected dynamic library loader name"));
+    }
+    Ok(libraries)
 }
 
 /// Serialize preparation for one exact root and earlier shared dependencies. A stale or corrupt witness causes a

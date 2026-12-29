@@ -7,13 +7,13 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
-from bakery_records import Fact, FactFile, encode_fact, is_earlier_form, layout_fact_text
+from bakery_records import Fact, FactFile, encode_fact, layout_fact_text
 from files import read_bytes
 from home_paths import installed
 from observation import file_metadata
 from publication import publish_binary
 from unit_freshness import fingerprint
-from rust_macro_files import EARLIER_MACRO_RECEIPT, macro_receipt_name
+from rust_macro_files import EARLIER_MACRO_RECEIPT, is_earlier_macro_receipt, macro_receipt_name
 from view_directory import is_record
 from pub::incan_platform.error_text import io_result
 
@@ -51,7 +51,7 @@ pub enum LayoutScheme(str):
             LayoutScheme.Current =>
                 # A unit stored with the receipt's earlier form keeps the name its layout was bound under, so collection
                 # finds it. The receipt's present name takes part in a present layout's name: the two never share one.
-                receipt = match is_earlier_form(fact):
+                receipt = match len([file for file in fact.files if is_earlier_macro_receipt(file.path)]) > 0:
                     true => EARLIER_MACRO_RECEIPT
                     false => macro_receipt_name()
                 content = Fact(

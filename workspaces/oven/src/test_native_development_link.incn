@@ -20,6 +20,7 @@ from json_fields import required_text, string_value
 from pub::incan_platform.error_text import io_result
 from bakery_registration import canonical_digest
 from shared_link import library_witness
+from pub::internal_models.native_link_records import NativeLoaderLibrary, decode_native_loader_witness
 from incan_units import executable_view
 from runtime_source_positions import DEBUG_BUNDLE_TRACE
 from rust::std::fs import read_link
@@ -296,14 +297,11 @@ def reached_library(name: str, rpaths: list[str]) -> Result[Path, str]:
 def require_loader_witness(executable: Path) -> Result[None, str]:
     """Classify each direct load as a witness member or an OS library and verify the actual loader mappings."""
     witness = library_witness(executable)
-    document = parse_json(read(witness)?)?
-    assert required_text(document, "schema")? == "incan.native-shared/2"
-    members = json_result(json_result(document.require("libraries"))?.expect_array())?
-    mut by_name: Dict[str, JsonValue] = {}
-    for member in members:
-        name = required_text(member, "name")?
+    record = decode_native_loader_witness(read_bytes(witness)?)?
+    mut by_name: dict[str, NativeLoaderLibrary] = {}
+    for member in record.libraries:
+        name = member.name
         assert name not in by_name, f"duplicate witness member {name}"
-        assert sorted([key for key in member.keys()]) == ["name", "path", "sha256"], f"malformed member {name}"
         by_name[name] = member
     commands = read_load_commands(executable)?
     child = Command.new(executable.0).env("DYLD_PRINT_LIBRARIES", "1").output().map_err((error) => str(error))?
@@ -318,9 +316,9 @@ def require_loader_witness(executable: Path) -> Result[None, str]:
             assert name in by_name and name not in consumed, f"unclassified or repeated dylib {name}"
             member = by_name[name]
             reached = reached_library(name, commands.rpaths)?
-            assert required_text(member, "path")? == reached.0, f"wrong launch path for {name}"
+            assert member.path == reached.0, f"wrong launch path for {name}"
             assert f" {reached.0}\n" in mapped, f"dyld did not map the witnessed file {reached.0}"
-            assert required_text(member, "sha256")? == file_digest(reached)?, f"wrong content identity for {name}"
+            assert member.sha256 == file_digest(reached)?, f"wrong content identity for {name}"
             consumed.append(name)
     assert sorted(consumed) == sorted([name for name in by_name.keys()]), "an unused witness member"
     assert len(consumed) >= 2, "the carrier and the pinned Rust runtime must both be exercised"

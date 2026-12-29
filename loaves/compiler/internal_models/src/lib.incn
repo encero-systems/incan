@@ -320,3 +320,17 @@ pub from compiler_lookup_records import (
     decode_rust_record_demand_reply, encode_project_source_modules, encode_rust_lookup_demand,
     encode_rust_lookup_witness, encode_rust_record_demand_reply,
 )
+
+# Native object and loader witnesses and the matched linker notes.
+pub from native_link_records import (
+    LinkPredecessor, encode_link_predecessor, decode_link_predecessor,
+    NativeObjectProduct, encode_native_object_product, decode_native_object_product,
+    NativeObjectWitness, encode_native_object_witness, decode_native_object_witness,
+    NativeLoaderLibrary, encode_native_loader_library, decode_native_loader_library,
+    NativeLoaderWitness, encode_native_loader_witness, decode_native_loader_witness,
+    LinkPreviousObject, encode_link_previous_object, decode_link_previous_object,
+    LinkCompletedObject, encode_link_completed_object, decode_link_completed_object,
+    CompletedObjects, encode_completed_objects, decode_completed_objects,
+    LinkLinkedObject, encode_link_linked_object, decode_link_linked_object,
+    LinkedObjects, encode_linked_objects, decode_linked_objects,
+)

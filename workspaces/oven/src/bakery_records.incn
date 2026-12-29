@@ -11,6 +11,7 @@ from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_gra
 from files import json_text
 from pub::incan_platform.store.files import StoreError
 from rust_macro_files import is_earlier_macro_receipt, macro_receipt_name
+from pub::internal_models.native_link_records import earlier_link_member
 
 const UNIT_ROW: bytes = b"bakuni\x00"
 const UNIT_SCHEMA: str = "incan.bakery.unit/1"
@@ -174,11 +175,19 @@ pub def macro_invocation_receipt(fact: Borrowed[Fact]) -> Option[str]:
 
 pub def is_earlier_form(fact: Borrowed[Fact]) -> bool:
     """
-    Whether a unit was stored with a compiler receipt in its earlier form. Every reader that would use such a unit
-    finds none; only collection still sees what it owns.
+    Whether a unit was stored with a compiler receipt or native link member in its earlier form. Every reader that
+    would use such a unit finds none; only collection still sees what it owns.
     """
     for member in fact.files:
-        if is_earlier_macro_receipt(member.path):
+        if is_earlier_macro_receipt(member.path) or earlier_link_member(member.path):
+            return true
+    return false
+
+
+pub def is_earlier_link_form(fact: Borrowed[Fact]) -> bool:
+    """An earlier native member grants no executable, including the release's macro-evidence retention route."""
+    for member in fact.files:
+        if earlier_link_member(member.path):
             return true
     return false
 

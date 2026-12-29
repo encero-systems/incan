@@ -3,7 +3,6 @@
 from std.fs import Path
 from compiler_publication_memory import observe_staging_memory
 from rust::std::mem import take
-from std.json import JsonValue
 from std.primitives.text import copy_frozen_bytes
 from bakery import fact_file
 from bakery_records import Fact
@@ -32,7 +31,8 @@ from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_FILE, Signa
 from engine_native_results import stored_program, unit_record
 from engine_overlay import is_editor_view
 from engine_program_records import NativeUnit, program_key, program_view, selected_program_handle
-from files import json_text, make_directory
+from files import make_directory
+from pub::internal_models.native_link_records import LINK_PREDECESSOR, OBJECT_WITNESS_SUFFIX, LinkPredecessor
 from graph_read_demands import note_graph_demand
 from incan_units import Made
 from jec import begin as begin_work, record as record_work
@@ -380,7 +380,7 @@ def previous_link_member(store: Path, selected: Snapshot) -> Result[Option[Previ
             Some(found) => found
             None => return Ok(None)
         if let Some(fact) = unit_record(store, unit)?:
-            return regular_link_member(store, fact, Path(unit.binary).name() + ".native-objects.json")
+            return regular_link_member(store, fact, Path(unit.binary).name() + OBJECT_WITNESS_SUFFIX)
     return Ok(None)
 
 
@@ -398,9 +398,9 @@ def regular_link_member(store: Path, fact: Fact, relative: str) -> Result[Option
     payload = store_result(pin_payload(store, digest))?
     if not path.is_file():
         return Ok(None)
-    locator = JsonValue.object({"path": JsonValue.string(path.0), "sha256": JsonValue.string(digest)})
-    encoded = json_text(locator)?.encode("utf-8")
+    locator = LinkPredecessor(path=path.0, sha256=digest)
+    encoded = locator.encode()?
     if len(encoded) > 16_384:
         return Err("the previous native link locator is too large")
-    page = SelectedBodyPage(key="native-link-predecessor.json", value=encoded)
+    page = SelectedBodyPage(key=LINK_PREDECESSOR, value=encoded)
     return Ok(Some(PreviousLinkMember(page=page, payload=payload)))

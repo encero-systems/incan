@@ -1011,7 +1011,7 @@ def read_macro_compiler_receipt(value: Value) -> Result[MacroCompilerReceipt, st
     ))
 
 
-def record_fields(value: Value, count: int) -> Result[list[ValueField], str]:
+pub def record_fields(value: Value, count: int) -> Result[list[ValueField], str]:
     """Require the declared cardinality; Crumb already matched each field by identity."""
     if let Value.Record(fields) = value:
         if len(fields) == count:
@@ -1043,14 +1043,14 @@ def pair_list(value: Value) -> Result[list[tuple[str, str]], str]:
     return Ok(result)
 
 
-def optional_text_cell(value: Option[str]) -> Value:
+pub def optional_text_cell(value: Option[str]) -> Value:
     """An absent path has no text value, including no empty-path grant."""
     match value:
         Some(selected) => return Value.Some([Value.Text(selected)])
         None => return Value.NoneValue
 
 
-def optional_text(value: Value) -> Result[Option[str], str]:
+pub def optional_text(value: Value) -> Result[Option[str], str]:
     """Retain an absent path distinctly from a present path."""
     if let Value.NoneValue = value:
         return Ok(None)
@@ -1061,7 +1061,7 @@ def optional_text(value: Value) -> Result[Option[str], str]:
     return Err("expected optional native path")
 
 
-def boolean(value: Value) -> Result[bool, str]:
+pub def boolean(value: Value) -> Result[bool, str]:
     """Read the selected compilation kind without coercion."""
     if let Value.Boolean(selected) = value:
         return Ok(selected)
