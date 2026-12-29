@@ -780,7 +780,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         graph_body_output::encoded_body_value(&owner.facet, &fields, false).map_err(|refusal| refusal.reason)?;
     if !fields.rust_witnesses.is_empty() {
         crate::rust_record_export::write_witnesses(
-            &output.join(crate::rust_record_export::RUST_READ_WITNESSES),
+            &output.join(crate::rust_record_export::rust_read_witnesses_filename()),
             &fields.rust_witnesses,
             &[],
         )?;

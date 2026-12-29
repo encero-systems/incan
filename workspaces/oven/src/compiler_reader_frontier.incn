@@ -41,7 +41,7 @@ pub model ReaderProducts:
     pub declaration_digest: str
     pub body: SelectedBodyRecord
     pub methods: list[MethodLookup]
-    pub rust_witnesses: str = ""
+    pub rust_witnesses: bytes = b""
 
 
 pub enum ReaderDisposition:

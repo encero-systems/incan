@@ -3,11 +3,14 @@
 from rust::std::process import Command
 from rust::std::rc import Rc
 from rust::std::ops import Deref
-from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
+from std.primitives.hash import sha256
 from std.fs import Path
 from pub::incan_platform.entropy import fresh_identity
-from std.json import JsonValue
+from pub::internal_models.compiler_lookup_records import (
+    OWN_RUST_WITNESSES, RUST_RECORDS_PROFILE, RustLookupDemand, RustLookupWitness, RustWitnessReader,
+    decode_rust_record_demand_reply, encode_rust_lookup_demand,
+)
 from std.tempfile import TemporaryDirectory
 from bakery import bind_library_fact, claim, fact_file, find, seal, staging
 from bakery_records import Fact
@@ -19,7 +22,7 @@ from compiler_rust_witnesses import RustWitnessValues, read_rust_witnesses, rust
 from core_process import CompilerOutput, capture_compiler
 from toolchain import Toolchain
 from compiler_worker import TestWorker
-from files import json_text, parse_json, read, write
+from files import read_bytes
 from home_paths import bakery
 from macro_policy import MacroMode
 from observation import load_ledger
@@ -36,15 +39,14 @@ from pub::internal_models.unit_document import unit_schema
 from unit import UnitDescription
 from unit_compiler_reads import unit_compiler_reads
 from unit_sources import SourceGraph
-from graph_queries import nested
-from json_fields import array_value, required_text, string_value
+from json_fields import required_text
 from unit_transport import captured_source_arguments, descriptor_path, publish_unit_document
 from unit_freshness import collect_program_reach, compiler_fingerprint, fingerprint
 
 
 # The marker of an extraction's fact set; its records and receipt are members beside it.
 const FACTS: str = "facts.incnlib"
-const OWN_FACET: str = "own-facet.jsonl"
+const OWN_FACET: str = OWN_RUST_WITNESSES
 
 
 pub def supports_rust_records(toolchain: Borrowed[Toolchain]) -> bool:
@@ -192,7 +194,7 @@ def prepare_rust_records(
         context = rust_record_context(unit, toolchain)?
     native_options = rust_target_arguments()?
     identity = fingerprint(
-        ["incan.oven.selected-rust-records/5", compiler_fingerprint(toolchain)?, context, own]
+        [RUST_RECORDS_PROFILE, compiler_fingerprint(toolchain)?, context, own]
         + scope + demand + native_options + macro_fingerprint,
     )?
     current = supports_rust_witnesses(toolchain)
@@ -208,11 +210,11 @@ def prepare_rust_records(
     mut options: list[str] = []
     let held: Borrowed[Option[TemporaryDirectory]] = replay
     if let Some(directory) = held:
-        asked = directory.path().joinpath("lookup-demand.json")
+        asked = directory.path().joinpath("lookup-demand.crumb")
         response = directory.path().joinpath("response")
         io_result(response.mkdir(true, false))?
-        report = response.joinpath("lookup-witnesses.jsonl")
-        write(asked, json_text(JsonValue.array([JsonValue.string(path) for path in paths]))?)?
+        report = response.joinpath("lookup-witnesses.crumb")
+        io_result(asked.write_bytes(encode_rust_lookup_demand(RustLookupDemand(paths=paths))?))?
         options.extend(["--rust-lookup-replay", asked.0, report.0])
     mut mark = RUST_RECORDS_LABEL + "\t" + registration_label(unit)?
     if transient:
@@ -235,8 +237,8 @@ def prepare_rust_records(
     mut replayed: Option[Rc[RustWitnessValues]] = None
     if changed:
         rows = match held:
-            Some(directory) => read(directory.path().joinpath("response/lookup-witnesses.jsonl"))?
-            None => ""
+            Some(directory) => read_bytes(directory.path().joinpath("response/lookup-witnesses.crumb"))?
+            None => b""
         values = read_rust_witnesses(rows, origin)?
         if values.acknowledged != set(paths):
             return Err("Rust lookup replay does not witness the requested present and absent selectors")
@@ -347,10 +349,7 @@ def rust_record_demand(
 
 def decode_rust_demand(output: bytes) -> Result[Option[list[str]], str]:
     """Decode exact imports, or the compiler's instruction to defer a source diagnostic."""
-    demand = parse_json(str(from_utf8(output).map_err((error) => str(error))?))?
-    if demand.is_null():
-        return Ok(None)
-    return Ok(Some([string_value(path)? for path in array_value(demand)?]))
+    return Ok(decode_rust_record_demand_reply(output)?.paths)
 
 
 def extract_records(
@@ -360,9 +359,9 @@ def extract_records(
 ) -> Result[Fact, str]:
     """Run the compiler's ordinary bounded extractor into a bakery stage owned by this preparation."""
     staged = staging(store, identity)?
-    asked = staged.joinpath("exact-test-demand.json")
+    asked = staged.joinpath("exact-test-demand.crumb")
     if let Some(paths) = test_paths:
-        write(asked, json_text(JsonValue.array([JsonValue.string(path) for path in paths]))?)?
+        io_result(asked.write_bytes(encode_rust_lookup_demand(RustLookupDemand(paths=paths))?))?
         options.extend(["--rust-exact-test-demand", asked.0])
     prepare_records(unit, toolchain, staged, options, native_options, macros, macro_inputs)?
     if test_paths is not None:
@@ -449,28 +448,24 @@ def required_member(store: Path, fact: Fact, name: str) -> Result[str, str]:
         None => return Err(f"selected Rust extraction has no {name} member")
 
 
-pub def own_rust_slot(slot: JsonValue, native: str) -> bool:
+pub def own_rust_slot(slot: Borrowed[RustLookupWitness], native: str) -> bool:
     """Only an unambiguous exact definition in this facet authorizes own-facet reuse."""
     return (
-        native != "" and nested(slot, "identity").as_str() is not None
-        and nested(slot, "defining_library").as_str() == Some(native)
-        and nested(slot, "alias").as_str().unwrap_or("") == ""
+        native != "" and slot.identity is not None
+        and slot.defining_library == Some(native) and slot.alias.unwrap_or("") == ""
     )
 
 
 def own_facet_signature(slots: Path, native: str) -> Result[Option[str], str]:
     """Grant reuse only when every requested own-facet path resolves to a definition from that facet."""
     mut readers: list[str] = []
-    for line in read(slots)?.split("\n"):
-        if line == "":
-            continue
-        slot = parse_json(line)?
-        path = required_text(slot, "path")?
-        if not path.startswith(native + "::"):
+    mut reader = RustWitnessReader.open(read_bytes(slots)?)?
+    while let Some((slot, encoded)) = reader.next()?:
+        if not slot.path.startswith(native + "::"):
             continue
         if not own_rust_slot(slot, native):
             return Ok(None)
-        readers.append(line)
+        readers.append(hexlify(sha256.digest(encoded)))
     if len(readers) == 0:
         return Ok(None)
     return Ok(Some(fingerprint(readers)?))

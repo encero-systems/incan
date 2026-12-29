@@ -27,6 +27,9 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.executable_scope import executable_scope_key
 from pub::internal_models import ProducerRank, ProducerStage, encode_read_receipt
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text, source_value
+from pub::internal_models.compiler_lookup_records import RustLookupWitness, encode_rust_lookup_witness
+from compiler_signature_documentation import SIGNATURE_DOCUMENTATION_MODULE_PROFILE, retained_documentation_page
+from pub::internal_models.library_fact_archive import encode_signature_documentation_page
 from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
 from pub::incan_platform.store.segment_data import payload_hash_work
 from compiler_prepared_records import PreparedBodyRecordSource
@@ -52,8 +55,7 @@ from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, str]:
-    """Bind committed present and absent reads and refuse a missing witness for any other selector."""
-    digest = hexlify(sha256.digest(b"function signature"))
+    """Old lookup forms are absent; bind current present and absent reads and refuse unwitnessed selectors."""
     origin = "rust-selected-app"
     slot = rust_slot_key(origin, "example::call")
     missing = rust_slot_key(origin, "example::missing")
@@ -63,9 +65,11 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
         identity="entry", facet="function", context="",
     )
     witnesses = read_rust_witnesses(
-        '{"path":"example::call","identity":"entry","kind":"function","item_digest":"' + digest
-        + '","definition_digest":"' + digest + '"}\n{"path":"example::missing","item_digest":null}\n', origin,
+        witness("example::call", "entry")? + encode_rust_lookup_witness(RustLookupWitness(path="example::missing"))?
+        + encode_rust_lookup_witness(RustLookupWitness(path="std::fs::read", frozen=true))?, origin,
     )?
+    assert witnesses.acknowledged == set(["example::call", "example::missing", "std::fs::read"])
+    assert len(witnesses.selectors) == 2, "frozen acknowledgment adds no mutable selector"
     encoded = witnesses.present[encode_record_key(slot)?]
     assert slot.identity_profile == RUST_LOOKUP_PROFILE
     mapping = MappedFile.owned(encoded)?
@@ -133,6 +137,7 @@ pub def test_prepared_rust_reads_use_the_committed_selection() -> Result[None, s
     assert receipt.operations == 3 and len(receipt.witnesses) == 3
     after = read_counts()
     assert after.records - membership.records == 2
+    documentation_form_migration()?
     return Ok(None)
 
 
@@ -144,13 +149,12 @@ pub def test_a_compile_that_resolves_a_recorded_absence_retires_every_reader_of_
     every current reader of the absence leaves the output index, whatever its producer profile, so no later edit
     selects a caller whose recorded read no longer holds. A reader of an unchanged selector stays.
     """
-    digest = hexlify(sha256.digest(b"function signature"))
     origin = "rust-selected-app"
     present = rust_slot_key(origin, "example::call")
     resolved = rust_slot_key(origin, "example::later")
     before = read_rust_witnesses(
-        '{"path":"example::call","identity":"entry","kind":"function","item_digest":"' + digest
-        + '","definition_digest":"' + digest + '"}\n{"path":"example::later","item_digest":null}\n', origin,
+        witness("example::call", "entry")?
+        + encode_rust_lookup_witness(RustLookupWitness(path="example::later"))?, origin,
     )?
     graph = store_result(store_snapshot(memory_root()))?
     checker = ReadScope(snapshot="first-build", profile=CHECKER_PROFILE)
@@ -176,10 +180,7 @@ pub def test_a_compile_that_resolves_a_recorded_absence_retires_every_reader_of_
     )?
     committed = store_result(commit(first))?
 
-    after = read_rust_witnesses(
-        '{"path":"example::later","identity":"later","kind":"function","item_digest":"' + digest
-        + '","definition_digest":"' + digest + '"}\n', origin,
-    )?
+    after = read_rust_witnesses(witness("example::later", "later")?, origin)?
     mut source = PreparedBodyRecordSource.open(checker)
     source.bind_rust_witnesses(Some(committed), origin, no_replay, after)
     mut second = begin(committed)
@@ -485,4 +486,32 @@ pub def test_prepared_checked_rows_bind_the_current_extent() -> Result[None, str
         match source.receipt(scope, key, [short]):
             Ok(_) => return Err("receipt exceeded its explicit field extent")
             Err(_) => pass
+    return Ok(None)
+
+
+def witness(path: str, identity: str) -> Result[bytes, str]:
+    """One exact definition and its checked projection share the fixture's signature digest."""
+    digest = sha256.digest(b"function signature")
+    return encode_rust_lookup_witness(RustLookupWitness(
+        path=path, identity=Some(identity), kind=Some("function"),
+        item_digest=Some(digest), definition_digest=Some(digest),
+    ))
+
+
+def documentation_form_migration() -> Result[None, str]:
+    """An old module record is absent; one typed producer result then serves repeated current reads."""
+    graph = store_result(store_snapshot(memory_root()))?
+    origin = "documentation-form"
+    module = "src/main.incn"
+    old_key = f"incan.signature-documentation-readers/1\t{origin}\t{module}"
+    old = store_result(commit(put(begin(graph), old_key, b"[]")))?
+    selected = {module: "namespace"}
+    assert retained_documentation_page(old, origin, selected)? is None
+    encoded = encode_signature_documentation_page([(module, [("provider", "entry", "absent")])])?
+    new_key = f"{SIGNATURE_DOCUMENTATION_MODULE_PROFILE}\t{origin}\t{module}"
+    current = store_result(commit(put(begin(old), new_key, encoded)))?
+    assert retained_documentation_page(current, origin, selected)? == Some(encoded)
+    assert retained_documentation_page(current, origin, selected)? == Some(encoded)
+    damaged = store_result(commit(put(begin(current), new_key, encoded[:len(encoded) - 1])))?
+    assert retained_documentation_page(damaged, origin, selected).is_err()
     return Ok(None)

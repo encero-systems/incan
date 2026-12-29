@@ -10,6 +10,11 @@ use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::{hexlify, unhexlify};
 use crate::library_fact_archive::{SignatureDocumentation, SignatureDocumentationRead};
 
+/// Private current-pair member carrying the typed documentation roster.
+pub const SIGNATURE_DOCUMENTATION_FILE: &str = ".incan-signature-documentation.crumb";
+/// Stored module rosters selected only with current typed namespace companions.
+pub const SIGNATURE_DOCUMENTATION_MODULE_PROFILE: &str = "incan.signature-documentation-readers/2";
+
 const SELECTOR: &[u8] = b"sigdoc\0";
 const PROVIDERS: &[u8] = b"provdr";
 const REVISIONS: &[u8] = b"revson";
@@ -71,11 +76,8 @@ pub fn encode(reads: &SignatureDocumentation) -> Result<Vec<u8>, String> {
     )
 }
 
-/// Decode the Crumb roster or the exact earlier file format. Both use the same checked read semantics.
+/// Decode only the current typed roster after its owning publication selected this form.
 pub fn decode(bytes: &[u8]) -> Result<SignatureDocumentation, String> {
-    if !bytes.starts_with(b"CRMB") {
-        return serde_json::from_slice(bytes).map_err(|error| error.to_string());
-    }
     let fields = decode_graph_row(bytes, SELECTOR, &DESCRIPTION, 3)?
         .into_iter()
         .map(|field| field.value)
@@ -155,22 +157,18 @@ pub fn decode_signature_documentation_page(
     })
 }
 
-/// Decode one Bakery row, retaining compatibility with the predecessor's per-module JSON array.
+/// Decode one current Bakery row, requiring its exact single module address.
 pub fn decode_signature_documentation_module(
     module: String,
     bytes: Vec<u8>,
 ) -> Result<Vec<(String, String, String)>, String> {
-    let selected = if bytes.starts_with(b"CRMB") {
-        let mut records = decode(&bytes)?;
-        if records.len() != 1 {
-            return Err("signature documentation module record contains other modules".into());
-        }
-        records
-            .remove(&module)
-            .ok_or("signature documentation module address differs from its value")?
-    } else {
-        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?
-    };
+    let mut records = decode(&bytes)?;
+    if records.len() != 1 {
+        return Err("signature documentation module record contains other modules".into());
+    }
+    let selected = records
+        .remove(&module)
+        .ok_or("signature documentation module address differs from its value")?;
     Ok(selected
         .into_iter()
         .map(|read| (read.provider, read.anchor, read.revision))
@@ -279,29 +277,16 @@ mod tests {
             (module.clone(), [first.clone(), absent.clone()].into()),
             ("src/second.incn".into(), [first.clone()].into()),
         ]);
-        let prior = serde_json::to_vec(&reads).map_err(|error| error.to_string())?;
         let typed = encode(&reads)?;
-        assert_eq!(decode(&prior)?, reads);
         assert_eq!(decode(&typed)?, reads);
         assert!(decode(&typed[..typed.len() - 1]).is_err());
         let bakery = SignatureDocumentation::from([(module.clone(), [first, absent].into())]);
-        let old_bakery = serde_json::to_vec(&bakery[&module]).map_err(|error| error.to_string())?;
         let new_bakery = encode(&bakery)?;
         assert_eq!(
-            decode_signature_documentation_module(module.clone(), old_bakery.clone())?,
-            decode_signature_documentation_module(module, new_bakery.clone())?,
+            decode_signature_documentation_module(module, new_bakery.clone())?.len(),
+            2
         );
-        assert!(decode_signature_documentation_module("wrong".to_owned(), new_bakery.clone()).is_err());
-        println!(
-            "signature documentation exchange bytes {} -> {}",
-            prior.len(),
-            typed.len()
-        );
-        println!(
-            "signature documentation Bakery bytes {} -> {}",
-            old_bakery.len(),
-            new_bakery.len()
-        );
+        assert!(decode_signature_documentation_module("wrong".to_owned(), new_bakery).is_err());
         Ok(())
     }
 }

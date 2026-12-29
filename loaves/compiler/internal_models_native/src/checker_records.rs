@@ -380,13 +380,13 @@ fn graph_namespace_description(version: i64) -> Description {
             );
             return model_description(
                 ENTRY_GRAPH_NAMESPACE_SELECTOR,
-                "incan.checker-graph-namespace/9/entry-status",
+                "incan.checker-graph-namespace/10/entry-status",
                 &fields,
             );
         }
         return model_description(
             PATHS_GRAPH_NAMESPACE_SELECTOR,
-            "incan.checker-graph-namespace/9/package-paths",
+            "incan.checker-graph-namespace/10/package-paths",
             &fields,
         );
     }
@@ -418,13 +418,13 @@ fn graph_namespace_description(version: i64) -> Description {
             if version == 6 {
                 model_description(
                     STORED_GRAPH_NAMESPACE_SELECTOR,
-                    "incan.checker-graph-namespace/9/stored-callables",
+                    "incan.checker-graph-namespace/10/stored-callables",
                     &fields,
                 )
             } else {
                 model_description(
                     GRAPH_NAMESPACE_SELECTOR,
-                    "incan.checker-graph-namespace/9/warnings",
+                    "incan.checker-graph-namespace/10/warnings",
                     &fields,
                 )
             }

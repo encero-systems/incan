@@ -4,7 +4,6 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.hashes import description_hash
 from std.primitives.crumb.values import Value
 from std.primitives.hex import hexlify
-from std.encoding.hex import unhexlify
 from crumb_rows import ModelField, model_description, operation_budget, required_value, admit_rows_view
 from graph_crumb_fields import encode_graph_row
 from error_text import crumb_result
@@ -40,7 +39,7 @@ def optional_text(value: Option[str]) -> Value:
 
 
 pub def encode_rust_lookup(
-    path: str, item_digest: str, identity: Option[str], alias: Option[str], defining_library: Option[str],
+    path: str, item_digest: bytes, identity: Option[str], alias: Option[str], defining_library: Option[str],
 ) -> Result[bytes, str]:
     """
     Publish a lookup outcome under its declared fields.
@@ -49,8 +48,7 @@ pub def encode_rust_lookup(
     2. Write the typed row and its selected form identity.
     """
     # 1. A digest is authority bytes, never an encoded metadata tree.
-    digest = unhexlify(item_digest).map_err((error) => f"invalid native lookup digest: {error:?}")?
-    if len(digest) != 32:
+    if len(item_digest) != 32:
         return Err("native lookup digest must contain 32 bytes")
     # 2. Project each witnessed fact once.
     shape = description()
@@ -58,7 +56,7 @@ pub def encode_rust_lookup(
         required_value(b"alias_", optional_text(alias)),
         required_value(b"deflib", optional_text(defining_library)),
         required_value(b"ident_", optional_text(identity)),
-        required_value(b"item__", Value.Binary(digest)),
+        required_value(b"item__", Value.Binary(item_digest)),
         required_value(b"path__", Value.Text(path)),
     ])?
     return Ok(form(shape)? + row)

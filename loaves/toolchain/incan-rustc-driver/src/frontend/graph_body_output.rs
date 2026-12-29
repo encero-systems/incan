@@ -28,10 +28,12 @@ mod attach;
 mod generic_members;
 mod package_roots;
 mod publication;
+mod row_publication;
 mod source_capture;
+use row_publication::publish_rows;
 
 const PROJECT_SOURCE_MODULES_MARKER: &str = ".project-source-modules-v1";
-const PROJECT_SOURCE_MODULES_FILE: &str = "project-source-modules-v1.json";
+use internal_models::project_source_modules_filename;
 
 /// Whether Oven requested exact project-module addresses in the compiler's output.
 pub(super) fn requests_exact_project_modules(output: &Path) -> bool {
@@ -686,7 +688,7 @@ impl GraphBodyOutput {
                 super::signature_documentation::write(directory, signature_documentation)?;
                 if !self.rust_witnesses.is_empty() {
                     crate::rust_record_export::write_witnesses(
-                        &directory.join(crate::rust_record_export::RUST_READ_WITNESSES),
+                        &directory.join(crate::rust_record_export::rust_read_witnesses_filename()),
                         &self.rust_witnesses,
                         &[],
                     )
@@ -1090,51 +1092,6 @@ fn publish(path: &Path, frames: Vec<Vec<u8>>) -> Result<(), String> {
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
     crate::adapter::stable_link::whole_file::publish(path, frames)
-        .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
-}
-
-/// Write an independently bounded row per file and expose the directory only after every row succeeds.
-fn publish_rows(
-    path: &Path,
-    import_order: Option<Vec<u8>>,
-    methods: Option<Vec<u8>>,
-    scopes: BTreeMap<String, Arc<EncodedIdentityScope>>,
-    project_source_modules: Option<BTreeMap<String, String>>,
-    write_rows: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let parent = path.parent().ok_or("compiled graph output has no parent directory")?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("cannot create compiled graph output {}: {error}", parent.display()))?;
-    let staging = tempfile::Builder::new()
-        .prefix("compiled-output-")
-        .tempdir_in(parent)
-        .map_err(|error| format!("cannot create compiled graph output {}: {error}", path.display()))?;
-    let temporary = staging.path();
-    if let Some(modules) = project_source_modules {
-        let page = temporary.join(PROJECT_SOURCE_MODULES_FILE);
-        let encoded = serde_json::to_vec(&modules).map_err(|error| error.to_string())?;
-        std::fs::write(&page, encoded).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-    }
-    if let Some(bytes) = import_order {
-        let page = temporary.join("import-closures.crumb");
-        std::fs::write(&page, bytes)
-            .map_err(|error| format!("cannot write compiler import closure {}: {error}", page.display()))?;
-    }
-    if let Some(bytes) = methods {
-        let page = temporary.join("method-lookups.crumb");
-        std::fs::write(&page, bytes).map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-    }
-    if !scopes.is_empty() {
-        let directory = temporary.join("executable-scopes");
-        std::fs::create_dir(&directory).map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-        for (digest, value) in scopes {
-            let page = directory.join(format!("{digest}.crumb"));
-            std::fs::write(&page, value.as_slice())
-                .map_err(|error| format!("cannot write {}: {error}", page.display()))?;
-        }
-    }
-    write_rows(temporary)?;
-    crate::adapter::rename_staged(temporary, path)
         .map_err(|error| format!("cannot publish compiled graph output {}: {error}", path.display()))
 }
 

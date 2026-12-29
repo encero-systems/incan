@@ -8,6 +8,7 @@ from std.json import JsonValue
 from std.testing import fixture
 from compiler_rust_records import bind_request_rust_records, extractor_option_grant, own_rust_slot
 from compiler_rust_witnesses import rust_slot_key
+from pub::internal_models.compiler_lookup_records import RustLookupWitness
 from pub::incan_platform.store import begin, commit, get, stage_delete, stage_put
 from pub::incan_platform.error_text import store_result
 from pub::internal_models.records import encode_record_key
@@ -254,7 +255,7 @@ pub def test_only_the_winning_own_rust_definition_authorizes_facet_reuse() -> Re
     assert not own_rust_slot(alias, "provider_native")
     assert not own_rust_slot(indexed, "provider_native")
     assert not own_rust_slot(slot("provider_native", "provider_native::native_len"), "provider_native")
-    assert not own_rust_slot(parse_json('{"path":"provider_native::native_len"}')?, "provider_native")
+    assert not own_rust_slot(RustLookupWitness(path="provider_native::native_len"), "provider_native")
     return Ok(None)
 
 
@@ -328,12 +329,11 @@ def rust_provider_example(root: Path) -> Result[tuple[Path, Path], str]:
     return Ok((main, provider.joinpath("rust/src/lib.rs")))
 
 
-def slot(defining: str, alias: str) -> JsonValue:
+def slot(defining: str, alias: str) -> RustLookupWitness:
     """Keep the requested path and signature constant while choosing a different defining crate."""
-    return JsonValue.object(
-        {"path": JsonValue.string("provider_native::native_len"),
-         "identity": JsonValue.string(f"{defining}::native_len|fn(&str)"),
-         "defining_library": JsonValue.string(defining), "alias": JsonValue.string(alias)},
+    return RustLookupWitness(
+        path="provider_native::native_len", identity=Some(f"{defining}::native_len|fn(&str)"),
+        defining_library=Some(defining), alias=Some(alias), item_digest=Some(list.repeat(0u8, 32)),
     )
 
 

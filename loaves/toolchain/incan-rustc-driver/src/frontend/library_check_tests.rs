@@ -160,9 +160,14 @@ fn a_library_check_publishes_only_checking_pairs_per_module() -> Result<(), Fail
         published += 1;
     }
     assert_eq!(published, 3);
-    let sources: serde_json::Value = serde_json::from_slice(&fs::read(
-        library.output("first")?.join("project-source-modules-v1.json"),
-    )?)?;
+    let sources = internal_models::decode_project_source_modules(&fs::read(
+        library
+            .output("first")?
+            .join(internal_models::project_source_modules_filename()),
+    )?)?
+    .modules
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(sources["steady"], "steady.incn");
     assert_eq!(sources["edited"], "edited.incn");
     verify_clean_owner_reuse()?;

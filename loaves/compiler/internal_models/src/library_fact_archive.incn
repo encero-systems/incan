@@ -8,6 +8,7 @@ pub from rust::internal_models_native::library_fact_archive import (
     published_runtime_positions,
 )
 pub from rust::internal_models_native::signature_documentation_records import (
+    SIGNATURE_DOCUMENTATION_FILE, SIGNATURE_DOCUMENTATION_MODULE_PROFILE,
     decode_signature_documentation_module, decode_signature_documentation_page, encode_signature_documentation_page,
 )
 pub from rust::internal_models_native::signature_reflection_records import published_signature_reflection_read

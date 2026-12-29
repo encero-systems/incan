@@ -1,0 +1,324 @@
+"""Private source bindings, exact lookup requests and framed native selector witnesses."""
+
+from std.primitives.crumb import Budget
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.encoding_buffer import EncodingBuffer
+from std.primitives.crumb.encoding_cursor import EncodingCursor
+from std.primitives.crumb.values import Value
+from std.primitives.views import MappedFile
+from crumb_rows import ModelField, model_description, operation_budget, required_value
+from graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
+from error_text import crumb_result, binary_result
+
+pub const PROJECT_SOURCE_MODULES_FILE: str = "project-source-modules.crumb"
+pub const RUST_READ_WITNESSES: str = "rust-read-witnesses.crumb"
+pub const OWN_RUST_WITNESSES: str = "own-facet.crumb"
+pub const RUST_RECORDS_PROFILE: str = "incan.oven.selected-rust-records/6"
+const MAX_FRAME: int = 67108864
+const SOURCES: bytes = b"srcmap\x00"
+const DEMAND: bytes = b"rsdemd\x00"
+const REPLY: bytes = b"rsrepl\x00"
+const WITNESS: bytes = b"rswitn\x00"
+# Crumb orders fields by identity: aldgst precedes alias_, followed by the remaining seven identities.
+const ALIAS_DIGEST_FIELD: int = 0
+const ALIAS_FIELD: int = 1
+const DEFINITION_DIGEST_FIELD: int = 2
+const DEFINING_LIBRARY_FIELD: int = 3
+const FROZEN_FIELD: int = 4
+const IDENTITY_FIELD: int = 5
+const ITEM_DIGEST_FIELD: int = 6
+const KIND_FIELD: int = 7
+const PATH_FIELD: int = 8
+
+
+pub model ProjectSourceModules:
+    """Logical module names and their project-relative authored source paths."""
+
+    pub modules: list[tuple[str, str]]
+
+
+pub model RustLookupDemand:
+    """The exact selectors a resolver must acknowledge, including recorded absences."""
+
+    pub paths: list[str]
+
+
+pub model RustRecordDemandReply:
+    """None defers a source diagnostic; an empty present list is a successful demand."""
+
+    pub paths: Option[list[str]]
+
+
+pub model RustLookupWitness:
+    """One selector's frozen, absent or present outcome and its independent native authority.
+
+    A frozen selector has no lookup cells. A non-frozen selector with no item digest is absent. A present
+    selector carries its checked digest and optional declaration/alias bindings, exactly as the resolver observed.
+    """
+
+    pub path: str
+    pub frozen: bool = false
+    pub item_digest: Option[bytes] = None
+    pub kind: Option[str] = None
+    pub identity: Option[str] = None
+    pub alias: Option[str] = None
+    pub defining_library: Option[str] = None
+    pub definition_digest: Option[bytes] = None
+    pub alias_digest: Option[bytes] = None
+
+
+pub def project_source_modules_filename() -> str:
+    """The native boundary's source-map selector, shared with the Incan reader."""
+    return PROJECT_SOURCE_MODULES_FILE
+
+
+pub def rust_read_witnesses_filename() -> str:
+    """The native boundary's ordinary witness member, shared with the Incan reader."""
+    return RUST_READ_WITNESSES
+
+
+pub def own_rust_witnesses_filename() -> str:
+    """The extraction's independently selected own-facet witness member."""
+    return OWN_RUST_WITNESSES
+
+
+pub def encode_project_source_modules(value: ProjectSourceModules) -> Result[bytes, str]:
+    """Encode each logical binding once under the source-map declaration."""
+    return encode_graph_row(SOURCES, sources_description(), [required_value(b"paths_", Value.List([
+        Value.Tuple([Value.Text(module), Value.Text(source)]) for module, source in value.modules
+    ]))])
+
+
+pub def decode_project_source_modules(encoded: bytes) -> Result[ProjectSourceModules, str]:
+    """Admit one bounded current source map and refuse duplicate module names."""
+    fields = decode_graph_row(encoded, SOURCES, sources_description(), 1)?
+    mut modules: list[tuple[str, str]] = []
+    mut names: set[str] = set()
+    for value in items(fields[0].value)?:
+        pair = tuple_items(value, 2)?
+        module = text(pair[0])?
+        if module in names:
+            return Err("duplicate project source module")
+        names.add(module)
+        modules.append((module, text(pair[1])?))
+    return Ok(ProjectSourceModules(modules=modules))
+
+
+pub def encode_rust_lookup_demand(value: RustLookupDemand) -> Result[bytes, str]:
+    """Write exact replay or extraction demand without a textual intermediate."""
+    return encode_graph_row(DEMAND, demand_description(), [required_value(b"paths_", paths_value(value.paths))])
+
+
+pub def decode_rust_lookup_demand(encoded: bytes) -> Result[RustLookupDemand, str]:
+    """A different transient form is refused, never retried as another representation."""
+    fields = decode_graph_row(encoded, DEMAND, demand_description(), 1)?
+    return Ok(RustLookupDemand(paths=paths_text(fields[0].value)?))
+
+
+pub def encode_rust_record_demand_reply(value: RustRecordDemandReply) -> Result[bytes, str]:
+    """Keep unavailable source demand distinct from a successful empty selector list."""
+    selected = match value.paths:
+        None => Value.NoneValue
+        Some(paths) => Value.Some([paths_value(paths)])
+    return encode_graph_row(REPLY, reply_description(), [required_value(b"paths_", selected)])
+
+
+pub def decode_rust_record_demand_reply(encoded: bytes) -> Result[RustRecordDemandReply, str]:
+    """Decode the current pair's explicit demand result without inventing empty success."""
+    fields = decode_graph_row(encoded, REPLY, reply_description(), 1)?
+    match fields[0].value:
+        Value.NoneValue => return Ok(RustRecordDemandReply(paths=None))
+        Value.Some(values) =>
+            if len(values) == 1:
+                return Ok(RustRecordDemandReply(paths=Some(paths_text(values[0])?)))
+        _ => pass
+    return Err("invalid Rust record demand reply")
+
+
+pub def encode_rust_lookup_witness(value: RustLookupWitness) -> Result[bytes, str]:
+    """
+    Encode one independently bounded witness frame.
+
+    1. Validate the selector's outcome and authority fields.
+    2. Frame its typed row so ranked and fresh streams can be concatenated directly.
+    """
+    # 1. Frozen, absent and present outcomes remain disjoint.
+    validate_witness(value)?
+    row = encode_graph_row(WITNESS, witness_description(), [
+        required_value(b"alias_", optional_text(value.alias)),
+        required_value(b"aldgst", optional_bytes(value.alias_digest)),
+        required_value(b"defgst", optional_bytes(value.definition_digest)),
+        required_value(b"deflib", optional_text(value.defining_library)),
+        required_value(b"frozen", Value.Boolean(value.frozen)),
+        required_value(b"ident_", optional_text(value.identity)),
+        required_value(b"item__", optional_bytes(value.item_digest)),
+        required_value(b"kind__", optional_text(value.kind)),
+        required_value(b"path__", Value.Text(value.path)),
+    ])?
+    # 2. Use Crumb's shortest length framing and the same bounded byte budget.
+    if len(row) > MAX_FRAME:
+        return Err("Rust lookup witness frame exceeds its bound")
+    mut budget = operation_budget(0)?
+    mut framed = EncodingBuffer.create()
+    crumb_result(framed.frame(row, budget))?
+    return crumb_result(framed.finish(budget))
+
+
+pub class RustWitnessReader:
+    """One bounded page owner and cursor; each call releases the preceding row to its consumer."""
+
+    cursor: EncodingCursor
+    budget: Budget
+
+    @staticmethod
+    pub def open(encoded: bytes) -> Result[Self, str]:
+        """Pin one current stream and its shared framing budget; no frame is decoded during preparation."""
+        owner = MappedFile.owned(encoded)?
+        view = match owner.view(0, owner.len()):
+            Some(value) => value
+            None => return Err("Rust lookup witnesses have no complete view")
+        cursor = binary_result(EncodingCursor.create(view))?
+        return Ok(RustWitnessReader(cursor=cursor, budget=operation_budget(len(encoded))?))
+
+    pub def next(mut self) -> Result[Option[tuple[RustLookupWitness, bytes]], str]:
+        """Admit one bounded row and retain its exact bytes for consumers that need a content identity."""
+        if self.cursor.remaining() == 0:
+            return Ok(None)
+        size = binary_result(self.cursor.length(self.budget))?
+        if size <= 0 or size > MAX_FRAME:
+            return Err("invalid Rust lookup witness frame length")
+        frame = binary_result(self.cursor.take(size, self.budget))?
+        encoded = frame.to_bytes()
+        return Ok(Some((read_witness(encoded)?, encoded)))
+
+
+pub def decode_rust_lookup_witnesses(encoded: bytes) -> Result[list[RustLookupWitness], str]:
+    """Collect the current stream's typed rows, releasing each encoded frame immediately after admission."""
+    mut reader = RustWitnessReader.open(encoded)?
+    mut values: list[RustLookupWitness] = []
+    while let Some((value, _)) = reader.next()?:
+        values.append(value)
+    return Ok(values)
+
+
+def sources_description() -> Description:
+    """Each source binding has a logical name and a project-relative physical path."""
+    return model_description(SOURCES, "incan.compiler.project-source-modules/1", [
+        ModelField(identity=b"paths_", name="modules", storage="list<tuple<string,string>>"),
+    ])
+
+
+def demand_description() -> Description:
+    """Exact demand contains selectors only, without resolver results."""
+    return model_description(DEMAND, "incan.compiler.rust-lookup-demand/1", [
+        ModelField(identity=b"paths_", name="paths", storage="list<string>"),
+    ])
+
+
+def reply_description() -> Description:
+    """A source diagnostic deferral has no list; successful collection always has one."""
+    return model_description(REPLY, "incan.compiler.rust-record-demand-reply/1", [
+        ModelField(identity=b"paths_", name="paths", storage="option<list<string>>"),
+    ])
+
+
+def witness_description() -> Description:
+    """One field per resolver fact, with binary digests and explicit optional authority."""
+    return model_description(WITNESS, "incan.compiler.rust-lookup-witness/1", [
+        ModelField(identity=b"alias_", name="alias", storage="option<string>"),
+        ModelField(identity=b"aldgst", name="alias_digest", storage="option<binary>"),
+        ModelField(identity=b"defgst", name="definition_digest", storage="option<binary>"),
+        ModelField(identity=b"deflib", name="defining_library", storage="option<string>"),
+        ModelField(identity=b"frozen", name="frozen", storage="boolean"),
+        ModelField(identity=b"ident_", name="identity", storage="option<string>"),
+        ModelField(identity=b"item__", name="item_digest", storage="option<binary>"),
+        ModelField(identity=b"kind__", name="kind", storage="option<string>"),
+        ModelField(identity=b"path__", name="path", storage="string"),
+    ])
+
+
+def read_witness(encoded: bytes) -> Result[RustLookupWitness, str]:
+    """Restore the nine fields in Crumb's canonical field-identity order."""
+    fields = decode_graph_row(encoded, WITNESS, witness_description(), 9)?
+    frozen = match fields[FROZEN_FIELD].value:
+        Value.Boolean(flag) => flag
+        _ => return Err("invalid frozen Rust lookup outcome")
+    value = RustLookupWitness(
+        path=text(fields[PATH_FIELD].value)?, frozen=frozen,
+        alias=read_optional_text(fields[ALIAS_FIELD].value)?,
+        alias_digest=read_optional_bytes(fields[ALIAS_DIGEST_FIELD].value)?,
+        definition_digest=read_optional_bytes(fields[DEFINITION_DIGEST_FIELD].value)?,
+        defining_library=read_optional_text(fields[DEFINING_LIBRARY_FIELD].value)?,
+        identity=read_optional_text(fields[IDENTITY_FIELD].value)?,
+        item_digest=read_optional_bytes(fields[ITEM_DIGEST_FIELD].value)?,
+        kind=read_optional_text(fields[KIND_FIELD].value)?,
+    )
+    validate_witness(value)?
+    return Ok(value)
+
+
+def validate_witness(value: Borrowed[RustLookupWitness]) -> Result[None, str]:
+    """Require valid digests and prevent frozen or absent outcomes carrying a present declaration."""
+    if value.path == "":
+        return Err("Rust lookup witness has no selector")
+    for digest in [value.item_digest, value.definition_digest, value.alias_digest]:
+        if let Some(bytes) = digest:
+            if len(bytes) != 32:
+                return Err("Rust lookup witness digest must contain 32 bytes")
+    if value.frozen and value.item_digest is not None:
+        return Err("frozen Rust lookup carries an item digest")
+    if value.item_digest is None:
+        if (
+            value.identity is not None or value.alias is not None or value.kind is not None
+            or value.defining_library is not None or value.definition_digest is not None
+            or value.alias_digest is not None
+        ):
+            return Err("absent or frozen Rust lookup carries declaration authority")
+    return Ok(None)
+
+
+def paths_value(paths: list[str]) -> Value:
+    """Project a selector roster directly into the declared list field."""
+    return Value.List([Value.Text(path) for path in paths])
+
+
+def paths_text(value: Value) -> Result[list[str], str]:
+    """Restore only exact textual selectors after typed admission."""
+    return Ok([text(path)? for path in items(value)?])
+
+
+def optional_text(value: Option[str]) -> Value:
+    """Keep absent authority distinct from an explicitly empty spelling."""
+    match value:
+        None => return Value.NoneValue
+        Some(found) => return Value.Some([Value.Text(found)])
+
+
+def optional_bytes(value: Option[bytes]) -> Value:
+    """Digests remain bytes instead of a text encoding of a document."""
+    match value:
+        None => return Value.NoneValue
+        Some(found) => return Value.Some([Value.Binary(found)])
+
+
+def read_optional_text(value: Value) -> Result[Option[str], str]:
+    """Require exactly one text cell for present optional authority."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(values) =>
+            if len(values) == 1:
+                return Ok(Some(text(values[0])?))
+        _ => pass
+    return Err("invalid optional Rust lookup text")
+
+
+def read_optional_bytes(value: Value) -> Result[Option[bytes], str]:
+    """Require exactly one binary cell for a present digest."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(values) =>
+            if len(values) == 1:
+                if let Value.Binary(found) = values[0]:
+                    return Ok(Some(found))
+        _ => pass
+    return Err("invalid optional Rust lookup digest")

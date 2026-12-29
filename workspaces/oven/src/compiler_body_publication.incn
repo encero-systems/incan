@@ -216,7 +216,7 @@ pub model CompiledBodyInputs:
     pub report_roots: bool = false
     pub provider_shapes: ProviderCallShapeSelection = ProviderCallShapeSelection()
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
-    pub ranked_rust_witnesses: str = ""
+    pub ranked_rust_witnesses: bytes = b""
     pub documentation: SignatureDocSelection = SignatureDocSelection()
     # The completed compiler report's eligible owner census, when this is a native invocation.
     pub expected_owners: Option[int] = None

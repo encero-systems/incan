@@ -264,7 +264,7 @@ pub model Made:
     pub checked_output: Option[Path] = None
     # Fresh membership from owners evaluated by the ranked checker and restored by the native invocation.
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
-    pub ranked_rust_witnesses: str = ""
+    pub ranked_rust_witnesses: bytes = b""
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
@@ -674,7 +674,7 @@ def bake_executable(
     no_methods: Dict[str, list[MethodLookup]] = {}
     selected_pages, ranked_methods, ranked_rust_witnesses = match ranked:
         Some(inputs) => ranked_executable_pages(store, inputs, toolchain, unit, key, graph_body_records, plan_reads)?
-        None => (graph_body_records, no_methods, "")
+        None => (graph_body_records, no_methods, b"")
     estimate, reason = match prior_bake(store, unit_name(unit)):
         Ok(Some(size)) => (size, "inputs changed")
         _ => (0, "no stored build")
@@ -758,7 +758,7 @@ def bake_executable(
 def ranked_executable_pages(
     store: Path, inputs: RankedBuildInputs, toolchain: Toolchain, unit: UnitDescription, key: Key,
     graph_body_records: Option[list[SelectedBodyPage]], plan_reads: PlanReads,
-) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]], str], str]:
+) -> Result[tuple[Option[list[SelectedBodyPage]], Dict[str, list[MethodLookup]], bytes], str]:
     """Move the request's selected pages into the bake and append the products of its ranked checking."""
     empty_pages: list[SelectedBodyPage] = []
     mut pages = graph_body_records.unwrap_or(empty_pages)
