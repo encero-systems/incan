@@ -8,6 +8,8 @@ use incan_lang::interop::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod thread_captures;
+
 /// The exact native declaration of a generic callback, including Rust's anonymous `impl Trait` binder spelling.
 fn callback_metadata(bound: &str, anonymous: bool) -> RustItemMetadata {
     let binder = if anonymous {
@@ -250,7 +252,10 @@ fn rust_generic_callbacks_keep_every_checked_form() -> Result<(), Box<dyn std::e
                     let accepted = bound == "FnOnce" || !consuming && bound == "FnMut";
                     match (accepted, checked) {
                         (false, Err(error))
-                            if error.to_string().contains(bound) && error.to_string().contains("named function") => {}
+                            if error.to_string().contains("repeatable Callable")
+                                && error
+                                    .to_string()
+                                    .contains(if consuming { ".clone()" } else { "only reads" }) => {}
                         (false, _) => failures.push(format!("{label}: missing bound refusal and usable form")),
                         (true, Err(error)) => failures.push(format!("{label}: CHECK {error}")),
                         (true, Ok(module)) => {
@@ -263,6 +268,7 @@ fn rust_generic_callbacks_keep_every_checked_form() -> Result<(), Box<dyn std::e
             }
         }
     }
+    thread_captures::owned_thread_captures()?;
     consuming_callback_source_proofs()?;
     consuming_callback_transfers(&mut failures);
     if let Err(error) = consuming_capture_reinitialized_before_pass() {
