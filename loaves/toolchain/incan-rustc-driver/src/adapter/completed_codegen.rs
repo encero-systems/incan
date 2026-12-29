@@ -211,7 +211,9 @@ impl CodegenBackend for NativeCodegen {
             };
             let mut writer = BufWriter::new(pending.file);
             // The ordinary linker treats an incomplete optional handoff as an ordinary cache miss.
-            if serde_json::to_writer(&mut writer, &completed).is_ok() {
+            if let Ok(bytes) = completed.encode()
+                && writer.write_all(&bytes).is_ok()
+            {
                 let _ = writer.flush();
             }
         }

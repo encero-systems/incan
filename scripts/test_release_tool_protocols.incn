@@ -29,6 +29,10 @@ def test_protocol_names_are_the_quoted_versioned_identifiers() -> Result[None, s
     native = protocol_names(source)
     assert len(native) == 13
     assert len([name for name in native if name.startswith("incan.native-handoff/2/")]) == len(native)
+    link = protocol_names(read(root.joinpath("loaves/compiler/internal_models/src/native_link_records.incn"))?)
+    assert len(link) == 10
+    assert len([name for name in link if name.startswith("incan.native-link/1/")]) == len(link)
+    assert changed_protocols(native, native + link) == link
     return Ok(None)
 
 

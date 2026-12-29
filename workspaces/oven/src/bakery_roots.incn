@@ -345,7 +345,10 @@ def remove_expired_layouts(
 
 
 def earlier_layouts(store: Path) -> Result[list[str], str]:
-    """The layouts bound with a compiler receipt in its earlier form, told by that member's name alone."""
+    """
+    The layouts bound with a compiler receipt in its earlier form, told by that member's name alone. Only programs
+    carry native link members, so no library layout holds one.
+    """
     libraries = store.joinpath("libraries")
     mut found: list[str] = []
     if libraries.is_dir():

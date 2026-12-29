@@ -9,6 +9,7 @@ from rust::std::time import Duration
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
+from native_link_fixtures import loader_script
 from std.hash import sha256
 from std.fs.locking import FileLock
 from std.testing import feature, skipif
@@ -113,7 +114,7 @@ def counted_toolchain(scratch: Path) -> Result[Toolchain, str]:
     attempts = scratch.joinpath("attempts")
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n[ \"$1\" = --resident ] && exit 1\n"
     script += f"printf x >> '{attempts.0}'\nprintf 'compiled program' > \"$4\"\n"
-    script += "printf '%s' '{\"schema\":\"incan.native-shared/1\",\"libraries\":[]}' > \"$4.native-shared.json\"\nexit 0\n"
+    script += loader_script(scratch, [])? + "exit 0\n"
     write(driver, script)?
     mut chmod = Command.new("/bin/chmod")
     assert chmod.arg("+x").arg(driver.0).status().map_err((error) => str(error))?.success()

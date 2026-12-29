@@ -1,18 +1,19 @@
 """Move only the previous executable's selected link objects across the native worker boundary."""
 
 from std.fs import Path
-from std.json import JsonValue
 from std.tempfile import NamedTemporaryFile
 from compiler_plan_frames import canonical_digest
-from files import json_text, make_directory, read_json
-from json_fields import required_int, required_items, required_text
+from files import make_directory, read_bytes
 from observation import file_digest, observed_metadata, trace
 from pub::incan_platform.error_text import io_result
-from publication import place, publish
+from publication import place, publish_binary
 from retained_readings import installed_digest, retain_placed_digest
 from pub::incan_platform.mirror_path import mirror_relative
+from pub::internal_models.native_link_records import (
+    LINK_PREDECESSOR as PREDECESSOR, NativeObjectProduct, NativeObjectWitness,
+    decode_link_predecessor, decode_native_object_witness,
+)
 
-const PREDECESSOR: str = "native-link-predecessor.json"
 const CONTENT: str = "link-inputs/sha256"
 
 
@@ -26,9 +27,9 @@ pub def stage_link_objects(records: Path, store: Path, cache: Path) -> Result[in
     selected = selected_predecessor(records.joinpath(PREDECESSOR), store)?
     # 2. Stage only distinct digests. The same worker keeps an unchanged selected object in place.
     mut kept: set[str] = set()
-    mut products: list[JsonValue] = []
+    mut products: list[NativeObjectProduct] = []
     for product in selected:
-        digest = required_text(product, "sha256")?
+        digest = product.sha256
         if not canonical_digest(digest):
             return Err("invalid selected native link object digest")
         source = object_path(store, digest)
@@ -40,52 +41,25 @@ pub def stage_link_objects(records: Path, store: Path, cache: Path) -> Result[in
         products.append(product)
     # 3. The next turn sees only the current predecessor's objects and receipt.
     prune_link_objects(cache.joinpath(CONTENT), kept)?
-    witness = JsonValue.object({"format": JsonValue.int(2), "products": JsonValue.array(products)})
-    publish(cache.joinpath(PREDECESSOR), json_text(witness)?)?
+    witness = NativeObjectWitness(products=products)
+    publish_binary(cache.joinpath(PREDECESSOR), witness.encode()?)?
     return Ok(len(kept))
 
 
-def selected_predecessor(locator: Path, store: Path) -> Result[list[JsonValue], str]:
+def selected_predecessor(locator: Path, store: Path) -> Result[list[NativeObjectProduct], str]:
     """Accept the exact witness selected through the Bakery payload lease."""
     if not locator.is_file():
         return Ok([])
-    selection = read_json(locator)?
-    digest = required_text(selection, "sha256")?
+    selection = decode_link_predecessor(read_bytes(locator)?)?
+    digest = selection.sha256
     if not canonical_digest(digest):
         return Err("invalid selected native link witness digest")
     source = store.parent().joinpath("payloads").joinpath(digest[:2]).joinpath(digest)
-    if required_text(selection, "path")? != source.0:
+    if selection.path != source.0:
         return Err("native link witness is outside its selected Bakery payload")
     if installed_digest(source)? != digest:
         return Err(f"selected native link witness differs from its content digest: {source.0}")
-    return witness_products(read_json(source)?, store)
-
-
-pub def witness_products(witness: JsonValue, store: Path) -> Result[list[JsonValue], str]:
-    """The objects a native link witness keeps for its executable's next link, each named by its content digest."""
-    format = required_int(witness, "format")?
-    if format == 2:
-        return required_items(witness, "products")
-    if format == 1:
-        return legacy_objects(witness, store)
-    return Err("unknown selected native link witness format")
-
-
-def legacy_objects(witness: JsonValue, store: Path) -> Result[list[JsonValue], str]:
-    """Normalize an earlier ordinary link's content names without importing its private session paths."""
-    mut products: list[JsonValue] = []
-    for record in required_items(witness, "products")?:
-        product = record.get("product").unwrap_or(JsonValue.null())
-        path = Path(required_text(product, "selected")?)
-        digest = path.stem()
-        if not canonical_digest(digest) or object_path(store, digest).0 != path.0:
-            return Err(f"invalid legacy native link object: {path.0}")
-        products.append(JsonValue.object({
-            "group": JsonValue.string(required_text(record, "group")?),
-            "saved_name": JsonValue.string(required_text(product, "saved_name")?),
-            "sha256": JsonValue.string(digest),
-        }))
-    return Ok(products)
+    return Ok(decode_native_object_witness(read_bytes(source)?)?.products)
 
 
 pub def link_object_mirror(outputs: Path, store: Path) -> Result[Path, str]:

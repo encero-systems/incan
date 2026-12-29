@@ -194,7 +194,12 @@ impl CompletedLink {
     /// Read the objects an accepted note names; contents that do not describe this link give none.
     fn read(note: &Path, directory: &Path, mut receipt: File, status: &FileStatus) -> Option<Self> {
         let received_identity = file_identity(status);
-        let completed: CompletedObjects = serde_json::from_reader((&mut receipt).take(COMPLETED_LIMIT)).ok()?;
+        let mut bytes = Vec::new();
+        (&mut receipt).take(COMPLETED_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        if u64::try_from(bytes.len()).ok()? > COMPLETED_LIMIT {
+            return None;
+        }
+        let completed = CompletedObjects::decode(bytes).ok()?;
         if file_identity(&FileStatus::of_file(&receipt).ok()?) != received_identity {
             return None;
         }
@@ -280,7 +285,7 @@ impl CompletedLink {
                 finalized: self.finalized,
                 entries: self.linked,
             };
-            serde_json::to_writer(&mut writer, &linked)?;
+            writer.write_all(&linked.encode()?)?;
             writer.flush()
         })();
         let _ = written;

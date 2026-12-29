@@ -4,16 +4,16 @@ from std.fs import Path
 from bakery_records import Fact
 from bakery_registration import canonical_digest
 from darwin_debug_positions import debug_map_link_inputs
-from files import read_json
-from json_fields import required_text
-from native_link_admission import witness_products
+from files import read_bytes
+from pub::internal_models.native_link_records import (
+    OBJECT_WITNESS_SUFFIX, earlier_link_member, decode_native_object_witness,
+)
 from pub::incan_platform.error_text import io_result
 from store_path_conversion import payload_path
 from target_selection import targets_apple
 
 const SHARED: str = "native-shared"
 const CONTENT: str = "link-inputs/sha256"
-const NATIVE_OBJECTS: str = ".native-objects.json"
 
 
 pub model LinkInputs:
@@ -51,20 +51,28 @@ pub def collect_link_inputs(
         if identity in expired:
             continue
         for fact in facts[identity]:
-            if let Err(reason) = name_inputs(store, shared, fact, apple and debug_profile(fact.name), named):
+            if let Err(reason) = name_inputs(store, fact, apple and debug_profile(fact.name), named):
                 return Ok(LinkInputs(deferred=reason))
     # 3. Leave every file that is not a content-named input as it is.
     return remove_unnamed(directory, named)
 
 
 def name_inputs(
-    store: Path, shared: Path, fact: Borrowed[Fact], debug_map: bool, mut named: set[str],
+    store: Path, fact: Borrowed[Fact], debug_map: bool, mut named: set[str],
 ) -> Result[None, str]:
-    """Add the link inputs one retained unit reads: its native object list, and its debug map if it has one."""
+    """
+    Add the link inputs one retained unit reads: its native object list, and its debug map if it has one. A native link
+    member in its earlier form is absent to every reader, so it names nothing and the unit's other files still count.
+    """
     for file in fact.files:
-        if file.path.endswith(NATIVE_OBJECTS):
-            for product in witness_products(read_json(payload_path(store, file.digest))?, shared)?:
-                named.add(required_text(product, "sha256")? + ".o")
+        if earlier_link_member(file.path):
+            continue
+        if file.path.endswith(OBJECT_WITNESS_SUFFIX):
+            witness = decode_native_object_witness(read_bytes(payload_path(store, file.digest))?)?
+            for product in witness.products:
+                if not canonical_digest(product.sha256):
+                    return Err("invalid retained native link object digest")
+                named.add(product.sha256 + ".o")
         elif file.program and debug_map:
             for name in debug_map_link_inputs(payload_path(store, file.digest))?:
                 named.add(name)

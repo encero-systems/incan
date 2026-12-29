@@ -6,10 +6,12 @@ from rust::std::mem import drop
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.fs import Path
-from std.json import JsonValue
-from bakery import claim, find, seal, staging
+from pub::internal_models.native_link_records import NativeObjectProduct, NativeObjectWitness
+from bakery import claim, find, find_earlier_executable_payload, seal, staging, verify_all
+from std.encoding.hex import hexlify
+from std.hash import sha256
 from bakery_records import claim_file, staging_root
-from bakery_roots import collect, project_roots, register_root
+from bakery_roots import collect, project_roots, register_root, unit_facts
 from bakery_registration import Registration, unit_uses
 from pub::incan_platform.store.files import observe_work
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -19,7 +21,8 @@ from engine_program_records import NativeUnit, STANDALONE_CACHE_LIMIT, STANDALON
 from engine_programs import index_program
 from pub::incan_platform.store import begin, commit, delete, get, put
 from store_path_conversion import snapshot
-from files import json_text, make_directory, write as write_file
+from files import make_directory, write as write_file
+from publication import publish_binary
 from darwin_debug_positions import mapped_link_input
 from scratch import scratch_directory
 from unit_freshness import fingerprint
@@ -63,26 +66,50 @@ pub def test_collection_compacts_only_files_with_worthwhile_dead_bytes() -> Resu
 
 pub def test_collection_keeps_only_the_link_inputs_retained_units_read() -> Result[None, str]:
     """
-    A retained executable's native object list names the regular objects its next link reuses. Every other
-    content-named object or archive leaves, unless a producer is still publishing a unit whose link may use it.
+    An earlier-form object or loader witness is absent: its retained unit neither defers collection nor names an input,
+    so every unnamed input leaves. Rebuilding writes one current record; its object list keeps only the inputs the next
+    link reuses. A producer still publishing keeps every input.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
-    reused = link_input(store, digest_of("d1"), "o")?
-    loose_object = link_input(store, digest_of("d2"), "o")?
-    loose_archive = link_input(store, digest_of("d3"), "a")?
-    product = JsonValue.object({
-        "group": JsonValue.string("app"), "saved_name": JsonValue.string("app.o"),
-        "sha256": JsonValue.string(digest_of("d1")),
-    })
-    witness = json_text(JsonValue.object({"format": JsonValue.int(2), "products": JsonValue.array([product])}))?
+    witness = NativeObjectWitness(products=[NativeObjectProduct(
+        group="app", saved_name="app.o", sha256=digest_of("d1"),
+    )]).encode()?
     program = digest_of("d4")
     # A debug executable that is not a Mach-O image has no debug map to read.
-    files = [("app", "not an executable image", true), ("app.native-objects.json", witness, false)]
-    assert bake_files(store, program, files, "app\t0.1.0\tprogram\tdebug\t")?
+    files = [("app", b"not an executable image", true), ("app.native-objects.crumb", witness, false)]
+    # The earlier object list names the first input, but it is absent without being decoded, so that input leaves too.
+    old = (
+        b'{"format":2,"products":[{"group":"app","saved_name":"app.o","sha256":"'
+        + digest_of("d1").encode("utf-8") + b'"}]}'
+    )
     project = scratch.path().joinpath("project")
     make_directory(project)?
-    register_root(store, project.0, "unit-v2\tprogram\tapp\tvariant", [program])?
+    for relative, old_bytes in [
+        ("app.native-shared.json", b'{"schema":"incan.native-shared/1","libraries":[]}'),
+        ("app.native-shared.json", b'{"schema":"incan.native-shared/2","libraries":[]}'),
+        ("app.native-objects.json", b'{"format":1,"finalized":"/old/session","products":[]}'),
+        ("app.native-objects.json", old),
+    ]:
+        earlier = [("app", b"not an executable image", true), (relative, old_bytes, false)]
+        assert bake_files(store, program, earlier, "app\t0.1.0\tprogram\tdebug\t")?
+        register_root(store, project.0, "unit-v2\tprogram\tapp\tvariant", [program])?
+        assert find(store, program)? is None and len(verify_all(store)?) == 0
+        image = hexlify(sha256.digest(b"not an executable image"))
+        assert find_earlier_executable_payload(store, program, "app", image)? is None
+        unnamed = link_inputs(store)?
+        before = collect(store, 0)?.link_inputs
+        assert before.deferred == "", f"{relative} deferred collection: {before.deferred}"
+        assert before.kept == 0 and before.removed == 3, f"kept {before.kept}, removed {before.removed}"
+        assert len([input for input in unnamed if input.exists()]) == 0, f"{relative} kept an input"
+        assert program in unit_facts(store)?, "collection expired the registered earlier unit"
+    written = link_inputs(store)?
+    reused = written[0]
+    loose_object = written[1]
+    loose_archive = written[2]
+    # The next ordinary publication replaces the absent earlier variant exactly once.
+    assert bake_files(store, program, files, "app\t0.1.0\tprogram\tdebug\t")?
+    assert find(store, program)? is not None and len(verify_all(store)?) == 0
     # 1. A producer leasing a unit that is not yet a record keeps every input.
     publishing = Registration.start(store, project.0, "unit-v2\tprogram\tapp\tvariant", [digest_of("d5")])?
     held = collect(store, 0)?
@@ -259,6 +286,14 @@ def selector_row(identity: str) -> Result[bytes, str]:
     return unit.encoded(STANDALONE_PROGRAM_PREFIX + identity)
 
 
+def link_inputs(store: Path) -> Result[list[Path], str]:
+    """Write the object a current witness names, then an object and an archive that no unit names."""
+    return Ok([
+        link_input(store, digest_of("d1"), "o")?, link_input(store, digest_of("d2"), "o")?,
+        link_input(store, digest_of("d3"), "a")?,
+    ])
+
+
 def link_input(store: Path, digest: str, suffix: str) -> Result[Path, str]:
     """Write one content-named link input where the driver puts it."""
     path = store.joinpath("native-shared/link-inputs/sha256").joinpath(digest[:2]).joinpath(f"{digest}.{suffix}")
@@ -266,13 +301,13 @@ def link_input(store: Path, digest: str, suffix: str) -> Result[Path, str]:
     return Ok(path)
 
 
-def bake_files(store: Path, identity: str, files: list[tuple[str, str, bool]], name: str) -> Result[bool, str]:
+def bake_files(store: Path, identity: str, files: list[tuple[str, bytes, bool]], name: str) -> Result[bool, str]:
     """Bake one program unit from named files, the programs among them executable."""
     held = claim(store, identity)?
     staged = staging(store, identity)?
     for relative, content, program in files:
         path = staged.joinpath(relative)
-        write(path, content)?
+        publish_binary(path, content)?
         if program:
             set_file_mode(RustPath.new(path.0), 493).map_err((error) => str(error))?
     return Ok(seal(store, identity, staged, "program", name, [], "test")?.identity == identity)

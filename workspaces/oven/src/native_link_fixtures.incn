@@ -1,0 +1,89 @@
+"""Current native link fixtures are encoded by the production model, never shell-generated JSON."""
+
+from std.fs import Path
+from publication import publish_binary
+from files import make_directory, read_bytes
+from native_link_admission import stage_link_objects
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from pub::internal_models.native_link_records import (
+    LINK_PREDECESSOR, NativeLoaderLibrary, NativeLoaderWitness,
+    LinkPredecessor, NativeObjectProduct, NativeObjectWitness, decode_link_predecessor,
+    decode_native_object_witness, decode_native_loader_witness,
+)
+
+
+pub def loader_script(scratch: Path, libraries: list[NativeLoaderLibrary]) -> Result[str, str]:
+    """Prepare both current witnesses before the fake compiler runs; preserve exact binary bytes with cp."""
+    make_directory(scratch)?
+    current = scratch.joinpath("loader-witness.crumb")
+    different = scratch.joinpath("different-loader-witness.crumb")
+    publish_binary(current, NativeLoaderWitness(libraries=libraries).encode()?)?
+    changed = [
+        NativeLoaderLibrary(name=item.name + "-changed", path=item.path, sha256=item.sha256) for item in libraries
+    ]
+    publish_binary(different, NativeLoaderWitness(libraries=changed).encode()?)?
+    return Ok(
+        f"if [ -f '{scratch.joinpath("different-witness").0}' ]; then\n"
+        + f"  cp '{different.0}' \"$4.native-shared.crumb\" || exit 1\n"
+        + f"else\n  cp '{current.0}' \"$4.native-shared.crumb\" || exit 1\nfi\n",
+    )
+
+
+pub def verify_link_record_codecs() -> Result[None, str]:
+    """Current models round trip; malformed current content is refused."""
+    digest = "".join(list.repeat("ab", 32))
+    witness = NativeObjectWitness(products=[NativeObjectProduct(group="app", saved_name="app.o", sha256=digest)])
+    encoded = witness.encode()?
+    decoded = decode_native_object_witness(encoded)?
+    assert len(decoded.products) == 1 and decoded.products[0].sha256 == digest
+    locator = LinkPredecessor(path="/bakery/payloads/ab/" + digest, sha256=digest)
+    assert decode_link_predecessor(locator.encode()?)?.path == locator.path
+    loader = NativeLoaderWitness(libraries=[NativeLoaderLibrary(name="libapp", path="/carrier/app", sha256=digest)])
+    assert decode_native_loader_witness(loader.encode()?)?.libraries[0].path == "/carrier/app"
+    assert decode_native_object_witness(encoded[:len(encoded) - 1]).is_err()
+    assert decode_native_loader_witness(b"CRMB").is_err()
+    return Ok(None)
+
+
+pub def verify_link_admission(root: Path) -> Result[None, str]:
+    """An earlier locator is absent; the complete current selection is staged once, and malformed content is refused."""
+    records = root.joinpath("selection")
+    store = root.joinpath("link-bakery/native-shared")
+    cache = root.joinpath("admitted")
+    make_directory(records)?
+    make_directory(cache)?
+    # The earlier locator's member name supplies no authority and is never decoded.
+    old = b'{"path":"/old/payload","sha256":"' + ("".join(list.repeat("ab", 32))).encode("utf-8") + b'"}'
+    publish_binary(records.joinpath("native-link-predecessor.json"), old)?
+    assert stage_link_objects(records, store, cache)? == 0
+    assert len(decode_native_object_witness(read_bytes(cache.joinpath(LINK_PREDECESSOR))?)?.products) == 0
+    # Stage the exact object named by the authenticated, leased current witness.
+    object = b"native object"
+    digest = hexlify(sha256.digest(object))
+    object_name = f"link-inputs/sha256/{digest[:2]}/{digest}.o"
+    make_directory(store.joinpath(object_name).parent())?
+    publish_binary(store.joinpath(object_name), object)?
+    witness = NativeObjectWitness(products=[NativeObjectProduct(group="app", saved_name="app.o", sha256=digest)])
+    encoded = witness.encode()?
+    payload = selected_payload(root, encoded)?
+    locator = LinkPredecessor(path=payload.0, sha256=payload.name())
+    publish_binary(records.joinpath(LINK_PREDECESSOR), locator.encode()?)?
+    assert stage_link_objects(records, store, cache)? == 1
+    assert read_bytes(cache.joinpath(object_name))? == object
+    assert stage_link_objects(records, store, cache)? == 1
+    # Give malformed current bytes their own valid content name: authenticity does not replace schema validation.
+    malformed = selected_payload(root, encoded[:len(encoded) - 1])?
+    malformed_locator = LinkPredecessor(path=malformed.0, sha256=malformed.name())
+    publish_binary(records.joinpath(LINK_PREDECESSOR), malformed_locator.encode()?)?
+    assert stage_link_objects(records, store, cache).is_err()
+    return Ok(None)
+
+
+def selected_payload(root: Path, encoded: bytes) -> Result[Path, str]:
+    """Publish fixture bytes under exactly the content path the production locator reader authenticates."""
+    digest = hexlify(sha256.digest(encoded))
+    payload = root.joinpath("link-bakery/payloads").joinpath(digest[:2]).joinpath(digest)
+    make_directory(payload.parent())?
+    publish_binary(payload, encoded)?
+    return Ok(payload)

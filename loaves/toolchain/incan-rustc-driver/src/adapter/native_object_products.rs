@@ -8,8 +8,8 @@ use super::stable_link::{
 };
 use crate::byte_lengths::recorded_length;
 use incan_platform_clock::create_private;
+use internal_models::{NativeObjectProduct as StoredProduct, NativeObjectWitness as StoredLink};
 use internal_models_bindings::FileStatus;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -21,10 +21,8 @@ mod saved_link_slots;
 
 use saved_link_slots::SavedSlots;
 
-pub(crate) const PREDECESSOR_LOCATOR: &str = "native-link-predecessor.json";
+pub(crate) const PREDECESSOR_LOCATOR: &str = "native-link-predecessor.crumb";
 const PRODUCT_LIMIT: u64 = 4 * 1024 * 1024;
-const LEGACY_FORMAT: u32 = 1;
-const FORMAT: u32 = 2;
 
 /// Private handoff owned by the compiler until the ordinary link and output publish return.
 pub(super) struct LinkCapture<'a> {
@@ -54,7 +52,7 @@ impl<'a> LinkCapture<'a> {
             receipt.path().display(),
         ));
         let selected = match admitted {
-            Some(root) => read_admitted(root).map(SelectedLink::Canonical),
+            Some(root) => read_admitted(root),
             None => locator.and_then(|path| {
                 read_previous(path, native_store).unwrap_or_else(|reason| {
                     eprintln!("warning: this link does not reuse the previous link's objects: {reason}");
@@ -95,86 +93,17 @@ fn issue_note(folder: &Path) -> io::Result<tempfile::NamedTempFile> {
     })
 }
 
-#[derive(Deserialize)]
-struct SelectedReceipt {
-    path: PathBuf,
-    sha256: String,
-}
-
-#[derive(Deserialize)]
-struct LegacyProduct {
-    group: String,
-    product: PreviousObject,
-    saved_identity: String,
-}
-
-#[derive(Deserialize)]
-struct LegacyLink {
-    format: u32,
-    finalized: PathBuf,
-    products: Vec<LegacyProduct>,
-}
-
-/// The content record of the link. Session placement and cache transfers are local observations.
-#[derive(Deserialize, Serialize)]
-struct StoredProduct {
-    group: String,
-    saved_name: String,
-    sha256: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct StoredLink {
-    format: u32,
-    products: Vec<StoredProduct>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SelectedLink {
-    Canonical(StoredLink),
-    Legacy(LegacyLink),
-}
-
-/// Read only the earlier product independently admitted by Oven, while the current native holder owns the session.
+/// Read only the current typed product independently admitted by Oven under the native holder.
 fn previous(
-    selected: Option<SelectedLink>,
+    selected: Option<StoredLink>,
     native_store: &Path,
     incremental: &Path,
     admitted: Option<&Path>,
 ) -> BTreeMap<String, PreviousObject> {
     match selected {
-        Some(SelectedLink::Canonical(link)) if link.format == FORMAT => {
-            canonical_products(link, admitted.unwrap_or(native_store), incremental, native_store)
-        }
-        Some(SelectedLink::Legacy(link)) if link.format == LEGACY_FORMAT => {
-            legacy_products(link, native_store, incremental)
-        }
-        _ => BTreeMap::new(),
+        Some(link) => canonical_products(link, admitted.unwrap_or(native_store), incremental, native_store),
+        None => BTreeMap::new(),
     }
-}
-
-/// Admit the same saved slot and observation used by the earlier format, while an old Bakery is still readable.
-fn legacy_products(selected: LegacyLink, native_store: &Path, incremental: &Path) -> BTreeMap<String, PreviousObject> {
-    let mut prior = BTreeMap::new();
-    if !finalized_in(&selected.finalized, incremental) {
-        return prior;
-    }
-    for record in selected.products {
-        let product = record.product;
-        if !regular_name(&product.saved_name) || content_object_digest(native_store, &product.selected).is_none() {
-            continue;
-        }
-        if !FileStatus::of_path(&selected.finalized.join(&product.saved_name), false).is_ok_and(|status| {
-            status.regular && product.names(&status) && file_identity(&status) == record.saved_identity
-        }) {
-            continue;
-        }
-        if prior.insert(record.group, product).is_some() {
-            return BTreeMap::new();
-        }
-    }
-    prior
 }
 
 /// Keep work counts with the collection so a trace distinguishes direct probes from predecessor recovery.
@@ -411,13 +340,13 @@ fn finalized_sessions(incremental: &Path) -> Vec<PathBuf> {
 
 /// Open the exact selected slots Oven staged inside this worker's read-only exchange.
 fn read_admitted(root: &Path) -> Option<StoredLink> {
-    serde_json::from_slice(&read_regular(&root.join(PREDECESSOR_LOCATOR), PRODUCT_LIMIT)?).ok()
+    internal_models::decode_native_object_witness(&read_regular(&root.join(PREDECESSOR_LOCATOR), PRODUCT_LIMIT)?).ok()
 }
 
 /// Resolve only the named CAS member, and admit it by the independent selected publication's digest. A record that
 /// another user could have read or replaced is refused with the reason; one that is absent or names nothing usable
 /// gives nothing, whoever can reach its folder: a first link has no record and is no cause for a warning.
-fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedLink>, String> {
+fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<StoredLink>, String> {
     let Some((request, products)) = request_folders(locator) else {
         return Ok(None);
     };
@@ -434,7 +363,7 @@ fn read_previous(locator: &Path, native_store: &Path) -> Result<Option<SelectedL
     let Some(record) = open_record(locator)? else {
         return Ok(None);
     };
-    Ok(read_open(record, locator, 16 * 1024).and_then(|record| selected_link(&record, native_store)))
+    Ok(read_open(record, locator, 16 * 1024).and_then(|record| selected_link(record, native_store)))
 }
 
 /// The request folder and its products folder, by the names Oven gives them.
@@ -461,8 +390,8 @@ fn open_record(locator: &Path) -> Result<Option<File>, String> {
 }
 
 /// Read the link that a record selects, from the store member that carries exactly its digest.
-fn selected_link(record: &[u8], native_store: &Path) -> Option<SelectedLink> {
-    let selected: SelectedReceipt = serde_json::from_slice(record).ok()?;
+fn selected_link(record: Vec<u8>, native_store: &Path) -> Option<StoredLink> {
+    let selected = internal_models::decode_link_predecessor(&record).ok()?;
     let digest = selected.sha256.as_str();
     if digest.len() != 64
         || !digest
@@ -472,14 +401,14 @@ fn selected_link(record: &[u8], native_store: &Path) -> Option<SelectedLink> {
         return None;
     }
     let expected = native_store.parent()?.join("payloads").join(&digest[..2]).join(digest);
-    if selected.path != expected {
+    if Path::new(&selected.path) != expected {
         return None;
     }
-    let bytes = read_regular(&selected.path, PRODUCT_LIMIT)?;
+    let bytes = read_regular(Path::new(&selected.path), PRODUCT_LIMIT)?;
     if hex::encode(Sha256::digest(&bytes)) != digest {
         return None;
     }
-    serde_json::from_slice(&bytes).ok()
+    internal_models::decode_native_object_witness(&bytes).ok()
 }
 
 /// Whether only one user reaches the request folder and that user owns the products folder inside it too.
@@ -511,16 +440,6 @@ fn one_private_owner(request: &Path, _: &fs::Metadata, products: &Path, _: &fs::
                     .zip(path_owner(products).ok())
                     .is_some_and(|(request, products)| request == products)
         })
-}
-
-/// Rustc uses a crate-specific child of the driver-owned incremental root.
-fn finalized_in(finalized: &Path, incremental: &Path) -> bool {
-    let Ok(root) = fs::canonicalize(incremental) else {
-        return false;
-    };
-    finalized.parent().and_then(Path::parent) == Some(root.as_path())
-        && fs::symlink_metadata(finalized).is_ok_and(|metadata| metadata.is_dir())
-        && finalized_name(finalized)
 }
 
 /// Accept rustc's finalized session names, leaving working directories outside the reuse evidence.
@@ -571,12 +490,15 @@ fn store_result(receipt: &File, output: &Path, native_store: &Path, incremental:
         return;
     };
     let mut writer = BufWriter::new(file.as_file_mut());
-    if serde_json::to_writer(&mut writer, &stored).is_err() || writer.flush().is_err() {
+    let Ok(bytes) = internal_models::encode_native_object_witness(&stored) else {
+        return;
+    };
+    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
         return;
     }
     drop(writer);
     let mut member = name.to_owned();
-    member.push(".native-objects.json");
+    member.push(".native-objects.crumb");
     if super::publish_staged(file, &parent.join(member)).is_ok() {
         let _ = slots.publish(incremental);
     }
@@ -589,7 +511,9 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
     if file.metadata().ok()?.len() > PRODUCT_LIMIT {
         return None;
     }
-    let linked: LinkedObjects = serde_json::from_reader(file.take(PRODUCT_LIMIT)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(PRODUCT_LIMIT).read_to_end(&mut bytes).ok()?;
+    let linked = LinkedObjects::decode(bytes).ok()?;
     let root = fs::canonicalize(incremental).ok();
     let relative = root
         .as_deref()
@@ -621,13 +545,7 @@ fn linked_products(receipt: &File, native_store: &Path, incremental: &Path) -> O
         return None;
     }
     products.sort_by(|left, right| left.group.cmp(&right.group));
-    Some((
-        StoredLink {
-            format: FORMAT,
-            products,
-        },
-        slots,
-    ))
+    Some((StoredLink { products }, slots))
 }
 
 #[cfg(test)]
@@ -635,7 +553,7 @@ mod tests {
     #[cfg(windows)]
     use super::PREDECESSOR_LOCATOR;
     use super::{
-        FORMAT, FileStatus, LinkCapture, PrivateOutput, StoredLink, canonical_products, collect_canonical_products,
+        FileStatus, LinkCapture, PrivateOutput, StoredLink, canonical_products, collect_canonical_products,
         content_object_path, fs, issue_note, linked_products, read_previous, saved_link_slots::LOCATOR,
     };
     use crate::adapter::stable_link::tests::take_link_work;
@@ -659,11 +577,10 @@ mod tests {
         let first = completed_witness(&scratch.path().join("first"), "s-first-finalized", false)?;
         let second = completed_witness(&scratch.path().join("second"), "s-second-finalized", true)?;
         assert_eq!(first, second);
-        let witness: serde_json::Value = serde_json::from_slice(&first)?;
-        assert_eq!(witness["format"], FORMAT);
-        assert_eq!(witness["products"][0]["saved_name"], "regular.o");
-        assert_eq!(witness["products"][0]["sha256"], hex::encode(Sha256::digest(OBJECT)));
-        assert_eq!(witness["products"][0].as_object().map(|member| member.len()), Some(3));
+        let witness = internal_models::decode_native_object_witness(&first)?;
+        assert_eq!(witness.products.len(), 1);
+        assert_eq!(witness.products[0].saved_name, "regular.o");
+        assert_eq!(witness.products[0].sha256, hex::encode(Sha256::digest(OBJECT)));
         Ok(())
     }
 
@@ -710,9 +627,9 @@ mod tests {
         let store = scratch.path().join("native-shared");
         for (index, mode) in [0o750, 0o730, 0o710, 0o705, 0o703, 0o701].into_iter().enumerate() {
             let request = scratch.path().join(format!("plan-admission-{index}"));
-            let locator = request.join("products/native-link-predecessor.json");
+            let locator = request.join("products/native-link-predecessor.crumb");
             fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
-            fs::write(&locator, b"{}")?;
+            fs::write(&locator, b"unread while the request is shared")?;
             fs::set_permissions(&request, fs::Permissions::from_mode(mode))?;
             let reason = read_previous(&locator, &store)
                 .err()
@@ -728,23 +645,23 @@ mod tests {
     fn a_previous_link_that_others_can_reach_is_refused() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = tempfile::tempdir()?;
         let store = scratch.path().join("native-shared");
-        let payload = serde_json::to_vec(&StoredLink {
-            format: FORMAT,
-            products: Vec::new(),
-        })?;
+        let payload = internal_models::encode_native_object_witness(&StoredLink { products: Vec::new() })?;
         let digest = hex::encode(Sha256::digest(&payload));
         let stored = scratch.path().join("payloads").join(&digest[..2]).join(&digest);
         fs::create_dir_all(stored.parent().ok_or("no parent")?)?;
         fs::write(&stored, payload)?;
 
         let request = scratch.path().join("plan-admission-1");
-        let locator = request.join("products/native-link-predecessor.json");
+        let locator = request.join("products/native-link-predecessor.crumb");
         fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
         restrict_to_owner(request.to_str().ok_or("not Unicode")?)?;
         assert!(matches!(read_previous(&locator, &store), Ok(None)));
         fs::write(
             &locator,
-            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+            internal_models::encode_link_predecessor(&internal_models::LinkPredecessor {
+                path: stored.to_str().ok_or("not Unicode")?.into(),
+                sha256: digest.clone(),
+            })?,
         )?;
         assert!(matches!(read_previous(&locator, &store), Ok(Some(_))));
 
@@ -759,13 +676,16 @@ mod tests {
             fs::remove_file(&locator)?;
         }
         let open_request = scratch.path().join("plan-admission-2");
-        let locator = open_request.join("products/native-link-predecessor.json");
+        let locator = open_request.join("products/native-link-predecessor.crumb");
         fs::create_dir_all(locator.parent().ok_or("no parent")?)?;
         // A first link has no record: nothing is used and nothing is reported, also in an open folder.
         assert!(matches!(read_previous(&locator, &store), Ok(None)));
         fs::write(
             &locator,
-            serde_json::to_vec(&serde_json::json!({ "path": stored, "sha256": digest }))?,
+            internal_models::encode_link_predecessor(&internal_models::LinkPredecessor {
+                path: stored.to_str().ok_or("not Unicode")?.into(),
+                sha256: digest.clone(),
+            })?,
         )?;
         let reason = read_previous(&locator, &store).err().ok_or("an open folder was used")?;
         assert!(reason.starts_with("another user can reach "), "{reason}");
@@ -785,7 +705,7 @@ mod tests {
         settle_test_inputs(&[&unrecorded])?;
         let _ = take_link_work();
         let (direct, direct_work) = collect_canonical_products(
-            serde_json::from_slice(&witness)?,
+            internal_models::decode_native_object_witness(&witness)?,
             &fixture.store,
             &fixture.incremental,
             &fixture.store,
@@ -795,7 +715,7 @@ mod tests {
         assert_eq!(take_link_work().hashed(), 0);
 
         fs::remove_file(fixture.incremental.join(LOCATOR))?;
-        let mut previous: StoredLink = serde_json::from_slice(&witness)?;
+        let mut previous: StoredLink = internal_models::decode_native_object_witness(&witness)?;
         for index in 0..24 {
             previous.products.push(super::StoredProduct {
                 group: format!("missing-{index}"),
@@ -811,7 +731,7 @@ mod tests {
         assert_eq!(take_link_work().hashed(), 0);
 
         let (restored, restored_work) = collect_canonical_products(
-            serde_json::from_slice(&witness)?,
+            internal_models::decode_native_object_witness(&witness)?,
             &fixture.store,
             &fixture.incremental,
             &fixture.store,
@@ -895,7 +815,7 @@ mod tests {
             }],
             previous,
         };
-        serde_json::to_writer(&note, &completed)?;
+        std::io::Write::write_all(&mut &note, &completed.encode()?)?;
 
         let system = std::env::var_os("SystemRoot").ok_or("Windows has no SystemRoot")?;
         let shell = Path::new(&system).join(r"System32\cmd.exe");
@@ -953,8 +873,8 @@ mod tests {
             "the first link has no earlier objects"
         );
 
-        let result = fs::read(scratch.path().join("one").join("program.exe.native-objects.json"))?;
-        let stored: StoredLink = serde_json::from_slice(&result)?;
+        let result = fs::read(scratch.path().join("one").join("program.exe.native-objects.crumb"))?;
+        let stored: StoredLink = internal_models::decode_native_object_witness(&result)?;
         let digest = hex::encode(Sha256::digest(OBJECT));
         assert_eq!(stored.products.len(), 1);
         assert_eq!(
@@ -1011,7 +931,7 @@ mod tests {
         restrict_to_owner(request.to_str().ok_or("not Unicode")?)?;
         let records = scratch.path().join("records");
         fs::create_dir(&records)?;
-        fs::write(records.join(PREDECESSOR_LOCATOR), b"{}")?;
+        fs::write(records.join(PREDECESSOR_LOCATOR), b"CRMB")?;
         make_junction(&request.join("products"), &records)?;
         let locator = request.join("products").join(PREDECESSOR_LOCATOR);
         assert!(locator.is_file());
@@ -1071,7 +991,7 @@ mod tests {
                 }],
             };
             let receipt = tempfile::NamedTempFile::new_in(root)?;
-            serde_json::to_writer(receipt.as_file(), &handoff)?;
+            std::io::Write::write_all(&mut receipt.as_file(), &handoff.encode()?)?;
             Ok(Self {
                 incremental,
                 source,
@@ -1086,7 +1006,7 @@ mod tests {
             let (witness, slots) =
                 linked_products(self.receipt.as_file(), &self.store, &self.incremental).ok_or("missing witness")?;
             slots.publish(&self.incremental)?;
-            Ok(serde_json::to_vec(&witness)?)
+            Ok(internal_models::encode_native_object_witness(&witness)?)
         }
 
         /// Read an identity memo directly so admission cannot hide when it was written.
@@ -1097,7 +1017,7 @@ mod tests {
 
         /// Admit the same published witness from a new lookup and check any selected content path.
         fn reusable(&self, witness: &[u8]) -> Result<usize, Box<dyn std::error::Error>> {
-            let stored: StoredLink = serde_json::from_slice(witness)?;
+            let stored: StoredLink = internal_models::decode_native_object_witness(&witness.to_vec())?;
             let prior = canonical_products(stored, &self.store, &self.incremental, &self.store);
             if let Some(saved) = prior.get("regular") {
                 assert_eq!(
