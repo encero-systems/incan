@@ -68,6 +68,8 @@ struct ScopeReader {
 /// What the compiler's only snapshot-owning thread opens for one demand of a module: a scope, items, or both,
 /// answered together, with the reply channel of its reader.
 struct ScopeRequest {
+    /// Keep the asking consumer's diagnostic parent across the snapshot thread boundary.
+    parent: tracing::Span,
     module: String,
     scope: Option<(String, Option<RetainedScope>)>,
     resolver: Option<Arc<PackagePathResolver>>,
@@ -95,6 +97,7 @@ impl ScopeReader {
                 // and a frame is authenticated once.
                 internal_models::hold_executable_reads();
                 for ScopeRequest {
+                    parent,
                     module,
                     scope,
                     resolver,
@@ -102,10 +105,12 @@ impl ScopeReader {
                     reply,
                 } in queries
                 {
-                    let opened = snapshot
-                        .as_ref()
-                        .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))
-                        .and_then(|selected| Self::open(selected, module, scope, resolver.as_ref(), &items));
+                    let opened = parent.in_scope(|| {
+                        snapshot
+                            .as_ref()
+                            .map_err(|detail| NamespacePlanningError::Admission(detail.clone()))
+                            .and_then(|selected| Self::open(selected, module, scope, resolver.as_ref(), &items))
+                    });
                     let _ = reply.send(opened);
                 }
                 internal_models::release_executable_reads();
@@ -143,6 +148,11 @@ impl ScopeReader {
         module: &String,
         digest: &String,
     ) -> Result<ItemBytes, NamespacePlanningError> {
+        let _open = tracing::trace_span!(
+            target: "incan::invocation", "incan_rustc_driver::open_executable_item",
+            module = module.as_str(), digest = digest.as_str(),
+        )
+        .entered();
         let selected =
             internal_models::select_executable_item(snapshot, module, digest).map_err(NamespacePlanningError::from)?;
         let view = selected
@@ -154,6 +164,7 @@ impl ScopeReader {
                 "checked executable item disagrees with its selected digest".into(),
             ));
         }
+        tracing::trace!(target: "incan::invocation", bytes = view.0.len(), "executable item opened");
         Ok(internal_models_native::executable_item_bytes(view).into())
     }
 
@@ -223,6 +234,7 @@ impl ScopeReader {
             .as_ref()
             .ok_or_else(|| NamespacePlanningError::Admission("the executable scope reader is closed".into()))?
             .send(ScopeRequest {
+                parent: tracing::Span::current(),
                 module: module.to_owned(),
                 scope,
                 resolver,
@@ -607,6 +619,27 @@ mod tests {
             addresses.len(),
             "a held item or scope was asked for again"
         );
+        // A second module owns its own selection even when two consumers ask for identical item bytes together.
+        let demand = ExecutableItemDemand {
+            items: vec![&addresses[0], &addresses[0]],
+            scope: Some(&scope),
+        };
+        let supplied = state
+            .supply("src/second.incn", demand, |_, scope, items| {
+                assert_eq!(items.len(), 1, "one demand opened a duplicated item twice");
+                assert!(scope.is_some(), "another module reused the first module's scope");
+                Ok(Opened {
+                    scope: scope.map(|_| ScopeValue {
+                        revision: Vec::new(),
+                        bindings: SharedIdentities::default(),
+                        tables: None,
+                    }),
+                    items: items.iter().map(|digest| ItemBytes::from(digest.as_bytes())).collect(),
+                })
+            })
+            .map_err(String::from)?;
+        assert_eq!(supplied.items.len(), 2);
+        assert!(Arc::ptr_eq(&supplied.items[0], &supplied.items[1]));
         Ok(())
     }
 }

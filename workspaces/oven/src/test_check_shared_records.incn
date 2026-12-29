@@ -8,6 +8,7 @@ from std.testing import fixture as test_fixture
 from compiler_graph_records import reusable_family_records
 from files import make_directory, parse_json, read, write
 from lowering_record_fixtures import proof_count, stop_example_engine
+from json_fields import required_text
 from pub::incan_platform.error_text import io_result, store_result
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
@@ -209,26 +210,35 @@ def fail_in_lowering(binary: str, project: Path, bakery: Path, failure: Path) ->
 pub def test_a_build_after_a_check_and_an_edit_compiles() -> Result[None, str]:
     """
     A check publishes owner pairs. A build after a body edit restores unaffected pairs, rechecks the edited owner,
-    prepares executable bodies and compiles.
+    prepares executable bodies and compiles. After another body edit, planning reads no roster or item twice and
+    opens no untouched module's executable body, including in the three-module shared-library project.
     """
     for shared in [false, true]:
         scratch = scratch_directory()?
         project, bakery = shared_project(scratch.path(), shared)?
         binary = engine_binary()
-        outcome = build_after_check_and_edit(binary, project, bakery)
+        outcome = build_after_check_and_edit(binary, project, bakery, scratch.path().joinpath("planning-trace"))
         if bakery.joinpath("CURRENT").is_file():
             stop_example_engine(binary, bakery)?
         outcome?
     return Ok(None)
 
 
-def build_after_check_and_edit(binary: str, project: Path, bakery: Path) -> Result[None, str]:
-    """Check, edit one body of the library, then build."""
+def build_after_check_and_edit(binary: str, project: Path, bakery: Path, trace: Path) -> Result[None, str]:
+    """Check and build an edit, then prove a further build's planning reads follow its single edited body."""
     _ = counted(binary, project, bakery, "check")?
     write(project.joinpath("src/helper.incn"), HELPER.replace("value * 3", "value + value + value"))?
     built = counted(binary, project, bakery, "build")?
     # Only the edited owner is checked again; header analysis does not repeat body checking.
     assert built.checked == 1 and built.lowered > 0, f"a build after a check and an edit: {built.shown()}"
+    # A complete edited build includes checking's receiver reads and native planning in the same trace.
+    helper_edit = HELPER.replace("value * 3", "value + value + value").replace("value * 2", "value + value")
+    write(project.joinpath("src/helper.incn"), helper_edit)?
+    stop_example_engine(binary, bakery)?
+    make_directory(trace)?
+    edited = counted(binary, project, bakery, "build", trace=Some(trace))?
+    assert edited.checked == 1 and edited.lowered == 1, f"a single body edit's build: {edited.shown()}"
+    verify_planning_reads(trace)?
     # A check did not settle call reads. A later build observes changed defaults and partial presets itself.
     helper = project.joinpath("src/helper.incn")
     write(
@@ -250,6 +260,44 @@ def build_after_check_and_edit(binary: str, project: Path, bakery: Path) -> Resu
     assert ran.status.success(), from_utf8(ran.stderr).map_err((error) => str(error))?
     actual = from_utf8(ran.stdout).map_err((error) => str(error))?
     assert actual.strip() == "18", actual
+    return Ok(None)
+
+
+def verify_planning_reads(trace: Path) -> Result[None, str]:
+    """Require observed roster and item reads to be unique, with no whole roster or untouched executable body read."""
+    mut rosters: set[tuple[str, str]] = set()
+    mut items: set[tuple[str, str]] = set()
+    watched = [
+        "incan_rustc_driver::open_namespace_planning",
+        "incan_rustc_driver::open_executable_item",
+        "incan_rustc_driver::decode_namespace_body_row",
+    ] + restored_body_decodes()
+    for path in io_result(trace.iterdir())?:
+        for line in read(path)?.split("\n"):
+            if '"kind":"begin"' not in line:
+                continue
+            event = parse_json(line)?
+            function = required_text(event, "function")?
+            if function == "incan_rustc_driver::decode_namespace_plan_roster":
+                return Err(f"an edited build decoded a whole planning roster: {line}")
+            if function not in watched:
+                continue
+            fields = match event.get("fields"):
+                Some(value) => value
+                None => return Err(f"a compiler invocation omitted its fields: {line}")
+            module = required_text(fields, "module")?
+            if function == "incan_rustc_driver::open_namespace_planning":
+                key = (module, required_text(fields, "revision")?)
+                assert key not in rosters, f"planning roster opened twice in one build: {line}"
+                rosters.add(key)
+            elif function == "incan_rustc_driver::open_executable_item":
+                key = (module, required_text(fields, "digest")?)
+                assert key not in items, f"executable item opened twice in one build: {line}"
+                items.add(key)
+            elif module in ["src/main.incn", "src/second.incn"]:
+                return Err(f"an edited build opened an untouched module's executable body: {line}")
+    assert len(rosters) > 0, "the edited build did not trace any planning roster reads"
+    assert len(items) > 0, "the edited build did not trace any executable item reads"
     return Ok(None)
 
 

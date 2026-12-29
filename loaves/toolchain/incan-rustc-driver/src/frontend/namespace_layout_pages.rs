@@ -195,6 +195,7 @@ impl SelectedPlanning {
         let _span = tracing::trace_span!(
             target: "incan::invocation", "incan_rustc_driver::open_namespace_planning",
             module = self.reference.key.identity.as_str(), bytes = self.reference.length,
+            revision = self.reference.value_digest.as_str(),
         )
         .entered();
         let view = self
