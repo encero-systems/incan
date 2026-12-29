@@ -904,6 +904,20 @@ impl TypeChecker {
                 is_used: false,
             }),
             ManifestExportRef::Alias(export) => {
+                if canonical.is_some_and(|identity| identity.kind == SemanticSourceTargetKind::TypeAlias)
+                    && let Some(projected) = &export.projected_type
+                {
+                    let mut target = resolved_type_from_manifest_type_ref(projected);
+                    Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);
+                    return Some((
+                        SymbolKind::Type(TypeInfo::TypeAlias),
+                        Some(crate::typechecker::TypeAliasTarget {
+                            type_params: Vec::new(),
+                            target,
+                            nominal_identities: Default::default(),
+                        }),
+                    ));
+                }
                 if let Some(projected) = export.projected_type.as_ref().filter(|ty| ty.has_native_union()) {
                     let mut target = resolved_type_from_manifest_type_ref(projected);
                     Self::remap_resolved_type_with_import_aliases(&mut target, imported_type_aliases);

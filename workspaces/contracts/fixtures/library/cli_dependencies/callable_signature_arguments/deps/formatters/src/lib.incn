@@ -45,3 +45,39 @@ pub def count_through[F with Callable[(*values: int, **options: str) -> int]](mu
 
 
 pub short = alias slice_published
+
+
+pub model IntColumn:
+    """The library's precise result for an integer selector."""
+
+    pub value: int
+
+
+pub model FloatColumn:
+    """The library's precise result for a float selector."""
+
+    pub value: float
+
+
+pub def column[T with Int]() -> IntColumn:
+    """Select the integer result through a checked type-parameter bound."""
+    return IntColumn(value=7)
+
+
+pub def column[T with Float]() -> FloatColumn:
+    """Select the float result through a checked type-parameter bound."""
+    return FloatColumn(value=2.5)
+
+
+pub def token_column(target: Type[Width]) -> IntColumn:
+    """Select the same integer result through a transparent-alias token."""
+    return IntColumn(value=7)
+
+
+pub def token_column(target: Type[float]) -> FloatColumn:
+    """Select the same float result through a value-position type token."""
+    return FloatColumn(value=2.5)
+
+
+pub mapped_column = alias column
+pub selected_column = alias token_column

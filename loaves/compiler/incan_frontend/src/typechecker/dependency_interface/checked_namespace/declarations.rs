@@ -121,6 +121,12 @@ pub(super) fn namespace_declaration_symbol(
     identity: &CanonicalSymbolId,
 ) -> Option<SymbolKind> {
     if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
+        && identity.kind == SemanticSourceTargetKind::TypeAlias
+        && alias.projected_type.is_some()
+    {
+        return Some(SymbolKind::Type(crate::symbols::TypeInfo::TypeAlias));
+    }
+    if let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration
         && identity.kind == SemanticSourceTargetKind::Function
         && alias
             .target_path

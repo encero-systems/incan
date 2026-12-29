@@ -380,15 +380,27 @@ impl TypeChecker {
             .unwrap_or_else(|| (source_module_path.to_vec(), member.to_string()))
     }
 
-    /// Read a public alias's type parameters and target through the retained declaration. Native union projections
-    /// already carry their closed target and need no second declaration lookup.
+    /// Read a public alias's type parameters and target through the retained declaration. Checked concrete alias
+    /// projections and native unions already carry their target and need no second declaration lookup.
     pub(super) fn public_member_type_alias(
         manifest: &LibraryManifest,
         source_module_path: &[String],
         declaration: &ApiDeclaration,
     ) -> Option<(Vec<TypeParamExport>, ResolvedType)> {
         if let ApiDeclaration::Alias(alias) = declaration
-            && let Some(target) = alias.projected_type.as_ref().filter(|ty| ty.has_native_union())
+            && let Some(target) = alias.projected_type.as_ref().filter(|ty| {
+                ty.has_native_union() || {
+                    let path = std::iter::once(manifest.name.clone())
+                        .chain(source_module_path.iter().cloned())
+                        .chain(std::iter::once(alias.name.clone()))
+                        .collect::<Vec<_>>();
+                    manifest
+                        .contract_metadata
+                        .identity_graph
+                        .canonical_for_public_path(&path)
+                        .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::TypeAlias)
+                }
+            })
         {
             return Some((Vec::new(), resolved_type_from_manifest_type_ref(target)));
         }

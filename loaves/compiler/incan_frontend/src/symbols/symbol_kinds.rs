@@ -6,6 +6,7 @@ use super::{
     VariantInfo,
 };
 use crate::ownership_metadata::StoredBorrows;
+use std::borrow::Cow;
 
 /// Kind of scope
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +189,8 @@ impl PartialEq for CallableParam {
 
 impl Eq for CallableParam {}
 
-/// Render checked parameter labels and their caller-facing list, including separator tokens between labels.
+/// Render checked parameter labels and separators, retaining authored alias spelling for display only. Semantic types
+/// still govern compatibility and overload selection; alias-free slots use the caller's normal type renderer.
 pub(crate) fn render_callable_parameters(
     parameters: &[CallableParam],
     mut display_type: impl FnMut(&ResolvedType) -> String,
@@ -199,7 +201,10 @@ pub(crate) fn render_callable_parameters(
             let prefix = parameter.kind.rest_prefix();
             let mutable = if parameter.is_mut { "mut " } else { "" };
             let name = parameter.name().map_or_else(String::new, |name| format!("{name}: "));
-            let ty = display_type(&parameter.ty);
+            let ty = parameter
+                .surface_type_name
+                .as_deref()
+                .map_or_else(|| Cow::Owned(display_type(&parameter.ty)), Cow::Borrowed);
             let default = if parameter.has_default { " = ..." } else { "" };
             format!("{mutable}{prefix}{name}{ty}{default}")
         })

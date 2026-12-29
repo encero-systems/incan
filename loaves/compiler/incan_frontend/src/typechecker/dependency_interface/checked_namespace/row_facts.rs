@@ -103,30 +103,42 @@ impl CheckedNamespaceInterface {
         }
     }
 
-    /// The target of each public type alias, rewritten as the namespace's declarations are. Like a Loaf's alias, it
-    /// names its nominal leaves by their checked spellings, so it keeps no lexical identities of its own.
+    /// Restore each public transparent alias from its producer-owned target, including an alias imported from a
+    /// compiled Loaf. The canonical declaration kind distinguishes an alias from a generic nominal re-export.
     pub(super) fn restore_type_aliases(&self, foreign: &HashMap<String, String>) -> HashMap<String, TypeAliasTarget> {
         self.api
             .declarations
             .iter()
-            .filter_map(|declaration| match declaration {
-                ApiDeclaration::TypeAlias(item) => Some(item),
-                _ => None,
-            })
-            .map(|item| {
-                let mut target = resolved_type_from_manifest_type_ref(&item.type_alias.target);
-                TypeChecker::remap_checked_namespace_type(&mut target, &self.nominal_scope, foreign);
-                let alias = TypeAliasTarget {
-                    type_params: item
-                        .type_alias
-                        .type_params
-                        .iter()
-                        .map(|param| param.name.clone())
-                        .collect(),
-                    target,
-                    nominal_identities: Default::default(),
+            .filter_map(|declaration| {
+                let (name, parameters, target) = match declaration {
+                    ApiDeclaration::TypeAlias(item) => (
+                        &item.name,
+                        item.type_alias
+                            .type_params
+                            .iter()
+                            .map(|param| param.name.clone())
+                            .collect(),
+                        &item.type_alias.target,
+                    ),
+                    ApiDeclaration::Alias(item)
+                        if self.identities.get(&item.name).is_some_and(|identity| {
+                            identity.kind == incan_semantics_core::SemanticSourceTargetKind::TypeAlias
+                        }) =>
+                    {
+                        (&item.name, Vec::new(), item.projected_type.as_ref()?)
+                    }
+                    _ => return None,
                 };
-                (item.name.clone(), alias)
+                let mut target = resolved_type_from_manifest_type_ref(target);
+                TypeChecker::remap_checked_namespace_type(&mut target, &self.nominal_scope, foreign);
+                Some((
+                    name.clone(),
+                    TypeAliasTarget {
+                        type_params: parameters,
+                        target,
+                        nominal_identities: Default::default(),
+                    },
+                ))
             })
             .collect()
     }

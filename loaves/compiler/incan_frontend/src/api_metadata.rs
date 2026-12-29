@@ -493,7 +493,7 @@ pub struct ApiAlias {
     pub is_public: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_function: Option<ApiProjectedFunction>,
-    /// Checked nominal target retained by a public type re-export.
+    /// Checked nominal target or normalized concrete transparent-alias target retained by a public type re-export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projected_type: Option<TypeRef>,
 }
