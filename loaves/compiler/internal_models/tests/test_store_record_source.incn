@@ -17,6 +17,8 @@ from records import (
     encode_record_key,
 )
 from pub::incan_platform.error_text import store_result
+from namespace_references import namespace_key
+from checker_records import GraphNamespaceValue, encode_graph_namespace_value, decode_graph_namespace_value
 
 
 pub def test_store_record_source_returns_each_authenticated_binding_kind() -> Result[None, str]:
@@ -78,6 +80,7 @@ pub def test_store_record_source_returns_each_authenticated_binding_kind() -> Re
             assert found.continuation == "end"
         _ =>
             assert false, "member selection did not retain bounded membership evidence"
+    namespace_form_migration()?
     return Ok(None)
 
 
@@ -96,3 +99,34 @@ def key(identity: str) -> RecordKey:
 def field(selected: RecordKey) -> RecordRequest:
     """Select the stored record value while naming the semantic field observed by the caller."""
     return RecordRequest(key=selected, selection=RecordSelection.Field("value"))
+
+
+def namespace_form_migration() -> Result[None, str]:
+    """The predecessor's namespace key misses before decoding; one producer supplies the current typed record."""
+    current_key = namespace_key("app", "src/main.incn")
+    previous_key = RecordKey(
+        family=current_key.family, identity_profile="incan.editable-namespace-crumb/11", origin=current_key.origin,
+        identity=current_key.identity, facet=current_key.facet, context=current_key.context,
+    )
+    empty = store_result(store_snapshot(memory_root()))?
+    old = store_result(commit(put(begin(empty), encode_record_key(previous_key)?, b"old namespace with JSON leaves")))?
+    scope = ReadScope(snapshot="namespace-migration", profile="namespace-migration")
+    prior = StoreRecordSource.open(old, scope, ["namespace"])
+    match prior.read(scope, field(current_key)):
+        RecordRead.Absent(_) => pass
+        _ => return Err("a previous namespace form reached current leaf admission")
+    record = encode_graph_namespace_value(GraphNamespaceValue(
+        module="src/main.incn", interface=b"checked declarations", body_ir=b"lowered body", lowering_inputs=[],
+        identity_proof=b"proof", call_reads_known=true, entry_exit_status_known=true,
+    )).map_err((error) => f"cannot encode current namespace: {error:?}")?
+    assert decode_graph_namespace_value(record[:len(record) - 1]).is_err()
+    selected = store_result(commit(put(begin(old), encode_record_key(current_key)?, record)))?
+    source = StoreRecordSource.open(selected, scope, ["namespace"])
+    for _ in range(2):
+        match source.read(scope, field(current_key)):
+            RecordRead.Found(found) =>
+                assert found.value == record
+                decoded = decode_graph_namespace_value(found.value).map_err((error) => f"namespace: {error:?}")?
+                assert decoded.module == "src/main.incn"
+            _ => return Err("the current namespace producer did not supply reusable typed evidence")
+    return Ok(None)

@@ -37,6 +37,7 @@ from pub::internal_models import (
     ProducerStage,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE
+from pub::internal_models.namespace_references import NAMESPACE_IDENTITY_PROFILE, NAMESPACE_INTERFACE_FAMILY
 from compiler_graph_records import (
     OutputSlots,
     evaluation_record_key,
@@ -46,6 +47,7 @@ from compiler_graph_records import (
     publish_evaluation,
     readers_of,
     retire_compiler_versions,
+    retire_executable_predecessors,
     retire_output,
     reusable_evaluation,
     supersede_outputs,
@@ -201,7 +203,7 @@ pub def test_checked_declaration_slots_separate_actual_receivers_and_signature_r
 
 
 pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_source() -> Result[None, str]:
-    """Old compiler indexes leave the current view while another program and prior snapshot keep their values."""
+    """Retire earlier compiler and namespace profiles, preserving the current form, other programs and prior views."""
     empty = store_result(store_snapshot(memory_root()))?
     projection = project_source("app", "main.incn", "def pick() -> int:\n    return 1\n")?
     mut graph = publish_source_projection(empty, projection)?.snapshot
@@ -246,7 +248,7 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     kept: set[str] = set()
     observed = settle_on_moved_view(current, moved, earlier, [], kept)?
     assert observed.profile_moved and len(observed.stale) == 1, "a displaced compiler profile could publish again"
-    return Ok(None)
+    return verify_namespace_predecessors()
 
 
 pub def test_a_reevaluated_slot_keeps_exactly_its_current_reverse_edges() -> Result[None, str]:
@@ -588,3 +590,39 @@ def reverse_index(selected: Snapshot) -> Result[list[str], str]:
 def staged_values(transaction: Borrowed[Transaction]) -> list[str]:
     """The keys of the values a transaction publishes, in order."""
     return [write.as_ref().key for write in transaction.writes if write.as_ref().kind == KIND_VALUE]
+
+
+def verify_namespace_predecessors() -> Result[None, str]:
+    """Every earlier namespace identity retires through its bounded index; current and other-origin slots survive."""
+    namespace = NAMESPACE_IDENTITY_PROFILE.split("/")
+    empty = store_result(store_snapshot(memory_root()))?
+    projection = project_source("namespace-input", "main.incn", "def pick() -> int:\n    return 1\n")?
+    mut graph = publish_source_projection(empty, projection)?.snapshot
+    dependency = projection.owners[0]
+    rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
+    mut outputs: list[RecordKey] = []
+    for origin in ["app", "other"]:
+        for version in range(1, int(namespace[1]) + 1):
+            for family in ["namespace", "namespace-header", NAMESPACE_INTERFACE_FAMILY, "namespace-layout"]:
+                output = RecordKey(
+                    family=family, identity_profile=namespace[0] + "/" + str(version),
+                    origin=origin, identity="main", facet="checked", context="context",
+                )
+                scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
+                mut source = PreparedBodyRecordSource.open(scope)
+                source.add(encode_record_key(dependency.key)?, dependency.encoded()?)
+                receipt = source.receipt(scope, output, [prepared_product_request(dependency.key)])?
+                graph = publish_evaluation(graph, encode_record_key(output)?, rank, b"namespace", receipt)?.snapshot
+                outputs.append(output)
+    mut transaction = begin(graph)
+    retire_executable_predecessors(graph, transaction, "app", CHECKER_PROFILE)?
+    supersede_outputs(graph, transaction)?
+    retired = store_result(commit(transaction))?
+    for output in outputs:
+        encoded = encode_record_key(output)?
+        survives = output.origin != "app" or output.identity_profile == NAMESPACE_IDENTITY_PROFILE
+        assert (store_result(get(retired, encoded))? is not None) == survives, encoded
+        slots = OutputSlots(origin=output.origin, identity_profile=output.identity_profile)
+        assert (encoded in family_outputs(retired, output.family, CHECKER_PROFILE, Some(slots))?) == survives
+        assert store_result(get(graph, encoded))? == Some(b"namespace"), "the prior snapshot lost its namespace"
+    return Ok(None)

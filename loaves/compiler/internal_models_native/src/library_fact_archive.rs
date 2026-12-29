@@ -1266,7 +1266,7 @@ pub struct SignatureDocumentationRead {
 }
 
 /// Native result and graph companion carrying the exact selected values by authored source module.
-pub const SIGNATURE_DOCUMENTATION_FILE: &str = ".incan-signature-documentation.json";
+pub use crate::signature_documentation_records::SIGNATURE_DOCUMENTATION_FILE;
 
 /// The documentation queries consumed in each checked or replayed source module.
 pub type SignatureDocumentation = BTreeMap<String, BTreeSet<SignatureDocumentationRead>>;

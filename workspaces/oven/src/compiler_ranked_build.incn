@@ -3,6 +3,7 @@
 from pub::incan_platform.trace import enter_producer, finish_producer
 from std.encoding.hex import hexlify
 from std.fs import Path
+from std.io import BytesIO
 from pub::internal_models.source_value_records import source_value
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, stage_put
@@ -39,7 +40,7 @@ from store_path_conversion import snapshot
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key
-from pub::incan_platform.error_text import store_result
+from pub::incan_platform.error_text import io_result, store_result
 
 
 const RECEIPT_FAMILY: str = "incan.engine.receipt"
@@ -62,7 +63,7 @@ pub model RankedBuildProducts:
 
     pub pages: list[SelectedBodyPage] = []
     pub methods: Dict[str, list[MethodLookup]] = {}
-    pub rust_witnesses: str = ""
+    pub rust_witnesses: bytes = b""
 
 
 model BuildOwner:
@@ -450,7 +451,7 @@ def settle_readers(
     mut keyed_readers: list[str] = []
     mut refreshed = encode_body_inventory(initial)?
     mut methods: Dict[str, list[MethodLookup]] = {}
-    mut rust_witnesses: list[str] = []
+    mut rust_witnesses = BytesIO()
     mut summaries: Dict[str, list[SelectedBodyPage]] = {}
     while true:
         reader = match readers.next()?:
@@ -475,8 +476,8 @@ def settle_readers(
                 readers.defer(reader, keys)?
                 continue
         readers.settle(graph, origin, reader, products)?
-        if products.rust_witnesses != "":
-            rust_witnesses.append(products.rust_witnesses)
+        if products.rust_witnesses != b"":
+            io_result(rust_witnesses.write(products.rust_witnesses))?
         current = products.body
         if len(products.methods) > 0:
             methods[current.identity] = products.methods
@@ -493,4 +494,4 @@ def settle_readers(
             graph, origin, [], keyed_readers=Some(keyed_readers), plan_reads=plan_reads,
         )?
         refreshed.extend(inventory)
-    return Ok(RankedBuildProducts(pages=refreshed, methods=methods, rust_witnesses="".join(rust_witnesses)))
+    return Ok(RankedBuildProducts(pages=refreshed, methods=methods, rust_witnesses=rust_witnesses.getvalue()))

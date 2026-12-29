@@ -71,16 +71,16 @@ fn description(version: u8) -> Description {
     }
     fields.push(ModelField::new(b"zproof", "identity_proof", "binary"));
     let (selector, path) = if version >= 5 {
-        (ENTRY_SELECTOR, "incan.checker-graph-namespace-header/6/entry-status")
+        (ENTRY_SELECTOR, "incan.checker-graph-namespace-header/7/entry-status")
     } else if version >= 4 {
-        (PATHS_SELECTOR, "incan.checker-graph-namespace-header/6/package-paths")
+        (PATHS_SELECTOR, "incan.checker-graph-namespace-header/7/package-paths")
     } else if version >= 3 {
         (
             STORAGE_SELECTOR,
-            "incan.checker-graph-namespace-header/6/stored-callables",
+            "incan.checker-graph-namespace-header/7/stored-callables",
         )
     } else if version == 2 {
-        (SELECTOR, "incan.checker-graph-namespace-header/6/warnings")
+        (SELECTOR, "incan.checker-graph-namespace-header/7/warnings")
     } else {
         (OLD_SELECTOR, "incan.checker-graph-namespace-header/1")
     };

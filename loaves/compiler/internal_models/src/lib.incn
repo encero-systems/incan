@@ -311,3 +311,12 @@ pub from native_compile_requests import (
     decode_mixed_rust_request, decode_native_library_reuse_request,
     encode_mixed_rust_request, encode_native_library_reuse_request,
 )
+
+# Compiler lookups and checker companions are typed records in the same pair.
+pub from compiler_lookup_records import (
+    project_source_modules_filename, rust_read_witnesses_filename, own_rust_witnesses_filename,
+    ProjectSourceModules, RustLookupDemand, RustLookupWitness, RustRecordDemandReply,
+    decode_project_source_modules, decode_rust_lookup_demand, decode_rust_lookup_witnesses,
+    decode_rust_record_demand_reply, encode_project_source_modules, encode_rust_lookup_demand,
+    encode_rust_lookup_witness, encode_rust_record_demand_reply,
+)

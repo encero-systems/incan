@@ -36,7 +36,7 @@ pub model AuthenticatedCompiledBodies:
 
     pub scopes: ExecutableScopeInputs
     pub methods: MethodReads
-    pub rust_witnesses: str
+    pub rust_witnesses: bytes
     pub documentation: Dict[str, list[SignatureDocRead]]
     pub origin: str
     pub owner_evaluations: int

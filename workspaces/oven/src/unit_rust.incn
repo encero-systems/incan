@@ -474,7 +474,7 @@ pub model RecordedLibrary:
     pub claim: Option[Rc[LockGuard]] = None
     pub registration: Rc[Registration]
     pub ranked_methods: Dict[str, list[MethodLookup]] = {}
-    pub ranked_rust_witnesses: str = ""
+    pub ranked_rust_witnesses: bytes = b""
 
     @staticmethod
     pub def reused(
@@ -538,7 +538,7 @@ pub def obtain_recorded_library(
         ))
     mut pages = records.pages.clone()
     mut methods: Dict[str, list[MethodLookup]] = {}
-    mut witnesses = ""
+    mut witnesses = b""
     let ranked_inputs: Borrowed[Option[RankedBuildInputs]] = ranked
     if let Some(inputs) = ranked_inputs:
         products = ranked_build_pages(store, inputs, toolchain, library, key, pages, plan_reads)?

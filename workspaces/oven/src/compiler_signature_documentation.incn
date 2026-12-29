@@ -9,13 +9,16 @@ from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_prefix, stage_delete, stage_put
 from pub::internal_models import CompiledBodyValue
 from pub::internal_models.checker_records import CheckedReflection, admitted_reflections
+pub from pub::internal_models.library_fact_archive import (
+    SIGNATURE_DOCUMENTATION_FILE, SIGNATURE_DOCUMENTATION_MODULE_PROFILE,
+)
 from pub::internal_models.library_fact_archive import (
     decode_signature_documentation_module, decode_signature_documentation_page, encode_signature_documentation_page,
     published_documentation_revisions, published_signature_reflection_read,
 )
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
-from bakery import candidate_facts, fact_member, payload_current, verify_fact
+from bakery import candidate_facts, payload_current, verify_fact
 from bakery_records import Fact
 from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
@@ -26,8 +29,6 @@ from unit import UnitDescription
 from unit_freshness import ArtifactIdentities
 from unit_publication import verified_payload
 
-pub const SIGNATURE_DOCUMENTATION_FILE: str = ".incan-signature-documentation.json"
-const MODULE_READS: str = "incan.signature-documentation-readers/1"
 
 
 pub model SignatureDocRead:
@@ -105,10 +106,14 @@ pub model SignatureDocSelection:
 
     pub def matches_fact(self, unit: Borrowed[UnitDescription], store: Path, fact: Fact) -> Result[bool, str]:
         """Check the selected native output's authenticated documentation member before a Bakery replay."""
-        if let Some(member) = fact_member(fact, SIGNATURE_DOCUMENTATION_FILE):
-            if not payload_current(store, member):
-                return Err("the retained signature documentation proof is damaged")
-            return self.matches(unit, read_signature_documentation(payload_path(store, member.digest))?)
+        # Classify the private member in one pass; an old publication supplies no current proof.
+        for member in fact.files:
+            if member.path == SIGNATURE_DOCUMENTATION_FILE:
+                if not payload_current(store, member):
+                    return Err("the retained signature documentation proof is damaged")
+                return self.matches(unit, read_signature_documentation(payload_path(store, member.digest))?)
+            if member.path == ".incan-signature-documentation.json":
+                return Ok(false)
         return Ok(true)
 
     pub def sole_matching_fact(
@@ -190,7 +195,7 @@ def checked_documentation_keys(reflections: list[CheckedReflection], origin: str
 
 def module_key(origin: str, module: str = "") -> str:
     """Index the documentation carried with one checked namespace, even when it has no reusable owners."""
-    return f"{MODULE_READS}\t{origin}\t{module}"
+    return f"{SIGNATURE_DOCUMENTATION_MODULE_PROFILE}\t{origin}\t{module}"
 
 
 def stage_documentation_modules(

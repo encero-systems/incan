@@ -1,9 +1,15 @@
 """Source-origin controls for Incan-owned compiler facts."""
 
 from compiler_records import HirSourceSpan, valid_hir_source_span
+from compiler_lookup_records import (
+    ProjectSourceModules, RustLookupDemand, RustLookupWitness, RustRecordDemandReply,
+    decode_project_source_modules, decode_rust_lookup_demand, decode_rust_lookup_witnesses,
+    decode_rust_record_demand_reply, encode_project_source_modules, encode_rust_lookup_demand,
+    encode_rust_lookup_witness, encode_rust_record_demand_reply,
+)
 
 
-pub def test_source_facts() -> None:
+pub def test_source_facts() -> Result[None, str]:
     """Retain mapped declaration ranges and exact expansion bytes as separate source facts."""
     expansion = [index for index in range(32)]
     generated = HirSourceSpan(file="src/generated.incn", start=12, end=19, expansion=Some(expansion))
@@ -12,3 +18,39 @@ pub def test_source_facts() -> None:
     assert valid_hir_source_span(generated)
     assert generated != moved
     assert not valid_hir_source_span(invalid)
+
+    sources = ProjectSourceModules(modules=[("reader", "src/reader.incn"), ("main", "src/main.incn")])
+    encoded_sources = encode_project_source_modules(sources)?
+    assert decode_project_source_modules(encoded_sources)?.modules == sources.modules
+    assert decode_project_source_modules(encoded_sources[:len(encoded_sources) - 1]).is_err()
+    demand = RustLookupDemand(paths=["provider::entry", "provider::missing", "std::fs::read"])
+    encoded_demand = encode_rust_lookup_demand(demand)?
+    assert decode_rust_lookup_demand(encoded_demand)?.paths == demand.paths
+    assert decode_rust_lookup_demand(encoded_sources).is_err(), "the wrong pair's model is refused"
+    for paths in [None, Some([]), Some(demand.paths)]:
+        reply = RustRecordDemandReply(paths=paths)
+        encoded_reply = encode_rust_record_demand_reply(reply)?
+        assert decode_rust_record_demand_reply(encoded_reply)?.paths == reply.paths
+        assert decode_rust_record_demand_reply(encoded_reply[:len(encoded_reply) - 1]).is_err()
+    present = RustLookupWitness(
+        path="provider::entry", item_digest=Some(list.repeat(1u8, 32)), kind=Some("function"),
+        identity=Some("entry"), defining_library=Some("provider"), definition_digest=Some(list.repeat(2u8, 32)),
+        alias=Some("public-entry"), alias_digest=Some(list.repeat(3u8, 32)),
+    )
+    absent = RustLookupWitness(path="provider::missing")
+    frozen = RustLookupWitness(path="std::fs::read", frozen=true)
+    mut stream = encode_rust_lookup_witness(present)? + encode_rust_lookup_witness(absent)?
+    stream += encode_rust_lookup_witness(frozen)?
+    observed = decode_rust_lookup_witnesses(stream)?
+    assert len(observed) == 3
+    for actual, expected in zip(observed, [present, absent, frozen]):
+        assert actual.path == expected.path and actual.frozen == expected.frozen
+        assert actual.item_digest == expected.item_digest and actual.kind == expected.kind
+        assert actual.identity == expected.identity and actual.alias == expected.alias
+        assert actual.defining_library == expected.defining_library
+        assert actual.definition_digest == expected.definition_digest and actual.alias_digest == expected.alias_digest
+    assert decode_rust_lookup_witnesses(stream[:len(stream) - 1]).is_err()
+    assert decode_rust_lookup_witnesses(b"\xff").is_err()
+    assert decode_rust_lookup_witnesses(b"\x81\x80\x80\x20").is_err(), "oversized frames are refused before reading"
+    assert encode_rust_lookup_witness(RustLookupWitness(path="invalid", item_digest=Some(b"short"))).is_err()
+    return Ok(None)
