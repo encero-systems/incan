@@ -1,0 +1,17 @@
+# behavior: Copying frozen bytes refuses a borrowed runtime buffer before mapped-owner materialization
+# expect-diagnostic: INCAN-T0001
+
+from std.primitives.text import copy_frozen_bytes
+from std.primitives.views import MappedFile
+
+
+def anchor(stored: Borrowed[bytes]) -> Result[int, str]:
+    """Reject a runtime byte loan at the frozen-copy parameter."""
+    owner = MappedFile.owned(copy_frozen_bytes(stored))?
+    return Ok(owner.len())
+
+
+def main() -> Result[None, str]:
+    """Exercise the mapped owner whose copy input is refused during checking."""
+    assert anchor(b"abc")? == 3
+    return Ok(None)

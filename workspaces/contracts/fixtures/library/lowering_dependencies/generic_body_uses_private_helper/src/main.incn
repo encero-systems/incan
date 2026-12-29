@@ -1,0 +1,17 @@
+# behavior: A published generic body can call its private helper with a consumer-defined trait implementation
+# expect-stdout:
+
+from pub::provider import Measure, measure
+
+
+model Reading with Measure:
+    value: int
+
+    def read(self) -> int:
+        """Read the consumer-owned model through its published trait."""
+        return self.value
+
+
+def main() -> None:
+    """Instantiate a library generic whose body calls its private helper."""
+    assert measure(Reading(value=3)) == 4

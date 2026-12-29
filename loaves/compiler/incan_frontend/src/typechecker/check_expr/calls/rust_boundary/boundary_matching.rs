@@ -306,8 +306,9 @@ impl TypeChecker {
         RustArgBoundaryMatch::NoMatch
     }
 
-    /// Refuse a builtin value for a shared reference to a known native item. Text path adaptations have already
-    /// been selected by their registry before this general native comparison, which otherwise admits opaque paths.
+    /// Refuse builtin values and distinct inspected native owners at a known native loan. A selected Deref chain
+    /// is retained before matching; unrelated concrete owners cannot use the opaque reference fallback. Text path
+    /// adaptations keep their earlier registry selection, and uninspected native paths keep their existing policy.
     fn known_rust_referent_match(
         &self,
         arg_ty: &ResolvedType,
@@ -316,12 +317,23 @@ impl TypeChecker {
         let ResolvedType::RustPath(path) = referent else {
             return None;
         };
-        Self::incan_boundary_type_display(arg_ty)?;
         self.lookup_rust_item_metadata_for_path(path)?;
-        Some(RustArgBoundaryMatch::NoMatch)
+        if Self::incan_boundary_type_display(arg_ty).is_some() {
+            return Some(RustArgBoundaryMatch::NoMatch);
+        }
+        let (source, _, _, _) = self.rust_identity_for_type(arg_ty)?;
+        let metadata = self.lookup_rust_item_metadata_for_path(&source)?;
+        if !matches!(metadata.kind, super::RustItemKind::Type(_)) {
+            return None;
+        }
+        Some(if self.types_compatible(arg_ty, referent) {
+            RustArgBoundaryMatch::Coercion(RustArgCoercionKind::Borrow { mutable: false })
+        } else {
+            RustArgBoundaryMatch::NoMatch
+        })
     }
 
-    /// The referent a refused builtin value was given for, when [`Self::known_rust_referent_match`] refused it.
+    /// The known native referent a refused value must supply, for the diagnostic's constructor remedy.
     fn refused_known_rust_referent(&self, arg_ty: &ResolvedType, param_display: &str) -> Option<String> {
         let display = Self::rust_display_without_lifetimes(param_display);
         let (false, inner) = Self::rust_display_borrow_kind(display.as_str())? else {
@@ -461,6 +473,21 @@ impl TypeChecker {
         }
         self.prewarm_rust_type_identity_metadata(arg_ty);
         self.prewarm_rust_boundary_type_identity_metadata(&target_ty);
+        // A shared native parameter lends the inspected Deref target, just as a source parameter does.
+        // Keep the selected calls before an opaque boundary match can lose the owner's adjustment.
+        if let ResolvedType::Ref(referent) = &target_ty {
+            let source = match arg_ty {
+                ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => inner.as_ref(),
+                source => source,
+            };
+            if !self.rust_trait_carriers_match(source, referent)
+                && self
+                    .retain_argument_dereferences(arg_ty, &target_ty, arg_expr.span)
+                    .is_some()
+            {
+                return;
+            }
+        }
         if self.retain_native_list_conversion(arg_expr, arg_ty, &target_ty) {
             return;
         }
