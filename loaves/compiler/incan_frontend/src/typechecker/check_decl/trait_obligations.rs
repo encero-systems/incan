@@ -143,7 +143,9 @@ impl TypeChecker {
                 .errors
                 .push(errors::missing_trait_property(via_trait, property_name, adoption_span)),
             Some(found) => {
-                if !self.types_compatible(&found.return_type, &property_info.return_type) {
+                if !self.types_compatible(&found.return_type, &property_info.return_type)
+                    || !self.result_ownership_compatible(property_info.identity.as_ref(), found.identity.as_ref())
+                {
                     self.errors.push(errors::trait_property_signature_mismatch(
                         via_trait,
                         type_name,

@@ -361,7 +361,7 @@ fn signature_block_refuses_open_or_dependent_call_result_fields() -> Result<(), 
     require_unavailable(
         "@derive(Clone)\nmodel Metadata:\n    value: str\n@derive(Clone)\nmodel Description:\n    raw: Metadata\n    property metadata -> Metadata:\n        return Metadata(value=self.raw.value)\ndef make() -> Description:\n    return Description(raw=Metadata(value=\"value\"))\ndef observe(value: Metadata) -> int:\n    return 1\ndef inspect(seed: Owned[int]) -> int:\n    return observe(make().metadata)\n",
         "inspect",
-        "computed property access",
+        "ordinary argument requires inferred access or mutable binding facts",
         "make().metadata",
     )?;
     require_unavailable(

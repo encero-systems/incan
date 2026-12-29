@@ -935,18 +935,121 @@ fn imported_explicit_input_names_a_nominal_its_caller_does_not_import() -> Resul
     Ok(())
 }
 
-/// A property's `Borrowed[T]` result is a receiver-tied view that reads as its value type `T` at every access:
-/// indexing, iteration, a method and comparison act as on the field it views (shape B2).
+/// Properties and immutable methods share result headers, body source proof, field disjointness and last-use
+/// diagnostics. Missing or incorrect clauses and exclusive results from shared receivers get the same refusal.
 #[test]
 fn property_view_result_reads_as_its_value_type() -> Result<(), Box<dyn std::error::Error>> {
-    let source = "model Frame:\n    nominals: list[int]\n\n    property nominals_view -> Borrowed[list[int]] from self.nominals:\n        return self.nominals\n\ndef main() -> int:\n    frame = Frame(nominals=[1, 2])\n    mut total = frame.nominals_view[0] + len(frame.nominals_view)\n    for value in frame.nominals_view:\n        total += value\n    if frame.nominals_view == [1, 2] and frame.nominals_view.contains(1):\n        total += 1\n    return total\n";
-    let checker = checked(source)?;
-    let reads: Vec<_> = checker
-        .errors
-        .iter()
-        .filter(|error| error.stable_code().is_none())
-        .collect();
-    assert!(reads.is_empty(), "{reads:?}");
+    let mut conflict_message = None;
+    let mut failures = Vec::new();
+    for (signature, read) in [
+        ("property view ->", "frame.view"),
+        ("def view(self) ->", "frame.view()"),
+    ] {
+        let owner = format!(
+            "model Frame:\n    nominals: list[int]\n    count: int\n    {signature} Borrowed[list[int]] from self.nominals:\n        return self.nominals\n"
+        );
+
+        // ---- Shared and unbound result positions ----
+        let accepted = format!(
+            "{owner}\ndef main() -> int:\n    mut frame = Frame(nominals=[1, 2], count=1)\n    values = {read}\n    frame.count = 2\n    total = len(values) + frame.count\n    frame.nominals = []\n    return total\n"
+        );
+        let checker = checked(&accepted)?;
+        if !checker.errors.is_empty() {
+            failures.push(format!("{signature}: {:?}", checker.errors));
+        }
+        let direct =
+            format!("{owner}\ndef main() -> int:\n    frame = Frame(nominals=[1, 2], count=1)\n    return {read}[0]\n");
+        let checker = checked(&direct)?;
+        if !checker
+            .errors
+            .iter()
+            .any(|error| error.stable_code() == Some("INCAN-T0123"))
+        {
+            failures.push(format!("{signature}: unbound index: {:?}", checker.errors));
+        }
+        let unbound = format!(
+            "{owner}\ndef main() -> int:\n    frame = Frame(nominals=[1, 2], count=1)\n    return len({read})\n"
+        );
+        let checker = checked(&unbound)?;
+        if !checker
+            .errors
+            .iter()
+            .any(|error| error.stable_code() == Some("INCAN-T0123"))
+        {
+            failures.push(format!("{signature}: unbound observer: {:?}", checker.errors));
+        }
+        let borrowed_receiver = format!(
+            "{owner}\ndef observe(frame: Borrowed[Frame]) -> int:\n    values = {read}\n    return len(values)\n"
+        );
+        let checker = checked(&borrowed_receiver)?;
+        if !checker.errors.is_empty() {
+            failures.push(format!("{signature}: {:?}", checker.errors));
+        }
+
+        // ---- Conflict and header refusals ----
+        let refused = format!(
+            "{owner}\ndef main() -> int:\n    mut frame = Frame(nominals=[1, 2], count=1)\n    values = {read}\n    frame.nominals = []\n    return len(values)\n"
+        );
+        let checker = checked(&refused)?;
+        if let Some(conflict) = checker
+            .errors
+            .iter()
+            .find(|error| error.stable_code() == Some("INCAN-T0126"))
+        {
+            if let Some(previous) = conflict_message.as_ref() {
+                if previous != &conflict.message {
+                    failures.push(format!("{signature}: conflict differs: {}", conflict.message));
+                }
+            } else {
+                conflict_message = Some(conflict.message.clone());
+            }
+        } else {
+            failures.push(format!("{signature}: missing conflict: {:?}", checker.errors));
+        }
+        for (result, clause, body) in [
+            ("Borrowed[list[int]]", "", "self.nominals"),
+            ("Borrowed[list[int]]", " from missing", "self.nominals"),
+            ("Borrowed[list[int]]", " from self.nominals", "[]"),
+            ("Borrowed[list[int]]", " from self.nominals", "self.other"),
+            ("Reference[list[int]]", " from self.nominals", "self.nominals"),
+        ] {
+            let invalid = format!(
+                "model Frame:\n    nominals: list[int]\n    other: list[int]\n    {signature} {result}{clause}:\n        return {body}\n"
+            );
+            let checker = checked(&invalid)?;
+            if !checker
+                .errors
+                .iter()
+                .any(|error| error.stable_code() == Some("INCAN-T0124"))
+            {
+                failures.push(format!("{invalid}: {:?}", checker.errors));
+            }
+        }
+
+        // ---- Other result modes and trait requirements ----
+        let owned = format!(
+            "model Frame:\n    count: int\n    {signature} Owned[int]:\n        return self.count\n\ndef observe(frame: Borrowed[Frame]) -> int:\n    value = {read}\n    return value + 1\n"
+        );
+        let checker = checked(&owned)?;
+        if !checker.errors.is_empty() {
+            failures.push(format!("{signature}: {:?}", checker.errors));
+        }
+        let carried = format!(
+            "model Frame:\n    nominals: list[int]\n    {signature} Result[Borrowed[list[int]], str] from self.nominals:\n        return Ok(self.nominals)\n\ndef observe(frame: Borrowed[Frame]) -> Result[int, str]:\n    values = {read}?\n    return Ok(len(values))\n"
+        );
+        let checker = checked(&carried)?;
+        if !checker.errors.is_empty() {
+            failures.push(format!("{signature}: {:?}", checker.errors));
+        }
+        let trait_source = format!(
+            "trait Viewed:\n    {signature} Borrowed[Self] from self\n\nmodel Frame with Viewed:\n    count: int\n    {signature} Borrowed[Self] from self:\n        return self\n"
+        );
+        let checker = checked(&trait_source)?;
+        if !checker.errors.is_empty() {
+            failures.push(format!("{trait_source}: {:?}", checker.errors));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 

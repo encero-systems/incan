@@ -44,6 +44,7 @@ fn callable_boundary(callable: CallableSource<'_>) -> bool {
     match callable {
         CallableSource::Function(function) => direct_function_boundary(function),
         CallableSource::Method(method) => direct_method_boundary(method),
+        CallableSource::Property(property, _) => property.body.is_some(),
     }
 }
 
@@ -144,10 +145,20 @@ impl TypeCheckInfo {
         self.executable_input(owner, CallableSource::Method(method))
     }
 
+    /// A property's immutable receiver and zero parameters select the method execution boundary.
+    pub(crate) fn executable_property_input<'a>(
+        &'a self,
+        owner: &CanonicalSymbolId,
+        property: &crate::ast::PropertyDecl,
+    ) -> Result<Option<(u32, CheckedInputBody<'a>)>, &'static str> {
+        let receiver = crate::ast::Spanned::new("self".to_string(), owner.declaration_span);
+        self.executable_input(owner, CallableSource::Property(property, &receiver))
+    }
+
     /// A body whose straight-line projection is refused executes under profile 2 only if it has control flow of its
     /// own (statement-ifs or loops) and its conditional projection is complete. A body without control flow reports
     /// the straight-line refusal; one with control flow reports why its conditional projection is refused.
-    fn executable_input<'a>(
+    pub(in crate::typechecker) fn executable_input<'a>(
         &'a self,
         owner: &CanonicalSymbolId,
         callable: CallableSource<'_>,

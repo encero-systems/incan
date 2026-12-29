@@ -11,8 +11,8 @@ use super::flow::{
 };
 use crate::ast::{
     AssignmentStmt, BinaryOp, BindingKind, CallArg, CompoundAssignmentStmt, Condition, Expr, FieldAssignmentStmt,
-    ForStmt, FunctionDecl, IfStmt, IndexAssignmentStmt, MethodDecl, Param, Receiver, Span, Spanned, Statement,
-    SurfaceExpr, Type,
+    ForStmt, FunctionDecl, IfStmt, IndexAssignmentStmt, MethodDecl, Param, PropertyDecl, Receiver, Span, Spanned,
+    Statement, SurfaceExpr, Type,
 };
 use crate::ownership_metadata::SourceSlot;
 use crate::symbols::{ResolvedType, SymbolKind};
@@ -59,6 +59,8 @@ pub(in crate::typechecker) struct Unavailable {
 pub(in crate::typechecker) enum CallableSource<'a> {
     Function(&'a FunctionDecl),
     Method(&'a MethodDecl),
+    /// A receiver-only method read without parentheses, retaining its implicit receiver provenance.
+    Property(&'a PropertyDecl, &'a Spanned<crate::ast::Ident>),
 }
 
 impl<'a> CallableSource<'a> {
@@ -67,6 +69,7 @@ impl<'a> CallableSource<'a> {
         match self {
             Self::Function(function) => &function.name,
             Self::Method(method) => &method.name,
+            Self::Property(property, _) => &property.name,
         }
     }
 
@@ -75,6 +78,7 @@ impl<'a> CallableSource<'a> {
         match self {
             Self::Function(function) => &function.params,
             Self::Method(method) => &method.params,
+            Self::Property(_, _) => &[],
         }
     }
 
@@ -83,6 +87,7 @@ impl<'a> CallableSource<'a> {
         match self {
             Self::Function(function) => &function.body,
             Self::Method(method) => method.body.as_deref().unwrap_or_default(),
+            Self::Property(property, _) => property.body.as_deref().unwrap_or_default(),
         }
     }
 
@@ -91,6 +96,7 @@ impl<'a> CallableSource<'a> {
         match self {
             Self::Function(function) => &function.return_type,
             Self::Method(method) => &method.return_type,
+            Self::Property(property, _) => &property.return_type,
         }
     }
 
@@ -99,6 +105,7 @@ impl<'a> CallableSource<'a> {
         match self {
             Self::Function(_) => None,
             Self::Method(method) => method.receiver_binding.as_ref().zip(method.receiver),
+            Self::Property(_, receiver) => Some((receiver, Receiver::Immutable)),
         }
     }
 }
@@ -242,33 +249,6 @@ pub(super) fn build_reporting_views(
     (graph, reports)
 }
 
-/// Project a computed property's checked statements under its implicit read-only receiver. Properties use the
-/// same CFG and access rules as other bodies, with their own declaration identity.
-pub(super) fn build_property(
-    checker: &TypeChecker,
-    body: &[Spanned<Statement>],
-    span: Span,
-    reports: &mut GraphReports,
-) -> Result<Graph, Unavailable> {
-    let owner = checker
-        .type_info
-        .declarations
-        .body_ir_property_bindings
-        .get(&span)
-        .and_then(|property| property.callable.identity.as_ref())
-        .ok_or_else(|| Unavailable {
-            span,
-            reason: "property lacks its checked owner".into(),
-        })?;
-    let mut builder = Builder::new(checker, owner, false, span, true);
-    let receiver = Spanned::new("self".to_string(), span);
-    builder.receiver_root(Some((&receiver, Receiver::Immutable)))?;
-    let result = builder.block(body, vec![0]);
-    reports.call_alias_overlaps = builder.call_alias_overlaps;
-    result?;
-    Ok(builder.graph)
-}
-
 /// Project one callable into its ownership graph while retaining returned-view diagnostics separately from structural
 /// unavailability. Async callables use the same source relation: suspension changes the physical carrier, not which
 /// declared input place the result views.
@@ -281,26 +261,27 @@ fn build_graph(
     ordinary_places: bool,
     reports: &mut GraphReports,
 ) -> Result<Graph, Unavailable> {
-    let (parameters, body, receiver, name, kind) = match callable {
-        CallableSource::Function(function) => (
-            &function.params,
-            &function.body,
-            None,
-            &function.name,
-            SemanticSourceTargetKind::Function,
-        ),
+    let parameters = callable.params();
+    let receiver = callable.receiver();
+    let name = callable.name();
+    let (body, kind) = match callable {
+        CallableSource::Function(function) => (function.body.as_slice(), SemanticSourceTargetKind::Function),
         CallableSource::Method(method) => (
-            &method.params,
-            method.body.as_ref().ok_or(Unavailable {
+            method.body.as_deref().ok_or(Unavailable {
                 span,
                 reason: "abstract method has no body".into(),
             })?,
-            method.receiver_binding.as_ref().zip(method.receiver),
-            &method.name,
             SemanticSourceTargetKind::Method,
         ),
+        CallableSource::Property(property, _) => (
+            property.body.as_deref().ok_or(Unavailable {
+                span,
+                reason: "abstract property has no body".into(),
+            })?,
+            SemanticSourceTargetKind::Property,
+        ),
     };
-    if identity.declaration_span != span || identity.declaration_name != *name || identity.kind != kind {
+    if identity.declaration_span != span || identity.declaration_name != name || identity.kind != kind {
         return Err(Unavailable {
             span,
             reason: "checked owner does not match the callable declaration".into(),
@@ -626,6 +607,15 @@ impl<'a> Builder<'a> {
             return Ok(outgoing);
         }
         match &expression.node {
+            Expr::Field(..)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() =>
+            {
+                self.invocation_expression(expression, incoming)
+            }
             Expr::Ident(_) | Expr::SelfExpr | Expr::Field(_, _) | Expr::Index(_, _) => {
                 self.place_expression(expression, incoming, consume)
             }
@@ -718,14 +708,16 @@ impl<'a> Builder<'a> {
         match &expression.node {
             // A returned view, including one `?` takes out of its carrier, is a place, not a value: it may be bound,
             // used as a receiver or returned as a view.
-            Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(..) if self.view_source(expression)?.is_some() => {
+            Expr::Call(..) | Expr::MethodCall(..) | Expr::Try(..) | Expr::Field(..)
+                if self.view_source(expression)?.is_some() =>
+            {
                 Err(Unavailable {
                     span: expression.span,
                     reason: "a returned view needs a local binding, a receiver or a returned view position".into(),
                 })
             }
             // A carried view stays in its carrier until `?` or a match takes it out; the carrier holds a loan.
-            Expr::Call(..) | Expr::MethodCall(..)
+            Expr::Call(..) | Expr::MethodCall(..) | Expr::Field(..)
                 if self
                     .call_relation(expression)?
                     .is_some_and(|relation| relation.carried.is_some()) =>
@@ -745,6 +737,15 @@ impl<'a> Builder<'a> {
             },
             Expr::MethodCall(receiver, method, _, arguments) => {
                 self.method_call_expression(expression, receiver, method, arguments, incoming)
+            }
+            Expr::Field(receiver, _)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() =>
+            {
+                self.apply_call(Some(receiver), &[], expression.span, incoming)
             }
             // `?` consumes its carrier and continues with the success payload; the error path leaves the body as a
             // `return` does, carrying only the carrier's own error value. Only a body without a returned view, or one
@@ -823,7 +824,13 @@ impl<'a> Builder<'a> {
         incoming: &[usize],
         consume: bool,
     ) -> Result<Option<Vec<usize>>, Unavailable> {
-        if !matches!(expression.node, Expr::Field(_, _) | Expr::Index(_, _)) {
+        if !matches!(expression.node, Expr::Field(_, _) | Expr::Index(_, _))
+            || self
+                .checker
+                .type_info
+                .computed_property_access(expression.span)
+                .is_some()
+        {
             return Ok(None);
         }
         let Some((incoming, path)) = self.projected_view_place(expression, incoming.to_vec())? else {

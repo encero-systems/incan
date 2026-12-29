@@ -273,10 +273,7 @@ impl TypeChecker {
     /// The body writer starts with isolated references. Retain the prepared parameter bindings before statement
     /// checking can shadow their names, so source admission and persisted restoration use the same canonical facts.
     pub(super) fn retain_callable_input_bindings(&mut self, callable: CallableSource<'_>) {
-        let parameters = match callable {
-            CallableSource::Function(function) => &function.params,
-            CallableSource::Method(method) => &method.params,
-        };
+        let parameters = callable.params();
         let mut registered_reader = None;
         for parameter in parameters {
             self.record_write_target_identity(parameter.span, &parameter.node.name);
@@ -711,6 +708,7 @@ impl TypeChecker {
         let admission = match callable {
             CallableSource::Function(function) => self.type_info.executable_function_input(identity, function),
             CallableSource::Method(method) => self.type_info.executable_method_input(identity, method),
+            CallableSource::Property(_, _) => self.type_info.executable_input(identity, callable),
         };
         if let Err(reason) = admission {
             if let Some(InputFlow::Unavailable(unavailable)) =

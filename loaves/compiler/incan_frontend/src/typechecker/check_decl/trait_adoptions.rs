@@ -277,6 +277,9 @@ impl TypeChecker {
                     &expected.return_type,
                 );
         }
+        if !self.result_ownership_compatible(expected.identity.as_ref(), found.identity.as_ref()) {
+            return false;
+        }
         if expected.receiver != found.receiver {
             return false;
         }

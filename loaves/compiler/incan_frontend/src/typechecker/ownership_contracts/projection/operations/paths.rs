@@ -280,6 +280,9 @@ impl SourcePaths<'_> {
                     self.call_paths(expression.span, None, arguments, incoming)
                 }
             }
+            Expr::Field(receiver, _) if self.graph.invocations.contains_key(&expression.span) => {
+                self.call_paths(expression.span, Some(receiver), &[], incoming)
+            }
             Expr::MethodCall(receiver, _, _, arguments) => {
                 self.call_paths(expression.span, Some(receiver), arguments, incoming)
             }

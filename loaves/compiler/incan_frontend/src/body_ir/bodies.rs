@@ -741,7 +741,7 @@ fn function_return_type(
 }
 
 /// Resolve the checked result in its declaration context, retaining written `Self` for receiver instantiation.
-fn method_return_type(
+pub(super) fn method_return_type(
     binding: Option<&FunctionBindingInfo>,
     type_parameters: &[String],
     facts: &BodyIrLoweringFacts<'_, '_>,
@@ -761,7 +761,7 @@ fn method_return_type(
 
 /// A returned view's body returns its source's value type; the view's access travels as the body's returned view.
 /// The binding keeps the written mode for callers, as the checker's own body context does.
-fn returned_value(binding: &FunctionBindingInfo, facts: &BodyIrLoweringFacts<'_, '_>) -> ResolvedType {
+pub(super) fn returned_value(binding: &FunctionBindingInfo, facts: &BodyIrLoweringFacts<'_, '_>) -> ResolvedType {
     let contract = binding
         .identity
         .as_ref()
@@ -790,7 +790,7 @@ fn carried_return_type(
 
 /// Publish one result-source relationship without changing Body IR's positional representation. Shared and
 /// exclusive access remain returned views; owned access marks only a native result's retained parameter loan.
-fn result_dependency(builder: &BodyBuilder<'_, '_>) -> Option<bir::ReturnedView> {
+pub(super) fn result_dependency(builder: &BodyBuilder<'_, '_>) -> Option<bir::ReturnedView> {
     builder
         .returned_view
         .as_ref()

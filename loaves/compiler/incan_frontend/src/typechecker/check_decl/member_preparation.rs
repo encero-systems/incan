@@ -63,9 +63,7 @@ impl TypeChecker {
         self.symbols.resume_scope(prepared.scope);
         self.current_return_error_type = prepared.return_error_type;
         // Properties without a checked record still contribute their signatures and defaults during ranked work.
-        if let Some(body) = &property.node.body
-            && self.graph_body_records.ranked_owner().is_none()
-        {
+        if property.node.body.is_some() && self.graph_body_records.ranked_owner().is_none() {
             let place_body = self.enter_mut_param_body(
                 &property.node.name,
                 SemanticSourceTargetKind::Property,
@@ -73,7 +71,7 @@ impl TypeChecker {
                 &[],
                 &[],
             );
-            self.check_property_body(body, property.span);
+            self.check_property_body(&property.node, property.span);
             self.exit_mut_param_body(place_body);
         }
         self.current_return_error_type = None;
@@ -141,14 +139,16 @@ impl TypeChecker {
         {
             binding.receiver_identity = receiver_identity;
         }
-        let return_type = self.resolve_type_checked(&property.return_type);
+        let return_type =
+            self.resolve_callable_return_annotation(&property.return_type, property.result_source.is_some());
         let effective_return_type = Self::concretize_self_type_in_annotation(&return_type, &self_ty);
-        // A `Borrowed[T]` result is a receiver-tied view: the body returns the value it views, as a method's does.
-        let effective_return_type = self
-            .explicit_ownership_value_type(&effective_return_type)
-            .unwrap_or(effective_return_type);
+        self.record_property_ownership(property, property_span, &return_type, &self_ty);
+        let identity =
+            self.symbols
+                .member_declaration_identity(&property.name, SemanticSourceTargetKind::Property, property_span);
+        let effective_return_type = self.returned_value_type(&identity, &effective_return_type);
+        self.current_return_error_type = effective_return_type.result_err_type().cloned();
         self.symbols.set_return_type(effective_return_type);
-        self.current_return_error_type = return_type.result_err_type().cloned();
 
         PreparedPropertyCheck {
             scope: self.symbols.suspend_scope(),

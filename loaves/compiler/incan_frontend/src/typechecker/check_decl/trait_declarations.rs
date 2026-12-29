@@ -168,7 +168,9 @@ impl TypeChecker {
             .filter(|property| self.member_binding_is_active(property.span))
             .collect::<Vec<_>>();
         for property in active_trait_properties {
-            let _ = self.resolve_type_checked(&property.node.return_type);
+            let result = self
+                .resolve_callable_return_annotation(&property.node.return_type, property.node.result_source.is_some());
+            self.record_property_ownership(&property.node, property.span, &result, &ResolvedType::SelfType);
             if property.node.body.is_some() {
                 self.errors.push(errors::trait_property_body_not_supported(
                     &tr.name,

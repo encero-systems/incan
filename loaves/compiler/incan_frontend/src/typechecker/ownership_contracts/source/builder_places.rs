@@ -354,6 +354,18 @@ impl Builder<'_> {
     ) -> Result<Option<(Vec<usize>, Path)>, Unavailable> {
         match &expression.node {
             Expr::Paren(inner) => self.projected_view_place(inner, incoming),
+            Expr::Field(..)
+                if self
+                    .checker
+                    .type_info
+                    .computed_property_access(expression.span)
+                    .is_some() =>
+            {
+                let Some(view) = self.view_source(expression)? else {
+                    return Ok(None);
+                };
+                self.evaluate_view_source(expression, view, incoming).map(Some)
+            }
             Expr::Field(base, _) => {
                 let Some((incoming, mut path)) = self.projected_view_place(base, incoming)? else {
                     return Ok(None);
@@ -617,7 +629,12 @@ impl Builder<'_> {
 
     /// Distinguish stored sources from fresh computed values without swallowing missing checked projection facts.
     pub(super) fn optional_place(&mut self, expression: &Spanned<Expr>) -> Result<Option<Path>, Unavailable> {
-        if super::call_results::call_result_projection(&self.checker.type_info, expression).is_some()
+        if self
+            .checker
+            .type_info
+            .computed_property_access(expression.span)
+            .is_some()
+            || super::call_results::call_result_projection(&self.checker.type_info, expression).is_some()
             || super::call_results::retained_computed_index(&self.checker.type_info, expression)
         {
             return Ok(None);

@@ -323,6 +323,9 @@ impl CheckedInputBody<'_> {
                 )))
             }
             Expr::Paren(inner) => self.call_place(inner),
+            Expr::Field(..) if self.facts.computed_property_access(expression.span).is_some() => {
+                self.returned_view_place(expression)
+            }
             Expr::Field(_, _)
                 if self.graph.value_uses.get(&expression.span).is_some_and(|value_use| {
                     value_use.kind == flow::ValueUseKind::CallResult

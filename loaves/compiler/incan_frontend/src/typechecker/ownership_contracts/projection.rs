@@ -554,6 +554,17 @@ impl TypeCheckInfo {
                     return Err("ordinary invocation has no canonical source header");
                 }
             }
+            SemanticSourceTargetKind::Property
+                if call.receiver == Some(crate::ast::Receiver::Immutable) && call.parameters.is_empty() =>
+            {
+                let binding = self
+                    .declarations
+                    .body_ir_property_bindings
+                    .get(&call.callee.declaration_span)
+                    .filter(|binding| binding.callable.identity.as_ref() == Some(&call.callee))
+                    .ok_or("ordinary getter invocation has no canonical selected header")?;
+                &binding.callable
+            }
             SemanticSourceTargetKind::Method => {
                 let local = self
                     .declarations
