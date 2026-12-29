@@ -37,13 +37,13 @@ name = "counter"
 path = "src/main.rs"
 ```
 
-A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are outside this local facet envelope. `rlib` is spelled `lib` in the manifest. `dylib` is excluded: that dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
+A Rust library is an input to its consumers through the selected Loaf dependency. `cdylib` and `staticlib` products are not supported in 0.6; their declarations are refused. `rlib` is spelled `lib` in the manifest. `dylib` is excluded: that dynamic-library format has no stable interface between compiler versions. Binary roles use `[[rust.bin]]`, never `rust.type = 'bin'`.
 
 ## Dependency roles and features
 
-Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host.
+Production requirements use [`[dependencies]`](project_configuration.md#dependencies): the entry key is the Rust extern name, and a requirement identifies a Loaf. Local path origins and selected registry Loaves use that same grammar. Features, optional activation, target conditions and the selected host or target belong to the compilation unit's identity. Procedural-macro dependencies are built for the host. Ordinary builds select compiled registry units already admitted to the installed toolchain without contacting a registry. An unavailable unit is refused with its requirement and the note `the registry was not consulted; this build selects installed compiled units`.
 
-Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. There is no separate build-script dependency role. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
+Development requirements use `[envs.test.dependencies]`. The root's test overlay applies to its unit-test harness and test roles. An ordinary build omits it; a dependency's test overlay does not propagate to consumers. Build-script dependency roles (`[build-dependencies]` and `[rust.build-dependencies]`) are not supported in 0.6; their declarations are refused. A `build.rs` remains inert even when it contains valid Rust or is present alongside a Rust facet.
 
 ## Rust tests
 
@@ -57,7 +57,7 @@ The `test` environment applies to the root's harnesses. Test reporting includes 
 
 Native link work is carried by an adopted Loaf's recorded build facts, selected for its exact toolchain, target, profile and feature set. An authenticated publisher may compile the fact's declared C/C++/assembly sources with its identified tool owner and produce the named static archive. The selected archive's publication and digest are inputs to the Rust unit. Consumers use admitted products; they do not execute publisher link work or an upstream build script. See the [publisher command contract](cli_reference.md#oven-compile-closure).
 
-Local `[[rust.link]]` tables, native search folders and arbitrary linker flags are outside the local manifest envelope. A system library is not declared as an absolute machine path in `loaf.toml`. A local manifest cannot authorize publisher work by copying `[[rust.facts]]` from a registry manifest.
+Local `[[rust.link]]` tables are not supported in 0.6; their declarations are refused. Native search folders and arbitrary linker flags are outside the local manifest envelope. A system library is not declared as an absolute machine path in `loaf.toml`. A local manifest cannot authorize publisher work by copying `[[rust.facts]]` from a registry manifest.
 
 ## Lint declarations
 
@@ -83,11 +83,12 @@ Manifest diagnostics include the manifest location and field. The following tabl
 | --- | --- |
 | `rust.type = 'rlib'` | `rust.type = 'rlib' is refused; write rust.type = 'lib'` |
 | `rust.type = 'dylib'` | `rust.type = 'dylib' is refused: Rust's dynamic library format has no stable interface between compiler versions; write rust.type = 'lib'` |
-| Another library type, including `cdylib`, `staticlib` or `bin` | `unsupported rust.type = 'VALUE'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
-| `[rust.build-dependencies] KEY = ...` | `rust.build-dependencies dependency 'KEY' is refused: build scripts are inert; consume a registry-adopted Loaf with recorded build facts; declare test-only requirements under [envs.test.dependencies]` |
+| `rust.type = 'cdylib'` or `rust.type = 'staticlib'` | `rust.type = 'VALUE' is not supported in 0.6; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
+| Another library type, including `bin` | `unsupported rust.type = 'VALUE'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary` |
+| `[rust.build-dependencies] KEY = ...` | `rust.build-dependencies dependency 'KEY' is not supported in 0.6: build scripts are inert; consume a registry-adopted Loaf with recorded build facts; declare test-only requirements under [envs.test.dependencies]` |
 | `[build-dependencies] KEY = ...` | The same detail with `build-dependencies` as the field. An empty table names the table without a dependency key. |
-| `[[rust.link]] name='NAME', kind='KIND'` | `rust.link library 'NAME' with kind 'KIND' is refused; consume a registry-adopted Loaf with a recorded link fact` |
-| An empty `rust.link` array | `rust.link is refused; consume a registry-adopted Loaf with a recorded link fact` |
+| `[[rust.link]] name='NAME', kind='KIND'` | `rust.link library 'NAME' with kind 'KIND' is not supported in 0.6; consume a registry-adopted Loaf with a recorded link fact` |
+| An empty `rust.link` array | `rust.link is not supported in 0.6; consume a registry-adopted Loaf with a recorded link fact` |
 | Local `rust.build-script = true` | `rust.build-script = true: NAME requires a recorded build fact for this exact binding; consume a registry-adopted Loaf with that fact; local build scripts are inert` |
 | An unsupported Rust edition | `unsupported Rust edition` |
 | Another unsupported field | `intent is outside local intake` |

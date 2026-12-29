@@ -574,7 +574,8 @@ pub def resolve_registry(
 ) -> Result[RegistryUnits, str]:
     """
     Resolve exact registry producers without importing their payloads, as `oven lock` requires. With `root`, only the
-    root facet's requirements are the project's own; without it, every requirement is.
+    root facet's requirements are the project's own; without it, every requirement is. A miss names the requested
+    unit and states that selection did not consult registry transport; it cannot start an online fallback.
     """
     mut demands: list[RegistryDemand] = []
     for facet in facets:
@@ -586,7 +587,9 @@ pub def resolve_registry(
                     direct=root == "" or facet.project == root,
                 ),
             )
-    return registry.select(demands, profile)
+    return registry.select(demands, profile).map_err(
+        (reason) => f"{reason}\n  = note: the registry was not consulted; this build selects installed compiled units",
+    )
 
 
 pub def registry_features(value: JsonValue) -> Result[list[str], str]:

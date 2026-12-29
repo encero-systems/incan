@@ -265,7 +265,10 @@ def validate_library_type(value: str, manifest: str) -> Result[None, IntakeError
     if value in ["lib", "proc-macro"]:
         return Ok(None)
     mut detail = f"unsupported rust.type = '{value}'; write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary"
-    if value == "rlib":
+    if value in ["cdylib", "staticlib"]:
+        detail = f"rust.type = '{value}' is not supported in 0.6; "
+        detail += "write 'lib' or 'proc-macro', or declare [[rust.bin]] for a binary"
+    elif value == "rlib":
         detail = "rust.type = 'rlib' is refused; write rust.type = 'lib'"
     elif value == "dylib":
         detail = "rust.type = 'dylib' is refused: Rust's dynamic library format has no stable interface "
@@ -285,7 +288,7 @@ def build_dependency_refusal(
         located.append(alias)
         named += f" dependency '{alias}'"
     mut detail = (
-        f"{named} is refused: build scripts are inert; "
+        f"{named} is not supported in 0.6: build scripts are inert; "
         + "consume a registry-adopted Loaf with recorded build facts"
     )
     detail += "; declare test-only requirements under [envs.test.dependencies]"
@@ -307,7 +310,7 @@ def refuse_native_link(facet: Dict[str, TomlValue], manifest: str) -> Result[Non
         name = required(entry, "name", manifest, field)?
         kind = required(entry, "kind", manifest, field)?
         named += f" library '{name}' with kind '{kind}'"
-    detail = f"{named} is refused; consume a registry-adopted Loaf with a recorded link fact"
+    detail = f"{named} is not supported in 0.6; consume a registry-adopted Loaf with a recorded link fact"
     return Err(refusal(manifest, field, IntakeErrorKind.Unsupported, detail))
 
 
