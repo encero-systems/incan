@@ -1,15 +1,23 @@
 """Native build records preserve typed facts and replace earlier storage without admitting its contents."""
 
+from std.fs import Path
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from native_record_codec import encode_record
 from files import json_text, parse_json, read_bytes, write
 from scratch import scratch_directory
 from pub::incan_platform.error_text import io_result
 from native_receipt_records import NativeUnitReceipt
-from native_plan_records import NativeCallerPlan, WorkerCallerSelection
+from native_plan_records import PLAN_TYPE, SELECTION_TYPE, NativeCallerPlan, WorkerCallerSelection, plan_descriptions
 from native_worker_records import NativeWorkerCompletion
-from native_unit_records import NativeBinding
+from native_unit_records import BINDING_TYPE, NativeBinding, binding_descriptions
+from registry_build_records import RegistryBuildInput, retain_registry_inputs
+from registry_units import RegistryUnit, RegistryUnits
+from unit_publication import record_payload, verified_payload
+from json_fields import required_items, required_text, string_value
 from rust_build import BuiltUnit
 from rust_unit_receipts import (
-    publish_receipt, read_receipt, read_receipt_bindings, publish_worker_inputs, read_worker_inputs,
+    publish_receipt, read_receipt, read_receipt_bindings, publish_worker_inputs, read_worker_inputs, receipt_report,
 )
 from rust_worker_reply import RustWorkerReply, publish_worker_reply, read_worker_reply, worker_completion
 
@@ -77,6 +85,7 @@ pub def test_native_receipts_and_worker_completions() -> Result[None, str]:
     dependencies = dependency_receipt.selected(inputs, true)?
     assert selected.users.equals(callers.users) and selected.providers.equals(callers.providers)
     assert len(dependencies) == 1 and dependencies["facet"].artifact == artifact.0
+    registry_receipt_round_trip(root, artifact)?
     # 3. A scheduler always launches the work again when no current completion is present.
     earlier = root.joinpath("worker.result.json")
     reply = root.joinpath("worker.result.crumb")
@@ -101,4 +110,60 @@ pub def test_native_receipts_and_worker_completions() -> Result[None, str]:
     )
     io_result(reply.write_bytes(invalid.encode()?))?
     assert read_worker_reply(reply, "facet").is_err()
+    return Ok(None)
+
+
+def registry_receipt_round_trip(root: Path, artifact: Path) -> Result[None, str]:
+    """Retain registry facts, distinguish producer profiles, and miss then replace the earlier typed receipt."""
+    # Registry provenance survives the same receipt and report; requested release is not a debug producer's profile.
+    record_payload(artifact, "sha256:producer")?
+    registry = RegistryBuildInput(
+        loaf="crates-io/serde_json", version="1.0.151", checksum="sha256:source", domain="target",
+        features=["default", "raw_value", "std", "unbounded_depth"], target="aarch64-apple-darwin",
+        profile="debug", entry="sha256:entry", producer="sha256:producer", dependencies=["sha256:dependency"],
+        artifact=artifact.0, payload=verified_payload(artifact)?.payload,
+    )
+    selected = RegistryUnits(units=[RegistryUnit(
+        loaf=registry.loaf, version=registry.version, domain=registry.domain, directory=root.0,
+        features=registry.features, entry=registry.entry, dependencies=registry.dependencies,
+        profile=registry.profile, source_digest=registry.checksum, target=registry.target, artifact=artifact.0,
+    )], search=[])
+    captured = retain_registry_inputs(selected)?
+    assert captured == [registry], "capture changed an already selected producer or its authenticated payload"
+    encoded_registry = NativeUnitReceipt.retain({}, registry_units=captured)?.encode()?
+    decoded_registry = NativeUnitReceipt.decode(encoded_registry)?.registry_units
+    assert decoded_registry == [registry], "the typed receipt lost a selected registry fact"
+    document = receipt_report(NativeUnitReceipt(units=[], registry_units=decoded_registry))?
+    reported = required_items(document, "registry_units")?
+    assert len(reported) == 1
+    for field, expected in [
+        ("loaf", registry.loaf),
+        ("version", registry.version),
+        ("checksum", registry.checksum),
+        ("domain", registry.domain),
+        ("target", registry.target),
+        ("profile", "debug"),
+        ("entry", "sha256:entry"),
+        ("producer", "sha256:producer"),
+        ("artifact", artifact.0),
+        ("payload", registry.payload),
+    ]:
+        assert required_text(reported[0], field)? == expected, field
+    assert [string_value(item)? for item in required_items(reported[0], "features")?] == registry.features
+    assert [string_value(item)? for item in required_items(reported[0], "dependencies")?] == registry.dependencies
+    prior = root.joinpath("prior-units.crumb")
+    descriptions = [model_description(b"nrcpt_\x00", "incan.oven.native-unit-receipt/1", [
+        ModelField(identity=b"plan__", name="plan", storage=f"option<{PLAN_TYPE}>"),
+        ModelField(identity=b"select", name="selection", storage=f"option<{SELECTION_TYPE}>"),
+        ModelField(identity=b"units_", name="units", storage=f"list<{BINDING_TYPE}>"),
+    ])] + binding_descriptions() + plan_descriptions()
+    earlier = encode_record(b"nrcpt_\x00", descriptions, Value.Record([
+        required_value(b"plan__", Value.NoneValue),
+        required_value(b"select", Value.NoneValue),
+        required_value(b"units_", Value.List([])),
+    ]))?
+    io_result(prior.write_bytes(earlier))?
+    assert read_receipt_bindings(prior)?.is_none(), "the earlier typed receipt supplied reusable state"
+    publish_receipt(prior, {}, registry_units=[registry])?
+    assert NativeUnitReceipt.decode(read_bytes(prior)?)?.registry_units == [registry]
     return Ok(None)

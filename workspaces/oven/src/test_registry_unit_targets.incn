@@ -17,6 +17,7 @@ pub def test_a_darwin_target_unit_does_not_stand_for_a_windows_unit() -> Result[
     """A target-domain unit compiled for an Apple target is never linked into a Windows binary."""
     darwin = unit("target", DARWIN)
     assert not darwin.compiled_for(WINDOWS, DARWIN), "a darwin unit was taken for a Windows binding"
+    assert darwin.compiled_target(WINDOWS) == DARWIN, "a recorded target was replaced by the host"
     assert darwin.compiled_for(DARWIN, DARWIN), "a darwin unit was refused for its own target"
     return Ok(None)
 
@@ -31,6 +32,7 @@ pub def test_a_host_domain_unit_stands_for_any_target() -> Result[None, str]:
 pub def test_a_unit_without_a_recorded_target_stands_for_the_host_target_only() -> Result[None, str]:
     """A unit of a closure that named no target was built natively: it serves the host's target and no other."""
     legacy = unit("target", "")
+    assert legacy.compiled_target(DARWIN) == DARWIN, "the legacy native target is not the toolchain host"
     assert legacy.compiled_for(DARWIN, DARWIN), "a native unit was refused for its host's target"
     assert not legacy.compiled_for(WINDOWS, DARWIN), "a native unit was taken for another target"
     return Ok(None)

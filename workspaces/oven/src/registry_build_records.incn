@@ -1,0 +1,114 @@
+"""The exact compiled registry inputs retained by native receipts and projected by the existing caller-plan report."""
+
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import items, text
+from native_unit_records import record_fields, read_texts, texts
+from registry_units import RegistryUnits, sole_library
+from unit_publication import verified_payload
+from target_selection import build_host
+
+pub const REGISTRY_INPUT_ROW: bytes = b"nregin\x00"
+pub const REGISTRY_INPUT_TYPE: str = "record@6e726567696e"
+
+
+@derive(Eq)
+pub model RegistryBuildInput:
+    """One selected producer, its source and compilation identity, and its authenticated library payload."""
+
+    pub loaf: str
+    pub version: str
+    pub checksum: str
+    pub domain: str
+    pub features: list[str]
+    pub target: str
+    pub profile: str
+    pub entry: str
+    pub producer: str
+    pub dependencies: list[str]
+    pub artifact: str
+    pub payload: str
+
+    pub def value(self) -> Value:
+        """Store each fact by field identity rather than retaining report text or field names."""
+        return Value.Record([
+            required_value(b"artifa", Value.Text(self.artifact)),
+            required_value(b"checks", Value.Text(self.checksum)),
+            required_value(b"depend", texts(self.dependencies)),
+            required_value(b"domain", Value.Text(self.domain)),
+            required_value(b"entry_", Value.Text(self.entry)),
+            required_value(b"featur", texts(self.features)),
+            required_value(b"loaf__", Value.Text(self.loaf)),
+            required_value(b"paylod", Value.Text(self.payload)),
+            required_value(b"produc", Value.Text(self.producer)),
+            required_value(b"profil", Value.Text(self.profile)),
+            required_value(b"target", Value.Text(self.target)),
+            required_value(b"versio", Value.Text(self.version)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[RegistryBuildInput, str]:
+        """Restore the selected facts without selecting another graph or reopening library bytes."""
+        fields = record_fields(value)?
+        return Ok(RegistryBuildInput(
+            loaf=text(fields[b"loaf__"])?, version=text(fields[b"versio"])?, checksum=text(fields[b"checks"])?,
+            domain=text(fields[b"domain"])?, features=read_texts(fields[b"featur"])?,
+            target=text(fields[b"target"])?, profile=text(fields[b"profil"])?, entry=text(fields[b"entry_"])?,
+            producer=text(fields[b"produc"])?,
+            dependencies=read_texts(fields[b"depend"])?, artifact=text(fields[b"artifa"])?,
+            payload=text(fields[b"paylod"])?,
+        ))
+
+    pub def document(self) -> JsonValue:
+        """Project this receipt row onto the existing public JSON report boundary."""
+        return JsonValue.object({
+            "loaf": JsonValue.string(self.loaf), "version": JsonValue.string(self.version),
+            "checksum": JsonValue.string(self.checksum), "domain": JsonValue.string(self.domain),
+            "features": JsonValue.array([JsonValue.string(feature) for feature in self.features]),
+            "target": JsonValue.string(self.target), "profile": JsonValue.string(self.profile),
+            "entry": JsonValue.string(self.entry), "producer": JsonValue.string(self.producer),
+            "dependencies": JsonValue.array([JsonValue.string(entry) for entry in self.dependencies]),
+            "artifact": JsonValue.string(self.artifact), "payload": JsonValue.string(self.payload),
+        })
+
+
+pub def retain_registry_inputs(registry: RegistryUnits) -> Result[list[RegistryBuildInput], str]:
+    """Capture the already selected closure once; frozen installation admission supplies each payload digest."""
+    mut inputs: list[RegistryBuildInput] = []
+    host = build_host()
+    for unit in registry.units:
+        artifact = sole_library(unit)?
+        proof = verified_payload(Path(artifact))?
+        inputs.append(RegistryBuildInput(
+            loaf=unit.loaf, version=unit.version, checksum=unit.source_digest, domain=unit.domain,
+            features=sorted(unit.features), target=unit.compiled_target(host), profile=unit.profile,
+            entry=unit.identity(), producer=proof.identity,
+            dependencies=unit.dependencies, artifact=artifact, payload=proof.payload,
+        ))
+    return Ok(inputs)
+
+
+pub def restore_registry_inputs(value: Value) -> Result[list[RegistryBuildInput], str]:
+    """Materialize the receipt's typed registry roster in its recorded deterministic order."""
+    return Ok([RegistryBuildInput.restore(item)? for item in items(value)?])
+
+
+pub def registry_input_description() -> Description:
+    """Declare every retained registry fact in the native receipt's current referenced dictionary."""
+    return model_description(REGISTRY_INPUT_ROW, "incan.oven.registry-build-input/1", [
+        ModelField(identity=b"artifa", name="artifact", storage="string"),
+        ModelField(identity=b"checks", name="checksum", storage="string"),
+        ModelField(identity=b"depend", name="dependencies", storage="list<string>"),
+        ModelField(identity=b"domain", name="domain", storage="string"),
+        ModelField(identity=b"entry_", name="entry", storage="string"),
+        ModelField(identity=b"featur", name="features", storage="list<string>"),
+        ModelField(identity=b"loaf__", name="loaf", storage="string"),
+        ModelField(identity=b"paylod", name="payload", storage="string"),
+        ModelField(identity=b"produc", name="producer", storage="string"),
+        ModelField(identity=b"profil", name="profile", storage="string"),
+        ModelField(identity=b"target", name="target", storage="string"),
+        ModelField(identity=b"versio", name="version", storage="string"),
+    ])

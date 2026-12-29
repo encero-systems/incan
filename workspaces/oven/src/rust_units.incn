@@ -106,7 +106,7 @@ from rust_scheduler import RustUnitSchedule, blocking_unit, scheduler_executable
 from rust_compile_memory import CompileMemory, SerialSampler, UnitMemoryStore, directly_compiled
 from rust_scheduler_workers import ActiveRustUnits, RunningUnit
 from rust_unit_receipts import (
-    baked_caller_plan, read_receipt, publish_receipt, publish_worker_inputs, read_worker_inputs,
+    baked_caller_plan, read_receipt, publish_registry_receipt, publish_worker_inputs, read_worker_inputs,
 )
 from apple_sdk import defer_sdk_link_diagnostic
 from rust_worker_reply import RustWorkerReply, completed_scheduled_unit
@@ -212,9 +212,8 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
         return Err(f"{len(reports)} of {len(facets)} Rust units did not compile:\n\n{body}")
     # 4. The libraries that were built are recorded, so a later code graph finds them without scanning directories. A
     #    graph whose every unit was installed compiled nothing here, so nothing has created the directory yet.
-    io_result(output.mkdir(true, true))?
     plan = baked_caller_plan(facets, built, callers)?
-    publish_receipt(output.joinpath("units.crumb"), built, plan)?
+    publish_registry_receipt(output, built, build_request.registry, plan)?
     return Ok(binaries)
 
 
@@ -573,6 +572,7 @@ def build_prepared_dependencies(
         unit = prepare_unit_library(facet, declared, output, dependency_request, built, search, callers, not own)?
         built[facet.key()] = unit
         search = search + [unit.directory] + unit.search
+    publish_registry_receipt(output, built, dependency_request.registry)?
     return Ok(built)
 
 

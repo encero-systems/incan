@@ -1,5 +1,5 @@
 //! The read-only reader of layout 8, the graph layout before typed columns, kept so that a graph a published Loaf
-//! carries in that layout stays readable. Historical Bakery graphs also use this reader.
+//! carries in that layout stays readable.
 //!
 //! After the origins row, layout 8 holds a record directory (shared field names, record kinds and paged ranges) and
 //! then one Crumb row per record. Each row's model wraps a 32-byte digest of the record's identity and a Crumb
@@ -160,7 +160,7 @@ impl RowModel {
         })
     }
 
-    /// Admit the model, identity and wire fields before either consumer sees the projected record.
+    /// Admit the model, identity and wire fields before projecting a published layout-8 graph record.
     pub(in crate::artifact) fn decode(
         &self,
         row: &[u8],

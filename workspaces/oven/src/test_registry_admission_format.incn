@@ -1,0 +1,41 @@
+"""Expose the typed closure writer and compiled registry reader disagreement before three-route parity (#3536)."""
+
+from rust::incan_std_testing import TestEnv
+from std.testing import xfail
+from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import ClosureCompiler, ClosureResult, RecordCodec
+from rust_registry import read_registry_units
+from rust_target import compiler_version, target_configuration
+from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
+from unit_freshness import compiler_fingerprint
+
+
+@xfail("#3536: closure_output writes typed ClosureResult records but rust_registry still opens JSON")
+pub def test_the_registry_reader_accepts_the_typed_closure_writer(mut env: TestEnv) -> Result[None, str]:
+    """
+    1. Write a typed empty closure with the production writer's exact model and codec.
+    2. Require the compiled registry reader to consume it without a JSON compatibility projection.
+
+    No native producer is fabricated here. This isolates the format disagreement that prevents the complete route
+    comparison; it is not evidence that registry producer receipts or compiler records have been admitted.
+    The existing file-statement case separately authenticates these typed payloads, so xfail cannot hide that check.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    env.set("INCAN_BAKERY", root.joinpath("registry-bakery").0)
+    # 1. closure_output.write_result uses this exact typed codec, with no older JSON alternative.
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    document = ClosureResult(profile="release", toolchain=ClosureCompiler(
+        rustc=compiler_version(rustc)?.split("\n")[0].strip(), target=configuration.triple,
+        compiler=compiler_fingerprint(toolchain)?,
+    ), locks=[], units=[], externs=[], refused=[], release_roots=None)
+    encoded = RecordCodec.comic([document])?
+    closure = root.joinpath("closure.comic")
+    io_result(closure.write_bytes(encoded))?
+    # 2. A typed writer and its production reader must agree before root-by-root parity can be tested.
+    registry = read_registry_units(closure, use_project_lock=false)?
+    assert len(registry.units) == 0, "an empty closure admitted a native producer"
+    return Ok(None)

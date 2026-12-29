@@ -141,23 +141,14 @@ pub fn store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Render selected committed records, using the historical decoder only for historical Bakery rows.
+/// Render selected committed typed records, refusing any arguments beyond the input, source root and field map.
 pub fn read_store_rows(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    use incan_codegraph::artifact::{project_legacy_store_rows, project_store_rows};
-    let mut output = BufWriter::new(std::io::stdout().lock());
-    match arguments {
-        [input, root, fields] => {
-            let file = BufReader::new(std::fs::File::open(input)?);
-            project_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
-        }
-        [input, root, fields, mode] if mode == "legacy" => {
-            let file = BufReader::new(std::fs::File::open(input)?);
-            project_legacy_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
-        }
-        _ => {
-            return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON [legacy]".into());
-        }
+    let [input, root, fields] = arguments else {
+        return Err("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON".into());
     };
+    let file = BufReader::new(std::fs::File::open(input)?);
+    let mut output = BufWriter::new(std::io::stdout().lock());
+    incan_codegraph::artifact::project_store_rows(file, Path::new(root), &serde_json::from_str(fields)?, &mut output)?;
     output.flush()?;
     Ok(())
 }
@@ -191,4 +182,28 @@ pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     output.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Reject removed modes and every wrong arity before opening the input or decoding the field map.
+    #[test]
+    fn store_row_projection_requires_exactly_three_arguments() {
+        let arguments = ["missing-input", ".", "{}", "legacy", "extra"].map(str::to_owned);
+        for count in [0, 1, 2, 4, 5] {
+            let error = super::read_store_rows(&arguments[..count])
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON")
+            );
+        }
+        let unknown = ["missing-input", ".", "{}", "unknown"].map(str::to_owned);
+        let error = super::read_store_rows(&unknown).err().map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("usage: --read-codegraph-store-rows INPUT ROOT FIELDS_JSON")
+        );
+    }
 }
