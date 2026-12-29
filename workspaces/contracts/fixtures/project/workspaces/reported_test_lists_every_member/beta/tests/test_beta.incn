@@ -1,0 +1,8 @@
+"""The beta member's test."""
+
+from std.environ import get
+
+
+def test_member() -> None:
+    """Read the granted variable, one checked operation."""
+    assert get("REPORT_MEMBER").is_ok()

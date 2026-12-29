@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use incan_authority::receipt_records::PROGRAM_RECEIPT_BYTES;
 pub(super) use incan_authority::run_evidence::RUN_EVIDENCE_BYTES;
-use incan_authority::run_evidence::{DeliveredProgram, LaunchRecord, encode_program, encode_run_end};
+use incan_authority::run_evidence::{
+    DeliveredProgram, LaunchRecord, encode_member_end, encode_member_start, encode_program, encode_run_end,
+    encode_selection,
+};
 
 use crate::stream_drain::{Drain, Drained, Limit, Stop};
 
@@ -110,10 +113,35 @@ impl<W: Write + Send + 'static> RunReceipts<W> {
             .map_err(|_| io::Error::other("a drain panicked while sending evidence"))
     }
 
+    /// Say which workspace members this Oven selected, in the order it runs them, before it starts any.
+    pub(crate) fn members_selected(&self, names: Vec<String>) -> io::Result<()> {
+        lock(&self.out).write_all(&encode_selection(names).map_err(io::Error::other)?)
+    }
+
+    /// Say that the Oven of the selected member `name` starts next and writes until [`Self::member_ended`].
+    pub(crate) fn member_begins(&self, name: &str) -> io::Result<()> {
+        lock(&self.out).write_all(&encode_member_start(name.to_owned()).map_err(io::Error::other)?)
+    }
+
+    /// Say that the Oven of the selected member `name` has ended, after everything it sent. A frame that cannot be
+    /// written leaves the run without its last count too, so its report is incomplete.
+    pub(crate) fn member_ended(&self, name: &str) {
+        if let Ok(frame) = encode_member_end(name.to_owned()) {
+            let _ = lock(&self.out).write_all(&frame);
+        }
+    }
+
     /// The next program's place in launch order, from 1.
     fn place(&mut self) -> u64 {
         self.launched += 1;
         self.launched
+    }
+}
+
+impl RunReceipts<File> {
+    /// A handle of the pipe this run's evidence goes to, for another Oven to write while this one waits for it.
+    pub(crate) fn evidence_pipe(&self) -> io::Result<File> {
+        lock(&self.out).try_clone()
     }
 }
 

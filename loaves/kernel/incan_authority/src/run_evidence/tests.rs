@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use super::{DeliveredProgram, LaunchRecord, encode_program, encode_run_end, read_run_evidence};
+use super::{
+    DeliveredProgram, LaunchGap, LaunchRecord, Launches, encode_member_end, encode_program, encode_run_end,
+    read_run_evidence,
+};
 use crate::AuthorityMode;
 use crate::authority::{InvocationAuthority, ScopeConstraint, ScopeMatch, ScopedGrant};
 use crate::receipts::tests::host_identity;
@@ -54,8 +57,7 @@ fn the_launch_record_renders_the_issued_grant() {
     assert!(standalone.requested.is_empty() && standalone.granted.is_empty());
 }
 
-/// Programs' frames and the launcher's last frame read back as written, in launch order whatever order the frames
-/// came in.
+/// Programs' frames and the launcher's last frame read back as written, in the order the frames came in.
 #[test]
 fn evidence_reads_back_as_written() -> Result<(), String> {
     let second = DeliveredProgram {
@@ -77,12 +79,79 @@ fn evidence_reads_back_as_written() -> Result<(), String> {
     let mut stream = encode_program(second.clone())?;
     stream.extend(encode_program(first.clone())?);
     stream.extend(encode_run_end(2)?);
-    let evidence = read_run_evidence(&stream, false);
-    assert_eq!(evidence.programs, [first, second]);
-    assert_eq!(evidence.launched, Some(2));
+    let mut programs = Vec::new();
+    let evidence = read_run_evidence(&stream, false, |_, program| programs.push(program));
+    assert_eq!(programs, [second, first]);
+    assert_eq!(
+        evidence.launches,
+        Launches {
+            counted: Some(2),
+            reported: 2
+        }
+    );
+    assert!(evidence.members.is_empty());
     assert_eq!(evidence.refused, None);
-    let cut = read_run_evidence(stream.get(..stream.len() - 1).unwrap_or_default(), true);
-    assert_eq!((cut.launched, cut.over, cut.programs.len()), (None, true, 2));
+    let mut read = 0;
+    let cut = read_run_evidence(stream.get(..stream.len() - 1).unwrap_or_default(), true, |_, _| {
+        read += 1
+    });
+    assert_eq!(
+        (cut.launches.gap(), cut.over, read),
+        (Some(LaunchGap::NoCount), true, 2)
+    );
     assert!(cut.refused.is_some());
+    Ok(())
+}
+
+/// Each member's Oven counts from 1, and its programs are numbered on after the members before it, one that ended
+/// without its last frame included.
+#[test]
+fn programs_are_numbered_on_across_members() -> Result<(), String> {
+    let program = |place| {
+        encode_program(DeliveredProgram {
+            place,
+            launch: LaunchRecord::of(&InvocationAuthority::standalone()),
+            receipts: Vec::new(),
+            over: false,
+            fault: None,
+            silent: None,
+        })
+    };
+    let stream = [
+        program(2)?,
+        program(1)?,
+        encode_run_end(3)?,
+        encode_member_end("short".into())?,
+        program(1)?,
+        encode_member_end("killed".into())?,
+        program(1)?,
+        encode_run_end(1)?,
+        encode_member_end("whole".into())?,
+        encode_run_end(0)?,
+    ]
+    .concat();
+    let mut places = Vec::new();
+    let evidence = read_run_evidence(&stream, false, |member, program| places.push((member, program.place)));
+    assert_eq!(evidence.refused, None);
+    assert_eq!(places, [(0, 2), (0, 1), (1, 4), (2, 5)]);
+    let members = evidence
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.name.as_str(),
+                member.launches.and_then(|launches| launches.gap()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        members,
+        [
+            ("short", Some(LaunchGap::Fewer)),
+            ("killed", Some(LaunchGap::NoCount)),
+            ("whole", None)
+        ]
+    );
+    assert_eq!(evidence.launches.gap(), None);
     Ok(())
 }

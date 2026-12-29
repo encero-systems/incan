@@ -1,6 +1,6 @@
 use super::{
-    BATCH_BYTES, BatchHeader, PROGRAM_RECEIPTS, RECEIPT_SCOPE_ENTRIES, ReadAllowance, encode_batch, read_program,
-    read_program_within,
+    BATCH_BYTES, BatchHeader, PROGRAM_ENTRY_BYTES, PROGRAM_RECEIPTS, RECEIPT_SCOPE_ENTRIES, RUN_ENTRY_BYTES,
+    ReadAllowance, encode_batch, entry_cost, read_program, read_program_within,
 };
 use crate::receipts::tests::{decision, host_identity};
 use crate::receipts::{OperationReceipt, PlanValues, ReceiptFacts, ReceiptStatus, ScopeSensitivity, ScopeValue};
@@ -173,16 +173,27 @@ fn a_receipt_over_its_scope_limit_cuts_the_program_there() -> Result<(), String>
     Ok(())
 }
 
-/// The run's decoded allowance is shared by its programs: a program read once it is spent is cut at once, and an
+/// A program can keep all the receipts its count allows, and a run many programs' worth, at the size of a usual
+/// environment read, a refused one included.
+#[test]
+fn the_memory_limits_hold_the_usual_receipts() -> Result<(), String> {
+    let costs = two_receipts(1).iter().map(entry_cost).collect::<Result<Vec<_>, _>>()?;
+    let largest = costs.into_iter().max().ok_or("no receipts")?;
+    assert!(largest * PROGRAM_RECEIPTS <= PROGRAM_ENTRY_BYTES, "{largest}");
+    assert!(largest * 31_000 <= RUN_ENTRY_BYTES, "{largest}");
+    Ok(())
+}
+
+/// The run's allowance is shared by its programs: a program read once it is spent is cut at once, and an
 /// allowance is spent by what was read.
 #[test]
 fn the_run_allowance_cuts_the_program_that_passes_it() -> Result<(), String> {
     let pipe = encode_batch(header(2, true), two_receipts(1))?;
     let mut allowance = ReadAllowance::run();
-    let first = read_program_within(&pipe, &mut allowance);
+    let first = read_program_within(&pipe, &mut allowance, |receipt| receipt);
     assert_eq!((first.receipts.len(), first.cut.is_some()), (2, false));
     assert!(allowance != ReadAllowance::run());
-    let second = read_program_within(&pipe, &mut ReadAllowance::of(1));
+    let second = read_program_within(&pipe, &mut ReadAllowance::of(1), |receipt| receipt);
     assert!(second.receipts.is_empty());
     assert!(
         second

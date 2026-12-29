@@ -85,8 +85,8 @@ pub use host_conventions::{
 
 pub use program_alias::{prepare_program_alias, publish_program_alias};
 pub use receipt_pipes::{
-    ReportedRun, adopt_receipt_run, bind_receipt_pipe, finish_receipt_run, launch_receipts, reporting_receipts,
-    run_reported, standalone_receipts,
+    ReportedRun, adopt_receipt_run, bind_receipt_pipe, finish_member_receipts, finish_receipt_run, hand_on_receipt_run,
+    launch_receipts, reporting_receipts, run_reported, select_receipt_members, standalone_receipts,
 };
 mod access_checks;
 mod closing;

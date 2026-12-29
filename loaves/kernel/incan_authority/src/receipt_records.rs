@@ -28,24 +28,22 @@ pub const PROGRAM_RECEIPTS: usize = 16_384;
 pub const RECEIPT_SCOPE_ENTRIES: usize = 16;
 /// The most bytes one text of a receipt may hold, checked as it is read.
 pub const RECEIPT_TEXT_BYTES: usize = 1_024;
-/// The most memory one program's receipts may take: decoded, in the report's tree and in its printed text, as
-/// [`decoded_cost`] accounts them.
-pub const PROGRAM_DECODED_BYTES: usize = 160 * 1_048_576;
-/// The most memory a whole run's receipts may take, accounted the same way.
-pub const RUN_DECODED_BYTES: usize = 256 * 1_048_576;
+/// The most memory one program's receipts may take as the report holds them, as [`entry_cost`] accounts them: 2 KiB for
+/// each of [`PROGRAM_RECEIPTS`], where a typical receipt takes about 1.2 KiB.
+pub const PROGRAM_ENTRY_BYTES: usize = 32 * 1_048_576;
+/// The most memory a whole run's receipts may take, accounted the same way: about 56,000 typical receipts.
+pub const RUN_ENTRY_BYTES: usize = 64 * 1_048_576;
 /// The values decoding one batch frame may make; a full batch of receipts makes a few tens of thousands.
 const BATCH_ELEMENTS: u64 = 131_072;
-/// What one receipt takes beside its texts, at most, from the sizes of the structures that hold it. A JSON object of up
-/// to 11 keys is one 640-byte tree node plus 16 bytes a key; a slot in a growing list counts three times, for its spare
-/// room and the copy made as it grows. The decoded receipt (310), its two objects, their keys and small texts (1,600),
-/// its slot and its id where it was refused (360), a refused group of its own (950), and 580 bytes of printed lines in
-/// a buffer that grows by doubling (1,750).
-const RECEIPT_SHARE: usize = 5_120;
-/// What one scope entry takes beside its texts, counted the same way: the decoded value and its object (850), a
-/// withheld group of its own (930), and 350 bytes of printed lines (1,050).
-const SCOPE_SHARE: usize = 3_072;
-/// How often a printed byte is counted, for the text buffer's spare room and the copy made as it grows.
-const PRINTED_COPIES: usize = 3;
+/// What one receipt takes in the report beside its texts, at most, from the sizes of the structures that hold it. Its
+/// 88-byte entry counts three times, for the spare room of a growing list and the copy made as it grows (264); three
+/// allocations round up to 16 bytes (48); a refused group of its own is a 64-byte tree slot, a tree node being at least
+/// five elevenths full, with its share of the nodes above (176), a first list of four ids (64) and a rounded text (16);
+/// and its id prints as at most 38 bytes in the one line group that is printed whole, held four times (152).
+const RECEIPT_SHARE: usize = 768;
+/// What one scope entry takes beside its texts, counted the same way: its 56-byte value, in a list of exact length,
+/// two rounded texts (32), and a withheld group of its own (176) with two rounded texts (32).
+const SCOPE_SHARE: usize = 320;
 
 const BATCH_KEY: &[u8] = b"rcbtch\0";
 const BATCH_MODEL: &str = "incan.runtime.receipt-batch/1";
@@ -80,11 +78,11 @@ pub struct BatchHeader {
     pub last: bool,
 }
 
-/// One program's pipe, read once: every receipt it delivered and what its last header said.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ProgramReceipts {
+/// One program's pipe, read once: every receipt it delivered, as its reader keeps one, and what its last header said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramReceipts<R = OperationReceipt> {
     /// The delivered receipts, in the order they arrived, at most [`PROGRAM_RECEIPTS`].
-    pub receipts: Vec<OperationReceipt>,
+    pub receipts: Vec<R>,
     /// What the last batch read said, with the totals of the programs that wrote to the pipe before its writer.
     pub header: Option<BatchHeader>,
     /// How many batches were read.
@@ -148,22 +146,36 @@ pub fn encode_batch(header: BatchHeader, receipts: Vec<OperationReceipt>) -> Res
     encode_frame(&batch_channel(), records, BATCH_BYTES)
 }
 
-/// Read every frame one program delivered, in order, under a run's [`ReadAllowance`] of its own. See
-/// [`read_program_within`].
+/// Read every frame one program delivered, in order, keeping each receipt as decoded, under a run's [`ReadAllowance`]
+/// of its own. See [`read_program_within`].
 pub fn read_program(data: &[u8]) -> ProgramReceipts {
-    read_program_within(data, &mut ReadAllowance::run())
+    read_program_within(data, &mut ReadAllowance::run(), |receipt| receipt)
 }
 
 /// Read every frame one program delivered, in order. Reading stops at the first frame that is longer than a batch may
 /// be or that is not one this module writes, such as the cut-off tail of a program killed while writing; what came
-/// before is kept. At most [`PROGRAM_RECEIPTS`] receipts are kept. A receipt over [`RECEIPT_SCOPE_ENTRIES`] scope
-/// entries or [`RECEIPT_TEXT_BYTES`] in one text, or past [`PROGRAM_DECODED_BYTES`] or the run's `allowance`, cuts the
-/// program's receipts there, with the reason in [`ProgramReceipts::cut`].
-pub fn read_program_within(data: &[u8], allowance: &mut ReadAllowance) -> ProgramReceipts {
+/// before is kept. One batch is decoded at a time, and `keep` turns each of its receipts into what the reader keeps of
+/// it. At most [`PROGRAM_RECEIPTS`] receipts are kept. A receipt over [`RECEIPT_SCOPE_ENTRIES`] scope entries or
+/// [`RECEIPT_TEXT_BYTES`] in one text, or past [`PROGRAM_ENTRY_BYTES`] or the run's `allowance`, cuts the program's
+/// receipts there, with the reason in [`ProgramReceipts::cut`].
+pub fn read_program_within<R>(
+    data: &[u8],
+    allowance: &mut ReadAllowance,
+    mut keep: impl FnMut(OperationReceipt) -> R,
+) -> ProgramReceipts<R> {
     let channel = batch_channel();
-    let mut program = ProgramReceipts::default();
+    let mut program = ProgramReceipts {
+        receipts: Vec::new(),
+        header: None,
+        batches: 0,
+        bytes: 0,
+        refused: None,
+        over: false,
+        cut: None,
+        mixed: false,
+    };
     let mut writers = Writers::default();
-    let mut decoded = 0_usize;
+    let mut held = 0_usize;
     let mut frames = Frames::new(data, BATCH_BYTES);
     while let Some(frame) = frames.next_frame() {
         let read = frame
@@ -186,37 +198,36 @@ pub fn read_program_within(data: &[u8], allowance: &mut ReadAllowance) -> Progra
                 program.over = true;
                 break;
             }
-            let cost = match decoded_cost(&receipt) {
+            let cost = match entry_cost(&receipt) {
                 Ok(cost) => cost,
                 Err(reason) => {
                     program.cut = Some(reason);
                     return program;
                 }
             };
-            if decoded.saturating_add(cost) > PROGRAM_DECODED_BYTES {
+            if held.saturating_add(cost) > PROGRAM_ENTRY_BYTES {
                 program.cut = Some(format!(
-                    "its receipts passed the {PROGRAM_DECODED_BYTES} bytes of memory the report allows one program"
+                    "its receipts passed the {PROGRAM_ENTRY_BYTES} bytes of memory the report allows one program"
                 ));
                 return program;
             }
             if !allowance.take(cost) {
                 program.cut = Some(format!(
-                    "the run's receipts passed the {RUN_DECODED_BYTES} bytes of memory the report allows them"
+                    "the run's receipts passed the {RUN_ENTRY_BYTES} bytes of memory the report allows them"
                 ));
                 return program;
             }
-            decoded += cost;
-            program.receipts.push(receipt);
+            held += cost;
+            program.receipts.push(keep(receipt));
         }
     }
     program
 }
 
-/// What one receipt costs the report in memory, at most: fixed shares for the receipt and each scope entry, and each
-/// text as often as it is held and printed. A text is held in the decoded receipt, in the receipt's entry, and in the
-/// group of a refused capability or withheld dimension, which repeats the capability for each scope entry. A receipt
-/// over the per-receipt limits is refused with the reason.
-fn decoded_cost(receipt: &OperationReceipt) -> Result<usize, String> {
+/// What one receipt costs the report in memory, at most: fixed shares for its entry and each scope entry, and each text
+/// as often as it is held. A text is held once in the entry, and a capability or a dimension once more in each group of
+/// a refused capability or withheld dimension. A receipt over the per-receipt limits is refused with the reason.
+fn entry_cost(receipt: &OperationReceipt) -> Result<usize, String> {
     let scope = receipt.scope();
     if scope.len() > RECEIPT_SCOPE_ENTRIES {
         return Err(format!(
@@ -234,34 +245,14 @@ fn decoded_cost(receipt: &OperationReceipt) -> Result<usize, String> {
             "a receipt holds a text over the {RECEIPT_TEXT_BYTES} bytes the report keeps"
         ));
     }
-    let entries = scope.len();
     let scopes = scope
         .iter()
-        .map(|value| {
-            SCOPE_SHARE + text_cost(value.dimension(), 3, 2) + value.value().map_or(0, |shown| text_cost(shown, 2, 1))
-        })
+        .map(|value| SCOPE_SHARE + 2 * value.dimension().len() + value.value().map_or(0, str::len))
         .sum::<usize>();
-    Ok(RECEIPT_SHARE
-        + text_cost(receipt.capability(), 3 + entries, 2 + entries)
-        + text_cost(receipt.operation(), 2, 1)
-        + scopes)
+    Ok(RECEIPT_SHARE + (2 + scope.len()) * receipt.capability().len() + receipt.operation().len() + scopes)
 }
 
-/// What `text` costs when it is held `held` times and printed `printed` times. JSON prints a control character as six
-/// bytes, and a quote or backslash as two.
-fn text_cost(text: &str, held: usize, printed: usize) -> usize {
-    let escaped = text
-        .bytes()
-        .map(|byte| match byte {
-            0..=0x1f => 6,
-            b'"' | b'\\' => 2,
-            _ => 1,
-        })
-        .sum::<usize>();
-    held * text.len() + printed * PRINTED_COPIES * escaped
-}
-
-/// How much of a run's decoded receipts the reader may still hold.
+/// How much memory a run's receipts may still take in its report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadAllowance {
     left: usize,
@@ -274,11 +265,9 @@ impl ReadAllowance {
         Self { left }
     }
 
-    /// A whole run's allowance, [`RUN_DECODED_BYTES`].
+    /// A whole run's allowance, [`RUN_ENTRY_BYTES`].
     pub const fn run() -> Self {
-        Self {
-            left: RUN_DECODED_BYTES,
-        }
+        Self { left: RUN_ENTRY_BYTES }
     }
 
     /// Spend `cost`, or refuse it and spend nothing.

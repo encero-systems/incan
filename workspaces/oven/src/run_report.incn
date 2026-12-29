@@ -13,11 +13,11 @@ from rust::std::env import current_exe
 from rust::std::io import stderr
 from rust::std::process import Stdio
 from std.fs import Path
+from rust::incan_authority::run_report import RunReport
 from pub::incan_platform.children import run_reported
 from pub::incan_platform.program_name import named_program
 from build_report import ReportRequest
 from exit_status import waited_status
-from files import write
 from home_paths import TOOLCHAIN
 from target_selection import host_program
 
@@ -30,7 +30,7 @@ pub def reported_run(surface: str, command: str, request: ReportRequest, values:
 
     1. Start the command as its own Oven invocation, with its standard output on standard error.
     2. Run it with an evidence pipe, keeping what it sends up to the report's bound.
-    3. Build the report from that evidence and write it to stdout or `--report-output`.
+    3. Build the report from that evidence and write it to stdout or `--report-output`, a few lines at a time.
     """
     # 1. On Windows the surface is the program file of that name beside this one, `oven.exe` beside `incan.exe`.
     executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
@@ -43,11 +43,22 @@ pub def reported_run(surface: str, command: str, request: ReportRequest, values:
     reported = run_reported(child).map_err((error) => f"cannot run {command}: {error}")?
     code = waited_status(reported.status(), command, f"the {command}")
     # 3. The report is built once, after every program of the run has ended.
-    text = reported.report_text(command, entry_operand(request.remaining, values), TOOLCHAIN, code)?
-    match request.output:
-        Some(destination) => write(Path(destination), text + "\n")?
-        None => println(text)
+    report = reported.report(command, entry_operand(request.remaining, values), TOOLCHAIN, code)?
+    write_report(report, request.output)?
     return Ok(code)
+
+
+def write_report(mut report: RunReport, output: Option[str]) -> Result[None, str]:
+    """Write the report to `output`, or to stdout without one, as its lines come, so its whole text is never held."""
+    match output:
+        Some(destination) =>
+            target = Path(destination).open("w").map_err((error) => f"cannot {error.message()}")?
+            while let Some(lines) = report.next_lines()?:
+                _ = target.write(lines + "\n").map_err((error) => f"cannot {error.message()}")?
+        None =>
+            while let Some(lines) = report.next_lines()?:
+                println(lines)
+    return Ok(None)
 
 
 def entry_operand(arguments: list[str], values: list[str]) -> str:

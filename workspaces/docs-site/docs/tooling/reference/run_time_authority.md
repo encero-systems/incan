@@ -6,25 +6,103 @@
 
 | Mode | An operation no grant covers | Launch | Operation receipts |
 | --- | --- | --- | --- |
-| `observe` | Runs. | Contained only under a [host ceiling](#host-ceiling). | One per checked operation, allowed or refused, with `--report json`. |
-| `permissive` | Runs. | Contained only under a host ceiling. | None. |
-| `governed` | Refused. | [Contained](#contained-launch). | One per checked operation, allowed or refused, with `--report json`. |
+| `observe` | Runs. | Contained only under a [host ceiling](#host-ceiling). | One per checked operation, refused ones included, with `--report json`. |
+| `permissive` | Runs. | Contained only under a host ceiling. | None, with or without `--report`. |
+| `governed` | Refused. | [Contained](#contained-launch). | One per checked operation, refused ones included, with `--report json`. |
 
 The default mode is `observe` for `run` and `governed` for `test`. [`--mode`](cli_reference.md#unit-options) and the manifest's [`mode`](project_configuration.md#toolincanauthority) select another. An executable that `run` or `test` did not launch, and that a contained program did not start, runs in `observe` mode with no grants and no ceiling. A child of a contained program receives that program's policy, as [Contained launch](#contained-launch) describes.
 
 A host ceiling and a [lexical restriction](#lexical-restriction) refuse what they exclude in every mode. Under a host ceiling, an operation also needs a grant in every mode. An operation covered by its grants, ceiling and restrictions may proceed in every mode.
 
-`run` and `test` with `--report json` print a run report once the command has ended, or write it to the file `--report-output PATH` names; see [Run report](#run-report). Without `--report`, no receipt is kept, and a refusal is available only through the operation's `CapabilityDenied` return value or task diagnostic, as its reference specifies.
+`run` and `test` with `--report json` print a run report once the command has ended, or write it to the file `--report-output PATH` names; [Recording by mode](#recording-by-mode) states what it holds for each mode. Without `--report`, no receipt is kept, and a refusal is available only through the operation's `CapabilityDenied` return value or task diagnostic, as its reference specifies.
 
 ## Run report
 
-`--report json` runs the command as it runs without the option, with the command's standard output on standard error, and prints one JSON document on standard output once the command has ended; `--report-output PATH` writes the document to `PATH` instead. The command's exit status is unchanged. Without `--report`, nothing is recorded and no program is given a receipt channel.
+`run` and `test` with `--report json` run the command as they do without the option, with the command's standard output on standard error, and print one JSON document on standard output once the command has ended. `--report-output PATH` writes the document to `PATH` instead. The command's exit status is unchanged. Without `--report`, no program is given a receipt channel, and no mode records anything.
 
-Each launched program's own runtime records its receipts and sends them to the Oven that launched it, over a channel of that program's own; the report states what those runtimes recorded and the launcher received. In `observe` and `governed`, every checked operation of a launched program is one receipt, also when the program handles the refusal. A receipt names the capability as a grant names it, `operation`, the requesting operation, the mode, `observed`, `allowed` or `denied`, the refusal's reason, the request's source span, and the requested scope. A launched program's own descendants have no channel of their own: when a launched program starts another program and does not take up its own channel first, the receipts that program writes are recorded under the launched program. Once a program has taken up its channel, the programs it starts have none, and their operations are not in the report. A program written in Rust, such as a `[[rust.bin]]` or a Rust test harness, is a recording program when it calls Incan code that makes a checked operation, and its receipts are in the report. A program that ends without having taken up its channel, as one that runs no Incan code does, is listed in `programs` with `"records": false` and the reason; its native code is bound by the launch's containment alone. In `permissive`, a program records no receipts, and a report whose programs all ran in `permissive` says `"authority_reporting": "disabled"`.
+### Recording by mode
 
-The requested and granted capabilities and the ceiling in the report come from the launcher's own record of the grant it issued to each program. `programs` lists each launched program in launch order with its mode, its receipt count, whether it records, and, for one that records, whether its evidence is complete. A program's evidence is complete when it delivered its final receipts, dropped none, and stayed within the bounds: 4 MiB and 16,384 receipts per program, at most 16 scope entries and 1 KiB per text in one receipt, and the memory the report allows receipts: 160 MiB per program and 256 MiB per run, counting each receipt as decoded, in the document and in its printed text. An Incan program with no checked operation delivers a final count of 0 and is complete. `complete` is `true` only when the launcher reported every program it launched and the evidence of each one that records is complete; a program that was ended before its final receipts, went past a bound, left its channel unused but held by a program it started, had several programs write to its channel at once, or was launched while 64 receipt pipes were already open makes it `false`, and each such program has a `RECEIPTS_INCOMPLETE` diagnostic that names it by its place in launch order. A run whose launcher sent no evidence, as on Windows, has the diagnostic `LAUNCHER_EVIDENCE_MISSING`.
+A receipt is the record of one checked operation of a launched program, made by that program's own runtime. With `--report json`:
 
-A receipt keeps no operation's input or result. A scope value, in a receipt or in a capability list, is shown only when it is an environment variable's name (`key` of `host.env.read`) or an HTTP method (`method` of `host.http.request`) and the program's grant names exactly that value for that capability; every other value is withheld, and the report names only its dimension. A refused operation's own diagnostic, what the program prints or returns when it is denied, is not part of the report and is unchanged by it. The report's `cost` gives the programs, receipts, batches, bytes and dropped receipts of the run.
+| Mode | A program records | The report prints |
+| --- | --- | --- |
+| `observe` | One receipt per checked operation: `observed` when the operation may proceed, `denied` when a host ceiling or a lexical restriction refuses it. | `"authority_reporting": "enabled"` and the [evidence fields](#report-fields). |
+| `governed` | One receipt per checked operation: `allowed` when the operation may proceed, `denied` when it is refused, also when the program handles the refusal. | `"authority_reporting": "enabled"` and the evidence fields. |
+| `permissive` | No receipt, also for an operation that a host ceiling or a lexical restriction refuses. | `"authority_reporting": "disabled"` and no evidence fields, when every launched program ran in `permissive`. |
+
+This is the same for `run` and `test`. They differ in the programs a report covers:
+
+- `run` launches one program, and the report has one entry in `programs`.
+- `test` launches each test process, a Loaf's Rust facet tests included, and the report has one entry for each, in launch order. A skipped test has no process, and the process that only lists a Rust facet's tests is not in the report.
+
+With a [member selection](cli_reference.md#member-selection), the members run one after another and one report covers them all: programs are numbered on from one member to the next. A selection of one member prints the report of that member's own run. When more than one member is selected, a report with the evidence fields lists each in `members` with its mode and grants, and each entry in `programs` names its member; when every program ran in `permissive`, the report has neither. When the launched programs ran in different modes, `mode` is `"mixed"`, the report has the evidence fields, and a `permissive` program's entry has `"receipts": 0`.
+
+A command that ends before it launches a program, as one that does not compile, prints `"mode": null`, an empty `programs`, and `"complete": true`.
+
+### Report fields
+
+Every report has these fields:
+
+| Field | Value |
+| --- | --- |
+| `schema_version` | `1`. |
+| `toolchain_version` | The toolchain's version. |
+| `command` | `run` or `test`. |
+| `entrypoint` | The command's `PATH` as written, or `.` without one. |
+| `mode` | The mode of the launched programs, `mixed` when they differ, or `null` when none was launched. |
+| `exit_code` | The command's exit status. |
+| `authority_reporting` | `enabled` or `disabled`. |
+| `diagnostics` | Entries with a `code` and a `message`: `COMMAND_FAILED` when the command returned a failure status, and those under [Incomplete reports](#incomplete-reports). |
+
+A report whose `authority_reporting` is `enabled` also has the evidence fields:
+
+| Field | Value |
+| --- | --- |
+| `requested_capabilities`, `granted_capabilities` | The grants the launches requested, and the effective ones, from the launcher's own record of the grant it issued to each program. |
+| `ceiling` | The host ceiling's grants. Present only when a ceiling applied. |
+| `denied_capabilities` | Each refused capability and [reason](#refusal-reasons), with the `id` of every receipt that has them. |
+| `members` | Each selected member in the order they run: `member`, its name; `mode`, `null` when it launched no program; `requested_capabilities`, `granted_capabilities` and `ceiling`, as above, of that member; `programs`, how many it launched; and `complete`, whether its evidence is. Present only when more than one member is selected. |
+| `programs` | Each launched program in launch order: `program`, its place from `1`; `member`, when more than one member is selected; `mode`; `receipts`, how many the report holds; `records`; and `complete`, or `reason` for one that does not record. |
+| `receipts` | Each receipt: `id`, the program's place and the receipt's position in it, as `1.2`; `capability`, as a grant names it; `operation`, the requesting operation; `mode`; `status`; `reason`, when refused; `source_span`, the request's `start` and `end` byte offsets; `ceiling`, whether a host ceiling bounded the decision; and `scope`. |
+| `redaction` | How many scope values were withheld, by capability and dimension. |
+| `cost` | The run's programs, receipts, receipt batches, receipt bytes and dropped receipts. |
+| `complete` | Whether the report has all the evidence of every program that records. |
+
+A receipt keeps no operation's input or result. A scope value, in a receipt or in a capability list, is shown only when it is an environment variable's name (`key` of `host.env.read`) or an HTTP method (`method` of `host.http.request`) and the program's grant names exactly that value for that capability. Every other value is withheld: its entry has the dimension, `"withheld": true` and no `value`. What a program prints or returns when an operation is refused is not part of the report.
+
+### Programs that do not record
+
+A program written in Rust, such as a `[[rust.bin]]` or a Rust test harness, records when it calls Incan code that makes a checked operation. A program that ends without having taken up its channel, as one that runs no Incan code does, has `"records": false` and a `reason` in `programs`, and does not count toward `complete`. Its native code is bound by the launch's containment alone.
+
+A program that takes up its channel closes it to the programs it starts: their operations are not in the report, and `complete` does not account for them. When a launched program starts others without having taken up its own channel, their receipts are recorded under the launched program.
+
+### Incomplete reports
+
+`complete` is `true` when the launcher reported every program it launched and each one that records delivered its final receipts, dropped none, and stayed within the limits. An Incan program with no checked operation delivers a final count of `0` and is complete.
+
+A program's evidence is incomplete when the program:
+
+- was ended before it sent its final receipts, as by a signal or a test's time limit;
+- dropped receipts because its channel was full;
+- went past one of the limits below;
+- left its channel unused but held by a program it started when the command ended;
+- had several programs write to its channel at once; or
+- was launched while 64 receipt channels were already open.
+
+Its entry in `programs` then has `"complete": false`, and a `RECEIPTS_INCOMPLETE` diagnostic names it by its place and gives the cause. Evidence of the run itself that is over its limit, unreadable, or short of a launched program has that diagnostic without a place. A run whose launcher sent no evidence, as on Windows, has the diagnostic `LAUNCHER_EVIDENCE_MISSING`. A selected member whose launcher did not report how many programs it launched, or whose end was not reported, has that diagnostic with the member's name. A selected member that was not started has a `RECEIPTS_INCOMPLETE` diagnostic with its name. When a launcher ended while it was sending evidence, the report stops there, and each member after it has a `RECEIPTS_INCOMPLETE` diagnostic with its name. Each of these makes `complete` `false`.
+
+| Limit | Value |
+| --- | --- |
+| Receipt bytes the launcher keeps of one program | 4 MiB |
+| Receipt bytes the launcher keeps of all programs whose channels are open at once | 64 MiB |
+| Evidence of one run, the receipt bytes of its programs included | 64 MiB |
+| Receipts of one program | 16,384 |
+| Memory for one program's receipts in the report | 32 MiB |
+| Memory for a run's receipts in the report | 64 MiB |
+| Scope entries in one receipt | 16 |
+| One text in a receipt | 1 KiB |
+
+Receipts are kept up to the limit that was reached. A run's limits apply to its programs in the order their channels close.
 
 ## Grant strings
 

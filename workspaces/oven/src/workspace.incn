@@ -24,6 +24,7 @@ from lock_format import LOCK_NAME, read_lock
 from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
+from pub::incan_platform.children import finish_member_receipts, hand_on_receipt_run, select_receipt_members
 from pub::incan_platform.program_name import named_program
 from target_selection import host_program
 from error_text import intake_result, json_result, toml_result
@@ -533,7 +534,9 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
     Run `command` once for each selected member, in declaration order, and return the first failing status.
 
     Each member runs as its own invocation of this program under the same surface name, with the member's path in
-    place of the selection flags, so every member gets exactly the command a single project gets.
+    place of the selection flags, so every member gets exactly the command a single project gets. In a reported run
+    each member's Oven sends the evidence of the programs it launches on this one's pipe, one member at a time, and a
+    selected member that is never started makes the report incomplete.
     """
     workspace = find_workspace(Path("."))?
     _origin, members = workspace.select_members(selection)?
@@ -554,6 +557,9 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
             passed.append(argument)
         else:
             own.append(argument)
+    select_receipt_members([member.name for member in members]).map_err(
+        (error) => f"cannot name the selected members in the run's evidence: {error}",
+    )?
     mut status: i32 = 0
     for member in members:
         operand = member_operand(command, member)?
@@ -562,8 +568,10 @@ pub def run_members(surface: str, command: str, selection: Selection) -> Result[
         mut child = named_program(program, host_program(surface))
         for argument in [command] + own + [operand] + passed:
             child.arg(argument)
-        outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")?
-        code = waited_status(outcome, command, f"workspace member {member.name}")
+        hand_on_receipt_run(child, member.name).map_err((error) => f"cannot hand on the run's evidence pipe: {error}")?
+        outcome = child.status().map_err((error) => f"cannot run {command} for member {member.name}: {error}")
+        finish_member_receipts(member.name)
+        code = waited_status(outcome?, command, f"workspace member {member.name}")
         if code != 0 and status == 0:
             status = code
     return Ok(status)
