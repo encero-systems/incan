@@ -863,7 +863,7 @@ mod manifest_contract {
     pub fn serialize<S: serde::Serializer>(value: &LibraryManifest, serializer: S) -> Result<S::Ok, S::Error> {
         let raw = RawLibraryManifest::from_semantic(value);
         validate_raw_manifest(&raw).map_err(serde::ser::Error::custom)?;
-        let payload = fact_value::encode(&raw).map_err(serde::ser::Error::custom)?;
+        let payload = fact_value::encode_manifest_receipt(&raw).map_err(serde::ser::Error::custom)?;
         serializer.serialize_bytes(&payload)
     }
 

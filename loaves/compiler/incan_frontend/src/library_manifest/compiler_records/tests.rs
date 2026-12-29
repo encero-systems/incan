@@ -16,6 +16,9 @@ use crate::registry_metadata::{
 use crate::{lexer, parser, typechecker};
 use std::{fs, path::Path, sync::Arc};
 
+mod signature_transport;
+use signature_transport::check_typed_signature_transport;
+
 /// The manifest a library publishing `source` as version `version` would carry, with its checked API.
 fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
@@ -145,18 +148,14 @@ fn path_install_record_publication_and_compatibility() -> Result<(), Box<dyn std
         }
         record
     });
-    let legacy_path = root.path().join("legacy.incnlib");
-    let (legacy_archive, _) = crate::library_manifest::fact_set::encode(legacy_records.collect())?;
-    fs::write(legacy_path.with_extension(FACT_SET_EXTENSION), legacy_archive)?;
-    let from_legacy = PublishedFactSet::open(&legacy_path)?
-        .read(&key)?
-        .ok_or("predecessor archive omitted its install record")?;
-    let unpacked: super::super::install_record::LoafInstallRecord = crate::library_manifest::fact_value::decode_named(
-        RecordFamily::InstallRecord.as_str(),
-        "prices",
-        &from_legacy,
-    )?;
-    assert_eq!(unpacked, checked);
+    let refusal = crate::library_manifest::fact_set::encode(legacy_records.collect())
+        .err()
+        .ok_or("the archive published a retired generic install record")?
+        .to_string();
+    assert!(refusal.contains("install record selected form") && refusal.contains("supported form"));
+    let retired: Result<super::super::install_record::LoafInstallRecord, _> =
+        crate::library_manifest::fact_value::decode_named(RecordFamily::InstallRecord.as_str(), "prices", &before);
+    assert!(retired.is_err(), "a selected retired install form was decoded");
     for record in &converted.records {
         assert_eq!(baked.read(&record.key())?.as_deref(), Some(record.value.as_slice()));
     }
@@ -388,58 +387,6 @@ fn equal_manifests_give_equal_records_and_digests() -> Result<(), String> {
     Ok(())
 }
 
-/// A packed directory requires its admitted atlas locator and retains the original logical declaration bytes.
-fn check_typed_signature_transport() -> Result<(), Box<dyn std::error::Error>> {
-    use internal_models_native::library_fact_archive::encode_shared;
-    use internal_models_native::shared_signature_extents::{SIGNATURE_EXTENTS_FILE, SignatureExtentWriter};
-
-    let root = tempfile::tempdir()?;
-    let loaves = root.path().join("loaves");
-    let profile = loaves
-        .join(incan_semantics_core::generated_names::component("prices"))
-        .join("release");
-    fs::create_dir_all(&profile)?;
-    let path = profile.join("prices.incnlib");
-    let library = manifest(PRICES, "0.1.0")?;
-    let marker = library.publication_header()?;
-    let publication = sha256_hex(&marker);
-    let set = library.compiler_records(&publication)?;
-    let mut atlas = SignatureExtentWriter::create(&loaves)?;
-    let (archive, directory, external) = encode_shared(
-        set.records
-            .iter()
-            .map(|record| (record.key(), record.family, record.value.clone()))
-            .collect(),
-        &mut atlas,
-    )?;
-    assert!(external, "fixture did not publish positioned signatures");
-    atlas.finish()?;
-    fs::write(&path, marker)?;
-    fs::write(path.with_extension(FACT_SET_EXTENSION), &archive)?;
-    let receipt_path = path.with_extension("incnfacts");
-    let mut receipt = FactSetReceipt {
-        manifest_digest: publication.clone(),
-        record_set_payload: sha256_hex(&archive),
-        record_directory: directory,
-        record_content: set.digests.record_content,
-        semantic_facts: set.digests.semantic_facts,
-        codegen_facts: set.digests.codegen_facts,
-        signature_atlas: String::new(),
-    };
-    fs::write(&receipt_path, receipt.encode()?)?;
-    assert!(
-        PublishedFactSet::open_for_read(&path, &publication)
-            .is_err_and(|error| error.to_string().contains("missing its admitted atlas locator"))
-    );
-    receipt.signature_atlas = SIGNATURE_EXTENTS_FILE.into();
-    fs::write(&receipt_path, receipt.encode()?)?;
-    let (mut verified, _) = PublishedFactSet::open_for_read(&path, &publication)?;
-    for record in set.records {
-        assert_eq!(verified.read(&record.key())?, Some(record.value));
-    }
-    Ok(())
-}
-
 /// Two functions share one archive schema. An altered directory hash must refuse before admitting a row.
 fn check_shared_archive_schema() -> Result<(), Box<dyn std::error::Error>> {
     let set = manifest(PRICES, "0.1.0")?.compiler_records(FIRST_FILE)?;
@@ -509,10 +456,10 @@ fn check_typed_rust_constant_signatures() -> Result<(), Box<dyn std::error::Erro
             "kind": RustItemKind::Constant { type_display: type_display.to_owned() },
             "signature_digest": hex::encode(digest),
         });
-        let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+        let prior = library_fact_values::canonical_field_bytes(&library_fact_values::project(&legacy)?)?;
         let typed = library_native_constant::encode(path, type_display, &digest)?;
         assert_eq!(
-            library_fact_values::encode_embedded(&library_native_constant::read_metadata(typed.clone())?)?,
+            library_fact_values::canonical_field_bytes(&library_native_constant::read_metadata(typed.clone())?)?,
             prior
         );
         assert!(typed.len() < prior.len());
@@ -591,10 +538,10 @@ fn check_typed_rust_callable_signature() -> Result<(), Box<dyn std::error::Error
         "kind": RustItemKind::Function(signature.clone()),
         "signature_digest": hex::encode(digest),
     });
-    let prior = library_fact_values::encode_embedded(&library_fact_values::project(&legacy)?)?;
+    let prior = library_fact_values::canonical_field_bytes(&library_fact_values::project(&legacy)?)?;
     let typed = library_native_function::encode(Some(path), &signature, &digest)?;
     let fields = library_native_function::read_metadata(typed.clone())?;
-    assert_eq!(library_fact_values::encode_embedded(&fields)?, prior);
+    assert_eq!(library_fact_values::canonical_field_bytes(&fields)?, prior);
     assert!(typed.len() < prior.len());
     println!(
         "Rust callable signature logical bytes {} -> {}",
@@ -634,7 +581,7 @@ fn check_shared_implementation_signatures() -> Result<(), Box<dyn std::error::Er
         LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, encode_library_declaration,
         library_declaration_hash,
     };
-    use internal_models_native::library_fact_values::{encode_embedded, project};
+    use internal_models_native::library_fact_values::{canonical_field_bytes, project};
     use internal_models_native::library_trait_implementation;
 
     let template = RustImplTemplate {
@@ -670,10 +617,10 @@ fn check_shared_implementation_signatures() -> Result<(), Box<dyn std::error::Er
             value_path: "T".into(),
         }],
     };
-    let prior = encode_embedded(&project(&template)?)?;
+    let prior = canonical_field_bytes(&project(&template)?)?;
     let typed = library_trait_implementation::encode(&template)?;
     assert_eq!(
-        encode_embedded(&library_trait_implementation::read_metadata(typed.clone())?)?,
+        canonical_field_bytes(&library_trait_implementation::read_metadata(typed.clone())?)?,
         prior,
     );
     let row = |index, signature| {
@@ -868,11 +815,26 @@ fn check_shared_surface_archive_schema() -> Result<(), Box<dyn std::error::Error
         };
         assert!(record.value.windows(schema.len()).any(|window| window == schema));
     }
-    values.push(super::CompilerRecord {
+    let mut invalid = values.clone();
+    invalid.push(super::CompilerRecord {
         family: RecordFamily::ContractMetadata,
         index: super::REACHABLE_DECLARATION_ORDINAL,
         name: "native-overlay".into(),
         value: crate::library_manifest::fact_value::encode(&["native", "binding"])?,
+    });
+    assert!(crate::library_manifest::fact_set::encode(invalid).is_err());
+    values.push(super::CompilerRecord {
+        family: RecordFamily::ContractMetadata,
+        index: super::REACHABLE_DECLARATION_ORDINAL,
+        name: internal_models_native::library_native_paths::NATIVE_PATH_INDEX.into(),
+        value: internal_models_native::library_native_paths::encode(
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+        )?,
     });
     let (mut archive, _) = crate::library_manifest::fact_set::encode(values.clone())?;
     let roster = surface_schema_roster()?;

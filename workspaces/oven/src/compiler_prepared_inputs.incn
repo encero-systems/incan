@@ -10,6 +10,7 @@ from pub::internal_models.records import (
     ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest, RevisionEvidence, SelectedFact, selected_record_bytes,
 )
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
+from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
 
 
 model LogicalInput:
@@ -78,7 +79,7 @@ pub class PreparedBodyInput:
     pub def projected(self, key: Borrowed[RecordKey]) -> Result[StagedValue, str]:
         """Project this input under its exact owning key once. The returned shared handle keeps the logical payload
         alive across census selection and receipt reads; opaque values share their physical owner and digest."""
-        if key.identity_profile != SOURCE_PROFILE:
+        if key.identity_profile != SOURCE_PROFILE and key.identity_profile != RUST_LOOKUP_PROFILE:
             return Ok(self.physical.clone())
         mut held = self.logical.as_ref().borrow_mut()
         if let Some(value) = held.deref().value:
@@ -86,6 +87,8 @@ pub class PreparedBodyInput:
         view = match self.physical.payload_view()?:
             Some(value) => value
             None => return Err("prepared source input has no physical extent")
-        projected = source_value(key, view.0.as_bytes()).map((value) => StagedValue.create(value))
+        projected = match key.identity_profile == RUST_LOOKUP_PROFILE:
+            true => validate_rust_lookup_view(view).map((_) => self.physical.clone())
+            false => source_value(key, view.0.as_bytes()).map((value) => StagedValue.create(value))
         held.deref_mut().value = Some(projected.clone())
         return projected

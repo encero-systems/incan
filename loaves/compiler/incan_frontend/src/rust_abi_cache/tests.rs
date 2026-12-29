@@ -68,8 +68,8 @@ fn a_reexport_reads_its_definition_in_the_admitted_sets() -> Result<(), String> 
     declaration.exporting_library = Some("facade".into());
     facts.declarations.insert(alias.clone(), declaration.clone());
     let type_identity = super::RustTypeIdentity {
-        crate_id: 7,
-        local_id: 43,
+        crate_id: u64::MAX,
+        local_id: u64::MAX - 1,
     };
     facts
         .type_names
@@ -241,6 +241,18 @@ fn a_type_alias_lookup_answers_from_its_alias_payload() -> Result<(), String> {
         return Err("expected an alias type fixture".into());
     };
     info.implemented_traits[0].make_mut().definition = Some("demo::baked-implementation".to_owned());
+    let stored = super::NativeStoredField {
+        field: incan_lang::interop::metadata::RustStoredField {
+            variant: Some("Payload".into()),
+            name: "secret".into(),
+            type_display: "demo::Container<T>".into(),
+            visibility: RustVisibility::Restricted,
+        },
+        type_records: vec![LibraryDeclarationKey {
+            kind: LibraryDeclarationKind::Class,
+            identity: nominal_path.into(),
+        }],
+    };
     for (path, kind) in [
         (alias_path, LibraryDeclarationKind::TypeAlias),
         (nominal_path, LibraryDeclarationKind::Class),
@@ -258,7 +270,11 @@ fn a_type_alias_lookup_answers_from_its_alias_payload() -> Result<(), String> {
                 signature_digest: None,
                 body_digest: None,
                 references: Vec::new(),
-                fields: Vec::new(),
+                fields: if path == nominal_path {
+                    vec![stored.clone()]
+                } else {
+                    Vec::new()
+                },
             },
         );
     }
@@ -278,6 +294,11 @@ fn a_type_alias_lookup_answers_from_its_alias_payload() -> Result<(), String> {
         Some(alias)
     );
     assert_eq!(native.get_type_alias(nominal_path, &sets)?, Some(nominal));
+    let selected_storage = native
+        .get_with_origin(nominal_path, &sets)?
+        .and_then(|lookup| lookup.declaration)
+        .ok_or("the native nominal declaration was not selected")?;
+    assert_eq!(selected_storage.fields, vec![stored]);
     assert_eq!(native.get(alias_path, &sets)?.as_ref(), facts.items.get(alias_path));
     assert_eq!(native.get(object_path, &sets)?.as_ref(), facts.items.get(object_path));
     let bounded = RustAbiCache::from_facts("demo", &facts)?;

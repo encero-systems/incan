@@ -16,7 +16,8 @@ from compiler_plan_values import LOWERING_PROFILE
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, encode_record_key
 from pub::internal_models.source_value_records import source_value
-from files import json_text, parse_json, read_bytes, write
+from files import json_text, make_directory, parse_json, read_bytes, write
+from roster_read_controls import verify_roster_reads
 from json_fields import required_items, required_text
 from generic_member_record_fixture import verify_generic_receiver_dependencies
 from generic_position_controls import generic_source, verify_generic_length_fanout
@@ -777,16 +778,29 @@ pub def test_generic_body_edit_matches_cold_build() -> Result[None, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     source = root.joinpath("generic.incn")
     warm_store = root.joinpath("warm-store")
+    initial_trace = root.joinpath("initial-trace")
+    edited_trace = root.joinpath("edited-trace")
+    fresh_trace = root.joinpath("fresh-trace")
+    for trace in [initial_trace, edited_trace, fresh_trace]:
+        make_directory(trace)?
     write(source, generic_source("0"))?
-    _ = lowering_example_run(binary, source, warm_store, "1\na\n42")?
+    _ = lowering_example_run(binary, source, warm_store, "1\na\n42", trace=Some(initial_trace))?
+    initial_reads = verify_roster_reads(initial_trace)?
     write(source, generic_source("1"))?
-    _ = lowering_example_run(binary, source, warm_store, "2\nb\n42")?
+    _ = lowering_example_run(binary, source, warm_store, "2\nb\n42", trace=Some(edited_trace))?
+    edited_reads = verify_roster_reads(edited_trace)?
     plan = read_bytes(root.joinpath("native.plan"))?
     executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, warm_store)?
     io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
-    _ = lowering_example_run(binary, source, cold_store, "2\nb\n42")?
+    _ = lowering_example_run(binary, source, cold_store, "2\nb\n42", trace=Some(fresh_trace))?
+    fresh_reads = verify_roster_reads(fresh_trace)?
+    println(
+        f"roster admissions initial={initial_reads.admissions} edited={edited_reads.admissions} "
+        + f"fresh={fresh_reads.admissions}",
+    )
+    println(f"roster bytes initial={initial_reads.bytes} edited={edited_reads.bytes} fresh={fresh_reads.bytes}")
     cold_plan = read_bytes(root.joinpath("native.plan"))?
     cold_executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, cold_store)?

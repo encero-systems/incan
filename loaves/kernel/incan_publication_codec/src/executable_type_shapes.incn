@@ -1,0 +1,418 @@
+"""The checked symbol and type declarations shared by executable publication models."""
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Metadata
+from shape_declarations import ModelField, model_description, enum_schema, variant_schema
+
+pub def descriptions() -> list[Description]:
+    """Return the complete symbol and checked-type closure."""
+    return [
+        shape_canonical_symbol_id(),
+        shape_hir_source_span(),
+        shape_scope_discriminant(),
+        shape_semantic_source_target_kind(),
+        shape_symbol_namespace(),
+        shape_symbol_origin(),
+        shape_incan_callable_param(),
+        shape_incan_callable_param_kind(),
+        shape_incan_input_access(),
+        shape_incan_primitive_type(),
+        shape_incan_type(),
+        shape_numeric_type_id(),
+        shape_runtime_builtin_type(),
+        shape_lifecycle_metadata(),
+    ]
+
+def shape_canonical_symbol_id() -> Description:
+    """The exact canonical symbol id declaration."""
+    return model_description(
+            b"\x28\xcd\xd4\x29\xf7\xec\x00",
+            "checked_namespace.CanonicalSymbolId",
+            [
+                field(b"\x93\x59\xf3\xbb\x2e\xfa", "namespace", "enum@b3ba1ed741db"),
+                field(b"\x18\x1f\xdd\x46\xfc\x4a", "origin", "enum@ca6e161f17e2"),
+                field(b"\xd6\x3b\xda\xbe\x07\xa6", "declaration_name", "string"),
+                field(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@a9554703fa2e"),
+                field(
+                    b"\xe4\x71\xce\x42\x54\x5e",
+                    "scope_discriminant",
+                    "option<record@8e43e8a12056>",
+                ),
+                field(b"\xbb\xf0\x73\xbf\x62\xdc", "declaration_span", "record@74a6fa8e9339"),
+            ],
+        )
+
+def shape_hir_source_span() -> Description:
+    """The exact hir source span declaration."""
+    return model_description(
+            b"\x74\xa6\xfa\x8e\x93\x39\x00",
+            "checked_namespace.HirSourceSpan",
+            [
+                noncanonical(b"\xa2\xf1\xbb\x14\xfa\xae", "start", "u64"),
+                noncanonical(b"\xe6\xb7\xae\xff\x05\xe2", "end", "u64"),
+                field(b"\x16\x7f\x44\x8f\x11\xf3", "expansion", "option<binary>"),
+            ],
+        )
+
+def shape_scope_discriminant() -> Description:
+    """The exact scope discriminant declaration."""
+    return model_description(
+            b"\x8e\x43\xe8\xa1\x20\x56\x00",
+            "checked_namespace.ScopeDiscriminant",
+            [field(b"\xcd\x42\x40\x4d\x52\xad", "arg0", "u64")],
+        )
+
+def shape_semantic_source_target_kind() -> Description:
+    """The exact semantic source target kind declaration."""
+    return enum_schema(
+            b"\xa9\x55\x47\x03\xfa\x2e\x00",
+            "checked_namespace.SemanticSourceTargetKind",
+            [
+                variant_schema(b"\xc8\x03\x71\x03\x02\xd5", "Function", []),
+                variant_schema(b"\x5e\x2c\x61\x4c\x23\xf0", "Model", []),
+                variant_schema(b"\x4f\x3a\x9b\xd0\x03\x97", "Class", []),
+                variant_schema(b"\x2e\x7e\x82\x4e\x59\x50", "Newtype", []),
+                variant_schema(b"\x92\xe4\x38\x49\x9e\x72", "Rusttype", []),
+                variant_schema(b"\x54\x10\x8d\xaf\xaa\xc5", "Enum", []),
+                variant_schema(b"\x6b\x9d\x65\x54\x6f\xf3", "TypeAlias", []),
+                variant_schema(b"\xa4\xd5\x0f\xb8\x54\x03", "Partial", []),
+                variant_schema(b"\x3f\x19\xfe\x84\xa2\xde", "Variant", []),
+                variant_schema(b"\x28\xe3\xe4\x79\xe0\x87", "Trait", []),
+                variant_schema(b"\x5f\xaf\x58\xa6\x9d\xb5", "Capability", []),
+                variant_schema(b"\xf4\x5f\xc1\xdf\xdc\x96", "Field", []),
+                variant_schema(b"\x52\xa0\xf9\xb6\x5b\x27", "Method", []),
+                variant_schema(b"\x40\x04\x0c\xb1\x81\xf7", "Property", []),
+                variant_schema(b"\x10\x71\xe7\xae\x66\xc8", "Const", []),
+                variant_schema(b"\x1d\x2c\x73\xdc\x01\xf2", "Static", []),
+                variant_schema(b"\x8c\x31\xe6\xe7\x22\x30", "Local", []),
+                variant_schema(b"\xdd\x06\x6e\xc1\xbf\x1d", "Parameter", []),
+                variant_schema(b"\x86\xce\xc0\x81\xa5\x28", "Receiver", []),
+                variant_schema(b"\xd6\x69\x9c\x8e\x0e\x17", "GenericBinder", []),
+                variant_schema(b"\xf1\x48\x22\x4a\xe4\x4f", "Module", []),
+                variant_schema(b"\xd2\xe4\x75\xb0\x0b\xf0", "RustItem", []),
+                variant_schema(b"\xa6\xa5\x60\x71\xa4\x2b", "Builtin", []),
+                variant_schema(
+                    b"\xf9\x7e\x9d\xa0\xe3\xb8",
+                    "Other",
+                    [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+                ),
+            ],
+        )
+
+def shape_symbol_namespace() -> Description:
+    """The exact symbol namespace declaration."""
+    return enum_schema(
+            b"\xb3\xba\x1e\xd7\x41\xdb\x00",
+            "checked_namespace.SymbolNamespace",
+            [
+                variant_schema(b"\x2f\x9f\xca\x1f\xf4\xf3", "OrdinaryLexical", []),
+                variant_schema(b"\x7c\x96\x8f\xb7\x1f\x50", "Member", []),
+                variant_schema(b"\xa8\xfc\x20\xe8\xc8\x26", "ModulePath", []),
+            ],
+        )
+
+def shape_symbol_origin() -> Description:
+    """The exact symbol origin declaration."""
+    return enum_schema(
+            b"\xca\x6e\x16\x1f\x17\xe2\x00",
+            "checked_namespace.SymbolOrigin",
+            [
+                variant_schema(
+                    b"\xf1\x48\x22\x4a\xe4\x4f",
+                    "Module",
+                    [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
+                ),
+                variant_schema(
+                    b"\x59\xde\x12\x1d\xb1\xb8",
+                    "Package",
+                    [
+                        field(b"\xb7\x18\xf1\x35\x4f\x72", "library", "string"),
+                        field(b"\x81\x51\x94\x99\x5b\xb8", "module_path", "list<string>"),
+                    ],
+                ),
+                variant_schema(
+                    b"\x6e\xa0\x66\x89\xdd\x52",
+                    "RustCrate",
+                    [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "list<string>")],
+                ),
+                variant_schema(b"\xa6\xa5\x60\x71\xa4\x2b", "Builtin", []),
+            ],
+        )
+
+def shape_incan_callable_param() -> Description:
+    """The exact incan callable param declaration."""
+    return model_description(
+            b"\x1a\x38\x6a\xe7\x38\xbb\x00",
+            "checked_namespace.IncanCallableParam",
+            [
+                field(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "option<string>"),
+                field(b"\x4f\x9d\xb7\xf8\xe5\x06", "ty", "enum@b0e0f36c4c22"),
+                field(b"\x0b\x27\xc1\x58\xfe\xb3", "kind", "enum@adaec880f697"),
+                field(b"\x68\x2a\x77\x7c\x23\x28", "has_default", "boolean"),
+                field(b"\xc2\xea\x35\x38\x56\xa6", "is_partial_preset", "boolean"),
+                field(b"\xc5\x7d\x21\xc0\xf9\x5b", "is_mut", "boolean"),
+                field(b"\xa6\xcb\xca\x31\x7c\x1a", "native_owned", "boolean"),
+                field(b"\x2b\x23\x7b\x58\xd0\x72", "input_access", "enum@e1e24db15d4d"),
+            ],
+        )
+
+def shape_incan_callable_param_kind() -> Description:
+    """The exact incan callable param kind declaration."""
+    return enum_schema(
+            b"\xad\xae\xc8\x80\xf6\x97\x00",
+            "checked_namespace.IncanCallableParamKind",
+            [
+                variant_schema(b"\xa7\x24\x8e\xeb\x45\xeb", "Normal", []),
+                variant_schema(b"\xed\xe4\x21\xe1\x68\xfb", "RestPositional", []),
+                variant_schema(b"\xff\xad\x05\x37\x44\x21", "RestKeyword", []),
+            ],
+        )
+
+def shape_incan_input_access() -> Description:
+    """The exact incan input access declaration."""
+    return enum_schema(
+            b"\xe1\xe2\x4d\xb1\x5d\x4d\x00",
+            "checked_namespace.IncanInputAccess",
+            [
+                variant_schema(b"\xd4\x61\xcb\xb4\x90\x66", "Inferred", []),
+                variant_schema(b"\xe3\xc4\xb3\x9d\x6d\x50", "Shared", []),
+                variant_schema(b"\x48\x83\xb7\xdf\xff\xb0", "Exclusive", []),
+                variant_schema(b"\x17\xb7\x60\xc4\x1c\xd2", "Owned", []),
+                variant_schema(b"\x31\xca\xf1\x64\xbb\x26", "InferredShared", []),
+            ],
+        )
+
+def shape_incan_primitive_type() -> Description:
+    """The exact incan primitive type declaration."""
+    return enum_schema(
+            b"\x64\xe3\xbf\x3b\x13\x3a\x00",
+            "checked_namespace.IncanPrimitiveType",
+            [
+                variant_schema(b"\x0b\x5f\x60\x80\x70\xc6", "Int", []),
+                variant_schema(b"\x1a\x69\x3c\x00\xc4\x0c", "Float", []),
+                variant_schema(
+                    b"\x36\x75\x2d\x6c\xd1\x47",
+                    "Numeric",
+                    [field(
+                        b"\xcc\x1d\x0d\xe5\xa7\x73",
+                        "arg0",
+                        "enum@6c502ac236f1",
+                    )],
+                ),
+                variant_schema(b"\x49\xf4\x11\xf0\xa1\xa7", "Bool", []),
+                variant_schema(b"\x80\x84\xa5\x1b\x3c\x64", "Str", []),
+                variant_schema(b"\x4d\x80\x00\x30\x1f\xcc", "Bytes", []),
+                variant_schema(b"\x4f\xab\xe1\x57\xe8\xf9", "FrozenStr", []),
+                variant_schema(b"\xa5\x1a\x55\xd1\x3b\xee", "FrozenBytes", []),
+                variant_schema(b"\x4e\x54\x59\x60\xf1\xbf", "Unit", []),
+            ],
+        )
+
+def shape_incan_type() -> Description:
+    """The exact incan type declaration."""
+    return enum_schema(
+            b"\xb0\xe0\xf3\x6c\x4c\x22\x00",
+            "checked_namespace.IncanType",
+            incan_type_leading_variants() + incan_type_trailing_variants(),
+    )
+
+def shape_numeric_type_id() -> Description:
+    """The exact numeric type id declaration."""
+    return enum_schema(
+            b"\x6c\x50\x2a\xc2\x36\xf1\x00",
+            "checked_namespace.NumericTypeId",
+            [
+                variant_schema(b"\x31\x46\x62\x8c\x11\x8c", "I8", []),
+                variant_schema(b"\xb9\xff\x3f\x6e\x71\xda", "I16", []),
+                variant_schema(b"\xbe\x2d\x2c\xd0\x31\x7d", "I32", []),
+                variant_schema(b"\xc1\xc7\xe0\x2d\xd6\xcb", "I64", []),
+                variant_schema(b"\x47\xec\x6b\xda\x4d\xa3", "I128", []),
+                variant_schema(b"\x34\x73\xd3\x8a\x12\x41", "U8", []),
+                variant_schema(b"\xef\x09\xbc\x80\xcd\x62", "U16", []),
+                variant_schema(b"\x80\x07\x24\x86\xf2\xea", "U32", []),
+                variant_schema(b"\x84\xb8\x9e\x22\x45\x54", "U64", []),
+                variant_schema(b"\x0c\x80\x0d\xc4\xf9\x49", "U128", []),
+                variant_schema(b"\x82\x25\x5a\xee\x6c\xcc", "F32", []),
+                variant_schema(b"\xa4\x4d\x7f\x74\xc8\x29", "F64", []),
+                variant_schema(b"\xec\x7c\x44\x91\xf6\x86", "ISize", []),
+                variant_schema(b"\xba\x4c\xad\x75\xa6\x5a", "USize", []),
+                variant_schema(b"\x49\xf4\x11\xf0\xa1\xa7", "Bool", []),
+            ],
+        )
+
+def shape_runtime_builtin_type() -> Description:
+    """The exact runtime builtin type declaration."""
+    return enum_schema(
+            b"\x47\x4e\x41\xb7\xad\x42\x00",
+            "checked_namespace.RuntimeBuiltinType",
+            [variant_schema(b"\xbd\xfa\xef\x14\xbe\x91", "ValidationError", [])],
+        )
+
+def shape_lifecycle_metadata() -> Description:
+    """The exact lifecycle metadata declaration."""
+    return model_description(
+            b"\x7f\x6d\xcc\xb1\x34\xb0\x00",
+            "checked_namespace.LifecycleMetadata",
+            [
+                field(b"\x6b\x5a\x3d\xed\x01\x6a", "since", "option<string>"),
+                field(b"\xf3\x43\x3e\xc5\x56\xe6", "retire_in", "option<string>"),
+                field(b"\xab\x53\x0a\x13\xe4\x59", "message", "option<string>"),
+                field(b"\xa7\xe2\xd2\x6e\x8d\x15", "by", "option<string>"),
+                field(b"\x4a\x50\x28\x46\xd0\x70", "issue", "option<string>"),
+            ],
+        )
+
+def incan_type_leading_variants() -> list[Metadata]:
+    """The exact incan type leading variants declaration."""
+    return [
+            variant_schema(b"\x63\x00\xef\x80\x0b\xb8", "Never", []),
+            variant_schema(
+                b"\x09\x56\x17\x3c\xa4\x15",
+                "Primitive",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@64e3bf3b133a",
+                )],
+            ),
+            variant_schema(
+                b"\x86\x05\x60\x5a\xe0\x26",
+                "Named",
+                [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(
+                b"\x02\x28\xc6\xd4\x8e\xcf",
+                "Generic",
+                [
+                    field(b"\xca\xe6\x62\x17\x2f\xd4", "base", "string"),
+                    field(b"\x09\x07\x72\xcf\x40\x68", "args", "list<enum@b0e0f36c4c22>"),
+                ],
+            ),
+            variant_schema(
+                b"\x18\x51\x7d\x33\x2d\x1b",
+                "Decimal",
+                [
+                    field(b"\x68\xc2\xf9\xee\x31\x47", "precision", "u8"),
+                    field(b"\xf4\x69\x80\x2a\x31\x44", "scale", "u8"),
+                ],
+            ),
+            variant_schema(
+                b"\xc8\x03\x71\x03\x02\xd5",
+                "Function",
+                [
+                    field(b"\xa2\x0b\x52\xfa\xe5\x7c", "params", "list<record@1a386ae738bb>"),
+                    field(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@b0e0f36c4c22"),
+                ],
+            ),
+            variant_schema(
+                b"\xeb\x90\x0d\x77\x64\xd0",
+                "TypeToken",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@b0e0f36c4c22",
+                )],
+            ),
+            variant_schema(
+                b"\xf1\x36\xee\x78\xc3\x3b",
+                "Tuple",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "list<enum@b0e0f36c4c22>",
+                )],
+            ),
+            variant_schema(
+                b"\xc7\xa4\xa1\x41\x4b\xe4",
+                "TypeVar",
+                [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(b"\x80\x30\x24\x93\xf2\xd4", "SelfType", []),
+        ]
+
+def incan_type_trailing_variants() -> list[Metadata]:
+    """The exact incan type trailing variants declaration."""
+    return [
+            variant_schema(
+                b"\x9b\x6e\x88\xe8\x94\x3a",
+                "Ref",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@b0e0f36c4c22",
+                )],
+            ),
+            variant_schema(
+                b"\xff\xc4\x90\xa6\xa7\xb3",
+                "RefMut",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@b0e0f36c4c22",
+                )],
+            ),
+            variant_schema(
+                b"\xe7\x75\x7f\x0d\xdf\x56",
+                "RustInteropPath",
+                [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(
+                b"\x6f\xc7\x42\xf9\xdc\xbd",
+                "NativeBuiltin",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "enum@474e41b7ad42",
+                )],
+            ),
+            variant_schema(
+                b"\x54\x32\x46\x58\xe2\xeb",
+                "Unsupported",
+                [field(b"\xcc\x1d\x0d\xe5\xa7\x73", "arg0", "string")],
+            ),
+            variant_schema(b"\x27\x40\x0f\xf4\xb8\x09", "Infer", []),
+            variant_schema(b"\xb7\x64\xcd\xc0\xea\xb7", "Unknown", []),
+            variant_schema(
+                b"\x30\x3f\xb1\x29\xac\xe5",
+                "NativeArray",
+                [
+                    field(b"\x44\x59\x29\x26\x72\x09", "element", "enum@b0e0f36c4c22"),
+                    field(b"\x0f\x82\xac\xa6\x6a\xf9", "length", "u64"),
+                ],
+            ),
+            variant_schema(
+                b"\x5c\x7a\x25\xe2\x9c\x52",
+                "NativeTraitObject",
+                [
+                    field(b"\xa0\xaf\x9f\x86\x5b\xf6", "path", "string"),
+                    field(b"\x27\xce\x1d\x1b\xf4\x27", "send", "boolean"),
+                    field(b"\x75\xc7\x5e\xfe\x32\x7a", "sync", "boolean"),
+                ],
+            ),
+            variant_schema(
+                b"\xa6\x9d\x40\x08\x35\xc9",
+                "NativePointer",
+                [
+                    field(b"\x1d\xa8\x05\xf3\xd0\x3b", "mutable", "boolean"),
+                    field(b"\x8a\xb1\xb3\x81\x08\x88", "pointee", "enum@b0e0f36c4c22"),
+                ],
+            ),
+            variant_schema(b"\xed\x5c\x31\x43\x46\x46", "NativeCChar", []),
+            variant_schema(
+                b"\x28\xe3\xe4\x79\xe0\x87",
+                "Trait",
+                [field(
+                    b"\xcc\x1d\x0d\xe5\xa7\x73",
+                    "arg0",
+                    "record@28cdd429f7ec",
+                )],
+            ),
+        ]
+
+def field(identity: bytes, name: str, storage: str) -> ModelField:
+    """Declare one canonical symbol or type field."""
+    return ModelField(identity=identity, name=name, storage=storage)
+
+
+def noncanonical(identity: bytes, name: str, storage: str) -> ModelField:
+    """Retain diagnostic coordinates independently of their canonical semantic participation."""
+    return ModelField(identity=identity, name=name, storage=storage, canonical=false)

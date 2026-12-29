@@ -353,7 +353,7 @@ mod tests {
         ];
         for (family, prior, typed) in cases {
             let restored = crate::library_fact_values::read_value(&typed)?;
-            assert_eq!(crate::library_fact_values::encode_value(&restored)?, prior);
+            assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             println!("{family} logical bytes {} -> {}", prior.len(), typed.len());
         }
         Ok(())

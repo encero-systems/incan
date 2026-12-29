@@ -5,13 +5,13 @@ from pub::incan_platform.store import Snapshot, Transaction, get, keys_with_pref
 from pub::incan_platform.error_text import store_result
 from pub::internal_models.checker_records import CanonicalField
 from pub::internal_models.records import RecordKey, encode_record_key
-from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text
+from pub::internal_models.source_value_records import SOURCE_PROFILE as PREVIOUS_LOOKUP_PROFILE
+from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, encode_rust_lookup
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_graph_records import REVERSE_EDGE, decode_record_key
 from compiler_source_projection import SourceFamily
 from graph_read_demands import note_graph_demand
-from files import json_text, parse_json
-from std.json import JsonValue
+from files import parse_json
 from graph_queries import nested
 from json_fields import required_text
 
@@ -38,7 +38,7 @@ pub model RustWitnessValues:
 pub def rust_slot_key(origin: str, path: str) -> RecordKey:
     """Name the import selector independently of whether it resolves."""
     return RecordKey(
-        family=SourceFamily.DeclarationLookup.value(), identity_profile=SOURCE_PROFILE, origin=origin,
+        family=SourceFamily.DeclarationLookup.value(), identity_profile=RUST_LOOKUP_PROFILE, origin=origin,
         identity=path, facet="selected", context="",
     )
 
@@ -53,7 +53,7 @@ def rust_declaration_key(origin: str, kind: str, identity: str) -> RecordKey:
 
 def rust_selection_key(origin: str) -> str:
     """Name the native authority that last validated this origin's Rust lookup edges."""
-    return f"incan.engine.rust-record-selection/4\t{origin}"
+    return f"incan.engine.rust-record-selection/5\t{origin}"
 
 
 pub def rust_reader_keys(selected: Snapshot, origin: str, family: str, profile: str) -> Result[set[str], str]:
@@ -74,8 +74,11 @@ pub def rust_replay_demand(selected: Snapshot, origin: str, authority: str) -> R
     marker = store_result(get(selected, key))?
     if marker == Some(authority.encode("utf-8")):
         return Ok(None)
-    keys = rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), SOURCE_PROFILE)?
-    return Ok(Some(sorted([key.split("\t")[3] for key in keys])))
+    mut keys = rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), RUST_LOOKUP_PROFILE)?
+    if marker is None:
+        for key in rust_reader_keys(selected, origin, SourceFamily.DeclarationLookup.value(), PREVIOUS_LOOKUP_PROFILE)?:
+            keys.add(key)
+    return Ok(Some(sorted(set([key.split("\t")[3] for key in keys]))))
 
 
 pub def stage_rust_replay(
@@ -105,17 +108,26 @@ def obsolete_rust_keys(
     """Retire the old catalog once, then consider only prior reads when this origin's authority changes."""
     legacy = f"incan.engine.rust-record-selection/3\t{origin}"
     mut retired: set[str] = set()
+    # Old lookup values are absent under the declared profile; retire their addresses without decoding their payloads.
+    previous = f"incan.engine.rust-record-selection/4\t{origin}"
+    note_graph_demand("rust-selection", selected, previous)
+    previous_present = store_result(get(selected, previous))? is not None
     note_graph_demand("rust-selection", selected, legacy)
-    if store_result(get(selected, legacy))? is not None:
-        for family, profile in [
-            (SourceFamily.DeclarationLookup, SOURCE_PROFILE),
-            (SourceFamily.LibraryDeclaration, IDENTITY_PROFILE),
-        ]:
-            prefix = f"{family.value()}\t{profile}\t{origin}\t"
-            for key in store_result(keys_with_prefix(selected, prefix))?:
-                record = decode_record_key(key)?
-                if key not in values.present and rust_evidence_key(record, origin):
-                    retired.add(key)
+    legacy_present = store_result(get(selected, legacy))? is not None
+    if previous_present or legacy_present:
+        prefix = f"{SourceFamily.DeclarationLookup.value()}\t{PREVIOUS_LOOKUP_PROFILE}\t{origin}\t"
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            record = decode_record_key(key)?
+            if record.facet == "selected" and record.context == "":
+                retired.add(key)
+        if previous_present:
+            stage_delete(transaction, previous)
+    if legacy_present:
+        prefix = f"{SourceFamily.LibraryDeclaration.value()}\t{IDENTITY_PROFILE}\t{origin}\t"
+        for key in store_result(keys_with_prefix(selected, prefix))?:
+            record = decode_record_key(key)?
+            if key not in values.present and rust_evidence_key(record, origin):
+                retired.add(key)
         stage_delete(transaction, legacy)
         return Ok(retired)
     if len(values.selectors) == 0:
@@ -140,7 +152,7 @@ pub def rust_evidence_key(key: Borrowed[RecordKey], origin: str) -> bool:
     if key.origin != origin or key.context != "":
         return False
     if key.family == SourceFamily.DeclarationLookup.value():
-        return key.identity_profile == SOURCE_PROFILE and key.facet == "selected"
+        return key.identity_profile == RUST_LOOKUP_PROFILE and key.facet == "selected"
     return key.family == SourceFamily.LibraryDeclaration.value() and key.identity_profile == IDENTITY_PROFILE
 
 
@@ -165,12 +177,10 @@ pub def read_rust_witnesses(text: str, origin: str) -> Result[RustWitnessValues,
         if key in values.absent:
             return Err(f"conflicting Rust lookup outcomes for {path}")
         item_digest = required_text(slot, "item_digest")?
-        projection = JsonValue.object(
-            {"path": JsonValue.string(path), "item_digest": JsonValue.string(item_digest),
-             "identity": nested(slot, "identity"), "alias": nested(slot, "alias"),
-             "defining_library": nested(slot, "defining_library")},
-        )
-        values.add(key, encode_source_text(json_text(projection)?)?)?
+        values.add(key, encode_rust_lookup(
+            path, item_digest, nested(slot, "identity").as_str(), nested(slot, "alias").as_str(),
+            nested(slot, "defining_library").as_str(),
+        )?)?
         if let Some(identity) = nested(slot, "identity").as_str():
             definition = rust_declaration_key(origin, required_text(slot, "kind")?, identity)
             if let Some(record) = nested(slot, "definition_digest").as_str():

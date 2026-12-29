@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use incan_lang::interop::metadata::RustStoredField;
 use incan_lang::interop::metadata::rust_thread_safety_owner;
 use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, RustVisibility};
 pub use internal_models_native::library_declaration_rows::{LibraryDeclarationKey, LibraryDeclarationKind};
@@ -53,12 +52,8 @@ impl NativeDeclaration {
     }
 }
 
-/// A storage slot in a class or enum, with named type dependencies outside the slot's own Rust carrier.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct NativeStoredField {
-    pub field: RustStoredField,
-    pub type_records: Vec<LibraryDeclarationKey>,
-}
+/// Native layout slots share their record contract with the selected storage reader.
+pub use internal_models_native::library_native_storage::NativeStoredField;
 
 /// The implementation rows referenced by a single native fact set, keyed independently of their readers.
 #[derive(Default)]

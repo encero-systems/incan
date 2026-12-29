@@ -79,18 +79,8 @@ impl From<RustAbiCacheError> for String {
     }
 }
 
-/// The alias-only facts a type display needs, without a type item's methods, implementations, fields or variants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RustTypeAlias {
-    /// The alias's declared type parameters in substitution order.
-    pub(crate) type_params: Vec<String>,
-    /// The native target display before substituting a use site's arguments.
-    pub(crate) target: String,
-    /// Rustc's size evidence for the alias before it is expanded to its target.
-    pub(crate) native_sized: Option<incan_lang::interop::metadata::RustSizeEvidence>,
-    /// Rustc's MetaSized evidence for the same alias.
-    pub(crate) native_meta_sized: Option<incan_lang::interop::metadata::RustSizeEvidence>,
-}
+/// Alias-only facts shared by the declared native path index and its lookup consumers.
+pub(crate) use internal_models_native::library_native_paths::NativeAlias as RustTypeAlias;
 
 /// Whether one addressed Rust item is a type alias, retaining its small projection only when it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

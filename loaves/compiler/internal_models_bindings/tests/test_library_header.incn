@@ -1,19 +1,26 @@
-"""Selectable publication facts keep legacy interoperability and omit unused current fields."""
+"""Selectable publication facts refuse retired generic envelopes and omit unused current fields."""
 
 from std.primitives.crumb import Budget
 from std.primitives.crumb.descriptions import Description, DescriptionMode
-from std.primitives.crumb.metadata_values import get
+from std.primitives.crumb.metadata_values import encode, get
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.records import RowRecord
-from std.primitives.crumb.values import Metadata, MetadataEntry, Value
+from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from loaf.native_lookup_records import (
+    decode_native_alias_target, decode_native_paths, decode_native_storage, decode_native_type_names,
+    encode_native_alias_target, encode_native_paths, encode_native_storage, encode_native_type_names, model_description,
+)
 from loaf.library_fact_text import render_compiler_facts
 from loaf.error_text import crumb_result
 from loaf.executable_publication import (
-    LibraryDesugarer, LibraryHeader, encode_executable_publication, encode_library_header, select_library_header,
+    LibraryDesugarer, LibraryHeader, encode_library_header, select_library_header,
 )
 
 
 pub def test_library_header_materializes_one_selected_field() -> Result[None, str]:
-    """Admit both header generations and return one selected field independently of their other facts."""
+    """Admit the current header and return one selected field independently of their other facts."""
     empty = Metadata.Map([])
     mut budget = crumb_result(Budget.create(268435456, 4194304, 128))?
     match get(empty, "path", budget):
@@ -29,16 +36,75 @@ pub def test_library_header_materializes_one_selected_field() -> Result[None, st
         active_features=["probe_feature"], install_record_digest=Some("selected install receipt"),
     )
     current = encode_library_header(header)?
-    old = encode_executable_publication(b"libpub\x00", "compiler.library.publication/3", Metadata.Map([
-        MetadataEntry(key="name", value=Metadata.Text(header.name)),
-        MetadataEntry(key="version", value=Metadata.Text(header.version)),
-    ]))?
     selected = Metadata.Map([MetadataEntry(key="name", value=Metadata.Text(header.name))])
     assert select_library_header(current, ["name"])? == selected
-    assert select_library_header(old, ["name"])? == selected
-    assert current != old
+    old_model = model_description(b"libpub\x00", "compiler.library.publication/3", [(b"value_", "value", "binary")])
+    old_value = crumb_result(encode(selected, budget))?
+    old_row = RowRecord(key=b"libpub\x00", value=Value.Record([
+        ValueField(identity=b"value_", canonical=true, absent=AbsentPolicy.Required, value=Value.Binary(old_value)),
+    ]))
+    registry = crumb_result(KindRegistry.create([], budget))?
+    old = crumb_result(write_rows([old_model], [old_row], registry, false, budget))?
+    match select_library_header(old, ["name"]):
+        Ok(_) => return Err("a retired generic header was accepted")
+        Err(_) => pass
     projected = select_library_header(current, ["install_record_digest", "rust_abi.cache_digest"])?
     assert projected == Metadata.Map([
         MetadataEntry(key="install_record_digest", value=Metadata.Text("selected install receipt")),
     ])
+    return Ok(None)
+
+
+pub def test_native_lookup_records_require_their_declared_fields() -> Result[None, str]:
+    """Keep wide native identities, empty groups and alias binders in their exact selected models."""
+    largest = Value.Integer(IntegerValue.Unsigned(18446744073709551615u128))
+    local = Value.Integer(IntegerValue.Unsigned(42u128))
+    names = encode_native_type_names(
+        Value.List([Value.Tuple([Value.Text("native::Type"), largest, local])]), Value.List([]),
+    )?
+    selected = decode_native_type_names(names)?
+    assert selected.definitions == [("native::Type", 18446744073709551615u64, 42u64)]
+    assert selected.roots == []
+    assert encode_native_type_names(Value.Binary(b"serialized tree"), Value.List([])).is_err()
+
+    alias = encode_native_alias_target(Value.List([Value.Text("T")]), Value.Text("native::Box<T>"))?
+    target = decode_native_alias_target(alias)?
+    assert target.type_params == ["T"]
+    assert target.target == "native::Box<T>"
+    assert decode_native_type_names(alias).is_err()
+    assert decode_native_alias_target(names).is_err()
+
+    routes = encode_native_paths(
+        Value.List([Value.Tuple([Value.Text("native::Type"), local, Value.NoneValue])]),
+        Value.List([Value.Tuple([Value.Text("native::Alias"), Value.Some([Value.Tuple([
+            Value.List([Value.Text("T")]), Value.Text("native::Type<T>"),
+            Value.Some([Value.Boolean(true)]), Value.NoneValue, Value.NoneValue,
+            Value.Some([Value.Text("T")]),
+        ])])])]),
+        Value.Some([Value.Tuple([Value.Text("native"), Value.Text("revision")])]),
+        Value.List([Value.Text("native")]), Value.NoneValue,
+        Value.List([Value.Tuple([Value.Text("declaration"), Value.Text("revision")])]),
+    )?
+    paths = decode_native_paths(routes)?
+    assert paths.declarations == [("native::Type", 42u64, None)]
+    assert paths.embedded_owners == ["native"]
+    assert paths.type_index == Some(("native", "revision"))
+    assert paths.revisions == [("declaration", "revision")]
+    match paths.metadata[0][1]:
+        Some(alias) =>
+            assert alias.type_params == ["T"] and alias.target == "native::Type<T>"
+            assert alias.size_known == Some(true) and alias.size_required is None
+            assert alias.meta_known is None and alias.meta_required == Some("T")
+        None => return Err("native alias facts disappeared")
+    assert decode_native_paths(names).is_err()
+
+    storage = encode_native_storage(Value.List([Value.Tuple([
+        Value.NoneValue, Value.Text("value"), Value.Text("native::Type"), Value.Boolean(false),
+        Value.List([Value.Tuple([local, Value.Text("native::Type")])]),
+    ])]))?
+    fields = decode_native_storage(storage)?
+    assert len(fields) == 1 and fields[0].variant is None
+    assert fields[0].name == "value" and fields[0].type_display == "native::Type"
+    assert not fields[0].exported and fields[0].type_records == [(42u64, "native::Type")]
+    assert decode_native_storage(names).is_err()
     return Ok(None)

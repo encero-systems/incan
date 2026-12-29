@@ -92,7 +92,7 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
     assert_eq!(VocabExports::decode_fact_value(&native_typed, "catalog")?, native);
     let restored = internal_models_native::library_fact_values::read_value(&native_typed)?;
     assert_eq!(
-        internal_models_native::library_fact_values::encode_value(&restored)?,
+        internal_models_native::library_fact_values::canonical_bytes(&restored)?,
         prior_native
     );
 
@@ -123,7 +123,7 @@ fn vocabulary_records_preserve_native_and_checked_provenance() -> Result<(), Box
     assert_eq!(VocabExports::decode_fact_value(&typed_rich, "catalog")?, rich);
     let restored = internal_models_native::library_fact_values::read_value(&typed_rich)?;
     assert_eq!(
-        internal_models_native::library_fact_values::encode_value(&restored)?,
+        internal_models_native::library_fact_values::canonical_bytes(&restored)?,
         prior_rich
     );
     println!("vocabulary logical bytes {} -> {}", prior_rich.len(), typed_rich.len());

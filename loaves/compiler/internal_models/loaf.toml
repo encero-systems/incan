@@ -4,6 +4,7 @@ version = "0.6.0-dev.17"
 description = "The compiler's shared record contracts: canonical checker records, scoped record reads and the producer interface"
 
 [dependencies]
+incan_publication_codec = { path = "../../kernel/incan_publication_codec" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 incan_platform = { path = "../../platform" }

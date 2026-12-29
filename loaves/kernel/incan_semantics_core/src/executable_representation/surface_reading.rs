@@ -3,7 +3,6 @@
 use super::{
     AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
     ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, PublishedDeclaration, SurfaceIndex, SurfaceReader,
-    TraitFieldBindings,
     crumb_projection::{self, Kind},
     linked_layout_codec, malformed, publication, require_supported_version, restore_trait_fields,
 };
@@ -76,7 +75,7 @@ impl SurfaceIndex {
     pub fn decode(bytes: &[u8], payload_length: u64) -> Result<Self, ExecutableRepresentationError> {
         let index: Self = crumb_projection::read(Kind::Index, bytes)?;
         // Re-encoding checks map ordering and duplicates, which serde's BTreeMap decoder otherwise normalizes.
-        if crumb_projection::write(Kind::Index, &index)? != bytes {
+        if super::typed_pools::write(super::typed_pools::Record::Index(&index))? != bytes {
             return Err(malformed("noncanonical or duplicate index entries"));
         }
         index.validate(payload_length)?;
@@ -176,15 +175,12 @@ pub(super) fn decode_selected_declaration(
     bytes: &[u8],
     admitted: Option<&crate::body_ir::LinkedLayoutWitness>,
 ) -> Result<PublishedDeclaration, ExecutableRepresentationError> {
-    let (mut declaration, source, layout, fields): (
-        ExecutableDeclaration,
-        Option<super::source_records::EncodedSource>,
-        Option<(String, String)>,
-        Vec<TraitFieldBindings>,
-    ) = crumb_projection::read(Kind::Declaration, bytes)?;
-    let source = source
-        .map(|source| super::source_records::decode(&source.0))
-        .transpose()?;
+    let super::typed_pools::Declaration {
+        mut declaration,
+        source,
+        layout,
+        fields,
+    } = super::typed_pools::declaration_parts(bytes)?;
     if source.is_some() && declaration.portable_body().is_none() {
         return Err(malformed("source coordinates have no executable body"));
     }

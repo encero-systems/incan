@@ -58,8 +58,39 @@ impl SignatureWire {
             .is_some_and(|body| body.starts_with(&self.model))
     }
 
+    /// Name the selected current form without decoding any cells, for explicit selection refusals.
+    pub(super) fn form(&self) -> String {
+        format!(
+            "{}:{}",
+            String::from_utf8_lossy(self.prefix),
+            crate::hex_text::hexlify(&self.model)
+        )
+    }
+
+    /// Report the observed prefix and model identity, including truncated or earlier generic forms.
+    pub(super) fn observed(encoded: &[u8]) -> String {
+        crate::hex_text::hexlify(encoded.get(..40).unwrap_or(encoded))
+    }
+
     /// Restore the exact model dictionary before authenticating the selected record with the normal Crumb reader.
     pub(super) fn decode(&self, encoded: &[u8]) -> Result<NamespaceAtom, String> {
+        let envelope = self.envelope(encoded)?;
+        decode_prepared_checked_projection(&self.reader, &envelope)
+    }
+
+    /// Hash the admitted typed value using its declared noncanonical field flags, without a second logical projection.
+    pub(super) fn canonical_digest(&self, encoded: &[u8]) -> Result<Vec<u8>, String> {
+        use internal_models_bindings::{Projection, crumb_message, value_hash};
+        let envelope = self.envelope(encoded)?;
+        let mut budget = crate::graph_crumb_fields::graph_read_budget_at_depth(512)?;
+        let value = self.reader.read(&envelope, &mut budget)?;
+        value_hash(value, &Projection::Canonical, &mut budget, false)
+            .map(|hash| hash.digest)
+            .map_err(|error| crumb_message(&error))
+    }
+
+    /// Reconstruct only the admitted compact form's reference envelope, shared by restoration and canonical hashing.
+    fn envelope(&self, encoded: &[u8]) -> Result<Vec<u8>, String> {
         let row = encoded
             .strip_prefix(self.prefix)
             .and_then(|value| value.strip_prefix(self.model.as_slice()))
@@ -74,7 +105,7 @@ impl SignatureWire {
         write_length(&mut envelope, size);
         envelope.extend_from_slice(&self.dictionary);
         envelope.extend_from_slice(row);
-        decode_prepared_checked_projection(&self.reader, &envelope)
+        Ok(envelope)
     }
 }
 

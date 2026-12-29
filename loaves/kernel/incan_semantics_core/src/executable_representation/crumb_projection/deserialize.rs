@@ -119,16 +119,20 @@ impl<'de> serde::Deserializer<'de> for Restore {
 
     /// Restore the checked ordering of field lists and executable statements.
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Meta::List(values) = self.0 else {
-            return Err(invalid("sequence"));
+        let values = match self.0 {
+            Meta::List(values) => values,
+            Meta::Binary(bytes) => bytes.into_iter().map(|byte| Meta::Integer(i128::from(byte))).collect(),
+            _ => return Err(invalid("sequence")),
         };
         visitor.visit_seq(SeqDeserializer::new(values.into_iter().map(Restore)))
     }
 
     /// Validate anonymous fixed-size field products before handing them to the destination.
     fn deserialize_tuple<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value, ProjectionError> {
-        let Meta::List(values) = self.0 else {
-            return Err(invalid("tuple"));
+        let values = match self.0 {
+            Meta::List(values) => values,
+            Meta::Binary(bytes) => bytes.into_iter().map(|byte| Meta::Integer(i128::from(byte))).collect(),
+            _ => return Err(invalid("tuple")),
         };
         if values.len() != length {
             return Err(invalid("tuple length"));

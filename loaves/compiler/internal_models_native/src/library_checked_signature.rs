@@ -61,6 +61,11 @@ pub fn decode(bytes: &[u8]) -> Result<NamespaceAtom, String> {
     Ok(declaration)
 }
 
+/// Hash the current typed signature by its declared canonical fields, leaving documentation and positions out.
+pub(crate) fn canonical_digest(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    selected(bytes)?.1.canonical_digest(bytes)
+}
+
 /// Dispatch by the declared model identity, never by a failed parse or a reconstructed signature.
 fn selected(bytes: &[u8]) -> Result<(bool, &'static SignatureWire), String> {
     for properties in [false, true] {
@@ -69,7 +74,20 @@ fn selected(bytes: &[u8]) -> Result<(bool, &'static SignatureWire), String> {
             return Ok((properties, reader));
         }
     }
-    Err("compiled signature differs from its selected model dictionary".into())
+    let expected = [false, true]
+        .into_iter()
+        .map(|properties| {
+            READERS[usize::from(properties)]
+                .as_ref()
+                .map(SignatureWire::form)
+                .map_err(Clone::clone)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Err(format!(
+        "selected checked signature has form {}; expected {}",
+        SignatureWire::observed(bytes),
+        expected.join(" or "),
+    ))
 }
 
 /// Derive the projection's numeric selector from the registered Crumb field identity.

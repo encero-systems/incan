@@ -42,9 +42,6 @@ pub fn encode(path: Option<&str>, type_display: &str, digest: &[u8; 32]) -> Resu
 
 /// Restore the predecessor projection used for display substitutions, native reopening, and semantic hashing.
 pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
-    if !bytes.starts_with(b"CRMB\x01") {
-        return crate::library_fact_values::read_embedded(bytes);
-    }
     let fields = decode_graph_row(&bytes, ROOT, &DESCRIPTION, 3)?;
     let Ok([Value::Binary(digest), path, Value::Text(type_display)]) =
         <[Value; 3]>::try_from(fields.into_iter().map(|field| field.value).collect::<Vec<_>>())

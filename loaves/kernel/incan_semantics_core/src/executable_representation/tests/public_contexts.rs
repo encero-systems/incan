@@ -114,7 +114,7 @@ fn result_type_identities_are_rebased_and_private_identity_payloads_are_not_publ
 fn the_streaming_and_borrowed_readers_share_the_crumb_index() -> Result<(), Box<dyn std::error::Error>> {
     let module = module(vec![body("exported", 1)]);
     let bytes = publish(&module, &BTreeSet::from([identity("exported", 1)]))?;
-    assert!(bytes.starts_with(b"CRMB"));
+    assert!(bytes.starts_with(b"INCPOL\x01"));
     let reader = SurfaceReader::open(&bytes)?;
     let mut stream = std::io::Cursor::new(bytes.as_slice());
     let (decoded, payload_offset) = super::super::read_surface_index(&mut stream, u64::try_from(bytes.len())?)?;

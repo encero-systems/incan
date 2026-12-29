@@ -97,7 +97,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
         ty: IncanType::Primitive(IncanPrimitiveType::Int),
         initial: StaticInitializer::Literal(Constant::Int(100)),
     };
-    let old = crumb_projection::write(Kind::Declaration, &ExecutableDeclaration::Static(declaration.clone()))?;
+    let old = super::super::typed_pools::declaration(&ExecutableDeclaration::Static(declaration.clone()))?;
     let accessors = LinkedStaticAccessors::for_declaration(&declaration).ok_or("missing static binding")?;
     assert!(accessors.guarded.is_none());
     assert!(accessors.initialize_module.is_none());
@@ -110,8 +110,8 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     );
     declaration.initial = StaticInitializer::Linked(Box::new(accessors));
     let linked = ExecutableDeclaration::Static(declaration);
-    let encoded = crumb_projection::write(Kind::Declaration, &linked)?;
-    let decoded: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &encoded)?;
+    let encoded = super::super::typed_pools::declaration(&linked)?;
+    let decoded: ExecutableDeclaration = super::super::typed_pools::read_declaration(&encoded)?;
     assert_eq!(decoded, linked);
     assert!(decoded.identity().is_some());
 
@@ -125,7 +125,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
     }
     assert!(invalid.identity().is_none());
 
-    let seed: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &old)?;
+    let seed: ExecutableDeclaration = super::super::typed_pools::read_declaration(&old)?;
     assert!(matches!(
         seed,
         ExecutableDeclaration::Static(StaticDeclaration {
@@ -133,7 +133,7 @@ fn linked_static_paths_follow_the_declaration_name() -> Result<(), Box<dyn std::
             ..
         })
     ));
-    assert_eq!(crumb_projection::write(Kind::Declaration, &seed)?, old);
+    assert_eq!(super::super::typed_pools::declaration(&seed)?, old);
 
     let signature = |params| IncanType::Function {
         params,
@@ -231,8 +231,8 @@ fn only_reached_statics_expose_native_accessors() -> Result<(), Box<dyn std::err
         .get(start..end)
         .ok_or("body range outside the artifact")?;
     assert_eq!(
-        crumb_projection::write(Kind::Declaration, &old_reader.fragment(&entry)?)?,
-        crumb_projection::write(Kind::Declaration, &range.decode(&entry, selected)?.declaration)?
+        super::super::typed_pools::declaration(&old_reader.fragment(&entry)?)?,
+        super::super::typed_pools::declaration(&range.decode(&entry, selected)?.declaration)?
     );
     let mut damaged = selected.to_vec();
     damaged[0] ^= 1;
@@ -484,8 +484,8 @@ fn linked_callable_moves_its_frame_without_copying_implementation() -> Result<()
         callables,
         native_symbol: Some(symbol),
     };
-    let encoded = crumb_projection::write(Kind::Declaration, &declaration)?;
-    let restored: ExecutableDeclaration = crumb_projection::read(Kind::Declaration, &encoded)?;
+    let encoded = super::super::typed_pools::declaration(&declaration)?;
+    let restored: ExecutableDeclaration = super::super::typed_pools::read_declaration(&encoded)?;
     let restored_identity = restored
         .identity()
         .ok_or("compiled symbol failed declaration admission")?
@@ -568,15 +568,7 @@ fn index_refuses_overlaps_and_payload_identity_substitution() -> Result<(), Box<
     *offset = 0;
     assert!(index.validate(u64::try_from(reader.payload.len())?).is_err());
     let swapped = ExecutableDeclaration::Body(Box::new(reader.declaration(&identity("beta", 2))?));
-    let wrong = crumb_projection::write(
-        Kind::Declaration,
-        &(
-            swapped,
-            None::<super::super::PublishedSource>,
-            None::<(String, String)>,
-            Vec::<super::super::TraitFieldBindings>::new(),
-        ),
-    )?;
+    let wrong = super::super::typed_pools::declaration(&swapped)?;
     assert!(
         reader
             .index()
@@ -990,9 +982,10 @@ fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Bo
     assert_eq!(source.index.native_end, text.len());
     let encoded = super::super::source_records::encode(&source)?;
     assert!(encoded.starts_with(b"CRMB"));
+    super::super::typed_pools::assert_source_row(bytes, &encoded)?;
     assert_eq!(super::super::source_records::decode(&encoded)?, source);
     // The former source payload was a generic declaration projection; this reader admits only the typed model.
-    let legacy = crumb_projection::write(Kind::Declaration, &source)?;
+    let legacy = super::super::encode_module(&modules[0])?;
     assert!(super::super::source_records::decode(&legacy).is_err());
     let positions = crate::native_positions::NativePositionMap::from_checked_source(&text, [], [0..100])?;
     let projected = super::super::PublishedSource {

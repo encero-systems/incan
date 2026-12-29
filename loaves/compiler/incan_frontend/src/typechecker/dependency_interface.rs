@@ -33,6 +33,7 @@ mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
+pub use checked_namespace::namespace_auxiliary;
 pub use checked_namespace::{
     AdoptedTables, CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, PackagePathNames,
     PackagePathResolver, PackageRows, ResolvedRows, current_identity, executable_body_value, executable_module_value,

@@ -379,6 +379,14 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     let body_bytes = output.namespaces[0].body_ir.clone();
     verify_indexed_body_rows(&body_bytes, &output)?;
     output.namespaces[0].call_contracts = Some(Vec::new());
+    let warnings = vec![
+        incan_frontend::diagnostics::CompileError::warning(
+            "selected warning".to_owned(),
+            incan_frontend::ast::Span::new(1, 4),
+        )
+        .with_note("retained without body reads"),
+    ];
+    output.namespaces[0].warnings = warnings.clone().into();
     let output_path = scratch
         .canonicalize()?
         .join(format!("bodies{}", ranked_executable_suffix()));
@@ -395,6 +403,28 @@ fn bodies_without_their_own_body_ir_row_are_fallback_owners() -> Result<(), Box<
     ))?;
     let retained = internal_models_native::checker_records::published_namespace_body(&selected)
         .map_err(|error| format!("{error:?}"))?;
+    let namespace = internal_models_native::checker_records::decode_graph_namespace_view(&selected)
+        .map_err(|error| format!("{error:?}"))?;
+    let warnings_view = namespace.warnings.ok_or("selected namespace lost its warnings")?;
+    assert_eq!(
+        super::super::namespace_auxiliary::read_warnings(warnings_view.0.as_bytes())?,
+        warnings
+    );
+    let mut unknown = warnings_view.0.as_bytes().to_vec();
+    unknown[10] ^= 1;
+    let refusal = super::super::namespace_auxiliary::read_warnings(&unknown)
+        .err()
+        .ok_or("unknown selected warning form was accepted")?;
+    assert!(
+        refusal.contains("namespace warnings")
+            && refusal.contains("selected form")
+            && refusal.contains("supported form")
+    );
+    let evidence = super::super::namespace_auxiliary::write_callable(
+        &incan_frontend::typechecker::StoredCallableEvidence::default(),
+    )?;
+    assert!(super::super::namespace_auxiliary::read_callable(&evidence)?.is_empty());
+    assert!(super::super::namespace_auxiliary::read_warnings(&evidence).is_err());
     library_census_preserves_unavailable_owners(&scratch.canonicalize()?)?;
     std::fs::remove_dir_all(&scratch)?;
     assert_eq!(retained.0.as_bytes(), body_bytes.as_slice());

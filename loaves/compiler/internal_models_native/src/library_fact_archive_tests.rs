@@ -284,6 +284,7 @@ fn fact_set_bytes(name: &str) -> Result<Vec<u8>, String> {
 /// back as the table.
 #[test]
 fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
+    crate::library_native_item::tests::check_roundtrip()?;
     use crate::library_fact_families::{REACHABLE_DECLARATION_ORDINAL, record_address};
     use crate::rust_fact_sets::{
         CRATE_TABLE_RECORD, RustCrateTable, RustSetCrate, encode_crate_table, published_rust_crates,
@@ -308,9 +309,17 @@ fn a_crate_table_passes_the_archive_byte_for_byte() -> Result<(), String> {
                 family: RecordFamily::ContractMetadata,
                 index: REACHABLE_DECLARATION_ORDINAL,
                 name: "native-paths/4".into(),
-                value: crate::library_fact_values::encode(&["native", "binding"])?,
+                value: crate::library_native_paths::encode(Vec::new(), Vec::new(), None, Vec::new(), None, Vec::new())?,
             },
         ];
+        let mut unknown = records.clone();
+        unknown.push(CompilerRecord {
+            family: RecordFamily::ContractMetadata,
+            index: REACHABLE_DECLARATION_ORDINAL,
+            name: "unknown-native-supplement".into(),
+            value: crate::library_fact_values::encode(&["serialized", "tree"])?,
+        });
+        assert!(encode(unknown).is_err());
         let manifest = root.join("mixed.incnlib");
         let (bytes, _) = encode(records.clone())?;
         std::fs::write(manifest.with_extension(super::FACT_SET_EXTENSION), bytes).map_err(|why| why.to_string())?;

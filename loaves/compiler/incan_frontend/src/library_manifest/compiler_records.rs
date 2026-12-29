@@ -34,7 +34,7 @@ use internal_models_native::library_documentation::{
 };
 use internal_models_native::library_executable_facts;
 use internal_models_native::library_fact_archive::{FactSetReceipt, surface_schema};
-use internal_models_native::library_fact_values::{Metadata, encode_value, read_value};
+use internal_models_native::library_fact_values::{Metadata, canonical_bytes, read_value};
 use internal_models_native::library_metadata::{LibraryMetadata, encode_library_metadata, library_metadata_hash};
 use internal_models_native::library_name_facts;
 use internal_models_native::library_runtime_facts;
@@ -684,12 +684,12 @@ fn named<T: Serialize + crate::typechecker::CheckedCellProjection>(
     values: &[T],
     name: impl Fn(&T) -> &str,
 ) -> Result<(), LibraryManifestError> {
+    let kind = LibraryDeclarationKind::from_name(family.as_str()).ok_or_else(|| {
+        LibraryManifestError::Serialize(format!("{} has no declared root signature model", family.as_str()))
+    })?;
     for (index, value) in values.iter().enumerate() {
         let name = name(value);
-        let value = match LibraryDeclarationKind::from_name(family.as_str()) {
-            Some(kind) => wrap_declaration(library, kind, name, value, facts)?,
-            None => crate::library_manifest::fact_value::encode(value)?,
-        };
+        let value = wrap_declaration(library, kind, name, value, facts)?;
         records.push(CompilerRecord {
             family,
             index,
@@ -743,7 +743,7 @@ fn wrap_declaration<T: Serialize + crate::typechecker::CheckedCellProjection>(
     };
     if key.identity.is_empty() {
         let (previous, _) =
-            super::signature_positions::split(signature, source).map_err(LibraryManifestError::Serialize)?;
+            super::signature_positions::identity_seed(signature, source).map_err(LibraryManifestError::Serialize)?;
         key.identity = format!("{library}::{name}|{}", sha256_hex(&previous));
     }
     let signature_positions = super::signature_positions::encode_positions(members, &key.identity, source)
@@ -809,12 +809,9 @@ fn authored_record(
         .find(|family| family.as_str() == key.kind.name())
         .ok_or_else(|| LibraryManifestError::Invalid("unregistered authored declaration kind".into()))?;
     let (signature, members) = match declaration {
-        Some(declaration) if source.is_some() => super::checked_signature::split(declaration).map_err(|error| {
+        Some(declaration) => super::checked_signature::split(declaration, source.is_some()).map_err(|error| {
             LibraryManifestError::Serialize(format!("checked signature `{}`: {error}", key.identity))
         })?,
-        Some(declaration) => {
-            super::signature_positions::split(declaration, source).map_err(LibraryManifestError::Serialize)?
-        }
         None => (Vec::new(), Vec::new()),
     };
     let signature_positions = super::signature_positions::encode_positions(members, &key.identity, source)
@@ -1013,6 +1010,35 @@ fn content_member(key: String, family: RecordFamily, value: &[u8]) -> Result<[St
             return Ok([key, hex::encode(schema), sha256_hex(value)]);
         }
     }
+    if family == RecordFamily::ContractMetadata {
+        let (_, ordinal, name) =
+            internal_models_native::library_fact_archive::split_address(&key).map_err(LibraryManifestError::Parse)?;
+        let schema = if ordinal != REACHABLE_DECLARATION_ORDINAL as u64 {
+            None
+        } else if &name == internal_models_native::library_native_names::name() {
+            Some(
+                internal_models_native::library_native_names::schema()
+                    .map_err(LibraryManifestError::Parse)?
+                    .0,
+            )
+        } else if &name == internal_models_native::library_native_paths::name() {
+            Some(
+                internal_models_native::library_native_paths::schema()
+                    .map_err(LibraryManifestError::Parse)?
+                    .0,
+            )
+        } else {
+            None
+        };
+        if let Some(schema) = schema {
+            if !value.starts_with(schema) {
+                return Err(LibraryManifestError::Parse(
+                    "native lookup index has another model".into(),
+                ));
+            }
+            return Ok([key, hex::encode(schema), sha256_hex(value)]);
+        }
+    }
     if let Some((schema, _)) = surface_schema(family).map_err(LibraryManifestError::Parse)?
         && value.starts_with(schema)
     {
@@ -1108,6 +1134,9 @@ fn digests(records: &[CompilerRecord]) -> Result<FactDigests, LibraryManifestErr
 /// identified by the content of the native library compiled from the same checked bodies, which a consumer's unit
 /// identity folds beside these facts.
 fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, LibraryManifestError> {
+    if internal_models_native::library_native_item::matches(value).map_err(LibraryManifestError::Parse)? {
+        return Ok(Cow::Borrowed(value));
+    }
     let projection = match family {
         RecordFamily::InstallRecord => project_typed_install_value(value),
         RecordFamily::ContractMetadata => contract_projection::decode(value).and_then(|contract| {
@@ -1156,7 +1185,7 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Cow<'_, [u8]>, 
     if !changed {
         return Ok(Cow::Borrowed(value));
     }
-    encode_value(&decoded).map(Cow::Owned).map_err(|error| {
+    canonical_bytes(&decoded).map(Cow::Owned).map_err(|error| {
         LibraryManifestError::Serialize(format!("canonical library {} record: {error}", family.as_str()))
     })
 }

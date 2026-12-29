@@ -21,7 +21,7 @@ const RETURN: &[u8] = b"return";
 const TYPE_PARAMS: &[u8] = b"typarm";
 const UNSAFE: &[u8] = b"unsafe";
 
-static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
+pub(crate) static DESCRIPTION: LazyLock<Description> = LazyLock::new(|| {
     model_description(
         ROOT,
         "compiler.library.rust-function-signature/1",
@@ -72,7 +72,7 @@ pub(crate) fn callable(signature: &RustFunctionSig) -> Value {
 }
 
 /// Write the same typed facts in either the function record or an owning type's method tuple.
-fn callable_fields(signature: &RustFunctionSig) -> [Value; 7] {
+pub(crate) fn callable_fields(signature: &RustFunctionSig) -> [Value; 7] {
     let params = Value::List(
         signature
             .params
@@ -106,9 +106,6 @@ fn callable_fields(signature: &RustFunctionSig) -> [Value; 7] {
 pub fn read_metadata(bytes: Vec<u8>) -> Result<Metadata, String> {
     if crate::library_native_macro_signature::matches(&bytes) {
         return crate::library_native_macro_signature::read_metadata(&bytes);
-    }
-    if !bytes.starts_with(b"CRMB\x01") {
-        return crate::library_fact_values::read_embedded(bytes);
     }
     let fields = decode_graph_row(&bytes, ROOT, &DESCRIPTION, 9)?;
     let Ok(
@@ -147,7 +144,7 @@ pub(crate) fn read_callable(value: Value) -> Result<RustFunctionSig, String> {
 }
 
 /// Reconstitute the checked callable facts without repeating their enclosing declaration.
-fn restore_fields(fields: [Value; 7]) -> Result<RustFunctionSig, String> {
+pub(crate) fn restore_fields(fields: [Value; 7]) -> Result<RustFunctionSig, String> {
     let [
         Value::Boolean(is_async),
         Value::List(bounds),

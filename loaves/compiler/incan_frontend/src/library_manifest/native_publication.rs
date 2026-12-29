@@ -17,7 +17,7 @@ use incan_lang::interop::{RustImplementedTrait, RustItemKind, RustItemMetadata, 
 use internal_models_native::library_declaration_rows::{
     LibraryDeclarationKey, LibraryDeclarationKind, LibraryDeclarationRow, decode_library_declaration,
 };
-use internal_models_native::library_fact_values::{Metadata, decode_projected, restore, restore_projected};
+use internal_models_native::library_fact_values::{Metadata, restore, restore_projected};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -37,10 +37,12 @@ use internal_models_native::rust_fact_sets::{
 };
 use pointers::Follow;
 
-const PATH_INDEX: &str = "native-paths/4";
+use internal_models_native::library_native_paths::{
+    self, NATIVE_PATH_INDEX as PATH_INDEX, NativeIndexReference as NativeTypeIndex,
+};
 /// Digest prefix that selects a native record directory within a mixed Loaf.
 pub(crate) const NATIVE_RECORD_REVISION: &str = "crumb:sha256:";
-const TYPE_INDEX: &str = "native-type-names";
+use internal_models_native::library_native_names::{self, TYPE_NAME_INDEX as TYPE_INDEX};
 const SYNTHETIC_ORDINAL: usize = REACHABLE_DECLARATION_ORDINAL + 1;
 /// The two indexes needed to write one library. Both borrow the single rustc extraction.
 #[derive(Default)]
@@ -90,20 +92,11 @@ struct NativePathIndex<P, M, T = NativeTypeIndex> {
     revisions: Vec<(String, String)>,
 }
 
-/// Exact name routes shared by every library published from one rustc extraction.
-#[derive(Debug, Deserialize, Serialize)]
-struct NativeTypeIndex {
-    library: String,
-    revision: String,
-}
-
-type StoredPathIndex =
-    NativePathIndex<Vec<(String, LibraryDeclarationKind, Option<String>)>, Vec<(String, Option<RustTypeAlias>)>>;
 type OwnedPathIndex = NativePathIndex<BTreeMap<String, LibraryDeclarationKey>, BTreeMap<String, Option<RustTypeAlias>>>;
 
 /// Restore the typed address table. Rust source paths are values and can include namespace separators.
 fn decode_paths(value: &[u8]) -> Result<OwnedPathIndex, LibraryManifestError> {
-    let paths: StoredPathIndex = fact_value::decode(value)?;
+    let paths = library_native_paths::decode(value).map_err(invalid)?;
     let count = paths.declarations.len();
     let declarations: BTreeMap<_, _> = paths
         .declarations
@@ -422,7 +415,7 @@ impl<'a> NativeLibrary<'a> {
                 family: RecordFamily::ContractMetadata,
                 index: SYNTHETIC_ORDINAL,
                 name: path.to_owned(),
-                value: fact_value::encode(item)?,
+                value: internal_models_native::library_native_item::encode(item).map_err(invalid)?,
             });
         }
         for (key, definition) in self.definitions {
@@ -477,30 +470,19 @@ impl<'a> NativeLibrary<'a> {
             family: RecordFamily::ContractMetadata,
             index: REACHABLE_DECLARATION_ORDINAL,
             name: PATH_INDEX.into(),
-            value: fact_value::encode(&NativePathIndex {
+            value: library_native_paths::encode(
                 declarations,
                 metadata,
                 type_index,
                 embedded_owners,
                 embedded_home,
                 revisions,
-            })?,
+            )
+            .map_err(invalid)?,
         });
         Ok(records)
     }
 }
-
-type TypePaths<'a> = Vec<(&'a RustTypeIdentity, &'a str)>;
-type OwnedTypePaths = Vec<(RustTypeIdentity, String)>;
-
-/// Store typed public name routes without serializing native identities as text map keys.
-#[derive(Deserialize, Serialize)]
-struct TypeIndex<D, R> {
-    definitions: D,
-    roots: R,
-}
-
-type OwnedTypeIndex = TypeIndex<Vec<(String, RustTypeIdentity)>, Vec<(String, u64, OwnedTypePaths)>>;
 
 /// Write the name index once and let other libraries select its exact revision.
 fn publish_type_index(
@@ -524,26 +506,24 @@ fn publish_type_index(
 
 /// Keep public type-name projections apart from declaration signature values.
 fn type_index(names: &RustTypeNames) -> Result<CompilerRecord, LibraryManifestError> {
-    let roots = names
-        .roots
-        .iter()
-        .map(|(name, root)| {
-            let paths: TypePaths<'_> = root
-                .paths
-                .iter()
-                .map(|(identity, path)| (identity, path.as_str()))
-                .collect();
-            (name, root.crate_id, paths)
-        })
-        .collect::<Vec<_>>();
     Ok(CompilerRecord {
         family: RecordFamily::ContractMetadata,
         index: REACHABLE_DECLARATION_ORDINAL,
         name: TYPE_INDEX.into(),
-        value: fact_value::encode(&TypeIndex {
-            definitions: names.definitions.iter().collect::<Vec<_>>(),
-            roots,
-        })?,
+        value: library_native_names::encode(
+            names
+                .definitions
+                .iter()
+                .map(|(name, identity)| (name.as_str(), identity.crate_id, identity.local_id)),
+            names.roots.iter().map(|(name, root)| {
+                let paths = root
+                    .paths
+                    .iter()
+                    .map(|(identity, path)| (identity.crate_id, identity.local_id, path.as_str()));
+                (name.as_str(), root.crate_id, paths)
+            }),
+        )
+        .map_err(LibraryManifestError::Serialize)?,
     })
 }
 
@@ -809,10 +789,7 @@ impl NativeLibraryReader {
             }
             let mut records = self.records()?;
             let value = self.read_native_value(&mut records, &metadata_address(path, SYNTHETIC_ORDINAL))?;
-            let mut item: RustItemMetadata = match project {
-                Some(project) => decode_projected(&value, &project).map_err(invalid)?,
-                None => fact_value::decode(&value)?,
-            };
+            let mut item = internal_models_native::library_native_item::decode(&value, project).map_err(invalid)?;
             // Metadata-only selectors (including enum constructors) still name the path the consumer looked up.
             item.canonical_path = path.to_owned();
             return Ok(Some(NativeLookup::from(item)));
@@ -901,8 +878,13 @@ impl NativeLibraryReader {
             .read_held(library, key)?
             .storage
             .ok_or_else(|| invalid("native type alias has no target payload"))?;
-        let alias: RustTypeAlias = fact_value::decode_embedded(value)?;
-        Ok(Some(RustTypeAliasLookup::Alias(alias)))
+        let alias = library_native_names::decode_alias(&value).map_err(invalid)?;
+        Ok(Some(RustTypeAliasLookup::Alias(RustTypeAlias {
+            type_params: alias.type_params,
+            target: alias.target,
+            native_sized: None,
+            native_meta_sized: None,
+        })))
     }
 
     /// Decode the name routes when type projection first needs them.
@@ -1044,7 +1026,7 @@ fn unadmitted(library: &str) -> LibraryManifestError {
 
 /// Move the selected Crumb name routes into the checker’s borrowed type-selection index.
 fn decode_type_names(bytes: &[u8]) -> Result<RustTypeNames, LibraryManifestError> {
-    let decoded: OwnedTypeIndex = fact_value::decode(bytes)?;
+    let decoded = library_native_names::decode(bytes).map_err(LibraryManifestError::Parse)?;
     let roots = decoded
         .roots
         .into_iter()
@@ -1053,13 +1035,20 @@ fn decode_type_names(bytes: &[u8]) -> Result<RustTypeNames, LibraryManifestError
                 name,
                 RustPublicRoot {
                     crate_id,
-                    paths: paths.into_iter().collect(),
+                    paths: paths
+                        .into_iter()
+                        .map(|(crate_id, local_id, path)| (RustTypeIdentity { crate_id, local_id }, path))
+                        .collect(),
                 },
             )
         })
         .collect();
     Ok(RustTypeNames {
-        definitions: decoded.definitions.into_iter().collect(),
+        definitions: decoded
+            .definitions
+            .into_iter()
+            .map(|(name, crate_id, local_id)| (name, RustTypeIdentity { crate_id, local_id }))
+            .collect(),
         roots,
     })
 }

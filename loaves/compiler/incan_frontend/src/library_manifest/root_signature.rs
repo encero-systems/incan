@@ -1,7 +1,7 @@
 //! Checked exported root signatures, independent of the scoped API and their authored positional overlays.
 
 use internal_models_native::library_declaration_rows::LibraryDeclarationKind as Kind;
-use internal_models_native::library_fact_values::{Metadata, encode_embedded, project, restore};
+use internal_models_native::library_fact_values::{Metadata, canonical_field_bytes, project, restore};
 use internal_models_native::library_root_signature;
 use internal_models_native::library_signature_positions::{self, MemberPosition};
 use serde::Serialize;
@@ -48,7 +48,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
 pub(super) fn canonical_signature(kind: Kind, signature: &[u8]) -> Result<Vec<u8>, String> {
     let mut value = metadata(kind, projection(kind, signature)?)?;
     super::signature_positions::strip(&mut value);
-    encode_embedded(&value)
+    canonical_field_bytes(&value)
 }
 
 /// Select the canonical projection using the already authenticated declaration address.

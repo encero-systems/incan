@@ -39,12 +39,11 @@ struct InstallValue {
 }
 
 impl InstallValue {
-    /// Admit the exact typed install model or its predecessor value with the same authority fields.
+    /// Admit only the current typed install model; a selected predecessor is a format error.
     fn read(bytes: &[u8]) -> Result<Self, LibraryManifestError> {
-        if let Some(record) = Self::read_typed(bytes).map_err(LibraryManifestError::Parse)? {
-            return Ok(record);
-        }
-        super::fact_value::decode(bytes)
+        Self::read_typed(bytes)
+            .map_err(LibraryManifestError::Parse)?
+            .ok_or_else(|| unsupported_install_form(bytes))
     }
 
     /// Decode the selected typed receipt without materializing a generic record on the path-build route.
@@ -506,4 +505,16 @@ pub struct InstallRootExports {
     pub enums: Vec<String>,
     pub newtypes: Vec<String>,
     pub traits: Vec<String>,
+}
+
+/// Name both selected and supported forms when an install reader is explicitly given another representation.
+pub(super) fn unsupported_install_form(bytes: &[u8]) -> LibraryManifestError {
+    match internal_models_native::library_install_record::schema() {
+        Ok((expected, _)) => LibraryManifestError::Parse(format!(
+            "install record selected form {} differs from supported form {}",
+            hex::encode(&bytes[..bytes.len().min(32)]),
+            hex::encode(expected),
+        )),
+        Err(reason) => LibraryManifestError::Parse(reason),
+    }
 }

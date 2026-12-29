@@ -1,0 +1,147 @@
+"""Package-only checked declaration, coverage and name-catalog models."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Metadata
+from std.primitives.hash import sha256
+from shape_declarations import ModelField, model_description, enum_schema, variant_schema
+
+pub const DECLARATION: str = "enum@706b6465636c"
+pub const COVERAGE: str = "enum@706b636f7665"
+pub const SYMBOL: str = "record@28cdd429f7ec"
+pub const BODY: str = "record@02ff73c4b317"
+pub const CALLABLES: str = "list<record@6f7e7deaf61f>"
+pub const BINDINGS: str = "list<record@706b62696e64>"
+
+
+pub def descriptions() -> list[Description]:
+    """Return package records beyond the shared checked graph declaration closure."""
+    return [
+        declaration(), coverage(), reasons(), index(), bindings(), receiver_bodies(), receiver_members(),
+        body_range(), catalog_frame(), catalog(),
+    ]
+
+
+pub def identity(name: str) -> bytes:
+    """Derive a stable six-byte member selector from the declared package model name."""
+    return sha256.digest(name.encode("utf-8"))[0:6]
+
+
+def record(key: bytes, name: str, items: list[tuple[str, str]]) -> Description:
+    """Declare package fields once, independently of any checked value."""
+    return model_description(key, f"compiler.library.package/{name}/1", [
+        ModelField(identity=identity(name + "." + field), name=field, storage=storage)
+        for field, storage in items
+    ])
+
+
+def variant(name: str, items: list[tuple[str, str]]) -> Metadata:
+    """Declare the exact fields of one executable declaration or coverage alternative."""
+    return variant_schema(identity(name), name, [
+        ModelField(identity=identity(name + "." + field), name=field, storage=storage)
+        for field, storage in items
+    ])
+
+
+def declaration() -> Description:
+    """Every checked package declaration has a fixed alternative and typed payload."""
+    return enum_schema(b"pkdecl\x00", "compiler.library.package/ExecutableDeclaration/1", [
+        variant("Body", [("arg0", BODY)]),
+        variant("Nominal", [("arg0", "record@c96abe553de7")]),
+        variant("FieldlessEnum", [("arg0", "record@577c88fbb6e3")]),
+        variant("ValueEnum", [("arg0", "record@0794abf185df")]),
+        variant("ValueEnumWithLayout", [("arg0", "record@0794abf185df"), ("arg1", "record@1b8670c281ff")]),
+        variant("Enum", [("arg0", "record@1b8670c281ff")]),
+        variant("Trait", [("arg0", SYMBOL)]),
+        variant("NominalWithTraits", [
+            ("arg0", "record@c96abe553de7"), ("arg1", "list<record@98b89f46439c>"),
+        ]),
+        variant("Constant", [("arg0", "record@680475508ce5")]),
+        variant("TypeAlias", [("arg0", "record@e48b557a6f93")]),
+        variant("Static", [("arg0", "record@57085f388011")]),
+        variant("DecoratedBody", [
+            ("body", BODY), ("binding", "record@fd3a233fa0c5"), ("storage", "record@57085f388011"),
+        ]),
+        variant("InvocationDecoratedBody", [("body", BODY), ("binding", "record@fd3a233fa0c5")]),
+        variant("NativeBody", [("body", BODY), ("callables", CALLABLES)]),
+        variant("CompiledCallableFrame", [
+            ("frame", BODY), ("callables", CALLABLES), ("native_symbol", "option<string>"),
+        ]),
+        variant("GenericDecoratedBody", [("body", BODY), ("binding", "record@fd3a233fa0c5"), ("callables", CALLABLES)]),
+        variant("NominalWithCallables", [
+            ("nominal", "record@c96abe553de7"), ("implementations", "list<record@98b89f46439c>"),
+            ("callables", CALLABLES),
+        ]),
+        variant("EnumWithTraits", [("arg0", "record@1b8670c281ff"), ("arg1", "list<record@98b89f46439c>")]),
+        variant("ClassReceiverBodies", [("arg0", "record@706b72636264")]),
+        variant("CheckedCallable", [("arg0", SYMBOL), ("arg1", "record@706b72616e67")]),
+        variant("ClassReceiverMembers", [("arg0", "record@706b72636d62")]),
+    ])
+
+
+def coverage() -> Description:
+    """Covered byte ranges, explicit refusals, contexts and compiler-provided meanings are distinct facts."""
+    return enum_schema(b"pkcove\x00", "compiler.library.package/DeclarationCoverage/1", [
+        variant("Covered", [("offset", "u64"), ("length", "u64"), ("requirements", f"list<{SYMBOL}>")]),
+        variant("Uncovered", [("arg0", "enum@706b72656173")]),
+        variant("TypeContext", [("owner", SYMBOL)]),
+        variant("CompilerProvided", []),
+    ])
+
+
+def reasons() -> Description:
+    """The producer's closed refusal reasons do not depend on diagnostic display strings."""
+    return enum_schema(b"pkreas\x00", "compiler.library.package/CoverageReason/1", [
+        variant(name, []) for name in [
+            "UnsupportedConstruct", "PrivateDependency", "UnresolvedReference",
+            "RequiredDeclarationUnavailable", "NoExecutableDeclaration",
+        ]
+    ])
+
+
+def index() -> Description:
+    """Declare the source-independent executable range directory."""
+    return record(b"pkindx\x00", "SurfaceIndex", [
+        ("library", "string"), ("package_version", "string"),
+        ("declarations", f"map<{SYMBOL},{COVERAGE}>"), ("implementation", f"map<{SYMBOL},{COVERAGE}>"),
+    ])
+
+
+def bindings() -> Description:
+    """Required-field witnesses remain separate from the nominal serde projection that omits them."""
+    return record(b"pkbind\x00", "TraitFieldBindings", [
+        ("owner", SYMBOL), ("trait_owner", SYMBOL), ("fields", "list<record@da72b155784a>"),
+    ])
+
+
+def receiver_bodies() -> Description:
+    """A checked inheritance edge authorizes exactly these receiver bodies and their native selections."""
+    return record(b"pkrcbd\x00", "ClassReceiverBodies", [
+        ("owner", SYMBOL), ("bodies", f"list<{BODY}>"), ("callables", CALLABLES),
+    ])
+
+
+def receiver_members() -> Description:
+    """Receiver members address the common checked body archive by their canonical identities."""
+    return record(b"pkrcmb\x00", "ClassReceiverMembers", [
+        ("owner", SYMBOL), ("members", f"map<{SYMBOL},record@706b72616e67>"), ("callables", CALLABLES),
+    ])
+
+
+def body_range() -> Description:
+    """An independently addressed checked body retains its exact digest and bounded byte extent."""
+    return record(b"pkrang\x00", "PublishedBodyRange", [
+        ("offset", "u64"), ("length", "u64"), ("digest", "list<u8>"),
+    ])
+
+
+def catalog_frame() -> Description:
+    """A callable selects one body range and optionally a shared name scope."""
+    return record(b"pkfram\x00", "CatalogFrame", [("range", "record@706b72616e67"), ("scope", "option<u32>")])
+
+
+def catalog() -> Description:
+    """The archive shares names and scope bitsets independently of its callable ranges."""
+    return record(b"pkcat_\x00", "BodyCatalog", [
+        ("names", f"list<tuple<string,{SYMBOL}>>"), ("scopes", "list<binary>"),
+        ("frames", f"map<{SYMBOL},record@706b6672616d>"),
+    ])

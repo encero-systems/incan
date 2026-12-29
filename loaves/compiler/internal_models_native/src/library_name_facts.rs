@@ -262,9 +262,9 @@ mod tests {
             ),
         ];
         for (family, logical, typed) in cases {
-            let prior = crate::library_fact_values::encode_value(&logical)?;
+            let prior = crate::library_fact_values::canonical_bytes(&logical)?;
             let restored = decode(&typed)?;
-            assert_eq!(crate::library_fact_values::encode_value(&restored)?, prior);
+            assert_eq!(crate::library_fact_values::canonical_bytes(&restored)?, prior);
             assert_eq!(
                 crate::library_fact_values::decode::<serde_json::Value>(&typed)?,
                 crate::library_fact_values::decode::<serde_json::Value>(&prior)?

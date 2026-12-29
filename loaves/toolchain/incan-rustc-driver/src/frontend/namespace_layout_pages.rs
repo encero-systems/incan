@@ -96,12 +96,20 @@ impl SelectedPlanning {
     fn roster(&self) -> Result<&NamespacePlanRoster, NamespacePlanningError> {
         self.roster
             .get_or_init(|| {
+                let declarations = self
+                    .read()?
+                    .declarations()
+                    .map_err(NamespacePlanningError::Projection)?;
+                let _span = tracing::trace_span!(
+                    target: "incan::invocation", "incan_rustc_driver::admit_namespace_plan_roster",
+                    module = self.reference.key.identity.as_str(), revision = self.reference.value_digest.as_str(),
+                    bytes = declarations.0.len(),
+                )
+                .entered();
                 let source = self.reference.key.identity.clone();
                 let scopes = Arc::clone(&self.scopes);
                 NamespacePlanRoster::open(
-                    self.read()?
-                        .declarations()
-                        .map_err(NamespacePlanningError::Projection)?,
+                    declarations,
                     &self.reference.key.identity,
                     Arc::new(move |addresses: &[ExecutableItemAddress]| {
                         scopes.items(&source, addresses).map_err(String::from)
