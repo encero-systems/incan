@@ -412,9 +412,6 @@ def available_record(path: Path) -> Result[Path, str]:
     imported = imported_record(path)?
     if imported.is_file():
         return Ok(imported)
-    legacy = imported.parent().joinpath(imported.stem() + ".json")
-    if legacy.is_file():
-        return Ok(legacy)
     return Ok(local)
 
 

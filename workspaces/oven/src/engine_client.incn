@@ -1,7 +1,6 @@
 """Submit program requests to the records engine, hand off execution and relay only the caller's console."""
 
 from rust::std::io import Write, stderr, stdout
-from rust::std::string import String as RustString
 from std.fs import Path
 from std.environ import get_optional, get_or
 from std.json import JsonValue
@@ -28,7 +27,6 @@ from engine_wire import Refusal, RefusalKind
 from error_text import json_result
 from incan_units import ProgramLaunch
 from program_authority import ProgramPolicy
-from json_fields import required_text
 from observation import file_metadata, trace
 from pub::incan_platform.store import HOME_VIEW, Snapshot, SnapshotAdmission, begin, commit, fork, get, put, view_snapshot
 from pub::incan_platform.store.failure_kind import StoreFailure
@@ -606,15 +604,11 @@ def selected_installation(directory: Path) -> Result[tuple[str, Snapshot], str]:
 def admitted_compiler(selected: Snapshot, key: str, admission: str) -> Result[Option[str], str]:
     """Read the portable compiler identity selected by the immutable installation-page identity in its key."""
     if let Some(data) = store_result(get(selected, key))?:
-        if data[:4] == b"CRMB":
-            fields = decode_graph_row(data, INSTALLATION_ROW, compiler_admission_description(), 2)?
-            if text(fields[0].value)? == admission:
-                return Ok(Some(text(fields[1].value)?))
+        if data[:4] != b"CRMB":
             return Ok(None)
-        prior = RustString.from_utf8(data).map_err((error) => str(error))?
-        previous = parse_json(str(prior))?
-        if required_text(previous, "admission")? == admission:
-            return Ok(Some(required_text(previous, "compiler")?))
+        fields = decode_graph_row(data, INSTALLATION_ROW, compiler_admission_description(), 2)?
+        if text(fields[0].value)? == admission:
+            return Ok(Some(text(fields[1].value)?))
     return Ok(None)
 
 

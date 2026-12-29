@@ -1,0 +1,68 @@
+"""Compiler-file admissions must be recomputed when only an earlier cache form remains."""
+
+from rust::std::fs import rename
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from compiler_facts import admit_fact, fact_identity, relocate_fact, verified_fact
+from files import json_text, make_directory, read_bytes, write
+from home_paths import home
+from scratch import scratch_directory
+from unit_publication import published_identity, record_payload, relocate_payload, verified_payload
+
+
+pub def test_older_compiler_admission_is_absent_and_recomputed() -> Result[None, str]:
+    """
+    1. Require readmission when only the earlier compiler cache remains.
+    2. Preserve verified compiler and payload generations across installation rename.
+    3. Refuse replacements of those verified generations.
+    """
+    temporary = scratch_directory()?
+    scratch = temporary.path()
+    # 1. A matching older record still provides no admission evidence.
+    stage = scratch.joinpath("admission-stage")
+    make_directory(stage)?
+    payload = stage.joinpath("library.rlib")
+    compiler = stage.joinpath("driver")
+    write(payload, "library generation")?
+    record_payload(payload, "renamed producer")?
+    write(compiler, "compiler generation")?
+    admit_fact(compiler)?
+    admitted_payload = verified_payload(payload)?
+    admitted_compiler = verified_fact(compiler)?
+    physical = io_result(compiler.resolve())?
+    key = hexlify(sha256.digest(physical.0.encode("utf-8")))
+    records = home()?.joinpath("cache/compiler-facts")
+    current = records.joinpath(key + ".crumb")
+    encoded = read_bytes(current)?
+    assert encoded[:4] == b"CRMB"
+    # An earlier cache supplies no evidence, even when it names this exact observed generation.
+    older = records.joinpath(key + ".json")
+    previous = JsonValue.object({
+        "digest": JsonValue.string(admitted_compiler.digest),
+        "observation": JsonValue.string(admitted_compiler.observation),
+        "provenance": JsonValue.string(compiler.0),
+    })
+    write(older, json_text(previous)?)?
+    io_result(current.unlink())?
+    assert fact_identity(compiler).is_err()
+    admit_fact(compiler)?
+    assert read_bytes(current)?[:4] == b"CRMB"
+    assert fact_identity(compiler)? == admitted_compiler.digest
+    io_result(older.unlink())?
+    # 2. Publishing by rename retains the already-verified generations.
+    target = scratch.joinpath("admission-published")
+    rename(stage.0, target.0).map_err((error) => str(error))?
+    installed_payload = target.joinpath("library.rlib")
+    installed_compiler = target.joinpath("driver")
+    relocate_payload(installed_payload, admitted_payload)?
+    relocate_fact(installed_compiler, admitted_compiler)?
+    assert published_identity(installed_payload)? == "renamed producer"
+    assert fact_identity(installed_compiler)? == admitted_compiler.digest
+    # 3. A replacement cannot inherit the prior admission.
+    write(installed_payload, "damaged payload")?
+    write(installed_compiler, "damaged compiler")?
+    assert relocate_payload(installed_payload, admitted_payload).is_err()
+    assert relocate_fact(installed_compiler, admitted_compiler).is_err()
+    return Ok(None)

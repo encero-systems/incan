@@ -1,0 +1,136 @@
+"""Typed proofs of selected Git sources, immutable local copies and their current selections."""
+
+from std.fs import Path
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import (
+    admit_graph_row, decode_graph_row, encode_graph_row, graph_read_budget, text,
+)
+from build_state import read_build_state
+from error_text import binary_result
+
+pub const SOURCE_RECORD_SUFFIX: str = ".crumb"
+pub const LOCAL_RECORD: str = "record.crumb"
+const GIT_SOURCE: bytes = b"gitsrc\x00"
+const LOCAL_SOURCE: bytes = b"locsrc\x00"
+const LOCAL_SELECTION: bytes = b"locsel\x00"
+# Share the compiler graph envelope's bound; a source roster cannot allocate beyond its admitted record.
+const MAX_SOURCE_RECORD_BYTES: int = 67108864
+
+
+pub model GitSourceRecord:
+    """The repository and full commit whose selected archive has the recorded digest."""
+
+    pub repository: str
+    pub commit: str
+    pub digest: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the three source facts under their declared field identities."""
+        return encode_graph_row(GIT_SOURCE, git_description(), [
+            required_value(b"commit", Value.Text(self.commit)),
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"origin", Value.Text(self.repository)),
+        ])
+
+
+pub model LocalSourceRecord:
+    """One immutable copy's original directory, selected archive digest and copied member names."""
+
+    pub repository: str
+    pub digest: str
+    pub files: list[str]
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Retain selected member names as values, never as the record's field names."""
+        return encode_graph_row(LOCAL_SOURCE, local_source_description(), [
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"files_", Value.List([Value.Text(name) for name in self.files])),
+            required_value(b"origin", Value.Text(self.repository)),
+        ])
+
+
+pub model LocalSelectionRecord:
+    """The Loaf name and digest currently admitted from one original directory."""
+
+    pub directory: str
+    pub name: str
+    pub digest: str
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode a current pointer separately from its immutable source admission."""
+        return encode_graph_row(LOCAL_SELECTION, selection_description(), [
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"origin", Value.Text(self.directory)),
+        ])
+
+
+pub def read_git_source(path: Path) -> Result[Option[GitSourceRecord], str]:
+    """Read one current Git proof once; an absent or obsolete representation requires selection again."""
+    return read_build_state(path, decode_git_source)
+
+
+pub def read_local_source_identity(path: Path) -> Result[Option[tuple[str, str]], str]:
+    """Read the origin and digest once without materializing the member roster a source lookup does not use."""
+    return read_build_state(path, decode_local_source_identity)
+
+
+pub def read_local_selection(path: Path) -> Result[Option[LocalSelectionRecord], str]:
+    """Read the current pointer once, treating an older representation as no admitted selection."""
+    return read_build_state(path, decode_local_selection)
+
+
+def git_description() -> Description:
+    """Describe a selected Git archive independently of its placement and revision spelling."""
+    return model_description(GIT_SOURCE, "incan.oven.git-source/1", [
+        ModelField(identity=b"commit", name="commit", storage="string"),
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"origin", name="repository", storage="string"),
+    ])
+
+
+pub def local_source_description() -> Description:
+    """Keep local source provenance and the exact copied member roster in a nominal record."""
+    return model_description(LOCAL_SOURCE, "incan.oven.local-source/1", [
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"files_", name="files", storage="list<string>"),
+        ModelField(identity=b"origin", name="repository", storage="string"),
+    ])
+
+
+def selection_description() -> Description:
+    """A mutable origin pointer names an immutable admission without changing its identity."""
+    return model_description(LOCAL_SELECTION, "incan.oven.local-source-selection/1", [
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"origin", name="directory", storage="string"),
+    ])
+
+
+def decode_git_source(data: bytes) -> Result[GitSourceRecord, str]:
+    """Admit only the selected Git model before exposing its repository, commit or digest."""
+    fields = decode_graph_row(data, GIT_SOURCE, git_description(), 3)?
+    return Ok(GitSourceRecord(
+        commit=text(fields[0].value)?, digest=text(fields[1].value)?, repository=text(fields[2].value)?,
+    ))
+
+
+def decode_local_source_identity(data: bytes) -> Result[tuple[str, str], str]:
+    """Admit the complete typed envelope once, then materialize only the selected source identity fields."""
+    mut budget = graph_read_budget()?
+    rows = admit_graph_row(data, local_source_description(), budget, MAX_SOURCE_RECORD_BYTES)?
+    if binary_result(rows.selector(0))? != LOCAL_SOURCE:
+        return Err("unexpected local source admission selector")
+    origin = text(binary_result(rows.read_field(0, b"origin", budget))?)?
+    digest = text(binary_result(rows.read_field(0, b"digest", budget))?)?
+    return Ok((origin, digest))
+
+
+def decode_local_selection(data: bytes) -> Result[LocalSelectionRecord, str]:
+    """Restore the pointer's exact origin and selected name and digest; old text has no decoder."""
+    fields = decode_graph_row(data, LOCAL_SELECTION, selection_description(), 3)?
+    return Ok(LocalSelectionRecord(
+        digest=text(fields[0].value)?, name=text(fields[1].value)?, directory=text(fields[2].value)?,
+    ))

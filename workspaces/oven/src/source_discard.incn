@@ -8,6 +8,7 @@ from home_paths import bakery
 from git_sources import commit_id
 from git_store import GIT_STORE, LOCAL, LOCAL_RECORD, LOCAL_SOURCE, TREES
 from source_store_scope import source_gate
+from source_admission_records import SOURCE_RECORD_SUFFIX
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.path_components import place_below
 
@@ -49,6 +50,8 @@ class Placement:
 
     tree: Path
     record: Path
+    # Explicit discard owns obsolete files too, without ever decoding them as admission evidence.
+    obsolete_record: Path
     ancestors: list[Path]
     generation: Option[Path] = None
 
@@ -64,7 +67,8 @@ class Placement:
             repository = root.joinpath(TREES).joinpath(parts[1])
             return Ok(Placement(
                 tree=tree,
-                record=repository.joinpath(parts[2] + ".json"),
+                record=repository.joinpath(parts[2] + SOURCE_RECORD_SUFFIX),
+                obsolete_record=repository.joinpath(parts[2] + ".json"),
                 ancestors=[root, root.joinpath(TREES), repository],
             ))
         if len(parts) == 3 and parts[0] == LOCAL and hex_name(parts[1], 64) and parts[2] == LOCAL_SOURCE:
@@ -72,6 +76,7 @@ class Placement:
             return Ok(Placement(
                 tree=tree,
                 record=generation.joinpath(LOCAL_RECORD),
+                obsolete_record=generation.joinpath("record.json"),
                 ancestors=[root, root.joinpath(LOCAL), generation],
                 generation=Some(generation),
             ))
@@ -91,17 +96,19 @@ class Placement:
                 return Err(f"{ancestor.0}: source layout is not a physical directory")
         tree_kind = physical_entry(self.tree)?
         record_kind = physical_entry(self.record)?
-        if tree_kind is None and record_kind is None:
+        obsolete_kind = physical_entry(self.obsolete_record)?
+        if tree_kind is None and record_kind is None and obsolete_kind is None:
             return Err(f"{self.tree.0}: no placed source or source record exists")
         record_exists = record_kind is not None
-        if let Some(kind) = record_kind:
-            if kind != Entry.File:
-                return Err(f"{self.record.0}: source record is not a regular file")
+        for path, selected in [(self.record, record_kind), (self.obsolete_record, obsolete_kind)]:
+            if let Some(kind) = selected:
+                if kind != Entry.File:
+                    return Err(f"{path.0}: source record is not a regular file")
         # 2. The generation's directory was already checked as the last physical ancestor.
         if let Some(generation) = self.generation:
             for entry in io_result(generation.iterdir())?:
                 name = entry.name()
-                if name != LOCAL_SOURCE and name != LOCAL_RECORD:
+                if name not in [LOCAL_SOURCE, LOCAL_RECORD, self.obsolete_record.name()]:
                     return Err(f"{entry.0}: local generation contains an entry outside its source placement")
             io_result(generation.remove_tree())?
             return Ok([generation.0])
@@ -113,6 +120,9 @@ class Placement:
         if record_exists:
             io_result(self.record.unlink())?
             removed.append(self.record.0)
+        if obsolete_kind is not None:
+            io_result(self.obsolete_record.unlink())?
+            removed.append(self.obsolete_record.0)
         return Ok(removed)
 
 

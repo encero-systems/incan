@@ -1,4 +1,4 @@
-"""Private retained facts preserve their exact typed data and remain compatible with earlier home caches."""
+"""Private retained readings use only their current typed record for an exact file generation."""
 
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -56,36 +56,48 @@ def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_home_cache_reads_legacy_lock_and_publishes_typed_replacement() -> Result[None, str]:
-    """Exercise the actual cache locator, old JSON, atomic new publication, and fail-closed corrupt replacement."""
+pub def test_home_cache_ignores_older_forms_and_recomputes_each_family() -> Result[None, str]:
+    """Each older cache is absent; the source reader supplies a new value through the current typed writer."""
     scratch = scratch_directory()?
-    source = scratch.path().joinpath("loaf.lock")
-    selected = "settled fixture"
-    stamp = "locked-inputs"
-    name = hexlify(sha256.digest(f"{source.0}\n{selected}".encode("utf-8")))[:32]
+    source = scratch.path().joinpath("source")
+    families = [
+        ReadingKind.Digest, ReadingKind.SearchPath, ReadingKind.RustProbe, ReadingKind.CrateMetadata,
+        ReadingKind.ProjectLock, ReadingKind.CallerInventory, ReadingKind.Vocabulary,
+    ]
     directory = home()?.joinpath("cache").joinpath("retained-readings")
     io_result(directory.mkdir(true, true))?
-    legacy = directory.joinpath(name + ".json")
-    value = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:old")})
-    record = JsonValue.object({
-        "schema": JsonValue.string("incan.oven.retained-reading/2"), "source": JsonValue.string(source.0),
-        "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
-    })
-    io_result(legacy.write_bytes(json_text(record)?.encode("utf-8")))?
-    assert recall(source, selected, stamp, ReadingKind.CallerInventory) is None
-    assert recall(source, selected, stamp, ReadingKind.ProjectLock) is not None
-    assert recall(source, selected, "changed", ReadingKind.ProjectLock) is None
-    newer = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new")})
-    retain_content(source, selected, stamp, newer)
-    typed = directory.joinpath(name + ".crumb")
-    assert read_bytes(typed)?[:4] == b"CRMB"
-    match recall(source, selected, stamp, ReadingKind.ProjectLock):
-        None => return Err("new lock generation is missing")
-        Some(found) => assert json_text(found)? == json_text(newer)?
-    io_result(typed.write_bytes(b"incomplete"))?
-    assert recall(source, selected, stamp, ReadingKind.ProjectLock) is None
-    io_result(typed.unlink())?
-    io_result(legacy.unlink())?
+    for index in range(len(families)):
+        kind = families[index]
+        selected = f"family-{index}"
+        stamp = "content identity"
+        name = hexlify(sha256.digest(f"{source.0}\n{selected}".encode("utf-8")))[:32]
+        value = match kind:
+            ReadingKind.ProjectLock => JsonValue.object({
+                "manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new"),
+            })
+            ReadingKind.CallerInventory => JsonValue.array([JsonValue.string("fresh.call")])
+            ReadingKind.Vocabulary => JsonValue.object({
+                "digest": JsonValue.string("new"), "fields": JsonValue.object({}),
+            })
+            _ => JsonValue.string("fresh reading")
+        older = directory.joinpath(name + ".json")
+        previous = JsonValue.object({
+            "schema": JsonValue.string("incan.oven.retained-reading/2"), "source": JsonValue.string(source.0),
+            "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
+        })
+        io_result(older.write_bytes(json_text(previous)?.encode("utf-8")))?
+        assert recall(source, selected, stamp, kind) is None
+        retain_content(source, selected, stamp, value, kind)
+        typed = directory.joinpath(name + ".crumb")
+        assert read_bytes(typed)?[:4] == b"CRMB"
+        match recall(source, selected, stamp, kind):
+            None => return Err("recomputed reading is missing")
+            Some(found) => assert json_text(found)? == json_text(value)?
+        assert recall(source, selected, "changed", kind) is None
+        io_result(typed.write_bytes(b"incomplete"))?
+        assert recall(source, selected, stamp, kind) is None
+        io_result(typed.unlink())?
+        io_result(older.unlink())?
     return Ok(None)
 
 

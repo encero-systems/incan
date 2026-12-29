@@ -11,10 +11,8 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from files import read_json
 from graph_queries import nested, text
 from home_paths import home, written_home
-from json_fields import required_text
 from library_publication import library_header_fields
 from observation import (
     PROVEN_STAMP_PREFIX, FileMetadata, Observation, ObservationClock, file_digest, hash_file_bytes, observe,
@@ -26,7 +24,6 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record
 from frozen_inputs import observation as frozen_observation
 
-const SCHEMA: str = "incan.oven.retained-reading/2"
 # The selection under which an installed file's SHA-256 is retained.
 pub const INSTALLED_DIGEST: str = "sha256"
 
@@ -169,16 +166,7 @@ pub def recall(source: Path, selection: str, stamp: str, kind: ReadingKind = Rea
                 match record.read_bytes():
                     Err(_) => return None
                     Ok(encoded) => return kind.decode(encoded, source.0, selection, stamp).unwrap_or(None)
-            # Caller inventories have one typed form; earlier or untyped records are absent, never migrated.
-            match kind:
-                ReadingKind.CallerInventory => return None
-                _ => pass
-            legacy = record.parent().joinpath(record.stem() + ".json")
-            if not legacy.is_file():
-                return None
-            match retained_value(legacy, source, selection, stamp):
-                Ok(found) => return found
-                Err(_) => return None
+            return None
 
 
 pub model FileReading:
@@ -243,16 +231,6 @@ def reading_record(source: Path, selection: str) -> Option[Path]:
         Ok(root) =>
             name = hexlify(sha256.digest(f"{source.0}\n{selection}".encode("utf-8")))[:32]
             return Some(root.joinpath("cache").joinpath("retained-readings").joinpath(f"{name}.crumb"))
-
-
-def retained_value(record: Path, source: Path, selection: str, stamp: str) -> Result[Option[JsonValue], str]:
-    """Read a record and admit it only for the same schema, file path, selection and file identity."""
-    document = read_json(record)?
-    if required_text(document, "schema")? != SCHEMA or required_text(document, "source")? != source.0:
-        return Ok(None)
-    if required_text(document, "selection")? != selection or required_text(document, "stamp")? != stamp:
-        return Ok(None)
-    return Ok(Some(nested(document, "value")))
 
 
 def remember(record: Path, source: Path, selection: str, stamp: str, value: JsonValue, kind: ReadingKind) -> Result[None, str]:

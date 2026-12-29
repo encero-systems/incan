@@ -3,14 +3,16 @@
 from rust::incan_std_testing import TestEnv
 from rust::std::process import Command
 from std.fs import Path
+from std.json import JsonValue
 from std.environ import get_or
 from bakery import VERIFY, bakery_command, verify_all
-from files import read, write
+from files import json_text, read, write
 from git_fixtures import GitFixture, route
 from git_sources import GitRequest, GitRevisionKind
 from git_store import GitStore
+from source_admission_records import LOCAL_RECORD, SOURCE_RECORD_SUFFIX
 from home_paths import bakery
-from observation import ObservationClock
+from observation import ObservationClock, observe
 from scratch import scratch_directory
 from unix_source_mode import set_unix_source_mode
 from source_archive_codec import TarEntry, archive_digest, write_archive
@@ -19,6 +21,114 @@ from source_store_scope import close_source_scope, source_gate
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from pub::incan_platform.error_text import io_result
+
+
+pub def test_obsolete_git_admission_is_absent_and_selected_again(mut env: TestEnv) -> Result[None, str]:
+    """An old JSON proof supplies no Git origin; selecting the pinned commit writes its typed proof again."""
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    repository = GitFixture.init(scratch.path().joinpath("repository"))?
+    repository.loaf("", "git-source", "", "selected source\n")?
+    commit = repository.commit("source")?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    pin = store.resolved(
+        GitRequest(repository=repository.url(), kind=GitRevisionKind.Rev, revision=commit), clock,
+    )?
+    tree = store.tree(pin, clock)?
+    record = tree.parent().joinpath(tree.name() + SOURCE_RECORD_SUFFIX)
+    obsolete = tree.parent().joinpath(tree.name() + ".json")
+    _ = io_result(record.rename(obsolete))?
+    # Neither the obsolete name nor JSON bytes at the current name may authenticate a source.
+    write(record, "{\"repository\":\"obsolete\",\"commit\":\"old\",\"digest\":\"wrong\"}")?
+    assert store.held(pin.repository, pin.commit, pin.digest)? is None
+    assert store.origin(tree.0)? is None
+    write(tree.joinpath("src/lib.incn"), "changed source\n")?
+    match store.tree(pin, clock):
+        Ok(_) => return Err("obsolete Git admission certified changed source bytes")
+        Err(reason) => assert "unrecorded source differs" in reason, reason
+    write(tree.joinpath("src/lib.incn"), "selected source\n")?
+    assert store.tree(pin, clock)?.0 == tree.0
+    assert io_result(record.read_bytes())?[:4] == b"CRMB"
+    assert store.held(pin.repository, pin.commit, pin.digest)? == Some(tree)
+    assert read(tree.joinpath("src/lib.incn"))? == "selected source\n"
+    close_source_scope()
+    assert discard_source_command(["discard-source", tree.0])? == 0
+    assert not obsolete.exists() and not record.exists()
+    return Ok(None)
+
+
+pub def test_obsolete_local_admission_is_absent_and_admitted_again(mut env: TestEnv) -> Result[None, str]:
+    """An obsolete local proof is absent; admission revalidates the existing tree and writes one typed record."""
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    entries = [TarEntry(path="source.incn", executable=false, data=b"selected source\n")]
+    digest = store.admit(scratch.path(), "leaf", entries, clock)?
+    copy = match store.admitted(scratch.path().0, digest)?:
+        Some(found) => found
+        None => return Err("admission placed no source")
+    record = copy.parent().joinpath(LOCAL_RECORD)
+    obsolete = copy.parent().joinpath("record.json")
+    _ = io_result(record.rename(obsolete))?
+    obsolete_text = "{\"repository\":\"obsolete\",\"commit\":\"\",\"digest\":\"wrong\",\"files\":[]}"
+    write(record, obsolete_text)?
+    assert store.admitted(scratch.path().0, digest)? is None
+    # Reconstruction cannot certify modified source bytes with the old pinned digest.
+    write(copy.joinpath("source.incn"), "changed source\n")?
+    match store.admit(scratch.path(), "leaf", entries, clock):
+        Ok(_) => return Err("obsolete admission certified changed source bytes")
+        Err(reason) => assert "unrecorded source differs" in reason, reason
+    write(copy.joinpath("source.incn"), "selected source\n")?
+    assert store.admit(scratch.path(), "leaf", entries, clock)? == digest
+    assert io_result(record.read_bytes())?[:4] == b"CRMB"
+    assert store.admitted(scratch.path().0, digest)? == Some(copy)
+    # An unchanged admitted copy reuses its proof without rewriting the record.
+    before = observe(record)?.stamp
+    assert store.admit(scratch.path(), "leaf", entries, clock)? == digest
+    assert observe(record)?.stamp == before
+    # An obsolete proof and a lost tree still share an existing generation envelope.
+    io_result(copy.remove_tree())?
+    write(record, obsolete_text)?
+    assert store.admitted(scratch.path().0, digest)? is None
+    assert store.admit(scratch.path(), "leaf", entries, clock)? == digest
+    assert store.admitted(scratch.path().0, digest)? == Some(copy)
+    assert read(copy.joinpath("source.incn"))? == "selected source\n"
+    close_source_scope()
+    assert discard_source_command(["discard-source", copy.0])? == 0
+    assert not obsolete.exists() and not record.exists()
+    return Ok(None)
+
+
+pub def test_obsolete_local_selection_is_absent_and_selected_again(mut env: TestEnv) -> Result[None, str]:
+    """An old current-pointer record contributes no name or digest; admission selects the same copy again."""
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    store = GitStore.selected()?
+    mut clock = ObservationClock()
+    entries = [TarEntry(path="source.incn", executable=false, data=b"selected source\n")]
+    digest = store.admit(scratch.path(), "leaf", entries, clock)?
+    key = hexlify(sha256.digest(scratch.path().0.encode()))
+    directory = bakery()?.joinpath("git/local/current")
+    record = directory.joinpath(key + SOURCE_RECORD_SUFFIX)
+    _ = io_result(record.rename(directory.joinpath(key + ".json")))?
+    assert store.remembered(scratch.path().0)? is None
+    write(record, json_text(JsonValue.object({
+        "directory": JsonValue.string(scratch.path().0),
+        "name": JsonValue.string("wrong"),
+        "digest": JsonValue.string("wrong"),
+    }))?)?
+    assert store.current(scratch.path().0)? is None
+    assert store.admit(scratch.path(), "leaf", entries, clock)? == digest
+    assert store.remembered(scratch.path().0)? == Some(("leaf", digest))
+    assert io_result(record.read_bytes())?[:4] == b"CRMB"
+    close_source_scope()
+    return Ok(None)
 
 
 pub def test_placed_sources_are_read_and_recovered_without_changing_their_pins(mut env: TestEnv) -> Result[None, str]:
@@ -93,7 +203,7 @@ pub def test_placed_sources_are_read_and_recovered_without_changing_their_pins(m
     io_result(tree.remove_tree())?
     absent_rows = verify_all(bakery()?)?
     assert len(absent_rows) == 1 and pin.digest in absent_rows[0] and tree.0 in absent_rows[0], f"{absent_rows}"
-    record = tree.parent().joinpath(tree.name() + ".json")
+    record = tree.parent().joinpath(tree.name() + SOURCE_RECORD_SUFFIX)
     close_source_scope()
     assert discard_source_command(["discard-source", tree.0])? == 0, "orphan record discard"
     assert not record.exists(), "orphan record survived discard"
@@ -118,7 +228,7 @@ pub def test_missing_records_and_links_are_independent_source_damage_rows(mut en
     copy = match store.admitted(scratch.path().0, digest)?:
         Some(found) => found
         None => return Err("admission placed no source")
-    record = copy.parent().joinpath("record.json")
+    record = copy.parent().joinpath(LOCAL_RECORD)
     before = io_result(record.read_bytes())?
     saved = scratch.path().joinpath("saved-record")
     # 1. A record fault names the placement even when its recorded identity is unavailable.
@@ -222,7 +332,7 @@ pub def test_discard_source_refuses_outside_paths_links_and_nonroots(mut env: Te
     assert saved_generation.joinpath("source/source.incn").is_file(), "linked ancestor target changed"
     io_result(generation.unlink())?
     _ = io_result(saved_generation.rename(generation))?
-    record = generation.joinpath("record.json")
+    record = generation.joinpath(LOCAL_RECORD)
     saved_record = scratch.path().joinpath("saved-record")
     _ = io_result(record.rename(saved_record))?
     io_result(record.symlink_to(outside))?
@@ -238,7 +348,7 @@ pub def test_discard_source_refuses_outside_paths_links_and_nonroots(mut env: Te
     # 3. An independent shared holder also excludes discard, with no waiting or partial removal.
     held = io_result(source_gate(bakery()?).lock_shared())?
     refused_discard(copy, "held by a build or reader")?
-    assert copy.is_dir() and copy.parent().joinpath("record.json").is_file(), "contended discard changed placement"
+    assert copy.is_dir() and copy.parent().joinpath(LOCAL_RECORD).is_file(), "contended discard changed placement"
     assert read(outside)? == "keep this file", "outside bytes changed"
     return Ok(None)
 

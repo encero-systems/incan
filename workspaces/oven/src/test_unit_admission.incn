@@ -1,0 +1,90 @@
+"""An imported unit is admitted from its producer when the home holds only its earlier record form."""
+
+from rust::std::fs import rename
+from std.encoding.hex import hexlify
+from std.hash import sha256
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from pub::internal_models.library_fact_archive import FactSetReceipt
+from pub::internal_models_bindings.unit_admission import PayloadAdmission, decode_unit_admission, encode_unit_admission
+from error_text import json_result
+from files import json_text, make_directory, read_bytes, read_json, write
+from home_paths import home
+from observation import file_digest
+from publication import publish_binary
+from scratch import scratch_directory
+from unit_publication import (
+    admit_payload, import_publication, published_facts, published_identity, record_path, record_payload,
+    relocate_payload, verified_payload,
+)
+
+
+pub def test_older_unit_admission_is_absent_and_recomputed() -> Result[None, str]:
+    """
+    1. Retain the transported producer's facts and refusal in the typed home admission.
+    2. Ignore an older cache and readmit from the portable producer.
+    3. Preserve the verified proof through a directory rename.
+    """
+    temporary = scratch_directory()?
+    scratch = temporary.path()
+    # 1. The typed admission carries the complete producer proof.
+    empty = PayloadAdmission(identity="unit proof", payload="payload", observation="observation", provenance=[])
+    assert empty.facts == "" and empty.refusal == ""
+    stage = scratch.joinpath("unit-cache-stage")
+    make_directory(stage)?
+    manifest = stage.joinpath("fixture.incnlib")
+    write(manifest, "fixture manifest")?
+    digest = file_digest(manifest)?
+    receipt = FactSetReceipt(
+        manifest_digest=digest, semantic_facts="semantic proof",
+        codegen_facts=digest, record_content=digest, record_directory=digest,
+        record_set_payload=digest, signature_atlas="",
+    )
+    publish_binary(stage.joinpath("fixture.incnfacts"), receipt.encode()?)?
+    record_payload(manifest, "unit proof", ["source owner"], "producer refused")?
+    proof = verified_payload(manifest)?
+    assert proof.refusal == "producer refused" and proof.facts == "semantic proof"
+    # The portable record is intentionally JSON. Changing its observation forces byte verification on import.
+    portable = record_path(manifest)
+    mut fields = json_result(read_json(portable)?.expect_object())?
+    fields["observation"] = JsonValue.string("")
+    write(portable, json_text(JsonValue.object(fields))?)?
+    io_result(stage.joinpath("fixture.incnfacts").unlink())?
+    import_publication(manifest)?
+    key = hexlify(sha256.digest(manifest.0.encode("utf-8")))
+    directory = home()?.joinpath("cache/unit-admissions")
+    current = directory.joinpath(key + ".crumb")
+    raw = read_bytes(current)?
+    assert raw[:4] == b"CRMB"
+    decoded = decode_unit_admission(raw, manifest.0)?
+    assert encode_unit_admission(manifest.0, decoded)? == raw
+    assert decoded.identity == "unit proof" and decoded.payload == digest
+    assert decoded.provenance == ["source owner"] and decoded.facts == "semantic proof"
+    assert decoded.refusal == "producer refused"
+    assert decode_unit_admission(raw, scratch.joinpath("different.incnlib").0).is_err()
+    # 2. The obsolete cache cannot supply even a matching proof; the producer must be read again.
+    older = directory.joinpath(key + ".json")
+    mut previous = json_result(read_json(portable)?.expect_object())?
+    previous["observation"] = JsonValue.string(proof.observation)
+    write(older, json_text(JsonValue.object(previous))?)?
+    io_result(current.unlink())?
+    io_result(portable.rename(stage.joinpath("saved-producer")))?
+    assert verified_payload(manifest).is_err()
+    io_result(stage.joinpath("saved-producer").rename(portable))?
+    import_publication(manifest)?
+    assert read_bytes(current)?[:4] == b"CRMB"
+    io_result(older.unlink())?
+    admit_payload(manifest)?
+    assert verified_payload(manifest)?.refusal == "producer refused"
+    assert published_facts(manifest)? == Some("semantic proof")
+    # 3. A renamed payload retains both its facts and its refusal.
+    target = scratch.joinpath("unit-cache-published")
+    rename(stage.0, target.0).map_err((error) => str(error))?
+    moved = target.joinpath("fixture.incnlib")
+    relocate_payload(moved, decoded)?
+    io_result(record_path(moved).unlink())?
+    assert published_facts(moved)? == Some("semantic proof")
+    match published_identity(moved):
+        Err(reason) => assert reason == "producer refused"
+        Ok(_) => return Err("a relocated refused unit acquired a usable identity")
+    return Ok(None)

@@ -12,7 +12,7 @@ from std.primitives.views import MappedFile
 from std.tempfile import TemporaryDirectory
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import (
-    Snapshot, Transaction, begin_compared, get, keys_with_prefix, stage_delete, stage_put,
+    Snapshot, Transaction, begin_compared, get, keys_with_prefix, locate_value, stage_delete, stage_put,
 )
 from pub::incan_platform.store.historical_views import historical_view
 from pub::incan_platform.store.record_index import RecordIndex
@@ -21,8 +21,7 @@ from pub::incan_platform.store.record_rows import StoreRow
 from pub::internal_models.graph_crumb_fields import items, number, text, tuple_items
 from bakery import bakery, claim
 from error_text import binary_result, crumb_result, json_result
-from files import json_text, parse_json, read, write
-from graph_store_legacy import LEGACY_DIRECTORY, LEGACY_ORIGINS, legacy_origins, legacy_rows
+from files import json_text, parse_json, read
 from graph_store_ranges import (
     HEADER_ROW, ROW_PREFIX, ordered_keys, required_data, row_key, stage_ranges, stored_address,
 )
@@ -84,6 +83,8 @@ pub def prepare_rows(
 
 pub def selected_export(selected: Snapshot) -> Result[Option[str], str]:
     """Name the sealed export whose missing location can still be recovered from this selection."""
+    if store_result(locate_value(selected, ORIGINS))? is None:
+        return Ok(None)
     if let Some(raw) = store_result(get(selected, EXPORT))?:
         fields = store_result(export_shape().decode(EXPORT, raw))?
         match fields[0]:
@@ -99,6 +100,8 @@ pub def row_location(selected: Snapshot, original: str) -> str:
 
 pub def recover_location(selected: Snapshot, original: str) -> Result[Option[str], str]:
     """Recover the location of a selected export after its sealed artifact also matches."""
+    if store_result(locate_value(selected, ORIGINS))? is None:
+        return Ok(None)
     if store_result(get(selected, ARTIFACT))? == Some(original.encode("utf-8")):
         return Ok(Some(row_location(selected, original)))
     return Ok(None)
@@ -153,9 +156,9 @@ def stage_graph(selected: Snapshot, mut transaction: Transaction, transfer: byte
     store_result(index.replace_all(selectors))?
     store_result(index.stage(transaction))?
 
-    # 3. An older pinned selection keeps its historical directory and origins.
-    for key in store_result(keys_with_prefix(selected, COLLECTION + "\t"))?:
-        if key == LEGACY_DIRECTORY or key == LEGACY_ORIGINS:
+    # 3. Drop the retired structural keys without opening their values; pinned generations keep their own roots.
+    for key in ["incan.codegraph/1\tdirectory", "incan.codegraph/1\torigins"]:
+        if store_result(locate_value(selected, key))? is not None:
             stage_delete(transaction, key)
     stage_ranges(selected, transaction, ranges)?
     store_result(RecordJournal.open(selected, COLLECTION).observe(transaction, observed))?
@@ -196,7 +199,7 @@ pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
     digest = fields[4].encode("utf-8")
     if current.index == fields[3]:
         if store_result(get(current, ARTIFACT))? == Some(digest):
-            return Ok(Some(current))
+            return current_selection(current)
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
     generation = json_result(parse_json(fields[1])?.expect_int())?
     held = match store_result(historical_view(store_path(store), generation, fields[2], fields[0]))?:
@@ -204,7 +207,14 @@ pub def retained_rows(entry: Path) -> Result[Option[Snapshot], str]:
         None => return Ok(None)
     if held.index != fields[3] or store_result(get(held, ARTIFACT))? != Some(digest):
         return Err(f"codegraph publication selects a different artifact: {entry.0}")
-    return Ok(Some(held))
+    return current_selection(held)
+
+
+def current_selection(selected: Snapshot) -> Result[Option[Snapshot], str]:
+    """Treat a pre-column selection as absent using its index, without opening any retained row payload."""
+    if store_result(locate_value(selected, ORIGINS))? is None:
+        return Ok(None)
+    return Ok(Some(selected))
 
 
 def location(entry: Path) -> Result[list[str], str]:
@@ -228,7 +238,7 @@ pub def project_rows(
     selected = open_rows(entry)?
     if group == "origins":
         match store_result(get(selected, ORIGINS))?:
-            None => return legacy_origins(selected)
+            None => return Err("checked graph origins are absent")
             Some(raw) => return checked_origins(raw)
     temporary = io_result(TemporaryDirectory.try_new())?
     input = temporary.path().joinpath("records")
@@ -236,12 +246,8 @@ pub def project_rows(
     projection = match fields == "":
         true => "{}"
         false => fields
-    mut arguments = ["--read-codegraph-store-rows", input.0, root.0, projection]
-    if typed_row(header):
-        write_selected(input, selected, header, group, identity)?
-    else:
-        write(input, "\n".join(legacy_rows(selected, header, COLLECTION, group, identity)?))?
-        arguments.append("legacy")
+    arguments = ["--read-codegraph-store-rows", input.0, root.0, projection]
+    write_selected(input, selected, header, group, identity)?
     return rendered(toolchain, arguments)
 
 
