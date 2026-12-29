@@ -373,7 +373,9 @@ pub(super) fn publish_companions(
     capabilities: Option<Vec<u8>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(tests) = tests {
-        std::fs::write(output.with_extension("tests.json"), tests)?;
+        let mut path = output.as_os_str().to_os_string();
+        path.push(".tests.crumb");
+        std::fs::write(PathBuf::from(path), tests)?;
     }
     if let Some(capabilities) = capabilities {
         let mut catalog_path = output.as_os_str().to_os_string();

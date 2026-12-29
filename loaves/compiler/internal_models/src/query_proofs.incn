@@ -1,0 +1,192 @@
+"""Current typed compiler proof facts shared by the matched driver and Oven pair."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import integer, number, items, text
+from source_discovery_types import record_fields
+from query_wire import encode_query, decode_query
+
+
+pub model InstalledRecordSelection:
+    """One selected immutable installed payload and its authorizing set pin."""
+
+    pub store: str
+    pub pin: str
+    pub key: str
+    pub revision: str
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"store_", Value.Text(self.store)),
+            required_value(b"pin___", Value.Text(self.pin)),
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"revisi", Value.Text(self.revision)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[InstalledRecordSelection, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(InstalledRecordSelection(
+            store=text(fields[b"store_"])?,
+            pin=text(fields[b"pin___"])?,
+            key=text(fields[b"key___"])?,
+            revision=text(fields[b"revisi"])?,
+        ))
+
+
+def installed_record_selection_description() -> Description:
+    """The single form authority for installed record selection facts."""
+    return model_description(b"qrdsel\x00", "incan.query.installed-record-selection/1", [
+        ModelField(identity=b"store_", name="store", storage="string"),
+        ModelField(identity=b"pin___", name="pin", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"revisi", name="revision", storage="string"),
+    ])
+
+
+def read_installed_record_selection_list(value: Value) -> Result[list[InstalledRecordSelection], str]:
+    """Restore ordered installed record selection rows without dropping malformed members."""
+    mut result: list[InstalledRecordSelection] = []
+    for item in items(value)?:
+        result.append(InstalledRecordSelection.restore(item)?)
+    return Ok(result)
+
+
+pub model InstalledRecordObservation:
+    """One authenticated payload read, independently counted once per activation."""
+
+    pub key: str
+    pub revision: str
+    pub bytes: int
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"revisi", Value.Text(self.revision)),
+            required_value(b"bytes_", integer(self.bytes)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[InstalledRecordObservation, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(InstalledRecordObservation(
+            key=text(fields[b"key___"])?,
+            revision=text(fields[b"revisi"])?,
+            bytes=number(fields[b"bytes_"])?,
+        ))
+
+
+def installed_record_observation_description() -> Description:
+    """The single form authority for installed record observation facts."""
+    return model_description(b"qrdobs\x00", "incan.query.installed-record-observation/1", [
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"revisi", name="revision", storage="string"),
+        ModelField(identity=b"bytes_", name="bytes", storage="i64"),
+    ])
+
+
+def read_installed_record_observation_list(value: Value) -> Result[list[InstalledRecordObservation], str]:
+    """Restore ordered installed record observation rows without dropping malformed members."""
+    mut result: list[InstalledRecordObservation] = []
+    for item in items(value)?:
+        result.append(InstalledRecordObservation.restore(item)?)
+    return Ok(result)
+
+
+pub model InstalledRecordReads:
+    """The selected demands and actual reads of one successful compiler activation."""
+
+    pub demands: list[InstalledRecordSelection]
+    pub reads: list[InstalledRecordObservation]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"demand", Value.List([item.value() for item in self.demands])),
+            required_value(b"reads_", Value.List([item.value() for item in self.reads])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[InstalledRecordReads, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(InstalledRecordReads(
+            demands=read_installed_record_selection_list(fields[b"demand"])?,
+            reads=read_installed_record_observation_list(fields[b"reads_"])?,
+        ))
+
+
+def installed_record_reads_description() -> Description:
+    """The single form authority for installed record reads facts."""
+    return model_description(b"qreads\x00", "incan.query.installed-record-reads/1", [
+        ModelField(identity=b"demand", name="demands", storage="list<record@71726473656c>"),
+        ModelField(identity=b"reads_", name="reads", storage="list<record@7172646f6273>"),
+    ])
+
+
+pub model NativeInterfaceCost:
+    """Write accounting for the completed native interface, independent of its content identity."""
+
+    pub bytes: int
+    pub write_ns: int
+    pub parts: int
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"bytes_", integer(self.bytes)),
+            required_value(b"writns", integer(self.write_ns)),
+            required_value(b"parts_", integer(self.parts)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[NativeInterfaceCost, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(NativeInterfaceCost(
+            bytes=number(fields[b"bytes_"])?,
+            write_ns=number(fields[b"writns"])?,
+            parts=number(fields[b"parts_"])?,
+        ))
+
+
+def native_interface_cost_description() -> Description:
+    """The single form authority for native interface cost facts."""
+    return model_description(b"qncost\x00", "incan.query.native-interface-cost/1", [
+        ModelField(identity=b"bytes_", name="bytes", storage="i64"),
+        ModelField(identity=b"writns", name="write_ns", storage="i64"),
+        ModelField(identity=b"parts_", name="parts", storage="i64"),
+    ])
+
+
+pub def encode_installed_record_reads(reply: Borrowed[InstalledRecordReads]) -> Result[bytes, str]:
+    """Encode one complete current-form installed record reads response."""
+    return encode_query(b"qreads\x00", [
+        installed_record_reads_description(),
+        installed_record_selection_description(),
+        installed_record_observation_description(),
+    ], reply.value())
+
+
+pub def decode_installed_record_reads(data: bytes) -> Result[InstalledRecordReads, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return InstalledRecordReads.restore(decode_query(data, b"qreads\x00", [
+        installed_record_reads_description(),
+        installed_record_selection_description(),
+        installed_record_observation_description(),
+    ])?)
+
+
+pub def encode_native_interface_cost(reply: Borrowed[NativeInterfaceCost]) -> Result[bytes, str]:
+    """Encode one complete current-form native interface cost response."""
+    return encode_query(b"qncost\x00", [native_interface_cost_description()], reply.value())
+
+
+pub def decode_native_interface_cost(data: bytes) -> Result[NativeInterfaceCost, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return NativeInterfaceCost.restore(decode_query(data, b"qncost\x00", [native_interface_cost_description()])?)

@@ -70,6 +70,8 @@ from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, fingerprint, unit_key
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_frames import canonical_digest
+from compiler_query_files import read_query_bytes
+from pub::internal_models import decode_native_interface_cost
 from error_text import json_result
 from json_fields import required_int, required_text
 from pub::incan_platform.error_text import io_result
@@ -705,12 +707,13 @@ pub def plan_record_counts(
     if interface.is_file():
         _ = decode_native_interface(read_bytes(interface)?)?
         counts.native_interface_evaluations = 1
-        cost = report.joinpath("native-interface.cost.json")
-        if cost.is_file():
-            observed = json_result(parse(read(cost)?))?
-            counts.native_interface_bytes = required_int(observed, "bytes")?
-            counts.native_interface_write_ns = required_int(observed, "write_ns")?
-            counts.native_interface_parts_written = required_int(observed, "parts")?
+        cost = report.joinpath("native-interface.cost.crumb")
+        if not cost.is_file():
+            return Err("compiler omitted native interface cost evidence")
+        observed = decode_native_interface_cost(read_query_bytes(cost)?)?
+        counts.native_interface_bytes = observed.bytes
+        counts.native_interface_write_ns = observed.write_ns
+        counts.native_interface_parts_written = observed.parts
     if not retain:
         return Ok((counts, None))
     retained_refusals = match read_refusals:

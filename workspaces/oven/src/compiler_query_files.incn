@@ -1,0 +1,17 @@
+"""Read private typed responses with the file accounting their former text readers supplied."""
+
+from std.fs import Path
+from files import read_bytes
+from jec import begin, record
+from pub::incan_platform.trace import Operation
+
+
+pub def read_query_bytes(path: Path) -> Result[bytes, str]:
+    """Read once and retain requested file-work observations, including a failed read's zero payload."""
+    clock = begin()
+    result = read_bytes(path)
+    if clock is not None:
+        match result:
+            Ok(content) => record(Operation.FileRead, path.0, clock, len(content))
+            Err(_) => record(Operation.FileRead, path.0, clock)
+    return result

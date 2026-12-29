@@ -39,7 +39,7 @@ pub(super) struct PreparedCheckedNative {
     pub(super) native_documentation: Arc<crate::spans::NativeDocumentation>,
     pub(super) published_sources: Arc<crate::spans::PublishedSources>,
     pub(super) staging: tempfile::TempDir,
-    tests: Option<serde_json::Value>,
+    tests: Option<Vec<u8>>,
     capabilities: Option<Vec<incan_semantics_core::authority::CapabilityGrantDeclaration>>,
     externs: Vec<(String, PathBuf)>,
     pub(super) library_facades: Vec<crate::library_exports::LibraryFacade>,
@@ -223,7 +223,7 @@ impl CheckedUnit<'_> {
             closure,
         )?;
         let tests = (self.kind == UnitKind::Test)
-            .then(|| crate::test_unit::report(&program.tests, &declarations.tests))
+            .then(|| crate::test_unit::report(std::mem::take(&mut program.tests), &declarations.tests))
             .transpose()?;
         let body_evaluations = program.body_evaluations;
         if let Some(documentation) = program.signature_documentation.take() {
@@ -456,7 +456,7 @@ impl CheckedUnit<'_> {
         }
         publish_companions(
             self.output,
-            prepared.tests.as_ref().map(serde_json::to_vec).transpose()?,
+            prepared.tests,
             prepared.capabilities.as_ref().map(serde_json::to_vec).transpose()?,
         )?;
         if let Some(receipt) = archive_receipt {
@@ -570,7 +570,7 @@ impl DeferredTrial<'_> {
             project_root: self.project.to_path_buf(),
             staging: staging.path().to_owned(),
             governed,
-            tests: tests.as_ref().map(serde_json::to_vec).transpose()?,
+            tests,
             capabilities: capabilities.as_ref().map(serde_json::to_vec).transpose()?,
             publication: publication.as_ref(),
             archive_receipt: archive_receipt.as_ref(),

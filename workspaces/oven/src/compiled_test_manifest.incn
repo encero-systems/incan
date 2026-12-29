@@ -1,0 +1,31 @@
+"""Admit the current test companion at its owning executable selection."""
+
+from std.fs import Path
+from bakery import fact_file
+from bakery_records import Fact
+from compiler_query_files import read_query_bytes
+from pub::internal_models import TestManifest, decode_test_manifest
+
+
+pub enum TestManifestRead:
+    """Keep an absent stored form distinct from current content refused as damaged."""
+
+    Missing
+    Current(TestManifest)
+    Damaged(str)
+
+
+pub def read_test_manifest(store: Path, fact: Fact, output: Path) -> Result[TestManifestRead, str]:
+    """An earlier member is absent; current content is either admitted or explicitly refused as damaged."""
+    member = test_report(Path(output.name())).0
+    match fact_file(store, fact, member):
+        None => return Ok(TestManifestRead.Missing)
+        Some(path) =>
+            match decode_test_manifest(read_query_bytes(path)?):
+                Ok(manifest) => return Ok(TestManifestRead.Current(manifest))
+                Err(why) => return Ok(TestManifestRead.Damaged(why))
+
+
+pub def test_report(binary: Path) -> Path:
+    """The report of the tests a compiled test unit collected, which the compiler writes beside the executable."""
+    return Path(f"{binary.0}.tests.crumb")

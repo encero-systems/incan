@@ -86,7 +86,7 @@ fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dy
     assert!(matches!(resident, Err(reason) if reason.to_string().contains("does not name the accepted digest")));
     verify_received_selection_refusal(&identity, &packet, &products)?;
     assert!(!output.exists());
-    assert!(!output.with_extension("tests.json").exists());
+    assert!(!output.with_extension("tests.crumb").exists());
     Ok(())
 }
 

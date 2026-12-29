@@ -1,6 +1,7 @@
 //! Keep the compiler's test census in the worker reserved by one test request.
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use incan_driver::session::CompilationSession;
@@ -8,7 +9,7 @@ use incan_driver::unit::{UnitDescription, UnitKind};
 use internal_models_bindings::FileStatus;
 
 use crate::test_conftest::{fixture_directories, fixture_source, resolved_source};
-use crate::test_unit::{CollectedTest, DraftCollector, ModuleDraft, TestDraft, TestLayout};
+use crate::test_unit::{DraftCollector, ModuleDraft, TestDraft, TestLayout};
 
 /// The request-local lease sent only with compilations authorized to consume the draft.
 pub(crate) const LEASE_INPUT: &str = "INCAN_INTERNAL_TEST_CENSUS";
@@ -25,13 +26,6 @@ struct Census {
     modules: HashMap<PathBuf, ModuleDraft>,
     observations: HashMap<PathBuf, Option<SourceStamp>>,
     staged: Option<(Vec<PathBuf>, TestLayout)>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(untagged)]
-enum ModuleReport<'a> {
-    Cases(&'a [CollectedTest]),
-    Refused { error: &'a str },
 }
 
 impl Census {
@@ -52,11 +46,21 @@ impl Census {
         let reports: Vec<_> = modules
             .iter()
             .map(|(_, module)| match module {
-                Ok(module) => ModuleReport::Cases(module.cases()),
-                Err(error) => ModuleReport::Refused { error },
+                // The retained draft owns its case metadata; this reply copies that metadata alone.
+                Ok(module) => internal_models::TestModuleCensus {
+                    cases: module.cases().to_vec(),
+                    refusal: None,
+                },
+                Err(error) => internal_models::TestModuleCensus {
+                    cases: Vec::new(),
+                    refusal: Some(error.clone()),
+                },
             })
             .collect();
-        serde_json::to_writer(std::io::stdout().lock(), &reports)?;
+        let census = internal_models::TestCensus { modules: reports };
+        std::io::stdout().lock().write_all(&incan_semantics_core::incan_call!(
+            internal_models::encode_test_census(&census)
+        )?)?;
         Ok(Self {
             lease: lease.to_path_buf(),
             project: unit.project_root,

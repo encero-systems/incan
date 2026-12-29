@@ -193,7 +193,9 @@ pub(super) fn compile_unit(
     let test_layout = crate::test_planning::stage(&unit)?;
     let mut intake = UnitIntake::new(arguments, unit, timing)?;
     if let Some(source) = intake.dependencies.mixed_rust.take() {
-        return intake.compile_mixed(arguments, resident, source, test_layout);
+        let compiled = intake.compile_mixed(arguments, resident, source, test_layout)?;
+        installed_reads.finish()?;
+        return Ok(compiled);
     }
     let mut checked = intake.check(resident, None, None, None, test_layout)?;
     if census_complete(&mut checked.program, checked.kind, checked.overflow_checks)? {

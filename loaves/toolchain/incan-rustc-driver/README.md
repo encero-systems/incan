@@ -18,7 +18,7 @@ Checking reads the Rust facts of `rust::` imports from the ABI caches it is give
 
 The plan types come from `incan_mir_plan_native` and the lowering's entry points from `incan_lowering`; no second copy of the plan is kept. Declarations are injected AST items with diverging placeholders, and bodies are supplied through `mir_built`.
 
-The unit description's `kind` selects `program` (the default), `library` or `test`. Every kind uses the same checked-source and Body IR pipeline and the lowering's `unit_plan` entry. `--library` remains a bootstrap spelling for the library kind. Test collection uses the compilation session's marker semantics; lowering maps collected functions to native entries, which the adapter registers with rustc's test harness. The compiler writes `<OUTPUT>.tests.json` with each entry's source name, native name, skip reason and expected-failure reason for Oven to execute and report.
+The unit description's `kind` selects `program` (the default), `library` or `test`. Every kind uses the same checked-source and Body IR pipeline and the lowering's `unit_plan` entry. `--library` remains a bootstrap spelling for the library kind. Test collection uses the compilation session's marker semantics; lowering maps collected functions to native entries, which the adapter registers with rustc's test harness. The compiler writes `<OUTPUT>.tests.crumb` with each entry's source name, native name, skip reason and expected-failure reason for Oven to execute and report.
 
 ## Identity
 

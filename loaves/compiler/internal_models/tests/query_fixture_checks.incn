@@ -1,0 +1,87 @@
+"""Current and damaged compiler query fixtures, including explicit earlier-form refusals."""
+
+from query_proofs import (
+    InstalledRecordSelection, InstalledRecordObservation, InstalledRecordReads, NativeInterfaceCost,
+    encode_installed_record_reads, decode_installed_record_reads, encode_native_interface_cost,
+    decode_native_interface_cost,
+)
+from query_tests import (
+    TestCaseMetadata, TestManifest, TestModuleCensus, TestCensus,
+    encode_test_manifest, decode_test_manifest, encode_test_census, decode_test_census,
+)
+from query_editor import (
+    EditorLoaves, EditorLoaf, EditorModule, EditorMember, EditorSignature,
+    encode_editor_loaves, decode_editor_loaves, encode_editor_signature, decode_editor_signature,
+)
+
+
+pub def query_round_trips() -> Result[None, str]:
+    """All six current forms round-trip, reject truncation and reject another current kind."""
+    reads = InstalledRecordReads(
+        demands=[InstalledRecordSelection(store="/store", pin="pin", key="key", revision="rev")],
+        reads=[InstalledRecordObservation(key="key", revision="rev", bytes=7)],
+    )
+    encoded_reads = encode_installed_record_reads(reads)?
+    assert encode_installed_record_reads(decode_installed_record_reads(encoded_reads)?)? == encoded_reads
+    assert decode_installed_record_reads(encoded_reads[:-1]).is_err()
+    cost = encode_native_interface_cost(NativeInterfaceCost(bytes=7, write_ns=9, parts=1))?
+    assert encode_native_interface_cost(decode_native_interface_cost(cost)?)? == cost
+    assert decode_native_interface_cost(cost[:-1]).is_err()
+    assert decode_installed_record_reads(cost).is_err()
+    verify_test_queries()?
+    editor_queries()?
+    return Ok(None)
+
+
+def verify_test_queries() -> Result[None, str]:
+    """Keep every test policy and an explicit refusal distinct from successful empty discovery."""
+    mut test_case = TestCaseMetadata(
+        name="test_case[1]", entry="native_case", member=Some("test_case"), parameters=["1"],
+        skip=Some(""), xfail=Some("known"), slow=true, marks=["slow"], unregistered=["custom"],
+        timeout_ms=Some(27u64), resources=["device"], serial=true, file=Some("test_a.incn"), sessions=["session"],
+    )
+    manifest = encode_test_manifest(TestManifest(tests=[test_case]))?
+    restored = decode_test_manifest(manifest)?
+    assert restored.tests[0].timeout_ms == Some(27u64)
+    assert restored.tests[0].skip == Some("") and restored.tests[0].entry == "native_case"
+    assert encode_test_manifest(restored)? == manifest
+    assert decode_test_manifest(manifest[:-1]).is_err()
+    test_case.timeout_ms = Some(18446744073709551615u64)
+    census = encode_test_census(TestCensus(modules=[
+        TestModuleCensus(cases=[test_case], refusal=None),
+        TestModuleCensus(cases=[], refusal=None),
+        TestModuleCensus(cases=[], refusal=Some("collection refused")),
+    ]))?
+    collected = decode_test_census(census)?
+    assert len(collected.modules) == 3 and collected.modules[1].refusal is None
+    assert collected.modules[0].cases[0].timeout_ms == Some(18446744073709551615u64)
+    assert collected.modules[2].refusal == Some("collection refused")
+    assert encode_test_census(collected)? == census
+    assert decode_test_census(census[:-1]).is_err()
+    assert decode_test_manifest(census).is_err() and decode_test_census(manifest).is_err()
+    return earlier_test_manifest_is_not_a_current_record()
+
+
+def earlier_test_manifest_is_not_a_current_record() -> Result[None, str]:
+    """The former writer's exact empty JSON array is not a readable current manifest or census."""
+    assert decode_test_manifest(b"[]").is_err()
+    assert decode_test_census(b"[]").is_err()
+    return Ok(None)
+
+
+def editor_queries() -> Result[None, str]:
+    """Preserve optional documentation and present-empty versus absent signatures in current-only queries."""
+    member = EditorMember(name="call", kind="function", detail="pub::words", markdown=Some(""))
+    index = EditorLoaves(digest="closure", loaves=[EditorLoaf(
+        key="words", name="words", version="1", standard_roots=[], binding_root=["pub", "words"],
+        modules=[EditorModule(path=["api"], members=[member])], flat_exports=[member],
+    )])
+    encoded = encode_editor_loaves(index)?
+    assert encode_editor_loaves(decode_editor_loaves(encoded)?)? == encoded
+    assert decode_editor_loaves(encoded[:-1]).is_err()
+    for signature in [None, Some(""), Some("def call() -> str")]:
+        reply = encode_editor_signature(EditorSignature(signature=signature))?
+        assert decode_editor_signature(reply)?.signature == signature
+        assert decode_editor_signature(reply[:-1]).is_err()
+        assert decode_editor_loaves(reply).is_err()
+    return Ok(None)

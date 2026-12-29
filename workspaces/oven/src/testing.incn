@@ -18,8 +18,9 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from project_files import MANIFEST_NAME, project_file, refuse_misnamed_entries
-from std.json import JsonValue
-from files import parse_json, read, read_bytes, write
+from files import read, read_bytes, write
+from pub::internal_models import TestCaseMetadata, decode_test_manifest
+from compiler_query_files import read_query_bytes
 from bakery import bakery, fact_file
 from compiler_worker import TestWorker
 from ended_test_folders import remove_ended_test_folders
@@ -34,7 +35,6 @@ from program_authority import ProgramPolicy, rust_harness_catalog
 from runner_scratch import private_directory, runner_scratch_directory
 from rust::incan_authority::authority import TEST_CASES_CHANNEL
 from intake import read_project, source_root_of
-from json_fields import array, text_field
 from observation import skipped_directory, trace_launch
 from project_library import with_project_library
 from runner_options import ReportFormat, RunnerOptions
@@ -482,8 +482,11 @@ pub def selected_cases(
         match fact_file(bakery()?, fact, name):
             Some(payload) => report = payload
             None => return Err(f"the selected test executable {binary.0} has no report")
+    metadata = match made.test_manifest:
+        Some(manifest) => manifest.tests
+        None => decode_test_manifest(read_query_bytes(report)?)?.tests
     mut cases: list[TestCase] = []
-    for test_case in cases_from_report(report, binary, file, label, path, Some(launch))?:
+    for test_case in decode_cases(metadata, binary, file, label, path, Some(launch))?:
         mut started = test_case.clone()
         started.project = project
         cases.append(started)
@@ -494,78 +497,31 @@ def cases_from_report(
     report: Path, binary: Path, file: str, label: str, path: str, selected: Option[ProgramLaunch],
 ) -> Result[list[TestCase], str]:
     """Collect metadata without running a program or reopening a replaceable report."""
-    document = parse_json(read(report)?)?
-    return decode_cases(document, binary, file, label, path, selected)
+    document = decode_test_manifest(read_query_bytes(report)?)?
+    return decode_cases(document.tests, binary, file, label, path, selected)
 
 
 pub def decode_cases(
-    document: JsonValue, binary: Path, file: str, label: str, path: str, selected: Option[ProgramLaunch] = None,
+    tests: list[TestCaseMetadata], binary: Path, file: str, label: str, path: str,
+    selected: Option[ProgramLaunch] = None,
 ) -> Result[list[TestCase], str]:
-    """Name cases from the compiler's census or from the companion to a selected executable."""
-    tests = array(document, []).map_err((_) => "compiler test report must be an array")?
+    """Name cases from fully admitted census or executable metadata, preserving every runner policy."""
     mut cases: list[TestCase] = []
     for test in tests:
         mut test_case = TestCase(
-            file=file,
-            label=label,
-            path=path,
-            name=text_field(test, "name", []).map_err((_) => "compiler test report has no name")?,
-            native=text_field(test, "native", []).map_err((_) => "compiler test report has no native entry")?,
-            binary=binary.0,
-            selected=selected,
-            skip=reason(test, "skip"),
-            xfail=reason(test, "xfail"),
-            parameters=names(test, "parameters"),
-            sessions=names(test, "sessions"),
+            file=file, label=label, path=path, name=test.name, native=test.entry, binary=binary.0,
+            selected=selected, skip=test.skip, xfail=test.xfail, parameters=test.parameters, sessions=test.sessions,
+            marked=true, marks=test.marks, unregistered=test.unregistered, resources=test.resources,
+            serial=test.serial, slow=test.slow,
         )
-        match test.get("file"):
-            Some(value) =>
-                match value.as_str():
-                    Some(text) => test_case.module = text
-                    None => pass
-            None => pass
-        match test.get("case"):
-            Some(value) =>
-                match value.as_str():
-                    Some(text) => test_case.member = text
-                    None => pass
-            None => pass
-        match test.get("marks"):
-            None => test_case.marked = false
-            Some(_) =>
-                test_case.marks = names(test, "marks")
-                test_case.unregistered = names(test, "unregistered")
-                test_case.resources = names(test, "resources")
-                match test.get("timeout_ms"):
-                    Some(value) =>
-                        match value.as_int():
-                            Some(limit) => test_case.timeout_ms = limit
-                            None => pass
-                    None => pass
-                match test.get("serial"):
-                    Some(value) => test_case.serial = value.as_bool() == Some(true)
-                    None => pass
-                match test.get("slow"):
-                    Some(value) => test_case.slow = value.as_bool() == Some(true)
-                    None => pass
+        if let Some(module) = test.file:
+            test_case.module = module
+        if let Some(member) = test.member:
+            test_case.member = member
+        if let Some(limit) = test.timeout_ms:
+            test_case.timeout_ms = limit.try_resize[int]().unwrap_or(0)
         cases.append(test_case)
     return Ok(cases)
-
-
-def names(test: JsonValue, field: str) -> list[str]:
-    """A report field's list of names; an absent field has none."""
-    mut found: list[str] = []
-    match test.get(field):
-        None => pass
-        Some(value) =>
-            match value.as_array():
-                None => pass
-                Some(items) =>
-                    for item in items:
-                        match item.as_str():
-                            Some(text) => found.append(text)
-                            None => pass
-    return found
 
 
 pub def selected_rust_cases(
@@ -619,13 +575,6 @@ def test_command(program: str, logical: str, rustc: Option[str]) -> Command:
         if let Ok(search) = join_paths(entries):
             command.env("PATH", search)
     return command
-
-
-def reason(test: JsonValue, marker: str) -> Option[str]:
-    """Read a marker reason; null means the collected test has no such marker."""
-    match test.get(marker):
-        Some(value) => return value.as_str()
-        None => return None
 
 
 pub def run_session(cases: list[TestCase], runner: RunnerOptions, compiled: i32) -> Result[i32, str]:

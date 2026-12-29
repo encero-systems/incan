@@ -1,0 +1,53 @@
+"""Select current test variants and retain the payload identity of an existing native retry."""
+
+from std.fs import Path
+from bakery import candidate_facts, fact_member, verify_fact
+from bakery_records import Fact
+from compiler_signature_documentation import SignatureDocSelection
+from compiled_test_manifest import TestManifestRead, read_test_manifest
+from observation import trace
+from pub::internal_models import TestManifest
+from unit import UnitDescription
+from engine_program_records import NativeUnit
+
+
+pub def select_test_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], foreign_retry: bool,
+    unit: Borrowed[UnitDescription], documentation: SignatureDocSelection,
+) -> Result[Option[tuple[Fact, TestManifest]], str]:
+    """Exclude absent or damaged manifests before variant selection, retaining each selected decode exactly once."""
+    mut found: Option[tuple[Fact, TestManifest]] = None
+    for fact in candidate_facts(store, identity)?:
+        manifest = match read_test_manifest(store, fact, output)?:
+            TestManifestRead.Missing => continue
+            TestManifestRead.Damaged(why) =>
+                trace(f"refused damaged test manifest: {why}")
+                continue
+            TestManifestRead.Current(current) => current
+        if let Some(digest) = payload:
+            member = match fact_member(fact, output.name()):
+                None => continue
+                Some(file) => file
+            if member.program and member.digest == digest:
+                return Ok(Some((verify_fact(store, fact)?, manifest)))
+            continue
+        if not foreign_retry and not documentation.matches_fact(unit, store, fact)?:
+            continue
+        if found is not None:
+            if foreign_retry:
+                return Err(f"ambiguous test unit {identity}")
+            return Ok(None)
+        found = Some((fact, manifest))
+    match found:
+        None => return Ok(None)
+        Some(selected) => return Ok(Some((verify_fact(store, selected.0)?, selected.1)))
+
+
+pub def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result[Option[str], str]:
+    """Carry the earlier payload only while the descriptor names the recomputed executable."""
+    if let Some(selected) = retry:
+        if selected.identity == identity:
+            if Path(selected.binary).name() != name:
+                return Err("the selected native retry names another executable")
+            return Ok(Some(selected.payload))
+    return Ok(None)

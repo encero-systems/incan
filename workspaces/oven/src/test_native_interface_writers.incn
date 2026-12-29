@@ -11,6 +11,8 @@ from pub::incan_platform.store.memory import root as memory_store
 from compiler_native_interface import INDEX, PART, SelectedInterface
 from compiler_plan_reads import PlanReads
 from files import write
+from pub::internal_models import NativeInterfaceCost, encode_native_interface_cost
+from unit_compiler import plan_record_counts
 from scratch import scratch_directory
 from unit import UnitDescription
 
@@ -43,6 +45,8 @@ def write_report(report: Path) -> Result[None, str]:
     value = b"an interface part"
     root = encode_native_interface(NativeInterface(plan=b"plan"))?
     io_result(report.joinpath(INTERFACE_REPORT).write_bytes(root))?
+    cost = encode_native_interface_cost(NativeInterfaceCost(bytes=7, write_ns=11, parts=1))?
+    io_result(report.joinpath("native-interface.cost.crumb").write_bytes(cost))?
     write(report.joinpath(INDEX), f"{PART_NAME}\t{hexlify(sha256.digest(value))}\n")?
     io_result(report.joinpath(PART_NAME + PART).write_bytes(value))?
     return Ok(None)
@@ -82,4 +86,9 @@ pub def test_a_native_interface_of_another_records_generation_is_a_miss() -> Res
     banks = store_result(keys_with_prefix(second, "incan.engine.native-interface/"))?
     assert len(banks) == len(store_result(keys_with_prefix(first, "incan.engine.native-interface/"))?)
     assert SelectedInterface.select(second, ORIGIN, interface_unit(), "").is_err()
+    counts, _ = plan_record_counts(report, false)?
+    assert counts.native_interface_evaluations == 1 and counts.native_interface_bytes == 7
+    assert counts.native_interface_write_ns == 11 and counts.native_interface_parts_written == 1
+    io_result(report.joinpath("native-interface.cost.crumb").write_bytes(b"CRMB"))?
+    assert plan_record_counts(report, false).is_err(), "damaged cost evidence must not become zero work"
     return Ok(None)

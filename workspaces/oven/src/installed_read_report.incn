@@ -1,9 +1,10 @@
 """Retain the compiler's installed-record evidence with the build's Bakery observations."""
 
 from std.fs import Path
-from files import read_json, write
+from files import write
+from compiler_query_files import read_query_bytes
+from pub::internal_models import decode_installed_record_reads
 from graph_read_demands import GraphDemand
-from json_fields import required_int, required_items, required_text
 from pub::incan_platform.store import FrameRead
 
 
@@ -14,21 +15,24 @@ pub def ask_installed_read_report(report: Path) -> Result[None, str]:
 
 pub def installed_read_report(report: Path) -> Result[tuple[list[FrameRead], list[GraphDemand]], str]:
     """Convert exact installed payload witnesses to the proof's common read and demand rows."""
-    path = report.joinpath("installed-record-reads.json")
+    path = report.joinpath("installed-record-reads.crumb")
     if not path.is_file():
+        if report.joinpath("installed-record-reads.json").is_file():
+            return Err("compiler pair emitted an earlier installed-record evidence form")
+        # A reused executable ran no compiler activation and therefore has no new observations.
         return Ok(([], []))
-    evidence = read_json(path)?
+    evidence = decode_installed_record_reads(read_query_bytes(path)?)?
     mut demands: list[GraphDemand] = []
-    for row in required_items(evidence, "demands")?:
+    for row in evidence.demands:
         demands.append(GraphDemand(
-            role="installed-record", store=required_text(row, "store")?, generation=0,
-            manifest=required_text(row, "pin")?, view="installed", key=required_text(row, "key")?,
+            role="installed-record", store=row.store, generation=0,
+            manifest=row.pin, view="installed", key=row.key,
         ))
     mut reads: list[FrameRead] = []
-    for row in required_items(evidence, "reads")?:
-        size = required_int(row, "bytes")?
+    for row in evidence.reads:
+        size = row.bytes
         reads.append(FrameRead(
-            key=required_text(row, "key")?, revision=required_text(row, "revision")?,
+            key=row.key, revision=row.revision,
             reads=1, frame_bytes=size, value_bytes=size,
         ))
     return Ok((reads, demands))
