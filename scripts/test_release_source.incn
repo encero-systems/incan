@@ -7,7 +7,8 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from registry_checksums import REGISTRY_CHECKSUMS
 from release_archive_writer import require_archive_writer
-from release_helpers import command_text, host_target
+from release_git import command_text
+from release_helpers import host_target
 from release_run import ReleasePaths, ReleaseRun, release_paths
 from release_source import require_seed_manifest_forms, seed_tool_source
 from release_support import parse_release_options

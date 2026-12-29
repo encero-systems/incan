@@ -18,7 +18,8 @@ from registry_pin_transition import RegistryPinTransition
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
-from release_helpers import command_text, read_json, replace_json
+from release_git import command_text
+from release_helpers import read_json, replace_json
 from release_registry_index import RegistryIndex, enroll_index, prepare_index, quoted
 from release_support import digest, write_json
 

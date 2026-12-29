@@ -6,7 +6,7 @@ from std.tempfile import TemporaryDirectory
 from build_toolchain_pin import BuildToolchainPin, StagePin
 from check_support import io_result, json_result, make_directory, write
 from release_receipts import RELEASE_RECEIPT
-from release_helpers import command_text
+from release_git import command_text
 from release_seed import STAGE_INSTALLED, projected_seed_source, select_release_seed, stage_installation
 from release_support import digest, parse_release_options, write_json
 

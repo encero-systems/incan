@@ -7,7 +7,8 @@ from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, required_flag, required_text, write
 from release_fixed_point import FixedPointCandidate, record_fixed_point_candidate, retained_fixed_point_candidate
 from portable_driver_pair import DriverReceipts
-from release_helpers import command_text, host_target, read_json
+from release_git import command_text
+from release_helpers import host_target, read_json
 from release_program import complete_receipt
 from release_receipts import (
     FIXED_POINT_PHASE,

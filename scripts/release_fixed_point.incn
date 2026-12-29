@@ -3,7 +3,8 @@
 from std.fs import Path
 from std.json import JsonValue
 from check_support import json_result, required_items, required_text
-from release_helpers import command_text, host_target, read_json
+from release_git import command_text
+from release_helpers import host_target, read_json
 from release_receipts import INSTALLED_VERIFICATION_PHASE, RELEASE_RECEIPT
 from release_run import ReleasePaths, ReleaseRun
 from release_support import digest, installed_toolchain, same_bytes, write_json

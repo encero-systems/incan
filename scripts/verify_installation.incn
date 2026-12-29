@@ -30,7 +30,7 @@ from oven_test_program import (
     run_all_failures,
     shared_memory,
 )
-from release_helpers import command_text
+from release_git import command_text
 from release_memory import guarded_release_memory
 from release_relocation import audit_relocation, require_pristine_relocation_inputs
 from release_residents import ReleaseResidents

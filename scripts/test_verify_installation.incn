@@ -32,7 +32,7 @@ from verify_installation import (
 )
 from check_support import io_result, make_directory, read, repository_from_working_directory, write
 from pub::incan_platform.rust_std_dispatch import DISPATCH_LIBRARY, darwin_std_member
-from release_helpers import command_text
+from release_git import command_text
 from rust_std_dispatch import build_rust_std_dispatch, require_rust_std_dispatch
 
 const BASELINE: str = "behavior/a/a\n"

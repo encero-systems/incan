@@ -13,6 +13,8 @@ from support_closure import PLATFORM, support_paths
 const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
 const RUST_PIN_MODULE: str = "rust_release_pin.incn"
 const SEED_SEARCH_MODULE: str = "relink_seed_search.incn"
+# Platform's modules that the scripts import by bare name through links, as the launcher does.
+const PLATFORM_LINKED_MODULES: FrozenList[str] = ["native_source_evidence.incn", "toolchain_location.incn"]
 pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
 # The helper's own program declaration in a seed Oven manifest that builds it beside the Oven.
 const NATIVE_DECLARATION: str = "toolchain-native = \"src/toolchain_native.incn\"\n"
@@ -206,7 +208,7 @@ def stage_scripts(scripts: Path, sources: Path) -> Result[None, str]:
     """Add current script modules beside the seed modules, refusing a name collision."""
     for script in io_result(scripts.iterdir())?:
         name = script.name()
-        shared_seed_source = name == SEED_SEARCH_MODULE
+        shared_seed_source = name == SEED_SEARCH_MODULE or name in PLATFORM_LINKED_MODULES
         rust_pin = name == RUST_PIN_MODULE
         if name.endswith(".incn") and not name.startswith("test_") and (
             shared_seed_source or rust_pin or not script.is_symlink()
