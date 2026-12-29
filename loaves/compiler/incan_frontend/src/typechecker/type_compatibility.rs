@@ -11,6 +11,7 @@ use super::{
 };
 
 mod constrained_scalar;
+mod union_destinations;
 
 const MAX_TYPE_COMPATIBILITY_DEPTH: usize = 512;
 
@@ -471,19 +472,9 @@ impl TypeChecker {
                 true
             }
             (actual, expected) if self.numeric_values_compatible(actual, expected) => true,
-            (
-                ResolvedType::Generic(actual_name, actual_members),
-                ResolvedType::Generic(expected_name, expected_members),
-            ) if actual_name == UNION_TYPE_NAME && expected_name == UNION_TYPE_NAME => {
-                actual_members.iter().all(|actual_member| {
-                    expected_members
-                        .iter()
-                        .any(|expected_member| self.compare_nested_types(actual_member, expected_member, normalized))
-                })
+            (ResolvedType::Generic(name, members), expected) if name == UNION_TYPE_NAME => {
+                self.union_members_fit_destination(members, expected, normalized)
             }
-            (ResolvedType::Generic(name, members), expected) if name == UNION_TYPE_NAME => members
-                .iter()
-                .all(|member| self.compare_nested_types(member, expected, normalized)),
             (actual, ResolvedType::Generic(name, members))
                 if name == UNION_TYPE_NAME
                     && actual.is_option()

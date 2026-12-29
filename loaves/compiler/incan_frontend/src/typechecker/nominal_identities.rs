@@ -13,6 +13,8 @@ use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_ty
 use crate::diagnostics::CompileError;
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
+mod native_unions;
+
 impl TypeChecker {
     /// Render a checked type with descriptor spellings and the declarations retained for its nominal types, each
     /// written with its module where its name alone names another declaration here (see
@@ -66,6 +68,9 @@ impl TypeChecker {
         actual: &ResolvedType,
         expected_display: Option<&str>,
     ) -> (String, String) {
+        if let Some(names) = self.native_union_diagnostic_types(expected, actual) {
+            return names;
+        }
         if expected != actual && self.comparison_needs_origins(expected, actual) {
             let qualified = |ty: &ResolvedType| {
                 ty.for_module_diagnostic(

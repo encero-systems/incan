@@ -72,6 +72,7 @@ pub(super) fn assert_enum_member_boundaries() -> Result<(), Box<dyn std::error::
         ] {
             for boundary in ["argument", "return", "assignment"] {
                 let source = member_source(owner, payload, value, read, boundary);
+                assert_unproven_enum_boundary(&source, owner, payload, boundary)?;
                 if let Err(why) = check_member_boundary(&source, boundary) {
                     failures.push(format!("{owner}[{payload}] {boundary}: {why}"));
                 }
@@ -161,6 +162,47 @@ fn check_member_boundary(source: &str, boundary: &str) -> Result<(), Box<dyn std
     };
     if boundary == "argument" {
         assert_eq!(super::static_reads::copies(&plan, "selected")?, 0, "{source}");
+    }
+    Ok(())
+}
+
+/// Every possible union alternative must fit an enum destination before lowering, including an inspected native owner.
+fn assert_unproven_enum_boundary(
+    declarations: &str,
+    owner: &str,
+    payload: &str,
+    boundary: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let member = format!("{owner}[{payload}]");
+    let destinations = if boundary == "return" {
+        vec![member.clone(), format!("{member} | bool"), format!("Option[{member}]")]
+    } else {
+        vec![member.clone()]
+    };
+    for destination in destinations {
+        let consumer = match boundary {
+            "return" => format!("def unproven(value: {member} | str) -> {destination}:\n    return value\n"),
+            "assignment" => format!(
+                "def unproven(value: {member} | str) -> int:\n    assigned: {member} = value\n    return count(assigned)\n"
+            ),
+            _ => format!("def unproven(value: {member} | str) -> int:\n    return count(value)\n"),
+        };
+        let source = format!("{declarations}{consumer}");
+        let refusal = super::seed::checked_callable_seed_with_rust(&source, poll_facts())
+            .err()
+            .ok_or_else(|| format!("an unnarrowed {member} union {boundary} to {destination} was accepted"))?;
+        assert!(
+            refusal.to_string().to_lowercase().contains("type mismatch"),
+            "{refusal}"
+        );
+        if owner == "Poll" {
+            let rendered = refusal.to_string();
+            assert!(!rendered.contains("Vec<") && !rendered.contains("i64"), "{rendered}");
+            assert!(rendered.contains(&format!("Poll[{payload}]")), "{rendered}");
+            if boundary == "return" {
+                assert!(rendered.contains("match or isinstance"), "{rendered}");
+            }
+        }
     }
     Ok(())
 }
