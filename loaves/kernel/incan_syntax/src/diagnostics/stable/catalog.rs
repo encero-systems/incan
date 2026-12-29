@@ -1,7 +1,9 @@
 //! The stable diagnostic catalog entries and their lookup.
 
+mod grant_policy;
 mod host_capabilities;
 mod local_inference;
+use grant_policy::UNQUALIFIED_CAPABILITY;
 use host_capabilities::RESERVED_HOST_CAPABILITY;
 pub use host_capabilities::RESERVED_HOST_CAPABILITY_CODE;
 use local_inference::LOCAL_TYPE_NOT_INFERRED;
@@ -1209,6 +1211,7 @@ const VALUE_BODY_FALLS_THROUGH: DiagnosticCatalogEntry = DiagnosticCatalogEntry 
 };
 
 pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
+    UNQUALIFIED_CAPABILITY,
     RESERVED_HOST_CAPABILITY,
     LOCAL_TYPE_NOT_INFERRED,
     VALUE_BODY_FALLS_THROUGH,

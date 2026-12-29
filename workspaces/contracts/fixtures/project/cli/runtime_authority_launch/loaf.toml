@@ -13,7 +13,7 @@ edition = "2024"
 allow = ["host.fs.read:path=allowed"]
 
 [tool.incan.authority.environments.run]
-allow = ["host.fs.write:path=allowed", "host.clock.read", "host.random"]
+allow = ["host.fs.write:path=allowed", "host.clock.read", "host.random", "authority-launch.main.inspect"]
 
 [tool.incan.authority.targets.aarch64-apple-darwin]
 allow = ["host.env.read:key=INCAN_AUTHORITY_TARGET"]

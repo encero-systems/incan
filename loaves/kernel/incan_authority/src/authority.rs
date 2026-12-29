@@ -26,8 +26,8 @@ pub use invocation::{
 };
 pub use launch::{LaunchAuthority, prepare_launch_authority};
 pub use policy::{
-    CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeValueKind, capability_policy_path,
-    host_capability, resolve_restriction,
+    CapabilityGrantDeclaration, GrantCatalog, GrantPolicyError, ScopeValueKind, UNQUALIFIED_CAPABILITY_CODE,
+    capability_policy_path, host_capability, resolve_restriction,
 };
 
 use crate::{

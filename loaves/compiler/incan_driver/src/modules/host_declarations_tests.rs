@@ -6,7 +6,9 @@ use std::path::Path;
 
 use incan_lang::lang::stdlib::{HOST_AUTHORITY_PACKAGE, HostCapability};
 use incan_semantics_core::SymbolOrigin;
-use incan_semantics_core::authority::host_capability;
+use incan_semantics_core::authority::{
+    CapabilityGrantDeclaration, GrantCatalog, capability_policy_path, host_capability,
+};
 
 use super::collect_source_graph_reads;
 use crate::session::CompilationSession;
@@ -233,7 +235,18 @@ fn check_reserved_paths(project: &Path) -> TestResult {
         let (_, modules) = collect_source_graph_reads(unit.source.clone(), &session);
         let modules = modules.map_err(|failure| failure.render_human())?;
         let owner = (kind == UnitKind::Library).then_some(package);
-        let result = session.analyze_unit(&modules, owner, &mut |_, _| {});
+        let mut declaration = None;
+        let result = session.analyze_unit(&modules, owner, &mut |module, checker| {
+            if module.path_segments == ["host", "fs"] {
+                declaration = checker
+                    .type_info()
+                    .declarations
+                    .capabilities
+                    .values()
+                    .find(|capability| capability.capability.declaration_name == "read")
+                    .map(|capability| capability.capability.clone());
+            }
+        });
         if let Some(path) = reserved_path {
             let failure = match result {
                 Ok(_) => return Err("a foreign declaration under host.* was accepted".into()),
@@ -243,6 +256,18 @@ fn check_reserved_paths(project: &Path) -> TestResult {
             assert!(failure.contains("reserved"), "{failure}");
         } else {
             result.map_err(|failure| failure.render_human())?;
+            if kind == UnitKind::Program && package == "app" && !standalone {
+                let identity = declaration.ok_or("the program lost its host/fs read declaration")?;
+                assert_eq!(capability_policy_path(&identity), "app.host.fs.read");
+                assert_eq!(host_capability(&identity), None);
+                let mut catalog = GrantCatalog::default();
+                catalog.insert(CapabilityGrantDeclaration {
+                    identity,
+                    scope: Default::default(),
+                })?;
+                assert!(catalog.resolve("app.host.fs.read", project).is_ok());
+                assert!(catalog.resolve("host.fs.read", project).is_err());
+            }
         }
     }
     Ok(())

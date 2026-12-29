@@ -76,6 +76,101 @@ fn authority_policy_resolves_declared_scopes() -> Result<(), GrantPolicyError> {
         hosts.resolve("host.fs.read", Path::new(".")),
         Err(GrantPolicyError::AmbiguousCapability(_))
     ));
+    check_package_grant_names()?;
+    Ok(())
+}
+
+/// A package prefix is a required grant spelling, never an alias; only an unambiguous declared suffix explains a miss,
+/// while ceilings keep leaving unknown names out.
+fn check_package_grant_names() -> Result<(), GrantPolicyError> {
+    let mut declared = declare("inspect", 1);
+    declared.identity.origin = SymbolOrigin::Package {
+        library: "app".into(),
+        module_path: vec!["main".into()],
+    };
+    let mut catalog = GrantCatalog::default();
+    catalog.insert(declared.clone())?;
+    let mut moved = declared.clone();
+    moved.identity.declaration_span = HirSourceSpan::new(2, 3);
+    catalog.insert(moved)?;
+    let grants = catalog.resolve("app.main.inspect:member=1", Path::new("."))?;
+    assert_eq!(grants[0].capability, declared.identity);
+    let error = catalog.resolve("main.inspect:member=secret", Path::new(".")).err();
+    assert_eq!(
+        error,
+        Some(GrantPolicyError::UnqualifiedCapability {
+            written: "main.inspect".into(),
+            declared_name: "inspect".into(),
+            qualified: "app.main.inspect".into(),
+        }),
+    );
+    assert_eq!(
+        error.map(|error| error.to_string()),
+        Some(format!(
+            "{}: unknown capability `main.inspect`; capability `inspect` must be granted as `app.main.inspect`",
+            super::UNQUALIFIED_CAPABILITY_CODE,
+        )),
+    );
+    assert!(
+        catalog
+            .resolve_bound("main.inspect:member=secret", Path::new("."))?
+            .is_empty()
+    );
+
+    // ---- A unique shorter name has one remedy; text inside a segment does not match ----
+    assert!(matches!(
+        catalog.resolve("inspect", Path::new(".")),
+        Err(GrantPolicyError::UnqualifiedCapability { qualified, .. }) if qualified == "app.main.inspect"
+    ));
+    for written in ["notmain.inspect", "main.inspect_extra", "missing.inspect"] {
+        assert_eq!(
+            catalog.resolve(written, Path::new(".")),
+            Err(GrantPolicyError::UnknownCapability(written.into())),
+        );
+    }
+    let mut nested = declared.clone();
+    nested.identity.origin = SymbolOrigin::Package {
+        library: "other".into(),
+        module_path: vec!["extra".into(), "main".into()],
+    };
+    catalog.insert(nested)?;
+    assert_eq!(
+        catalog.resolve("main.inspect", Path::new(".")),
+        Err(GrantPolicyError::UnknownCapability("main.inspect".into())),
+        "even a longer declared suffix suppresses the remedy",
+    );
+    assert!(catalog.resolve("app.main.inspect", Path::new(".")).is_ok());
+
+    // ---- Standalone and host declarations never supply a package correction ----
+    let mut standalone = declared.clone();
+    standalone.identity.origin = SymbolOrigin::Module(vec!["script".into(), "main".into()]);
+    let mut scripts = GrantCatalog::default();
+    scripts.insert(standalone)?;
+    assert!(scripts.resolve("script.main.inspect", Path::new(".")).is_ok());
+    assert_eq!(
+        scripts.resolve("main.inspect", Path::new(".")),
+        Err(GrantPolicyError::UnknownCapability("main.inspect".into())),
+    );
+    scripts.insert(declared.clone())?;
+    assert_eq!(
+        scripts.resolve("main.inspect", Path::new(".")),
+        Err(GrantPolicyError::UnknownCapability("main.inspect".into())),
+    );
+    let hosts = host_catalog()?;
+    assert_eq!(
+        hosts.resolve("fs.read", Path::new(".")),
+        Err(GrantPolicyError::UnknownCapability("fs.read".into())),
+    );
+
+    // ---- Conflicting declarations cannot suggest an unresolvable full name ----
+    let mut conflicts = GrantCatalog::default();
+    conflicts.insert(declared.clone())?;
+    declared.scope.clear();
+    conflicts.insert(declared)?;
+    assert_eq!(
+        conflicts.resolve("main.inspect", Path::new(".")),
+        Err(GrantPolicyError::UnknownCapability("main.inspect".into())),
+    );
     Ok(())
 }
 
