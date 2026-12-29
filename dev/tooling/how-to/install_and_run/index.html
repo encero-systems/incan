@@ -6947,7 +6947,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Install a published release">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#use-the-06-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Use the 0.6 preview
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Use the 0.6 preview">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -10984,7 +10995,18 @@
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Install a published release">
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#use-the-06-preview" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Use the 0.6 preview
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Use the 0.6 preview">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -11079,14 +11101,12 @@
 
 
 <h1 id="install-and-run-incan">Install and run Incan<a class="headerlink" href="#install-and-run-incan" title="Permanent link">&para;</a></h1>
-<p>Use an Incan 0.6 executable with a toolchain archive from the same build for your host.</p>
 <h2 id="install-a-published-release">Install a published release<a class="headerlink" href="#install-a-published-release" title="Permanent link">&para;</a></h2>
-<div class="language-bash highlight"><pre><span></span><code>curl<span class="w"> </span>-fsSL<span class="w"> </span>https://incan.io/install.sh<span class="w"> </span><span class="p">|</span><span class="w"> </span>bash
-
-<span class="nb">export</span><span class="w"> </span><span class="nv">PATH</span><span class="o">=</span><span class="s2">&quot;</span><span class="nv">$HOME</span><span class="s2">/.local/bin:</span><span class="nv">$PATH</span><span class="s2">&quot;</span>
-incan<span class="w"> </span>--version
-</code></pre></div>
-<p>The script at <code>incan.io</code> pins the selected release's GitHub downloads by digest. It checks the digests before running the downloaded launcher, which verifies the archive signature before installation. If you want to verify the launcher itself before running it, use an independently installed copy of Cosign.</p>
+<p>Open the <a href="https://github.com/encero-systems/incan/releases/latest">latest stable release</a> and follow its installation instructions for your platform. Run <code>incan --version</code> in the shell where you will use Incan.</p>
+<h2 id="use-the-06-preview">Use the 0.6 preview<a class="headerlink" href="#use-the-06-preview" title="Permanent link">&para;</a></h2>
+<p>For a project that requires a specific 0.6 build, check the version before continuing. The latest stable release may be older than the preview used in this guide.</p>
+<p>Find the matching build in <a href="https://github.com/encero-systems/incan/releases">Incan releases</a>. Use the launcher and toolchain archive from the same build for your host. If the build is unpublished, obtain both files from the build provider. A source checkout alone cannot supply them.</p>
+<p>If you already have the matching launcher and archive for a development build, <a href="#install-a-toolchain-archive">install the archive</a>. For a signed release, verify the files first.</p>
 <h3 id="verify-the-release-before-running-the-launcher">Verify the release before running the launcher<a class="headerlink" href="#verify-the-release-before-running-the-launcher" title="Permanent link">&para;</a></h3>
 <p>Incan releases are signed with Sigstore by the GitHub Actions identity <code>https://github.com/encero-systems/incan/.github/workflows/release.yml@refs/tags/&lt;tag&gt;</code>, with issuer <code>https://token.actions.githubusercontent.com</code>.</p>
 <p>Choose a tag from <a href="https://github.com/encero-systems/incan/releases">Incan releases</a> and download the launcher, archive, and their matching <code>.sigstore.json</code> files. Set <code>tag</code> to the exact tag and <code>target</code> to <code>aarch64-apple-darwin</code> on Apple silicon or <code>x86_64-unknown-linux-gnu</code> on Linux x86-64. From the download directory, run the following with <a href="https://docs.sigstore.dev/cosign/system_config/installation/">Cosign</a>.</p>
