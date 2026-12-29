@@ -37,6 +37,10 @@ pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
 pub const PROJECT_RESERVATION_BYTES: int = 2 * GIB
 pub const STANDARD_RESERVATION_BYTES: int = 2 * GIB
 const OVEN_OBSERVATION: str = "bundle/memory-oven-1"
+# Private prepared argument identities. The earlier helper is invoked only with the seed's own driver.
+pub const NATIVE_ARGUMENT_SUFFIX: str = ".native-arguments-v1"
+# Read only for a driver built from the seed's sources; remove when the seed tree writes the current form.
+const SEED_ERA_NATIVE_ARGUMENT_SUFFIX: str = ".arguments"
 
 
 pub model NativeContext:
@@ -589,7 +593,7 @@ def prepare_standard_package(
             requested_graph=requested_graph,
             publisher=publisher,
             temporary=temporary,
-            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase)?,
+            child=compile_library_step(context, driver, sysroot, unit, crate_name, staged, phase, candidate)?,
         ),
     )
 
@@ -712,9 +716,15 @@ def compile_library_step(
     crate_name: str,
     output: Path,
     phase: str,
+    candidate: bool = false,
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
-    arguments_file = Path(f"{unit.0}.arguments")
+    # The seed helper speaks only to its own driver. Current preparation has its own form identity; an older
+    # argument set is absent and prepare_standard_package runs identify from the checked description again.
+    suffix = match candidate:
+        true => NATIVE_ARGUMENT_SUFFIX
+        false => SEED_ERA_NATIVE_ARGUMENT_SUFFIX
+    arguments_file = Path(unit.0 + suffix)
     flags = lines(read(arguments_file)?)
     arguments = [
         "--unit", unit.0, crate_name, output.joinpath(f"lib{crate_name}.rlib").0, sysroot.0, "--library",
@@ -732,20 +742,6 @@ def compile_library_step(
             trace=context.trace,
         ),
     )
-
-
-def compile_library(
-    context: NativeContext,
-    driver: Path,
-    sysroot: Path,
-    unit: Path,
-    name: str,
-    output: Path,
-    phase: str,
-) -> Result[None, str]:
-    """Compile one prepared unit through the candidate driver with its exact emitted native arguments."""
-    child = compile_library_step(context, driver, sysroot, unit, native_crate_name(name), output, phase)?
-    return require_native_step(context, child)
 
 
 def prepared_standard_step(

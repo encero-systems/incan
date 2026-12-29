@@ -286,7 +286,8 @@ def mixed_warnings(
     companion = warning_companion(certificate)
     arguments = ["--unit", description.0, native_name, output.0, toolchain.sysroot, "--certify", certificate.0]
     # The driver reads the captured source directory before parsing native options.
-    mut options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, analysis_only=true)?
+    mixed = mixed_rust_arguments(unit, output, analysis_only=true)?
+    mut options = captured_source_arguments(toolchain) + mixed.arguments
     options.append("--no-codegraph")
     found = mixed_completion(unit, toolchain, arguments + options, description, output, analysis_only=true)?
     if not found.exited or found.code != 0 or not companion.is_file():

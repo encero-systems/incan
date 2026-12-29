@@ -49,10 +49,13 @@ case "$1" in
     candidate_description=1
     shift
     ;;
-  --internal-standard-native|--internal-standard-native-closed) ;;
+  --internal-standard-native|--internal-standard-native-closed) candidate_description=1 ;;
   --unit)
     package=$3
     output=$4
+    for argument in "$@"; do
+      test "$argument" != --native-library-reuse
+    done
     if [ "$package" = compression ] && [ -f "$DEV8_LANE/refuse-compile" ]; then
       echo 'recording driver refused compression' >&2
       exit 1
@@ -78,7 +81,15 @@ esac
 
 case "$2" in
   identify)
-    : > "$3.arguments"
+    case "$candidate_description" in
+      1)
+        # An earlier prepared form is absent; identify produces exactly one current argument set.
+        printf '%s\\n' '--native-library-reuse' '{"scope":"old"}' > "$3.arguments"
+        test ! -f "$3.native-arguments-v1"
+        printf '%s\\n' '--native-library-reuse-request' "$3.native-request.crumb" > "$3.native-arguments-v1"
+        ;;
+      *) : > "$3.arguments" ;;
+    esac
     ;;
   publish)
     unit=${3##*/}

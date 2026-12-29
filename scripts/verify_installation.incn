@@ -1,6 +1,7 @@
 """Verify one installed release toolchain against this checkout's complete contract and native-test surface."""
 
 from host_programs import program_name
+from native_build import NATIVE_ARGUMENT_SUFFIX
 from rust_release_pin import RUST_RELEASE
 from rust::std::env import current_exe, temp_dir
 from rust::std::process import Command, exit
@@ -1006,6 +1007,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
             installation.root.0,
             runtime_unit.0,
             executables.joinpath("r").0,
+            NATIVE_ARGUMENT_SUFFIX,
         ],
         installation.root,
         evidence.joinpath("runtime.log"),

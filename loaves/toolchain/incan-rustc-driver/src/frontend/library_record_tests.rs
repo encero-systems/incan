@@ -70,7 +70,7 @@ impl Library {
             counts.to_string_lossy().into_owned(),
             "--rustc-arg".to_owned(),
             format!("-Cmetadata=incan-unit-{name}"),
-            "--native-library-reuse".to_owned(),
+            "--native-library-reuse-request".to_owned(),
             authored_source_request(self.scratch.path(), &["edited.incn", "lib.incn", "steady.incn"])?,
         ];
         for (option, path) in options {

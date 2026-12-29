@@ -11,13 +11,14 @@ from std.primitives.crumb.text_types import TextContext, TextDescription, TextDo
 from std.primitives.crumb.values import Value, ValueField
 from std.primitives.text import decode_utf8
 
-# Where each operand sits on the command line `DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH`.
+# Operand positions for the direct-driver fixture; the caller supplies its native argument form identity.
 const DRIVER_ARGUMENT: int = 0
 const SYSROOT_ARGUMENT: int = 1
 const BUILDER_ARGUMENT: int = 2
 const SOURCE_ROOT_ARGUMENT: int = 3
 const TEMPLATE_ARGUMENT: int = 4
 const SCRATCH_ARGUMENT: int = 5
+const SUFFIX_ARGUMENT: int = 6
 
 
 pub model Settings:
@@ -29,10 +30,15 @@ pub model Settings:
     pub source_root: str
     pub template: Path
     pub scratch: Path
+    pub argument_suffix: str
+
+    pub def native_arguments(self, unit: Path) -> Result[list[str], str]:
+        """Read only this generation's prepared form; a missing file never selects an earlier argument list."""
+        return argument_lines(Path(unit.0 + self.argument_suffix))
 
 
 def main() -> None:
-    """Parse the six historical operands, exercise each minimal closure, and retain all evidence."""
+    """Parse the source generation's operands, exercise each minimal closure, and retain all evidence."""
     arguments = args().unwrap_or([])
     match parse(arguments[1:]):
         Ok(settings) =>
@@ -47,9 +53,11 @@ def main() -> None:
 
 
 pub def parse(arguments: list[str]) -> Result[Settings, str]:
-    """Parse `DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH`."""
-    if len(arguments) != 6:
-        return Err("expected DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH")
+    """Parse `DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH NATIVE_ARGUMENT_SUFFIX`."""
+    if len(arguments) != 7:
+        return Err(
+            "expected DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH NATIVE_ARGUMENT_SUFFIX",
+        )
     return Ok(
         Settings(
             driver=arguments[DRIVER_ARGUMENT],
@@ -58,6 +66,7 @@ pub def parse(arguments: list[str]) -> Result[Settings, str]:
             source_root=arguments[SOURCE_ROOT_ARGUMENT],
             template=Path(arguments[TEMPLATE_ARGUMENT]),
             scratch=Path(arguments[SCRATCH_ARGUMENT]),
+            argument_suffix=arguments[SUFFIX_ARGUMENT],
         ),
     )
 
@@ -338,12 +347,14 @@ def identify(settings: Settings, unit: Path, project: Path) -> Result[None, str]
     return Ok(None)
 
 
-def compile(settings: Settings, unit: Path, name: str, output: Path, library: bool, project: Path) -> Result[None, str]:
+def compile(
+    settings: Settings, unit: Path, name: str, output: Path, library: bool, project: Path,
+) -> Result[None, str]:
     """Compile one identified unit directly with the installed driver."""
     mut arguments = ["--unit", unit.0, name, output.0, settings.sysroot]
     if library:
         arguments.append("--library")
-    arguments += argument_lines(Path(unit.0 + ".arguments"))?
+    arguments += settings.native_arguments(unit)?
     result = run(settings.driver, arguments, project, project.joinpath("build"), {"RUSTC_BOOTSTRAP": ""})?
     if result.code != 0:
         return Err(f"{name} failed with status {result.code}: {result.stderr.strip()}")
@@ -390,7 +401,7 @@ def argument_lines(path: Path) -> Result[list[str], str]:
     return Ok([line for line in source.split("\n") if line != ""])
 
 
-def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
     """`result` with a filesystem failure as its own message, which names the operation and the path."""
     match result:
         Ok(value) => return Ok(value)
@@ -402,7 +413,7 @@ def read(path: Path) -> Result[str, str]:
     return io_result(path.read_text("utf-8", "strict"))
 
 
-def write(path: Path, text: str) -> Result[None, str]:
+pub def write(path: Path, text: str) -> Result[None, str]:
     """Create or replace a strict UTF-8 file; a failure names the operation and the path."""
     return io_result(path.write_text(text, "utf-8", "strict", None))
 

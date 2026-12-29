@@ -2,15 +2,15 @@
 
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue
+from pub::internal_models.native_compile_requests import NativeLibraryReuseRequest
 from authored_source_receipt import publish_authored_inputs
 from codegen import SOURCE_PREFIX, compiled_arguments
 from compiler_worker import macro_handoff_status
-from files import json_text, read
+from files import read
 from graph_bindings import read_graph_bindings
 from graph_incan import inspect_prepared, publish_prepared_graph
 from native_macro_handoff import retire_native_macro_worker
-from publication import publish
+from publication import publish, publish_binary
 from toolchain import load_toolchain
 from unit import dependency_source_roots
 from unit_freshness import published_artifact_files, record, record_standard_graph, unit_key
@@ -65,13 +65,11 @@ pub def publish_prepared(arguments: list[str], open_callables: bool = false) -> 
         if authored_library:
             authored_path = Path(f"{path.0}.authored-inputs")
             authored = publish_authored_inputs(authored_path, Path(unit.project_root), key.authored_sources)?
-            request = JsonValue.object({
-                "scope": JsonValue.string(key.codegen),
-                "authored": authored,
-                "authored_only": JsonValue.bool(true),
-            })
-            native += ["--native-library-reuse", json_text(request)?]
-        return publish(Path(f"{path.0}.arguments"), "\n".join(native))
+            request = NativeLibraryReuseRequest(scope=key.codegen, authored=Some(authored), authored_only=true)
+            request_path = Path(f"{path.0}.native-reuse-request.crumb")
+            publish_binary(request_path, request.encode()?)?
+            native += ["--native-library-reuse-request", request_path.0]
+        return publish(Path(f"{path.0}.native-arguments-v1"), "\n".join(native))
     if read(identity)? != key.digest:
         return Err("prepared unit inputs changed while compiling")
     # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.

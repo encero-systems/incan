@@ -31,6 +31,8 @@ from store_path_conversion import snapshot, store_path
 from toolchain import load_toolchain
 from unit import UnitDescription, describe
 from unit_freshness import unit_key
+from native_library_request import native_library_request
+from bakery import bakery
 from library_preparation import library_is_sealed
 from unit_rust import (
     LibraryRecords, compile_library_unit, obtain_recorded_library, prepare_native,
@@ -221,6 +223,14 @@ pub def test_only_an_edit_to_the_library_asks_the_engine_for_it() -> Result[None
     ready = prepare_native(linked_library(module)?, toolchain)?
     assert compile_library_unit(ready, toolchain, library_archive(ready))? == 0
     assert library_is_sealed(linked_library(module)?, toolchain)?, "a compiled library is compiled again"
+    # Re-encoding native options uses the existing checked identity and keeps valid compiled output selected.
+    checked = unit_key(ready, toolchain)?
+    prepared_request = native_library_request(
+        bakery()?, ready, toolchain, checked, library_archive(ready).name(), None,
+    )?
+    assert prepared_request is not None
+    assert unit_key(ready, toolchain)?.digest == checked.digest
+    assert library_is_sealed(linked_library(module)?, toolchain)?, "request encoding invalidated compiled output"
     write(module, read(module)?.replace("total() == 1", "total() + 1 == 2"))?
     assert library_is_sealed(linked_library(module)?, toolchain)?, "an edit to a test module asks for the library"
     write(reader, named.replace("return 1", "return 2 - 1"))?

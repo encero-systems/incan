@@ -372,15 +372,13 @@ fn parse_dependencies(
                 options.caller_activation =
                     Some(serde_json::from_str(value).map_err(|error| format!("invalid caller activation: {error}"))?);
             }
-            "--native-library-reuse" if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library => {
-                options.native_library_reuse = Some(
-                    serde_json::from_str(value)
-                        .map_err(|error| format!("invalid native library reuse request: {error}"))?,
-                );
+            "--native-library-reuse-request"
+                if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library =>
+            {
+                options.native_library_reuse = Some(crate::library_native_reuse::Request::read(Path::new(value))?);
             }
-            "--mixed-rust" if options.mixed_rust.is_none() => {
-                options.mixed_rust =
-                    Some(serde_json::from_str(value).map_err(|error| format!("invalid mixed Rust source: {error}"))?);
+            "--mixed-rust-request" if options.mixed_rust.is_none() => {
+                options.mixed_rust = Some(crate::adapter::read_mixed_request(Path::new(value))?);
             }
             "--shared-native" => options.shared_native = Some(PathBuf::from(value)),
             "--installed-native" => options.installed_native.store = Some(PathBuf::from(value)),
@@ -414,6 +412,21 @@ fn parse_dependencies(
         }
     }
     options.admit(unit, externs, checking)
+}
+
+/// Read one request file once within the shared Crumb envelope's 64 MiB boundary, including a growing file.
+pub(crate) fn native_request_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).map_err(|error| error.to_string())? > LIMIT {
+        return Err("native compile request exceeds its byte boundary".into());
+    }
+    Ok(bytes)
 }
 
 /// Decoded native command options before checking cross-option constraints and opening any graph pages.

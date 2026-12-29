@@ -289,7 +289,8 @@ def observe_mixed(unit: UnitDescription, toolchain: Toolchain, graph: Path) -> R
     output = graph.parent().joinpath("analysis")
     arguments = ["--unit", descriptor.0, compiled, output.0, toolchain.sysroot, "--no-codegraph"]
     incan_graph = graph.parent().joinpath(MIXED_INCAN_GRAPH)
-    options = captured_source_arguments(toolchain) + mixed_rust_arguments(unit, output, Some(graph), Some(incan_graph))?
+    mixed = mixed_rust_arguments(unit, output, Some(graph), Some(incan_graph))?
+    options = captured_source_arguments(toolchain) + mixed.arguments
     mut command = driver_command(toolchain)?
     command.args(arguments + options)
     result = capture_mixed_compiler(command, unit, toolchain, descriptor, output, analysis_only=true)?

@@ -64,7 +64,7 @@ fn compile_shelf(root: &Path, kind: &str) -> Result<(), Box<dyn std::error::Erro
     let (unit, options) = if kind == "library" {
         let unit = describe_provider(root, "archived_shelf", ENTRY)?;
         let authored = authored_source_request(root, &["lib.incn", "shelf.incn"])?;
-        (unit, vec!["--native-library-reuse".to_owned(), authored])
+        (unit, vec!["--native-library-reuse-request".to_owned(), authored])
     } else {
         describe_program(root)?
     };

@@ -1,0 +1,260 @@
+"""Private native compile requests shared by the describing Oven and its matched driver."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text
+from native_request_codec import decode_request, encode_request, request_fields
+
+const MIXED: bytes = b"mixreq\x00"
+const REUSE: bytes = b"reureq\x00"
+const AUTHORED: bytes = b"authrf\x00"
+const CANDIDATE: bytes = b"natcan\x00"
+const ENVIRONMENT: bytes = b"envbin\x00"
+const AUTHORED_TYPE: str = "record@617574687266"
+const CANDIDATE_TYPE: str = "record@6e617463616e"
+const ENVIRONMENT_TYPE: str = "record@656e7662696e"
+
+
+pub model AuthoredInputReference:
+    """The existing authored-source receipt, named by its selected path and exact byte digest."""
+
+    pub path: str
+    pub digest: str
+
+    pub def value(self) -> Value:
+        """Nest the selected path and digest as independent typed facts."""
+        return Value.Record([
+            required_value(b"digest", Value.Text(self.digest)), required_value(b"path__", Value.Text(self.path)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[AuthoredInputReference, str]:
+        """Restore an admitted reference without opening or copying its receipt."""
+        fields = request_fields(value)?
+        return Ok(AuthoredInputReference(path=text(fields[b"path__"])?, digest=text(fields[b"digest"])?))
+
+
+pub model NativeLibraryCandidate:
+    """The independently admitted native receipt and archive, each bound to its Bakery digest."""
+
+    pub key: str
+    pub key_digest: str
+    pub archive: str
+    pub archive_digest: str
+
+    pub def value(self) -> Value:
+        """Keep both admitted paths and their independent digests in the request."""
+        return Value.Record([
+            required_value(b"archiv", Value.Text(self.archive)),
+            required_value(b"ardgst", Value.Text(self.archive_digest)),
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"keydig", Value.Text(self.key_digest)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[NativeLibraryCandidate, str]:
+        """Restore selected facts without authenticating or materializing either payload."""
+        fields = request_fields(value)?
+        return Ok(NativeLibraryCandidate(
+            key=text(fields[b"key___"])?, key_digest=text(fields[b"keydig"])?,
+            archive=text(fields[b"archiv"])?, archive_digest=text(fields[b"ardgst"])?,
+        ))
+
+
+@derive(Eq)
+pub model EnvironmentBinding:
+    """One actual environment name and value supplied to mixed Rust compilation."""
+
+    pub name: str
+    pub value: str
+
+    pub def field_value(self) -> Value:
+        """Encode each binding fact under its stable identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)), required_value(b"value_", Value.Text(self.value)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EnvironmentBinding, str]:
+        """Restore an admitted binding without parsing environment syntax."""
+        fields = request_fields(value)?
+        return Ok(EnvironmentBinding(name=text(fields[b"name__"])?, value=text(fields[b"value_"])?))
+
+
+pub model NativeLibraryReuseRequest:
+    """One native selection; authored-only preparation carries no archive candidate."""
+
+    pub scope: str
+    pub receipt: Option[NativeLibraryCandidate] = None
+    pub authored: Option[AuthoredInputReference] = None
+    pub authored_only: bool = false
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode selected facts without embedding the authored receipt or native payload."""
+        mut authored = Value.NoneValue
+        if let Some(reference) = self.authored:
+            authored = Value.Some([reference.value()])
+        mut receipt = Value.NoneValue
+        if let Some(candidate) = self.receipt:
+            receipt = Value.Some([candidate.value()])
+        return encode_request(REUSE, reuse_descriptions(), Value.Record([
+            required_value(b"author", authored),
+            required_value(b"only__", Value.Boolean(self.authored_only)),
+            required_value(b"receip", receipt),
+            required_value(b"scope_", Value.Text(self.scope)),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[NativeLibraryReuseRequest, str]:
+        """Require the current field contract; receipt authentication stays with the native intake."""
+        fields = decode_request(data, REUSE, reuse_descriptions())?
+        mut authored: Option[AuthoredInputReference] = None
+        if let Some(value) = optional(fields[b"author"])?:
+            authored = Some(AuthoredInputReference.restore(value)?)
+        mut receipt: Option[NativeLibraryCandidate] = None
+        if let Some(value) = optional(fields[b"receip"])?:
+            receipt = Some(NativeLibraryCandidate.restore(value)?)
+        return Ok(NativeLibraryReuseRequest(
+            scope=text(fields[b"scope_"])?, receipt=receipt, authored=authored, authored_only=flag(fields[b"only__"])?,
+        ))
+
+
+pub model MixedRustRequest:
+    """The real Rust role, feature arguments, environment bindings and analysis products of a mixed unit."""
+
+    pub root: str
+    pub source: str
+    pub name: str
+    pub edition: str
+    pub arguments: list[str] = []
+    pub environment: list[EnvironmentBinding] = []
+    pub dependencies: Option[str] = None
+    pub analysis_only: bool = false
+    pub graph: Option[str] = None
+    pub incan_graph: Option[str] = None
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Encode each selected fact under its field identity, preserving argument and binding order."""
+        return encode_request(MIXED, mixed_descriptions(), Value.Record([
+            required_value(b"analys", Value.Boolean(self.analysis_only)),
+            required_value(b"args__", Value.List([Value.Text(argument) for argument in self.arguments])),
+            required_value(b"depend", optional_text(self.dependencies)),
+            required_value(b"editio", Value.Text(self.edition)),
+            required_value(b"env___", Value.List([binding.field_value() for binding in self.environment])),
+            required_value(b"graph_", optional_text(self.graph)),
+            required_value(b"incang", optional_text(self.incan_graph)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"root__", Value.Text(self.root)),
+            required_value(b"source", Value.Text(self.source)),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[MixedRustRequest, str]:
+        """Read the complete current request once; malformed fields and other forms are refused."""
+        fields = decode_request(data, MIXED, mixed_descriptions())?
+        mut environment: list[EnvironmentBinding] = []
+        mut names: set[str] = set()
+        for entry in items(fields[b"env___"])?:
+            binding = EnvironmentBinding.restore(entry)?
+            if binding.name in names:
+                return Err("mixed Rust environment contains a repeated name")
+            names.add(binding.name)
+            environment.append(binding)
+        return Ok(MixedRustRequest(
+            root=text(fields[b"root__"])?, source=text(fields[b"source"])?, name=text(fields[b"name__"])?,
+            edition=text(fields[b"editio"])?, arguments=[text(value)? for value in items(fields[b"args__"])?],
+            environment=environment, dependencies=read_optional_text(fields[b"depend"])?,
+            analysis_only=flag(fields[b"analys"])?, graph=read_optional_text(fields[b"graph_"])?,
+            incan_graph=read_optional_text(fields[b"incang"])?,
+        ))
+
+
+
+pub def encode_mixed_rust_request(request: Borrowed[MixedRustRequest]) -> Result[bytes, str]:
+    """Expose the model's one encoder to the generated Rust facade."""
+    return request.encode()
+
+
+pub def decode_mixed_rust_request(data: Borrowed[bytes]) -> Result[MixedRustRequest, str]:
+    """Expose current typed intake to the native driver without a second decoder."""
+    return MixedRustRequest.decode(data)
+
+
+pub def encode_native_library_reuse_request(request: Borrowed[NativeLibraryReuseRequest]) -> Result[bytes, str]:
+    """Expose the model's one encoder to native boundary fixtures."""
+    return request.encode()
+
+
+pub def decode_native_library_reuse_request(data: Borrowed[bytes]) -> Result[NativeLibraryReuseRequest, str]:
+    """Expose current typed intake while preserving native receipt authentication at its owner."""
+    return NativeLibraryReuseRequest.decode(data)
+
+
+def mixed_descriptions() -> list[Description]:
+    """Declare kind 43 independently of the library reuse request and compiled-output identity."""
+    return [model_description(MIXED, "incan.mixed-rust-request/1", [
+        ModelField(identity=b"analys", name="analysis_only", storage="boolean"),
+        ModelField(identity=b"args__", name="arguments", storage="list<string>"),
+        ModelField(identity=b"depend", name="dependencies", storage="option<string>"),
+        ModelField(identity=b"editio", name="edition", storage="string"),
+        ModelField(identity=b"env___", name="environment", storage=f"list<{ENVIRONMENT_TYPE}>"),
+        ModelField(identity=b"graph_", name="graph", storage="option<string>"),
+        ModelField(identity=b"incang", name="incan_graph", storage="option<string>"),
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"root__", name="root", storage="string"),
+        ModelField(identity=b"source", name="source", storage="string"),
+    ]), model_description(ENVIRONMENT, "incan.native-environment-binding/1", [
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"value_", name="value", storage="string"),
+    ])]
+
+
+def reuse_descriptions() -> list[Description]:
+    """Declare kind 44, nesting typed references rather than copying the receipts they select."""
+    return [model_description(REUSE, "incan.native-library-reuse-request/1", [
+        ModelField(identity=b"author", name="authored", storage=f"option<{AUTHORED_TYPE}>"),
+        ModelField(identity=b"only__", name="authored_only", storage="boolean"),
+        ModelField(identity=b"receip", name="receipt", storage=f"option<{CANDIDATE_TYPE}>"),
+        ModelField(identity=b"scope_", name="scope", storage="string"),
+    ]), model_description(AUTHORED, "incan.authored-input-reference/1", [
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"path__", name="path", storage="string"),
+    ]), model_description(CANDIDATE, "incan.native-library-candidate/1", [
+        ModelField(identity=b"archiv", name="archive", storage="string"),
+        ModelField(identity=b"ardgst", name="archive_digest", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"keydig", name="key_digest", storage="string"),
+    ])]
+
+
+def optional_text(value: Option[str]) -> Value:
+    """Keep absent paths distinct from present empty paths."""
+    match value:
+        None => return Value.NoneValue
+        Some(path) => return Value.Some([Value.Text(path)])
+
+
+def optional(value: Value) -> Result[Option[Value], str]:
+    """Require a single present value or explicit absence after schema admission."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(parts[0]))
+        _ => pass
+    return Err("invalid optional native request field")
+
+
+def read_optional_text(value: Value) -> Result[Option[str], str]:
+    """Read a selected optional path without accepting another Crumb value kind."""
+    if let Some(selected) = optional(value)?:
+        return Ok(Some(text(selected)?))
+    return Ok(None)
+
+
+def flag(value: Value) -> Result[bool, str]:
+    """Read a Boolean request fact without coercion."""
+    if let Value.Boolean(selected) = value:
+        return Ok(selected)
+    return Err("invalid Boolean native request field")

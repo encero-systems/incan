@@ -85,7 +85,7 @@ fn compile_providers() -> Result<(), Box<dyn std::error::Error>> {
             "--no-codegraph".to_owned(),
             "--checked-body-counts".to_owned(),
             counts.to_string_lossy().into_owned(),
-            "--native-library-reuse".to_owned(),
+            "--native-library-reuse-request".to_owned(),
             authored,
         ];
         compile_unit(&arguments, false, None)?;
@@ -130,12 +130,21 @@ pub(super) fn authored_source_request(root: &Path, sources: &[&str]) -> Result<S
     )?;
     let path = root.join("authored-source-inputs");
     fs::write(&path, &receipt)?;
-    Ok(serde_json::json!({
-        "scope": "provider-count-fixture",
-        "authored": { "path": path, "digest": hex::encode(Sha256::digest(&receipt)) },
-        "authored_only": true,
-    })
-    .to_string())
+    let request = internal_models::NativeLibraryReuseRequest {
+        scope: "provider-count-fixture".into(),
+        receipt: None,
+        authored: Some(internal_models::AuthoredInputReference {
+            path: path.to_string_lossy().into_owned(),
+            digest: hex::encode(Sha256::digest(&receipt)),
+        }),
+        authored_only: true,
+    };
+    let selected = root.join("native-reuse-request.crumb");
+    fs::write(
+        &selected,
+        internal_models::encode_native_library_reuse_request(&request)?,
+    )?;
+    Ok(selected.to_string_lossy().into_owned())
 }
 
 /// Describe the smallest ordinary library with the physical root spelling Oven uses for authored source identity.
