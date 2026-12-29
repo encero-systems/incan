@@ -3,7 +3,7 @@
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from bootstrap_io import io_result, make_directory, read, write
-from bootstrap_check import check_home_bootstrap
+from bootstrap_check import BOOTSTRAP_RECORD_MISS, check_home_bootstrap
 from options import RelinkLocation
 from projection import platform_copy, prepare_bootstrap, prepare_seed_scripts
 from release_git import command_text
@@ -209,6 +209,7 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
     home = location.lane.joinpath("provider-home")
     oven = home.joinpath("toolchains/.generation-check/bin/incan")
     fixture_file(oven, "#!/bin/sh\n[ \"$1\" = describe-unit ] || exit 2\n"
+        + '[ "$OVEN_ENGINE_BINARY" = "$0" ] || exit 2\n'
         + 'root=${2%/workspaces/oven/src/main.incn}\n'
         + '[ "$(cat "$root/loaves/platform/loaf.toml")" = "# current Platform" ] || exit 2\n'
         + '[ "$(cd "$root/loaves/platform" && pwd -P)" = "$(cd "$INCAN_STDLIB/../platform" && pwd -P)" ] || exit 2\n'
@@ -223,7 +224,8 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
     # The current Platform, rather than the old installation's copy, is projected on this route.
     fixture_file(location.repo.joinpath("loaves/platform/loaf.toml"), "# current Platform\n")?
     for code in [0, 1]:
-        fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --check ] || exit 2\n"
+        fixture_file(driver, "#!/bin/sh\nif [ \"$1\" = --library-forms ]; then echo current; exit 0; fi\n"
+            + "[ \"$1\" = --check ] || exit 2\n"
             + f"printf '%s\\n' \"$@\" > '{observed.0}'\n"
             + f"[ \"$(cat \"$2\")\" = 'described unit' ] || exit 2\nexit {code}\n")?
         _ = command_text("chmod", ["755", driver.0])?
@@ -237,6 +239,12 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
                                  "--bakery-root", home.joinpath("bakery").0], str(arguments)
         assert not Path(arguments[1]).exists(), "the check retained its unit description"
         assert not Path(arguments[1]).parent().exists(), "the check retained its projection"
+    fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --library-forms ] || exit 2\necho absent\n")?
+    _ = command_text("chmod", ["755", driver.0])?
+    request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+    assert check_home_bootstrap(location, request)? == BOOTSTRAP_RECORD_MISS
+    assert len([entry for entry in io_result(location.lane.iterdir())?
+                if entry.name().startswith(".bootstrap-check-")]) == 0, "a form miss retained its projection"
     return Ok(None)
 
 

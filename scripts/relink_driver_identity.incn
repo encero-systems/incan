@@ -1,0 +1,24 @@
+"""Read a built driver's unit contract and name its immutable executable pair."""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+
+
+pub def paired_driver_suffix(driver_digest: str, companion_digest: str) -> str:
+    """Name the selected driver and companion from their complete byte identities."""
+    return hexlify(sha256.digest(f"incan.relink-pair/1\n{driver_digest}\n{companion_digest}".encode("utf-8")))[:12]
+
+
+pub def driver_unit_schema(driver: Path) -> Result[str, str]:
+    """The unit schema a built driver reads, named by its newest field, as the driver itself reports it."""
+    mut command = Command.new(driver.0)
+    command.arg("--unit-schema").env_remove("RUSTC_BOOTSTRAP")
+    output = command.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
+    schema = RustString.from_utf8_lossy(output.stdout).into_owned().strip()
+    if output.status.success() and schema != "":
+        return Ok(schema)
+    detail = RustString.from_utf8_lossy(output.stderr).into_owned()
+    return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")

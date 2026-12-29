@@ -61,6 +61,20 @@ fn directory_profiles_keep_their_own_schema_roster() -> Result<(), String> {
         let archive = Path::new("test.incnrecords");
         let directory = decode_directory(&bytes, 2, archive, INLINE_ATLAS)?;
         assert_eq!(directory.entries.len(), 2);
+        assert!(super::forms::directory_is_current(&bytes, INLINE_ATLAS)?);
+        let current = super::shared_schema(RecordFamily::TypeScope, profile)?;
+        let mut generic_seen = false;
+        if let Some(schema) = current.directory_hash(profile, &mut generic_seen)? {
+            let start = bytes
+                .windows(schema.len())
+                .position(|window| window == schema)
+                .ok_or("test directory has no schema digest")?;
+            let mut older = bytes.clone();
+            older[start] ^= 1;
+            assert!(!super::forms::directory_is_current(&older, INLINE_ATLAS)?);
+            assert!(decode_directory(&older, 2, archive, INLINE_ATLAS).is_err());
+            assert!(super::forms::directory_is_current(&bytes, INLINE_ATLAS)?);
+        }
         assert!(directory.documentation.is_empty());
         assert!(decode_directory(&bytes, 2, archive, Some(SIGNATURE_EXTENTS_FILE)).is_err());
         bytes[version.len() - 1] = 4;
@@ -164,6 +178,8 @@ fn reopened_directories(root: &Path) -> Result<(), String> {
     std::fs::write(&records, &bytes).map_err(|why| why.to_string())?;
     let first = PublishedFactSet::open(&manifest)?.directory_digest;
     body_archive_identities(&manifest, &bytes, &first)?;
+    assert!(super::publication_is_current(&manifest).map_err(|error| error.to_string())?);
+    assert!(!super::publication_is_current(&root.join("missing.incnlib")).map_err(|error| error.to_string())?);
     let marker = "0".repeat(64);
 
     // The same generation: the recorded digest is returned.
@@ -174,6 +190,9 @@ fn reopened_directories(root: &Path) -> Result<(), String> {
     let second = root.join("second.incnlib");
     std::fs::copy(&records, second.with_extension(super::FACT_SET_EXTENSION)).map_err(|why| why.to_string())?;
     assert_eq!(PublishedFactSet::open(&second)?.directory_digest, first);
+    assert!(!super::publication_is_current(&second).map_err(|error| error.to_string())?);
+    std::fs::write(second.with_extension("incnfacts"), b"unreadable receipt").map_err(|why| why.to_string())?;
+    assert!(!super::publication_is_current(&second).map_err(|error| error.to_string())?);
 
     // A rewrite in place is another generation.
     mark(&records, &marker)?;

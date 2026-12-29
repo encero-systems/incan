@@ -11,13 +11,16 @@ from projection import prepare_bootstrap
 
 
 pub const BOOTSTRAP_CHECK_OPTION: str = "--home-bootstrap-check"
+# A missing producer form is an instruction to prepare with the reader, never a checker refusal.
+pub const BOOTSTRAP_RECORD_MISS: i32 = 75
 
 
 pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> Result[i32, str]:
     """
     1. Project exactly the current bootstrap program and its current source providers in disposable scratch.
     2. Describe it with the existing private provider home's Oven, without building an executable.
-    3. Check that description with the newly built driver, preserving its diagnostic and exit status.
+    3. Require the selected libraries in the new driver's forms before handing it the descriptor.
+    4. Check that description with the newly built driver, preserving its diagnostic and exit status.
 
     Args:
         location: The source checkout and the original seed home that compiled this launcher.
@@ -41,6 +44,7 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
     mut describe = Command.new(oven.0)
     describe.current_dir(location.repo.0).env("INCAN_HOME", home.0)
     describe.env("INCAN_STDLIB", location.repo.joinpath("loaves/stdlib").0)
+    describe.env("OVEN_ENGINE_BINARY", oven.0)
     describe.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_HOME", home.0)
     describe.args(["describe-unit", project.joinpath("src/main.incn").0, "--profile", "release"])
     output = describe.output().map_err((error) => f"cannot describe the relink bootstrap: {error}")?
@@ -49,7 +53,18 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
         return Ok(output.status.code().unwrap_or(1))
     unit = checking.lane.joinpath("unit.comic")
     write(unit, RustString.from_utf8_lossy(output.stdout).into_owned())?
-    # 3. Selecting the entry uses the build's semantic boundary, without preparing an executable or publishing it.
+    # 3. A descriptor is portable across drivers only while every publication uses the reader's current forms.
+    mut forms = Command.new(driver.0)
+    forms.args(["--library-forms", unit.0])
+    published = forms.output().map_err((error) => f"cannot admit bootstrap library forms: {error}")?
+    write_stderr(RustString.from_utf8_lossy(published.stderr).into_owned())
+    if not published.status.success():
+        return Ok(published.status.code().unwrap_or(1))
+    match RustString.from_utf8_lossy(published.stdout).into_owned().strip():
+        "absent" => return Ok(BOOTSTRAP_RECORD_MISS)
+        "current" => pass
+        _ => return Err("bootstrap library form query returned no admission")
+    # 4. Selecting the entry uses the build's semantic boundary, without preparing an executable or publishing it.
     mut check = Command.new(driver.0)
     check.current_dir(location.repo.0).env("INCAN_HOME", home.0)
     check.args(["--check", unit.0, arguments[3], "--entry-module", project.joinpath("src/main.incn").0,

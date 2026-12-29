@@ -48,7 +48,8 @@ from relink_home import (
     place_tool, require_one_generation, stopped_before_commit,
 )
 from relink_install_mode import DriverInstall, driver_install, installs
-from relink_bootstrap_check import check_bootstrap
+from relink_bootstrap_check import BootstrapDriver, checked_bootstrap
+from relink_driver_identity import driver_unit_schema, paired_driver_suffix
 from relink_seed import native_sources_changed, select_seed_source
 from relink_seed_search import clean_commit, record_installed_source
 from relink_seed_standard import (
@@ -264,11 +265,12 @@ def run_relink(relink: Relink, bootstrap: Option[tuple[Path, bool]]) -> Result[D
         beside = early_support and not decision.keep
     outcome = compile_relink(relink, prepared, sysroot, source, started, beside)
     mut candidate_support: Result[Option[Path], str] = Ok(helper)
-    if outcome.is_ok() and early_support and not beside:
-        package = match platform_changed:
-            true => "incan_relink_support"
-            false => ""
-        candidate_support = prepare_candidate_support(prepared, package=package).map((built) => Some(built))
+    if let Ok(ready) = outcome:
+        if early_support and not beside and ready.tools.support is None:
+            package = match platform_changed:
+                true => "incan_relink_support"
+                false => ""
+            candidate_support = prepare_candidate_support(prepared, package=package).map((built) => Some(built))
     if rebuild_native:
         remove_resident_scratch(Path(relink.builder), prepared.home)?
     compiled = outcome?
@@ -401,9 +403,12 @@ def compile_relink(
     if installs()? or driver_install()? == DriverInstall.Oven:
         mut checking = tools.clone()
         checking.home = built.compiler_home
-        check_bootstrap(relink.repo, relink.toolchain_home, checking, built.executable, sysroot)?
+        compiler = BootstrapCompiler(seed=installed_toolchain(tools.home)?, built=built, sysroot=sysroot)
+        compiled.tools = checked_bootstrap(relink.repo, relink.toolchain_home, checking, built.executable,
+                                          sysroot, compiler)?
     if driver_install()? == DriverInstall.Oven:
-        compiled.tools = build_relink_tools(tools, true)?
+        if compiled.tools.conductor is None:
+            compiled.tools = build_relink_tools(tools, true)?
         if let Some(oven) = compiled.tools.conductor:
             println(f"this tree's Oven built: {oven.0}")
     if not installs()?:
@@ -412,12 +417,29 @@ def compile_relink(
     if let Some(decision) = source:
         if decision.keep:
             println("kept the home's Oven: its source identity matches this tree")
-        else:
+        elif compiled.tools.conductor is None:
             println("building this tree's Oven: the home's source identity differs or is unavailable")
             compiled.tools = build_relink_tools(tools, support)?
-    elif relink.candidate_tools:
+    elif relink.candidate_tools and compiled.tools.conductor is None:
         compiled.tools = build_relink_tools(tools, true)?
     return Ok(compiled)
+
+
+model BootstrapCompiler with BootstrapDriver:
+    """The new compiler pair and the provider generation a private bootstrap check borrows."""
+
+    seed: Path
+    built: DriverBuild
+    sysroot: str
+
+    def prepare(self, home: Path, toolchain: Path) -> Result[Path, str]:
+        """Select this compiler only in the check's disposable home, withdrawing the seed's standard publications."""
+        seed_candidate_toolchain(self.seed, toolchain, private=true)?
+        bind_seed_version(toolchain, manifest_text(read_manifest(self.seed)?, "name")?)?
+        driver = install_driver(toolchain, self.built.executable, self.built.companion, self.sysroot,
+                                DriverRustRecords(), driver_unit_schema(self.built.executable)?)?
+        withdraw_seed_providers(home)?
+        return Ok(driver)
 
 
 def finish_relink(relink: Relink, helper: Option[Path], compiler_home: Path) -> Result[None, str]:
@@ -1090,11 +1112,6 @@ pub def install_driver[Extractor with RustRecordExtractor](
     return Ok(driver)
 
 
-pub def paired_driver_suffix(driver_digest: str, companion_digest: str) -> str:
-    """Name the selected driver and companion from their complete byte identities."""
-    return hexlify(sha256.digest(f"incan.relink-pair/1\n{driver_digest}\n{companion_digest}".encode("utf-8")))[:12]
-
-
 def installed_pair_member(path: Path, expected: str) -> Result[bool, str]:
     """Recognize an existing generation member only when its full content identity matches."""
     if not path.exists() and not path.is_symlink():
@@ -1159,18 +1176,6 @@ def standard_record_members(staged: Path, libraries: list[str]) -> Result[list[t
                 return Err(f"standard Rust extraction omitted file `{member}`")
             members.append((member, digest(path)?))
     return Ok(members)
-
-
-pub def driver_unit_schema(driver: Path) -> Result[str, str]:
-    """The unit schema a built driver reads, named by its newest field, as the driver itself reports it."""
-    mut command = Command.new(driver.0)
-    command.arg("--unit-schema").env_remove("RUSTC_BOOTSTRAP")
-    output = command.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
-    schema = RustString.from_utf8_lossy(output.stdout).into_owned().strip()
-    if output.status.success() and schema != "":
-        return Ok(schema)
-    detail = RustString.from_utf8_lossy(output.stderr).into_owned()
-    return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
 
 
 pub model DriverRustRecords with RustRecordExtractor:

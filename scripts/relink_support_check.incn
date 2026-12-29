@@ -44,13 +44,13 @@ from native_build import (
     standard_profile_name,
     step,
 )
+from relink_driver_identity import driver_unit_schema
 from relink import (
     DriverBuild,
     DriverRustRecords,
     Relink,
     absolute,
     bind_seed_version,
-    driver_unit_schema,
     install_driver,
     manifest_text,
     read_manifest,

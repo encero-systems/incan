@@ -10,7 +10,7 @@ from driver_units_record import DRIVER_UNITS_RECORD, DriverUnits, RetainedBinary
 from release_helpers import manifest_string, read_json
 from release_receipt_record import BinaryBinding, ReceiptDriver
 from release_support import digest
-from relink import paired_driver_suffix
+from relink_driver_identity import paired_driver_suffix
 from check_support import json_result, required_flag, required_int, required_items
 
 pub model PortableBinaryFact:
