@@ -141,7 +141,7 @@ impl TypeChecker {
     /// Whether an admitted nonstandard Loaf supplies its compiled crate under `crate_name`.
     fn dependency_loaf_supplies_rust_root(&self, crate_name: &str) -> bool {
         self.loaves.package_names().any(|(_, name)| {
-            !self.loaves.is_standard_package(name) && incan_loaf_names::native_crate_name(name) == crate_name
+            !self.loaves.is_standard_package(name) && incan_loaf_names::linked_crate_name(name) == crate_name
         })
     }
 

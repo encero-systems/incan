@@ -1,7 +1,7 @@
 """Identify units by compiled sources, effective invocation facts and recorded linked identities; guard reuse locally."""
 
 from rust::incan_authority::authority import AUTHORITY_CATALOG_SUFFIX
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from rust::std::cell import RefCell
 from rust::std::mem import take
 from rust::std::ops import Deref, DerefMut
@@ -69,10 +69,12 @@ const CODEGEN_DOMAIN: str = "incan.oven.codegen/2"
 pub const NATIVE_BODY_INPUT: str = "native-bodies "
 
 
-pub def artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
-    """The executable DD-0007 artifact set; optional inspection graphs are not native compilation inputs."""
-    linked = native_crate_name(package)
-    compiled = [f"lib{linked}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
+pub def artifact_files(directory: Path, package: str, native: str) -> Result[list[Path], str]:
+    """
+    The executable DD-0007 artifact set of `package`, compiled as the crate `native`; optional inspection graphs are not
+    native compilation inputs.
+    """
+    compiled = [f"lib{native}.rlib", f"{artifact_stem(package)}.incnlib", f"{artifact_stem(package)}.incnbody"]
     described = [f"{artifact_stem(package)}.native.json"]
     mut artifacts = [directory.joinpath(name) for name in compiled + described]
     # The semantic facts a library's compiler published travel with its manifest when it published them.
@@ -100,16 +102,16 @@ pub def artifact_available(path: Path) -> bool:
     return frozen_observation(path).is_some() or path.is_file()
 
 
-pub def published_artifact_files(directory: Path, package: str) -> Result[list[Path], str]:
+pub def published_artifact_files(directory: Path, package: str, native: str) -> Result[list[Path], str]:
     """Include the checked body archive and authority catalog in a completed producer's output inventory."""
-    mut files = artifact_files(directory, package)?
+    mut files = artifact_files(directory, package, native)?
     published = directory.joinpath(f"{artifact_stem(package)}.incnchecked")
     if published.is_file():
         files.append(published)
     authority = directory.joinpath(artifact_stem(package) + str(AUTHORITY_CATALOG_SUFFIX))
     if artifact_available(authority):
         files.append(authority)
-    graph = mixed_rust_graph(directory.joinpath(f"lib{native_crate_name(package)}.rlib"))
+    graph = mixed_rust_graph(directory.joinpath(f"lib{native}.rlib"))
     if graph.is_file():
         files.extend([graph] + declaration_set_files(graph))
     return Ok(files)
@@ -898,7 +900,7 @@ def loaf_projections(
         checking.append(f"{loaf.key}={loaf.name} {identity}")
         if native:
             if linking:
-                archive = Path(loaf.dir).joinpath(f"lib{native_crate_name(loaf.name)}.rlib")
+                archive = loaf.native_library()
                 linked.append(f"{loaf.key}={loaf.name} native {linked_archive_identity(archive)?}")
             mut code = payload.payload.clone()
             match published_archive_codegen_facts(facts_path(path).0, payload.payload):

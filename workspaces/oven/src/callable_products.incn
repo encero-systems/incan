@@ -197,7 +197,8 @@ def semantic_description(
             source_root = Some(located_spelling(root, locations, anchors)?)
         loaves.append(
             UnitLoaf(
-                key=loaf.key, name=loaf.name, dir=f"loaf:{loaf.name}", standard=loaf.standard,
+                key=loaf.key, name=loaf.name, native_crate=loaf.native_crate, dir=f"loaf:{loaf.name}",
+                standard=loaf.standard,
                 toolchain_provided=loaf.toolchain_provided, source_root=source_root, admitted_copy=loaf.admitted_copy,
             ),
         )

@@ -109,6 +109,7 @@ pub(crate) fn mixed_dependency_declarations(
 ) -> Result<MixedDependencyDeclarations, Box<dyn std::error::Error>> {
     let (capture, arguments) = captured_source_options(arguments)?;
     let mut unit = UnitDescription::read(Path::new(description)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = capture.map(Path::to_path_buf);
     let name = arguments
         .windows(2)
@@ -407,6 +408,7 @@ pub fn export(arguments: &[String], resident: bool) -> Result<(), Box<dyn std::e
         }
     };
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     match mode.map(String::as_str) {

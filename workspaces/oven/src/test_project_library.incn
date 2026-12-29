@@ -8,8 +8,9 @@ from engine_protocol_fixtures import json_text_is
 from error_text import intake_result
 from files import make_directory, parse_json, read, write
 from incan_units import program_binary
-from intake import intake
+from intake import ManifestReader, intake
 from json_fields import required_int
+from library_crate import DISTINCT_LIBRARY_PREFIX, project_library_crate
 from lowering_record_fixtures import command_proof, stop_example_engine
 from observation import children
 from project_library import (
@@ -121,11 +122,11 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
     return Ok(None)
 
 
-pub def test_a_project_whose_rust_crate_takes_its_package_name_links_no_shared_library() -> Result[None, str]:
+pub def test_a_project_whose_rust_crate_has_its_package_name_shares_its_library() -> Result[None, str]:
     """
-    The shared library is compiled under the package's native crate name. A project whose own Rust crate already has
-    that name compiles its tests and programs beside that crate, so no unit links two crates by one name; a Rust crate
-    named otherwise leaves the shared library in place.
+    A project whose own Rust crate has the package's native crate name links its shared library like any project: the
+    library is compiled as a crate of its own, which its unit record and the Loaf record of each unit that links it
+    name, so no unit links two crates by one name. A Rust crate named otherwise leaves the library the package's name.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -134,13 +135,22 @@ pub def test_a_project_whose_rust_crate_takes_its_package_name_links_no_shared_l
     project = "[project]\nname = \"demo-app\"\nversion = \"1\"\n\n"
     scripts = "[project.scripts]\nmain = \"src/main.incn\"\nreader = \"src/reader.incn\"\n\n"
     manifest = root.joinpath("loaf.toml")
-    write(manifest, project + scripts + "[rust]\ntype = \"lib\"\n")?
-    assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == None
-    assert planned_program(project_unit(root, "main.incn", "program"), false)?.project_library == None
-    write(manifest, project + scripts + "[rust]\ntype = \"lib\"\nname = \"demo_native\"\n")?
-    key = Some("demo_app" + LIBRARY_SUFFIX)
-    assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == key
-    assert planned_program(project_unit(root, "main.incn", "program"), false)?.project_library == key
+    key = "demo_app" + LIBRARY_SUFFIX
+    for declared, expected in [("", DISTINCT_LIBRARY_PREFIX + "demo_app"), ("name = \"demo_native\"\n", "demo_app")]:
+        write(manifest, project + scripts + "[rust]\ntype = \"lib\"\n" + declared)?
+        selected = project_library_crate("demo-app", root.0, ManifestReader())?
+        mut test = project_unit(root, "test_reader.incn")
+        test.library_crate = selected.clone()
+        mut program = project_unit(root, "main.incn", "program")
+        program.library_crate = selected
+        linked = with_project_library(test)?
+        assert linked.project_library == Some(key)
+        assert planned_program(program, false)?.project_library == Some(key)
+        library = shared_library(linked, key)?
+        assert library.native_crate() == expected
+        assert library.record().native_crate == expected
+        assert library_loaf(linked, key, library_output(linked, key, expected)).record().native_crate == expected
+        assert linked.native_crate() == "demo_app"
     return Ok(None)
 
 

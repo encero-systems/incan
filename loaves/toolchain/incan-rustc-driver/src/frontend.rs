@@ -23,7 +23,6 @@ use incan_frontend::library_manifest::package_internal::MissingProgramEntry;
 use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_lang::lang::derives::{self, DeriveId};
-use incan_loaf_names::native_crate_name;
 use incan_lowering::{
     PlanAdmissions, RecordedLayouts, RefusalPlanning, RuntimeInputs, RuntimeRequirement, SourceInputs, UnitAttempt,
     layout_runtime_requirements, program_refusals, resume_selected_runtime_plan, start_unit_plan,
@@ -735,6 +734,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
         return Err("ranked reader module is not project-relative".into());
     }
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let deps = dependencies(&unit, options)?;
     let rust = deps.rust_facts();
     let records = deps.graph_body_records();

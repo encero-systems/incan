@@ -50,6 +50,7 @@ impl UnitDescription {
             project_root: path(record.project_root),
             source_root: path(record.source_root),
             package: record.package,
+            native_crate: record.native_crate,
             standalone_script: record.standalone_script,
             registry_id: record.registry_id,
             version: record.version,
@@ -115,6 +116,7 @@ impl UnitLoaf {
             toolchain_provided: record.toolchain_provided,
             source_root: record.source_root.map(path),
             admitted_copy: record.admitted_copy,
+            native_crate: record.native_crate,
         }
     }
 }

@@ -34,6 +34,7 @@ fn tagged_native_abi_identity_is_not_a_compiler_record_digest() -> Result<(), Bo
     let name = "std/async";
     let bytes = encode_library_metadata(LibraryMetadata {
         name: name.into(),
+        native_crate: incan_loaf_names::native_crate_name(name),
         version: "0.1.0".into(),
         incan_version: "0.6.0".into(),
         manifest_format: 1,

@@ -10,7 +10,8 @@ pub(super) use internal_models_native::library_metadata::LibraryMetadata as Meta
 use internal_models_native::library_metadata::decode_library_metadata;
 
 use super::{
-    CapabilityProfile, RecordSet, installed, record_failure, unreadable, valid_digest, validate_payload_directory,
+    CapabilityProfile, RecordSet, admit_identity, installed, record_failure, unreadable, valid_digest,
+    validate_payload_directory,
 };
 use crate::loaf_index::lazy_entry::Summary;
 use crate::loaf_index::{LoafIdentity, LoafIndexError};
@@ -68,13 +69,7 @@ pub(super) fn read_summary(set: &RecordSet, dir: &Path, name: &str) -> Result<Op
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
     let metadata = decode_library_metadata(&value, &entry.key)
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record metadata: {error}")))?;
-    if metadata.name != name {
-        return Err(unreadable(
-            dir,
-            name,
-            format!("compiler records name the Loaf `{}`", metadata.name),
-        ));
-    }
+    admit_identity(&metadata, dir, name)?;
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let summary = Summary {
         identity: LoafIdentity {

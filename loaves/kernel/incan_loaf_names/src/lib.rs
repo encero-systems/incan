@@ -1,8 +1,10 @@
 //! Native and file names for admitted Loaf package identities, shared with Oven through Rust interop.
 //! [`path_spelling`] holds the one physical, the one published and the one authored spelling of a source path.
 
+pub mod linked_crates;
 pub mod path_spelling;
 
+pub use linked_crates::{LinkedCrates, linked_crate_name, recorded_crate};
 pub use path_spelling::{UnaddressableName, authored, is_unaddressable, physical, physical_or_unresolved, portable};
 
 /// The version of the toolchain this checkout builds: this Loaf's manifest version, which Oven passes as

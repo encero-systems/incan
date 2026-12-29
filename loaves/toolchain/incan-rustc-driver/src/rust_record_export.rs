@@ -86,6 +86,7 @@ pub(crate) fn prepare(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
     let (selection, options) = Selection::options(options);
     let (captured, native) = captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = captured.map(Path::to_path_buf);
     let dependencies = crate::frontend::dependencies(&unit, native)?;
     let session = CompilationSession::for_native_program(&unit)
@@ -431,6 +432,7 @@ pub(crate) fn demand(arguments: &[String]) -> Result<(), Box<dyn std::error::Err
         return Err("usage: incan-rustc-driver --rust-record-demand UNIT".into());
     };
     let unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let session = CompilationSession::for_formatting(&unit).map_err(|error| error.message)?;
     let paths = match collect_source_modules(&unit, &session) {
         Ok(modules) => Some(crate::test_planning::with_demand(&unit, |layout| {

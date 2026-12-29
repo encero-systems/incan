@@ -14,7 +14,10 @@ from std.primitives.crumb.values import Value, ValueField
 # The unit record's COMIC model names start with its model version (`UNIT_RECORD_PROFILE` in the compiler's
 # `unit_document.rs`) spelled as a COMIC name; the compiler's decoder refuses a text of any other version, and so does
 # this reader.
-pub const UNIT_RECORD_TEXT_PATH: str = "incan.compiler_unit.v4"
+pub const UNIT_RECORD_TEXT_PATH: str = "incan.compiler_unit.v5"
+# The version before ours, which lacks only the native crate fields this reader does not read. A relink's census starts
+# from a home whose Oven prints it, so this reader accepts it until every working home writes ours; then it goes.
+pub const PREVIOUS_UNIT_RECORD_TEXT_PATH: str = "incan.compiler_unit.v4"
 # A toolchain built before the unit record stored its closed sets as enums prints `incan.compiler_unit.v3` text, whose
 # `kind` is text. A release reads the text of the bundle it pins, and a relink's census can start from a home built
 # before then, so this reader also accepts that one older version until the pinned bundle and every seed home write
@@ -95,10 +98,11 @@ def versioned_path(version: str, kind: str) -> str:
 
 
 def text_version(slot: TypeNode) -> str:
-    """The record version the root model names: the seed-era version when it names that one, otherwise ours."""
+    """The record version the root model names: the seed-era or the previous version when it names one, else ours."""
     if let TypeNode.Nominal(_, named, _, _) = slot:
-        if named.startswith(f"{SEED_ERA_UNIT_RECORD_TEXT_PATH}."):
-            return SEED_ERA_UNIT_RECORD_TEXT_PATH
+        for older in [SEED_ERA_UNIT_RECORD_TEXT_PATH, PREVIOUS_UNIT_RECORD_TEXT_PATH]:
+            if named.startswith(f"{older}."):
+                return older
     return UNIT_RECORD_TEXT_PATH
 
 

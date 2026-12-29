@@ -8,7 +8,7 @@
 
 //! Here `<name>` is the shared artifact stem: unchanged for bare packages and reversibly encoded for scoped ones.
 
-use incan_loaf_names::native_crate_name;
+use incan_loaf_names::linked_crate_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -333,7 +333,7 @@ impl LoafIndex {
             .entries
             .iter()
             .filter_map(|(key, indexed)| {
-                let alias = native_crate_name(&indexed.name);
+                let alias = linked_crate_name(&indexed.name);
                 let artifact = externs.get(alias.as_str())?;
                 (*artifact == indexed.dir.join(format!("lib{alias}.rlib")).as_path()).then(|| key.clone())
             })

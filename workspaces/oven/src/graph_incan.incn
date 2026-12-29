@@ -273,6 +273,7 @@ pub def publish_prepared_graph(
         return Err(f"{ready.package}: cannot publish an unchecked graph")
     key = unit_key(ready, toolchain)?
     package = ready.package.clone()
+    native = ready.native_crate()
     if unit_key(ready, toolchain)?.replayed() != key.replayed():
         return Err(f"{package}: inputs changed while exporting its graph; retry the build")
     drop(ready)
@@ -285,7 +286,7 @@ pub def publish_prepared_graph(
         Some(selection) => current_native = selection.identity == key.digest
         None =>
             if release.is_file():
-                current_native = staleness(published_artifact_files(directory, package)?, release, key)? == ""
+                current_native = staleness(published_artifact_files(directory, package, native)?, release, key)? == ""
     if not current_native:
         return Ok(None)
     graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")

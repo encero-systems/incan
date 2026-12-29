@@ -110,6 +110,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     };
     crate::identity::verify(Path::new(sysroot))?;
     let mut unit = UnitDescription::read(Path::new(unit_path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let dependencies = dependencies(&unit, options)?;
     if dependencies.library {
         unit.kind = UnitKind::Library;
@@ -268,10 +269,11 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
     // ---- Checking inputs without an existing native publication ----
     crate::identity::verify(Path::new(sysroot))?;
     let unit = UnitDescription::read(unit_path).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     if unit.kind != UnitKind::Library {
         return Err("a source interface requires a library unit".into());
     }
-    let library = directory.join(format!("lib{}.rlib", native_crate_name(&unit.package)));
+    let library = directory.join(format!("lib{}.rlib", unit.native_crate));
     if library.exists() {
         return Err("a source interface cannot replace a compiled library's publication".into());
     }
@@ -284,7 +286,7 @@ pub fn source_interface(arguments: &[String]) -> Result<(), Box<dyn std::error::
         })?;
         return write_checked_source_interface(directory, report);
     }
-    let loaf_links = unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
+    let loaf_links = unit.loaves.iter().map(|loaf| loaf.native_crate.clone()).collect();
     let mut closure = LoafNativeClosure {
         externs: dependencies.externs,
         search: unit.own_search.clone(),

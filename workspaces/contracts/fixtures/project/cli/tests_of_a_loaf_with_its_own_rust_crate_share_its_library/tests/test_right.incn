@@ -1,0 +1,9 @@
+"""A test that reads the Loaf's modules and its own Rust crate."""
+
+from alpha import one
+from beta import two
+from rust::tests_of_a_loaf_with_its_own_rust_crate_share_its_library import seven
+
+
+def test_right() -> None:
+    assert one() + two() + seven() == 10

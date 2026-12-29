@@ -59,6 +59,7 @@ fn record_set(root: &Path, name: &str, values: &[(&str, Vec<u8>)]) -> Result<Rec
 fn probe_metadata() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(encode_library_metadata(Metadata {
         name: "probe_loaf".to_owned(),
+        native_crate: "probe_loaf".to_owned(),
         version: "0.1.0".to_owned(),
         incan_version: "0.6.0".to_owned(),
         manifest_format: 1,
@@ -375,6 +376,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let metadata = encode_library_metadata(Metadata {
                 name: "probe_loaf".to_owned(),
+                native_crate: "probe_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
                 manifest_format: 1,
@@ -684,6 +686,7 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
         check: |root| {
             let metadata = encode_library_metadata(Metadata {
                 name: "released_loaf".to_owned(),
+                native_crate: "released_loaf".to_owned(),
                 version: "0.1.0".to_owned(),
                 incan_version: "0.6.0".to_owned(),
                 manifest_format: 1,

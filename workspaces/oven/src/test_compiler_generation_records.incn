@@ -71,7 +71,11 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     own = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
     assert body_owners_reading(published.snapshot, own.keys, CHECKER_PROFILE)? == [identity]
     unit.registry_id = None
-    unit.loaves = [UnitLoaf(key="data", name="data", dir="", standard=false, registry_id=Some("its registry"))]
+    unit.loaves = [
+        UnitLoaf(
+            key="data", name="data", native_crate="data", dir="", standard=false, registry_id=Some("its registry"),
+        ),
+    ]
     provider = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
     assert generation in provider.keys, "a dependency's new registry kept the selectors that were checked without it"
     return Ok(None)
@@ -210,7 +214,8 @@ pub def test_dependency_interfaces_change_with_a_signature_and_not_with_a_body()
     unit = UnitDescription(
         source=source.0, project_root=root.joinpath("project").0, source_root=source.parent().0, package="app",
         version="0.1.0", profile="debug", declared_features=[], active_features=[], rust_crates=[],
-        loaves=[UnitLoaf(key="provider", name="provider", dir=root.joinpath("provider").0, standard=false,
+        loaves=[UnitLoaf(key="provider", name="provider", native_crate="provider", dir=root.joinpath("provider").0,
+            standard=false,
             source_root=Some(library.parent().0))],
         contract_models=[], c_headers=[],
     )

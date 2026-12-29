@@ -1,0 +1,6 @@
+"""The first module of the Loaf's shared library."""
+
+
+pub def one() -> int:
+    """The first value."""
+    return 1

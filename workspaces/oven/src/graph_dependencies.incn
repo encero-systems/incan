@@ -1,6 +1,6 @@
 """Prepare the native metadata Rust checking needs and check authored Incan units separately."""
 
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue
@@ -40,6 +40,7 @@ from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output, support_producers
 from rust_registry import project_registry, read_registry_units, registry_selection, selected_source_registry
 from rust_manifest import rust_facet
+from library_crate import incan_library_crate
 from rust_library_item_paths import mixed_rust_graph
 from registry_units import RegistryUnits
 from rust_target import target_configuration
@@ -570,10 +571,12 @@ pub def unit_loaves(
     """Project selected Incan dependency edges into the session's ordinary public-import namespace."""
     mut loaves: list[UnitLoaf] = []
     for edge in facet.local:
-        name = rust_facet(edge.project, false, reader)?.package
+        declared = rust_facet(edge.project, false, reader)?
+        name = declared.package
         if name in interfaces:
             loaves.append(UnitLoaf(
-                key=edge.alias, name=name, dir=interfaces[name].0, standard=false,
+                key=edge.alias, name=name, native_crate=incan_library_crate(name, declared), dir=interfaces[name].0,
+                standard=false,
                 admitted_copy=GitStore.admitted_copy(edge.project)?,
             ))
     return Ok(loaves)
@@ -596,6 +599,7 @@ def compiled_directory(
     key: str,
     features: list[str],
     version: str,
+    native: str,
 ) -> Result[Option[CompiledDirectory], str]:
     """
     Admit an Incan dependency's native publication independently of its optional inspection graph.
@@ -613,7 +617,7 @@ def compiled_directory(
     ]
     mut selected: Option[CompiledDirectory] = None
     for candidate in candidates:
-        if let Some(found) = compiled_candidate(candidate, package, version, features)?:
+        if let Some(found) = compiled_candidate(candidate, package, version, features, native)?:
             if found.graph is not None:
                 return Ok(Some(found))
             selected = Some(found)
@@ -625,6 +629,7 @@ def compiled_candidate(
     package: str,
     version: str,
     features: list[str],
+    native: str,
 ) -> Result[Option[CompiledDirectory], str]:
     """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
     held = write_project_view_lock(candidate)?
@@ -643,7 +648,7 @@ def compiled_candidate(
             directory = bind_selected_library(store, marker, fact)?
     if not directory.joinpath(manifest).is_file():
         return Ok(None)
-    verify_compiled_loaf(directory, package, version, features)?
+    verify_compiled_loaf(directory, package, version, features, native)?
     interface = match project_binding:
         Some((store, marker, fact)) => bind_selected_library(store, marker, fact)?
         None => directory
@@ -663,7 +668,9 @@ def compiled_candidate(
     )
 
 
-def verify_compiled_loaf(directory: Path, package: str, version: str, features: list[str]) -> Result[None, str]:
+def verify_compiled_loaf(
+    directory: Path, package: str, version: str, features: list[str], native: str,
+) -> Result[None, str]:
     """
     Refuse a compiled Loaf that is incomplete, is not the selected dependency, or was built for other features.
 
@@ -673,7 +680,7 @@ def verify_compiled_loaf(directory: Path, package: str, version: str, features: 
     """
     # 1. A partial native artifact set grants neither declarations nor executable vocabulary workers.
     for name in [
-        f"lib{native_crate_name(package)}.rlib",
+        f"lib{native}.rlib",
         f"{artifact_stem(package)}.incnbody",
         f"{artifact_stem(package)}.native.json",
     ]:
@@ -742,6 +749,7 @@ def checked_units(
                 facet.key(),
                 facet.features,
                 declared.version,
+                incan_library_crate(package, declared),
             )?
             match published:
                 Some(selected) =>

@@ -93,6 +93,8 @@ pub struct UnitDescription {
     pub source_root: PathBuf,
     /// The package name, which is also the package identity of a library unit's declarations.
     pub package: String,
+    /// The native crate this unit is compiled as, as Oven's description records it.
+    pub native_crate: String,
     /// Oven selected a standalone source outside a Loaf manifest.
     pub standalone_script: bool,
     /// Registry declared by this package's own manifest. Absence does not synthesize a default root key.
@@ -281,6 +283,8 @@ pub struct UnitLoaf {
     pub source_root: Option<PathBuf>,
     /// Whether its source is a copy Oven admitted from a local directory, which `oven update` refreshes.
     pub admitted_copy: bool,
+    /// The native crate its producer compiled its library as, which the unit binds and names its items by.
+    pub native_crate: String,
 }
 
 impl UnitDescription {
@@ -319,6 +323,20 @@ impl UnitDescription {
             return None;
         }
         incan_frontend::module::logical_module_segments_from_file(&root, &file)
+    }
+
+    /// Hold this unit's map from each package it compiles or links to the native crate its producer recorded, for
+    /// the rest of the unit's compile: the unit's own package first, then each Loaf, so a project's shared library
+    /// names the crate the unit links for the package they share. A record that names no crate adds no entry.
+    pub fn enter_linked_crates(&self) -> incan_loaf_names::LinkedCrates {
+        let own = std::iter::once((&self.package, &self.native_crate));
+        let loaves = self.loaves.iter().map(|loaf| (&loaf.name, &loaf.native_crate));
+        incan_loaf_names::LinkedCrates::enter(
+            own.chain(loaves)
+                .filter(|(package, native)| !package.is_empty() && !native.is_empty())
+                .map(|(package, native)| (package.clone(), native.clone()))
+                .collect(),
+        )
     }
 
     /// Read a unit description Oven wrote.

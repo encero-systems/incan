@@ -10,7 +10,7 @@ Incan and Rust source walks skip hidden directories, `node_modules` and nested L
 
 | Key | Type and default | Contract |
 | --- | --- | --- |
-| `rust.name` | String; the project identity's final component with hyphens replaced by underscores | Rust crate name. |
+| `rust.name` | String; the project identity's final component with hyphens replaced by underscores | Rust crate name, which `rust::` imports name. When it is the package's native crate name, the Loaf's Incan library is compiled under a distinct crate name ([package executable representation](package_executable_representation.md)), so a unit links both. |
 | `rust.type` | String; `lib` | `lib` or `proc-macro`. A procedural macro compiles for the build host. |
 | `rust.edition` | String; `build.rust-edition`, otherwise `2024` | `2015`, `2018`, `2021` or `2024`. |
 | `rust.source.root` | String; the project directory | Project-relative root containing the library at `src/lib.rs`. Explicit Rust and Incan roots must neither overlap nor contain one another. An explicit Rust root confines all compiler reads. |

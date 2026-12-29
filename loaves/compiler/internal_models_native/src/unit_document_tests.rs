@@ -17,6 +17,7 @@ fn every_field() -> UnitRecord {
         project_root: "/p".to_owned(),
         source_root: "/p/src".to_owned(),
         package: "acme/p".to_owned(),
+        native_crate: "__incan_lib_p".to_owned(),
         standalone_script: true,
         registry_id: Some("loaves.pub".to_owned()),
         version: "1.0.0".to_owned(),
@@ -33,6 +34,7 @@ fn every_field() -> UnitRecord {
             toolchain_provided: true,
             source_root: Some("/db/src".to_owned()),
             admitted_copy: true,
+            native_crate: "__incan_lib_db".to_owned(),
         }],
         rust_crates: vec!["serde".to_owned()],
         contract_models: vec!["models.comic".to_owned()],
@@ -106,7 +108,7 @@ fn unit_record_round_trips_through_bytes_and_comic_text() -> Result<(), String> 
         assert_eq!(decode_unit_document(&encoded)?, unit);
         let printed = unit_document_text(&encoded)?;
         assert!(
-            printed.contains("incan.compiler_unit.v4.unit_descriptor << ("),
+            printed.contains(&format!("{UNIT_RECORD_TEXT_PATH}.unit_descriptor << (")),
             "{printed}"
         );
         assert_eq!(read_unit_document_text(&printed)?, unit);
@@ -130,7 +132,7 @@ fn unit_text_of_another_shape_is_refused() -> Result<(), String> {
 fn closed_sets_are_stored_as_enum_alternatives() -> Result<(), String> {
     let printed = unit_document_text(&encode_unit_document(&every_field())?)?;
     assert!(
-        printed.contains("incan.compiler_unit.v4.unit_kind = Enum {"),
+        printed.contains(&format!("{UNIT_RECORD_TEXT_PATH}.unit_kind = Enum {{")),
         "{printed}"
     );
     assert!(printed.contains("kind=test,"), "{printed}");

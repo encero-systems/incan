@@ -285,6 +285,7 @@ fn editor_loaves(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>>
         _ => return Err(USAGE.into()),
     };
     let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let bytes = if let Some((library, module, name)) = selection {
         let module = module
             .split('.')
@@ -706,6 +707,7 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
     };
     let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     unit.captured_sources = captured_sources.map(Path::to_path_buf);
     let dependencies = frontend::dependencies_with_check_products(&unit, options, true)?;
     if dependencies.requests_graph_body_output() || entry.is_some() {

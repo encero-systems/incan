@@ -422,7 +422,7 @@ pub def ordinary_compilation() -> bool:
 def complete_artifacts(unit: UnitDescription) -> Result[bool, str]:
     """A missing linked artifact is a preparation failure and must be retried even beside a source diagnostic."""
     for loaf in unit.loaves:
-        for artifact in artifact_files(Path(loaf.dir), loaf.name)?:
+        for artifact in artifact_files(Path(loaf.dir), loaf.name, loaf.native_crate)?:
             if not artifact_available(artifact):
                 return Ok(false)
     return Ok(true)

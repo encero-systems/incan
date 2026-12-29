@@ -26,7 +26,7 @@ def test_units_are_written_only_for_a_compiler_of_this_ovens_record() -> Result[
     schema from before unit records is refused, naming both schemas. The record carries the selected Rust records.
     """
     own = unit_schema()
-    assert own == "incan.compiler-unit/4", own
+    assert own == "incan.compiler-unit/5", own
     assert supports_rust_records(fixture(own)) and supports_rust_witnesses(fixture(own))
     for other in ["", "graph_rust_demand"]:
         assert not supports_rust_records(fixture(other)), other
@@ -63,11 +63,11 @@ def test_a_compiler_of_another_unit_record_generation_is_refused_with_both_names
     directory = Path("/toolchains/next")
     for known in ["", unit_schema(), "graph_rust_demand"]:
         require_known_unit_schema(directory, known)?
-    match require_known_unit_schema(directory, "incan.compiler-unit/5"):
+    match require_known_unit_schema(directory, "incan.compiler-unit/4"):
         Ok(_) =>
             assert false, "a compiler of another unit record generation was accepted"
         Err(reason) =>
-            named = [directory.0, "`incan.compiler-unit/5`", f"`{unit_schema()}`", "build Oven with this toolchain"]
+            named = [directory.0, "`incan.compiler-unit/4`", f"`{unit_schema()}`", "build Oven with this toolchain"]
             for part in named:
                 assert part in reason, reason
     return Ok(None)
@@ -91,7 +91,7 @@ def test_the_text_describe_unit_prints_is_the_record_the_compiler_reads() -> Res
     result = capture_compiler(describe).map_err((error) => str(error))?
     assert result.terminal.succeeded(), decoded(result.stderr)
     printed = decoded(result.stdout)
-    assert printed.starts_with("incan.compiler_unit.v4."), printed
+    assert printed.starts_with("incan.compiler_unit.v5."), printed
     record = read_unit_document_text(printed)?
     assert record.package == "hello", record.package
     return Ok(None)

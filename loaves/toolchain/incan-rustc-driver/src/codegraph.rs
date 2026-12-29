@@ -35,6 +35,7 @@ pub fn incan(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 /// Export one unit's records, then write its interface, note and graph, the graph last so an existing graph is whole.
 fn export(unit_path: &str, output: &str, interface_path: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
     let unit = UnitDescription::read(Path::new(unit_path)).map_err(|error| error.message)?;
+    let _linked_crates = unit.enter_linked_crates();
     let rust = crate::frontend::dependencies(&unit, &[])?.rust_facts();
     let (records, interface) =
         collect_codegraph_with_interface(&unit.source, std::slice::from_ref(&unit), true, Some(&rust))?;

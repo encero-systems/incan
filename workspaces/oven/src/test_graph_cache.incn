@@ -301,10 +301,10 @@ def graph_question(root: Path, toolchain: Toolchain, external: bool = false) -> 
     assert compile_library_unit(ready, toolchain, built.joinpath("libprovider.rlib"))? == 0
     directory = dependency_artifact_dir(root.0, "provider", "debug")
     make_directory(directory)?
-    outputs = artifact_files(built, "provider")?
+    outputs = artifact_files(built, "provider", "provider")?
     for output in outputs:
         io_result(directory.joinpath(output.name()).write_bytes(read_bytes(output)?))?
-    native = artifact_files(directory, "provider")?
+    native = artifact_files(directory, "provider", "provider")?
     stamp = directory.joinpath(".oven-inputs.sha256")
     record(stamp, unit_key(ready, toolchain)?, native)?
     wait_past_ticks(native + [

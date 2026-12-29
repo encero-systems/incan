@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use crate::native_requirements::NativeRequirements;
 use incan_driver::unit::UnitLoaf;
 use incan_frontend::loaf_index::{LoafNativeClosure, NativeAnchors};
-use incan_loaf_names::native_crate_name;
 use rustc_ast::{
     self as ast,
     visit::{self, Visitor},
@@ -132,7 +131,7 @@ pub(crate) fn link_externs(
         .iter()
         .filter(|loaf| loaf.toolchain_provided && reached.contains(&loaf.name))
         .filter_map(|loaf| {
-            let alias = native_crate_name(&loaf.name);
+            let alias = loaf.native_crate.clone();
             roots.contains(alias.as_str()).then(|| {
                 let artifact = loaf.dir.join(format!("lib{alias}.rlib"));
                 (alias, artifact)
@@ -346,6 +345,7 @@ mod tests {
             toolchain_provided: false,
             source_root: None,
             admitted_copy: false,
+            native_crate: "models".into(),
         }];
         let direct = [("models".to_owned(), models_rlib)];
         let requirements = NativeRequirements::default();

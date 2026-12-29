@@ -6,7 +6,7 @@ from rust::ar_archive_writer @ "0.5.3" import (
     NewArchiveMember,
     write_archive_to_stream,
 )
-from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::incan_loaf_names import artifact_stem
 from rust::object::read::archive import ArchiveFile
 from rust::std::fs import OpenOptions
 from rust::std::io import Write
@@ -181,10 +181,9 @@ pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArc
         format = "coff"
     debug = name[3] == "debug"
     package = name[0]
-    archive_path = f"lib{native_crate_name(package)}.rlib"
     stem = artifact_stem(package)
     members = (
-        fact_member(fact, archive_path), fact_member(fact, f"{stem}.incnlib"), fact_member(fact, f"{stem}.incnrecords"),
+        library_archive_member(fact), fact_member(fact, f"{stem}.incnlib"), fact_member(fact, f"{stem}.incnrecords"),
     )
     match members:
         (Some(archive), Some(manifest), Some(records)) =>
@@ -198,6 +197,19 @@ pub def authored_library_archive(fact: Fact) -> Result[Option[AuthoredLibraryArc
             ])?
             return Ok(Some(AuthoredLibraryArchive(
                 archive=archive, manifest=manifest, identity=identity, format=format, debug=debug,
-                source_prefix=f"{SOURCE_PREFIX}/loaves/{native_crate_name(package)}",
+                source_prefix=f"{SOURCE_PREFIX}/loaves/{archive_crate(archive)}",
             )))
         _ => return Err(f"{package}: Loaf is missing its native archive or source publication")
+
+
+def library_archive_member(fact: Fact) -> Option[FactFile]:
+    """The library's native archive: the one `lib<crate>.rlib` its producer published, under the crate it recorded."""
+    for file in fact.files:
+        if "/" not in file.path and file.path.startswith("lib") and file.path.endswith(".rlib"):
+            return Some(file)
+    return None
+
+
+def archive_crate(archive: FactFile) -> str:
+    """The crate a library archive member is named by."""
+    return archive.path[len("lib"):len(archive.path) - len(".rlib")]
