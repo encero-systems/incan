@@ -5,54 +5,54 @@ Each entry names a library's crate, artifact, directory and search directories, 
 and, for a hybrid provider, its own Rust facet. A keyed receipt also carries each unit's key.
 """
 
-from rust::std::str import from_utf8
 from std.fs import Path
 from std.json import JsonValue
-from error_text import json_result
-from files import json_text, parse_json, read_json
+from files import json_text
 from build_state import read_build_state
-from json_fields import field, required_items, required_text, strings
 from loaf_local_graph import LocalFacet
 from rust_build import BuiltUnit, rust_output
 from rust_caller_plan import CallerPlan
-from rust_caller_receipt import CallerArtifact, read_caller_artifact
-
-
-# The schema of the receipt a build leaves of the libraries it built.
-const RECEIPT_SCHEMA: str = "incan.rust-units/1"
+from native_unit_records import CallerReference, NativeBinding, NativeCallerVerification
+from rust_caller_receipt import CallerArtifact
+from native_receipt_records import NativeUnitReceipt, selected_units
+from native_plan_records import NativeCallerPlan, WorkerCallerSelection, caller_uses
+from publication import publish_binary
 
 
 pub def baked_caller_plan(
     facets: list[LocalFacet], built: Dict[str, BuiltUnit], selected: CallerPlan,
-) -> Option[JsonValue]:
+) -> Result[Option[NativeCallerPlan], str]:
     """Retain the plan's incoming edges with the authenticated artifacts and source maps they selected."""
-    mut libraries: Dict[str, JsonValue] = {}
-    mut standards: Dict[str, JsonValue] = {}
-    mut retained: Dict[str, JsonValue] = {}
+    mut libraries: Dict[str, CallerReference] = {}
+    mut standards: Dict[str, CallerArtifact] = {}
+    mut retained: Dict[str, Dict[str, tuple[str, str, str]]] = {}
     for facet in facets:
         key = facet.key()
         if key in built:
             if let Some(carrier) = built[key].caller:
-                libraries[f"{facet.package}@{facet.domain.value()}"] = carrier.document()
+                libraries[f"{facet.package}@{facet.domain.value()}"] = CallerReference.retain(carrier)?
         if let Some(standard) = facet.standard_caller:
-            standards[facet.domain.value()] = standard.artifact.document()
+            standards[facet.domain.value()] = standard.artifact
         direct = direct_native_incan(facet, built, selected)
         if len(direct.keys()) != 0:
-            retained[key] = JsonValue.object(direct)
+            retained[key] = direct
     if len(libraries.keys()) == 0 and len(standards.keys()) == 0 and len(retained.keys()) == 0:
-        return None
-    return Some(JsonValue.object({
-        "uses": selected.users,
-        "libraries": JsonValue.object(libraries),
-        "standard": JsonValue.object(standards),
-        "migration_native_bindings": JsonValue.object(retained),
-    }))
+        return Ok(None)
+    # Several facets can select the same standard domain; retain only its final selected reference, as before.
+    mut standard_references: Dict[str, CallerReference] = {}
+    for domain, carrier in standards.items():
+        standard_references[domain] = CallerReference.retain(carrier)?
+    return Ok(Some(NativeCallerPlan(
+        uses=caller_uses(selected.users)?, libraries=libraries, standard=standard_references, retained=retained,
+    )))
 
 
-def direct_native_incan(facet: LocalFacet, built: Dict[str, BuiltUnit], selected: CallerPlan) -> Dict[str, JsonValue]:
+def direct_native_incan(
+    facet: LocalFacet, built: Dict[str, BuiltUnit], selected: CallerPlan,
+) -> Dict[str, tuple[str, str, str]]:
     """Classify selected native Incan crate bindings retained for migration and artifact inspection."""
     aliases = selected.users.get(facet.key()).unwrap_or(JsonValue.object({}))
-    mut retained: Dict[str, JsonValue] = {}
+    mut retained: Dict[str, tuple[str, str, str]] = {}
     for edge in facet.local:
         alias = edge.alias.replace("-", "_")
         key = edge.key()
@@ -61,11 +61,7 @@ def direct_native_incan(facet: LocalFacet, built: Dict[str, BuiltUnit], selected
         unit = built[key]
         if unit.loaf == "" or (unit.native_artifact != "" and alias == unit.native_crate):
             continue
-        retained[alias] = JsonValue.object({
-            "package": JsonValue.string(unit.loaf),
-            "artifact": JsonValue.string(unit.artifact),
-            "status": JsonValue.string("retained for migration and artifact inspection"),
-        })
+        retained[alias] = (unit.loaf, unit.artifact, "retained for migration and artifact inspection")
     return retained
 
 
@@ -82,133 +78,60 @@ pub def inspect_caller_plan(arguments: list[str]) -> Result[i32, str]:
             return Err("caller-plan profile is debug or release")
         profile = arguments[2]
     project = Path(arguments[0])
-    receipt = rust_output(project, profile).joinpath("units.json")
-    document = read_json(receipt)?
-    plan = json_result(document.require("caller_plan"))?
-    for group in ["libraries", "standard"]:
-        bindings = json_result(plan.require(group))?
-        for key in bindings.keys():
-            _ = read_caller_artifact(json_result(bindings.require(key))?)?
-    _ = receipt_units(document, receipt, false)?
-    println(json_text(plan)?)
+    receipt = rust_output(project, profile).joinpath("units.crumb")
+    record = match current_receipt(receipt)?:
+        Some(found) => found
+        None => return Err(f"no current native unit receipt at {receipt.0}")
+    plan = match record.plan:
+        Some(found) => found
+        None => return Err("the native unit receipt has no caller plan")
+    mut verification = NativeCallerVerification()
+    document = plan.report(verification)?
+    _ = record.selected(receipt, false, verification)?
+    println(json_text(document)?)
     return Ok(0)
 
 
-pub def receipt_document(
-    built: Dict[str, BuiltUnit], keyed: bool, caller_plan: Option[JsonValue] = None,
-) -> JsonValue:
-    """The receipt of built libraries: each one's crate, artifact and directory, and with `keyed` its unit key."""
-    mut units: list[JsonValue] = []
-    for key in sorted([key for key in built.keys()]):
-        mut fields: Dict[str, JsonValue] = {}
-        if keyed:
-            fields["key"] = JsonValue.string(key)
-        fields["crate"] = JsonValue.string(built[key].crate_name)
-        fields["artifact"] = JsonValue.string(built[key].artifact)
-        fields["directory"] = JsonValue.string(built[key].directory)
-        fields["search"] = JsonValue.array([JsonValue.string(path) for path in built[key].search])
-        fields["loaf"] = JsonValue.string(built[key].loaf)
-        fields["covered_by"] = JsonValue.string(built[key].covered_by)
-        # Only a hybrid provider records its own Rust facet, so every other unit's entry keeps its bytes.
-        if built[key].native_artifact != "":
-            fields["native_crate"] = JsonValue.string(built[key].native_crate)
-            fields["native_artifact"] = JsonValue.string(built[key].native_artifact)
-        if let Some(carrier) = built[key].caller:
-            fields["caller"] = carrier.document()
-        units.append(JsonValue.object(fields))
-    mut receipt = {"schema": JsonValue.string(RECEIPT_SCHEMA), "units": JsonValue.array(units)}
-    if let Some(plan) = caller_plan:
-        receipt["caller_plan"] = plan
-    return JsonValue.object(receipt)
+pub def publish_receipt(
+    path: Path, built: Dict[str, BuiltUnit], plan: Option[NativeCallerPlan] = None,
+    selection: Option[WorkerCallerSelection] = None,
+) -> Result[None, str]:
+    """Atomically publish the native binding roster in its one current typed form."""
+    return publish_binary(path, NativeUnitReceipt.retain(built, plan, selection)?.encode()?)
 
 
 pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltUnit], str]:
-    """
-    The exact native libraries a build recorded in its receipt, by crate name or, with `keyed`, by unit key.
-
-    An unreadable or unknown stored form supplies no previous libraries. A library is never selected by scanning
-    directories, and one whose artifact is gone is left out. A decoded current receipt still passes binding validation.
-    """
-    bindings = match read_build_state(path, (data) => decode_receipt_text(data, path, keyed))?:
+    """Miss unreadable or earlier stored forms; validate current bindings outside representation admission."""
+    bindings = match read_receipt_bindings(path)?:
         Some(found) => found
         None => return Ok({})
-    return bindings.selected()
+    return selected_units(bindings, path, keyed)
 
 
-enum ReceiptBindings:
-    """The decoded memo's bindings or its content refusal, which unreadable-form admission must never hide."""
-
-    Complete(Dict[str, BuiltUnit])
-    Invalid(str)
-
-    def selected(self) -> Result[Dict[str, BuiltUnit], str]:
-        """Preserve duplicate-binding and authenticated caller refusals after representation admission."""
-        match self:
-            ReceiptBindings.Complete(units) => return Ok(units)
-            ReceiptBindings.Invalid(reason) => return Err(reason)
+pub def publish_worker_inputs(path: Path, built: Dict[str, BuiltUnit], callers: CallerPlan) -> Result[None, str]:
+    """Retain the parent's selection only when workers need caller providers."""
+    mut selection: Option[WorkerCallerSelection] = None
+    if len(callers.providers.keys()) > 0:
+        selection = Some(WorkerCallerSelection.retain(callers)?)
+    return publish_receipt(path, built, selection=selection)
 
 
-def decode_receipt_text(data: bytes, path: Path, keyed: bool) -> Result[ReceiptBindings, str]:
-    """Decode the stored representation once, retaining content refusals as part of the decoded report."""
-    text = from_utf8(data).map_err((error) => str(error))?
-    return decode_receipt_bindings(parse_json(text)?, path, keyed)
+pub def read_worker_inputs(path: Path) -> Result[tuple[CallerPlan, NativeUnitReceipt], str]:
+    """Decode the parent's receipt once; the worker authenticates bindings after validating its selected sources."""
+    record = match current_receipt(path)?:
+        Some(found) => found
+        None => return Err(f"the Rust worker has no current dependency receipt at {path.0}")
+    callers = match record.selection:
+        Some(selection) => selection.selected()
+        None => CallerPlan()
+    return Ok((callers, record))
 
 
-pub def receipt_units(receipt: JsonValue, path: Path, keyed: bool) -> Result[Dict[str, BuiltUnit], str]:
-    """Validate a worker reply strictly, without the disposable memo's unreadable-form policy."""
-    return decode_receipt_bindings(receipt, path, keyed)?.selected()
+pub def read_receipt_bindings(path: Path) -> Result[Option[list[NativeBinding]], str]:
+    """Keep absence distinct from a current empty roster, so cache producers redo missing representation work."""
+    return read_build_state(path, (data) => NativeUnitReceipt.decode_units(data))
 
 
-def decode_receipt_bindings(receipt: JsonValue, path: Path, keyed: bool) -> Result[ReceiptBindings, str]:
-    """
-    1. Require the current stored form; an unreadable form supplies no memo.
-    2. Decode each binding once, retaining content refusals separately from unreadable fields.
-    """
-    # 1. A worker reply requires this form too, without memo recovery.
-    if required_text(receipt, "schema")? != RECEIPT_SCHEMA:
-        return Err(f"{path.0}: unsupported native unit receipt")
-    # 2. Only files still present contribute bindings; caller checks keep their exact refusal.
-    mut result: Dict[str, BuiltUnit] = {}
-    for item in required_items(receipt, "units")?:
-        name = required_text(item, "crate")?
-        artifact = required_text(item, "artifact")?
-        directory = required_text(item, "directory")?
-        mut key = name.clone()
-        if keyed:
-            key = required_text(item, "key")?
-        if key in result:
-            return Ok(ReceiptBindings.Invalid(f"{path.0}: ambiguous native library {name}"))
-        if Path(artifact).is_file():
-            listed = field(item, "search", []).map_err((_) => f"{path.0}: missing search")?
-            search = strings(listed, ["search"]).map_err((_) => f"{path.0}: search is not a list of directories")?
-            mut loaf = ""
-            if item.contains_key("loaf"):
-                loaf = required_text(item, "loaf")?
-            mut covered_by = ""
-            if item.contains_key("covered_by"):
-                covered_by = required_text(item, "covered_by")?
-            mut native_crate = ""
-            mut native_artifact = ""
-            if item.contains_key("native_artifact"):
-                native_crate = required_text(item, "native_crate")?
-                native_artifact = required_text(item, "native_artifact")?
-            mut caller: Option[CallerArtifact] = None
-            if let Ok(selected) = field(item, "caller", []):
-                transported = CallerArtifact.from_document(selected)?
-                if not transported.current_form()?:
-                    return Err(f"{path.0}: unsupported native caller receipt form")
-                match transported.verified():
-                    Ok(carrier) => caller = Some(carrier)
-                    Err(reason) => return Ok(ReceiptBindings.Invalid(reason))
-            result[key] = BuiltUnit(
-                crate_name=name,
-                artifact=artifact,
-                directory=directory,
-                search=search,
-                loaf=loaf,
-                covered_by=covered_by,
-                native_crate=native_crate,
-                native_artifact=native_artifact,
-                caller=caller,
-            )
-    return Ok(ReceiptBindings.Complete(result))
+def current_receipt(path: Path) -> Result[Option[NativeUnitReceipt], str]:
+    """Look up current facts for inspection or worker inputs; earlier forms are absent, as missing files are."""
+    return read_build_state(path, (data) => NativeUnitReceipt.decode(data))

@@ -125,22 +125,22 @@ def check_consumer(incan: str, project: Path, environment: list[str]) -> Result[
     rows = export(incan, consumer, environment, [])?
     edge = only(rows, "edge", "kind", "rust_consumes_incan_library")?
     target = only(rows, "target", "id", required_text(edge, "target_id")?)?
-    selected = parse_json(read(consumer.joinpath("target/incan/rust/debug/units.json"))?)?
-    units = items(required(selected, "units")?)?
-    provider = only_unit(units, "receipt_provider")?
-    member = required_text(provider, "artifact")?
-    receipt = parse_json(read(Path(f"{member}.oven-unit"))?)?
+    # The fixture's selected provider view is independent artifact evidence; the unit roster is private.
+    mut candidates: list[Path] = []
+    for directory in io_result(consumer.joinpath("target/incan/loaves").iterdir())?:
+        member = directory.joinpath("debug/libreceipt_provider.rlib")
+        if member.is_file():
+            candidates.append(member)
+    if len(candidates) != 1:
+        return Err("the fixture has no single selected Incan provider view")
+    member = candidates[0]
+    receipt = parse_json(read(Path(f"{member.0}.oven-unit"))?)?
     if required_text(target, "unit")? != required_text(receipt, "unit")?:
         return Err("the consumer edge names a different Incan provider than the bake's receipt")
+    digest = hexlify(hash_result(file_digest(member, "sha256"))?)
+    if required_text(receipt, "payload")? != digest:
+        return Err("the consumer edge's Incan provider has a different native artifact payload")
     return Ok(edge)
-
-
-def only_unit(units: list[JsonValue], name: str) -> Result[JsonValue, str]:
-    """Recover a unique crate entry in the native build's unit receipt."""
-    found = [unit for unit in units if optional_text(unit, "crate") == name]
-    if len(found) != 1:
-        return Err(f"expected one built native unit for {name}")
-    return Ok(found[0])
 
 
 def export(incan: str, project: Path, environment: list[str], flags: list[str]) -> Result[list[JsonValue], str]:

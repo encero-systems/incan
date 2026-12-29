@@ -114,7 +114,7 @@ def built_facets(
     )
     facets = caller_graph(demand, configuration, request)?
     callers = plan_callers(facets)?
-    recorded = read_receipt(output.joinpath("units.json"))?
+    recorded = read_receipt(output.joinpath("units.crumb"))?
     mut built: Dict[str, BuiltUnit] = {}
     mut search: list[str] = []
     for facet in facets:

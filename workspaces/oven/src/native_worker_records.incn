@@ -1,0 +1,72 @@
+"""One typed terminal completion returned by a native build worker."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import text
+from native_record_codec import decode_record, encode_record
+from native_unit_records import BINDING_TYPE, NativeBinding, binding_descriptions, optional_value, record_fields
+
+
+const REPLY_ROW: bytes = b"nrply_\x00"
+
+
+pub model NativeWorkerCompletion:
+    """Exactly one admitted unit's result, its compiler streams and its deferred SDK diagnostic."""
+
+    pub key: str
+    pub output: str
+    pub errors: str
+    pub sdk_diagnostic: str
+    pub unit: Option[NativeBinding]
+    pub refusal: Option[str]
+    pub reused: bool
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Publish the completion's typed alternatives without an embedded receipt document."""
+        mut unit = Value.NoneValue
+        if let Some(binding) = self.unit:
+            unit = Value.Some([binding.value()])
+        mut refusal = Value.NoneValue
+        if let Some(reason) = self.refusal:
+            refusal = Value.Some([Value.Text(reason)])
+        return encode_record(REPLY_ROW, completion_descriptions(), Value.Record([
+            required_value(b"errors", Value.Text(self.errors)),
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"output", Value.Text(self.output)),
+            required_value(b"refuse", refusal),
+            required_value(b"reused", Value.Boolean(self.reused)),
+            required_value(b"sdk___", Value.Text(self.sdk_diagnostic)),
+            required_value(b"unit__", unit),
+        ]))
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[NativeWorkerCompletion, str]:
+        """Admit the current completion before exposing its alternatives or compiler streams."""
+        fields = record_fields(decode_record(data, REPLY_ROW, completion_descriptions())?)?
+        mut unit: Option[NativeBinding] = None
+        if let Some(binding) = optional_value(fields[b"unit__"])?:
+            unit = Some(NativeBinding.restore(binding)?)
+        mut refusal: Option[str] = None
+        if let Some(reason) = optional_value(fields[b"refuse"])?:
+            refusal = Some(text(reason)?)
+        reused = match fields[b"reused"]:
+            Value.Boolean(found) => found
+            _ => return Err("expected native worker reuse flag")
+        return Ok(NativeWorkerCompletion(
+            key=text(fields[b"key___"])?, output=text(fields[b"output"])?, errors=text(fields[b"errors"])?,
+            sdk_diagnostic=text(fields[b"sdk___"])?, unit=unit, refusal=refusal, reused=reused,
+        ))
+
+
+def completion_descriptions() -> list[Description]:
+    """Describe the root completion and the same binding facts used by native build receipts."""
+    return [model_description(REPLY_ROW, "incan.oven.native-worker-completion/1", [
+        ModelField(identity=b"errors", name="errors", storage="string"),
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"output", name="output", storage="string"),
+        ModelField(identity=b"refuse", name="refusal", storage="option<string>"),
+        ModelField(identity=b"reused", name="reused", storage="boolean"),
+        ModelField(identity=b"sdk___", name="sdk_diagnostic", storage="string"),
+        ModelField(identity=b"unit__", name="unit", storage=f"option<{BINDING_TYPE}>"),
+    ])] + binding_descriptions()

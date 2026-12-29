@@ -357,7 +357,7 @@ def run_binary(bake_output: str, unit: str, expected: str) -> Result[None, str]:
 
 def selection(output: Path) -> Result[tuple[str, str, CallerArtifact], str]:
     """Read the exact carrier the successful Oven build selected in its normal receipt."""
-    units = read_receipt(output.joinpath("units.json"))?
+    units = read_receipt(output.joinpath("units.crumb"))?
     if "caller_policy" not in units:
         return Err("the Rust bake receipt has no caller_policy Loaf")
     unit = units["caller_policy"]

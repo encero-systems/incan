@@ -1,0 +1,71 @@
+"""Bounded Crumb envelopes and field projections for Oven's typed native-build records."""
+
+from std.primitives.crumb.budget import Budget
+from std.primitives.crumb.descriptions import Description, DescriptionMode
+from std.primitives.crumb.records import RowRecord
+from std.primitives.crumb.registrations import KindRegistry
+from std.primitives.crumb.row_reader import RowSet, read_rows
+from std.primitives.crumb.row_writer import write_rows
+from std.primitives.crumb.values import Value
+from std.primitives.views import MappedFile
+from pub::internal_models.crumb_rows import operation_budget
+from error_text import binary_result, crumb_result
+
+
+pub def encode_record(key: bytes, descriptions: list[Description], value: Value) -> Result[bytes, str]:
+    """Encode one typed root with the complete descriptions of its reachable nested models."""
+    mut budget = operation_budget(67108864)?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    return crumb_result(write_rows(descriptions, [RowRecord(key=key, value=value)], registry, false, budget))
+
+
+pub def decode_record(data: bytes, key: bytes, descriptions: list[Description]) -> Result[Value, str]:
+    """Materialize a complete current record when the consumer needs all of its stored facts."""
+    mut reader = NativeRecordReader.open(data, key, descriptions)?
+    return reader.record()
+
+
+pub def decode_field(
+    data: bytes, key: bytes, descriptions: list[Description], identity: bytes,
+) -> Result[Value, str]:
+    """Admit the whole current envelope but materialize only the requested field's typed facts."""
+    mut reader = NativeRecordReader.open(data, key, descriptions)?
+    return reader.field(identity)
+
+
+class NativeRecordReader:
+    """Retain one admitted row and its remaining request budget until its requested projection is materialized."""
+
+    rows: RowSet
+    budget: Budget
+
+    @staticmethod
+    pub def open(data: bytes, key: bytes, descriptions: list[Description]) -> Result[NativeRecordReader, str]:
+        """Require the complete current referenced dictionary and root selector before exposing any field."""
+        if len(data) > 67108864:
+            return Err("native build record exceeds its byte boundary")
+        owner = MappedFile.owned(data)?
+        view = match owner.view(0, owner.len()):
+            Some(found) => found
+            None => return Err("native build record has no complete view")
+        mut budget = operation_budget(268435456)?
+        registry = crumb_result(KindRegistry.create([], budget))?
+        rows = binary_result(read_rows(view, descriptions, registry, false, budget))?
+        dictionary = binary_result(rows.descriptions(budget))?
+        if rows.len() != 1 or len(dictionary) != len(descriptions):
+            return Err("unexpected native build record dictionary")
+        for description in dictionary:
+            if description.mode != DescriptionMode.Reference:
+                return Err("native build record requires its current referenced schemas")
+        if rows.key(0) != key:
+            return Err("unexpected native build record kind")
+        return Ok(NativeRecordReader(rows=rows, budget=budget))
+
+    pub def record(mut self) -> Result[Value, str]:
+        """Materialize the admitted root once for inspection or worker selection."""
+        row = binary_result(self.rows.read_record(0, self.budget))?
+        return Ok(row.value)
+
+    pub def field(mut self, identity: bytes) -> Result[Value, str]:
+        """Read a roster without allocating its unused caller report or selection maps."""
+        return binary_result(self.rows.read_field(0, identity, self.budget))
