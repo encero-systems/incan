@@ -764,7 +764,7 @@ def write_selected_unit(
     3. Reuse only a complete unchanged generation of that description.
     4. Otherwise publish the complete unit and its new witness atomically.
     """
-    # 1. An explicit owner controls only where the description is stored.
+    # 1. An explicit owner keeps all mutable preparation state outside the selected source tree.
     mut directory = unit.build_directory().joinpath("units")
     if let Some(selected) = owner:
         directory = selected.joinpath("target").joinpath("incan").joinpath("units")
@@ -776,6 +776,8 @@ def write_selected_unit(
     witness = Path(f"{path.0}.oven-description")
     # 2. The seed finds its index beside the description. Newer compilers read the selected set the unit names.
     mut ready = unit.clone()
+    if owner is not None:
+        ready.build_output = Some(directory.parent().0)
     mut generation = described.clone()
     if let Some(toolchain) = rust_reader:
         if supports_rust_records(toolchain):

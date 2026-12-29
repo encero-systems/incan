@@ -12,7 +12,7 @@ from features import FeatureRequest
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import json_text, make_directory, parse_json, read, read_bytes, remove
-from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
+from graph_cache import content_facts, inspection_owner, interface_inputs, is_unchecked, publish_unchecked
 from graph_bindings import read_graph_bindings
 from graph_exports import (
     claim_export, exported, pending_export, portable_artifact, publish_checked_rows, publish_export as admit_export,
@@ -154,11 +154,20 @@ pub def inspect_prepared(
     metadata_only: bool = false,
     reads_rust_facts: bool = false,
 ) -> Result[Path, str]:
-    """Retain one prepared unit's checked graph without selecting dependencies or compiling native code."""
+    """
+    Retain one prepared unit's checked graph without selecting dependencies or compiling native code.
+
+    1. Select the preparation owner and reuse an existing checked export by its exact inputs.
+    2. Export privately without adding derived inputs to a standalone source tree.
+    3. Revalidate the selected inputs before publishing the checked graph.
+    """
+    # 1. A standalone source's target directory may be authored, so inspection state belongs to the home.
     project = Path(ready.project_root)
     mut cache_root = project.clone()
     if let Some(selected) = owner:
         cache_root = selected
+    elif ready.standalone_script:
+        cache_root = inspection_owner(project)?
     stored = owner is None
     digest, source_portable = export_digest(ready, project, toolchain, metadata_only, stored)?
     portable = source_portable and portable_description(ready, project)
@@ -172,10 +181,11 @@ pub def inspect_prepared(
     pending_entry = pending_export(digest, Path(ready.source))?
     directory = interface_directory(pending_entry)
     interface = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
+    # 2. All compiler preparation follows the selected owner; its source provenance stays unchanged.
     if metadata_only:
         export_metadata(ready, toolchain, pending_entry, interface, reads_rust_facts)?
     else:
-        # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
+        # The compiler writes beside the entry's name, so a failed export leaves nothing at the entry.
         description = write_unit(
             ready, crate_name(ready), Some(cache_root), rust_reader=Some(toolchain),
             compiler=Some(toolchain),
@@ -191,8 +201,9 @@ pub def inspect_prepared(
         record_work(Operation.GraphExport, digest, clock)
         if status != 0:
             return Err(f"Incan graph export failed for {ready.package}")
-        # 4. The graph, the interface and any note are published whole, a note before the entry it describes.
+        # The graph, interface and note are published whole, a note before the entry it describes.
         publish_export(pending_entry, interface, ready.package, output, pending, ready.kind == "library")?
+    # 3. Real changes during export still refuse publication, including changes to authored target directories.
     if is_unchecked(pending_entry) or not portable:
         return Ok(pending_entry)
     if stored:

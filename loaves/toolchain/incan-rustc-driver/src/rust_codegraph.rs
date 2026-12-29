@@ -1,6 +1,7 @@
 //! Observe a Rust unit after rustc analysis using Oven's exact invocation. Inspection stops before codegen;
 //! compilation continues and publishes the same facts beside the native Loaf.
 
+use incan_codegraph::artifact::{GraphArtifactError, GraphEncoder, graph_identities};
 use incan_codegraph::{
     CODEGRAPH_SCHEMA_VERSION, CodegraphHeaderRecord, CodegraphLanguage, CodegraphMode, CodegraphPackage,
     CodegraphRecord,
@@ -88,8 +89,10 @@ fn compile_rustc(arguments: &[String], callbacks: &mut Observer) -> Result<(), B
     };
     let mut args = vec!["incan-rustc-driver".to_owned()];
     args.extend_from_slice(arguments);
+    let mut timing = crate::native_timing::Timing::requested();
     let capture = crate::native_timing::Capture::begin();
     let outcome = rustc_driver::catch_fatal_errors(|| rustc_driver::run_compiler(&args, callbacks));
+    timing.mark("rust_compiler_returned");
     drop(capture);
     outcome.map_err(|_| refusal.into())
 }
@@ -475,7 +478,13 @@ impl rustc_driver::Callbacks for Observer {
         let Some(output) = self.output.as_deref() else {
             return rustc_driver::Compilation::Continue;
         };
+        let mut timing = crate::native_timing::Timing::requested();
+        timing.mark("rust_analysis_complete");
         self.observation = Some(self.observe(tcx, output));
+        timing.mark("rust_observation_staged");
+        // Only staged files remain; return the observer's free pages before LLVM adds its own working set.
+        incan_platform_clock::release_free_heap();
+        timing.mark("rust_observation_released");
         if self.codegen && self.observation.as_ref().is_some_and(Result::is_ok) {
             rustc_driver::Compilation::Continue
         } else {
@@ -533,10 +542,9 @@ impl Observer {
         // Identities must print identically in a defining crate and a consumer, regardless of reexports or aliases.
         with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
             crate::rust_graph_records::declarations(tcx, digests, &mut graph);
-            crate::rust_graph_bodies::references(tcx, &mut graph);
         })));
         let mut staged = StagedOutput::new(output.to_path_buf())?;
-        incan_codegraph::artifact::write_owned_graph(graph, Path::new(&self.root), staged.file.as_file_mut())
+        write_observed_graph(tcx, graph, Path::new(&self.root), staged.file.as_file_mut())
             .map_err(|error| format!("cannot stage Rust codegraph {}: {error}", output.display()))?;
         Ok(StagedObservation { graph: staged, facts })
     }
@@ -559,6 +567,32 @@ impl Observer {
         }
         Ok(staged)
     }
+}
+
+/// Consume the declaration batch, then encode each body occurrence at its visit, in the original export order.
+/// Only declarations need the initial identity map: Rust occurrence IDs use semantic owner paths and HIR ordinals,
+/// never physical source paths. File IDs and their links are already mapped by the declaration batch. The encoder
+/// consumes each occurrence before the visitor continues and is itself consumed before code generation resumes.
+pub(crate) fn write_observed_graph(
+    tcx: TyCtxt<'_>,
+    declarations: Vec<CodegraphRecord>,
+    root: &Path,
+    output: &mut impl Write,
+) -> Result<(), GraphArtifactError> {
+    let mut encoder = GraphEncoder::new(root, graph_identities(&declarations, root)?)?;
+    for record in declarations {
+        encoder.push(&record)?;
+    }
+    let mut accepted = Ok(());
+    with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+        crate::rust_graph_bodies::references(tcx, &mut |record| {
+            if accepted.is_ok() {
+                accepted = encoder.push(&record);
+            }
+        });
+    })));
+    accepted?;
+    encoder.finish(output)
 }
 
 /// Retain the checked signature and the definition path of each declaration available to Incan lookup.
