@@ -893,7 +893,7 @@ pub(super) fn record_type_context_members(
     }
 }
 
-/// Record how checked trait slots execute when they have no separately admitted fragment.
+/// Abstract methods and properties retain their declaring trait as type context instead of requiring a callable body.
 pub(super) fn record_trait_slots(
     admitted: &BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: &mut BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
@@ -904,13 +904,16 @@ pub(super) fn record_trait_slots(
         }
         let compiler_iterator = is_standard_iterator(identity);
         for (member, coverage) in declarations.iter_mut() {
-            if member.kind == crate::SemanticSourceTargetKind::Method
-                && member.origin == identity.origin
+            if matches!(
+                member.kind,
+                crate::SemanticSourceTargetKind::Method | crate::SemanticSourceTargetKind::Property
+            ) && member.origin == identity.origin
                 && member.declaration_span.start >= identity.declaration_span.start
                 && member.declaration_span.end <= identity.declaration_span.end
                 && !admitted.contains_key(member)
             {
                 if compiler_iterator
+                    && member.kind == crate::SemanticSourceTargetKind::Method
                     && incan_lang::lang::surface::methods::iterator_methods::from_str(&member.declaration_name)
                         .is_some()
                 {

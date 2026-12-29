@@ -337,6 +337,9 @@ pub struct TraitExport {
     pub supertraits: Vec<TypeBoundExport>,
     /// Required fields a conforming type must provide.
     pub requires: Vec<FieldRequirementExport>,
+    /// Computed property requirements and their checked result contracts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<PropertyExport>,
     pub methods: Vec<MethodExport>,
 }
 

@@ -113,12 +113,13 @@ pub(super) fn validate_nominal_identity_graph_members(
     }
     for trait_export in &raw.exports.traits {
         let owner_identity = root_canonical_identity(raw, ExportIdentityKind::Trait, &trait_export.name);
-        validate_method_identities(
+        validate_nominal_member_identities(
             &format!("trait `{}`", trait_export.name),
             owner_identity,
+            &[],
+            &trait_export.properties,
             &trait_export.methods,
             require_members,
-            None,
             false,
         )?;
     }

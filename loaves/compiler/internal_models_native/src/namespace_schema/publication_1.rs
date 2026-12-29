@@ -43,6 +43,7 @@ pub(super) fn descriptions() -> Vec<Description> {
                     "requires",
                     "list<tuple<string,enum@c77fefaea66d>>",
                 ),
+                ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@00ee329cf294>"),
                 ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@0e20ad3a6df5>"),
             ],
         ),

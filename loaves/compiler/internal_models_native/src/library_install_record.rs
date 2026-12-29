@@ -13,7 +13,7 @@ use crate::plan_wire_rows::{enum_schema, variant_schema};
 static ARCHIVE: LazyLock<Result<TypedArchiveRow, String>> =
     LazyLock::new(|| TypedArchiveRow::prepare(b"libins\0", b"instal", "compiler.library.install/1", "install"));
 static PROJECTION: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
-    let mut schemas = crate::namespace_schema::namespace_descriptions();
+    let mut schemas = crate::namespace_schema::library_signature_descriptions(false);
     schemas.push(shape_function_export(true));
     schemas.extend(descriptions());
     TypedLibraryProjection::prepare(ROOT, &schemas, "Loaf install record")

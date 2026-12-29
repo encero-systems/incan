@@ -136,6 +136,7 @@ pub(super) fn descriptions() -> Vec<Description> {
             b"\x00\xee\x32\x9c\xf2\x94\x00",
             "incan.checked-publication.CheckedProperty",
             &[
+                ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<record@fc9714e531a2>"),
                 ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
                 ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@28cdd429f7ec>"),
                 ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@c77fefaea66d"),

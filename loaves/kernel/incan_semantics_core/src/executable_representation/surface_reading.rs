@@ -9,7 +9,8 @@ use super::{
 };
 
 impl SurfaceIndex {
-    /// Validate duplicate-free canonical ownership, contiguous disjoint ranges, and payload bounds before selection.
+    /// Validate canonical ownership, contiguous disjoint ranges, and payload bounds before selection. Abstract trait
+    /// methods and properties select their covered declaring trait rather than a nonexistent callable body.
     pub fn validate(&self, payload_length: u64) -> Result<(), ExecutableRepresentationError> {
         if self
             .implementation
@@ -37,7 +38,7 @@ impl SurfaceIndex {
                             crate::SemanticSourceTargetKind::Variant,
                             crate::SemanticSourceTargetKind::Enum
                         ) | (
-                            crate::SemanticSourceTargetKind::Method,
+                            crate::SemanticSourceTargetKind::Method | crate::SemanticSourceTargetKind::Property,
                             crate::SemanticSourceTargetKind::Trait
                         )
                     ) || publication::is_generated_value_enum_member(identity, owner)

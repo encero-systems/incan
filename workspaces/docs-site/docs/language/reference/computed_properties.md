@@ -26,7 +26,7 @@ Properties are valid in `model` and `class` bodies and in concrete trait impleme
 
 Property declarations take no parameters, including an explicit `self`.
 
-A property follows the same result ownership rules as an immutable receiver method: a borrowed result declares `from self` or `from self.field` after its return type, its body must prove that source, and the result keeps that source borrowed through its last dependent use.
+A property follows the same result ownership rules as an immutable receiver method: a borrowed result declares `from self` or `from self.field` after its return type, its body must prove that source, and the result keeps that source borrowed through its last dependent use. A property imported from another Loaf preserves the producer’s checked result source.
 
 ## Reads
 
@@ -52,7 +52,7 @@ class User with Named:
         return self.name
 ```
 
-Trait properties are abstract requirements. The adopting `model`, `class`, or concrete trait implementation supplies the body.
+Trait properties are abstract requirements. The adopting `model`, `class`, or concrete trait implementation supplies the body. An implementation may extend the trait’s declared result-source path, such as `from self` to `from self.label`, but may not widen or change it.
 
 ## Member names
 

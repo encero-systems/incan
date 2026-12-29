@@ -4,6 +4,7 @@
 
 use super::{Arc, CheckedNamespaceInterface, CompileError, ModuleDependencyInterface, Program, TypeChecker};
 
+mod property_contracts;
 mod row_held_facts;
 mod shadowed_declarations;
 
@@ -179,6 +180,7 @@ fn refusals_against(
 /// Every table a consumer's checker reads from a restored namespace holds what the fresh check sealed.
 #[test]
 fn a_restored_namespace_holds_every_table_its_fresh_check_sealed() -> Result<(), String> {
+    property_contracts::check()?;
     let (_, sealed) = providers()?;
     assert_eq!(
         differing_tables(&MODULES, &sealed),

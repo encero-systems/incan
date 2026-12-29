@@ -541,16 +541,24 @@ fn shape_api_projected_function() -> Description {
     )
 }
 
-/// The `checked_namespace.ApiProperty` record description: a property's name, canonical identity and return type.
-fn shape_api_property() -> Description {
+/// The `checked_namespace.ApiProperty` record description: a property's checked ownership, name, canonical identity,
+/// and result type.
+fn shape_api_property(ownership: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
+        ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
+    ];
+    if ownership {
+        fields.insert(
+            0,
+            ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<enum@b8dfa1e04174>"),
+        );
+    }
     model_description(
         b"\x65\xa8\x15\x37\x29\xb5\x00",
         "checked_namespace.ApiProperty",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x0d\xee\xb8\xfa\x1d\xbb", "canonical", "option<record@f1bb070a87e5>"),
-            ModelField::new(b"\x40\x7d\xdf\x95\xec\x74", "return_type", "enum@20bf1c617420"),
-        ],
+        &fields,
     )
 }
 
@@ -568,27 +576,30 @@ fn shape_api_static() -> Description {
 }
 
 /// The `checked_namespace.ApiTrait` record description: a trait's name, anchor, noncanonical docstring and sections,
-/// decorators, type parameters, supertraits, required fields and methods.
-fn shape_api_trait() -> Description {
-    model_description(
-        b"\xe6\x32\xe4\x53\x86\xa4\x00",
-        "checked_namespace.ApiTrait",
-        &[
-            ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
-            ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
-            ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
-            ModelField::non_canonical(
-                b"\xf7\xea\x2f\x6a\xdd\xd6",
-                "docstring_sections",
-                "option<record@fefefb4a64ba>",
-            ),
-            ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
-            ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
-            ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
-            ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@54738c6fe61a>"),
-            ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
-        ],
-    )
+/// decorators, type parameters, supertraits, required fields, properties and methods.
+fn shape_api_trait(properties: bool) -> Description {
+    let mut fields = vec![
+        ModelField::new(b"\x82\xa3\x53\x7f\xf0\xdb", "name", "string"),
+        ModelField::new(b"\x79\xbf\xb0\xe2\xba\x76", "anchor", "record@f4a092c4acca"),
+        ModelField::non_canonical(b"\x6e\x50\xd9\x8d\x24\x31", "docstring", "option<string>"),
+        ModelField::non_canonical(
+            b"\xf7\xea\x2f\x6a\xdd\xd6",
+            "docstring_sections",
+            "option<record@fefefb4a64ba>",
+        ),
+        ModelField::new(b"\x4c\xc3\x59\x9f\x82\x5d", "decorators", "list<record@3681cf30afc4>"),
+        ModelField::new(b"\x75\xe7\xe9\xde\xad\x7e", "type_params", "list<record@80549e0eb490>"),
+        ModelField::new(b"\x4b\x4a\x86\x41\x6d\x45", "supertraits", "list<record@520b906148ca>"),
+        ModelField::new(b"\xb9\x01\x4e\xaa\xb6\x26", "requires", "list<record@54738c6fe61a>"),
+        ModelField::new(b"\x3f\x38\x67\x31\x3a\x9d", "methods", "list<record@24cedfeea4a7>"),
+    ];
+    if properties {
+        fields.insert(
+            fields.len() - 1,
+            ModelField::new(b"\x96\xad\xb9\x24\x52\x86", "properties", "list<record@65a8153729b5>"),
+        );
+    }
+    model_description(b"\xe6\x32\xe4\x53\x86\xa4\x00", "checked_namespace.ApiTrait", &fields)
 }
 
 /// The `checked_namespace.ApiTypeAlias` record description: an alias declaration's name, anchor and type alias export.

@@ -32,7 +32,6 @@ mod hex_text;
 mod incan_debug;
 mod input_fields;
 pub mod library_authored_inputs;
-/// An independently selected checked Incan signature from the namespace declaration model.
 pub mod library_checked_signature;
 /// Typed published contract metadata and its selected registry field.
 pub mod library_contract_record;
@@ -73,6 +72,8 @@ pub mod library_type_scope;
 mod library_typed_row;
 /// Typed vocabulary registration and provider grammar records.
 pub mod library_vocabulary_facts;
+/// An independently selected checked Incan signature from the namespace declaration model.
+mod property_signature_projection;
 /// One status observation of a file, for compiler crates that reach the standard library only through this crate.
 pub use internal_models_bindings::FileStatus;
 pub use internal_models_bindings::render_compiler_facts;

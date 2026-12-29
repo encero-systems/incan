@@ -43,7 +43,8 @@ use declaration_exports::{
 use members::is_exported_method_name;
 pub(crate) use members::qualify_checked_default_for_manifest;
 use members::{
-    map_fields, map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
+    map_fields, map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties,
+    map_trait_properties, sorted_vec,
 };
 #[cfg(test)]
 use partials_and_defaults::checked_preset_value;
@@ -295,6 +296,8 @@ pub struct CheckedField {
 /// Public computed-property metadata preserved for compiled-library consumers.
 #[derive(Debug, Clone)]
 pub struct CheckedProperty {
+    /// Producer-checked immutable receiver and result-source contract, keyed by this property declaration.
+    pub ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub name: String,
     pub canonical: Option<CanonicalSymbolId>,
     pub return_type: ResolvedType,
@@ -584,6 +587,8 @@ pub struct CheckedTraitExport {
     /// Direct supertraits after typechecking (RFC 042), including resolved owner module metadata.
     pub supertraits: Vec<CheckedTypeBound>,
     pub requires: Vec<(String, ResolvedType)>,
+    /// Computed property requirements and their checked result contracts.
+    pub properties: Vec<CheckedProperty>,
     pub methods: Vec<CheckedMethod>,
 }
 

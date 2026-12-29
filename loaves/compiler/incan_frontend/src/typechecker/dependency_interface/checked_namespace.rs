@@ -117,7 +117,7 @@ struct NamespaceCompiledType {
 
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 28;
+    pub const SCHEMA: u32 = 29;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -242,8 +242,12 @@ impl CheckedNamespaceInterface {
         let Ok(mut projected) = retained.projected_input_contracts() else {
             return Ok(None);
         };
+        let properties = super::published_property_identities(program, &checker.type_info().declarations);
         for (identity, contract) in &checker.type_info().declarations.ownership_contracts {
-            if provider_input_contract(identity, module_path) && projected.remove(identity).as_ref() != Some(contract) {
+            if provider_input_contract(identity, module_path)
+                && (identity.kind != SemanticSourceTargetKind::Property || properties.contains(identity))
+                && projected.remove(identity).as_ref() != Some(contract)
+            {
                 return Ok(None);
             }
         }
@@ -661,6 +665,29 @@ impl CheckedNamespaceInterface {
                 _ => continue,
             };
             let owner = self.identities.get(&key);
+            let members = self.members.get(declaration.name());
+            let properties = match declaration {
+                ApiDeclaration::Model(value) => value.properties.as_slice(),
+                ApiDeclaration::Class(value) => value.properties.as_slice(),
+                ApiDeclaration::Trait(value) => value.properties.as_slice(),
+                _ => &[],
+            };
+            for property in properties {
+                let id = members.and_then(|group| group.property(&property.name));
+                if id.is_some_and(|id| !declares_member(owner, id)) {
+                    continue;
+                }
+                crate::library_manifest::ownership::validate(
+                    property.ownership.as_ref(),
+                    &[],
+                    &property.return_type,
+                    true,
+                )
+                .map_err(|why| why.to_string())?;
+                if let Some(contract) = &property.ownership {
+                    add(&property.name, id, SemanticSourceTargetKind::Property, contract)?;
+                }
+            }
             for method in methods {
                 let id = self
                     .members

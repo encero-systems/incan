@@ -7,7 +7,7 @@ use super::{
     FunctionDecl, FunctionInfo, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo, ResolvedType, SemanticSourceTargetKind,
     Span, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo, TypeParam,
     VariableInfo, checked_param_default, map_fields, map_method_overloads_with_defaults, map_methods_with_defaults,
-    map_public_properties, sorted_vec, substitute_resolved_type, type_param_subst_map,
+    map_public_properties, map_trait_properties, sorted_vec, substitute_resolved_type, type_param_subst_map,
 };
 
 /// Build checked export metadata for a function or callable-valued decorated function binding.
@@ -223,6 +223,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
     let SymbolKind::Trait(TraitInfo {
         requires,
         methods,
+        properties,
         supertraits,
         ..
     }) = &symbol.kind
@@ -246,6 +247,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
                 .collect(),
         ),
         requires: sorted_requires,
+        properties: map_trait_properties(properties, checker),
         methods: map_methods_with_defaults(methods, &trait_decl.methods, checker),
     })
 }

@@ -184,6 +184,7 @@ pub fn callable_descriptions(rich: bool, result_dependencies: bool) -> (Vec<Desc
         ],
     );
     let mut descriptions = namespace_descriptions_for_signature(rich, false, false, false, false, false);
+    crate::namespace_schema::omit_property_facts(&mut descriptions);
     let type_ref = descriptions.len() - 1;
     descriptions.extend([
         envelope,

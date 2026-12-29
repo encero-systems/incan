@@ -97,7 +97,7 @@ pub(super) fn api_model(
         builtin_derives: export.builtin_derives.clone(),
         derive_list_complete: export.derive_list_complete,
         fields: fields_in_source_order(&model.fields, &export.fields),
-        properties: properties(&export.properties),
+        properties: properties(&export.properties, checker),
         methods: methods(
             &model.methods,
             &model.method_aliases,
@@ -143,7 +143,7 @@ pub(super) fn api_class(
         // Reordering the checked sequence to the child's AST declaration order would make manifest-backed consumers
         // pass positional bridge arguments in a different order than the native constructor.
         fields: export.fields.iter().map(field).collect(),
-        properties: properties(&export.properties),
+        properties: properties(&export.properties, checker),
         methods: methods(
             &class.methods,
             &class.method_aliases,
@@ -175,6 +175,7 @@ pub(super) fn api_trait(
         decorators: decorators_metadata(&trait_decl.decorators, checker, None),
         type_params: type_params(&export.type_params),
         supertraits: export.supertraits.iter().map(type_bound).collect(),
+        properties: properties(&export.properties, checker),
         requires: export
             .requires
             .iter()

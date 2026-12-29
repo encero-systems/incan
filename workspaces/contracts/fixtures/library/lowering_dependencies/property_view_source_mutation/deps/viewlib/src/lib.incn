@@ -1,0 +1,10 @@
+"""Publish the checked result source of a computed property."""
+
+pub model Label:
+    """Store the text a consumer can view."""
+
+    pub label: str
+
+    pub property text -> Borrowed[str] from self.label:
+        """Keep the label borrowed until the consumer's last use."""
+        return self.label

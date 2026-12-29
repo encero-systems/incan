@@ -238,6 +238,19 @@ pub(super) fn attach_ownership_contracts(export: &mut CheckedNamedExport, checke
         .as_ref()
         .and_then(|identity| contracts.get(identity))
         .cloned();
+    let properties = match &mut export.kind {
+        CheckedExportKind::Model(owner) => owner.properties.as_mut_slice(),
+        CheckedExportKind::Class(owner) => owner.properties.as_mut_slice(),
+        CheckedExportKind::Trait(owner) => owner.properties.as_mut_slice(),
+        _ => &mut [],
+    };
+    for property in properties {
+        property.ownership = property
+            .canonical
+            .as_ref()
+            .and_then(|identity| contracts.get(identity))
+            .cloned();
+    }
     let methods = match &mut export.kind {
         CheckedExportKind::Function(function) => {
             function.ownership = direct;

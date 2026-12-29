@@ -14,10 +14,16 @@ static ARCHIVE: LazyLock<Result<TypedArchiveRow, String>> =
 static PROJECTED_MODULES: LazyLock<Result<TypedLibraryProjection, String>> =
     LazyLock::new(|| contract_projection(true));
 static WHOLE_API: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| contract_projection(false));
-static API_MODULE: LazyLock<Result<TypedLibraryProjection, String>> = LazyLock::new(|| {
-    let schemas = crate::namespace_schema::namespace_descriptions();
+static API_MODULES: [LazyLock<Result<TypedLibraryProjection, String>>; 2] = [
+    LazyLock::new(|| module_projection(false)),
+    LazyLock::new(|| module_projection(true)),
+];
+
+/// Bind each checked module to its declared current profile without changing ordinary package dictionaries.
+fn module_projection(properties: bool) -> Result<TypedLibraryProjection, String> {
+    let schemas = crate::namespace_schema::library_signature_descriptions(properties);
     TypedLibraryProjection::prepare(API_MODULE_ROOT, &schemas, "Loaf contract API module")
-});
+}
 
 /// The same checked entry fields cross both a package manifest and its namespace publication capsule. Sharing
 /// this boundary keeps literal-status evidence present in both dictionaries while their root selectors stay distinct.
@@ -32,7 +38,7 @@ pub(crate) fn program_entry_fields() -> [ModelField; 4] {
 
 /// Prepare the exact package dictionary for its selected checked-API representation.
 fn contract_projection(projected_modules: bool) -> Result<TypedLibraryProjection, String> {
-    let mut schemas = crate::namespace_schema::namespace_descriptions();
+    let mut schemas = crate::namespace_schema::library_signature_descriptions(false);
     schemas.extend(crate::library_install_record::identity_graph_descriptions());
     schemas.extend(descriptions(projected_modules));
     TypedLibraryProjection::prepare(ROOT, &schemas, "Loaf contract metadata")
@@ -46,11 +52,20 @@ pub fn schema() -> Result<(&'static [u8], &'static [u8]), String> {
 /// Write the contract once, with each checked API module under its own bounded typed projection.
 pub fn encode(mut value: NamespaceAtom) -> Result<Vec<u8>, String> {
     for module in api_modules(&mut value)? {
-        let body = API_MODULE
+        let properties = crate::property_signature_projection::module_extended(module);
+        crate::property_signature_projection::module_fields(module, properties, false)?;
+        let fields = API_MODULES[usize::from(properties)]
             .as_ref()
             .map_err(Clone::clone)?
             .encode_checked(module)
             .map_err(|why| format!("Loaf contract API module: {why}"))?;
+        let body = if properties {
+            let mut body = PROPERTY_MODULE.to_vec();
+            body.extend(fields);
+            body
+        } else {
+            fields
+        };
         *module = NamespaceAtom::Binary(body);
     }
     let fields = PROJECTED_MODULES
@@ -77,7 +92,19 @@ pub fn decode(bytes: &[u8]) -> Result<Option<NamespaceAtom>, String> {
                     let NamespaceAtom::Binary(body) = std::mem::replace(module, NamespaceAtom::Missing) else {
                         return Err("Loaf contract API module is not a typed frame".into());
                     };
-                    *module = API_MODULE.as_ref().map_err(Clone::clone)?.decode(&body)?;
+                    let (properties, body) = match body.strip_prefix(PROPERTY_MODULE) {
+                        Some(body) => (true, body),
+                        None => (false, body.as_slice()),
+                    };
+                    *module = API_MODULES[usize::from(properties)]
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .decode(body)?;
+                    crate::property_signature_projection::module_fields(module, properties, true)?;
+                }
+            } else {
+                for module in api_modules(&mut value)? {
+                    crate::property_signature_projection::module_fields(module, false, true)?;
                 }
             }
             Ok(value)
@@ -101,6 +128,7 @@ pub fn registry(bytes: &[u8]) -> Result<Option<NamespaceAtom>, String> {
 const ROOT: &[u8] = b"\x41\xce\x6e\x8c\x8d\xe6\x00";
 const REGISTRY: &[u8] = b"\x87\x24\x91\xa3\x0d\x60";
 const MODULE_FRAMES: &[u8] = b"LOAFAPI\x02";
+const PROPERTY_MODULE: &[u8] = b"LOAFPROP\x01";
 const API_MODULE_ROOT: &[u8] = b"\x3b\xa3\x24\x83\x9c\x88\x00";
 const API: u64 = 0x14c2529eb449;
 const MODULES: u64 = 0xfbc6c1d4c3b6;

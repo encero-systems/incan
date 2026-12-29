@@ -1,0 +1,14 @@
+# behavior: An imported property preserves its checked field result source and refuses mutation before the view's last use.
+# expect-diagnostic: INCAN-T0126
+
+"""A separate consumer cannot edit the field its imported getter lends."""
+
+from pub::viewlib import Label
+
+
+def main() -> None:
+    """Retain the property result across an overlapping field assignment."""
+    mut value = Label(label="hello")
+    view = value.text
+    value.label = "changed"
+    println(view)
