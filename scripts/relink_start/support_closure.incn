@@ -11,7 +11,7 @@ from release_git import command_text
 const OVEN: str = "workspaces/oven"
 pub const PLATFORM: str = "loaves/platform"
 # The scope of the toolchain's standard Loaves, which only the installed standard library holds.
-pub const STANDARD_SCOPE: str = "std/"
+const STANDARD_SCOPE: str = "std/"
 # Where a checkout holds the toolchain's Loaves; an installed generation holds them below its own directory.
 const CHECKOUT_LOAVES: str = "loaves/"
 
@@ -30,7 +30,7 @@ pub model SupportClosure:
 pub def support_paths(repo: Path, seed: str, generation: Path) -> Result[SupportClosure, str]:
     """
     Read each reachable manifest once and return the paths to archive from that source tree. The Platform is the
-    installation's, so its edges are not followed here: its copy carries them (`projection.platform_copy`).
+    installation's, so its edges are not followed here: its copy links them (`projection.platform_copy`).
 
     A Loaf the installed `generation` holds is the installation's too: the installed standard library reaches the
     installed copies of its own path dependencies, and the bootstrap builds from the sources the installed generation
@@ -47,7 +47,7 @@ pub def support_paths(repo: Path, seed: str, generation: Path) -> Result[Support
     while len(pending) > 0:
         project = pending.pop()
         if project == PLATFORM:
-            # The installed Platform's own path dependencies come from the installation, with its copy.
+            # The installed Platform's own path dependencies are the installation's, linked beside its copy.
             continue
         if project != OVEN:
             paths.append(project)

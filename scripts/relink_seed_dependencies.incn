@@ -1,0 +1,196 @@
+"""Describe the seed's standard modules with the dependency graph of their own generation."""
+
+from std.fs import Path
+from std.toml import TomlErrorKind, TomlKind, TomlValue
+from check_support import read, toml_result, write
+from native_build import project_name
+from release_git import command_text
+from support_closure import local_project
+
+
+const MANIFEST: str = "loaf.toml"
+# The characters of a table key TOML reads without quotes.
+const BARE_KEY: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+
+
+model Dependency:
+    """One entry of a dependency table: its fields' TOML text, and its path when it names a Loaf by one."""
+
+    fields: Dict[str, str]
+    path: str = ""
+
+    def released_as(self, candidate: Dependency) -> Dependency:
+        """This registry entry with the version the candidate requires of the same crate, whose registry serves it."""
+        same = self.path == "" and candidate.path == "" and self.fields.get("loaf") == candidate.fields.get("loaf")
+        if not same or "version" not in candidate.fields:
+            return self
+        mut fields = self.fields.clone()
+        fields["version"] = candidate.fields["version"]
+        return Dependency(fields=fields)
+
+    def text(self) -> str:
+        """The entry as an inline table."""
+        names = sorted([name for name in self.fields.keys()])
+        return "{ " + ", ".join([f"{key_text(name)} = {self.fields[name]}" for name in names]) + " }"
+
+
+pub def match_seed_dependencies(root: Path, seed: str, loaves: list[str]) -> Result[None, str]:
+    """
+    Give each of `loaves`, checkout-relative standard Loaves whose modules are the seed's, the seed's dependency graph.
+
+    The checkout at `root` holds the seed's modules beside the candidate's manifests and Rust sources. A dependency
+    belongs to what reads it:
+
+    1. A Loaf with a Rust library was compiled into the candidate's native support from its candidate manifest, so its
+       registry and Rust edges stay the candidate's. An edge to a Loaf without a Rust library is read by the modules
+       alone, and is the seed's.
+    2. Any other Loaf's dependencies are read by its modules alone, so the whole table is the seed's. A registry crate
+       both name keeps the version the candidate requires, which is the one the candidate's registry supplies.
+
+    Every other table stays the candidate's, and a manifest whose graph is already the seed's is not written.
+    """
+    for loaf in loaves:
+        manifest = root.joinpath(loaf).joinpath(MANIFEST)
+        if not manifest.is_file():
+            # The candidate no longer has this Loaf, so nothing builds the seed's modules of it.
+            continue
+        document = toml_result(TomlValue.parse(read(manifest)?))?
+        own = dependencies(document)?
+        theirs = dependencies(toml_result(TomlValue.parse(seed_manifest(root, seed, loaf)?))?)?
+        mut selected: Dict[str, Dependency] = {}
+        native = has_rust_library(document)?
+        for alias in theirs.keys():
+            dependency = theirs[alias].clone()
+            if dependency.path != "":
+                if not native or modules_only(root, seed, loaf, dependency)?:
+                    selected[alias] = projected_edge(root, loaf, alias, dependency)?
+            elif not native:
+                selected[alias] = match own.get(alias):
+                    Some(candidate) => dependency.released_as(candidate)
+                    None => dependency
+        if native:
+            for alias in own.keys():
+                if own[alias].path == "" or not modules_only(root, seed, loaf, own[alias])?:
+                    selected[alias] = own[alias].clone()
+        if table_text(selected) != table_text(own):
+            write(manifest, manifest_text(document, selected)?)?
+    return Ok(None)
+
+
+def modules_only(root: Path, seed: str, loaf: str, dependency: Dependency) -> Result[bool, str]:
+    """
+    Whether a path edge names a Loaf without a Rust library, which only Incan modules can import. A Loaf the checkout
+    no longer holds is the one the seed held there.
+    """
+    target = local_project(loaf, dependency.path)?
+    manifest = root.joinpath(target).joinpath(MANIFEST)
+    source = match manifest.is_file():
+        true => read(manifest)?
+        false => seed_manifest(root, seed, target)?
+    return Ok(not has_rust_library(toml_result(TomlValue.parse(source))?)?)
+
+
+def seed_manifest(root: Path, seed: str, loaf: str) -> Result[str, str]:
+    """The manifest of the Loaf the seed's commit holds at `loaf`."""
+    return command_text("git", ["-C", root.0, "show", f"{seed}:{loaf}/{MANIFEST}"])
+
+
+def projected_edge(root: Path, loaf: str, alias: str, dependency: Dependency) -> Result[Dependency, str]:
+    """
+    A seed path edge as it reads in the checkout. Modules import by the edge's alias, so the alias and path stay the
+    seed's; the identity the edge states is that of the Loaf the checkout holds there, which may have a newer name or
+    version.
+    """
+    manifest = root.joinpath(local_project(loaf, dependency.path)?).joinpath(MANIFEST)
+    if not manifest.is_file():
+        return Err(f"the seed's {loaf} depends on `{alias}` at {dependency.path}, which this checkout no longer holds")
+    mut fields: Dict[str, str] = {}
+    for name in dependency.fields.keys():
+        if name == "loaf":
+            fields[name] = quoted(project_name(manifest)?)
+        elif name != "version":
+            fields[name] = dependency.fields[name]
+    if "version" in dependency.fields:
+        target = toml_result(TomlValue.parse(read(manifest)?))?
+        fields["version"] = quoted(toml_result(target.get[str]("project.version"))?)
+    return Ok(Dependency(fields=fields, path=dependency.path))
+
+
+def has_rust_library(document: TomlValue) -> Result[bool, str]:
+    """Whether a manifest declares a Rust crate of its own."""
+    return Ok("rust" in toml_result(document.as_table())?)
+
+
+def dependencies(document: TomlValue) -> Result[Dict[str, Dependency], str]:
+    """A manifest's dependency table by alias, empty when it has none."""
+    mut entries: Dict[str, Dependency] = {}
+    table = match document.get_value("dependencies"):
+        Ok(value) => toml_result(value.as_table())?
+        Err(error) =>
+            if error.kind == TomlErrorKind.Missing:
+                return Ok(entries)
+            return Err(error.message())
+    for alias in table.keys():
+        values = toml_result(table[alias].as_table())?
+        mut fields: Dict[str, str] = {}
+        for name in values.keys():
+            fields[name] = value_text(values[name])?
+        path = toml_result(table[alias].get_optional[str]("path"))?.unwrap_or("")
+        entries[alias] = Dependency(fields=fields, path=path)
+    return Ok(entries)
+
+
+def table_text(entries: Dict[str, Dependency]) -> str:
+    """The entries of a dependency table, one line each in alias order."""
+    aliases = sorted([alias for alias in entries.keys()])
+    return "".join([f"{key_text(alias)} = {entries[alias].text()}\n" for alias in aliases])
+
+
+def manifest_text(document: TomlValue, entries: Dict[str, Dependency]) -> Result[str, str]:
+    """A manifest's other tables as they are, with `entries` as its dependency table. The project table comes first."""
+    root = toml_result(document.as_table())?
+    mut text = ""
+    for name in ["project"] + sorted([key for key in root.keys() if key not in ["project", "dependencies"]]):
+        text += f"[{key_text(name)}]\n"
+        table = toml_result(root[name].as_table())?
+        for key in sorted([key for key in table.keys()]):
+            text += f"{key_text(key)} = {value_text(table[key])?}\n"
+        text += "\n"
+    return Ok(text + "[dependencies]\n" + table_text(entries))
+
+
+def value_text(value: TomlValue) -> Result[str, str]:
+    """One manifest value on one line; a nested table is written inline."""
+    match value.kind():
+        TomlKind.String => return Ok(quoted(toml_result(value.as_str())?))
+        TomlKind.Boolean =>
+            if toml_result(value.as_bool())?:
+                return Ok("true")
+            return Ok("false")
+        TomlKind.Integer => return Ok(str(toml_result(value.as_int())?))
+        TomlKind.Array =>
+            mut items: list[str] = []
+            for item in toml_result(value.as_array())?:
+                items.append(value_text(item)?)
+            return Ok("[" + ", ".join(items) + "]")
+        TomlKind.Table =>
+            table = toml_result(value.as_table())?
+            mut fields: list[str] = []
+            for key in sorted([key for key in table.keys()]):
+                fields.append(f"{key_text(key)} = {value_text(table[key])?}")
+            return Ok("{ " + ", ".join(fields) + " }")
+        kind => return Err(f"no manifest field takes a {kind.as_str()} value")
+
+
+def key_text(key: str) -> str:
+    """A table key, quoted unless TOML reads it bare."""
+    for letter in key:
+        if letter not in BARE_KEY:
+            return quoted(key)
+    return key
+
+
+def quoted(value: str) -> str:
+    """A string as TOML writes it on one line."""
+    escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    return "\"" + escaped.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "\""

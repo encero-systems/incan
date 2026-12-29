@@ -10,7 +10,7 @@ from release_git import command_text
 from seed_projection_inputs import LiveSources
 from seed_projection_witness import ProjectionWitness
 from support_closure import (
-    PLATFORM, STANDARD_SCOPE, installed_place, local_edges, local_project, read_manifest, support_paths,
+    PLATFORM, installed_place, local_edges, local_project, read_manifest, support_paths,
 )
 
 # The seed tool predates this entry point. Its main is exposed only inside the projected bootstrap program.
@@ -185,10 +185,11 @@ pub def platform_copy(root: Path, platform: Path) -> Result[Path, str]:
 
     Oven writes a path dependency's build output into the dependency's directory, so a projection that linked the
     installation's Platform would write into the installed sources on every build. The copy keeps that output, and its
-    reuse across runs, beside the projection. It holds the Platform with every installed Loaf its manifests reach by
-    path, at the places the installed generation holds them, so each relative edge resolves as it does in the
-    installation. A standard Loaf is the toolchain's own and is linked, not copied: only the installed standard library
-    may hold one. A copy is complete before it gets its name, so an interrupted one is made again.
+    reuse across runs, beside the projection. Beside the Platform it links each installed Loaf the Platform's manifest
+    reaches by path, at the place the installed generation holds it. Those are links because the projection around the
+    copy reaches the installed Loaves too, and a graph that reaches one Loaf at two directories names it twice. A
+    linked Loaf's own edges resolve in the installation. A copy is complete before it gets its name, so an interrupted
+    one is made again, as is one that holds a dependency in any other form.
     """
     installed = io_result(platform.resolve())?
     holder = installed.parent()
@@ -198,25 +199,53 @@ pub def platform_copy(root: Path, platform: Path) -> Result[Path, str]:
         generation = generation[1:]
     folder = root.joinpath(INSTALLED_PLATFORMS).joinpath(generation)
     copy = folder.joinpath(installed.name())
-    if copy.is_dir():
+    places = installed_dependencies(holder, installed.name())?
+    if copy.is_dir() and links_installation(folder, holder, places):
         return Ok(copy)
-    # A copy made before it carried the Platform's dependencies holds the Platform alone, and is made again.
     if folder.is_dir():
         io_result(folder.remove_tree())?
-    closure = InstalledClosure.read(holder, installed.name())?
     make_directory(folder.parent())?
     temporary = io_result(TemporaryDirectory.try_new_with(".platform-", "", Some(folder.parent())))?
     staged = temporary.path().joinpath("generation")
-    for project in closure.copied:
-        destination = staged.joinpath(project)
+    copy_project_sources(installed, staged.joinpath(installed.name()))?
+    for place in places:
+        destination = staged.joinpath(place)
         make_directory(destination.parent())?
-        copy_project_sources(holder.joinpath(project), destination)?
-    for project in closure.linked:
-        destination = staged.joinpath(project)
-        make_directory(destination.parent())?
-        io_result(destination.symlink_to(holder.joinpath(project)))?
+        io_result(destination.symlink_to(holder.joinpath(place)))?
     _ = io_result(staged.move(folder))?
     return Ok(copy)
+
+
+def installed_dependencies(holder: Path, platform: str) -> Result[list[str], str]:
+    """
+    The places below the installed generation of the Loaves the Platform's manifest reaches by path. A dependency the
+    generation does not hold is refused by its name.
+    """
+    manifest = holder.joinpath(platform).joinpath(WORKSPACE_MANIFEST)
+    mut places: list[str] = []
+    for edge in local_edges(read_manifest(manifest)?).map_err((error) => f"{manifest.0}: {error}")?:
+        place = local_project(platform, edge.path)?
+        if not holder.joinpath(place).joinpath(WORKSPACE_MANIFEST).is_file():
+            return Err(
+                f"{manifest.0}: the installed toolchain does not hold the dependency `{edge.name}` at {edge.path}"
+            )
+        if place not in places:
+            places.append(place)
+    return Ok(places)
+
+
+def links_installation(folder: Path, holder: Path, places: list[str]) -> bool:
+    """Whether each of `places` below a Platform copy's `folder` is the installed Loaf itself, reached by a link."""
+    for place in places:
+        match folder.joinpath(place).resolve():
+            Err(_) => return false
+            Ok(reached) =>
+                match holder.joinpath(place).resolve():
+                    Err(_) => return false
+                    Ok(wanted) =>
+                        if reached.0 != wanted.0:
+                            return false
+    return true
 
 
 def copy_project_sources(source: Path, destination: Path) -> Result[None, str]:
@@ -228,45 +257,6 @@ def copy_project_sources(source: Path, destination: Path) -> Result[None, str]:
             continue
         _ = io_result(entry.copy(destination.joinpath(name), true, false))?
     return Ok(None)
-
-
-model InstalledClosure:
-    """The installed Loaves a Platform copy holds, as paths below the installed generation."""
-
-    # The Platform and the Loaves its manifests reach by path, which the copy holds as copies.
-    copied: list[str]
-    # The standard Loaves among them, which the copy links to the installation.
-    linked: list[str]
-
-    @staticmethod
-    def read(holder: Path, platform: str) -> Result[InstalledClosure, str]:
-        """
-        Read each manifest the Platform reaches by path once. A standard Loaf's own edges are the installation's and
-        are not followed. A dependency the installed generation does not hold is refused by its name.
-        """
-        mut seen: set[str] = {platform}
-        mut pending: list[str] = [platform]
-        mut copied: list[str] = []
-        mut linked: list[str] = []
-        while len(pending) > 0:
-            project = pending.pop()
-            copied.append(project)
-            manifest = holder.joinpath(project).joinpath(WORKSPACE_MANIFEST)
-            for edge in local_edges(read_manifest(manifest)?).map_err((error) => f"{manifest.0}: {error}")?:
-                child = local_project(project, edge.path)?
-                if child in seen:
-                    continue
-                if not holder.joinpath(child).joinpath(WORKSPACE_MANIFEST).is_file():
-                    return Err(
-                        f"{manifest.0}: the installed toolchain does not hold the dependency `{edge.name}` at "
-                        + edge.path
-                    )
-                seen.add(child)
-                if edge.loaf.startswith(STANDARD_SCOPE):
-                    linked.append(child)
-                else:
-                    pending.append(child)
-        return Ok(InstalledClosure(copied=copied, linked=linked))
 
 
 def archive_support(repo: Path, root: Path, seed: str, generation: Path) -> Result[list[(str, Path)], str]:
