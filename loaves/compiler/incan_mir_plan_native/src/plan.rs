@@ -22,6 +22,20 @@ pub const GENERATOR_STEP_PREFIX: &str = "__incan_generator_step_";
 /// The runtime boundary that reads a lent list in place through the address of its elements (#2426).
 pub const LENT_LIST_PATH: &str = "incan_std_primitives::iter::lent_list";
 
+/// Canonical definitions of the retained-source borrowed-item boundaries. Lowering may call these only after its
+/// local-reader ownership proof refuses or copies an item that would outlive the cursor. Public reexports resolve
+/// to these same definitions; owned-item helpers intentionally require no unsafe admission.
+pub const RETAINED_SOURCE_LOAN_PATHS: &[&str] = &[
+    "incan_native_runtime::static_generators::static_list_items",
+    "incan_native_runtime::static_generators::static_dict_items",
+    "incan_native_runtime::static_generators::static_set_items",
+    "incan_native_runtime::static_generators::static_slice_items",
+    "incan_native_runtime::static_generators::static_values_items",
+    "incan_native_runtime::static_generators::static_enumerate_items",
+    "incan_native_runtime::static_generators::static_zip_items",
+    "incan_native_runtime::static_generators::static_sorted_items",
+];
+
 /// A literal an attribute macro receives as a Rust literal; a list keeps its elements in written order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttributeValue {

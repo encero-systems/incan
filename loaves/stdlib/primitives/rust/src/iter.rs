@@ -21,7 +21,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 
 mod held;
-pub use held::retain_source;
+pub use held::{OwnedSourceWalk, retain_source, retain_source_owned};
 
 /// Runtime representation for RFC 006 lazy generator values.
 ///

@@ -208,8 +208,9 @@ fn expected_types<'tcx>(
 }
 
 /// Prove a foreign call's bounds and exact native signature in the environment that owns its type arguments.
-/// The checked lent-list constructor is the one unsafe scalar boundary: its raw carrier is admitted only for the
-/// compiler's retained source loan. Other unsafe functions remain refused.
+/// The lent-list and retained static-source constructors are unsafe scalar boundaries admitted only for the
+/// compiler's source-loan proof: an item that outlives its cursor is refused or copied before lowering. Every other
+/// unsafe scalar function remains refused.
 pub(crate) fn verify_signature<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: DefId,
@@ -258,10 +259,9 @@ pub(crate) fn verify_signature<'tcx>(
         None => expected_types(tcx, external)?,
     };
     // The policy belongs to the resolved definition, so re-export spellings share the same cached proof. Lowering's
-    // retained list loan proves this constructor's source lifetime; plan validation restricts its raw carrier to that
-    // boundary and generated steps.
-    let unproven_unsafe =
-        signature.safety().is_unsafe() && tcx.def_path_str(def) != incan_mir_plan_native::plan::LENT_LIST_PATH;
+    // retained source-loan proof refuses or copies any item that outlives its cursor. This discharges the unsafe
+    // caller duty for both the lent-list carrier and the static cursor's yielded references.
+    let unproven_unsafe = signature.safety().is_unsafe() && !checked_source_loan_constructor(&tcx.def_path_str(def));
     if signature.inputs() != parameters
         || signature.output() != tcx.erase_and_anonymize_regions(output)
         || signature.c_variadic()
@@ -370,6 +370,13 @@ fn verify_borrowed_callback(tcx: TyCtxt<'_>, def: DefId, external: &ExternalFunc
         reason: "a borrowed callback requires one direct call-scoped input per callback binder and an independent owned result"
             .into(),
     })
+}
+
+/// Admit only the canonical definitions whose generated call sites carry the compiler's complete source-loan proof.
+/// A reexport resolves to that definition; a matching suffix or a user declaration never grants this permission.
+fn checked_source_loan_constructor(path: &str) -> bool {
+    path == incan_mir_plan_native::plan::LENT_LIST_PATH
+        || incan_mir_plan_native::plan::RETAINED_SOURCE_LOAN_PATHS.contains(&path)
 }
 
 #[cfg(test)]
