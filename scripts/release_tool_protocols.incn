@@ -25,6 +25,13 @@ pub const PROTOCOL_SOURCES: FrozenList[str] = [
 const PREFIX: str = "\"incan."
 
 
+# Where a tree declares the typed compiler receipt. A seed built from a tree without it leaves that receipt in its
+# earlier form beside the driver it builds, and a release retains those bytes as sealed evidence, never reading them.
+# Once every seed's tree has this file, `seed_writes_earlier_receipts`, its callers' argument and
+# `SEED_ERA_MACRO_RECEIPT` go, with the retention option it selects in `toolchain_native`.
+const TYPED_RECEIPT_SOURCE: str = "loaves/compiler/internal_models/src/native_handoff_records.incn"
+
+
 pub def protocol_names(text: str) -> list[str]:
     """Every quoted versioned identifier `incan.NAME/N` in one source, sorted and once each."""
     mut found: set[str] = set()
@@ -71,6 +78,21 @@ pub def tool_protocol_changes(source: Path, seed: str) -> Result[list[str], str]
             for name in protocol_names(read(source.joinpath(path))?):
                 qualified_names.add(name)
     return Ok(changed_protocols(sorted([name for name in seed_names]), sorted([name for name in qualified_names])))
+
+
+pub def seed_writes_earlier_receipts(source: Path, seed: str) -> Result[bool, str]:
+    """
+    Whether the tree of the seed's commit, read in the checkout at `source`, predates the typed compiler receipt. A run
+    without a named seed retains only typed receipts.
+
+    The answer keys on that tree having `native_handoff_records.incn` at `TYPED_RECEIPT_SOURCE`: do not move or rename
+    the file while this function exists, or a seed that writes typed receipts is taken for an earlier one. It ends
+    when every seed is built from a tree that has the file. The answer is then always `false`, and this function goes
+    with everything it selects.
+    """
+    if seed == "":
+        return Ok(false)
+    return Ok(git(source, ["ls-tree", "--name-only", seed, "--", TYPED_RECEIPT_SOURCE])?.strip() == "")
 
 
 def schema_source(path: str) -> bool:

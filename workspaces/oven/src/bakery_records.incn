@@ -10,7 +10,7 @@ from pub::internal_models.crumb_rows import ModelField, field_value, model_descr
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as integer_field, items, number, text, tuple_items
 from files import json_text
 from pub::incan_platform.store.files import StoreError
-from rust_macro_files import macro_receipt_name
+from rust_macro_files import is_earlier_macro_receipt, macro_receipt_name
 
 const UNIT_ROW: bytes = b"bakuni\x00"
 const UNIT_SCHEMA: str = "incan.bakery.unit/1"
@@ -167,9 +167,20 @@ def receipted_variants_description() -> Description:
 pub def macro_invocation_receipt(fact: Borrowed[Fact]) -> Option[str]:
     """Return the digest of the governed compiler's receipt, an observation of this invocation."""
     for member in fact.files:
-        if member.path == macro_receipt_name() and not member.program:
+        if (member.path == macro_receipt_name() or is_earlier_macro_receipt(member.path)) and not member.program:
             return Some(member.digest)
     return None
+
+
+pub def is_earlier_form(fact: Borrowed[Fact]) -> bool:
+    """
+    Whether a unit was stored with a compiler receipt in its earlier form. Every reader that would use such a unit
+    finds none; only collection still sees what it owns.
+    """
+    for member in fact.files:
+        if is_earlier_macro_receipt(member.path):
+            return true
+    return false
 
 
 pub def executable_member(fact: Fact) -> Option[FactFile]:
@@ -203,8 +214,17 @@ pub def encode_unit_variants(variants: list[UnitVariant]) -> Result[bytes, str]:
 
 pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
     """
-    Read a current typed fact or its independently digest-pinned variants. An older non-Crumb form is absent;
-    malformed current records still name why they cannot be decoded.
+    Read the unit a build, a repair or a verification may use. A row in any earlier form is absent; malformed current
+    records still name why they cannot be decoded.
+    """
+    return Ok([variant for variant in stored_unit_variants(value)? if not is_earlier_form(variant.fact)])
+
+
+pub def stored_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
+    """
+    Read a typed fact or its independently digest-pinned variants with everything they own, including variants whose
+    compiler receipt has its earlier form: collection keeps or reclaims those by the ordinary rules. An older non-Crumb
+    form owns nothing.
     """
     if value[:4] != b"CRMB":
         return Ok([])

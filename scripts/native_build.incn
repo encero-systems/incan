@@ -231,6 +231,8 @@ pub model DriverFactRequest:
     pub driver: Path
     pub linker: Path
     pub destination: Path
+    # The seed that made this build writes compiler receipts in their earlier form.
+    pub earlier_receipts: bool
 
 
 pub def readmit_build_home(
@@ -239,8 +241,11 @@ pub def readmit_build_home(
     """Replace the installation page, retaining the producing Facts only for the selected candidate relink."""
     mut arguments = ["--readmit"]
     if let Some(selected) = driver_facts:
+        option = match selected.earlier_receipts:
+            true => "--retain-seed-driver-facts"
+            false => "--retain-driver-facts"
         arguments = arguments + [
-            "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
+            option, selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
         ]
     return require_native_step(
         context,

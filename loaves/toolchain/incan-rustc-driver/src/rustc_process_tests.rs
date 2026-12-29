@@ -27,6 +27,16 @@ fn stage_selection(products: &Path, bytes: &[u8]) -> std::io::Result<[u8; 32]> {
 /// Exercise ordinary preparation, replace the selection, and refuse before publishing native outputs.
 #[test]
 fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dyn std::error::Error>> {
+    let locator = internal_models::NativeCheckedStage {
+        packet_digest: "packet".into(),
+        checked_stage: "checked-unit-probe".into(),
+    };
+    let encoded = incan_semantics_core::incan_call!(internal_models::encode_native_checked_stage(&locator))
+        .map_err(|why| format!("encoding detached locator: {why}"))?;
+    let decoded = incan_semantics_core::incan_call!(internal_models::decode_native_checked_stage(&encoded))
+        .map_err(|why| format!("decoding detached locator: {why}"))?;
+    assert_eq!(decoded.packet_digest, locator.packet_digest);
+    assert_eq!(decoded.checked_stage, locator.checked_stage);
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let products = root.join("products");
@@ -58,7 +68,8 @@ fn native_handoff_refuses_a_replaced_named_plan_selection() -> Result<(), Box<dy
         "--plan-module-selection-digest".into(),
         hex::encode(selection),
     ];
-    let crate::frontend::UnitCompiled::HandedOff(packet) = crate::frontend::compile_resident(&arguments, &|| true)?
+    let crate::frontend::UnitCompiled::HandedOff(packet) = crate::frontend::compile_resident(&arguments, &|| true)
+        .map_err(|why| format!("preparing positioned handoff: {why}"))?
     else {
         return Err("the retiring compiler did not issue a checked receipt".into());
     };
@@ -124,10 +135,15 @@ fn verify_received_selection_refusal(
     } else {
         packet.with_extension("rustc-checked-stage")
     };
-    let stage: serde_json::Value = serde_json::from_slice(
-        &fs::read(&sidecar).map_err(|why| format!("read issued receipt {}: {why}", sidecar.display()))?,
-    )?;
-    assert_eq!(stage["packet_digest"], hex::encode(Sha256::digest(&issued)));
+    let encoded = fs::read(&sidecar).map_err(|why| format!("read issued receipt {}: {why}", sidecar.display()))?;
+    let (packet_digest, checked_stage) = if governed {
+        let stage = incan_semantics_core::incan_call!(internal_models::decode_native_macro_reach(&encoded))?;
+        (stage.packet_digest, stage.checked_stage)
+    } else {
+        let stage = incan_semantics_core::incan_call!(internal_models::decode_native_checked_stage(&encoded))?;
+        (stage.packet_digest, Some(stage.checked_stage))
+    };
+    assert_eq!(packet_digest, hex::encode(Sha256::digest(&issued)));
 
     let refusal = if governed {
         let exchange = packet.parent().ok_or("test packet has no parent")?.join("exchange");
@@ -135,9 +151,7 @@ fn verify_received_selection_refusal(
         let outputs = exchange.join("out/products");
         fs::create_dir_all(&inputs)?;
         fs::create_dir_all(&outputs)?;
-        let checked_stage = stage["checked_stage"]
-            .as_str()
-            .ok_or("issued receipt omitted its checked stage")?;
+        let checked_stage = checked_stage.ok_or("issued receipt omitted its checked stage")?;
         fs::rename(checked_stage, inputs.join("checked"))?;
         fs::rename(products, inputs.join("records"))?;
         let request = inputs.join("request.rustc-handoff");

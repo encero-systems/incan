@@ -11,7 +11,6 @@ from std.encoding.hex import hexlify
 from std.environ import get_optional, get_or
 from std.fs import Path
 from std.fs.locking import FileLock
-from std.json import JsonValue
 from std.primitives.hash import sha256
 from std.tempfile import TemporaryDirectory
 from bakery_records import claim_file, staging_root
@@ -24,11 +23,13 @@ from core_process import (
     CompilerContainment, CompilerGrant, CompilerOutput, containment_mechanism, minimal_search_path, set_environment,
     temporary_variables,
 )
-from files import discard_file, json_text, make_directory, open_stream, read_bytes, read_json
+from files import discard_file, make_directory, open_stream, read_bytes
 from frozen_inputs import observation as frozen_observation, registry_selection
 from home_paths import bakery
 from jec import begin, record
-from json_fields import required_flag, required_items, required_text, string_value
+from pub::internal_models.native_handoff_records import (
+    AdmittedCarriers, CarrierRequest, CarrierSelection, decode_native_macro_reach, decode_native_checked_stage,
+)
 from macro_policy import MacroMode, macro_authority
 from macro_grant_receipt import MacroGrantPaths
 from native_carriers import admit_carriers, driver_identity_reads, native_sdk
@@ -44,7 +45,7 @@ from pub::incan_platform.path_components import path_below
 from pub::incan_platform.probes import process_tree_usage
 from pub::incan_platform.trace import Operation
 from pub::incan_worker_host import FOOTPRINT_SETTING, footprint_ceiling
-from publication import place, publish, publish_binary
+from publication import place, publish_binary
 from request_directory import working_directory
 from request_environment import environment_value
 from retained_readings import installed_digest_observation
@@ -55,7 +56,6 @@ from target_selection import build_host, host_program, targets_apple
 from toolchain import Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
 
-const REACH_SCHEMA: str = "incan.oven.native-macro-reach/1"
 const ENGINE_TRACE: str = "INCAN_ENGINE_TRACE"
 const NATIVE_TIMING: str = "INCAN_NATIVE_TIMING"
 const SDK_LINK_REPORT: str = "sdk-link-dependencies"
@@ -80,8 +80,8 @@ model Handoff:
     report: str
     body_count_report: str
     carriers: str
-    carrier_selection: JsonValue
-    carrier_request: JsonValue
+    carrier_selection: Option[CarrierSelection]
+    carrier_request: Option[CarrierRequest]
     objects: str
     artifacts: MacroArtifacts
     macro_observations: dict[str, str]
@@ -196,7 +196,8 @@ model Worker:
         prepare_exchange(handoff, inputs, outputs)?
         discard_file(self.compile_report)
         if handoff.carriers != "":
-            publish(inputs.joinpath("native-carriers.json"), json_text(JsonValue.array(plan.carriers))?)?
+            admitted = AdmittedCarriers(bindings=plan.carriers)
+            publish_binary(inputs.joinpath("native-carriers.crumb"), admitted.encode()?)?
             trace(f"native carriers admitted: unit={handoff.unit} count={len(plan.carriers)}")
         if handoff.objects != "":
             count = stage_link_objects(inputs.joinpath("records"), Path(handoff.objects), inputs.joinpath("objects"))?
@@ -457,13 +458,13 @@ pub def capture_native_macro_handoff(
 
 def read_handoff(receipt: Path, packet: Path, mut inputs: BorrowedMut[GrantInputs]) -> Result[Handoff, str]:
     """Resolve the producer's compact receipt without decoding or serializing the lowered plan again."""
-    data = read_json(receipt)?
-    digest = required_text(data, "packet_digest")?
-    if required_text(data, "schema")? != REACH_SCHEMA or digest != file_digest(packet)?:
+    data = decode_native_macro_reach(read_bytes(receipt)?)?
+    digest = data.packet_digest
+    if digest != file_digest(packet)?:
         return Err("native macro handoff receipt does not identify its original packet")
-    project = Path(required_text(data, "project_root")?)
-    macros = text_items(data, "macros")?
-    artifacts = text_items(data, "artifacts")?
+    project = Path(data.project_root)
+    macros = data.macros
+    artifacts = data.artifacts
     if len(macros) == 0 or len([path for path in macros if path not in artifacts]) > 0:
         return Err("native macro handoff names a macro outside its selected artifacts")
     mut digests: list[str] = []
@@ -473,35 +474,34 @@ def read_handoff(receipt: Path, packet: Path, mut inputs: BorrowedMut[GrantInput
         digests.append("sha256:" + content)
         observations[path] = stamp
     mode = macro_authority(digests, project)?
-    mut carriers = optional_path(data, "carrier_store")
+    mut carriers = data.carrier_store.unwrap_or("")
     if carriers == "":
-        carriers = optional_path(data, "shared_store")
-    publication_stage = optional_path(data, "publication_stage")
-    output = Path(required_text(data, "output")?)
+        carriers = data.shared_store.unwrap_or("")
+    publication_stage = data.publication_stage.unwrap_or("")
+    output = Path(data.output)
     if publication_stage != "":
         stage = output.parent().joinpath(publication_stage)
         if not publication_stage.startswith(".incan-loaf-") or stage.name() != publication_stage:
             return Err("invalid native handoff publication staging name")
     return Ok(Handoff(
-        packet=packet, digest=digest, project=project, unit=required_text(data, "unit")?,
-        output=output, sources=optional_path(data, "captured_sources"),
-        records=optional_path(data, "plan_record_products"), report=optional_path(data, "plan_record_report"),
-        body_count_report=optional_path(data, "body_count_report"),
-        checked_stage=read_checked_stage(data, packet)?,
-        carriers=carriers, objects=optional_path(data, "shared_store"),
-        carrier_selection=data.get("carrier_selection").unwrap_or(JsonValue.null()),
-        carrier_request=data.get("carrier_request").unwrap_or(JsonValue.null()),
+        packet=packet, digest=digest, project=project, unit=data.unit,
+        output=output, sources=data.captured_sources.unwrap_or(""),
+        records=data.plan_record_products.unwrap_or(""), report=data.plan_record_report.unwrap_or(""),
+        body_count_report=data.body_count_report.unwrap_or(""),
+        checked_stage=read_checked_stage(data.checked_stage.unwrap_or(""), packet)?,
+        carriers=carriers, objects=data.shared_store.unwrap_or(""),
+        carrier_selection=data.carrier_selection,
+        carrier_request=data.carrier_request,
         artifacts=MacroArtifacts(paths=macros, native_reads=artifacts, digests=digests, authority=mode),
         macro_observations=observations,
-        reads=text_items(data, "source_paths")?, args=text_items(data, "rustc_args")?,
-        linked_archives=text_items(data, "linked_archives")?, tools=text_items(data, "link_tools")?,
-        library=required_flag(data, "library")?, publication_stage=publication_stage, diagnostics=native_diagnostics()?,
+        reads=data.source_paths, args=data.rustc_args,
+        linked_archives=data.linked_archives, tools=data.link_tools,
+        library=data.library, publication_stage=publication_stage, diagnostics=native_diagnostics()?,
     ))
 
 
-def read_checked_stage(data: JsonValue, packet: Path) -> Result[str, str]:
+def read_checked_stage(name: str, packet: Path) -> Result[str, str]:
     """Admit only the request's own checked staging directory beside its authenticated packet."""
-    name = optional_path(data, "checked_stage")
     if name == "":
         return Ok("")
     directory = Path(name)
@@ -517,12 +517,10 @@ pub def prepare_detached_native_handoff(packet: Path) -> Result[None, str]:
     manifest = packet.parent().joinpath(packet.stem() + ".rustc-checked-stage")
     if not manifest.is_file():
         return Ok(None)
-    data = read_json(manifest)?
-    if required_text(data, "schema")? != "incan.oven.native-checked-stage/1":
-        return Err("unsupported detached native staging manifest")
-    if required_text(data, "packet_digest")? != file_digest(packet)?:
+    data = decode_native_checked_stage(read_bytes(manifest)?)?
+    if data.packet_digest != file_digest(packet)?:
         return Err("detached native staging manifest does not identify its original packet")
-    selected = read_checked_stage(data, packet)?
+    selected = read_checked_stage(data.checked_stage, packet)?
     if selected == "":
         return Err("detached native receipt has no checked staging directory")
     staging = Path(selected)
@@ -533,18 +531,6 @@ pub def prepare_detached_native_handoff(packet: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def text_items(data: JsonValue, name: str) -> Result[list[str], str]:
-    """Read an ordered array of paths or arguments from the native receipt."""
-    return Ok([string_value(value)? for value in required_items(data, name)?])
-
-
-def optional_path(data: JsonValue, name: str) -> str:
-    """Decode an optional request path where a null field selects no material."""
-    if let Some(value) = data.get(name):
-        return value.as_str().unwrap_or("")
-    return ""
-
-
 model WorkerGrant:
     """The fixed external reads and program choices, before adding the worker's private exchange."""
 
@@ -553,7 +539,7 @@ model WorkerGrant:
     execute: list[str]
     linker_options: list[str]
     sdk: str
-    carriers: list[JsonValue]
+    carriers: list[tuple[str, str]]
 
 
 def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[str]) -> Result[WorkerGrant, str]:
@@ -590,7 +576,7 @@ def worker_grant(handoff: Handoff, toolchain: Toolchain, sdk_selection: Option[s
         executable.append(companion.0)
         options = []
     reads.extend(link_tool_libraries(executable[2:]))
-    mut carriers: list[JsonValue] = []
+    mut carriers: list[tuple[str, str]] = []
     mut carrier_directories: list[str] = []
     if handoff.carriers != "":
         chosen = admit_carriers(

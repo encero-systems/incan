@@ -87,6 +87,7 @@ from bakery_records import (
     encode_fact,
     encode_unit_variants,
     executable_member,
+    is_earlier_form,
     layout_claim,
     layout_directory,
     macro_invocation_receipt,
@@ -94,6 +95,7 @@ from bakery_records import (
     record_key,
     staging_root,
     store_failure,
+    stored_unit_variants,
 )
 from bakery_roots import collect, preview_collection
 from rust_macro_files import macro_receipt_name
@@ -178,6 +180,24 @@ pub def find_launch_executable_payload(store: Path, identity: str, name: str, di
     return executable_payload_for(store, identity, name, digest, ExecutablePayloadDemand.Launch(name))
 
 
+pub def find_earlier_executable_payload(
+    store: Path, identity: str, name: str, digest: str,
+) -> Result[Option[Fact], str]:
+    """
+    Find an executable baked with a compiler receipt in its earlier form. Only the release step that retains the
+    evidence of a build its base toolchain made asks for one; every build finds no such unit.
+    """
+    value = match unit_row(store, identity)?:
+        Some(found) => found
+        None => return Ok(None)
+    for variant in stored_unit_variants(value)?:
+        if variant.fact.identity == identity and is_earlier_form(variant.fact):
+            if let Some(file) = executable_member(variant.fact):
+                if file.path == name and file.digest == digest:
+                    return Ok(Some(checked_fact(store, variant.fact)?))
+    return Ok(None)
+
+
 def executable_payload_for(
     store: Path, identity: str, name: str, digest: str, demand: ExecutablePayloadDemand,
 ) -> Result[Option[Fact], str]:
@@ -219,13 +239,20 @@ def find_pinned_executable(
 
 def read_unit(store: Path, identity: str) -> Result[list[UnitVariant], str]:
     """Read the unit and every alternative from one current Store snapshot."""
+    match unit_row(store, identity)?:
+        Some(value) => return checked_rows(identity, value)
+        None => return Ok([])
+
+
+def unit_row(store: Path, identity: str) -> Result[Option[bytes], str]:
+    """The stored row of a unit in the current Store snapshot."""
     view = snapshot(store).map_err(store_failure)?
     key = record_key(identity)
     note_graph_demand("baked-unit", view, key)
     match store_lookup(view, key).map_err(store_failure)?:
-        Lookup.Found(value) => return checked_rows(identity, owned(value))
-        Lookup.Deleted => return Ok([])
-        Lookup.Absent => return Ok([])
+        Lookup.Found(value) => return Ok(Some(owned(value)))
+        Lookup.Deleted => return Ok(None)
+        Lookup.Absent => return Ok(None)
 
 
 def checked_rows(identity: str, value: bytes) -> Result[list[UnitVariant], str]:
@@ -394,6 +421,8 @@ def prior_fact(store: Path, identity: str) -> Result[Option[Fact], str]:
         None => return Ok(None)
         Some(value) =>
             variants = checked_rows(identity, value)?
+            if len(variants) == 0:
+                return Ok(None)
             mut largest = variants[0].fact.clone()
             for variant in variants[1:]:
                 if fact_bytes(variant.fact) > fact_bytes(largest):
@@ -801,12 +830,15 @@ pub def bind_selected_library(store: Path, marker: ViewSelection, fact: Fact) ->
 pub def library_fact(store: Path, marker: ViewSelection) -> Result[Option[Fact], str]:
     """
     Verify a frozen layout's exact payload snapshot or find a project's current unit in the selected Bakery.
-    An absent project unit is a publication miss. Damaged facts and payloads are integrity errors.
+    An absent project unit is a publication miss, and so is a layout of a unit in an earlier form. Damaged facts and
+    payloads are integrity errors.
     """
     if marker.recorded_layout() is not None:
         match decode_fact(marker.snapshot):
             Err(reason) => return Err(f"invalid library layout fact {marker.layout}: {reason}")
             Ok(fact) =>
+                if is_earlier_form(fact):
+                    return Ok(None)
                 if (
                     marker.identity != fact.identity
                     or marker.layout != marker.scheme.layout(fact)?

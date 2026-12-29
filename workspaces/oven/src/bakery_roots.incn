@@ -5,15 +5,15 @@ from rust::std::fs import remove_dir_all
 from store_selection_records import read_binding
 from std.fs import Path
 from bakery_records import (
-    Fact, UnitVariant, claim_file, decode_unit_variants, layout_claim, layout_directory, name_key, record_key,
-    staging_root, store_failure,
+    Fact, UnitVariant, claim_file, decode_fact, is_earlier_form, layout_claim, layout_directory, name_key, record_key,
+    staging_root, store_failure, stored_unit_variants,
 )
 from bakery_link_inputs import LinkInputs, collect_link_inputs
 from keyed_test_scopes import KeyedScopes, collect_keyed_scopes
 from bakery_selection_roots import (
     missing_project_views, native_selection_roots, retire_missing_projects, stale_standalone_selectors,
 )
-from bakery_views import layout_names
+from bakery_views import layout_names, read_view
 from compiler_evaluation_history import settle_evaluation_history
 from editor_view_owners import retire_unowned_editors
 from engine_proof_lifetime import settle_legacy_proofs
@@ -22,11 +22,12 @@ from home_paths import TOOLCHAIN
 from graph_bindings import retire_graph_bindings, write_graph_bindings
 from native_source_admissions import retire_unreached_admissions
 from observation import trace
+from rust_macro_files import EARLIER_MACRO_RECEIPT
 from sealed_set import payload_record_prefixes, payload_references as sealed_payload_references
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import (
-    Lookup, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get, keys_with_prefix,
-    owned, read_frame, stage_delete,
+    Lookup, PreparedPayload, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, delete, get,
+    keys_with_prefix, owned, read_frame, stage_delete,
 )
 from pub::incan_platform.store.collection import (
     PayloadMarking, PayloadWitnesses, StoredPayload, collect_selected_records, inspect_payloads,
@@ -39,7 +40,7 @@ from pub::incan_platform.store.segment_reads import begin_segment_reads, end_seg
 from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
 from pub::incan_platform.store.registrations import RegistrationSlot
-from store_path_conversion import claim as claim_key, snapshot, store_path
+from store_path_conversion import claim as claim_key, pin_payload, snapshot, store_path
 from storage_admission import Collectable, read_reservations, release, tree_bytes
 from bakery_registration import (
     canonical_digest, registration_index, registration_lock,
@@ -94,7 +95,8 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     """
     # 1. Retire vanished projects before tracing the surviving selections that keep units.
     _ = retire_missing_projects(snapshot(store).map_err(store_failure)?)?
-    expired, ownership = expire_unregistered(store, installed)?
+    # The pins of replaced installed libraries last until the payload sweeps below are done.
+    expired, ownership, pinned = expire_unregistered(store, installed)?
     trace(
         f"bakery {store.0}: registration collection (keep-days {keep_days} unused), expired {expired.records}/{expired.roots}",
     )
@@ -268,12 +270,19 @@ model ProjectSlots:
         return superseded
 
 
-def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expired, PayloadWitnesses], str]:
-    """Retire unregistered units in publication order and carry their checked ownership into the payload mark."""
+def expire_unregistered(
+    store: Path, installed: list[Path],
+) -> Result[tuple[Expired, PayloadWitnesses, list[PreparedPayload]], str]:
+    """
+    Retire unregistered units in publication order and carry their checked ownership into the payload mark, with the
+    pins of the payloads that only a replaced installed library names.
+    """
     graph_writes = write_graph_bindings(store)?
     guard = registration_lock(store)?
     mut order = PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(store))).map_err(store_failure)?
     registrations = read_registrations(store)?
+    # Listed before the snapshot: a layout is bound after its unit is stored, so no listed layout's unit is missing.
+    earlier = earlier_layouts(store)?
     current = order.home().map_err(store_failure)?
     units = unit_inventory(current, true)?
     facts = units.facts
@@ -283,6 +292,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
     stale = stale_standalone_selectors(current, live, expired, registrations.uses)?
     remove_expired_records(order, current, expired, stale)?
     remove_expired_layouts(store, facts, expired)?
+    pinned = settle_replaced_layouts(store, earlier, facts, installed, registrations.leased)?
     # Link inputs leave while the lock keeps new producers out.
     producing = running_producer(store, facts, registrations.leased)?
     link_inputs = collect_link_inputs(store, facts, expired, producing)?
@@ -299,7 +309,7 @@ def expire_unregistered(store: Path, installed: list[Path]) -> Result[tuple[Expi
         kept=len(facts) - len(expired), records=len(expired), roots=len(registrations.orphaned),
         tests_superseded=superseded, link_inputs=link_inputs, keyed_scopes=keyed_scopes,
     )
-    return Ok((counts, units.ownership))
+    return Ok((counts, units.ownership, pinned))
 
 
 def running_producer(store: Path, facts: Borrowed[dict[str, list[Fact]]], leased: list[str]) -> Result[str, str]:
@@ -332,6 +342,54 @@ def remove_expired_layouts(
                 if layout_directory(canonical, layout).is_dir():
                     remove_layout(canonical, layout)?
     return Ok(None)
+
+
+def earlier_layouts(store: Path) -> Result[list[str], str]:
+    """The layouts bound with a compiler receipt in its earlier form, told by that member's name alone."""
+    libraries = store.joinpath("libraries")
+    mut found: list[str] = []
+    if libraries.is_dir():
+        for entry in io_result(libraries.iterdir())?:
+            receipt = entry.joinpath(EARLIER_MACRO_RECEIPT)
+            if receipt.is_symlink() or receipt.is_file():
+                found.append(entry.name())
+    return Ok(found)
+
+
+def settle_replaced_layouts(
+    store: Path, earlier: list[str], facts: Borrowed[dict[str, list[Fact]]], installed: list[Path], leased: list[str],
+) -> Result[list[PreparedPayload], str]:
+    """
+    Settle the earlier-form layouts whose unit a build has since baked again, so no stored row names them any more. One
+    that holds an installed library, or whose unit a running program leases, stays: its payloads are pinned while the
+    returned descriptors live. Any other is removed. A layout whose own row is still stored follows that row.
+    """
+    mut pinned: list[PreparedPayload] = []
+    if len(earlier) == 0:
+        return Ok(pinned)
+    mut stored: set[str] = set()
+    for identity in facts.keys():
+        for fact in facts[identity]:
+            if is_earlier_form(fact):
+                for name in layout_names(fact)?:
+                    stored.add(name)
+    canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
+    linked = installed_layouts(store, installed)
+    for layout in earlier:
+        directory = layout_directory(canonical, layout)
+        if layout in stored or not directory.is_dir():
+            continue
+        view = read_view(directory)?
+        used = match view:
+            Some(selection) => selection.identity in leased
+            None => false
+        if layout not in linked and not used:
+            remove_layout(canonical, layout)?
+            continue
+        if let Some(selection) = view:
+            for file in decode_fact(selection.snapshot)?.files:
+                pinned.append(pin_payload(store, file.digest).map_err(store_failure)?)
+    return Ok(pinned)
 
 
 def remove_layout(store: Path, layout: str) -> Result[None, str]:
@@ -388,11 +446,7 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
     The units whose library layouts in `store` hold an installed library: the installation is their root, even after
     the checkout a relink built them from is gone.
     """
-    libraries = store.joinpath("libraries").0
-    mut layouts: set[str] = set()
-    for library in installed:
-        if library.parent().parent().0 == libraries:
-            layouts.add(library.parent().name())
+    layouts = installed_layouts(store, installed)
     if len(layouts) == 0:
         return Ok([])
     mut units: list[str] = []
@@ -400,6 +454,16 @@ def installed_units(store: Path, installed: list[Path], facts: dict[str, list[Fa
         if installed_layout(facts[identity], layouts)?:
             units.append(identity)
     return Ok(units)
+
+
+def installed_layouts(store: Path, installed: list[Path]) -> set[str]:
+    """The names of the layouts in `store` that hold an installed library."""
+    libraries = store.joinpath("libraries").0
+    mut layouts: set[str] = set()
+    for library in installed:
+        if library.parent().parent().0 == libraries:
+            layouts.add(library.parent().name())
+    return layouts
 
 
 def installed_layout(variants: Borrowed[list[Fact]], layouts: Borrowed[set[str]]) -> Result[bool, str]:
@@ -681,7 +745,7 @@ def unit_payloads(variants: Borrowed[list[UnitVariant]]) -> list[str]:
 
 def checked_variants(key: str, value: bytes) -> Result[list[UnitVariant], StoreError]:
     """Return no ownership for an older unit form; validate every current fact before collection can unlink."""
-    variants = decode_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
+    variants = stored_unit_variants(value).map_err((detail) => failure(StoreFailure.Integrity, key, detail))?
     for variant in variants:
         if record_key(variant.fact.identity) != key:
             return Err(failure(StoreFailure.Integrity, key, "unit names another identity"))

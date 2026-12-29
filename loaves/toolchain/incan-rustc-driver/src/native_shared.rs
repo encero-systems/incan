@@ -22,12 +22,13 @@ use crate::adapter::DriverError;
 use crate::identity::DriverIdentity;
 
 type Inputs = Vec<(PathBuf, String)>;
-type Record = (PathBuf, String, Inputs);
+
 /// Content identities already proved for an exact filesystem generation in this resident compiler worker.
 static CONTENT_IDENTITIES: LazyLock<Mutex<HashMap<(PathBuf, String), String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) mod governed;
+pub(crate) mod wire;
 
 /// One shared carrier and the exact native inputs whose implementations it already carries.
 struct Library {
@@ -36,7 +37,6 @@ struct Library {
 }
 
 /// The exact native recipe and the input generations that must survive a carrier's compilation.
-#[derive(serde::Deserialize, serde::Serialize)]
 struct Recipe {
     key: String,
     inputs: Inputs,
@@ -264,17 +264,17 @@ fn prepared(
     // ---- Exact recipe and publication lock ----
     let home = installed.home.as_deref();
     let recipe = recipe(root, artifact, identity, store, installed, shared)?;
-    let index = store.join(format!("{}.json", recipe.key));
+    let index = store.join(format!("{}.carrier.crumb", recipe.key));
     let lock = File::options()
         .create(true)
         .read(true)
         .write(true)
-        .open(store.join(format!(".{}.json.incan.lock", recipe.key)))
+        .open(store.join(format!(".{}.carrier.crumb.incan.lock", recipe.key)))
         .map_err(io_error)?;
     lock.lock().map_err(io_error)?;
 
     // ---- Completed native evidence ----
-    if let Some(library) = cached(&index, &recipe, home, &identity.target) {
+    if let Some(library) = cached(&index, &recipe, home, &identity.target)? {
         return Ok(library);
     }
 
@@ -303,8 +303,15 @@ fn staging_folder(store: &Path) -> std::io::Result<tempfile::TempDir> {
 }
 
 /// Install a completed carrier's index in one step, also while another process reads the earlier one.
-fn write_index(index: &Path, record: &Record) -> std::io::Result<()> {
-    crate::adapter::stable_link::whole_file::publish(index, [serde_json::to_vec(record)?])
+fn write_index(index: &Path, path: &Path, stamp: String, inputs: &Inputs) -> Result<(), DriverError> {
+    let record = internal_models::CarrierIndex {
+        path: wire::path(path)?,
+        stamp,
+        inputs: wire::inputs(inputs)?,
+    };
+    let encoded = incan_semantics_core::incan_call!(internal_models::encode_carrier_index(&record))
+        .map_err(|why| refusal(&why))?;
+    crate::adapter::stable_link::whole_file::publish(index, [encoded]).map_err(io_error)
 }
 
 /// Bind a carrier recipe to its exact input generation, pinned compiler, target, SDK and preceding carriers.
@@ -426,26 +433,42 @@ fn link_tools(sdk: &str, target: &str, installed: &InstalledNative) -> Result<Ve
     ])
 }
 
+/// Name the index that stops the build, so its reader knows which file to remove.
+fn unreadable_index(index: &Path, why: &str) -> DriverError {
+    refusal(&format!(
+        "{}: unreadable native carrier index: {why}; remove this file to build the carrier again",
+        index.display()
+    ))
+}
+
 /// Reuse only a completed carrier and transitive native inputs whose complete filesystem generations still match.
-fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>, target: &str) -> Option<Library> {
-    let (path, stamp, inputs): Record = serde_json::from_slice(&fs::read(index).ok()?).ok()?;
-    let path = located(&path, home);
-    let inputs = inputs
-        .iter()
-        .map(|(input, generation)| (located(input, home), generation.clone()))
+fn cached(index: &Path, recipe: &Recipe, home: Option<&Path>, target: &str) -> Result<Option<Library>, DriverError> {
+    let encoded = match fs::read(index) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(unreadable_index(index, &error.to_string())),
+    };
+    // Earlier stored forms are absent. They never reach a value decoder.
+    if !encoded.starts_with(b"CRMB") {
+        return Ok(None);
+    }
+    let record = incan_semantics_core::incan_call!(internal_models::decode_carrier_index(&encoded))
+        .map_err(|why| unreadable_index(index, &why))?;
+    let path = located(Path::new(&record.path), home);
+    let inputs = record
+        .inputs
+        .into_iter()
+        .map(|(input, generation)| (located(Path::new(&input), home), generation))
         .collect::<Inputs>();
-    if path.file_name()?.to_str()? != carrier_file_name(&recipe.key, target)
-        || path.parent()?.parent()? != index.parent()?
+    if path.file_name().and_then(|name| name.to_str()) != Some(carrier_file_name(&recipe.key, target).as_str())
+        || path.parent().and_then(Path::parent) != index.parent()
+        || !recipe.inputs.iter().all(|input| inputs.contains(input))
+        || observed(&path).ok().is_none_or(|(_, stamp)| stamp != record.stamp)
+        || !unchanged(&inputs)
     {
-        return None;
+        return Ok(None);
     }
-    if !recipe.inputs.iter().all(|input| inputs.contains(input)) {
-        return None;
-    }
-    if observed(&path).ok()?.1 != stamp || !unchanged(&inputs) {
-        return None;
-    }
-    Some(Library { path, inputs })
+    Ok(Some(Library { path, inputs }))
 }
 
 /// A shared carrier has one public native root; earlier carriers enter as ordinary extern crates for rustc's
@@ -699,8 +722,7 @@ fn publish(store: &Path, index: &Path, library: Library, home: Option<&Path>) ->
         .iter()
         .map(|(input, generation)| (recorded(input, home), generation.clone()))
         .collect::<Inputs>();
-    let record = (recorded(&path, home), stamp, inputs);
-    write_index(index, &record).map_err(io_error)?;
+    write_index(index, &recorded(&path, home), stamp, &inputs)?;
     Ok(Library {
         path,
         inputs: library.inputs,
@@ -807,7 +829,7 @@ mod staging_tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let store = tempfile::tempdir()?;
-        let index = store.path().join("key.json");
+        let index = store.path().join("key.carrier.crumb");
         std::fs::write(&index, "old")?;
         // Read sharing alone: the holder lets nobody replace the file.
         let holder = std::fs::OpenOptions::new().read(true).share_mode(1).open(&index)?;
@@ -815,8 +837,12 @@ mod staging_tests {
             std::thread::sleep(std::time::Duration::from_millis(150));
             drop(holder);
         });
-        write_index(&index, &(PathBuf::from("carrier"), "stamp".into(), Vec::new()))?;
-        assert_eq!(std::fs::read_to_string(&index)?, r#"["carrier","stamp",[]]"#);
+        write_index(&index, std::path::Path::new("carrier"), "stamp".into(), &Vec::new())?;
+        let encoded = std::fs::read(&index)?;
+        let record = incan_semantics_core::incan_call!(internal_models::decode_carrier_index(&encoded))?;
+        assert_eq!(record.path, "carrier");
+        assert_eq!(record.stamp, "stamp");
+        assert!(record.inputs.is_empty());
         release.join().map_err(|_| "the holder failed")?;
         Ok(())
     }
@@ -877,17 +903,41 @@ mod relocation_tests {
         fs::create_dir_all(input.parent().ok_or("input has no directory")?)?;
         fs::create_dir_all(&staged)?;
         fs::write(&input, b"runtime")?;
+        let transitive = installed.join("toolchains/0.6.0/native/libtransitive.rlib");
+        fs::write(&transitive, b"transitive")?;
         let key = "0".repeat(64);
         let name = format!("libincan_debug_shared_{}.dylib", &key[..16]);
         fs::write(staged.join(&name), b"carrier")?;
         let store = installed.join("cache/native-shared");
-        let index = store.join(format!("{key}.json"));
+        let index = store.join(format!("{key}.carrier.crumb"));
         let library = Library {
             path: staged.join(&name),
-            inputs: vec![observed(&input)?],
+            inputs: vec![observed(&input)?, observed(&transitive)?],
         };
+        // A former index is absent even when it occupies the current selector; only this carrier is reproduced.
+        fs::write(&index, b"[\"old carrier\",\"generation\",[]]")?;
+        let recipe_before = Recipe {
+            key: key.clone(),
+            inputs: vec![observed(&input)?],
+            linker: None,
+        };
+        assert!(cached(&index, &recipe_before, Some(&installed), "aarch64-apple-darwin")?.is_none());
         publish(&store, &index, library, Some(&installed))?;
-        assert!(!fs::read_to_string(&index)?.contains(installed.to_str().ok_or("home is not text")?));
+        let encoded = fs::read(&index)?;
+        let record = incan_semantics_core::incan_call!(internal_models::decode_carrier_index(&encoded))?;
+        let home = installed.to_str().ok_or("home is not text")?;
+        assert_eq!(record.inputs.len(), 2);
+        for path in std::iter::once(&record.path).chain(record.inputs.iter().map(|(path, _)| path)) {
+            assert!(!path.contains(home), "{path} names the home it was recorded in");
+        }
+        assert!(cached(&index, &recipe_before, Some(&installed), "aarch64-apple-darwin")?.is_some());
+        fs::write(&index, &encoded[..encoded.len() - 1])?;
+        let refused = match cached(&index, &recipe_before, Some(&installed), "aarch64-apple-darwin") {
+            Ok(_) => return Err("a truncated current index was read".into()),
+            Err(error) => format!("{error:?}"),
+        };
+        assert!(refused.contains(&format!("{key}.carrier.crumb")), "{refused}");
+        fs::write(&index, &encoded)?;
 
         let moved = scratch.path().join("home");
         fs::rename(&installed, &moved)?;
@@ -900,11 +950,11 @@ mod relocation_tests {
         };
         let store = moved.join("cache/native-shared");
         let read = cached(
-            &store.join(format!("{}.json", recipe.key)),
+            &store.join(format!("{}.carrier.crumb", recipe.key)),
             &recipe,
             Some(&moved),
             "aarch64-apple-darwin",
-        )
+        )?
         .ok_or("carrier derived again")?;
         assert!(read.path.starts_with(&store) && read.path.ends_with(&name));
         Ok(())

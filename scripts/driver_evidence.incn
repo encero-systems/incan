@@ -15,6 +15,10 @@ from check_support import io_result, json_result, make_directory, read, required
 from release_paths import placed_path
 
 
+# The compiler receipt's member name before it was a typed record (see `release_tool_protocols`).
+const SEED_ERA_MACRO_RECEIPT: str = "macro-compiler.json"
+
+
 pub model DriverEvidence:
     """One compiler-qualified evidence directory, its retained unit count and logical byte size."""
 
@@ -39,7 +43,7 @@ pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) 
 
 
 pub def retain_driver_build_evidence(
-    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path,
+    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path, earlier_receipts: bool,
 ) -> Result[DriverEvidence, str]:
     """Retain the selected build's diagnostics under its compiler and sysroot identities before cleanup."""
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
@@ -51,6 +55,7 @@ pub def retain_driver_build_evidence(
     target = source.joinpath("loaves/toolchain/incan-rustc-driver/target/incan/rust/release")
     retained = retain_driver_evidence(
         target, executable, companion, output, sysroot.joinpath(program_name("bin/rustc")), sysroot, sdk_settings,
+        earlier_receipts,
     )?
     append_bytes(output.joinpath("timings.tsv"), "driver-unit-evidence", retained.bytes)?
     return Ok(retained)
@@ -64,6 +69,7 @@ pub def retain_driver_evidence(
     compiler: Path,
     sysroot: Path,
     sdk_settings: Path,
+    earlier_receipts: bool = false,
 ) -> Result[DriverEvidence, str]:
     """
     Retain a successful driver build's local Rust-unit identities and dependency scans as qualification evidence.
@@ -86,8 +92,8 @@ pub def retain_driver_evidence(
     if len(units) == 0:
         return Err(f"driver build retained no Rust library dependency scans: {target.0}")
 
-    binary = retain_binary_evidence(executable, directory)?
-    linker = retain_binary_evidence(companion, directory)?
+    binary = retain_binary_evidence(executable, directory, earlier_receipts)?
+    linker = retain_binary_evidence(companion, directory, earlier_receipts)?
     DriverUnits(qualification=qualification, units=units, binary=binary, companion=linker).write(manifest)?
     bytes = tree_bytes(directory)?
     return Ok(
@@ -140,7 +146,7 @@ pub def verify_driver_binary(binary: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def retain_binary_evidence(binary: Path, evidence: Path) -> Result[RetainedBinary, str]:
+def retain_binary_evidence(binary: Path, evidence: Path, earlier_receipts: bool) -> Result[RetainedBinary, str]:
     """Retain the selected executable's scan and any governed compiler receipt."""
     scan = dependency_scan(binary)
     binary_digest = digest(binary)?
@@ -155,7 +161,8 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[RetainedBinar
     make_directory(destination)?
     scan_name = f"{binary.name()}.d"
     io_result(destination.joinpath(scan_name).write_bytes(scan_bytes))?
-    receipt = binary.parent().joinpath(driver_macro_receipt_name(binary.name()))
+    members = [entry.name() for entry in io_result(binary.parent().iterdir())?]
+    receipt = binary.parent().joinpath(retained_receipt_name(binary.name(), members, earlier_receipts))
     if receipt.is_file():
         _ = io_result(receipt.copy(destination.joinpath(receipt.name()), true, true))?
         sdk = binary.parent().joinpath(driver_sdk_receipt_name(binary.name()))
@@ -173,7 +180,18 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[RetainedBinar
 
 pub def driver_macro_receipt_name(binary: str) -> str:
     """Name the governed compiler receipt published alongside a Rust binary."""
-    return f"{binary}.macro-compiler.json"
+    return f"{binary}.macro-compiler.crumb"
+
+
+pub def retained_receipt_name(binary: str, members: list[str], earlier_receipts: bool) -> str:
+    """
+    The receipt to retain among a driver build's `members`: the typed one, or the earlier form's sealed bytes when the
+    release's seed made the build before receipts were typed (`seed_writes_earlier_receipts`).
+    """
+    earlier = f"{binary}.{SEED_ERA_MACRO_RECEIPT}"
+    if earlier_receipts and earlier in members and driver_macro_receipt_name(binary) not in members:
+        return earlier
+    return driver_macro_receipt_name(binary)
 
 
 pub def driver_sdk_receipt_name(binary: str) -> str:

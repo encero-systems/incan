@@ -5,10 +5,12 @@ from rust::incan_std_testing import TestEnv
 from pub::incan_platform.error_text import io_result
 from bakery import library_directory, lookup
 from bakery_records import Fact
-from files import make_directory, read, write
+from files import make_directory, read_bytes, write
+from publication import publish_binary
+from pub::internal_models.native_handoff_records import MacroCompilerReceipt, decode_macro_compiler_receipt
 from home_paths import BAKERY_OVERRIDE, bakery
 from provider_body_work import ProviderBodyWork
-from rust_bakery import seal_rust
+from rust_bakery import baked_rust, seal_rust
 from rust_build import RustBuild
 from rust_macro_files import macro_receipt_name
 from rust_registry import read_registry_units
@@ -39,8 +41,9 @@ pub def test_a_second_bake_of_a_rust_library_keeps_its_stored_unit(mut env: Test
     store = bakery()?
     make_directory(store)?
     directory = root.joinpath("target/unit")
-    # 1. The second identity is what the name selects last.
     first = bake(root, FIRST, "one")?
+    assert baked_rust(store, FIRST, directory, root.0, "rust library", requires_macro_receipt=true)?
+    # 1. The second identity is what the name selects last.
     layout = library_directory(store, directory)?
     _ = bake(root, SECOND, "two")?
     assert lookup(store, "rust library")? == Some(SECOND)
@@ -49,7 +52,7 @@ pub def test_a_second_bake_of_a_rust_library_keeps_its_stored_unit(mut env: Test
     kept = [file.digest for file in again.files] == [file.digest for file in first.files]
     assert kept, "a second bake replaced the stored unit"
     assert library_directory(store, directory)?.0 == layout.0, "a second bake gave the library another layout"
-    assert read(directory.joinpath(macro_receipt_name()))? == "one"
+    assert decode_macro_compiler_receipt(read_bytes(directory.joinpath(macro_receipt_name()))?)?.compiler == "one"
     assert lookup(store, "rust library")? == Some(FIRST), "the name still selects the unit baked in between"
     # 3. A damaged unit is neither kept in use nor silently replaced.
     library = [file for file in first.files if file.path == "libunit.rlib"][0]
@@ -72,7 +75,10 @@ def bake(root: Path, identity: str, receipt: str) -> Result[Fact, str]:
     evidence = directory.joinpath(macro_receipt_name())
     if evidence.exists():
         io_result(evidence.unlink())?
-    write(evidence, receipt)?
+    publish_binary(evidence, MacroCompilerReceipt(
+        unit="unit", compiler=receipt, invocation="invocation", diagnostics="diagnostics", mode="governed",
+        macros=[], policy=[], terminal="success", containment=None, sdk=None,
+    ).encode()?)?
     return seal_rust(
         bakery()?, identity, "rust library", "producer", [], directory, outputs, [evidence], root.0, [],
     )

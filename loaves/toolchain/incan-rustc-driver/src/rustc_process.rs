@@ -1,6 +1,5 @@
 //! Resume positioned native handoffs and bind governed linker inputs.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use incan_driver::loaf_publication::StagedLoafPublication;
@@ -10,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::DriverIdentity;
 use crate::native_macro_reach::NativeMacroReach;
+use crate::native_shared::wire;
+use std::io::Write;
 
 /// The selected products' independent authority, retained across an optional native handoff.
 #[derive(Clone, Serialize, Deserialize)]
@@ -79,34 +80,38 @@ impl MacroHandoff<'_> {
                 .as_ref()
                 .is_some_and(crate::native_shared::governed::Selection::needs_producer)
         });
-        let receipt = serde_json::json!({
-            "schema": "incan.oven.native-macro-reach/1",
-            "carrier_request": carrier_request,
-            "carrier_selection": carrier_selection,
-            "packet_digest": hex::encode(digest),
-            "checked_stage": self.checked_stage,
-            "artifacts": reach.artifacts,
-            "macros": reach.macros,
-            "output": self.output,
-            "unit": self.unit,
-            "project_root": self.project,
-            "source_paths": self.source_paths,
-            "captured_sources": self.captured_sources,
-            "plan_record_report": self.plan_record_report,
-            "plan_record_products": self.plan_record_products,
-            "body_count_report": self.body_count_report,
-            "shared_store": self.shared_store,
-            "carrier_store": self.installed.store,
-            "link_tools": self.installed.tools,
-            "rustc_args": self.rustc_args,
-            "linked_archives": self.linked_archives,
-            "library": self.kind == UnitKind::Library,
-            "publication_stage": self.publication.map(StagedLoafPublication::directory_name),
-        });
+        let receipt = internal_models::NativeMacroReach {
+            carrier_request: carrier_request.as_ref().map(|request| request.record()).transpose()?,
+            carrier_selection: carrier_selection.map(|selection| selection.record()).transpose()?,
+            packet_digest: hex::encode(digest),
+            checked_stage: wire::optional(self.checked_stage)?,
+            artifacts: wire::path_list(&reach.artifacts)?,
+            macros: wire::path_list(&reach.macros)?,
+            output: wire::path(self.output)?,
+            unit: self.unit.to_owned(),
+            project_root: wire::path(self.project)?,
+            source_paths: self.source_paths.to_vec(),
+            captured_sources: wire::optional(self.captured_sources)?,
+            plan_record_report: wire::optional(self.plan_record_report)?,
+            plan_record_products: wire::optional(self.plan_record_products)?,
+            body_count_report: wire::optional(self.body_count_report)?,
+            shared_store: wire::optional(self.shared_store)?,
+            carrier_store: wire::optional(self.installed.store.as_deref())?,
+            link_tools: wire::path_list(&self.installed.tools)?,
+            rustc_args: self.rustc_args.to_vec(),
+            linked_archives: wire::path_list(self.linked_archives)?,
+            library: self.kind == UnitKind::Library,
+            publication_stage: self
+                .publication
+                .map(StagedLoafPublication::directory_name)
+                .map(str::to_owned),
+        };
         let path = self.packet.with_extension("rustc-macro-reach");
         let parent = path.parent().ok_or("native handoff receipt has no parent directory")?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut staged, &receipt)?;
+        staged.write_all(&incan_semantics_core::incan_call!(
+            internal_models::encode_native_macro_reach(&receipt)
+        )?)?;
         crate::adapter::publish_staged(staged, &path)?;
         Ok(())
     }
@@ -288,7 +293,9 @@ pub(crate) fn place_governed_link(
     let Some(published) = shared_store.take() else {
         return Ok(None);
     };
-    let admitted = serde_json::from_reader(File::open(inputs.join("native-carriers.json"))?)?;
+    let encoded = std::fs::read(inputs.join("native-carriers.crumb"))?;
+    let admitted = incan_semantics_core::incan_call!(internal_models::decode_admitted_carriers(&encoded))?;
+    let admitted = wire::native_bindings(admitted.bindings);
     installed.store = None;
     let placed = outputs
         .join("cache/objects")
