@@ -77,6 +77,7 @@ from oven_test_sources import listed_tests, loaf_tests
 from oven_test_permissions import permission_test_options, tests_run_as_root
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
+from bounded_child import ChildPoll, poll_child
 from release_processes import (
     ReleaseMember,
     ReleaseTermination,
@@ -858,7 +859,7 @@ def poll_active_once(
                 failed.append(item.position)
             completed = true
             continue
-        match item.child.borrow_mut().try_wait():
+        match poll_child(item.child, item.started, item.timeout_seconds):
             Err(error) =>
                 message = f"cannot poll {invocation_name(item)}: {error}"
                 report_invocation_failure(item, message)
@@ -868,7 +869,7 @@ def poll_active_once(
                     failed.append(item.position)
                 stopped = true
                 completed = true
-            Ok(Some(status)) =>
+            Ok(ChildPoll.Exited(status)) =>
                 # The root has exited, so a probe now reaches nothing through it: the members observed stand.
                 succeeded = status.success()
                 if not succeeded:
@@ -888,42 +889,41 @@ def poll_active_once(
                         stopped = true
                 stopped = stopped or len(errors) > 0
                 completed = true
-            Ok(None) =>
-                if item.timeout_seconds > 0 and item.started.elapsed().as_secs() >= item.timeout_seconds:
-                    message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
-                    report_invocation_failure(item, message)
-                    errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
-                    if let Err(error) = record_timeout(item, message):
-                        errors.append(error)
-                    failed.append(item.position)
-                    stopped = len(errors) > 0 or item.position >= ignored_prefix
-                    completed = true
-                else:
-                    elapsed_ms = int(item.started.elapsed().as_millis())
-                    probe = custody_due(item.probed_ms, elapsed_ms)
-                    custody = running_custody(item, probe)
-                    mut probed_ms = item.probed_ms.clone()
-                    if probe:
-                        probed_ms = Some(elapsed_ms)
-                    running.append(
-                        Running(
-                            position=item.position,
-                            reservation=item.reservation,
-                            timeout_seconds=item.timeout_seconds,
-                            name=item.name,
-                            log=item.log,
-                            started=item.started,
-                            child=item.child,
-                            members=custody.members,
-                            census_error=custody.census_error,
-                            worker=item.worker,
-                            probed_ms=probed_ms,
-                            trace_span=item.trace_span,
-                            shared=item.shared,
-                            scratch=item.scratch,
-                            execution=item.execution,
-                        ),
-                    )
+            Ok(ChildPoll.Expired) =>
+                message = f"{TIMEOUT_LOG_PREFIX}{invocation_name(item)} after {item.timeout_seconds}s"
+                report_invocation_failure(item, message)
+                errors += settle_invocation(oven, item, trace, true, "timeout", None).errors
+                if let Err(error) = record_timeout(item, message):
+                    errors.append(error)
+                failed.append(item.position)
+                stopped = len(errors) > 0 or item.position >= ignored_prefix
+                completed = true
+            Ok(ChildPoll.Running) =>
+                elapsed_ms = int(item.started.elapsed().as_millis())
+                probe = custody_due(item.probed_ms, elapsed_ms)
+                custody = running_custody(item, probe)
+                mut probed_ms = item.probed_ms.clone()
+                if probe:
+                    probed_ms = Some(elapsed_ms)
+                running.append(
+                    Running(
+                        position=item.position,
+                        reservation=item.reservation,
+                        timeout_seconds=item.timeout_seconds,
+                        name=item.name,
+                        log=item.log,
+                        started=item.started,
+                        child=item.child,
+                        members=custody.members,
+                        census_error=custody.census_error,
+                        worker=item.worker,
+                        probed_ms=probed_ms,
+                        trace_span=item.trace_span,
+                        shared=item.shared,
+                        scratch=item.scratch,
+                        execution=item.execution,
+                    ),
+                )
     if stopped or len(errors) > 0:
         errors += stop_owned_children(oven, running, trace)
         failed += [item.position for item in running if item.scratch != ""]

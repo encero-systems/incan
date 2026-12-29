@@ -22,6 +22,7 @@ from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, traced_result
 from release_census_fields import parse_baseline_keys, positive_or_zero, reference_census_jobs
+from bounded_child import ChildPoll, deadline_elapsed, poll_child
 from release_processes import (
     decimal, exception_status, observe_release_processes, stop_child_process_tree,
 )
@@ -654,27 +655,26 @@ def poll_background_step(step: BackgroundStep, timeout_seconds: int, end_work: b
     Observe one child once, fully settling a terminal status or an expired deadline. An expired step's engine work ends
     with it, unless the caller ends it once no sibling step shares the Bakery.
     """
-    polled = step.child.borrow_mut().try_wait()
+    polled = poll_child(step.child, step.started, timeout_seconds)
     match polled:
-        Ok(Some(status)) =>
+        Ok(ChildPoll.Exited(status)) =>
             code = status_code(status)
             finish_step_trace(step.trace, step.span, child_outcome(status), Some(code))?
             return Ok(Some(code))
-        Ok(None) =>
-            if expired(step, timeout_seconds):
-                reason = f"{step.name} timed out after {timeout_seconds}s"
-                stopped = stop_background(step, "timeout")
-                if end_work:
-                    return traced_result(Err(reason), stopped.and_then((_) => end_step_work(step)))
-                return traced_result(Err(reason), stopped)
-            return Ok(None)
+        Ok(ChildPoll.Expired) =>
+            reason = f"{step.name} timed out after {timeout_seconds}s"
+            stopped = stop_background(step, "timeout")
+            if end_work:
+                return traced_result(Err(reason), stopped.and_then((_) => end_step_work(step)))
+            return traced_result(Err(reason), stopped)
+        Ok(ChildPoll.Running) => return Ok(None)
         Err(error) =>
             return traced_result(Err(f"cannot wait for {step.name}: {error}"), stop_background(step, "poll-error"))
 
 
 def expired(step: Borrowed[BackgroundStep], timeout_seconds: int) -> bool:
     """Whether the step has run for its whole deadline."""
-    return timeout_seconds > 0 and step.started.elapsed().as_secs() >= timeout_seconds
+    return deadline_elapsed(step.started, timeout_seconds)
 
 
 def end_step_work(step: Borrowed[BackgroundStep]) -> Result[None, str]:
