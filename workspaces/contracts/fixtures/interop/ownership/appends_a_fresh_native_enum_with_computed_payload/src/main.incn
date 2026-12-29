@@ -1,5 +1,6 @@
 # behavior: Native enum payloads may be computed or inferred; narrowed members keep types at value boundaries (#2251)
 # expect-stdout:
+#   1
 #   node
 
 """Exercise native payload context and narrowed enum members alongside computed payloads."""
@@ -27,6 +28,11 @@ def union_ready() -> Poll[list[int]] | str:
     return Poll.Ready([])
 
 
+def nonempty_union_ready() -> Poll[list[int]] | str:
+    """Construct the original nonempty native union reproduction without an inference hole."""
+    return Poll.Ready([1])
+
+
 def ready_count(value: Poll[list[int]]) -> int:
     """Read the typed native payload, preserving the pending alternative."""
     match value:
@@ -50,6 +56,11 @@ def main() -> None:
     choice = union_ready()
     assert not isinstance(choice, str)
     check_narrowed_members()
+    selected = nonempty_union_ready()
+    if isinstance(selected, str):
+        println("wrong")
+    else:
+        println(ready_count(selected))
     # 2. Computed payloads retain the existing owned construction behavior.
     names = ["node"]
     mut values: list[Attribute] = []

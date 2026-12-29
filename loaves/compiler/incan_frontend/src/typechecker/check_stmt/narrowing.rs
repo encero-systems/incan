@@ -49,8 +49,15 @@ impl TypeChecker {
         {
             let (expected_display, actual_display) =
                 self.diagnostic_argument_types(&expected, &return_ty, self.symbols.current_return_display());
-            self.errors
-                .push(errors::return_type_mismatch(&expected_display, &actual_display, span));
+            let error = errors::return_type_mismatch(&expected_display, &actual_display, span);
+            let error = if return_ty.is_union() {
+                error.with_hint(
+                    "Handle or narrow the incompatible union member with match or isinstance before returning it",
+                )
+            } else {
+                error
+            };
+            self.errors.push(error);
         }
         if let (Some(e), Some(expected)) = (expr, self.symbols.current_return_type().cloned()) {
             if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {

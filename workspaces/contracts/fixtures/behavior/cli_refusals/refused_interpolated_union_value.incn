@@ -1,5 +1,11 @@
-# behavior: interpolating a union value in an f-string is refused at check time until the value is narrowed
+# behavior: union display and native member arguments are refused at check time until the value is narrowed
 # expect-diagnostic: INCAN-T0103
+# expect-diagnostic: INCAN-T0001
+
+"""Refuse union display and native arguments until a branch proves the member type."""
+
+from rust::std::task import Poll
+
 
 def parse(flag: bool) -> int | str:
     if flag:
@@ -10,3 +16,15 @@ def parse(flag: bool) -> int | str:
 def main() -> None:
     value = parse(true)
     println(f"value={value}")
+
+
+def count_ready(value: Poll[list[int]]) -> int:
+    """Observe a concrete native enum independently of the union that carries it."""
+    match value:
+        Poll.Ready(items) => return len(items)
+        Poll.Pending => return -1
+
+
+def count_unnarrowed(value: Poll[list[int]] | str) -> int:
+    """Refuse the argument because the text alternative cannot supply a native enum."""
+    return count_ready(value)
