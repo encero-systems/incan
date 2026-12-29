@@ -55,10 +55,14 @@ pub def prepare_registry_generation(
     transition: Option[RegistryPinTransition] = None,
 ) -> Result[PreparedRegistryGeneration, str]:
     """Stage a full checked generation before the release names it in its toolchain manifest."""
-    if len(producers) == 0:
+    # A transition that only withdraws entries changes the generation without a publisher result.
+    mut withdrawn: set[str] = match transition:
+        Some(planned) => set(list(planned.withdrawn.keys()))
+        None => set()
+    if len(producers) == 0 and len(withdrawn) == 0:
         return Err("a registry generation requires at least one publisher result")
     retired: set[str] = match transition:
-        Some(planned) => set(list(planned.entries.keys()))
+        Some(planned) => planned.retired()
         None => set()
     manifest = toolchain.joinpath("toolchain.json")
     manifest_digest = digest(manifest)?
@@ -69,6 +73,8 @@ pub def prepare_registry_generation(
     mut additions: Dict[str, RegistryEntry] = {}
     mut carried = [row for row in closure_rows(old, "units")? if manifest_string(row, "entry")? not in retired]
     mut products: Dict[str, JsonValue] = {}
+    # A retired entry the candidate pins compile again under the same identity, from their own source binding.
+    mut rebound: set[str] = set()
     for key in prior_entries.keys():
         if key not in retired:
             products[key] = prior_entries[key].external
@@ -80,10 +86,14 @@ pub def prepare_registry_generation(
         for unit in closure_rows(new, "units")?:
             entry = manifest_string(unit, "entry")?
             if entry in retired:
-                return Err(f"the candidate publisher reused the retired registry entry {entry}")
+                # A moved pin retires its source binding: the same compiled identity under the new binding is the same
+                # sources and stays. An entry whose binding did not change had to change itself and did not.
+                if not rebinds_source(prior_entries[entry].row, unit)?:
+                    return Err(f"the candidate publisher reused the retired registry entry {entry}")
+                rebound.add(entry)
             active = entries[entry]
             require_new_payload(active)?
-            if entry in prior_entries:
+            if entry in prior_entries and entry not in rebound:
                 require_same_entry(prior_entries[entry], active)?
             elif entry in additions:
                 require_same_entry(additions[entry], active)?
@@ -109,8 +119,14 @@ pub def prepare_registry_generation(
     replacements: Option[Dict[str, str]] = match transition:
         Some(planned) => Some(planned.replacements(issued_entries)?)
         None => None
+    # An offered entry the offers now ask for with other features leaves the selection without a replacement.
+    if let Some(planned) = transition:
+        for entry in planned.superseded(issued_entries)?:
+            withdrawn.add(entry)
+    # A rebound entry keeps its place in the selection.
+    withdrawn = set([entry for entry in list(withdrawn) if entry not in rebound])
     selection = merge_registry_selection(
-        registry_selection(toolchain, current)?, prior_entries, additions, replacements,
+        registry_selection(toolchain, current)?, prior_entries, additions, replacements, withdrawn,
     )?
 
     # The combined documents and both entry sets are checked before creating a new registry namespace.
@@ -139,6 +155,51 @@ def require_selected_links(added: Dict[str, RegistryEntry], externs: Dict[str, J
             if linked not in externs:
                 return Err(f"published registry entry {entry} links unselected entry {linked}")
     return Ok(None)
+
+
+pub def select_publisher_view(toolchain: Path, generation: str, retired: set[str]) -> Result[JsonValue, str]:
+    """
+    Select the admitted registry without the `retired` entries while the candidate's request is locked and published,
+    so the publisher compiles them again instead of reusing a unit whose binding still matches. Kept units never link a
+    retired entry, so the view is complete. Returns the manifest to restore before the generation is prepared.
+    """
+    manifest = toolchain.joinpath("toolchain.json")
+    current = read_json(manifest)?
+    old_closure = selected_document(toolchain, current, "registry_units")?
+    old = read_json(old_closure)?
+    prior_entries = registry_entries(old, old_closure.parent())?
+    mut closure_fields = json_result(old.expect_object())?
+    closure_fields["units"] = JsonValue.array(
+        [row for row in closure_rows(old, "units")? if manifest_string(row, "entry")? not in retired],
+    )
+    closure_fields["externs"] = JsonValue.object(
+        {key: prior_entries[key].external for key in prior_entries.keys() if key not in retired},
+    )
+    preferred = registry_selection(toolchain, current)?
+    mut selection_fields = json_result(preferred.expect_object())?
+    selection_fields["units"] = JsonValue.array(
+        [row for row in closure_rows(preferred, "units")? if manifest_string(row, "entry")? not in retired],
+    )
+    root = toolchain.joinpath(generation)
+    io_result(root.mkdir(false, false))?
+    place_registry_entries(root, old_closure.parent(), {}, prior_entries, retired)?
+    closure = root.joinpath("closure.json")
+    selection = root.joinpath("selected.json")
+    write_json(closure, JsonValue.object(closure_fields))?
+    write_json(selection, JsonValue.object(selection_fields))?
+    select_registry_generation(toolchain, generation, PreparedRegistryGeneration(
+        manifest_sha256=digest(manifest)?, closure_sha256=digest(closure)?, selected_sha256=digest(selection)?,
+        issued_entries=[],
+    ))?
+    return Ok(current)
+
+
+pub def restore_registry_manifest(toolchain: Path, previous: JsonValue, view: str) -> Result[None, str]:
+    """Select again the registry `previous` names once the publisher's `view` has served, and remove the view."""
+    staged = toolchain.joinpath("toolchain.json.registry-next")
+    write_json(staged, previous)?
+    _ = io_result(staged.move(toolchain.joinpath("toolchain.json")))?
+    return io_result(toolchain.joinpath(view).remove_tree())
 
 
 pub def select_registry_generation(
@@ -252,9 +313,12 @@ def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[N
 
 def merge_registry_selection(
     prior: JsonValue, old_entries: Dict[str, RegistryEntry], new_entries: Dict[str, RegistryEntry],
-    replacements: Option[Dict[str, str]],
+    replacements: Option[Dict[str, str]], withdrawn: set[str],
 ) -> Result[JsonValue, str]:
-    """Keep the stage's preferences through a pin transition and enroll all products of a new supply."""
+    """
+    Keep the stage's preferences through a pin transition and enroll all products of a new supply. A `withdrawn` entry
+    leaves the selection without a replacement.
+    """
     if manifest_string(prior, "schema")? != CLOSURE_SCHEMA:
         return Err("the admitted seed registry selects an unexpected producer schema")
     mut selected: list[JsonValue] = []
@@ -272,7 +336,7 @@ def merge_registry_selection(
             Some(transition) =>
                 if entry in transition:
                     preferred.add(transition[entry])
-                else:
+                elif entry not in withdrawn:
                     selected.append(row)
             None =>
                 if binding_key(old_entries[entry].row)? not in compiled_bindings:
@@ -283,6 +347,14 @@ def merge_registry_selection(
     mut fields = json_result(prior.expect_object())?
     fields["units"] = JsonValue.array(selected)
     return Ok(JsonValue.object(fields))
+
+
+def rebinds_source(retired: JsonValue, issued: JsonValue) -> Result[bool, str]:
+    """Whether `issued` was compiled from another source binding than the `retired` row: issuer, revision or archive."""
+    for field in ["registry", "revision", "checksum"]:
+        if optional_string(retired, field)? != optional_string(issued, field)?:
+            return Ok(true)
+    return Ok(false)
 
 
 def binding_key(row: JsonValue) -> Result[str, str]:
@@ -310,7 +382,7 @@ def place_registry_entries(
     for key in sorted([key for key in old_entries.keys() if key not in retired]):
         source = old_entries[key].directory
         io_result(root.joinpath(source.name()).symlink_to(source))?
-    for key in sorted([key for key in additions.keys() if key not in old_entries]):
+    for key in sorted([key for key in additions.keys() if key not in old_entries or key in retired]):
         source = additions[key].directory
         _ = io_result(source.move(root.joinpath(source.name())))?
     sources = prior.joinpath("sources")

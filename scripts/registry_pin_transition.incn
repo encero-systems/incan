@@ -1,47 +1,204 @@
 """
 Find exactly the admitted registry bindings a release must compile again: those a pin change invalidates, and those
-whose inherited library names a path of a build host.
+whose inherited library names a path of a build host. What the candidate compiles is decided by the line, through its
+offers and the links of the units it keeps; an inherited unit is only a source of reuse.
+
+- An inherited library nothing kept links and no offer asks for is retired without a replacement.
+- An inherited library nothing kept links but an offer asks for is requested with exactly what the offers ask for. Its
+  old unit is replaced when the result has its recorded features, and otherwise retired.
+- A library a kept unit links is requested as that unit recorded the link, with one issued replacement.
 """
 
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import io_result, json_result, required_items, required_text
 from registry_checksums import PreparedRegistrySupply, moved_registry_source, prepare_seed_registry
 from release_helpers import optional_string
 from relocation_host_paths import HostPath, host_scan, learned_host_paths
 
 
+pub model OfferedRequest:
+    """The union of what the line's offers ask for at one package version."""
+
+    pub loaf: str
+    pub version: str
+    pub features: list[str]
+    pub defaults: bool
+
+    pub def coordinate(self) -> str:
+        """The `loaf@version` the offers name."""
+        return self.loaf + "@" + self.version
+
+
+pub model RefreshDemand:
+    """One source request of the refresh in one profile, as the line asks for it."""
+
+    pub loaf: str
+    pub version: str
+    pub profile: str
+    pub features: list[str]
+    pub defaults: bool
+
+
 pub model RegistryPinTransition:
-    """The invalidated compiled entries and the source requests that replace them."""
+    """
+    The invalidated compiled entries, the source requests that replace them, the inherited entries retired without a
+    replacement because nothing kept links them and no offer asks for them, and the offered entries requested as the
+    offers ask.
+    """
 
     pub entries: Dict[str, JsonValue]
     pub roots: list[JsonValue]
+    pub withdrawn: Dict[str, JsonValue]
+    pub parents: Dict[str, list[str]]
+    pub demands: Dict[str, RefreshDemand]
+    pub reasons: Dict[str, str]
 
     pub def needed(self) -> bool:
         """Whether the candidate needs a new registry generation before compiling."""
-        return len(self.entries) != 0
+        return len(self.entries) != 0 or len(self.withdrawn) != 0
+
+    pub def retired(self) -> set[str]:
+        """Every stage entry the new generation no longer carries, replaced or withdrawn."""
+        mut retired = set(list(self.entries.keys()))
+        for entry in self.withdrawn.keys():
+            retired.add(entry)
+        return retired
+
+    pub def requested(self) -> list[RefreshDemand]:
+        """The offers' requests for the offered entries, in entry order."""
+        return [self.demands[entry] for entry in sorted(list(self.demands.keys()))]
+
+    pub def withdrawal_notes(self) -> Result[list[str], str]:
+        """One line per withdrawn entry: its name, version, profile and why it has no replacement."""
+        mut notes: list[str] = []
+        for entry in sorted(list(self.withdrawn.keys())):
+            notes.append(note(self.withdrawn[entry], entry, self.reasons.get(entry, "nothing links it"))?)
+        return Ok(notes)
+
+    pub def superseded(self, published: list[JsonValue]) -> Result[list[str], str]:
+        """The offered entries whose features the offers no longer ask for and that no published unit succeeds."""
+        mut found: list[str] = []
+        for entry in sorted(list(self.demands.keys())):
+            if self.successor(entry, published)? == "":
+                found.append(entry)
+        return Ok(found)
+
+    pub def feature_notes(self, published: list[JsonValue]) -> Result[list[str], str]:
+        """One line per offered entry whose recorded features the offers no longer ask for."""
+        bindings = issued_bindings(published)?
+        mut notes: list[str] = []
+        for entry in sorted(list(self.demands.keys())):
+            row = self.entries[entry]
+            if len(bindings.get(binding(row)?, [])) != 0:
+                continue
+            successor = self.successor(entry, published)?
+            mut outcome = "no unit of the offers' request succeeds it"
+            if successor != "":
+                outcome = f"the offers' request compiled {successor} in its place"
+            notes.append(note(row, entry, f"its features are no longer asked for; {outcome}")?)
+        return Ok(notes)
+
+    pub def successor(self, entry: str, published: list[JsonValue]) -> Result[str, str]:
+        """
+        The unit that replaces an offered entry: the one with its exact binding, or else the one unit the offers'
+        request compiled at its version, domain, target and profile. Empty when there is none.
+        """
+        row = self.entries[entry]
+        exact = issued_bindings(published)?.get(binding(row)?, [])
+        if len(exact) == 1:
+            return Ok(exact[0])
+        if len(exact) > 1:
+            return Err(f"expected one replacement for {entry}, found {len(exact)}")
+        key = placement(row)?
+        mut found: list[str] = []
+        for unit in published:
+            if required_text(unit, "registry")? != "" and placement(unit)? == key:
+                found.append(required_text(unit, "entry")?)
+        if len(found) > 1:
+            return Err(f"the offers' request compiled {len(found)} units in place of {entry}")
+        if len(found) == 1:
+            return Ok(found[0])
+        return Ok("")
 
     pub def replacements(self, published: list[JsonValue]) -> Result[Dict[str, str], str]:
-        """Map every retired entry to its unique issued replacement with the same compilation demand."""
-        mut bindings: Dict[str, list[str]] = {}
-        for row in published:
-            if required_text(row, "registry")? != "":
-                key = binding(row)?
-                if key not in bindings:
-                    bindings[key] = []
-                bindings[key].append(required_text(row, "entry")?)
+        """
+        Map every retired entry to its unique issued replacement with the same compilation demand. An offered entry
+        is replaced by its successor under the offers' request, and has none when that request compiled none.
+        """
+        bindings = issued_bindings(published)?
         mut replacements: Dict[str, str] = {}
         for entry in sorted(list(self.entries.keys())):
+            if entry in self.demands:
+                successor = self.successor(entry, published)?
+                if successor != "":
+                    replacements[entry] = successor
+                continue
             row = self.entries[entry]
             matches = bindings.get(binding(row)?, [])
             if len(matches) != 1:
                 loaf = required_text(row, "loaf")?
                 version = required_text(row, "version")?
                 profile = required_text(row, "profile")?
-                return Err(f"expected one replacement for {loaf} {version} ({profile}, {entry}), found {len(matches)}")
+                mut linked = ""
+                links = self.parents.get(entry, [])
+                if len(links) != 0:
+                    linked = ", linked by " + ", ".join(sorted(links))
+                return Err(
+                    f"expected one replacement for {loaf} {version} ({profile}, {entry}{linked}), found {len(matches)}",
+                )
             replacements[entry] = matches[0]
         return Ok(replacements)
+
+
+def note(row: JsonValue, entry: str, reason: str) -> Result[str, str]:
+    """Name a retired entry and why it has no replacement."""
+    loaf = required_text(row, "loaf")?
+    version = required_text(row, "version")?
+    profile = required_text(row, "profile")?
+    return Ok(f"retired {loaf} {version} ({profile}, {entry}) without a replacement: {reason}")
+
+
+def issued_bindings(published: list[JsonValue]) -> Result[Dict[str, list[str]], str]:
+    """Index the issued published units by their compilation demand."""
+    mut bindings: Dict[str, list[str]] = {}
+    for row in published:
+        if required_text(row, "registry")? != "":
+            key = binding(row)?
+            if key not in bindings:
+                bindings[key] = []
+            bindings[key].append(required_text(row, "entry")?)
+    return Ok(bindings)
+
+
+pub def offered_requests(offers: list[RegistryOffer]) -> list[OfferedRequest]:
+    """Join the offers at each package version: the union of their features, defaults when any asks for them."""
+    mut packages: Dict[str, RegistryOffer] = {}
+    mut features: Dict[str, list[str]] = {}
+    mut defaults: Dict[str, bool] = {}
+    for offer in offers:
+        coordinate = offer.request.loaf + "@" + offer.version
+        if coordinate not in packages:
+            packages[coordinate] = offer
+            features[coordinate] = []
+            defaults[coordinate] = false
+        mut joined = features[coordinate].clone()
+        for feature in offer.request.features:
+            if feature not in joined:
+                joined.append(feature)
+        features[coordinate] = joined
+        if offer.request.default_features:
+            defaults[coordinate] = true
+    mut requests: list[OfferedRequest] = []
+    for coordinate in sorted(list(packages.keys())):
+        package = packages[coordinate]
+        requests.append(OfferedRequest(
+            loaf=package.request.loaf, version=package.version, features=sorted(features[coordinate]),
+            defaults=defaults[coordinate],
+        ))
+    return requests
 
 
 pub def prepare_registry_transition(
@@ -50,13 +207,15 @@ pub def prepare_registry_transition(
     """
     Admit the stage with its own policy before planning any replacement from the candidate's policy. An inherited
     library that names a path of this build host, the folder holding the candidate or the builder's home, is compiled
-    again too, with the path mappings the publisher passes today; a clean one is carried as before.
+    again too, with the path mappings the publisher passes today, when a kept unit links it or an offer asks for it;
+    otherwise it is retired without a replacement. A clean one is carried as before.
     """
     stage = prepare_seed_registry(toolchain, stage_pins.unwrap_or(candidate.pins), candidate.offers, target)?
     relocating = relocating_entries(stage, toolchain.joinpath("registry"), learned_host_paths([toolchain.0]))?
+    offered = offered_requests(candidate.offers)
     if stage_pins is None:
-        return planned_transition(required_items(stage, "units")?, relocating)
-    return registry_pin_transition(stage, candidate.pins, relocating)
+        return planned_transition(required_items(stage, "units")?, [], relocating, offered)
+    return registry_pin_transition(stage, candidate.pins, relocating, offered)
 
 
 pub def relocating_entries(closure: JsonValue, directory: Path, hosts: list[HostPath]) -> Result[list[str], str]:
@@ -77,51 +236,128 @@ pub def relocating_entries(closure: JsonValue, directory: Path, hosts: list[Host
 
 
 pub def registry_pin_transition(
-    closure: JsonValue, pins: JsonValue, relocating: list[str] = [],
+    closure: JsonValue, pins: JsonValue, relocating: list[str] = [], offered: list[OfferedRequest] = [],
 ) -> Result[RegistryPinTransition, str]:
     """
     Plan a transition from the already admitted stage closure to the candidate source policy.
 
     1. Find source bindings that moved in their own checksum domain, beside the `relocating` entries.
-    2. Follow their exact reverse dependency edges once, keeping the roots that can request the replacement graph.
+    2. Settle which old units the line still keeps, then follow the exact reverse dependency edges once, keeping the
+       roots that can request the replacement graph.
     """
     # 1. Legacy rows compare upstream packages. Issued rows compare their publisher, revision and archive.
     checksums = json_result(pins.require("checksums"))?
     units = required_items(closure, "units")?
-    mut pending = relocating.clone()
+    mut moved: list[str] = []
     for row in units:
         if moved_registry_source(row, pins, checksums)?:
-            pending.append(required_text(row, "entry")?)
-    return planned_transition(units, pending)
+            moved.append(required_text(row, "entry")?)
+    return planned_transition(units, moved, relocating, offered)
 
 
-def planned_transition(units: list[JsonValue], seeds: list[str]) -> Result[RegistryPinTransition, str]:
-    """Retire the `seeds` entries and every compiled parent that links one, and name the roots to request."""
-    mut pending = seeds.clone()
-    if len(pending) == 0:
-        return Ok(RegistryPinTransition(entries={}, roots=[]))
+def planned_transition(
+    units: list[JsonValue], moved: list[str], relocating: list[str], offered: list[OfferedRequest],
+) -> Result[RegistryPinTransition, str]:
+    """
+    Retire the `moved` and kept `relocating` entries and every compiled parent that links one, withdraw the entries
+    nothing kept links and no offer asks for, request the offered entries nothing kept links as the offers ask, and
+    name the roots to request.
 
-    # 2. A compiled parent needs replacing even if its own archive is unchanged.
+    An old unit stops counting as a parent once it is withdrawn or requested as the offers ask: its links were the
+    seed's choices. The settlement only grows, so it ends.
+    """
+    if len(moved) == 0 and len(relocating) == 0:
+        return Ok(RegistryPinTransition(entries={}, roots=[], withdrawn={}, parents={}, demands={}, reasons={}))
     by_entry = {required_text(row, "entry")?: row for row in units}
     if len(by_entry) != len(units):
         return Err("the admitted stage registry repeats a compiled entry")
     parents = reverse_edges(by_entry)?
+    requests = {request.coordinate(): request for request in offered}
+
+    # 2. The new closure keeps an old unit only through a link of a unit it still holds or an offer.
+    mut withdrawn: Dict[str, JsonValue] = {}
+    mut reasons: Dict[str, str] = {}
+    mut demands: Dict[str, RefreshDemand] = {}
     mut affected: Dict[str, JsonValue] = {}
-    while len(pending) != 0:
-        entry = pending.pop()
-        if entry in affected:
-            continue
-        row = by_entry[entry]
-        if refused_slot(row)?:
-            continue
-        affected[entry] = row
-        pending.extend(parents.get(entry, []))
+    mut released: set[str] = set()
+    mut changed = true
+    while changed:
+        changed = false
+        released = set(list(withdrawn.keys()) + list(demands.keys()))
+        for entry in moved + relocating:
+            if entry in withdrawn or entry in demands:
+                continue
+            row = by_entry[entry]
+            if refused_slot(row)?:
+                continue
+            linked = parents.get(entry, [])
+            kept = [parent for parent in linked if parent not in released]
+            if len(kept) != 0 or coordinate(row)? in requests:
+                continue
+            # A moved seed root keeps today's replacement; a moved library only the seed's old choices linked does not.
+            if entry in relocating:
+                withdrawn[entry] = row
+                reasons[entry] = unkept_reason(len(linked) != 0, true)
+                changed = true
+            elif len(linked) != 0:
+                withdrawn[entry] = row
+                reasons[entry] = unkept_reason(true, false)
+                changed = true
+        released = set(list(withdrawn.keys()) + list(demands.keys()))
+        mut pending = [entry for entry in moved + relocating if entry not in withdrawn] + list(demands.keys())
+        affected = {}
+        while len(pending) != 0:
+            entry = pending.pop()
+            if entry in affected or entry in withdrawn:
+                continue
+            row = by_entry[entry]
+            if refused_slot(row)?:
+                continue
+            affected[entry] = row
+            pending.extend(parents.get(entry, []))
+        for entry in sorted(list(affected.keys())):
+            if entry in demands:
+                continue
+            row = affected[entry]
+            kept = [parent for parent in parents.get(entry, []) if parent not in released]
+            key = coordinate(row)?
+            if len(kept) == 0 and key in requests:
+                request = requests[key]
+                demands[entry] = RefreshDemand(
+                    loaf=request.loaf, version=request.version, profile=required_text(row, "profile")?,
+                    features=request.features, defaults=request.defaults,
+                )
+                changed = true
+
+    released = set(list(withdrawn.keys()) + list(demands.keys()))
     mut roots: list[JsonValue] = []
+    mut linking: Dict[str, list[str]] = {}
     for entry in sorted(list(affected.keys())):
         row = affected[entry]
-        if required_text(row, "domain")? == "target" or not reached_in_profile(row, parents.get(entry, []), affected)?:
+        kept = [parent for parent in parents.get(entry, []) if parent not in released]
+        linking[entry] = kept
+        if entry in demands:
+            continue
+        if required_text(row, "domain")? == "target" or not reached_in_profile(row, kept, affected)?:
             roots.append(row)
-    return Ok(RegistryPinTransition(entries=affected, roots=roots))
+    return Ok(RegistryPinTransition(
+        entries=affected, roots=roots, withdrawn=withdrawn, parents=linking, demands=demands, reasons=reasons,
+    ))
+
+
+def coordinate(row: JsonValue) -> Result[str, str]:
+    """The `loaf@version` an offer would name for `row`."""
+    return Ok(required_text(row, "loaf")? + "@" + required_text(row, "version")?)
+
+
+def unkept_reason(linked: bool, relocating: bool) -> str:
+    """Say why an old unit has no demand in the new closure."""
+    mut reason = "nothing links it"
+    if linked:
+        reason = "only units the line no longer keeps linked it"
+    if relocating:
+        return "its library names a build host and " + reason
+    return "its pin moved and " + reason
 
 
 def refused_slot(row: JsonValue) -> Result[bool, str]:
@@ -162,3 +398,8 @@ def binding(row: JsonValue) -> Result[str, str]:
     fields = [required_text(row, field)? for field in ["loaf", "version", "domain", "target", "profile"]]
     features = sorted([json_result(item.expect_str())? for item in required_items(row, "features")?])
     return Ok("|".join(fields + features))
+
+
+def placement(row: JsonValue) -> Result[str, str]:
+    """Key a unit by its package version and where it is compiled for, without its features."""
+    return Ok("|".join([required_text(row, field)? for field in ["loaf", "version", "domain", "target", "profile"]]))

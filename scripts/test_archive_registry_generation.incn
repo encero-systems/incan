@@ -5,15 +5,22 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from archive_registry_generation import (
     RegistryEntry, RegistryProducerSelection, prepare_registry_generation, require_new_payload,
+    restore_registry_manifest, select_publisher_view,
 )
-from check_support import io_result, make_directory, required_text, write
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from registry_checksums import PreparedRegistrySupply
-from registry_pin_transition import prepare_registry_transition, registry_pin_transition
+from registry_pin_transition import OfferedRequest, prepare_registry_transition, registry_pin_transition
 from release_helpers import read_json
+from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
 
 const TARGET: str = "aarch64-apple-darwin"
 const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+const MOVED_CHECKSUM: str = "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+const ISSUER: str = "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+const ARCHIVE: str = "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+const REQUESTED: str = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+const OFFERED_HEX: str = "\"crates-io/hex\", version = \"=1.0.0\", features = [\"std\"], default-features = false }"
 const ENTRIES: FrozenList[tuple[str, str]] = [
     ("crates-io/itoa", "sha256:1111111111111111111111111111111111111111111111111111111111111111"),
     ("crates-io/serde-json", "sha256:2222222222222222222222222222222222222222222222222222222222222222"),
@@ -98,6 +105,336 @@ pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_i
         Ok(_) => return Err("a unit compiled again under its retired key was admitted")
         Err(reason) => assert "reused the retired registry entry" in reason, reason
     return Ok(None)
+
+
+pub def test_an_unlinked_inherited_library_naming_a_build_folder_is_retired() -> Result[None, str]:
+    """
+    An inherited registry library that names a folder of the build host, that no unit of the closure links and that no
+    offer asks for, is retired without a replacement: no lock is asked for it, the refresh reports it, and the new
+    generation no longer carries it. An offer for it keeps it, and it is then compiled again.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    # `hex` was compiled in a store folder beside the run's own and nothing links it; `serde-json` links a clean `itoa`.
+    none: list[str] = []
+    units = [
+        unit_row(stage, "crates-io/itoa", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", ["crates-io/itoa"])?,
+        unit_row(stage, "crates-io/hex", f"{root.0}/store/entries/sha256-cc/artifacts/source/src/lib.rs", none)?,
+    ]
+    closure = stage.joinpath("closure.json")
+    write_closure(closure, units)?
+    candidate = root.joinpath("build-home/toolchain")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({"registry_units": JsonValue.string(closure.0)}))?
+    versions = JsonValue.object({"1.0.0": JsonValue.string(CHECKSUM)})
+    checksums = JsonValue.object({loaf: versions for loaf, _ in ENTRIES})
+    pins = JsonValue.object({"checksums": checksums, "source_archives": JsonValue.object({})})
+    supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[])
+    transition = prepare_registry_transition(candidate, None, supply, TARGET)?
+    hex = label_entry("crates-io/hex")
+    assert transition.needed(), "a withdrawn library left the generation unchanged"
+    assert len(transition.entries) == 0, str(sorted(list(transition.entries.keys())))
+    assert sorted(list(transition.withdrawn.keys())) == [hex], str(sorted(list(transition.withdrawn.keys())))
+    assert len(transition.roots) == 0 and len(refresh_carriers(transition.roots, "debug")?) == 0
+    notes = transition.withdrawal_notes()?
+    assert len(notes) == 1 and "retired crates-io/hex 1.0.0 (debug" in notes[0], str(notes)
+    assert "nothing links it" in notes[0], notes[0]
+    prepared = prepare_registry_generation(candidate, "refreshed", [], pins, transition=Some(transition))?
+    generation = read_json(candidate.joinpath("refreshed/closure.json"))?
+    carried = sorted([required_text(row, "entry")? for row in required_items(generation, "units")?])
+    assert carried == sorted([label_entry("crates-io/itoa"), label_entry("crates-io/serde-json")]), str(carried)
+    assert len(prepared.issued_entries) == 0
+    assert not candidate.joinpath(f"refreshed/entries/sha256-{hex[7:]}").exists()
+    selection = read_json(candidate.joinpath("refreshed/selected.json"))?
+    assert hex not in str(selection.to_json()), "the withdrawn entry stayed selected"
+    # An offer for the library keeps it, requested as the offer asks rather than with its recorded features.
+    admitted = read_json(candidate.joinpath("registry/closure.json"))?
+    offer = OfferedRequest(loaf="crates-io/hex", version="1.0.0", features=["std"], defaults=false)
+    offered = registry_pin_transition(admitted, pins, [hex], [offer])?
+    assert len(offered.withdrawn) == 0 and sorted(list(offered.entries.keys())) == [hex]
+    assert len(offered.roots) == 0 and len(offered.demands) == 1
+    carriers = refresh_carriers(offered.roots, "debug", offered.requested())?
+    assert len(carriers) == 1 and OFFERED_HEX in carriers[0], str(carriers)
+    return Ok(None)
+
+
+pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer_asks() -> Result[None, str]:
+    """
+    An inherited library nothing links but an offer asks for, recorded with features the offer no longer asks for, is
+    requested with the offer's features alone. Its old unit is succeeded by the unit that request compiles, and a
+    library only its old feature set linked is retired with no lock asked for it.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    # `serde-json` was compiled with an `old` feature that linked `itoa`; both name a store folder; `hex` is clean.
+    none: list[str] = []
+    stale = f"{root.0}/store/entries/sha256-dd/artifacts/source/src/lib.rs"
+    units = [
+        unit_row(stage, "crates-io/itoa", stale, none)?,
+        with_features(unit_row(stage, "crates-io/serde-json", stale, ["crates-io/itoa"])?, ["old", "std"])?,
+        unit_row(stage, "crates-io/hex", "source/src/lib.rs", none)?,
+    ]
+    candidate = stage_candidate(root, stage, units)?
+    pins = fixture_pins("crates-io/itoa", CHECKSUM)
+    offers = [OfferedRequest(loaf="crates-io/serde-json", version="1.0.0", features=["std"], defaults=false)]
+    admitted = admitted_stage(candidate, pins)?
+    itoa = label_entry("crates-io/itoa")
+    serde = label_entry("crates-io/serde-json")
+    transition = registry_pin_transition(admitted, pins, [itoa, serde], offers)?
+    assert sorted(list(transition.entries.keys())) == [serde], str(sorted(list(transition.entries.keys())))
+    assert sorted(list(transition.withdrawn.keys())) == [itoa], str(sorted(list(transition.withdrawn.keys())))
+    assert "only units the line no longer keeps linked it" in transition.withdrawal_notes()?[0]
+    assert len(transition.roots) == 0
+    demand = transition.demands[serde]
+    assert demand.features == ["std"] and not demand.defaults and demand.profile == "debug"
+    carriers = refresh_carriers(transition.roots, "debug", transition.requested())?
+    assert len(carriers) == 1 and "crates-io/itoa" not in carriers[0], str(carriers)
+    assert "{ loaf = \"crates-io/serde-json\", version = \"=1.0.0\", features = [\"std\"]" in carriers[0], carriers[0]
+
+    # The publisher compiles the offer's request: a new issued unit with only `std` succeeds the old one.
+    producer = root.joinpath("publisher")
+    published = issued_row(producer, "crates-io/serde-json", REQUESTED, ["std"])?
+    write_closure(producer.joinpath("closure.json"), [published])?
+    selection = RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="debug",
+    )
+    prepared = prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition))?
+    receipts = prepared.issued_entries
+    assert transition.replacements(receipts)?[serde] == REQUESTED
+    assert len(transition.superseded(receipts)?) == 0
+    notes = transition.feature_notes(receipts)?
+    assert len(notes) == 1 and "its features are no longer asked for" in notes[0] and REQUESTED in notes[0], str(notes)
+    generation = read_json(candidate.joinpath("refreshed/closure.json"))?
+    carried = sorted([required_text(row, "entry")? for row in required_items(generation, "units")?])
+    assert carried == sorted([REQUESTED, label_entry("crates-io/hex")]), str(carried)
+    chosen = str(read_json(candidate.joinpath("refreshed/selected.json"))?.to_json())
+    assert serde not in chosen and itoa not in chosen, chosen
+    return Ok(None)
+
+
+pub def test_a_moved_library_only_a_retired_chain_links_is_retired_with_it() -> Result[None, str]:
+    """
+    A library whose pin moved and that only a withdrawn inherited library links has no demand of its own and is retired
+    with that chain. Once a kept unit also links it, it is compiled again, and without a replacement the refusal names
+    that unit.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    # `hex` names a store folder, nothing links it, and it links `itoa`, whose pin moves; `serde-json` is clean.
+    none: list[str] = []
+    stale = f"{root.0}/store/entries/sha256-ee/artifacts/source/src/lib.rs"
+    units = [
+        unit_row(stage, "crates-io/itoa", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/hex", stale, ["crates-io/itoa"])?,
+    ]
+    candidate = stage_candidate(root, stage, units)?
+    admitted = admitted_stage(candidate, fixture_pins("crates-io/itoa", CHECKSUM))?
+    moved = fixture_pins("crates-io/itoa", MOVED_CHECKSUM)
+    hex = label_entry("crates-io/hex")
+    itoa = label_entry("crates-io/itoa")
+    transition = registry_pin_transition(admitted, moved, [hex])?
+    assert transition.needed() and len(transition.entries) == 0 and len(transition.roots) == 0
+    assert sorted(list(transition.withdrawn.keys())) == sorted([hex, itoa]), str(list(transition.withdrawn.keys()))
+    notes = transition.withdrawal_notes()?
+    moved_note = "its pin moved and only units the line no longer keeps linked it"
+    assert len([line for line in notes if moved_note in line]) == 1, str(notes)
+
+    # A kept unit that links the moved library keeps it in the transition, and its refusal names that unit.
+    serde = label_entry("crates-io/serde-json")
+    linked_units = [
+        unit_row(stage, "crates-io/itoa", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", ["crates-io/itoa"])?,
+        unit_row(stage, "crates-io/hex", stale, ["crates-io/itoa"])?,
+    ]
+    linked_candidate = stage_candidate(root.joinpath("linked"), stage, linked_units)?
+    linked = admitted_stage(linked_candidate, fixture_pins("crates-io/itoa", CHECKSUM))?
+    kept = registry_pin_transition(linked, moved, [hex])?
+    assert sorted(list(kept.withdrawn.keys())) == [hex], str(list(kept.withdrawn.keys()))
+    assert sorted(list(kept.entries.keys())) == sorted([itoa, serde]), str(list(kept.entries.keys()))
+    match kept.replacements([]):
+        Ok(_) => return Err("a moved library a kept unit links was retired without a replacement")
+        Err(reason) => assert f"linked by {serde}" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_moved_library_compiled_again_under_its_identity_is_bound_to_the_new_pin() -> Result[None, str]:
+    """
+    A pin move retires the source binding, not the compiled entry. When the candidate's own request compiles the moved
+    library from the new issue to the same identity, the same sources, the generation keeps that entry bound to the new
+    issue, as a new payload, and selects it. A library naming a build folder compiled again under its key is still
+    refused (the relocation test above).
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    # `hex` names a store folder and links the issued `itoa`, whose issue moves; only `hex` links it.
+    none: list[str] = []
+    itoa = label_entry("crates-io/itoa")
+    stale = f"{root.0}/store/entries/sha256-ff/artifacts/source/src/lib.rs"
+    units = [
+        issued_row(stage, "crates-io/itoa", itoa, none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/hex", stale, ["crates-io/itoa"])?,
+    ]
+    candidate = stage_candidate(root, stage, units)?
+    admitted = admitted_stage(candidate, issued_pins("1", ARCHIVE)?)?
+    moved = issued_pins("2", MOVED_CHECKSUM)?
+    hex = label_entry("crates-io/hex")
+    serde = label_entry("crates-io/serde-json")
+    transition = registry_pin_transition(admitted, moved, [hex])?
+    assert sorted(list(transition.withdrawn.keys())) == sorted([hex, itoa]), str(list(transition.withdrawn.keys()))
+    # The stage prefers every one of its units.
+    preferred = candidate.joinpath("registry/selected.json")
+    choices = [
+        JsonValue.object({"entry": JsonValue.string(unit), "domain": JsonValue.string("target")})
+        for unit in [itoa, serde, hex]
+    ]
+    write_json(preferred, JsonValue.object({
+        "schema": JsonValue.string("incan.oven.closure/1"), "units": JsonValue.array(choices),
+    }))?
+    mut manifest = json_result(read_json(candidate.joinpath("toolchain.json"))?.expect_object())?
+    manifest["registry_lock"] = JsonValue.string(preferred.0)
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object(manifest))?
+
+    # The candidate's request compiles `itoa` from the moved issue to its old identity.
+    producer = root.joinpath("publisher")
+    rebuilt = reissued(issued_row(producer, "crates-io/itoa", itoa, none)?, "2", MOVED_CHECKSUM)?
+    write_closure(producer.joinpath("closure.json"), [rebuilt])?
+    selection = RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="debug",
+    )
+    prepare_registry_generation(candidate, "refreshed", [selection], moved, transition=Some(transition))?
+    generation = read_json(candidate.joinpath("refreshed/closure.json"))?
+    rows = {required_text(row, "entry")?: row for row in required_items(generation, "units")?}
+    assert sorted(list(rows.keys())) == sorted([itoa, serde]), str(list(rows.keys()))
+    assert required_text(rows[itoa], "revision")? == "2", str(rows[itoa].to_json())
+    assert required_text(rows[itoa], "checksum")? == MOVED_CHECKSUM, str(rows[itoa].to_json())
+    placed = candidate.joinpath(f"refreshed/entries/sha256-{itoa[7:]}")
+    assert placed.is_dir() and not placed.is_symlink(), placed.0
+    chosen = str(read_json(candidate.joinpath("refreshed/selected.json"))?.to_json())
+    assert itoa in chosen and serde in chosen and hex not in chosen, chosen
+    return Ok(None)
+
+
+pub def test_the_publisher_sees_the_stage_without_its_retired_entries() -> Result[None, str]:
+    """
+    While the candidate's request is published, the selected registry holds no retired entry, so the publisher cannot
+    reuse one whose binding still matches the candidate pins; afterwards the stage is selected again and the view is
+    gone.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    none: list[str] = []
+    stale = f"{root.0}/store/entries/sha256-ab/artifacts/source/src/lib.rs"
+    units = [
+        unit_row(stage, "crates-io/itoa", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/hex", stale, ["crates-io/itoa"])?,
+    ]
+    candidate = stage_candidate(root, stage, units)?
+    admitted = admitted_stage(candidate, fixture_pins("crates-io/itoa", CHECKSUM))?
+    hex = label_entry("crates-io/hex")
+    itoa = label_entry("crates-io/itoa")
+    serde = label_entry("crates-io/serde-json")
+    transition = registry_pin_transition(admitted, fixture_pins("crates-io/itoa", MOVED_CHECKSUM), [hex])?
+    manifest = str(read_json(candidate.joinpath("toolchain.json"))?.to_json())
+    stage_manifest = select_publisher_view(candidate, "view", transition.retired())?
+    viewed = read_json(candidate.joinpath("view/closure.json"))?
+    kept = [required_text(row, "entry")? for row in required_items(viewed, "units")?]
+    assert kept == [serde], str(kept)
+    externs = str(viewed.require("externs").map_err((error) => error.message())?.to_json())
+    assert serde in externs and itoa not in externs and hex not in externs, externs
+    assert not candidate.joinpath(f"view/entries/sha256-{itoa[7:]}").is_symlink()
+    assert "view/closure.json" in read(candidate.joinpath("toolchain.json"))?
+    restore_registry_manifest(candidate, stage_manifest, "view")?
+    assert str(read_json(candidate.joinpath("toolchain.json"))?.to_json()) == manifest
+    assert not candidate.joinpath("view").exists()
+    return Ok(None)
+
+
+def issued_pins(revision: str, checksum: str) -> Result[JsonValue, str]:
+    """The fixture pins with `itoa` issued at `revision` from the archive `checksum`."""
+    pins = fixture_pins("crates-io/itoa", CHECKSUM)
+    mut archives = json_result(pins.require("source_archives").and_then((value) => value.expect_object()))?
+    archives["crates-io/itoa"] = JsonValue.object({"1.0.0": JsonValue.object({
+        "registry": JsonValue.string(ISSUER), "revision": JsonValue.string(revision),
+        "checksum": JsonValue.string(checksum),
+    })})
+    return Ok(JsonValue.object({
+        "checksums": json_result(pins.require("checksums"))?, "source_archives": JsonValue.object(archives),
+    }))
+
+
+def reissued(row: JsonValue, revision: str, checksum: str) -> Result[JsonValue, str]:
+    """`row` compiled from the issue `revision` of the archive `checksum`."""
+    mut fields = json_result(row.expect_object())?
+    fields["revision"] = JsonValue.string(revision)
+    fields["checksum"] = JsonValue.string(checksum)
+    return Ok(JsonValue.object(fields))
+
+
+def stage_candidate(root: Path, stage: Path, units: list[JsonValue]) -> Result[Path, str]:
+    """A candidate toolchain whose manifest names a stage closure of `units`."""
+    closure = stage.joinpath("closure.json")
+    write_closure(closure, units)?
+    candidate = root.joinpath("build-home/toolchain")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({"registry_units": JsonValue.string(closure.0)}))?
+    return Ok(candidate)
+
+
+def admitted_stage(candidate: Path, pins: JsonValue) -> Result[JsonValue, str]:
+    """Admit the candidate's stage with `pins` and read the closure the candidate holds."""
+    supply = PreparedRegistrySupply(pins=pins, evidence=pins, offers=[])
+    _ = prepare_registry_transition(candidate, None, supply, TARGET)?
+    return read_json(candidate.joinpath("registry/closure.json"))
+
+
+def fixture_pins(loaf: str, checksum: str) -> JsonValue:
+    """Upstream pins for the fixture packages with `loaf` at `checksum`, and the issued archive of `serde-json`."""
+    mut checksums: Dict[str, JsonValue] = {}
+    for name, _ in ENTRIES:
+        pinned = match name == loaf:
+            true => checksum
+            false => CHECKSUM
+        checksums[name] = JsonValue.object({"1.0.0": JsonValue.string(pinned)})
+    archive = JsonValue.object({
+        "registry": JsonValue.string(ISSUER), "revision": JsonValue.string("1"), "checksum": JsonValue.string(ARCHIVE),
+    })
+    archives = JsonValue.object({"crates-io/serde-json": JsonValue.object({"1.0.0": archive})})
+    return JsonValue.object({"checksums": JsonValue.object(checksums), "source_archives": archives})
+
+
+def with_features(row: JsonValue, features: list[str]) -> Result[JsonValue, str]:
+    """`row` recorded with `features`."""
+    mut fields = json_result(row.expect_object())?
+    fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in features])
+    return Ok(JsonValue.object(fields))
+
+
+def issued_row(registry: Path, loaf: str, entry: str, features: list[str]) -> Result[JsonValue, str]:
+    """An issued registry row a publisher compiled under `entry`, with the identities its receipt keeps."""
+    artifact = f"entries/sha256-{entry[7:]}/artifacts/lib{loaf[10:]}.rlib"
+    library = registry.joinpath(artifact)
+    make_directory(library.parent())?
+    write(library, "rust metadata\nsource/src/lib.rs\n")?
+    return Ok(JsonValue.object({
+        "entry": JsonValue.string(entry), "loaf": JsonValue.string(loaf), "version": JsonValue.string("1.0.0"),
+        "registry": JsonValue.string(ISSUER), "revision": JsonValue.string("1"), "checksum": JsonValue.string(ARCHIVE),
+        "domain": JsonValue.string("target"), "target": JsonValue.string(TARGET), "profile": JsonValue.string("debug"),
+        "name": JsonValue.string(loaf[10:]), "crate_hash": JsonValue.string("fixture"),
+        "artifact": JsonValue.string(artifact),
+        "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
+        "dependencies": JsonValue.array([]),
+    }))
 
 
 def write_closure(path: Path, units: list[JsonValue]) -> Result[None, str]:

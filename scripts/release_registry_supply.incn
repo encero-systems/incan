@@ -6,7 +6,8 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from archive_registry_generation import (
-    RegistryProducerSelection, prepare_registry_generation, select_registry_generation, selected_document,
+    RegistryProducerSelection, prepare_registry_generation, restore_registry_manifest, select_publisher_view,
+    select_registry_generation, selected_document,
 )
 from check_support import io_result, json_result, read, required_items, required_text, write
 from native_build import (
@@ -14,7 +15,7 @@ from native_build import (
     step,
 )
 from registry_checksums import PreparedRegistrySupply, checked_offer_document
-from registry_pin_transition import RegistryPinTransition
+from registry_pin_transition import RefreshDemand, RegistryPinTransition
 from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
@@ -26,6 +27,7 @@ from release_support import digest, write_json
 
 const GENERATION: str = "registry-release-supply"
 const REFRESH: str = "registry-pin-refresh"
+const PUBLISHER_VIEW: str = "registry-pin-publisher-view"
 
 
 pub def clear_relink_registry_scratch(lane: Path) -> Result[None, str]:
@@ -96,9 +98,15 @@ pub def refresh_registry_pins(
     Replace stale registry bindings before the candidate's first source provider builds.
 
     1. Lock the affected source demands with the conductor and publish them in their original profiles.
-    2. Require their replacements and select one checked registry generation for candidate compilation.
+    2. Require their replacements and select one checked registry generation for candidate compilation. The
+       inherited entries nothing links are retired without a replacement, each reported by name and version.
     """
-    # 1. The ordinary publisher borrows unchanged inputs from the still-admitted stage graph.
+    for note in transition.withdrawal_notes()?:
+        println(f"registry pin refresh: {note}")
+    # 1. The ordinary publisher borrows unchanged inputs from the stage graph it still keeps, never a retired entry.
+    toolchain = context.toolchain_directory()
+    retired = transition.retired()
+    stage = select_publisher_view(toolchain, PUBLISHER_VIEW, retired)?
     index_root = context.lane.joinpath(GENERATION)
     io_result(index_root.mkdir(true, false))?
     index = prepare_index(context, io_result(index_root.resolve())?, supply.pins)?
@@ -112,7 +120,9 @@ pub def refresh_registry_pins(
     mut locks: list[RegistryLock] = []
     profiles = [profile.value() for profile in standard_profiles(StandardGeneration.Candidate)]
     for profile in profiles:
-        requested = refresh_locks(context, physical, oven, environment, transition.roots, profile)?
+        requested = refresh_locks(
+            context, physical, oven, environment, transition.roots, profile, transition.requested(),
+        )?
         if len(requested) != 0:
             by_profile[profile] = requested
             locks.extend(requested)
@@ -124,9 +134,12 @@ pub def refresh_registry_pins(
         )?)
 
     # 2. The selected closure and producer choices lose the old rows together.
-    toolchain = context.toolchain_directory()
-    retired = set(list(transition.entries.keys()))
-    prepared = prepare_registry_generation(toolchain, REFRESH, producers, supply.pins, transition=Some(transition))?
+    restore_registry_manifest(toolchain, stage, PUBLISHER_VIEW)?
+    prepared = prepare_registry_generation(
+        toolchain, REFRESH, producers, supply.pins, transition=Some(transition.clone()),
+    )?
+    for note in transition.feature_notes(prepared.issued_entries)?:
+        println(f"registry pin refresh: {note}")
     select_registry_generation(toolchain, REFRESH, prepared)?
     write_json(context.evidence.joinpath(f"{REFRESH}.json"), JsonValue.object({
         "target": JsonValue.string(target),
@@ -138,17 +151,29 @@ pub def refresh_registry_pins(
     return Ok(index)
 
 
-pub def refresh_carriers(rows: list[JsonValue], profile: str) -> Result[list[str], str]:
-    """Render the profile's exact source demands, keeping conflicting feature variants in separate carriers."""
-    mut carriers: list[Dict[str, str]] = []
+pub def refresh_carriers(
+    rows: list[JsonValue], profile: str, demands: list[RefreshDemand] = [],
+) -> Result[list[str], str]:
+    """
+    Render the profile's exact source demands, keeping conflicting feature variants in separate carriers. A row is
+    requested with its recorded features; an offered demand with what the offers ask for.
+    """
+    mut requests: list[tuple[str, str]] = []
     for row in rows:
         if required_text(row, "profile")? != profile:
             continue
         loaf = required_text(row, "loaf")?
         version = required_text(row, "version")?
         features = [json_result(item.expect_str())? for item in required_items(row, "features")?]
-        request = carrier_dependency(loaf, version, sorted(features), false)?
-        key = f"{loaf}@{version}"
+        requests.append((f"{loaf}@{version}", carrier_dependency(loaf, version, sorted(features), false)?))
+    for demand in demands:
+        if demand.profile == profile:
+            dependency = carrier_dependency(demand.loaf, demand.version, sorted(demand.features), demand.defaults)?
+            requests.append((f"{demand.loaf}@{demand.version}", dependency))
+    mut carriers: list[Dict[str, str]] = []
+    for pair in requests:
+        key = pair.0
+        request = pair.1
         mut added = false
         for position in range(len(carriers)):
             mut carrier = carriers[position].clone()
@@ -169,10 +194,11 @@ pub def refresh_carriers(rows: list[JsonValue], profile: str) -> Result[list[str
 
 def refresh_locks(
     context: NativeContext, root: Path, oven: Path, environment: Dict[str, str], rows: list[JsonValue], profile: str,
+    demands: list[RefreshDemand],
 ) -> Result[list[RegistryLock], str]:
     """Lock each carrier with the ordinary command, against the candidate's authenticated source index."""
     mut locks: list[RegistryLock] = []
-    for manifest in refresh_carriers(rows, profile)?:
+    for manifest in refresh_carriers(rows, profile, demands)?:
         project = root.joinpath(f"{profile}-project-{len(locks)}")
         io_result(project.mkdir(false, false))?
         write(project.joinpath("loaf.toml"), manifest)?
