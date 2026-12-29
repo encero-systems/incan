@@ -711,10 +711,11 @@ def build_candidate_compiler(run: ReleaseRun, candidate: Candidate) -> Result[Ca
     context = native_context(run, conductor, run.paths.home)
     built, retained = retain_candidate_compiler(context, helper, relink, first)?
     evidence = retain_driver_build_evidence(run.paths.toolchain, run.paths.source, run.paths.output, built.executable, built.companion)?
-    if conductor.0 != candidate.oven.0:
+    if conductor.0 != candidate.oven.0 and first.tools.provider_home is None:
         candidate_support_closure(context, helper)?
     # The language server's and Oven's Rust closures import the release providers, so they are published first.
-    build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
+    if first.tools.provider_home is None:
+        build_standard_packages(context, helper, "candidate-", [StandardProfile.Release])?
     return Ok(Candidate(
         context=context, oven=conductor, lsp=Path(""), driver=Some(built.executable),
         driver_evidence=Some(evidence), driver_pair=Some(retained),
@@ -802,6 +803,8 @@ def retain_candidate_compiler(
     """Rebuild from the same sources only if retention found a missing native unit."""
     if let Some(pair) = build_candidate_providers(context, helper, first)?:
         return Ok((first, pair))
+    if first.tools.provider_home is not None:
+        return Err("the matched pair's producing Bakery lacks a native compiler unit; refusing a second driver build")
     mut retry = relink.clone()
     retry.log = relink.log.parent().joinpath("driver-build-missing-unit.log")
     span = begin_step_trace(context.trace, "driver-build-missing-unit")?

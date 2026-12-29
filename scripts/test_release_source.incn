@@ -2,6 +2,9 @@
 
 from host_programs import program_name
 from rust::std::time import Instant
+from rust::std::env import current_exe
+from rust::std::process import Command
+from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
@@ -93,7 +96,9 @@ def test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_
     """
     home = get_or("INCAN_HOME", "")
     assert home != "", "the release-script tests run with the installed home selected by INCAN_HOME"
-    # 1. No standard library is selected for the test, as none is for the release.
+    # 1. Compilation may need the checkout's standard library; the exact runtime case must not inherit it.
+    if get_or("INCAN_STDLIB", "") != "":
+        return check_without_selected_stdlib()
     assert get_or("INCAN_STDLIB", "") == ""
     temporary = io_result(TemporaryDirectory.try_new())?
     paths = release_paths(temporary.path().joinpath("out"))
@@ -107,6 +112,20 @@ def test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_
     require_seed_manifest_forms(run, Path(home).joinpath(program_name("bin/oven")))?
     assert not paths.home.exists()
     assert not paths.lane.exists()
+    return Ok(None)
+
+
+def check_without_selected_stdlib() -> Result[None, str]:
+    """Re-execute this exact native case without its compile-time override; no global environment is changed."""
+    executable = current_exe().map_err((error) => f"cannot locate the seed source test executable: {error}")?
+    binary = executable.to_string_lossy().into_owned()
+    name = "test_the_seed_reads_the_standard_loaves_as_the_standard_library_the_release_builds"
+    output = Command.new(binary).args(["--exact", name, "--nocapture"]).env_remove("INCAN_STDLIB").output()
+        .map_err((error) => f"cannot run the seed source case without a standard override: {error}")?
+    printed = RustString.from_utf8_lossy(output.stdout).into_owned()
+    complained = RustString.from_utf8_lossy(output.stderr).into_owned()
+    assert output.status.success(), printed + complained
+    assert "1 passed; 0 failed" in printed, "the isolated process ran no exact seed source case: " + printed
     return Ok(None)
 
 

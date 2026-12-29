@@ -16,12 +16,11 @@ from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from pub::incan_platform.resident_processes import remove_resident_scratch
 from native_build import common_environment, private_bakery, runtime_root
 from registry_checksums import REGISTRY_CHECKSUMS
-from relink_driver_identity import paired_driver_suffix
-from relink_bootstrap_check import bootstrap_builder
+from relink_driver_identity import bind_seed_version, paired_driver_suffix
+from relink_bootstrap_check import BootstrapDriver, bootstrap_builder, checked_bootstrap
 from relink import (
     CANDIDATE_HOME,
     Relink,
-    bind_seed_version,
     install_driver,
     prepare_compiler_home,
     readmit,
@@ -33,7 +32,7 @@ from relink import (
     standard_context,
     withdraw_seed_providers,
 )
-from relink_home import require_one_generation
+from relink_home import RelinkCustody, RelinkTools, require_one_generation
 from relink_test_fixture import MANIFEST_HEAD, executable, manifest_path, write_manifest
 from relink_timing import relink_timing_lines, relink_timings
 from relink_seed import native_sources_changed, select_seed_source
@@ -619,7 +618,8 @@ def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
     pins = repo.joinpath(REGISTRY_CHECKSUMS)
     make_directory(pins.parent())?
     write(pins, "{\"checksums\":{},\"source_archives\":{},\"feature_defaults\":{}}")?
-    io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
+    write(oven.joinpath("loaf.toml"), "[project]\nname = \"oven\"\n"
+        + '[project.scripts]\ntoolchain-native = "src/toolchain_native.incn"\n')?
     io_result(oven.joinpath("src/toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
     _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
     for generation in ["older", "seed", "candidate"]:
@@ -886,6 +886,17 @@ def test_a_home_whose_compiler_reads_another_unit_record_takes_the_helper_from_b
     return Ok(None)
 
 
+model ObservedBootstrapDriver with BootstrapDriver:
+    """Stop at pair binding so the fixture can prove BASE never describes a NEW-pair request."""
+
+    observed: Path
+
+    def prepare(self, home: Path, toolchain: Path) -> Result[Path, str]:
+        """Record the selected provider home, then refuse before any support producer is asked to run."""
+        write(self.observed, home.0)?
+        return Err("current pair reached provider preparation")
+
+
 def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missing() -> Result[None, str]:
     """An explicit seed supplies the helper while the driver and Oven build from the live tree."""
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -900,6 +911,7 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
     assert command_text(oven.0, ["describe-unit"])?.strip() == "described"
     write(built, "one shared executable")?
     assert read(named)? == "one shared executable" and read(oven)? == "one shared executable"
+    assert bootstrap_builder(root.joinpath("checking"), built)? == named, "a resumed pair changed its command names"
     home = observed_home(root, false)?
     relink = observed_home_relink(root, home, home_oven("unadmitted_rust"))?
     write(relink.repo.joinpath("loaves/kernel/incan_lang/relink-marker"), "working")?
@@ -910,14 +922,12 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
             assert reason.startswith("relink stopped before the driver changed, and the home is unchanged"), reason
             assert "source identity requires a replacement Oven" in reason, reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "source\nhelper:seed\ndriver:working\nbootstrap-check\noven:working\n", observed
+    assert observed == "source\nhelper:seed\ndriver:working\noven:working\n", observed
     driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
     assert digest(home.joinpath(program_name("bin/incan")))? == before, "a stopped relink replaced the Oven"
     assert not home.joinpath(CANDIDATE_HOME).exists(), "a relink without this tree's Oven started a candidate"
     # A missing record form requests the current tools; it is not exposed as a checker refusal or an installation.
-    manifest = relink.repo.joinpath("workspaces/oven/loaf.toml")
-    write(manifest, read(manifest)? + '\n[project.scripts]\ntoolchain-native = "src/toolchain_native.incn"\n')?
     missed = home_oven("unadmitted_rust").replace(
         '  echo bootstrap-check >> "$(dirname "$0")/requests"\n  exit 0\nfi',
         '  echo bootstrap-check >> "$(dirname "$0")/requests"\n  exit 75\nfi',
@@ -930,6 +940,44 @@ def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missin
             assert "source identity requires a replacement Oven" in reason, reason
             assert "home-bootstrap-check failed" not in reason, reason
     assert not home.joinpath(CANDIDATE_HOME).exists(), "a record form miss opened an installation"
+    # Already-built replacement tools select NEW before description, even when BASE libraries might be readable.
+    current = root.joinpath("current").joinpath(program_name("incan"))
+    make_directory(current.parent())?
+    executable(current, "#!/bin/sh\nexit 0\n")?
+    selected = root.joinpath("selected-provider-home")
+    context = standard_context(relink)?
+    requests = read(root.joinpath("requests"))?
+    mut tools = RelinkTools(conductor=Some(current), support=Some(current))
+    mut residents = ReleaseResidents.build(Path(relink.builder), home)
+    outcome = checked_bootstrap(relink.repo, home, context, current, "sysroot",
+                                ObservedBootstrapDriver(observed=selected), residents, tools, Path(relink.builder))
+    match outcome:
+        Ok(_) => assert false, "the fixture must stop at current-pair preparation"
+        Err(reason) => assert reason == "current pair reached provider preparation", reason
+    assert residents.oven == current, "a failed NEW handoff retained BASE cleanup"
+    assert residents.home == Path(read(selected)?), "cleanup lost the failed pair's provider home"
+    assert read(root.joinpath("requests"))? == requests, "BASE described a NEW-pair request"
+    assert not Path(read(selected)?).exists(), "a failed pair retained its temporary home"
+    # A refused NEW consumer releases BASE only after quiescence; a successful return transfers that lease.
+    leased = root.joinpath("leased-base")
+    make_directory(leased)?
+    mut custody = RelinkCustody(
+        current=residents, seed=Some(ReleaseResidents(oven=Path(relink.builder), home=leased)),
+    )
+    failure: Result[None, str] = Err("the current pair refused")
+    match custody.finish(failure, false):
+        Ok(_) => assert false, "cleanup hid the current pair's refusal"
+        Err(reason) => assert reason == "the current pair refused", reason
+    assert not leased.exists(), "a refused handoff lost its BASE input lease"
+    make_directory(leased)?
+    mut transferred = RelinkCustody(
+        current=residents, seed=Some(ReleaseResidents(oven=Path(relink.builder), home=leased)),
+    )
+    success: Result[None, str] = Ok(None)
+    transferred.finish(success, false)?
+    assert leased.is_dir(), "a successful handoff reclaimed inputs its caller still owns"
+    assert transferred.seed is None, "the conducting scope retained a transferred lease"
+    remove_resident_scratch(Path(relink.builder), leased)?
     return Ok(None)
 
 

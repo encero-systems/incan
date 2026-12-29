@@ -216,7 +216,9 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
         + '[ "$(cat "$INCAN_STDLIB/primitives/loaf.toml")" = "# checkout primitives" ] || exit 2\n'
         + "printf 'described unit\\n'\n")?
     _ = command_text("chmod", ["755", oven.0])?
-    io_result(oven.parent().joinpath("oven").symlink_to(Path("incan")))?
+    # A decoy sibling refuses: the describing program is selected explicitly.
+    fixture_file(oven.parent().joinpath("oven"), "#!/bin/sh\nexit 99\n")?
+    _ = command_text("chmod", ["755", oven.parent().joinpath("oven").0])?
     make_directory(home.joinpath("bin"))?
     io_result(home.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-check/bin/incan")))?
     driver = location.lane.joinpath("new-driver")
@@ -224,7 +226,14 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
     # The current Platform, rather than the old installation's copy, is projected on this route.
     fixture_file(location.repo.joinpath("loaves/platform/loaf.toml"), "# current Platform\n")?
     for code in [0, 1]:
-        fixture_file(driver, "#!/bin/sh\nif [ \"$1\" = --library-forms ]; then echo current; exit 0; fi\n"
+        fixture_file(driver, "#!/bin/sh\n"
+            + f"[ \"$INCAN_HOME\" = '{home.0}' ] || exit 2\n"
+            + '[ "$SELFBUILD_HOME" = "$INCAN_HOME" ] || exit 2\n'
+            + f"[ \"$OVEN_ENGINE_BINARY\" = '{oven.0}' ] || exit 2\n"
+            + '[ "$SELFBUILD_OVEN" = "$OVEN_ENGINE_BINARY" ] || exit 2\n'
+            + '[ "$INCAN_BAKERY" = "$INCAN_HOME/bakery" ] || exit 2\n'
+            + '[ -z "$SELFBUILD_SEED_DRIVER_HOME" ] || exit 2\n'
+            + "if [ \"$1\" = --library-forms ]; then echo current; exit 0; fi\n"
             + "[ \"$1\" = --check ] || exit 2\n"
             + f"printf '%s\\n' \"$@\" > '{observed.0}'\n"
             + f"[ \"$(cat \"$2\")\" = 'described unit' ] || exit 2\nexit {code}\n")?
@@ -243,6 +252,11 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
     _ = command_text("chmod", ["755", driver.0])?
     request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
     assert check_home_bootstrap(location, request)? == BOOTSTRAP_RECORD_MISS
+    # A refused current-form admission is preserved; it never becomes a missing producer or a checker retry.
+    fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --library-forms ] || exit 99\n"
+        + "echo 'current library form is malformed' >&2\nexit 1\n")?
+    _ = command_text("chmod", ["755", driver.0])?
+    assert check_home_bootstrap(location, request)? == 1
     assert len([entry for entry in io_result(location.lane.iterdir())?
                 if entry.name().startswith(".bootstrap-check-")]) == 0, "a form miss retained its projection"
     return Ok(None)

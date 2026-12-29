@@ -37,7 +37,8 @@ from release_run import Candidate, ReleaseRun, release_step, require_release_ste
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST
 from release_programs import bundle_programs
 from release_receipts import phase
-from relink import bind_seed_version, seed_candidate_toolchain, withdraw_seed_providers
+from relink import seed_candidate_toolchain, withdraw_seed_providers
+from relink_driver_identity import bind_seed_version
 from relink_seed_standard import seed_standard_context
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [

@@ -7,6 +7,7 @@ from std.fs import Path
 from check_support import write_stderr
 from relink import Relink, relink_arguments, run_bootstrap
 from relink_install_mode import DriverInstall, driver_install, installs
+from relink_home import remove_pair_home
 from relink_support_check import (
     CHECK_BEFORE_OPTION, CHECK_COMPILER_OPTION, CHECK_RUST_OPTION, SINCE_OPTION, SUPPORT_OPTION, batch_loaves,
     check_manifests, compiler_support_helper, run_support_check,
@@ -49,7 +50,9 @@ def main() -> Result[None, str]:
 def relink(arguments: list[str], profile: str, standard: bool) -> Result[None, str]:
     """Bind the parsed relink options to the source view and helper the launcher selected."""
     selected, helper = selected_relink(arguments, profile, standard)?
-    _ = run_bootstrap(selected, helper, arguments[7] == "true")?
+    built = run_bootstrap(selected, helper, arguments[7] == "true")?
+    if not installs()? and built.tools.provider_home is not None:
+        return remove_pair_home(built.tools, Path(selected.builder))
     return Ok(None)
 
 

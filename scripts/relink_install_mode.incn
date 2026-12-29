@@ -3,16 +3,10 @@
 
 - `1` (the default) relinks the home: driver, Oven, support crates and standard Loaves, packed, installed and committed.
 - `0` builds the driver only, and installs nothing.
-- `oven` builds the driver, then this tree's Oven, and installs nothing. It is the compile proof of the tree's Oven
-  project by the home's Oven and compiler, the same build a home relink runs when the home's Oven source identity
-  differs. It cannot prove:
-  1. that the new driver compiles the Oven: the Oven is built by the home's compiler, before the driver changes, so a
-     checker change in the new driver is not exercised;
-  2. anything a relink does from the candidate on: its pack and install, the support crates and standard Loaves
-     rebuilt by the relinked compiler, the round-trip program, and the commit;
-  3. the candidate's support reader, which a relink builds when the Platform sources change: Platform sources are
-     proved only as far as the Oven project links them;
-  4. that the Oven it built runs a program.
+- `oven` builds the driver, this tree's Oven and its support reader with the base pair, then qualifies the current
+  bootstrap with the new pair in a private provider home. It installs nothing into the original home. The built Oven
+  prepares the support and release-standard providers consumed by that check; `--check-compiler` keeps them for its
+  broader source checks. This route does not prove the candidate's pack, install, executable round trip or final commit.
 """
 
 from std.environ import get_or

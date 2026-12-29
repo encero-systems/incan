@@ -1,6 +1,5 @@
 """Describe the future home's bootstrap sources and check them with a newly built driver, installing nothing."""
 
-from host_programs import program_name
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -18,7 +17,7 @@ pub const BOOTSTRAP_RECORD_MISS: i32 = 75
 pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> Result[i32, str]:
     """
     1. Project exactly the current bootstrap program and its current source providers in disposable scratch.
-    2. Describe it with the existing private provider home's Oven, without building an executable.
+    2. Describe it with the explicitly selected matched provider home's Oven, without building an executable.
     3. Require the selected libraries in the new driver's forms before handing it the descriptor.
     4. Check that description with the newly built driver, preserving its diagnostic and exit status.
 
@@ -32,7 +31,7 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
         return Err("bootstrap check expects DRIVER PROVIDER_HOME OVEN SYSROOT TOOLCHAIN SCRATCH")
     driver = Path(arguments[0])
     home = Path(arguments[1])
-    oven = Path(arguments[2]).parent().joinpath(program_name("oven"))
+    oven = Path(arguments[2])
     # 1. These are the sources a successful relink installs, without selecting the old seed's source commit.
     # The parent owns this outer directory even when the helper is stopped by its phase timeout.
     temporary = io_result(TemporaryDirectory.try_new_with(".bootstrap-check-", "", Some(Path(arguments[5]))))?
@@ -44,30 +43,51 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
     mut describe = Command.new(oven.0)
     describe.current_dir(location.repo.0).env("INCAN_HOME", home.0)
     describe.env("INCAN_STDLIB", location.repo.joinpath("loaves/stdlib").0)
-    describe.env("OVEN_ENGINE_BINARY", oven.0)
+    describe.env("OVEN_ENGINE_BINARY", oven.0).env("SELFBUILD_OVEN", oven.0)
+    describe.env("SELFBUILD_SEED_DRIVER_HOME", "")
     describe.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_HOME", home.0)
     describe.args(["describe-unit", project.joinpath("src/main.incn").0, "--profile", "release"])
     output = describe.output().map_err((error) => f"cannot describe the relink bootstrap: {error}")?
     write_stderr(RustString.from_utf8_lossy(output.stderr).into_owned())
     if not output.status.success():
+        write_stderr(f"bootstrap pair selection failed: Oven {oven.0}; driver {driver.0}\n")
         return Ok(output.status.code().unwrap_or(1))
     unit = checking.lane.joinpath("unit.comic")
-    write(unit, RustString.from_utf8_lossy(output.stdout).into_owned())?
+    description = RustString.from_utf8_lossy(output.stdout).into_owned()
+    write(unit, description)?
     # 3. A descriptor is portable across drivers only while every publication uses the reader's current forms.
     mut forms = Command.new(driver.0)
+    forms.env("INCAN_HOME", home.0).env("OVEN_ENGINE_BINARY", oven.0)
+    forms.env("SELFBUILD_HOME", home.0).env("SELFBUILD_OVEN", oven.0)
+    forms.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_SEED_DRIVER_HOME", "")
     forms.args(["--library-forms", unit.0])
     published = forms.output().map_err((error) => f"cannot admit bootstrap library forms: {error}")?
     write_stderr(RustString.from_utf8_lossy(published.stderr).into_owned())
     if not published.status.success():
+        write_stderr(pair_refusal(oven, driver, description))
         return Ok(published.status.code().unwrap_or(1))
     match RustString.from_utf8_lossy(published.stdout).into_owned().strip():
         "absent" => return Ok(BOOTSTRAP_RECORD_MISS)
         "current" => pass
-        _ => return Err("bootstrap library form query returned no admission")
+        reply => return Err(pair_refusal(oven, driver, description)
+                           + f"library form response {reply}; expected current or absent")
     # 4. Selecting the entry uses the build's semantic boundary, without preparing an executable or publishing it.
     mut check = Command.new(driver.0)
     check.current_dir(location.repo.0).env("INCAN_HOME", home.0)
+    check.env("OVEN_ENGINE_BINARY", oven.0).env("SELFBUILD_OVEN", oven.0).env("SELFBUILD_HOME", home.0)
+    check.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_SEED_DRIVER_HOME", "")
     check.args(["--check", unit.0, arguments[3], "--entry-module", project.joinpath("src/main.incn").0,
                 "--toolchain-root", arguments[4], "--bakery-root", home.joinpath("bakery").0])
     status = check.status().map_err((error) => f"cannot check the relink bootstrap: {error}")?
     return Ok(status.code().unwrap_or(1))
+
+
+def pair_refusal(oven: Path, driver: Path, description: str) -> str:
+    """Name the selected programs and the declared unit form beside the reader's unmodified form diagnostic."""
+    mut form = "no unit model declared"
+    for line in description.split("\n"):
+        if line.strip().startswith("model ") and ".unit_descriptor" in line:
+            form = line.split("{")[0].strip()
+            break
+    return (f"bootstrap pair selection failed: Oven {oven.0} produced {form}; driver {driver.0}: "
+            + "its diagnostic names the required form above\n")
