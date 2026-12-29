@@ -334,3 +334,38 @@ pub from native_link_records import (
     LinkLinkedObject, encode_link_linked_object, decode_link_linked_object,
     LinkedObjects, encode_linked_objects, decode_linked_objects,
 )
+
+# Compiler query results and proof inputs are typed records in the same pair.
+pub from query_proofs import (
+    InstalledRecordSelection,
+    InstalledRecordObservation,
+    InstalledRecordReads,
+    NativeInterfaceCost,
+    encode_installed_record_reads,
+    decode_installed_record_reads,
+    encode_native_interface_cost,
+    decode_native_interface_cost,
+)
+
+pub from query_tests import (
+    TestCaseMetadata,
+    TestManifest,
+    TestModuleCensus,
+    TestCensus,
+    encode_test_manifest,
+    decode_test_manifest,
+    encode_test_census,
+    decode_test_census,
+)
+
+pub from query_editor import (
+    EditorMember,
+    EditorModule,
+    EditorLoaf,
+    EditorLoaves,
+    EditorSignature,
+    encode_editor_loaves,
+    decode_editor_loaves,
+    encode_editor_signature,
+    decode_editor_signature,
+)

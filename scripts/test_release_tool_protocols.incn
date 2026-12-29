@@ -33,6 +33,12 @@ def test_protocol_names_are_the_quoted_versioned_identifiers() -> Result[None, s
     assert len(link) == 10
     assert len([name for name in link if name.startswith("incan.native-link/1/")]) == len(link)
     assert changed_protocols(native, native + link) == link
+    # Every private query family declares its form under the source-built schema authority.
+    for module, count in [("query_proofs", 4), ("query_tests", 4), ("query_editor", 5)]:
+        names = protocol_names(read(root.joinpath(f"loaves/compiler/internal_models/src/{module}.incn"))?)
+        assert len(names) == count
+        assert len([name for name in names if name.startswith("incan.query.")]) == count
+        assert changed_protocols([], names) == names
     return Ok(None)
 
 

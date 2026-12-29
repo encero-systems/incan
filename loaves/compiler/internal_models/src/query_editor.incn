@@ -1,0 +1,242 @@
+"""Current typed compiler editor facts shared by the matched driver and Oven pair."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text
+from source_discovery_types import strings_value, read_strings, record_fields
+from query_fields import optional_text_value, optional_text
+from query_wire import encode_query, decode_query
+
+
+pub model EditorMember:
+    """A public member offered to editor imports, with optional checked documentation."""
+
+    pub name: str
+    pub kind: str
+    pub detail: str
+    pub markdown: Option[str]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"kind__", Value.Text(self.kind)),
+            required_value(b"detail", Value.Text(self.detail)),
+            required_value(b"markdn", optional_text_value(self.markdown)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EditorMember, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(EditorMember(
+            name=text(fields[b"name__"])?,
+            kind=text(fields[b"kind__"])?,
+            detail=text(fields[b"detail"])?,
+            markdown=optional_text(fields[b"markdn"])?,
+        ))
+
+
+def editor_member_description() -> Description:
+    """The single form authority for editor member facts."""
+    return model_description(b"qememb\x00", "incan.query.editor-member/1", [
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"kind__", name="kind", storage="string"),
+        ModelField(identity=b"detail", name="detail", storage="string"),
+        ModelField(identity=b"markdn", name="markdown", storage="option<string>"),
+    ])
+
+
+def read_editor_member_list(value: Value) -> Result[list[EditorMember], str]:
+    """Restore ordered editor member rows without dropping malformed members."""
+    mut result: list[EditorMember] = []
+    for item in items(value)?:
+        result.append(EditorMember.restore(item)?)
+    return Ok(result)
+
+
+pub model EditorModule:
+    """One public module below a Loaf binding root."""
+
+    pub path: list[str]
+    pub members: list[EditorMember]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"path__", strings_value(self.path)),
+            required_value(b"member", Value.List([item.value() for item in self.members])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EditorModule, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(EditorModule(
+            path=read_strings(fields[b"path__"])?,
+            members=read_editor_member_list(fields[b"member"])?,
+        ))
+
+
+def editor_module_description() -> Description:
+    """The single form authority for editor module facts."""
+    return model_description(b"qemodu\x00", "incan.query.editor-module/1", [
+        ModelField(identity=b"path__", name="path", storage="list<string>"),
+        ModelField(identity=b"member", name="members", storage="list<record@71656d656d62>"),
+    ])
+
+
+def read_editor_module_list(value: Value) -> Result[list[EditorModule], str]:
+    """Restore ordered editor module rows without dropping malformed members."""
+    mut result: list[EditorModule] = []
+    for item in items(value)?:
+        result.append(EditorModule.restore(item)?)
+    return Ok(result)
+
+
+pub model EditorLoaf:
+    """The public module and export surface of one selected dependency."""
+
+    pub key: str
+    pub name: str
+    pub version: str
+    pub standard_roots: list[str]
+    pub binding_root: list[str]
+    pub modules: list[EditorModule]
+    pub flat_exports: list[EditorMember]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"key___", Value.Text(self.key)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"versio", Value.Text(self.version)),
+            required_value(b"stdroo", strings_value(self.standard_roots)),
+            required_value(b"bindrt", strings_value(self.binding_root)),
+            required_value(b"module", Value.List([item.value() for item in self.modules])),
+            required_value(b"flat__", Value.List([item.value() for item in self.flat_exports])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EditorLoaf, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(EditorLoaf(
+            key=text(fields[b"key___"])?,
+            name=text(fields[b"name__"])?,
+            version=text(fields[b"versio"])?,
+            standard_roots=read_strings(fields[b"stdroo"])?,
+            binding_root=read_strings(fields[b"bindrt"])?,
+            modules=read_editor_module_list(fields[b"module"])?,
+            flat_exports=read_editor_member_list(fields[b"flat__"])?,
+        ))
+
+
+def editor_loaf_description() -> Description:
+    """The single form authority for editor loaf facts."""
+    return model_description(b"qeloaf\x00", "incan.query.editor-loaf/1", [
+        ModelField(identity=b"key___", name="key", storage="string"),
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"versio", name="version", storage="string"),
+        ModelField(identity=b"stdroo", name="standard_roots", storage="list<string>"),
+        ModelField(identity=b"bindrt", name="binding_root", storage="list<string>"),
+        ModelField(identity=b"module", name="modules", storage="list<record@71656d6f6475>"),
+        ModelField(identity=b"flat__", name="flat_exports", storage="list<record@71656d656d62>"),
+    ])
+
+
+def read_editor_loaf_list(value: Value) -> Result[list[EditorLoaf], str]:
+    """Restore ordered editor loaf rows without dropping malformed members."""
+    mut result: list[EditorLoaf] = []
+    for item in items(value)?:
+        result.append(EditorLoaf.restore(item)?)
+    return Ok(result)
+
+
+pub model EditorLoaves:
+    """The program closure digest and the Loaves reached by that program."""
+
+    pub digest: str
+    pub loaves: list[EditorLoaf]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"loaves", Value.List([item.value() for item in self.loaves])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EditorLoaves, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(EditorLoaves(
+            digest=text(fields[b"digest"])?,
+            loaves=read_editor_loaf_list(fields[b"loaves"])?,
+        ))
+
+
+def editor_loaves_description() -> Description:
+    """The single form authority for editor loaves facts."""
+    return model_description(b"qeloav\x00", "incan.query.editor-loaves/1", [
+        ModelField(identity=b"digest", name="digest", storage="string"),
+        ModelField(identity=b"loaves", name="loaves", storage="list<record@71656c6f6166>"),
+    ])
+
+
+pub model EditorSignature:
+    """An explicitly present or absent compiled callable signature."""
+
+    pub signature: Option[str]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"signat", optional_text_value(self.signature)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[EditorSignature, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(EditorSignature(
+            signature=optional_text(fields[b"signat"])?,
+        ))
+
+
+def editor_signature_description() -> Description:
+    """The single form authority for editor signature facts."""
+    return model_description(b"qesign\x00", "incan.query.editor-signature/1", [
+        ModelField(identity=b"signat", name="signature", storage="option<string>"),
+    ])
+
+
+pub def encode_editor_loaves(reply: Borrowed[EditorLoaves]) -> Result[bytes, str]:
+    """Encode one complete current-form editor loaves response."""
+    return encode_query(b"qeloav\x00", [
+        editor_loaves_description(),
+        editor_loaf_description(),
+        editor_module_description(),
+        editor_member_description(),
+    ], reply.value())
+
+
+pub def decode_editor_loaves(data: bytes) -> Result[EditorLoaves, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return EditorLoaves.restore(decode_query(data, b"qeloav\x00", [
+        editor_loaves_description(),
+        editor_loaf_description(),
+        editor_module_description(),
+        editor_member_description(),
+    ])?)
+
+
+pub def encode_editor_signature(reply: Borrowed[EditorSignature]) -> Result[bytes, str]:
+    """Encode one complete current-form editor signature response."""
+    return encode_query(b"qesign\x00", [editor_signature_description()], reply.value())
+
+
+pub def decode_editor_signature(data: bytes) -> Result[EditorSignature, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return EditorSignature.restore(decode_query(data, b"qesign\x00", [editor_signature_description()])?)

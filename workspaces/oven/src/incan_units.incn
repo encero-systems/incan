@@ -23,6 +23,9 @@ from pub::incan_platform.host_conventions import harness_program
 from trace_adapter import flush as flush_trace
 from rust::std::process import Child, Command, Stdio
 from rust::incan_authority::authority import LaunchAuthority, TEST_CASES_CHANNEL
+from executable_selection import retry_payload, select_test_executable
+pub from compiled_test_manifest import test_report
+from pub::internal_models import TestManifest
 from std.fs import Path
 from std.tempfile import NamedTemporaryFile, TemporaryDirectory
 from loaf.runtime_source_positions import (
@@ -270,6 +273,8 @@ pub model Made:
     # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
     # held until the caller commits.
     pub fact: Option[Fact] = None
+    # The admitted current manifest moves from executable selection to case collection without a second read.
+    pub test_manifest: Option[TestManifest] = None
     pub transaction: Option[Transaction] = None
     pub claim: Option[Rc[LockGuard]] = None
     pub registration: Option[Rc[Registration]] = None
@@ -525,8 +530,8 @@ pub def obtain_executable(
         return Ok(Made(code=0, launch=output))
     mut made = match (admission, runner):
         (ExecutableAdmission.SealedMeanwhile, _) => return Ok(Made(code=0, launch=output, sealed_meanwhile=true))
-        (ExecutableAdmission.Reused(fact), _) => reuse_executable(
-            store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
+        (ExecutableAdmission.Reused(fact, manifest), _) => reuse_executable(
+            store, fact, manifest, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers, for_execution,
         )?
         (ExecutableAdmission.Held(_), Some(owned)) => runner_executable(
@@ -549,7 +554,7 @@ pub def obtain_executable(
 enum ExecutableAdmission:
     """The selected executable or the exclusive claim to fill a registered miss."""
 
-    Reused(Fact)
+    Reused(Fact, Option[TestManifest])
     Held(LockGuard)
     # Another command sealed the unit while a request with a changed capture waited: it runs again instead.
     SealedMeanwhile
@@ -569,11 +574,12 @@ def obtain_registered_executable(
     payload = retry_payload(retry, identity, output.name())?
     foreign_retry = retry is not None and payload is None
     # 1. An exact envelope covers every body the compiler could read.
-    if let Some(fact) = reusable_executable(
+    if let Some(selected) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation, shared,
     )?:
+        fact, manifest = selected
         trace(f"{label}: reused")
-        return Ok(ExecutableAdmission.Reused(fact))
+        return Ok(ExecutableAdmission.Reused(fact, manifest))
     # 2. A previous envelope is reusable only under its compiler-certified narrower reads.
     if not recompile:
         candidates = registration.previous_units()?
@@ -582,20 +588,22 @@ def obtain_registered_executable(
                 continue
             previous_payload = retry_payload(retry, previous, output.name())?
             previous_foreign = retry is not None and previous_payload is None
-            if let Some(fact) = reusable_executable(
+            if let Some(selected) = reusable_executable(
                 store, previous, output, previous_payload, false, previous_foreign, unit, documentation, shared,
             )?:
+                fact, manifest = selected
                 if fact.kind == unit.kind and body_reads_match(store, fact, unit, base)?:
                     trace(f"{label}: reused (body reads still current)")
-                    return Ok(ExecutableAdmission.Reused(fact))
+                    return Ok(ExecutableAdmission.Reused(fact, manifest))
     # 3. Equal completed claims still bake once.
     sealed_before = recompile and find(store, identity)? is not None
     held = claim(store, identity)?
-    if let Some(fact) = reusable_executable(
+    if let Some(selected) = reusable_executable(
         store, identity, output, payload, recompile, foreign_retry, unit, documentation, shared,
     )?:
+        fact, manifest = selected
         trace(f"{label}: reused (built meanwhile by another command)")
-        return Ok(ExecutableAdmission.Reused(fact))
+        return Ok(ExecutableAdmission.Reused(fact, manifest))
     if recompile and not sealed_before and find(store, identity)? is not None:
         trace(f"{label}: {SEALED_MEANWHILE}")
         return Ok(ExecutableAdmission.SealedMeanwhile)
@@ -776,6 +784,7 @@ def executable_inputs_match(unit: UnitDescription, toolchain: Toolchain, key: Ke
 def reuse_executable(
     store: Path,
     fact: Fact,
+    manifest: Option[TestManifest],
     output: Path,
     unit: UnitDescription,
     toolchain: Toolchain,
@@ -809,6 +818,7 @@ def reuse_executable(
     mut result = viewed(
         store, fact, output, unit.kind, shared, for_execution, library_position_sources(unit, toolchain),
     )?
+    result.test_manifest = manifest
     result.warnings = selected_warnings
     result.prepared_warnings = prepared
     result.checked_output = checked_output
@@ -823,35 +833,38 @@ def viewed(
     return Ok(Made(code=0, launch=destination, fact=Some(fact), identity=fact.identity))
 
 
-def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result[Option[str], str]:
-    """Carry the earlier payload only while the descriptor names the recomputed executable."""
-    if let Some(selected) = retry:
-        if selected.identity == identity:
-            if Path(selected.binary).name() != name:
-                return Err("the selected native retry names another executable")
-            return Ok(Some(selected.payload))
-    return Ok(None)
-
-
 def reusable_executable(
     store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, foreign_retry: bool,
     unit: Borrowed[UnitDescription], documentation: SignatureDocSelection, shared: bool,
-) -> Result[Option[Fact], str]:
+) -> Result[Option[tuple[Fact, Option[TestManifest]]], str]:
     """
-    Reuse a native payload only while its required members exist, its documentation is current and its carriers exist.
-    A foreign retry has no usable pin, so its unit-only lookup must refuse ambiguity under RFC 124.
-    An unpinned build can select by documentation or produce its own payload.
+    Reuse a native payload with its admitted test metadata, preserving the existing authority checks.
+
+    1. Select current test metadata or use the existing program payload selection.
+    2. Require the selected members, carriers and documentation before passing the result onward.
+
+    A foreign retry has no usable pin and refuses ambiguity. An unpinned build selects by documentation.
     """
+    # 1. A requested recompilation cannot reuse a retained executable.
     if recompile:
         return Ok(None)
+    mut test_manifest: Option[TestManifest] = None
     mut selected: Option[Fact] = None
-    match payload:
-        Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
-        None =>
-            if foreign_retry:
-                selected = find(store, identity)?
-            else:
-                selected = documentation.sole_matching_fact(unit, store, identity)?
+    if unit.kind == "test":
+        match select_test_executable(store, identity, output, payload, foreign_retry, unit, documentation)?:
+            None => return Ok(None)
+            Some(found) =>
+                selected = Some(found.0)
+                test_manifest = Some(found.1)
+    else:
+        match payload:
+            Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
+            None =>
+                if foreign_retry:
+                    selected = find(store, identity)?
+                else:
+                    selected = documentation.sole_matching_fact(unit, store, identity)?
+    # 2. Metadata admission does not replace any payload, carrier or documentation verification.
     if let Some(fact) = selected:
         required = executable_outputs(unit.kind, output, shared)
         if not reusable_members(fact, [path.name() for path in required]):
@@ -861,9 +874,8 @@ def reusable_executable(
             return Ok(None)
         if (payload is not None or foreign_retry) and not documentation.matches_fact(unit, store, fact)?:
             return Ok(None)
-        return Ok(Some(fact))
+        return Ok(Some((fact, test_manifest)))
     return Ok(None)
-
 
 def compile_staged(
     unit: UnitDescription,
@@ -916,11 +928,6 @@ pub def executable_outputs(kind: str, output: Path, shared: bool = false) -> lis
     if shared:
         outputs.append(library_witness(output))
     return outputs
-
-
-pub def test_report(binary: Path) -> Path:
-    """The report of the tests a compiled test unit collected, which the compiler writes beside the executable."""
-    return Path(f"{binary.0}.tests.json")
 
 
 pub def place_executable(

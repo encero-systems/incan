@@ -3,6 +3,7 @@
 from native_compile_requests import (
     AuthoredInputReference, EnvironmentBinding, MixedRustRequest, NativeLibraryCandidate, NativeLibraryReuseRequest,
 )
+from query_fixture_checks import query_round_trips
 from checker_publication import CheckerRecordCounts, encode_checker_counts, decode_checker_counts
 pub def test_checker_publication_round_trip() -> Result[None, str]:
     """One compiler admission preserves its counters and restored owners; malformed and old forms refuse."""
@@ -19,6 +20,7 @@ pub def test_checker_publication_round_trip() -> Result[None, str]:
     assert decode_checker_counts(b'{"schema":"incan.checker-reuse/1"}').is_err()
     assert encode_checker_counts(CheckerRecordCounts(all_declarations=1, reusable_declarations=2)).is_err()
     native_requests_round_trip()?
+    query_round_trips()?
     return Ok(None)
 
 

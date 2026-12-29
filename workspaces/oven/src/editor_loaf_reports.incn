@@ -1,0 +1,51 @@
+"""Render the documented editor Loaf report only at its requested public boundary."""
+
+from std.json import JsonValue
+from pub::internal_models import EditorLoaves, EditorLoaf, EditorModule, EditorMember
+
+
+pub def editor_loaves_report(index: EditorLoaves) -> JsonValue:
+    """Preserve the public schema and all documented fields from the selected typed facts."""
+    return JsonValue.object({
+        "schema": JsonValue.string("incan.editor-loaves/1"),
+        "digest": JsonValue.string(index.digest),
+        "loaves": JsonValue.array([loaf_report(loaf) for loaf in index.loaves]),
+    })
+
+
+def loaf_report(loaf: EditorLoaf) -> JsonValue:
+    """Expose the selected dependency's public module and root-export surface."""
+    return JsonValue.object({
+        "key": JsonValue.string(loaf.key),
+        "name": JsonValue.string(loaf.name),
+        "version": JsonValue.string(loaf.version),
+        "standard_roots": strings(loaf.standard_roots),
+        "binding_root": strings(loaf.binding_root),
+        "modules": JsonValue.array([module_report(module) for module in loaf.modules]),
+        "flat_exports": JsonValue.array([member_report(member) for member in loaf.flat_exports]),
+    })
+
+
+def module_report(module: EditorModule) -> JsonValue:
+    """Render a module path and its already ordered public members."""
+    return JsonValue.object({
+        "path": strings(module.path),
+        "members": JsonValue.array([member_report(member) for member in module.members]),
+    })
+
+
+def member_report(member: EditorMember) -> JsonValue:
+    """Omit absent markdown exactly as the documented editor report does."""
+    mut fields = {
+        "name": JsonValue.string(member.name),
+        "kind": JsonValue.string(member.kind),
+        "detail": JsonValue.string(member.detail),
+    }
+    if let Some(markdown) = member.markdown:
+        fields["markdown"] = JsonValue.string(markdown)
+    return JsonValue.object(fields)
+
+
+def strings(values: list[str]) -> JsonValue:
+    """Preserve the ordering and spelling of a public path or root list."""
+    return JsonValue.array([JsonValue.string(value) for value in values])

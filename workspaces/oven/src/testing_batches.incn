@@ -7,11 +7,9 @@ from rust::std::rc import Rc
 from rust::std::ops import Deref
 from std.fs import Path
 from pub::incan_platform.path_components import place_below
-from std.json import JsonValue
+from pub::internal_models import TestModuleCensus, decode_test_census
 from compiler_refusals import completed
 from compiler_worker import Completion, TestWorker, open_test_worker, show_compiler_warnings
-from files import parse_json
-from json_fields import array_value, required_text
 from program_authority import program_policy
 from engine_channel import Channel
 from engine_client import settle_tested_library, test_collection_interest
@@ -20,7 +18,6 @@ from observation import trace
 from project_library import shared_library, with_project_library, with_testing_features
 from runner_options import RunnerOptions
 from rust_activation import ActivationPurpose
-from rust_target import decoded
 from scratch import scratch_directory
 from testing import (
     TestCase,
@@ -111,29 +108,29 @@ model ModuleCollection:
         if response.code != 0:
             self.partitions[members[0].position] = Collected(compiled=response.code)
             return Ok(None)
-        cases = array_value(parse_json(decoded(response.output))?)?
+        cases = decode_test_census(response.output)?.modules
         if len(cases) != len(members):
             return Err("compiler census changed the number of test modules")
         found = self.census_cases(cases, members, runner, root, here, toolchain.console)?
         return self.collect_partitions(options, runner, members, found, root, here, toolchain, worker)
 
     def census_cases(
-        mut self, reports: list[JsonValue], members: Borrowed[list[TestModule]], runner: RunnerOptions,
+        mut self, reports: list[TestModuleCensus], members: Borrowed[list[TestModule]], runner: RunnerOptions,
         root: Path, here: Path, console: str,
     ) -> Result[list[list[TestCase]], str]:
         """Apply the runner's file names to every census row before selecting partitions."""
         mut found: list[list[TestCase]] = []
         for position in range(len(members)):
             source = members[position].source
-            if reports[position].get("error") is not None:
+            if let Some(message) = reports[position].refusal:
                 if may_select(runner, source, relative_name(source, root))?:
-                    message = required_text(reports[position], "error")?
                     show_compiler_warnings(f"{message}\n".encode(), console)?
                     self.partitions[members[position].position] = Collected(compiled=1)
                 found.append([])
                 continue
             found.append(decode_cases(
-                reports[position], Path(""), relative_name(source, root), source.name(), relative_name(source, here),
+                reports[position].cases, Path(""), relative_name(source, root), source.name(),
+                relative_name(source, here),
             )?)
         return Ok(found)
 

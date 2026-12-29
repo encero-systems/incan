@@ -1,5 +1,6 @@
 """Compiler input selection for governed test units."""
 
+from compiler_query_fixture_checks import verify_query_evidence
 from compiler_facts import SIGNATURE_CELLS
 from std.fs import Path
 from files import make_directory, write
@@ -58,6 +59,7 @@ pub def test_a_test_unit_selects_its_parent_conftest_inputs() -> Result[None, st
     macro_reads = selected_reads(project, [], [], {}, toolchain)?
     assert cells.0 in macro_reads
     assert sibling.0 not in macro_reads
+    verify_query_evidence(project)?
     return verify_completed_plan_events(project)
 
 

@@ -49,6 +49,7 @@ mod cross_target;
 mod declarations;
 mod dependency_report;
 mod derived_display;
+mod editor_query;
 mod error;
 mod fallible_bridges;
 mod field_metadata;
@@ -294,10 +295,12 @@ fn editor_loaves(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>>
             .collect::<Vec<_>>();
         let signature = incan_driver::check::editor_callable_signature(&unit, library, &module, name)
             .map_err(|error| error.message)?;
-        serde_json::to_vec(&signature)?
+        incan_semantics_core::incan_call!(internal_models::encode_editor_signature(
+            &internal_models::EditorSignature { signature }
+        ))?
     } else {
         let loaves = incan_driver::check::editor_loaves(&unit).map_err(|error| error.message)?;
-        serde_json::to_vec(&loaves)?
+        editor_query::encode(loaves)?
     };
     std::fs::write(output, bytes)?;
     Ok(())

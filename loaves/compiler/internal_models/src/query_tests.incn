@@ -1,0 +1,227 @@
+"""Current typed compiler test facts shared by the matched driver and Oven pair."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text
+from source_discovery_types import strings_value, read_strings, record_fields
+from query_fields import boolean, optional_text_value, optional_text, optional_timeout_value, optional_timeout
+from query_wire import encode_query, decode_query
+
+
+pub model TestCaseMetadata:
+    """One collected test and its complete selection, outcome and fixture policy."""
+
+    pub name: str
+    # The zero-argument native harness entry, replaced with its checked lowering name at publication.
+    pub entry: str
+    # The source function selected within a generated file-group entry.
+    pub member: Option[str]
+    pub parameters: list[str]
+    pub skip: Option[str]
+    pub xfail: Option[str]
+    pub slow: bool
+    pub marks: list[str]
+    # Marker names absent from the module's TEST_MARKERS; strict selection refuses them.
+    pub unregistered: list[str]
+    # A test-specific time limit replaces the runner's default, without narrowing its unsigned domain.
+    pub timeout_ms: Option[u64]
+    # Resource names are mutually exclusive across running tests; serial holds the whole runner.
+    pub resources: list[str]
+    pub serial: bool
+    pub file: Option[str]
+    # Shared plain session fixtures determine which modules can share one test process.
+    pub sessions: list[str]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"native", Value.Text(self.entry)),
+            required_value(b"case__", optional_text_value(self.member)),
+            required_value(b"params", strings_value(self.parameters)),
+            required_value(b"skip__", optional_text_value(self.skip)),
+            required_value(b"xfail_", optional_text_value(self.xfail)),
+            required_value(b"slow__", Value.Boolean(self.slow)),
+            required_value(b"marks_", strings_value(self.marks)),
+            required_value(b"unreg_", strings_value(self.unregistered)),
+            required_value(b"timeou", optional_timeout_value(self.timeout_ms)),
+            required_value(b"resour", strings_value(self.resources)),
+            required_value(b"serial", Value.Boolean(self.serial)),
+            required_value(b"file__", optional_text_value(self.file)),
+            required_value(b"sessio", strings_value(self.sessions)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[TestCaseMetadata, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(TestCaseMetadata(
+            name=text(fields[b"name__"])?,
+            entry=text(fields[b"native"])?,
+            member=optional_text(fields[b"case__"])?,
+            parameters=read_strings(fields[b"params"])?,
+            skip=optional_text(fields[b"skip__"])?,
+            xfail=optional_text(fields[b"xfail_"])?,
+            slow=boolean(fields[b"slow__"])?,
+            marks=read_strings(fields[b"marks_"])?,
+            unregistered=read_strings(fields[b"unreg_"])?,
+            timeout_ms=optional_timeout(fields[b"timeou"])?,
+            resources=read_strings(fields[b"resour"])?,
+            serial=boolean(fields[b"serial"])?,
+            file=optional_text(fields[b"file__"])?,
+            sessions=read_strings(fields[b"sessio"])?,
+        ))
+
+
+def test_case_metadata_description() -> Description:
+    """The single form authority for test case metadata facts."""
+    return model_description(b"qtcase\x00", "incan.query.test-case-metadata/1", [
+        ModelField(identity=b"name__", name="name", storage="string"),
+        ModelField(identity=b"native", name="entry", storage="string"),
+        ModelField(identity=b"case__", name="member", storage="option<string>"),
+        ModelField(identity=b"params", name="parameters", storage="list<string>"),
+        ModelField(identity=b"skip__", name="skip", storage="option<string>"),
+        ModelField(identity=b"xfail_", name="xfail", storage="option<string>"),
+        ModelField(identity=b"slow__", name="slow", storage="boolean"),
+        ModelField(identity=b"marks_", name="marks", storage="list<string>"),
+        ModelField(identity=b"unreg_", name="unregistered", storage="list<string>"),
+        ModelField(identity=b"timeou", name="timeout_ms", storage="option<u64>"),
+        ModelField(identity=b"resour", name="resources", storage="list<string>"),
+        ModelField(identity=b"serial", name="serial", storage="boolean"),
+        ModelField(identity=b"file__", name="file", storage="option<string>"),
+        ModelField(identity=b"sessio", name="sessions", storage="list<string>"),
+    ])
+
+
+def read_test_case_metadata_list(value: Value) -> Result[list[TestCaseMetadata], str]:
+    """Restore ordered test case metadata rows without dropping malformed members."""
+    mut result: list[TestCaseMetadata] = []
+    for item in items(value)?:
+        result.append(TestCaseMetadata.restore(item)?)
+    return Ok(result)
+
+
+pub model TestManifest:
+    """The complete case metadata paired with one compiled test executable."""
+
+    pub tests: list[TestCaseMetadata]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"tests_", Value.List([item.value() for item in self.tests])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[TestManifest, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(TestManifest(
+            tests=read_test_case_metadata_list(fields[b"tests_"])?,
+        ))
+
+
+def test_manifest_description() -> Description:
+    """The single form authority for test manifest facts."""
+    return model_description(b"qtmanf\x00", "incan.query.test-manifest/1", [
+        ModelField(identity=b"tests_", name="tests", storage="list<record@717463617365>"),
+    ])
+
+
+pub model TestModuleCensus:
+    """One surveyed module: collected cases or an explicit refusal; a refusal carries no cases."""
+
+    pub cases: list[TestCaseMetadata]
+    pub refusal: Option[str]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"cases_", Value.List([item.value() for item in self.cases])),
+            required_value(b"refuse", optional_text_value(self.refusal)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[TestModuleCensus, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        cases = read_test_case_metadata_list(fields[b"cases_"])?
+        refusal = optional_text(fields[b"refuse"])?
+        if refusal is not None and len(cases) != 0:
+            return Err("a refused test module carries cases")
+        return Ok(TestModuleCensus(cases=cases, refusal=refusal))
+
+
+def test_module_census_description() -> Description:
+    """The single form authority for test module census facts."""
+    return model_description(b"qtmodu\x00", "incan.query.test-module-census/1", [
+        ModelField(identity=b"cases_", name="cases", storage="list<record@717463617365>"),
+        ModelField(identity=b"refuse", name="refusal", storage="option<string>"),
+    ])
+
+
+def read_test_module_census_list(value: Value) -> Result[list[TestModuleCensus], str]:
+    """Restore ordered test module census rows without dropping malformed members."""
+    mut result: list[TestModuleCensus] = []
+    for item in items(value)?:
+        result.append(TestModuleCensus.restore(item)?)
+    return Ok(result)
+
+
+pub model TestCensus:
+    """The ordered module responses of one compiler-owned test request."""
+
+    pub modules: list[TestModuleCensus]
+
+    pub def value(self) -> Value:
+        """Bind every fact directly to its declared field identity."""
+        return Value.Record([
+            required_value(b"module", Value.List([item.value() for item in self.modules])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[TestCensus, str]:
+        """Restore all admitted facts; malformed current content is refused as a whole."""
+        fields = record_fields(value)?
+        return Ok(TestCensus(
+            modules=read_test_module_census_list(fields[b"module"])?,
+        ))
+
+
+def test_census_description() -> Description:
+    """The single form authority for test census facts."""
+    return model_description(b"qtcens\x00", "incan.query.test-census/1", [
+        ModelField(identity=b"module", name="modules", storage="list<record@71746d6f6475>"),
+    ])
+
+
+pub def encode_test_manifest(reply: Borrowed[TestManifest]) -> Result[bytes, str]:
+    """Encode one complete current-form test manifest response."""
+    return encode_query(b"qtmanf\x00", [test_manifest_description(), test_case_metadata_description()], reply.value())
+
+
+pub def decode_test_manifest(data: bytes) -> Result[TestManifest, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return TestManifest.restore(decode_query(data, b"qtmanf\x00", [
+        test_manifest_description(),
+        test_case_metadata_description(),
+    ])?)
+
+
+pub def encode_test_census(reply: Borrowed[TestCensus]) -> Result[bytes, str]:
+    """Encode one complete current-form test census response."""
+    return encode_query(b"qtcens\x00", [
+        test_census_description(),
+        test_module_census_description(),
+        test_case_metadata_description(),
+    ], reply.value())
+
+
+pub def decode_test_census(data: bytes) -> Result[TestCensus, str]:
+    """Require the matched pair's current form and refuse malformed content."""
+    return TestCensus.restore(decode_query(data, b"qtcens\x00", [
+        test_census_description(),
+        test_module_census_description(),
+        test_case_metadata_description(),
+    ])?)

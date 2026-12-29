@@ -20,7 +20,7 @@ use crate::scalar_store::report_scalar_refusal;
 
 pub(crate) const INTERFACE_IDENTITY: &str = "native-interface";
 /// Write accounting for this activation, independent of the interface identity.
-pub const INTERFACE_COST: &str = "native-interface.cost.json";
+pub const INTERFACE_COST: &str = "native-interface.cost.crumb";
 const MAX_KEPT_FUNCTIONS: usize = 8192;
 /// Retained bytes across both the current and previous keyed interface snapshots.
 const MAX_KEPT_BYTES: usize = 2 << 30;
@@ -367,11 +367,22 @@ impl<'a> InterfacePublication<'a> {
         }
         self.write(INTERFACE_PARTS, index.as_bytes())?;
         self.write(INTERFACE_REPORT, &encoded)?;
-        let cost = format!(
-            r#"{{"bytes":{},"write_ns":{},"parts":{}}}"#,
-            self.bytes, self.nanos, self.written,
-        );
-        file_access::write_file(self.report.join(INTERFACE_COST), cost)?;
+        let cost = internal_models::NativeInterfaceCost {
+            bytes: self
+                .bytes
+                .try_into()
+                .map_err(|_| "interface bytes exceed the cost domain")?,
+            write_ns: self
+                .nanos
+                .try_into()
+                .map_err(|_| "interface time exceeds the cost domain")?,
+            parts: self
+                .written
+                .try_into()
+                .map_err(|_| "interface parts exceed the cost domain")?,
+        };
+        let encoded = incan_semantics_core::incan_call!(internal_models::encode_native_interface_cost(&cost))?;
+        file_access::write_file(self.report.join(INTERFACE_COST), encoded)?;
         if self.products.is_some()
             && let Ok(mut kept) = KEPT.lock()
         {

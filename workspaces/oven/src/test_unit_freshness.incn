@@ -13,6 +13,7 @@ from std.json import JsonValue
 from pub::internal_models_bindings import LibraryDesugarer
 from pub::internal_models.unit_document import decode_unit_document, encode_unit_document
 from files import make_directory, read, read_bytes, remove
+from test_manifest_fixtures import manifest_fixture, manifest_names
 from publication import publish_binary
 from vocabulary_record_fixtures import prepared_registration
 from std.vocab._registration import PREPARED_REGISTRATION_MEMBER, encode_prepared_registration
@@ -905,7 +906,7 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
             assert false, "an unsealed bake was found"
         None => pass
     write(staged.joinpath("app"), "first build")?
-    write(test_report(staged.joinpath("app")), "[]")?
+    publish_binary(test_report(staged.joinpath("app")), manifest_fixture([])?)?
     fact = seal(store, one, staged, "test", "app", [], "test")?
     # A test unit's report is viewed with its executable, and a lost view is recreated from the fact.
     tests = scratch.path().joinpath("tests")
@@ -914,7 +915,7 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
         assert path.is_file(), path.0
     remove(test_report(tests.joinpath("app")))?
     view_executable(store, fact, tests.joinpath("app"), "test")?
-    assert read(test_report(tests.joinpath("app")))? == "[]"
+    assert manifest_names(test_report(tests.joinpath("app")))? == []
     # A view replaced behind Oven's back is the user's; the next view restores the fact's executable.
     verify_stale_executable_receipt(tests.joinpath("app"))?
     match fact_file(store, fact, "app"):
@@ -1103,9 +1104,9 @@ pub def test_each_test_source_keeps_its_own_executable() -> Result[None, str]:
     view_baked(store, "1b00000000000000000000000000000000000000000000000000000000000000", first_view, "first")?
     view_baked(store, "1c00000000000000000000000000000000000000000000000000000000000000", second_view, "second")?
     assert read(first_view)? == "first tests"
-    assert read(test_report(first_view))? == "[\"first\"]"
+    assert manifest_names(test_report(first_view))? == ["first"]
     assert read(second_view)? == "second tests"
-    assert read(test_report(second_view))? == "[\"second\"]"
+    assert manifest_names(test_report(second_view))? == ["second"]
     return Ok(None)
 
 
@@ -1140,8 +1141,8 @@ pub def test_two_sources_of_one_project_test_at_once() -> Result[None, str]:
     # Each source keeps its own executable and report, so neither run could have replaced the other's.
     for name in ["first", "second"]:
         directory = project.joinpath("target/incan/debug/tests").joinpath(component(f"test_{name}"))
-        report = read(test_report(directory.joinpath(component("pair"))))?
-        assert f"test_{name}_case" in report, report
+        report = manifest_names(test_report(directory.joinpath(component("pair"))))?
+        assert f"test_{name}_case" in report, ", ".join(report)
     return Ok(None)
 
 
@@ -1157,7 +1158,7 @@ def view_baked(store: Path, identity: str, output: Path, text: str) -> Result[No
     """Seal a test executable and its report for `identity`, then view both at `output`."""
     staged = staging(store, identity)?
     write(staged.joinpath(output.name()), f"{text} tests")?
-    write(test_report(staged.joinpath(output.name())), f"[\"{text}\"]")?
+    publish_binary(test_report(staged.joinpath(output.name())), manifest_fixture([text])?)?
     fact = seal(store, identity, staged, "test", output.name(), [], "test")?
     return view_executable(store, fact, output, "test")
 

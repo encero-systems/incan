@@ -13,36 +13,8 @@ use incan_driver::unit::{UnitDescription, UnitKind};
 use rustc_ast as ast;
 use rustc_span::Span;
 
-/// One collected test case's report name, native entry, parameters, outcome markers and selection markers, resolved
-/// once by the session collector.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct CollectedTest {
-    pub(crate) name: String,
-    // The zero-argument function the native harness registers: the test itself, or its generated case entry.
-    #[serde(rename = "native")]
-    pub(crate) entry: String,
-    // In a file group, the function the group runs for this case; the runner selects cases by it.
-    case: Option<String>,
-    // A parametrized case's display values, which machine-readable reports carry.
-    parameters: Vec<String>,
-    skip: Option<String>,
-    xfail: Option<String>,
-    // `@slow`, which the runner leaves out unless asked, and the `@mark` names its marker expressions select.
-    slow: bool,
-    marks: Vec<String>,
-    // Marks the test module does not register in `TEST_MARKERS`, which strict marker selection refuses.
-    unregistered: Vec<String>,
-    // `@timeout`, the test's own time limit in milliseconds, which the runner applies in place of its default.
-    timeout_ms: Option<u64>,
-    // `@resource` names the runner never holds by two running tests at once, and `@serial`, which runs alone.
-    resources: Vec<String>,
-    serial: bool,
-    // In a batch unit, the test module the case belongs to.
-    file: Option<String>,
-    // The plain session fixtures the case's module shares with other modules below their conftest
-    // (`crate::test_batch`), which the runner batches modules by.
-    sessions: Vec<String>,
-}
+// The collector and both private exchanges share one source-authored metadata model.
+pub(crate) use internal_models::TestCaseMetadata as CollectedTest;
 
 /// A test unit's collected cases, and each module checked with generated text: the entry module when any case needs
 /// a generated entry, and in a batch every module and each conftest that hosts a shared fixture.
@@ -258,7 +230,7 @@ fn stage_module(
     }
     for (test, case) in tests.iter_mut().zip(planned.cases) {
         test.entry = case.entry;
-        test.case = case.case;
+        test.member = case.case;
         test.file.clone_from(&file);
     }
     Ok((tests, planned.source))
@@ -269,7 +241,7 @@ fn collected_case(case: crate::test_cases::CaseRow<'_>, known: &[String], sessio
     let mut entry = CollectedTest {
         name: case.name,
         entry: String::new(),
-        case: None,
+        member: None,
         parameters: case.parameters.to_vec(),
         skip: None,
         xfail: None,
@@ -319,34 +291,16 @@ fn apply_marker(entry: &mut CollectedTest, marker: TestMarker, known_markers: &[
 }
 
 /// Pair checked native entries with collected policies without deriving discovery from emitted names.
-pub(crate) fn report(tests: &[CollectedTest], native: &[String]) -> Result<serde_json::Value, String> {
+pub(crate) fn report(mut tests: Vec<CollectedTest>, native: &[String]) -> Result<Vec<u8>, String> {
     if tests.len() != native.len() {
         return Err("test lowering lost a collected entry".into());
     }
-    Ok(serde_json::Value::Array(
+    for (test, native) in tests.iter_mut().zip(native) {
+        test.entry.clone_from(native);
+    }
+    incan_semantics_core::incan_call!(internal_models::encode_test_manifest(&internal_models::TestManifest {
         tests
-            .iter()
-            .zip(native)
-            .map(|(test, native)| {
-                serde_json::json!({
-                    "name": test.name,
-                    "native": native,
-                    "case": test.case,
-                    "parameters": test.parameters,
-                    "skip": test.skip,
-                    "xfail": test.xfail,
-                    "slow": test.slow,
-                    "marks": test.marks,
-                    "unregistered": test.unregistered,
-                    "timeout_ms": test.timeout_ms,
-                    "resources": test.resources,
-                    "serial": test.serial,
-                    "file": test.file,
-                    "sessions": test.sessions,
-                })
-            })
-            .collect(),
-    ))
+    }))
 }
 
 /// Register a checked function with rustc's native harness without parsing generated Rust source.

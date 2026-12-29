@@ -1,0 +1,124 @@
+"""Exercise private compiler query admission through Oven's existing proof and storage fixtures."""
+
+from std.fs import Path
+from files import make_directory, write
+from publication import publish_binary
+from bakery import seal, staging
+from installed_read_report import installed_read_report
+from compiled_test_manifest import TestManifestRead, read_test_manifest
+from executable_selection import select_test_executable
+from compiler_signature_documentation import SignatureDocSelection
+from unit import UnitDescription
+from editor_loaf_reports import editor_loaves_report
+from json_fields import required_items, required_text
+from test_manifest_fixtures import manifest_fixture, case_fixture
+from testing import decode_cases
+from pub::internal_models import (
+    InstalledRecordSelection, InstalledRecordObservation, InstalledRecordReads, encode_installed_record_reads,
+    EditorLoaves, EditorLoaf, EditorModule, EditorMember,
+)
+
+
+pub def verify_query_evidence(project: Path) -> Result[None, str]:
+    """
+    Verify the private query family's Oven boundaries.
+
+    1. Admit actual read evidence, preserving no-activation absence and refusing damaged current replies.
+    2. Render the documented public editor report from the typed index.
+    3. Treat earlier companions as absent and select their one current replacement.
+    """
+    # 1. A current reply must decode completely before it contributes any proof.
+    report = project.joinpath("read-evidence")
+    make_directory(report)?
+    absent_reads, absent_demands = installed_read_report(report)?
+    assert len(absent_reads) == 0 and len(absent_demands) == 0
+    evidence = InstalledRecordReads(
+        demands=[InstalledRecordSelection(store="/store", pin="selected", key="key", revision="digest")],
+        reads=[InstalledRecordObservation(key="key", revision="digest", bytes=7)],
+    )
+    path = report.joinpath("installed-record-reads.crumb")
+    encoded = encode_installed_record_reads(evidence)?
+    publish_binary(path, encoded)?
+    reads, demands = installed_read_report(report)?
+    assert len(reads) == 1 and reads[0].value_bytes == 7 and reads[0].revision == "digest"
+    assert len(demands) == 1 and demands[0].manifest == "selected" and demands[0].key == "key"
+    publish_binary(path, encoded[:-1])?
+    assert installed_read_report(report).is_err(), "damaged current evidence must never become empty proof"
+    # The collector retains u64 limits; the signed runner preserves its prior default for an unrepresentable bound.
+    mut huge_limit = case_fixture("test_huge_limit")
+    huge_limit.timeout_ms = Some(18446744073709551615u64)
+    cases = decode_cases([huge_limit], Path("tests"), "tests.incn", "tests", "")?
+    assert cases[0].timeout_ms == 0
+    # 2. Public editor fields remain a rendering of selected typed facts.
+    verify_public_editor_report()?
+    # 3. Only the current companion can participate in executable selection.
+    return verify_earlier_manifest_is_absent(project)
+
+
+def verify_earlier_manifest_is_absent(project: Path) -> Result[None, str]:
+    """The former writer's exact empty array misses by member name and one current companion replaces it."""
+    earlier_report = project.joinpath("earlier-read-evidence")
+    make_directory(earlier_report)?
+    publish_binary(earlier_report.joinpath("installed-record-reads.json"), b'{"demands":[],"reads":[]}')?
+    assert installed_read_report(earlier_report).is_err(), "an earlier transient reply is a pair refusal"
+    store = project.joinpath("query-bakery")
+    identity = "ab00000000000000000000000000000000000000000000000000000000000000"
+    old = staging(store, identity)?
+    write(old.joinpath("tests"), "test executable")?
+    publish_binary(old.joinpath("tests.tests.json"), b"[]")?
+    earlier = seal(store, identity, old, "test", "tests", [], "test")?
+    match read_test_manifest(store, earlier, Path("tests"))?:
+        TestManifestRead.Missing => pass
+        _ => return Err("an earlier manifest was not absent")
+    current = staging(store, identity)?
+    write(current.joinpath("tests"), "test executable")?
+    publish_binary(current.joinpath("tests.tests.crumb"), manifest_fixture([])?)?
+    produced = seal(store, identity, current, "test", "tests", [], "test")?
+    match read_test_manifest(store, produced, Path("tests"))?:
+        TestManifestRead.Current(manifest) => assert len(manifest.tests) == 0
+        _ => return Err("a current manifest was not admitted")
+    match read_test_manifest(store, produced, Path("tests"))?:
+        TestManifestRead.Current(manifest) => assert len(manifest.tests) == 0
+        _ => return Err("a current manifest was not admitted")
+    unit = UnitDescription(
+        kind="test", source="tests.incn", project_root=project.0, source_root=project.0,
+        package="tests", version="1", profile="debug", declared_features=[], active_features=[], loaves=[],
+        rust_crates=[], contract_models=[], c_headers=[],
+    )
+    # The owning selection excludes the old variant before ambiguity and carries the current decode onward.
+    for _ in range(2):
+        selected = select_test_executable(
+            store, identity, Path("tests"), None, false, unit, SignatureDocSelection(),
+        )?
+        match selected:
+            None => return Err("a reproduced current test companion was not reusable")
+            Some(found) => assert len(found.1.tests) == 0
+    damaged_identity = "ac00000000000000000000000000000000000000000000000000000000000000"
+    damaged = staging(store, damaged_identity)?
+    write(damaged.joinpath("tests"), "other executable")?
+    publish_binary(damaged.joinpath("tests.tests.crumb"), b"CRMB")?
+    refused = seal(store, damaged_identity, damaged, "test", "tests", [], "test")?
+    match read_test_manifest(store, refused, Path("tests"))?:
+        TestManifestRead.Damaged(why) => assert why != ""
+        _ => return Err("damaged current content was not refused explicitly")
+    return Ok(None)
+
+
+
+def verify_public_editor_report() -> Result[None, str]:
+    """The documented editor report renders the typed index, omitting only absent markdown."""
+    member = EditorMember(name="call", kind="function", detail="pub::words", markdown=None)
+    index = EditorLoaves(digest="closure", loaves=[EditorLoaf(
+        key="words", name="words", version="1", standard_roots=[], binding_root=["pub", "words"],
+        modules=[EditorModule(path=["api"], members=[member])], flat_exports=[member],
+    )])
+    report = editor_loaves_report(index)
+    assert required_text(report, "schema")? == "incan.editor-loaves/1"
+    assert required_text(report, "digest")? == "closure"
+    loaf = required_items(report, "loaves")?[0]
+    assert required_text(loaf, "key")? == "words"
+    exported = required_items(loaf, "flat_exports")?[0]
+    assert required_text(exported, "kind")? == "function"
+    assert required_text(exported, "detail")? == "pub::words"
+    assert exported.get("markdown") is None
+    return Ok(None)
