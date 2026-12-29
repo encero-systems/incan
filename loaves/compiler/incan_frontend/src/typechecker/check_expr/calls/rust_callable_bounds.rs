@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use super::TypeChecker;
 use crate::ast::{CallArg, Expr, Spanned};
-use crate::diagnostics::errors;
+use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::map_resolved_type_leaves;
 use crate::symbols::{CallableParam, ResolvedType, SymbolKind};
 use incan_lang::interop::capabilities::{CallableReceiver, callable_receiver};
@@ -352,13 +352,29 @@ impl TypeChecker {
                     return;
                 }
                 if proven == Some(false) {
-                    self.errors
-                        .push(crate::diagnostics::errors::rust_callback_capture_missing_auto_trait(
+                    let error = if borrowed {
+                        CompileError::type_error(
+                            format!(
+                                "Callable capture '{}' of type '{}' borrows its source and cannot satisfy `{marker}`",
+                                capture.name,
+                                self.diagnostic_type(&capture.ty),
+                            ),
+                            expression.span,
+                        )
+                        .with_stable_code("INCAN-T0001")
+                        .with_hint(format!(
+                            "Bind an independent `.clone()` of `{}` before constructing the Callable and capture that binding",
+                            capture.name,
+                        ))
+                    } else {
+                        errors::rust_callback_capture_missing_auto_trait(
                             &capture.name,
                             &self.diagnostic_type(&capture.ty),
                             marker,
                             expression.span,
-                        ));
+                        )
+                    };
+                    self.errors.push(error);
                     return;
                 }
             }
