@@ -12,6 +12,9 @@ from native_unit_records import (
 from native_plan_records import (
     PLAN_TYPE, SELECTION_TYPE, NativeCallerPlan, WorkerCallerSelection, plan_descriptions,
 )
+from registry_build_records import (
+    REGISTRY_INPUT_TYPE, RegistryBuildInput, registry_input_description, restore_registry_inputs,
+)
 from rust_build import BuiltUnit
 
 
@@ -24,17 +27,18 @@ pub model NativeUnitReceipt:
     pub units: list[NativeBinding]
     pub plan: Option[NativeCallerPlan] = None
     pub selection: Option[WorkerCallerSelection] = None
+    pub registry_units: list[RegistryBuildInput] = []
 
     @staticmethod
     pub def retain(
         built: Dict[str, BuiltUnit], plan: Option[NativeCallerPlan] = None,
-        selection: Option[WorkerCallerSelection] = None,
+        selection: Option[WorkerCallerSelection] = None, registry_units: list[RegistryBuildInput] = [],
     ) -> Result[NativeUnitReceipt, str]:
         """Collect one binding per completed unit in the build's deterministic key order."""
         mut units: list[NativeBinding] = []
         for key in sorted([key for key in built.keys()]):
             units.append(NativeBinding.retain(key, built[key])?)
-        return Ok(NativeUnitReceipt(units=units, plan=plan, selection=selection))
+        return Ok(NativeUnitReceipt(units=units, plan=plan, selection=selection, registry_units=registry_units))
 
     pub def encode(self) -> Result[bytes, str]:
         """Encode each fact under its declared identity, with no report JSON in the stored value."""
@@ -46,6 +50,7 @@ pub model NativeUnitReceipt:
             selection = Value.Some([selected.value()])
         return encode_record(RECEIPT_ROW, receipt_descriptions(), Value.Record([
             required_value(b"plan__", plan),
+            required_value(b"regist", Value.List([unit.value() for unit in self.registry_units])),
             required_value(b"select", selection),
             required_value(b"units_", Value.List([unit.value() for unit in self.units])),
         ]))
@@ -61,7 +66,9 @@ pub model NativeUnitReceipt:
         if let Some(selected) = optional_value(fields[b"select"])?:
             selection = Some(WorkerCallerSelection.restore(selected)?)
         units = restored_units(fields[b"units_"])?
-        return Ok(NativeUnitReceipt(units=units, plan=plan, selection=selection))
+        return Ok(NativeUnitReceipt(
+            units=units, plan=plan, selection=selection, registry_units=restore_registry_inputs(fields[b"regist"])?,
+        ))
 
     @staticmethod
     pub def decode_units(data: bytes) -> Result[list[NativeBinding], str]:
@@ -102,8 +109,9 @@ def restored_units(value: Value) -> Result[list[NativeBinding], str]:
 
 def receipt_descriptions() -> list[Description]:
     """Bind the receipt and every reachable nested model to their exact current schemas."""
-    return [model_description(RECEIPT_ROW, "incan.oven.native-unit-receipt/1", [
+    return [model_description(RECEIPT_ROW, "incan.oven.native-unit-receipt/2", [
         ModelField(identity=b"plan__", name="plan", storage=f"option<{PLAN_TYPE}>"),
+        ModelField(identity=b"regist", name="registry_units", storage=f"list<{REGISTRY_INPUT_TYPE}>"),
         ModelField(identity=b"select", name="selection", storage=f"option<{SELECTION_TYPE}>"),
         ModelField(identity=b"units_", name="units", storage=f"list<{BINDING_TYPE}>"),
-    ])] + binding_descriptions() + plan_descriptions()
+    ])] + binding_descriptions() + plan_descriptions() + [registry_input_description()]

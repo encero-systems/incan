@@ -12,23 +12,13 @@ use incan_crumb_codec::crumb::{
     row_write,
     rows::{Record, Rows, Stored, admit},
 };
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::crumb::{RowModel, StoreProjection, StoreRecords};
+use super::crumb::{StoreProjection, StoreRecords};
 use super::{Body, GraphArtifact, GraphArtifactError, project_value};
 
 const MAX_FRAME: usize = 67_108_864;
-
-/// A historical Bakery row and the field table its layout-8 decoder needs.
-#[derive(Deserialize)]
-struct LegacyStoreRow {
-    kind: String,
-    id: String,
-    fields: Vec<String>,
-    encoded: String,
-}
 
 /// The checked address schema shared with the Oven transfer reader.
 struct AddressModel {
@@ -160,33 +150,6 @@ pub(super) fn read_frame(source: &mut impl BufRead) -> Result<Option<Vec<u8>>, G
         }
     }
     Err(malformed())
-}
-
-/// Project the rows Oven selected from one committed snapshot, validating each row before restoring source paths.
-pub fn project_legacy_store_rows(
-    source: impl BufRead,
-    root: &Path,
-    fields: &BTreeMap<String, Vec<String>>,
-    mut output: impl Write,
-) -> Result<(), GraphArtifactError> {
-    let mut codecs = BTreeMap::new();
-    for line in source.lines() {
-        let row: LegacyStoreRow = serde_json::from_str(&line?)?;
-        let encoded = hex::decode(row.encoded).map_err(|_| malformed())?;
-        let value = model(&mut codecs, &row.kind)?.decode(&encoded, &row.kind, &row.id, &row.fields)?;
-        let value = project_value(value, root, fields);
-        serde_json::to_writer(&mut output, &value)?;
-        writeln!(output)?;
-    }
-    Ok(())
-}
-
-/// Share the admitted description for all rows of one kind in this transfer.
-fn model<'a>(codecs: &'a mut BTreeMap<String, RowModel>, kind: &str) -> Result<&'a RowModel, GraphArtifactError> {
-    if !codecs.contains_key(kind) {
-        codecs.insert(kind.to_owned(), RowModel::new(kind)?);
-    }
-    codecs.get(kind).ok_or_else(malformed)
 }
 
 /// Refuse an inconsistent store row before presenting any of its fields.

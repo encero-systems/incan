@@ -99,7 +99,37 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
             defaults = json_result(facet.registry[0].require("default-features"))?
             assert not json_result(defaults.expect_bool())?
     registry_closure_controls()?
+    json_feature_union()?
     declarations_control_registry_supply()?
+    return Ok(None)
+
+
+def json_feature_union() -> Result[None, str]:
+    """Neither partial JSON producer satisfies both authored extras; only the unified closure is selected."""
+    request = RegistryDemand(
+        selection=RegistrySelection(
+            loaf="crates-io/serde_json", requirement="=1.0.151", features=["raw_value", "unbounded_depth"],
+        ), domain="target",
+    )
+    mut units: list[RegistryUnit] = []
+    for feature in ["raw_value", "unbounded_depth"]:
+        units.append(RegistryUnit(
+            loaf="crates-io/serde_json", version="1.0.151", domain="target", directory=feature,
+            entry=feature, profile="release", features=["default", "std", feature],
+        ))
+    supply = Some(index_offers([RegistryOffer(
+        request=request.selection, version="1.0.151", defines_default=true,
+    )])?)
+    for offers in [None, supply]:
+        assert RegistryUnits(units=units, search=[], offers=offers).select([request], "release").is_err()
+    unified = RegistryUnit(
+        loaf="crates-io/serde_json", version="1.0.151", domain="target", directory="unified",
+        entry="unified", profile="release", features=["default", "raw_value", "std", "unbounded_depth"],
+    )
+    for offers in [None, supply]:
+        selected = RegistryUnits(units=units + [unified], search=[], offers=offers).select([request], "release")?
+        assert selected.bindings[request.key()] == "unified"
+        assert selected.units[0].features == ["default", "raw_value", "std", "unbounded_depth"]
     return Ok(None)
 
 

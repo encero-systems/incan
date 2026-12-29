@@ -1,0 +1,226 @@
+"""Compare one real producer across local export and a packed compiler-record bundle (#3536)."""
+
+from rust::incan_loaf_names import artifact_stem, native_crate_name
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.testing import fixture
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import lease
+from pub::incan_platform.path_places import relative_place
+from bakery_views import read_view
+from compiler_record_admission import CompilerRecordPin, compiler_record_profile, convert, installed_records
+from files import make_directory, read_json, write
+from json_fields import required_text
+from home import dependency_artifact_dir
+from lowering_record_fixtures import command_proof, proof_count
+from payload_types import PayloadAdmission
+from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
+from sealed_set import SetSpec, admit_with_spec, mapped_value, verify
+from toolchain import load_toolchain
+from toolchain_archive import ToolchainStage, run_command, shipped_manifests
+from unit_publication import import_publication, record_path, source_provenance, verified_payload
+
+const PACKAGE: str = "example/parity"
+const VERSION: str = "1.0.0"
+const PROFILE: str = "release"
+
+
+@fixture(autouse=true)
+def resident_scratch() -> None:
+    """Keep build children and their files owned by this test through every failure path."""
+    open_resident_scratch()
+    yield None
+    close_resident_scratch()
+
+
+pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() -> Result[None, str]:
+    """
+    1. Bake one dependency and retain its local producer selection and artifact proofs.
+    2. Resolve its complete native closure once and compare local and packed compiler-record admissions.
+    3. Compare each set's complete membership and both the index and native artifact producer facts.
+
+    The real packer's native closure includes the installed Rust companions the baked Loaf names. Both exports
+    select that same complete closure; comparing a lone manifest with the entire closure would change the inputs.
+    Builder view metadata stays local, as the packer's contract requires. Packed publication records explicitly
+    carry root-relative source coordinates and an observation to be rebound. No mutable publication-document hash
+    is substituted for the removed BakedLoaf receipt; full three-route parity remains blocked by the registry adapter.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    # 1. Retain the original library at the relative placement the packer uses for that selected Loaf.
+    original = bake_original(root)?
+    source_root = original.directory.parent().parent()
+    relative = relative_place(source_root.parent().0, original.directory.0)?
+    local_view = root.joinpath("local-view")
+    local = local_view.joinpath(relative)
+    copy_files(original.directory, local)?
+    driver = load_toolchain()?.driver
+    original.compare(local, false)?
+    # 2. Resolve the same complete native closure for both exports, before portable signature re-encoding.
+    stage = root.joinpath("bundle-stage")
+    mut contents = ToolchainStage(path=stage)
+    contents.standard_loaves(source_root)?
+    manifests = root.joinpath("shipped-manifests")
+    shipped_manifests(stage, manifests)?
+    local_installation = root.joinpath("local-installation")
+    local_pin = convert(driver, manifests, local_installation, true)?
+    expected = store_result(verify(
+        local_installation.joinpath(local_pin.root), local_pin.digest, compiler_record_profile(),
+    ))?
+    assert len(expected.records) > 0, "the real producer exported no compiler records"
+    compare_records(root.joinpath("local-bakery"), local_installation, local_pin, expected)?
+    bundle_pin = convert(driver, manifests, stage, true, portable=true)?
+    assert bundle_pin.digest == local_pin.digest, "packing changed the admitted compiler-set identity"
+    packed = root.joinpath("toolchain.tar")
+    contents.write_archive(packed, {})?
+    installation = root.joinpath("bundle-installation")
+    make_directory(installation)?
+    run_command("tar", ["-xf", packed.0, "-C", installation.0])?
+    installed = installed_records(driver, installation, Some(bundle_pin), true)?
+    assert installed.digest == bundle_pin.digest and installed.directory == bundle_pin.directory
+    # 3. Verify incoming objects, every logical member and all stable producer fields, not container bytes.
+    compare_records(root.joinpath("bundle-bakery"), installation, installed, expected)?
+    original.compare(installation.joinpath(relative), true)?
+    # The shipped pin alone cannot prove that the Loaf's repacked companions still export those same facts.
+    reopened_manifests = root.joinpath("reopened-manifests")
+    shipped_manifests(installation, reopened_manifests)?
+    reopened = convert(driver, reopened_manifests, root.joinpath("reopened-installation"), true)?
+    assert reopened.digest == local_pin.digest, "the unpacked producer companions exported another compiler set"
+    println(f"local and bundle: {len(expected.records)} records, compiler set {local_pin.digest}")
+    println(f"builder selection (local only): {original.builder_identity}")
+    println(f"index producer: {original.interface.proof.identity}")
+    println(f"native producer: {original.native.proof.identity}, payload: {original.native.proof.payload}")
+    println(f"compiler producer: {expected.producer}, receipt: {expected.receipt}")
+    return Ok(None)
+
+
+model ArtifactProof:
+    """One original artifact's publication facts and the name its transported consumer opens."""
+
+    name: str
+    proof: PayloadAdmission
+
+    def compare(self, directory: Path, packed: bool) -> Result[None, str]:
+        """Verify native bytes through admission and compare stable facts, naming the packed placement changes."""
+        artifact = directory.joinpath(self.name)
+        if packed:
+            portable = read_json(record_path(artifact))?
+            assert required_text(portable, "provenance")? == record_path(artifact).name()
+            assert source_provenance(portable)? == ["."]
+            assert required_text(portable, "observation")? == ""
+        import_publication(artifact)?
+        received = verified_payload(artifact)?
+        assert received.identity == self.proof.identity, "admission changed the artifact producer"
+        assert received.payload == self.proof.payload, "admission changed the payload digest"
+        assert received.facts == self.proof.facts, "admission changed semantic facts"
+        assert received.refusal == self.proof.refusal, "admission changed the producer refusal"
+        if packed:
+            assert received.provenance == ["."], "the packed root-relative source coordinates changed"
+        else:
+            assert received.provenance == self.proof.provenance, "local admission changed source coordinates"
+        assert received.observation != "", "admission did not bind the selected file generation"
+        return Ok(None)
+
+
+model OriginalBake:
+    """The builder's local selection and the consumer-visible index and native producer facts of one bake."""
+
+    directory: Path
+    builder_identity: str
+    interface: ArtifactProof
+    native: ArtifactProof
+
+    def compare(self, directory: Path, packed: bool) -> Result[None, str]:
+        """Keep the consumer facts while explicitly distinguishing the builder-only view from a packed Loaf."""
+        if packed:
+            assert read_view(directory)? is None, "a packed Loaf carried a builder-local view selection"
+        else:
+            assert selected_identity(directory)? == self.builder_identity, "local admission changed builder selection"
+        self.interface.compare(directory, packed)?
+        return self.native.compare(directory, packed)
+
+
+def bake_original(root: Path) -> Result[OriginalBake, str]:
+    """Build a one-function dependency and its one-function consumer once, retaining the normal engine report."""
+    producer = root.joinpath("producer")
+    make_directory(producer.joinpath("src"))?
+    write(producer.joinpath("loaf.toml"),
+        f'[project]\nname = "{PACKAGE}"\nversion = "{VERSION}"\n')?
+    write(producer.joinpath("src/lib.incn"),
+        'pub def answer() -> int:\n    """Return the fixture value."""\n    return 17\n')?
+    consumer = root.joinpath("consumer")
+    make_directory(consumer.joinpath("src"))?
+    write(consumer.joinpath("loaf.toml"), """[project]
+name = "parity-consumer"
+version = "1.0.0"
+[project.scripts]
+main = "src/main.incn"
+[dependencies]
+parity = { path = "../producer" }
+""")?
+    write(consumer.joinpath("src/main.incn"),
+        'from pub::parity import answer\n\ndef main() -> None:\n    """Read the producer."""\n    println(answer())\n')?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    output = Command.new(binary).args(["build", consumer.0, "--profile", PROFILE, "--engine-report"])
+        .current_dir(consumer.0).env("INCAN_BAKERY", root.joinpath("original-bakery").0).output()
+        .map_err((error) => str(error))?
+    if not output.status.success():
+        return Err("original bake: " + str(from_utf8(output.stderr).map_err((error) => str(error))?))
+    report = command_proof(output.stdout)?
+    compiled = proof_count(report, "unit_evaluations")?
+    native = proof_count(report, "native_bakes")?
+    whole = proof_count(report, "whole_unit_compiles")?
+    println(f"original build report: {compiled} unit evaluations, {native} native bakes, {whole} whole-unit compiles")
+    directory = dependency_artifact_dir(consumer.0, PACKAGE, PROFILE)
+    library = f"lib{native_crate_name(PACKAGE)}.rlib"
+    path = directory.joinpath(library)
+    manifest = f"{artifact_stem(PACKAGE)}.incnlib"
+    return Ok(OriginalBake(
+        directory=directory,
+        builder_identity=selected_identity(directory)?,
+        interface=ArtifactProof(name=manifest, proof=verified_payload(directory.joinpath(manifest))?),
+        native=ArtifactProof(name=library, proof=verified_payload(path)?),
+    ))
+
+
+def selected_identity(directory: Path) -> Result[str, str]:
+    """Read the builder-only selection separately from either consumer artifact's producer identity."""
+    match read_view(directory)?:
+        Some(selected) =>
+            if selected.identity == "":
+                return Err("the library view names no selected Bakery unit")
+            return Ok(selected.identity)
+        None => return Err("the selected library has no Bakery view record: " + directory.0)
+
+
+def copy_files(source: Path, destination: Path) -> Result[None, str]:
+    """Copy only the selected library view's immediate regular files, preserving every receipt and companion."""
+    make_directory(destination)?
+    for child in io_result(source.iterdir())?:
+        if child.is_file():
+            io_result(child.copy(destination.joinpath(child.name()), true, true))?
+    return Ok(None)
+
+
+def compare_records(store: Path, installation: Path, pin: CompilerRecordPin, expected: SetSpec) -> Result[None, str]:
+    """Require exact profile, producer, receipt, dependencies and complete membership in each isolated store."""
+    view, received = store_result(admit_with_spec(
+        store, installation.joinpath(pin.root), pin.digest, compiler_record_profile(),
+    ))?
+    held = store_result(lease(view))?
+    assert received.profile.identity == expected.profile.identity
+    assert received.profile.schema == expected.profile.schema and received.profile.codec == expected.profile.codec
+    assert received.origin == expected.origin and received.producer == expected.producer
+    assert received.receipt == expected.receipt, "compiler producer receipt changed"
+    assert received.namespaces == expected.namespaces and received.dependencies == expected.dependencies
+    assert len(received.records) == len(expected.records), "admission changed compiler membership"
+    for index, member in enumerate(received.records):
+        before = expected.records[index]
+        assert member.key == before.key and member.revision == before.revision, member.key
+        assert member.payloads == before.payloads and member.references == before.references, member.key
+        assert len(member.external) == 0 and len(before.external) == 0, "compiler export must be self-contained"
+        value = store_result(mapped_value(view, received, member, member.revision))?
+        assert value.len() > 0, member.key
+    return Ok(None)

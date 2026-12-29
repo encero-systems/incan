@@ -4,7 +4,7 @@ from rust::std::fs import File
 from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
-from pub::incan_registry_contract import FileStatement, RecordCodec
+from pub::incan_registry_contract import ClosureCompiler, ClosureResult, FileStatement, RecordCodec
 from pub::incan_registry_contract.audit_feed import FeedHead
 from pub::incan_registry_contract.statement import StatementKind as FileKind
 from registry_feed import (
@@ -19,19 +19,26 @@ from scratch import scratch_directory
 
 
 pub def test_a_file_statement_signs_the_path_it_was_fetched_at() -> Result[None, str]:
-    """A statement in the registry's documented spelling verifies at its path and is refused at another's."""
+    """A statement authenticates manifest bytes and a typed closure at their signed paths, refusing other paths."""
     scratch = scratch_directory()?
     fixture = FeedFixture.create(scratch.path())?
     reader = FeedReader(root=fixture.root)
     audit = reader.read(fixture.directory, None, fixture.now)?
-    payload = b"[project]\nname = \"example/loaf\"\nversion = \"1.2.3\"\n"
-    path = "example/loaf/1.2.3/loaf.toml"
-    data = signed(fixture, fixture.online, "manifest", path, 2, payload)?
-    assert reader.file_statement(audit, data, payload, FileKind.Manifest, path).is_ok()
-    for other in ["example/loaf/1.2.4/loaf.toml", "example/loaf/1.2.3/assets.comic"]:
-        match reader.file_statement(audit, data, payload, FileKind.Manifest, other):
-            Ok(_) => return Err("a statement signed for another file was admitted")
-            Err(reason) => assert "signature does not verify" in reason and other in reason, reason
+    # No unit is claimed here; the extra payload exercises the typed transport bytes.
+    empty = ClosureResult(profile="release", toolchain=ClosureCompiler(
+        rustc="fixture", target="fixture", compiler="fixture",
+    ), locks=[], units=[], externs=[], refused=[], release_roots=None)
+    payloads = [
+        ("example/loaf/1.2.3/loaf.toml", b'[project]\nname = "example/loaf"\nversion = "1.2.3"\n'),
+        ("example/loaf/1.2.3/closure.comic", RecordCodec.comic([empty])?),
+    ]
+    for path, payload in payloads:
+        data = signed(fixture, fixture.online, "manifest", path, 2, payload)?
+        assert reader.file_statement(audit, data, payload, FileKind.Manifest, path).is_ok()
+        for other in ["example/loaf/1.2.4/loaf.toml", "example/loaf/1.2.3/assets.comic"]:
+            match reader.file_statement(audit, data, payload, FileKind.Manifest, other):
+                Ok(_) => return Err("a statement signed for another file was admitted")
+                Err(reason) => assert "signature does not verify" in reason and other in reason, reason
     return Ok(None)
 
 

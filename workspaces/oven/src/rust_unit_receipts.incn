@@ -6,8 +6,11 @@ and, for a hybrid provider, its own Rust facet. A keyed receipt also carries eac
 """
 
 from std.fs import Path
+from registry_build_records import RegistryBuildInput, retain_registry_inputs
+from registry_units import RegistryUnits
 from std.json import JsonValue
-from files import json_text
+from files import json_text, make_directory
+from error_text import json_result
 from build_state import read_build_state
 from loaf_local_graph import LocalFacet
 from rust_build import BuiltUnit, rust_output
@@ -82,22 +85,44 @@ pub def inspect_caller_plan(arguments: list[str]) -> Result[i32, str]:
     record = match current_receipt(receipt)?:
         Some(found) => found
         None => return Err(f"no current native unit receipt at {receipt.0}")
-    plan = match record.plan:
-        Some(found) => found
-        None => return Err("the native unit receipt has no caller plan")
     mut verification = NativeCallerVerification()
-    document = plan.report(verification)?
+    document = receipt_report(record, verification)?
     _ = record.selected(receipt, false, verification)?
     println(json_text(document)?)
     return Ok(0)
 
 
+pub def receipt_report(
+    record: NativeUnitReceipt, mut verification: NativeCallerVerification = NativeCallerVerification(),
+) -> Result[JsonValue, str]:
+    """Project the last completed native preparation, including exact registry inputs even without caller maps."""
+    mut plan = NativeCallerPlan(uses={}, libraries={}, standard={}, retained={})
+    match record.plan:
+        Some(selected) => plan = selected
+        None =>
+            if len(record.registry_units) == 0:
+                return Err("the native unit receipt has no caller plan")
+    mut document = plan.report(verification)?
+    json_result(document.set("registry_units", JsonValue.array([unit.document() for unit in record.registry_units])))?
+    return Ok(document)
+
+
 pub def publish_receipt(
     path: Path, built: Dict[str, BuiltUnit], plan: Option[NativeCallerPlan] = None,
-    selection: Option[WorkerCallerSelection] = None,
+    selection: Option[WorkerCallerSelection] = None, registry_units: list[RegistryBuildInput] = [],
 ) -> Result[None, str]:
     """Atomically publish the native binding roster in its one current typed form."""
-    return publish_binary(path, NativeUnitReceipt.retain(built, plan, selection)?.encode()?)
+    return publish_binary(path, NativeUnitReceipt.retain(built, plan, selection, registry_units)?.encode()?)
+
+
+pub def publish_registry_receipt(
+    output: Path, built: Dict[str, BuiltUnit], registry: RegistryUnits, plan: Option[NativeCallerPlan] = None,
+) -> Result[None, str]:
+    """Retain the completed native selection for either language without selecting its producers again."""
+    make_directory(output)?
+    return publish_receipt(
+        output.joinpath("units.crumb"), built, plan, registry_units=retain_registry_inputs(registry)?,
+    )
 
 
 pub def read_receipt(path: Path, keyed: bool = false) -> Result[Dict[str, BuiltUnit], str]:
