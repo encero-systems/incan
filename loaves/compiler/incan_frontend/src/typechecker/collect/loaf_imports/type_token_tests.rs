@@ -16,6 +16,16 @@ pub model Schema:
 
 pub type UserId = newtype int
 
+pub type Count = int
+
+pub def pick(target: Type[Count]) -> int:
+    return 7
+
+pub def pick(target: Type[Schema]) -> Schema:
+    return Schema(name="token")
+
+pub safe_pick = alias pick
+
 pub def make[T with Schema]() -> Schema:
     return Schema(name="made")
 
@@ -47,6 +57,33 @@ fn program_messages(source: &str) -> TestResult<Vec<String>> {
 /// rename and a callable alias, as they do in the declaring module.
 #[test]
 fn concrete_type_bounds_select_across_a_loaf() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let provider = installed(directory.path(), &published_root("typed", TYPED, LoafIndex::default())?)?;
+    let api = provider
+        .artifact
+        .manifest
+        .contract_metadata
+        .api
+        .as_ref()
+        .ok_or("missing checked API")?;
+    let signatures = api
+        .modules
+        .iter()
+        .flat_map(|module| &module.declarations)
+        .filter_map(|declaration| match declaration {
+            crate::api_metadata::ApiDeclaration::Function(function) if function.name == "make" => Some(
+                crate::checked_document::api_markdown::format_api_function_signature(function),
+            ),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        signatures,
+        [
+            "def make[T with Schema]() -> Schema",
+            "def make[T with UserId]() -> str"
+        ]
+    );
     let diagnostics = consumer_diagnostics(
         "from pub::typed import make, safe_make, Schema, UserId\nfrom pub::typed import Schema as Shape\n\ndef read() -> str:\n    first: Schema = make[Schema]()\n    second: Schema = safe_make[Shape]()\n    third: str = make[UserId]()\n    return first.name + second.name + third\n",
     )?;
@@ -55,6 +92,76 @@ fn concrete_type_bounds_select_across_a_loaf() -> TestResult {
     assert!(
         !diagnostics.is_empty(),
         "an int argument satisfies neither concrete bound"
+    );
+    check_token_facades(provider)
+}
+
+/// The same alias token selects the same return through fresh and stored source facades and a compiled facade.
+fn check_token_facades(provider: crate::loaf_index::LoafEntry) -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let facade = parse("pub from pub::typed import Count, pick, safe_pick\n")?;
+    let consumer = parse(
+        "from facade import Count as Total, pick, safe_pick\n\ndef read() -> int:\n    direct: int = pick(Total)\n    aliased: int = safe_pick(Total)\n    held: Type[Total] = Total\n    return direct + aliased + pick(held)\n",
+    )?;
+    let loaves = Arc::new(LoafIndex::new([provider.clone()])?);
+    let mut direct = TypeChecker::new();
+    direct.set_loaves(Arc::clone(&loaves));
+    direct
+        .check_test_program(&parse("from pub::typed import Count as Total\n")?)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let original = direct
+        .type_info()
+        .declarations
+        .resolved_import_identities
+        .get("Total")
+        .ok_or("the direct alias import has no checked identity")?
+        .clone();
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::clone(&loaves));
+    let result = checker.check_test_program_with_imports(&consumer, &[("facade", &facade)]);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        checker.type_info().declarations.resolved_import_identities.get("Total"),
+        Some(&original)
+    );
+
+    let mut producer = TypeChecker::new();
+    producer.set_current_module_path(Some(vec!["facade".into()]));
+    producer.set_loaves(Arc::clone(&loaves));
+    producer
+        .check_test_program(&facade)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let retained =
+        crate::typechecker::CheckedNamespaceInterface::from_checked("facade", &["facade".into()], &facade, &producer)?
+            .ok_or("the facade published no namespace")?;
+    let reopened = crate::typechecker::CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?;
+    for namespace in [&retained, &reopened] {
+        let mut checker = TypeChecker::new();
+        checker.set_loaves(Arc::clone(&loaves));
+        checker.select_dependency_interfaces(vec![namespace.installable()?]);
+        let result = checker.check_test_program_with_imports(&consumer, &[("facade", &facade)]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            checker.type_info().declarations.resolved_import_identities.get("Total"),
+            Some(&original)
+        );
+    }
+    let exported_facade = published_root(
+        "facade",
+        "pub from pub::typed import Count, pick, safe_pick\n",
+        LoafIndex::new([provider.clone()])?,
+    )?;
+    let facade_entry = installed(directory.path(), &exported_facade)?;
+    let consumer = parse(
+        "from pub::facade import Count as Total, pick, safe_pick\n\ndef read() -> int:\n    direct: int = pick(Total)\n    aliased: int = safe_pick(Total)\n    return direct + aliased\n",
+    )?;
+    let mut checker = TypeChecker::new();
+    checker.set_loaves(Arc::new(LoafIndex::new([provider, facade_entry])?));
+    let result = checker.check_test_program(&consumer);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        checker.type_info().declarations.resolved_import_identities.get("Total"),
+        Some(&original)
     );
     Ok(())
 }

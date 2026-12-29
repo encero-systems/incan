@@ -22,6 +22,16 @@
 from pub::formatters import Counter, Holder, count_through, render_default, render_through, slice_published
 from pub::formatters import short as shortened
 from std.reflection import SignatureInfo
+from pub::formatters import (
+    FloatColumn,
+    IntColumn,
+    Width as Count,
+    column,
+    mapped_column,
+    selected_column,
+    token_column,
+)
+from mapping_facade import mapped_column as facade_column, selected_column as facade_token_column
 
 
 def slice(text: str, /, *, limit: int = 4) -> str:
@@ -100,7 +110,28 @@ def check_method(signature: SignatureInfo, access: str) -> None:
         assert false, "expected a bound receiver"
 
 
+def check_type_mappings() -> None:
+    """Keep exact library result types across generic, token, alias and source-facade calls."""
+    direct: IntColumn = column[int]()
+    aliased: FloatColumn = mapped_column[float]()
+    renamed: IntColumn = mapped_column[Count]()
+    token: IntColumn = token_column(Count)
+    selected: FloatColumn = selected_column(float)
+    facade: FloatColumn = facade_column[float]()
+    facade_token: IntColumn = facade_token_column(int)
+    held: Type[Count] = Count
+    stored: list[Type[Count]] = [held, int]
+    from_storage: IntColumn = selected_column(stored[1])
+    assert direct.value == 7
+    assert renamed.value == token.value
+    assert from_storage.value == direct.value
+    assert aliased.value == selected.value
+    assert facade.value == aliased.value
+    assert facade_token.value == direct.value
+
+
 def main() -> None:
+    check_type_mappings()
     println(render_through(slice))
     holder = Holder(render=slice)
     println(holder.render("hello", limit=2))

@@ -423,7 +423,8 @@ pub(super) fn checked_import_item_exports(
         .collect()
 }
 
-/// Convert one imported symbol kind into checked public export entries.
+/// Convert one imported symbol kind into checked public export entries. Concrete transparent aliases carry their
+/// checked target so a source facade can publish token normalization without resolving the spelling in a consumer.
 pub(super) fn checked_import_export_from_symbol_kind(
     exported_name: String,
     target_path: Vec<String>,
@@ -436,6 +437,11 @@ pub(super) fn checked_import_export_from_symbol_kind(
     }
     let projected_function = symbol_kind.and_then(|kind| checked_projected_function_export(&exported_name, kind));
     let projected_type = match symbol_kind {
+        Some(SymbolKind::Type(crate::symbols::TypeInfo::TypeAlias)) => checker
+            .declaration_view()
+            .alias(&exported_name)
+            .filter(|alias| alias.type_params.is_empty())
+            .map(|alias| alias.target.clone()),
         Some(SymbolKind::Trait(_)) => identity
             .canonical
             .clone()

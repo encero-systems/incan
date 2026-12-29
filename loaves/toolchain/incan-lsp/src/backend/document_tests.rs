@@ -36,7 +36,7 @@ fn a_document_of_other_bytes_is_not_installed() {
 
 /// The token under the cursor takes its lowest-priority occurrence; a token without one has no identity.
 #[test]
-fn the_lowest_occurrence_priority_names_the_token() {
+fn the_lowest_occurrence_priority_names_the_token() -> Result<(), Box<dyn std::error::Error>> {
     let source = "x = helper()";
     let token = HirSourceSpan::new(4, 10);
     let occurrence = |priority: u8, name: &str| Occurrence {
@@ -53,6 +53,34 @@ fn the_lowest_occurrence_priority_names_the_token() {
         .map(|found| (found.identity.declaration_name, found.private_function));
     assert_eq!(found, Some(("helper".to_string(), false)));
     assert!(checked_identity_at_offset(source, &snapshot, 0).is_none());
+
+    // The compiler's retained label may differ from its semantic type without changing the selected identity.
+    let source = "counted(int)\nrenamed(int)";
+    let canonical = identity("counted", 30, 80);
+    let mut snapshot = CheckedIdentitySnapshot::default();
+    for (name, start) in [("counted", 0), ("renamed", 13)] {
+        let token = HirSourceSpan::new(start, start + name.len());
+        snapshot.occurrences.push(Occurrence {
+            span: token,
+            identity: canonical.clone(),
+            priority: 0,
+            private_function: false,
+        });
+        let occurrence = checked_identity_at_offset(source, &snapshot, start).ok_or("missing callable identity")?;
+        let label = format!("{name}(target: Type[Count]) -> int");
+        let hover = super::checked_identity_hover(source, &occurrence, Some(&label));
+        let tower_lsp::lsp_types::HoverContents::Markup(markdown) = hover.contents else {
+            return Err("the checked hover has no Markdown".into());
+        };
+        assert!(markdown.value.contains(&label), "{}", markdown.value);
+        assert!(
+            markdown.value.contains(&canonical.render_compact()),
+            "{}",
+            markdown.value
+        );
+        assert!(!markdown.value.contains("Type[int]"));
+    }
+    Ok(())
 }
 
 /// Import lines complete a Loaf's keys, modules and members from the engine's index, and hover a member's markdown.

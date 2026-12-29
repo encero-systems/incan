@@ -280,21 +280,26 @@ impl TypeChecker {
         if retained_scope {
             self.retain_module_nominal_carriers();
         }
-        for declaration in &module_ast.declarations {
-            let Declaration::TypeAlias(alias) = &declaration.node else {
-                continue;
-            };
-            if public_only && alias.visibility != Visibility::Public {
+        // Capture imported alias targets while this producer's lexical bindings are still active. Later facade
+        // refreshes run outside this scope and must read these checked targets rather than the consumer's names.
+        let reexports = self.shared_dependency_reexport_links(module_name, module_ast);
+        for name in direct_symbols.keys().chain(reexports.keys()) {
+            if direct_type_aliases.contains_key(name)
+                || !matches!(
+                    self.lookup_symbol(name).map(|symbol| &symbol.kind),
+                    Some(SymbolKind::Type(TypeInfo::TypeAlias))
+                )
+            {
                 continue;
             }
-            if let Some(target) = self.type_aliases.get(&alias.name) {
+            if let Some(target) = self.type_aliases.get(name) {
                 let mut target = target.clone();
                 let names = OutsideTypeParams {
                     scope: scope.as_ref(),
                     type_params: &target.type_params,
                 };
                 Self::remap_resolved_type_with_import_aliases(&mut target.target, &names);
-                direct_type_aliases.insert(alias.name.clone(), target);
+                direct_type_aliases.insert(name.clone(), target);
             }
         }
         for (name, kind) in &direct_symbols {

@@ -534,7 +534,7 @@ pub struct CheckedAliasExport {
     pub name: String,
     pub target_path: Vec<String>,
     pub projected_function: Option<CheckedFunctionExport>,
-    /// Checked nominal target retained by a public type re-export.
+    /// Checked nominal target or normalized concrete transparent-alias target retained by a public type re-export.
     pub projected_type: Option<ResolvedType>,
 }
 
