@@ -21,7 +21,7 @@ from checker_record_fixtures import empty_checker_record, executable_namespace, 
 from compiler_body_publication import (
     CompiledBodyInputs, prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies,
 )
-from compiler_body_values import body_owners_reading
+from compiler_body_values import body_owners_reading, select_body_inventory_except
 from compiler_source_projection import compiler_generation_record, dependency_interface_record
 from compiler_body_keys import namespace_key
 from compiler_graph_records import reusable_evaluation
@@ -55,6 +55,17 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     same = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
     assert generation not in same.keys, "the writing compiler's capture reported a compiler change"
     assert body_owners_reading(published.snapshot, same.keys, CHECKER_PROFILE)? == []
+    # A changed compiler dictionary makes the old stored form absent before any payload reader runs.
+    changed_generation = store_result(commit(updated.transaction))?
+    assert len(select_body_inventory_except(changed_generation, CHECKER_PROFILE, "app", [])?) == 0
+    write_main_output(output)?
+    replacement = publish_compiled_bodies(changed_generation, unit, output, "compiler-b")?
+    current = select_body_inventory_except(replacement.snapshot, CHECKER_PROFILE, "app", [])?
+    assert len(current) == 1 and current[0].identity == identity, "the absent owner was not produced once"
+    unchanged = prepare_captured_source_inputs(
+        replacement.snapshot, begin(replacement.snapshot), unit, inputs, "compiler-b",
+    )?
+    assert generation not in unchanged.keys, "the new compiler could not reuse its replacement"
     unit.rust_facts_context = "another admitted Rust generation"
     edited = prepare_captured_source_inputs(
         published.snapshot,

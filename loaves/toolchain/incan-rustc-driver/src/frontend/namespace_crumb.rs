@@ -834,7 +834,7 @@ def main() -> None:
         // A program publishes only source facts. A later library request derives its contribution from the
         // admitted row; completing and reopening that row serves the next request without another projection.
         assert!(selected.publication(&loaves)?.is_none());
-        let mut derived = restored
+        let derived = restored
             .derive_publication(
                 &loaves,
                 &provider,
@@ -879,7 +879,6 @@ def main() -> None:
             ),
         );
         drop(contribution);
-        derived.complete_publication(Default::default())?;
         let derived_bytes = derived.to_bytes(&codec)?;
         let reopened = CheckedNamespaceInterface::from_bytes(&derived_bytes, &codec)?;
         assert!(reopened.publication().is_some());

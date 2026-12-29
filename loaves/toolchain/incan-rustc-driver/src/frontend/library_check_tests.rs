@@ -128,8 +128,8 @@ impl SharedLibrary {
 /// The source of a module whose one function returns text from an `-> int` function.
 const WRONG_RETURN: &str = "pub def wrong() -> int:\n    return \"text\"\n";
 
-/// A check publishes the three modules' checking pairs without a namespace or executable owner frame.
-/// Decoding every row exercises admission of an empty executable field in the existing codec.
+/// Ordinary checks publish checking pairs, including clean owners a later build reuses after a failed check.
+/// A check that requests namespace planning also writes its companions from the same checked attempt.
 #[test]
 fn a_library_check_publishes_only_checking_pairs_per_module() -> Result<(), Failure> {
     let library = SharedLibrary::create(&[
@@ -165,6 +165,8 @@ fn a_library_check_publishes_only_checking_pairs_per_module() -> Result<(), Fail
     )?)?;
     assert_eq!(sources["steady"], "steady.incn");
     assert_eq!(sources["edited"], "edited.incn");
+    verify_clean_owner_reuse()?;
+    verify_requested_planning_companions()?;
     Ok(())
 }
 
@@ -356,5 +358,129 @@ fn a_library_check_carries_the_editor_document_of_the_opened_module() -> Result<
     let report: serde_json::Value = serde_json::from_str(&json)?;
     let expected = format!("{:x}", Sha256::digest(helper.as_bytes()));
     assert_eq!(report["editor_document"]["source_sha256"], expected, "{json}");
+    Ok(())
+}
+
+/// Failed checking retains the clean modules' owner pairs. A later source build restores those owners even though
+/// the failed check deliberately wrote no executable namespace or frame.
+fn verify_clean_owner_reuse() -> Result<(), Failure> {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let library = SharedLibrary::create_unit(
+        "library",
+        (
+            "lib.incn",
+            "from steady import steady\nfrom wrong import wrong\n\npub def total() -> int:\n    return steady() + wrong()\n",
+        ),
+        &[
+            ("steady.incn", "pub def steady() -> int:\n    return 2\n"),
+            ("wrong.incn", WRONG_RETURN),
+        ],
+    )?;
+    assert_eq!(crate::check(&library.arguments("failed", &[])?, false)?, 1);
+    let records = library.directory("clean-records")?;
+    fs::write(records.join("producer-profile"), "library-check-tests")?;
+    let mut modules = BTreeSet::new();
+    let mut kept = BTreeSet::new();
+    for entry in fs::read_dir(library.output("failed")?)? {
+        let entry = entry?;
+        if !super::graph_body_output::is_compiled_row_name(entry.file_name().as_encoded_bytes()) {
+            continue;
+        }
+        if let internal_models_native::CompiledBodyOutput::Value(owner) =
+            internal_models_native::decode_compiled_body_row(&fs::read(entry.path())?)
+                .map_err(|error| format!("{error:?}"))?
+        {
+            modules.insert(owner.module);
+            let page =
+                internal_models_native::encode_graph_checking_pair(&owner.identity, &owner.local, &owner.r#final)
+                    .map_err(|error| format!("{error:?}"))?;
+            fs::write(
+                records.join(hex::encode(Sha256::digest(owner.identity.as_bytes()))),
+                page,
+            )?;
+            kept.insert(owner.identity);
+        }
+    }
+    assert_eq!(modules, BTreeSet::from(["steady.incn".to_owned()]));
+    fs::write(
+        library.scratch.path().join("wrong.incn"),
+        "pub def wrong() -> int:\n    return 3\n",
+    )?;
+    let counts = library.scratch.path().join("rebuilt-counts.crumb");
+    let report = library.directory("rebuilt-report")?;
+    let output = library.scratch.path().join("librebuilt.rlib");
+    let args = vec![
+        library.unit.to_string_lossy().into_owned(),
+        NAME.to_owned(),
+        output.to_string_lossy().into_owned(),
+        library.sysroot.clone(),
+        "--no-codegraph".into(),
+        "--native-library-reuse".into(),
+        super::provider_count_tests::authored_source_request(
+            library.scratch.path(),
+            &["lib.incn", "steady.incn", "wrong.incn"],
+        )?,
+        "--checked-body-counts".into(),
+        counts.to_string_lossy().into_owned(),
+        "--graph-body-records".into(),
+        records.to_string_lossy().into_owned(),
+        "--plan-record-products".into(),
+        records.to_string_lossy().into_owned(),
+        "--graph-body-output".into(),
+        library.output("rebuilt")?.to_string_lossy().into_owned(),
+        "--plan-record-report".into(),
+        report.to_string_lossy().into_owned(),
+    ];
+    super::compile_unit(&args, false, None)?;
+    let checked = internal_models::decode_provider_body_tally(
+        &fs::read(&counts)?,
+        &args[0],
+        &counts.to_string_lossy().into_owned(),
+    )?;
+    assert_eq!(checked, 2, "the build rechecked a clean module");
+    let report_path = PathBuf::from(format!(
+        "{}{}",
+        library.output("rebuilt")?.display(),
+        internal_models_native::checker_report_suffix()
+    ));
+    let report = internal_models_native::decode_checker_counts(&fs::read(report_path)?)?;
+    assert_eq!(report.restored.into_iter().collect::<BTreeSet<_>>(), kept);
+    Ok(())
+}
+
+/// A source check requested with planning writes one companion for each newly checked namespace, from that same
+/// attempt's owned Body IR, before returning its diagnostics.
+fn verify_requested_planning_companions() -> Result<(), Failure> {
+    let library = SharedLibrary::create(&[("steady.incn", "pub def steady() -> int:\n    return 2\n")])?;
+    let bakery = library.directory("bakery")?;
+    let records = library.directory("planning-records")?;
+    fs::write(records.join("producer-profile"), "library-check-tests")?;
+    fs::write(
+        records.join(internal_models_native::namespace_layout_reference_filename()),
+        internal_models_native::encode_namespace_references(&[])?,
+    )?;
+    let output = library.output("planning")?;
+    let args = vec![
+        library.unit.to_string_lossy().into_owned(),
+        library.sysroot.clone(),
+        "--graph-body-records".into(),
+        records.to_string_lossy().into_owned(),
+        "--graph-body-output".into(),
+        output.to_string_lossy().into_owned(),
+        "--bakery-root".into(),
+        bakery.to_string_lossy().into_owned(),
+    ];
+    assert_eq!(crate::check(&args, false)?, 0);
+    let companions = output.join(internal_models_native::namespace_layout_output_directory());
+    for source in ["lib.incn", "steady.incn"] {
+        use sha2::{Digest, Sha256};
+        let path = companions.join(hex::encode(Sha256::digest(source.as_bytes())));
+        assert!(
+            !fs::read(path)?.is_empty(),
+            "the check left {source} without its planning companion"
+        );
+    }
     Ok(())
 }

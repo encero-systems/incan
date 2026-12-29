@@ -9,7 +9,6 @@ model! { crate::library_publication::NamespacePublicationInputs {
     operations: 0x74de07c4e919,
     generated_members: 0xd06bc2804afa,
     native_queries: 0x81fde873ddf1,
-    native_meanings: 0xe9e9c2fac371,
     entry: 0x923fe53966c6,
 } }
 

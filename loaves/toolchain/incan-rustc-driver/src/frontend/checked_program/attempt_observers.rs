@@ -8,10 +8,7 @@ struct AttemptObservers {
     publication: Option<PublicationFacts>,
     /// Producer meanings captured before Body IR construction retires the selected source facts.
     retained_meanings: Vec<(incan_semantics_core::CompilerNodeId, String)>,
-    /// Individual native proofs stay owned by the same selected physical frames until native admission.
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
-    /// Library namespace capsules and source owners publish after native preparation completes.
-    defer_native_output: bool,
+
     /// The concrete callable bodies checked in this attempt.
     body_evaluations: usize,
 }
@@ -77,13 +74,6 @@ impl AttemptObservers {
                         graph_body_records.count_contextual_statements(checked_bodies);
                     }
                     self.callable_products.observe(module, checker);
-                    self.native_meanings.extend(
-                        checker
-                            .type_info()
-                            .selected_native_meanings()
-                            .map(|(owner, proof)| (owner.clone(), std::sync::Arc::clone(proof))),
-                    );
-
                     if let Some(observation) = observation {
                         observation.borrow_mut().observe_module(
                             &sources.unit.project_root,
@@ -202,12 +192,6 @@ impl AttemptObservers {
                     )
                     .into());
                 }
-                self.native_meanings.extend(
-                    contribution
-                        .native_meanings
-                        .iter()
-                        .map(|(owner, meaning)| (owner.clone(), std::sync::Arc::clone(meaning))),
-                );
                 publication.admit_module(&contribution, &reader);
             }
         }
@@ -239,15 +223,13 @@ impl AttemptObservers {
             .transpose()
     }
 
-    /// Publish only owner checking pairs. A check never completes executable projections or namespace frames.
+    /// Publish owner checking pairs for a check that requested no planning companions.
     fn publish_checking(
         self,
         records: &incan_frontend::checker_records::GraphBodyRecords,
         modules: &[incan_frontend::ParsedModule],
     ) -> Result<(), String> {
-        self.graph_body_output
-            .checking_only(modules)?
-            .publish(records, None, None)
+        self.graph_body_output.checking_only(modules)?.publish(records, None)
     }
 
     /// Publish documentation from this attempt and the matching settled declaration and body records.
@@ -312,9 +294,6 @@ impl AttemptObservers {
             self.retained_meanings,
         )?;
         let mut graph_body_output = self.graph_body_output;
-        if self.defer_native_output && graph_body_output.enabled() {
-            graph_body_output = graph_body_output.for_native_preparation()?;
-        }
         graph_body_output.attach_body_ir(
             modules,
             own_bodies,
@@ -333,15 +312,9 @@ impl AttemptObservers {
         drop(settled_inputs);
         // Ordinary graph rows own their inputs. Only the optional codegraph still reads the analysis.
         let codegraph_analysis = collects_codegraph.then_some(analysis);
-        let pending_graph_output = if self.defer_native_output && graph_body_output.enabled() {
-            Some(graph_body_output)
-        } else {
-            graph_body_output.publish(graph_body_records, signature_documentation, None)?;
-            None
-        };
+        // Checked output no longer depends on native preparation.
+        graph_body_output.publish(graph_body_records, signature_documentation)?;
         Ok(Publication::Checked(CheckedPublication {
-            pending_graph_output,
-            native_meanings: self.native_meanings,
             cacheable_bodies,
             member_owners,
             codegraph_analysis,

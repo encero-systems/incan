@@ -26,18 +26,6 @@ fn selected_executable_owner(
     let meaning = incan_semantics_core::semantic_digest::body_semantic_digest(&mut module.bodies[body_index].clone())?;
     let scopes = ExecutableScopeRecords::pack(source, module, None)?;
     let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
-    let native_meaning = physical_inputs
-        .map(|_| -> Result<_, Box<dyn std::error::Error>> {
-            Ok(incan_semantics_core::executable_representation::PreparedNativeMeaning {
-                body: incan_semantics_core::semantic_digest::semantic_digest(&module.bodies[body_index])?,
-                documentation: incan_semantics_core::semantic_digest::body_docstring(&module.bodies[body_index])
-                    .map(str::to_owned),
-                scope: incan_semantics_core::semantic_digest::semantic_digest(
-                    module.bodies[body_index].named_type_identities.as_ref(),
-                )?,
-            })
-        })
-        .transpose()?;
     let encoded = prepare_graph_executable_owner(
         ExecutableOwnerInputs {
             module: &module.module_id,
@@ -52,9 +40,8 @@ fn selected_executable_owner(
         &mut module.bodies[body_index],
         None,
     )?
-    .encode(native_meaning.as_ref())?;
+    .encode()?;
     let mut opened = open_graph_executable_owner(&encoded.row)?.open(encoded.item.as_deref())?;
-    assert_eq!(opened.frame.native_meaning.as_deref(), native_meaning.as_ref());
     if let Some(digest) = opened.scope_digest {
         let bytes = scopes.values.get(&digest).ok_or("missing selected scope")?;
         opened.frame.body.named_type_identities = open_graph_executable_scope(bytes, source, &digest)?;
@@ -554,7 +541,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
     ] {
         let after = program(&changed)?;
         let warm = check(&after, records.clone())?;
-        assert_eq!(warm.type_info().selected_native_meanings().count(), records.len());
+        assert_eq!(warm.type_info().selected_callable_meanings().count(), records.len());
         let fresh = check(&after, Vec::new())?;
         let fresh_module = lower_graph_test_module(&after, &fresh);
         for decl in &after.declarations {
@@ -624,7 +611,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
             frame.physical_inputs = Some([0x42; 32]);
         }
         let refused = check(&after, corrupted)?;
-        assert_eq!(refused.type_info().selected_native_meanings().count(), 0);
+        assert_eq!(refused.type_info().selected_callable_meanings().count(), 0);
         assert!(
             after
                 .declarations

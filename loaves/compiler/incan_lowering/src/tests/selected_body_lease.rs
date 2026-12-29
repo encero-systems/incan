@@ -98,7 +98,6 @@ fn admit(
         source: "",
         keep_resident: false,
         retained_meanings: None,
-        native_meanings: None,
     };
     recorded.admit_authored_modules([authored], custody)
 }

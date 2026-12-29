@@ -561,7 +561,6 @@ fn reader_publication(
         operations: Vec::new(),
         capabilities: Vec::new(),
         native_queries: Default::default(),
-        native_meanings: Vec::new(),
         public_native: Default::default(),
         program_entry: None,
     })

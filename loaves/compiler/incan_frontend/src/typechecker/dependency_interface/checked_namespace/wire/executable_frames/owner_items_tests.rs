@@ -54,7 +54,7 @@ fn owners(
             body,
             None,
         )?
-        .encode(None)?;
+        .encode()?;
         let item = owner.item.ok_or("a graph owner names its body item")?;
         items.insert(hex::encode(Sha256::digest(&item)), ItemBytes::from(item.as_slice()));
         rows.push(owner.row);
@@ -72,6 +72,12 @@ fn owners(
 #[test]
 fn an_owner_names_its_namespace_body_item_and_a_provenance_change_moves_only_the_owner()
 -> Result<(), Box<dyn std::error::Error>> {
+    // Captured from executable representation 77 with its stored native meaning; never decode that layout now.
+    let earlier = include_bytes!("fixtures/owner-with-native-meaning.crumb");
+    assert!(
+        open_graph_executable_owner(earlier).is_err(),
+        "the earlier owner layout must have no current decoder"
+    );
     let mut module = checked_module(PROGRAM)?;
     let scopes = ExecutableScopeRecords::pack(SOURCE, &mut module, None)?;
     let before = owners(&mut module, &scopes, None)?;

@@ -669,7 +669,6 @@ impl ValidatedCallableBodies {
                 crate::typechecker::SelectedCallableBody {
                     body: entry.body.clone(),
                     meaning: Some(entry.fingerprints.body.clone()),
-                    native_meaning: None,
                 },
             );
             checker

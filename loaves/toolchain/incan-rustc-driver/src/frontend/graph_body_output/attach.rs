@@ -105,9 +105,7 @@ impl GraphBodyOutput {
         if let Some(names) = names {
             census.trace(names, self.own_library.as_deref().unwrap_or(""));
         }
-        if !self.defer_native_output {
-            self.complete_owner_projections(None)?;
-        }
+        self.complete_owner_projections()?;
         self.retire_rowless_methods();
         self.retire_shared_identities();
         if let Some(value) = self

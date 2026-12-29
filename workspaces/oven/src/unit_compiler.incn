@@ -473,19 +473,20 @@ pub model CheckedRecords:
 
 
 pub def check_records(
-    unit: UnitDescription, toolchain: Toolchain, key: Key, directory: Path,
-    format: str, report_options: list[str], products: list[str],
+    unit: UnitDescription, toolchain: Toolchain, key: Key, records: Borrowed[list[SelectedBodyPage]],
+    directory: Path, page_count: int, format: str, report_options: list[str], products: list[str],
 ) -> Result[CheckedRecords, str]:
     """
     Check a unit as its build checks it, stopped before code generation: with the build's selected checker pages, and
     publishing its checking where the build's compile publishes it. `report_options` and `products` add to the report,
     as the editor document does.
 
-    1. Publish the unit's description and use the request's kept checker pages.
+    1. Publish the unit's description and the request's selected checker pages.
     2. Check, or replay the certified report of the same key: a replayed report checked nothing, so it has no output.
     """
-    # 1. The caller already selected the checking pairs in its kept page directory.
+    # 1. Checker pages lead the selection; the native plan pages after them belong to builds.
     path = write_unit(unit, crate_name(unit), None, described_by(key), Some(toolchain), compiler=Some(toolchain))?
+    _ = write_selected_record_pages(directory, unit, records, None, limit=Some(page_count))?
     output = graph_body_output_path(unit, key)
     discard_graph_body_output(output)?
     discard_file(checker_record_report_path(output))

@@ -37,6 +37,7 @@ type = "lib"
 
 [rust.source]
 inputs = [
+    "src/typechecker/dependency_interface/checked_namespace/wire/executable_frames/fixtures/owner-with-native-meaning.crumb",
     "src/body_ir/zen.txt",
     "tests/fixtures/ownership/matched_payload_callers.incn",
     "tests/fixtures/ownership/lazy_result_sources.incn",

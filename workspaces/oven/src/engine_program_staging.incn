@@ -55,6 +55,14 @@ from unit_compiler import (
 from unit_freshness import Key
 
 
+pub model RecordCheck:
+    """The report and entry contract for a request that stops after checking."""
+
+    pub format: str
+    pub editor: bool
+    pub program: bool
+
+
 pub model RecordProgramRequest:
     """The inputs already bound to this program before the records producer runs."""
 
@@ -71,6 +79,8 @@ pub model RecordProgramRequest:
     pub listing_refusals: bool
     pub report_lowering: bool
     pub for_execution: bool
+    # Required at construction: a build selects None; a source check selects its report explicitly.
+    pub check: Option[RecordCheck]
     pub rust_graph: Option[Snapshot] = None
 
 
@@ -160,8 +170,12 @@ pub def select_program_records(
     covered = plan_modules.covered
     record_work(Operation.EngineSelect, "plan-modules", selecting)
     selecting = begin_work()
+    # A check cannot recover owners from native plan pages; offer their checker pairs even after a build.
+    mut covered_for_build: list[str] = []
+    if request.check is None:
+        covered_for_build = [owner for owner in covered.owners.keys()]
     retained_bodies = select_body_inventory_except(
-        graph, CHECKER_PROFILE, origin, invalid.checking + [owner for owner in covered.owners.keys()],
+        graph, CHECKER_PROFILE, origin, invalid.checking + covered_for_build,
         mint_body_ir=true, cutoff=reached.cutoff, plan_reach=plan_reach, invalid_frames=invalid.frames,
     )?
     mut selected_bodies = encode_body_inventory(retained_bodies)?
@@ -294,9 +308,12 @@ pub def stage_program_bodies(
     mut receipts = match selected.retained_check.take_receipts():
         Some(read) => read
         None => PublicationLocalReceipts.open(selected.body_selection.selected, plan_output is not None)
+    mut expected_owners: Option[int] = None
+    if request.check is None:
+        expected_owners = Some(checker_counts.reusable_declarations)
     bodies = prepare_selected_bodies(request_transaction, ready, output, CompiledBodyInputs(
         plan_output=plan_output, restored=checker_counts.restored, restored_body_ir=checker_counts.restored_body_ir,
-        expected_owners=Some(checker_counts.reusable_declarations),
+        expected_owners=expected_owners, checking=request.check is not None,
         changed_sources=projected.keys, captured_positions=take(projected.positioned), admission_report=notes,
         cutoff=cutoff, compiler=request.record_writer,
         captured_sources=take(captured_sources),

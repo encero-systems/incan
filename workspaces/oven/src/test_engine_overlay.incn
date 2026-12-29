@@ -2,6 +2,8 @@
 
 from rust::std::time import Instant
 from std.fs import Path
+from engine_body_selection import trust_mark_key
+from unit import UnitDescription
 from engine_overlay import (
     OverlayMirror,
     editor_view_name,
@@ -23,7 +25,22 @@ pub def test_editor_views_are_named_per_project_view() -> Result[None, str]:
     assert first.startswith("editor-"), first
     assert editor_view_name("project-a")? == first
     assert editor_view_name("project-b")? != first
+    original = trust_mark_key(marker_unit("package", "/project", "/project/src/main.incn"))
+    mirrored = trust_mark_key(marker_unit("package", "/editor", "/editor/src/main.incn"))
+    assert original == mirrored, "an editor mirror lost the validated unit's cutoff mark"
+    assert trust_mark_key(marker_unit("other", "/project", "/project/src/main.incn")) != original
+    standalone = trust_mark_key(marker_unit("", "/", "/main.incn"))
+    assert standalone != original
+    assert standalone.endswith("\t/main.incn"), "a standalone marker lost its absolute source"
     return Ok(None)
+
+
+def marker_unit(package: str, root: str, source: str) -> UnitDescription:
+    """Describe only the source and package identity the cutoff key uses; no toolchain or file is read."""
+    return UnitDescription(
+        source=source, project_root=root, source_root=root, package=package, version="0.1.0", profile="debug",
+        declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
+    )
 
 
 pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Result[None, str]:

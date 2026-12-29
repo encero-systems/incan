@@ -1,6 +1,6 @@
 //! The publication capsule retains ordinary package contracts without a second check.
 
-use super::{Arc, BTreeMap, ParsedModule, PublicationFacts, TypeChecker, collect_checked_api_metadata};
+use super::{Arc, ParsedModule, PublicationFacts, TypeChecker, collect_checked_api_metadata};
 use crate::loaf_publication::{CheckedApiMetadata, LibraryManifest, fs};
 use crate::modules::collect_modules_detailed_with_session;
 use crate::modules::source_surface_tests::unit;
@@ -108,7 +108,7 @@ fn verify_namespace(
 ) -> Result<Arc<incan_frontend::library_publication::ModulePublication>, String> {
     verify_registry_fields(&contribution, checker)?;
     let expected = LibraryManifest::from_checked_exports("app", "0.1.0", &contribution.exports);
-    let mut interface = CheckedNamespaceInterface::from_checked_with_publication(
+    let interface = CheckedNamespaceInterface::from_checked_with_publication(
         &module.name,
         &module.path_segments,
         &module.ast,
@@ -116,13 +116,6 @@ fn verify_namespace(
         Some(contribution),
     )?
     .ok_or("library module did not produce an installable interface")?;
-    let owner = incan_semantics_core::CompilerNodeId::declaration_span("provider", 0, 10);
-    let meaning = incan_semantics_core::executable_representation::PreparedNativeMeaning {
-        body: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
-        scope: "sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
-        documentation: Some("source documentation".into()),
-    };
-    interface.complete_publication(BTreeMap::from([(owner.clone(), Arc::new(meaning.clone()))]))?;
     let root = interface
         .wire_value()
         .map_err(|why| format!("namespace projection: {why}"))?;
@@ -140,27 +133,11 @@ fn verify_namespace(
         "reopened exports duplicated their module's accepted origins"
     );
     assert_eq!(
-        retained
-            .native_meanings
-            .iter()
-            .find(|(id, _)| id == &owner)
-            .map(|(_, proof)| proof.as_ref()),
-        Some(&meaning)
-    );
-    assert_eq!(
         LibraryManifest::from_checked_exports("app", "0.1.0", &retained.exports),
         expected,
         "typed publication changed the ordinary checked export contract",
     );
     assert_eq!(retained.api, contribution_api(checker, module));
-    let mut duplicate = retained.as_ref().clone();
-    duplicate
-        .native_meanings
-        .push((owner.clone(), Arc::new(meaning.clone())));
-    assert!(
-        duplicate.to_bytes().is_err(),
-        "duplicate native source owners were accepted"
-    );
     let installed = reopened.installable()?;
     if module.name == "caps" {
         assert_eq!(retained.capabilities.len(), 1);

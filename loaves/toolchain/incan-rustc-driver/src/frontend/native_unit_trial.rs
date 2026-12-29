@@ -101,7 +101,6 @@ impl CheckedUnit<'_> {
             .iter()
             .map(|module| module.authored_offset())
             .peekable();
-        let selected_native_meanings = std::mem::take(&mut program.native_meanings);
         let outgoing = program.modules[program.own..]
             .iter_mut()
             .zip(&program.sources[program.own..])
@@ -115,26 +114,12 @@ impl CheckedUnit<'_> {
                     let source = crate::frontend::source_keys::source_key(&self.project_root, file)?;
                     pages.native_meanings(&source)
                 }),
-                native_meanings: Some(&selected_native_meanings),
             });
         let custody = match fragments {
             Some(_) => BodyCustody::Publication,
             None => BodyCustody::Lowering,
         };
         let bodies = Arc::make_mut(&mut recorded).admit_authored_modules(outgoing, custody)?;
-        drop(selected_native_meanings);
-        if let Some(output) = program.pending_graph_output.take() {
-            output.publish(
-                &self.dependencies.graph_body_records,
-                program.signature_documentation.as_deref(),
-                Some(&recorded),
-            )?;
-            if let (Some(pages), Some(output)) =
-                (&self.dependencies.namespace_pages, &self.dependencies.graph_body_output)
-            {
-                pages.publish_completed_layouts(program, &self.project_root, output, Arc::make_mut(&mut recorded))?;
-            }
-        }
         if let Some(pages) = &self.dependencies.namespace_pages {
             for retained in &program.retained_namespaces {
                 let offset = program.own + retained.authored_offset();

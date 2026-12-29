@@ -27,6 +27,7 @@ pub(crate) fn check_through_build(
     if unit.kind == UnitKind::Test && matches!(&entry, Some(check_observation::CheckSelection::Program(_))) {
         unit.kind = UnitKind::Program;
     }
+    let project_root = unit.project_root.clone();
     let rust = dependencies.rust_facts();
     let checked = check_compilation_source(
         unit,
@@ -47,7 +48,15 @@ pub(crate) fn check_through_build(
     let mut observation = checked.observation.unwrap_or_default();
     let bodies = std::mem::take(&mut observation.bodies);
     let report = match checked.result {
-        Ok(None) => {
+        Ok(checked_program::CheckedProduct::Check(mut planning)) => {
+            if let (Some(pages), Some(output), Some(planning)) = (
+                &dependencies.namespace_pages,
+                &dependencies.graph_body_output,
+                planning.as_mut(),
+            ) {
+                let written = pages.publish_checked_layouts(planning, &project_root, output)?;
+                tracing::debug!(target: "incan::invocation", written, "incan_driver::checked_planning_companions");
+            }
             let mut warnings = std::mem::take(&mut observation.warnings);
             observation.retain_reported(&mut warnings);
             if observation.missing_entry {
@@ -55,7 +64,7 @@ pub(crate) fn check_through_build(
             }
             DiagnosticReport::passed(&warnings, bodies)
         }
-        Ok(Some(_)) => return Err("a check prepared an executable program".into()),
+        Ok(checked_program::CheckedProduct::Program(_)) => return Err("a check prepared an executable program".into()),
         Err(CheckFailure::Diagnostics(mut failure)) => {
             observation.retain_reported(&mut failure.diagnostics);
             observation.retain_reported(&mut failure.warnings);
@@ -133,7 +142,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         None,
     )
     .result?
-    .ok_or("a build stopped before executable preparation")?;
+    .into_program()?;
     let linked_static_exports = prepare_native_executable_surface(&program)?
         .map_or_else(Arc::default, |surface| Arc::new(surface.fragments.linked_statics));
     let plan = lower_compilation_plan(

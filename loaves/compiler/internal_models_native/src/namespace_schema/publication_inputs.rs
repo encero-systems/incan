@@ -42,11 +42,6 @@ fn source_descriptions() -> Vec<Description> {
                     "list<record@28cdd429f7ec>",
                 ),
                 ModelField::new(b"\x81\xfd\xe8\x73\xdd\xf1", "native_queries", "list<string>"),
-                ModelField::new(
-                    b"\xe9\xe9\xc2\xfa\xc3\x71",
-                    "native_meanings",
-                    "list<tuple<record@41a226c6cdc1,record@a223a78e8167>>",
-                ),
                 ModelField::new(b"\x92\x3f\xe5\x39\x66\xc6", "entry", "option<record@efd70dad876f>"),
             ],
         ),

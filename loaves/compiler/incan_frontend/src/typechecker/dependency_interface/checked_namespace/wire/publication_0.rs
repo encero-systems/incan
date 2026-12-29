@@ -14,7 +14,6 @@ model! { crate::library_publication::ModulePublication {
     operations: 0x74de07c4e919,
     capabilities: 0x3fc0e5c4c484,
     native_queries: 0x81fde873ddf1,
-    native_meanings: 0xe9e9c2fac371,
     public_native: 0x540eb0cdc326,
     program_entry: 0x5f5cbdfcfdbd,
 } }

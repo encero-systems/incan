@@ -125,16 +125,6 @@ pub(crate) fn plan_frame(
     #[cfg(test)]
     FRAME_DIGESTS.with(|count| count.set(count.get() + 1));
     let meaning = digests.digest(body)?;
-    plan_frame_with_meaning(body, owner, lines, meaning)
-}
-
-/// Place an authenticated full-frame meaning at the current source coordinates without recomputing it.
-pub(crate) fn plan_frame_with_meaning(
-    body: &Body,
-    owner: &str,
-    lines: &[i64],
-    meaning: String,
-) -> Option<PlanFrameWitness> {
     let canonical = body.canonical.as_ref()?;
     let span = indexed_location(lines, &body.span, "");
     Some(PlanFrameWitness {
@@ -540,7 +530,7 @@ pub fn graph_owner(body: &Body) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameDigests, plan_frame, plan_frame_with_meaning, semantic_digest};
+    use super::{FrameDigests, plan_frame, semantic_digest};
     use crate::checked_values::line_starts;
     use crate::tests::bodies::empty_body;
     use incan_semantics_core::body_ir::{IdentityScope, Statement, StatementKind};
@@ -603,10 +593,8 @@ mod tests {
                     kind: StatementKind::Continue,
                     span: span.with_expansion(Some([7; 32])),
                 });
-                let expected = plan_frame_with_meaning(&body, "owner", &lines, semantic_digest(&body)?)
-                    .ok_or("original frame is absent")?;
                 let actual = plan_frame(&body, "owner", &lines, &mut digests).ok_or("prepared frame is absent")?;
-                assert_eq!(postcard::to_allocvec(&actual)?, postcard::to_allocvec(&expected)?);
+                assert_eq!(actual.meaning, semantic_digest(&body)?);
                 body.return_type = IncanType::Primitive(IncanPrimitiveType::Int);
                 let edited = plan_frame(&body, "owner", &lines, &mut digests).ok_or("edited frame is absent")?;
                 assert_eq!(edited.meaning, semantic_digest(&body)?);

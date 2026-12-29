@@ -24,8 +24,8 @@ mod kept_modules;
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),
-    /// Analysis and owner checking finished without constructing executable bodies.
-    Checked,
+    /// Checking finished; optional owned Body IR supplies newly published namespaces' planning companions.
+    Checked(Option<CheckedPlanning>),
     ReopenNamespaces(BTreeSet<String>, usize),
     /// Restored modules whose stored namespace refused the restore lowering needed, by source, with the reason.
     RestoreRefused(BTreeMap<String, String>, usize),
@@ -81,30 +81,10 @@ pub(super) fn checked_attempt(
     finish_checked_attempt(request, graph_body_records, analyzed, inputs, collects_codegraph)
 }
 
-/// End a check at its analysis boundary. Receiver and callable-input diagnostics match the ordinary source check;
-/// only the checker pairs cross publication. Explicit entry presence was recorded before analysis, including an entry
-/// exported by the admitted library. Executable inputs and namespace retention belong to a later build.
-fn checked_analysis(
-    request: &AttemptRequest<'_>,
-    records: &incan_frontend::checker_records::GraphBodyRecords,
-    mut analyzed: AnalyzedAttempt,
-) -> Result<CheckedAttempt, CheckFailure> {
-    analyzed
-        .session
-        .check_analysis_inputs(&analyzed.modules, &mut analyzed.analysis)
-        .map_err(|failure| request.receipt.diagnostic(failure))?;
-    if let Some(observation) = request.observation {
-        let mut observation = observation.borrow_mut();
-        observation.warnings = analyzed.analysis.take_warnings();
-    }
-    analyzed.observers.publish_checking(records, &analyzed.modules)?;
-    analyzed
-        .session
-        .loaves()
-        .validate_demands()
-        .map_err(|error| error.to_string())?;
-    Ok(CheckedAttempt::Checked)
-}
+#[path = "checked_planning.rs"]
+mod checked_planning;
+pub(in crate::frontend) use checked_planning::CheckedPlanning;
+use checked_planning::checked_analysis;
 
 /// Settle checked call reads, publish the checked output, then assemble the selected unit and release its
 /// pass-owned state.
@@ -294,8 +274,6 @@ fn completed_attempt(
     } = published;
     let package_identity = unit.source_package();
     let CheckedPublication {
-        pending_graph_output,
-        native_meanings,
         cacheable_bodies,
         member_owners,
         codegraph_analysis,
@@ -321,8 +299,6 @@ fn completed_attempt(
         request.receipt,
     )?;
     let checked = AttemptProducts {
-        pending_graph_output,
-        native_meanings,
         signature_documentation,
         native_documentation,
         authored_declaration_sources,
@@ -523,8 +499,7 @@ fn analyzed_attempt(
         )?,
         publication,
         signature_documentation: SignatureDocumentation::new(),
-        native_meanings: Default::default(),
-        defer_native_output: library && request.observation.is_none(),
+
         body_evaluations: 0,
         retained_meanings: Vec::new(),
     };
@@ -792,8 +767,6 @@ include!("attempt_observers.rs");
 
 /// Checked witnesses needed after graph publication, including analysis only for the optional codegraph.
 struct CheckedPublication {
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     member_owners: BTreeMap<CanonicalSymbolId, String>,
     codegraph_analysis: Option<CompilationAnalysis>,
@@ -1171,8 +1144,6 @@ fn checked_codegraph(
 
 /// What a complete attempt produced besides its Body IR modules.
 struct AttemptProducts {
-    pending_graph_output: Option<graph_body_output::GraphBodyOutput>,
-    native_meanings: incan_lowering::AdmittedNativeMeanings,
     authored_declaration_sources: incan_frontend::library_manifest::compiler_records::AuthoredDeclarationSources,
     signature_documentation: Option<Vec<u8>>,
     native_documentation: crate::spans::NativeDocumentation,
@@ -1202,8 +1173,6 @@ impl AttemptProducts {
                 .entered();
         complete_dependency_context(
             CheckedProgram {
-                pending_graph_output: self.pending_graph_output,
-                native_meanings: self.native_meanings,
                 signature_documentation: self.signature_documentation,
                 authored_declaration_sources: self.authored_declaration_sources,
                 native_documentation: self.native_documentation.into(),

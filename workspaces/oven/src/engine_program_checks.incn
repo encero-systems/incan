@@ -1,0 +1,38 @@
+"""Run the checking alternative of a selected program request without native preparation."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from engine_program_staging import RecordCheck, RecordProgramRequest, SelectedProgramRecords
+from incan_units import check_report_options
+from project_library import checked_entry_options
+from unit_compiler import CheckedRecords, check_records
+from pub::incan_platform.error_text import io_result
+
+
+pub def checked_program_request(
+    request: Borrowed[RecordProgramRequest], entry: str, check: Borrowed[RecordCheck],
+    selected: Borrowed[SelectedProgramRecords], parent: Path,
+) -> Result[CheckedRecords, str]:
+    """
+    Check with the build request's selected owners and the caller's entry contract.
+
+    1. Validate retained owners under the request's existing cutoff before starting the compiler.
+    2. Stage only the checker pages in a directory owned by this activation.
+    3. Return the checked output and counts for the build route's settlement.
+    """
+    # 1. The caller retries stale retention through its ordinary fully validated request.
+    if not selected.retained_check.compiles()?:
+        return Ok(CheckedRecords(code=0))
+    # 2. The compiler consumes the pages before the scoped directory is released.
+    io_result(parent.mkdir(true, true))?
+    attempt = io_result(TemporaryDirectory.try_new_with("check-pages-", "", Some(parent)))?
+    reported, products = check_report_options(request.unit, request.toolchain, check.format, check.editor)
+    named, named_products = checked_entry_options(
+        request.unit, entry, "--editor-document" in reported, check.program,
+    )?
+    # 3. Its checked output lives at the unit key's path until settlement consumes it.
+    return check_records(
+        request.unit, request.toolchain, request.compiled_key, selected.pages,
+        attempt.path().joinpath("records"), selected.checker_page_count,
+        check.format, reported + named, products + named_products,
+    )

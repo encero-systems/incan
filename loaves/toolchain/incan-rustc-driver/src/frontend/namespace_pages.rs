@@ -240,7 +240,8 @@ impl NamespacePages {
         }
     }
 
-    /// Recover an admitted namespace through the selected address, verifying both frame and evaluation digests.
+    /// Recover an admitted namespace through the selected address, verifying frame and evaluation digests.
+    /// A namespace without a requested planning companion is absent and checked afresh.
     pub(super) fn read(
         &self,
         directory: &Path,
@@ -254,6 +255,9 @@ impl NamespacePages {
         };
         let reference = &self.references[index];
         let admitted = self.read_header(source)?;
+        if self.layouts.is_some() && admitted.is_none() {
+            return Ok(None);
+        }
         if let Some(mut retained) = self
             .take(source, reference)
             .filter(|retained| self.current(&retained.selected))
@@ -500,7 +504,8 @@ impl NamespacePages {
         .map_err(RecordAdapterFault::InvalidField)
     }
 
-    /// Admit the header and positioned interface of one namespace from the same selection as its Body IR.
+    /// Admit a namespace header and positioned interface from the same selection as its Body IR.
+    /// Missing planning companions are misses, so the ordinary check produces the namespace and its companion again.
     pub(super) fn read_header(
         &self,
         source: &str,
@@ -538,9 +543,7 @@ impl NamespacePages {
             .map_err(RecordAdapterFault::InvalidField)?
             .flatten();
         if self.layouts.is_some() && planning.is_none() {
-            return Err(RecordAdapterFault::InvalidField(format!(
-                "selected namespace `{source}` has no planning companion"
-            )));
+            return Ok(None);
         }
         let selected = admit_header(
             access,
@@ -619,76 +622,6 @@ impl NamespacePages {
         {
             selected.native_meanings = Some(meanings);
         }
-    }
-
-    /// Publish preparations that became available when deferred library namespaces completed native admission.
-    /// Earlier layout admission consumes restored companions; this drain consumes each newly published preparation
-    /// once and binds its companion to the final namespace digest, without reopening unchanged namespace payloads.
-    pub(super) fn publish_completed_layouts(
-        &self,
-        program: &mut CheckedProgram,
-        project: &Path,
-        output: &Path,
-        recorded: &mut incan_lowering::RecordedLayouts,
-    ) -> Result<(), String> {
-        let Some(layouts) = &self.layouts else {
-            return Ok(());
-        };
-        let project = incan_loaf_names::physical(project)
-            .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
-        let mut checked = self
-            .checked
-            .lock()
-            .map_err(|_| "checked namespace selections are poisoned")?;
-        let admitted = program
-            .cacheable_bodies
-            .iter()
-            .map(|(owner, _)| owner.path())
-            .collect::<BTreeSet<_>>();
-        for (ir, path) in program.modules[program.own..]
-            .iter_mut()
-            .zip(&program.files[program.own..])
-        {
-            let Some(source) = crate::frontend::source_keys::source_key(&project, Path::new(path)) else {
-                continue;
-            };
-            if let Some(current) = checked.get_mut(source.as_str())
-                && let Some(preparation) = current.preparation.take()
-            {
-                let frames = match recorded.authored_frame_meanings(ir.module_id.path()) {
-                    Some(meanings) => meanings
-                        .frame_witnesses()
-                        .iter()
-                        .filter(|frame| admitted.contains(frame.owner.as_str()))
-                        .cloned()
-                        .collect(),
-                    None if ir
-                        .executable_roles()
-                        .all(|(body, role)| !admitted.contains(role.record_node(&body.direct_call_id).path())) =>
-                    {
-                        Vec::new()
-                    }
-                    None => {
-                        // This compile lowered the module's admitted owners and recorded their frames itself, so a
-                        // missing witness is the compiler's own inconsistency: no rebuild of the library can help.
-                        return Err(format!(
-                            "internal compiler error: this compile lowered admitted owners of `{source}` but recorded no \
-                             native frame witnesses for them; please report it with the command that failed"
-                        ));
-                    }
-                };
-                layouts.publish(
-                    &source,
-                    ir,
-                    frames,
-                    current.digest.value.clone(),
-                    preparation,
-                    output,
-                    recorded,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     /// Resolve the layout companion for each reached project module. Only a module freshly produced in this request
@@ -1205,6 +1138,9 @@ pub(crate) fn resident_inventory() -> [(&'static str, usize, u64); 2] {
         ("namespace planning frame metadata", pages, page_bytes),
     ]
 }
+
+#[path = "namespace_pages/checked_layouts.rs"]
+mod checked_layouts;
 
 #[cfg(test)]
 #[path = "namespace_pages/keyed_scope_tests.rs"]
