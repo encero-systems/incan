@@ -108,6 +108,9 @@ def observed_library_key(
         require_source_root(project, Path(source_root), selected)?
     mut ledger = load_ledger(state.joinpath("observations.crumb"), raw_only=true)
     ledger.pass_reads = source_pass
+    # Every file digested from here on, the macro grant's included, is also what the request's capture watches.
+    ledger.retain_file_digests = collecting_compiler_observations()
+    ledger.captured_file_digests = captured_compiler_inputs()
     mut selected_compiler = compiler.clone()
     if selected_compiler == "":
         selected_compiler = compiler_fingerprint(toolchain)?
@@ -227,8 +230,6 @@ pub def reconciled_rust_key(
     """
     # 1. Naming a linked artifact never hashes its bytes.
     collecting = collecting_compiler_observations()
-    ledger.retain_file_digests = collecting
-    ledger.captured_file_digests = captured_compiler_inputs()
     sources = recorded_sources(paths, project, ledger)?
     identities = linked_identities(linked, arguments).map_err((error) => f"artifacts: {error}")?
     # 2. Only compilation facts, not output directories or manifest publication metadata, decide identity.
