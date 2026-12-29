@@ -293,7 +293,7 @@ impl<'a> UnitIntake<'a> {
         mut self,
         arguments: &[String],
         resident: bool,
-        source: crate::adapter::MixedRustSource,
+        mut source: crate::adapter::MixedRustSource,
         test_layout: Option<crate::test_unit::TestLayout>,
     ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
         use crate::adapter::{MixedArchive, MixedBodies, MixedCompiler, MixedDeclarations, MixedInputs};
@@ -301,7 +301,7 @@ impl<'a> UnitIntake<'a> {
         let native_name = source.name.clone();
         let output = self.output;
         let analysis_only = source.analysis_only;
-        let incan_graph_path = source.incan_graph.clone();
+        let incan_graph_path = source.incan_graph.take().map(std::path::PathBuf::from);
         self.dependencies.collect_codegraph |= incan_graph_path.is_some();
         self.unit.rust_crates.insert(native_name.clone());
         let sources = checked_program::collect_mixed_sources(

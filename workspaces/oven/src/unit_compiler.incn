@@ -136,7 +136,7 @@ pub def compile_prepared_unit(
 
 
 pub model NativeLibraryReuse:
-    """The compiler argument and its exact Bakery-selected input files."""
+    """The typed request file and its exact Bakery-selected input files."""
 
     pub argument: str
     pub files: list[str] = []
@@ -193,6 +193,8 @@ pub def compile_prepared_unit_completion(
     mut native = prepared_native_arguments(
         unit, toolchain, output, key, path, compiled, executable, plan_selection_digest, options,
     )?
+    mixed = mixed_rust_arguments(unit, output)?
+    native.extend(mixed.arguments)
     capture = provider_count_scratch(
         options.provider_counts, unit.kind == "library", output, unit.mixed_rust is not None,
     )
@@ -202,7 +204,7 @@ pub def compile_prepared_unit_completion(
     mut previous_native_inputs: list[str] = []
     let retained_inputs: Borrowed[Option[NativeLibraryReuse]] = options.native_library_reuse
     if let Some(reuse) = retained_inputs:
-        native += ["--native-library-reuse", reuse.argument]
+        native += ["--native-library-reuse-request", reuse.argument]
         previous_native_inputs = reuse.files
     invocation = ["--unit", path.0, compiled, output.0, toolchain.sysroot]
     # 3. Refusal replay preserves the owner's request-local console routing.
@@ -283,7 +285,6 @@ def prepared_native_arguments(
                 "--rustc-arg", "--remap-path-prefix",
                 "--rustc-arg", f"{directory}={source_prefix}/target/incan",
             ])
-    native.extend(mixed_rust_arguments(unit, output)?)
     if toolchain.codegraph_on_request:
         native.append("--no-codegraph")
     if unit.open_native_callables:

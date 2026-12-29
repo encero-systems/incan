@@ -39,9 +39,14 @@ pub def test_a_folder_whose_process_ended_is_removed_and_one_whose_process_lives
     make_directory(stuck.joinpath("fixture"))?
     write(stuck.joinpath("fixture/kept"), "a file in a folder the test made read-only")?
     chmod("0555", stuck.joinpath("fixture"))?
-    # 1. The folders of ended processes go.
+    # A stopped mixed compile leaves its scoped request inside its test output, never beside that output root.
+    interrupted = ended_test.joinpath("fixture/mixed-request-interrupted")
+    make_directory(interrupted)?
+    write(interrupted.joinpath("request.crumb"), "interrupted request")?
+    # 1. The existing recursive output cleanup also removes that request on the next run.
     assert remove_ended_test_folders(scratch)? == 2
     assert not ended_test.exists() and not ended_runner.exists()
+    assert not interrupted.exists()
     # 2. Everything else stays.
     for kept in [scratch, living, file, link] + unrelated:
         assert kept.exists() or kept.is_symlink(), f"{kept.0} was removed"

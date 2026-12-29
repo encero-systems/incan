@@ -3,7 +3,7 @@
 from std.encoding.hex import hexlify, unhexlify
 from std.hash import sha256
 from std.fs import Path
-from std.json import JsonValue
+from pub::internal_models.native_compile_requests import AuthoredInputReference
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import encode_graph_row
@@ -15,7 +15,7 @@ const FILES: bytes = b"files_"
 const MODEL: str = "compiler.library.authored-source-inputs/1"
 
 
-pub def publish_authored_inputs(path: Path, root: Path, sources: Dict[str, str]) -> Result[JsonValue, str]:
+pub def publish_authored_inputs(path: Path, root: Path, sources: Dict[str, str]) -> Result[AuthoredInputReference, str]:
     """Publish the selected path and digest pairs and return their private compiler request reference."""
     mut inputs: list[Value] = []
     for file in sorted(list(sources.keys())):
@@ -33,7 +33,4 @@ pub def publish_authored_inputs(path: Path, root: Path, sources: Dict[str, str])
     )
     content = encode_graph_row(SELECTOR, description, [required_value(FILES, Value.List(inputs))])?
     publish_binary(path, content)?
-    return Ok(JsonValue.object({
-        "path": JsonValue.string(path.0),
-        "digest": JsonValue.string(hexlify(sha256.digest(content))),
-    }))
+    return Ok(AuthoredInputReference(path=path.0, digest=hexlify(sha256.digest(content))))

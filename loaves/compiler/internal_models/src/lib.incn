@@ -304,3 +304,10 @@ pub from std.vocab._registration import (
     decode_prepared_registration,
 )
 pub from vocabulary_native import native_registration_metadata, native_version
+
+# Native compile requests pass between Oven and the driver as typed records.
+pub from native_compile_requests import (
+    AuthoredInputReference, EnvironmentBinding, MixedRustRequest, NativeLibraryCandidate, NativeLibraryReuseRequest,
+    decode_mixed_rust_request, decode_native_library_reuse_request,
+    encode_mixed_rust_request, encode_native_library_reuse_request,
+)

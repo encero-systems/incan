@@ -11,23 +11,12 @@ use rustc_interface::interface::{Compiler, Config};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Oven's already selected Rust input for a mixed unit. The native source boundary remains the manifest root.
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MixedRustSource {
-    pub(crate) root: PathBuf,
-    pub(crate) source: PathBuf,
-    pub(crate) name: String,
-    pub(crate) edition: String,
-    #[serde(default)]
-    pub(crate) arguments: Vec<String>,
-    #[serde(default)]
-    pub(crate) environment: std::collections::BTreeMap<String, String>,
-    pub(crate) dependencies: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) analysis_only: bool,
-    pub(crate) graph: Option<PathBuf>,
-    pub(crate) incan_graph: Option<PathBuf>,
+/// The one shared wire model stays typed through native intake; paths resolve at their actual native consumers.
+pub(crate) use internal_models::MixedRustRequest as MixedRustSource;
+
+/// Read one current request from the prepared output grant, without rediscovering authored inputs.
+pub(crate) fn read_mixed_request(path: &Path) -> Result<MixedRustSource, String> {
+    internal_models::decode_mixed_rust_request(&crate::frontend::native_request_bytes(path)?)
 }
 
 /// Fixed inputs for the unified native unit. The finished Incan plan must use these same externs and output kind.
@@ -94,7 +83,7 @@ impl MixedCompiler {
         if !inputs.source.analysis_only {
             super::output_file_name(inputs.output)?;
         }
-        let scope = SourceScope::new(inputs.project, &inputs.source.root)
+        let scope = SourceScope::new(inputs.project, Path::new(&inputs.source.root))
             .map_err(|error| DriverError::Invocation(error.to_string()))?;
         let mut args = super::compilation_arguments(
             &inputs.source.name,
@@ -104,15 +93,15 @@ impl MixedCompiler {
             inputs.overflow,
             inputs.externs,
             &inputs.source.edition,
-            &inputs.source.source.to_string_lossy(),
+            &inputs.source.source,
         );
         args.extend(inputs.source.arguments);
         args.extend_from_slice(inputs.args);
         if let Some(dependencies) = &inputs.source.dependencies {
-            args.push(format!("--emit=link,dep-info={}", dependencies.display()));
+            args.push(format!("--emit=link,dep-info={}", dependencies));
         }
         super::append_native_linkage(&mut args, &[], inputs.identity, None, inputs.access.links_sysroot())?;
-        let graph = inputs.source.graph.or_else(|| {
+        let graph = inputs.source.graph.map(PathBuf::from).or_else(|| {
             if inputs.source.analysis_only {
                 return None;
             }
@@ -133,7 +122,12 @@ impl MixedCompiler {
             features: super::declared_features(inputs.access)?,
             search: crate::native_search::dependencies(inputs.externs, inputs.search),
             project: inputs.project.to_path_buf(),
-            environment: inputs.source.environment,
+            environment: inputs
+                .source
+                .environment
+                .into_iter()
+                .map(|binding| (binding.name, binding.value))
+                .collect(),
             extern_names: inputs.externs.iter().map(|(name, _)| name.clone()).collect(),
             graph,
             analysis_only: inputs.source.analysis_only,

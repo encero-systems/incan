@@ -77,6 +77,23 @@ def test_a_new_capability_schema_is_a_changed_protocol_and_equal_names_are_not()
         write(writer, "# the typed shared codec is the only writer now\n")?
         assert tool_protocol_changes(root, seed_commit)? == [f"incan.retired-{name}/1"]
         write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    # Native compile request declarations participate in the same complete-pair selection.
+    write(added_path, 'const REQUEST: str = "incan.mixed-rust-request/1"\n'
+        + 'const REUSE: str = "incan.native-library-reuse-request/1"\n')?
+    assert tool_protocol_changes(root, seed_commit)? == [
+        "incan.mixed-rust-request/1", "incan.native-library-reuse-request/1",
+    ]
+    for writer in [export, search]:
+        write(writer, "# the typed shared codec is the only writer now\n")?
+    assert tool_protocol_changes(root, seed_commit)? == [
+        "incan.mixed-rust-request/1", "incan.native-library-reuse-request/1",
+        "incan.retired-export/1", "incan.retired-search/1",
+    ]
+    # Back to the seed's declarations before the next case.
+    write(added_path, "# no private declarations\n")?
+    for writer, name in [(export, "export"), (search, "search")]:
+        write(writer, f'const OLD_FORM: str = "incan.retired-{name}/1"\n')?
+    assert tool_protocol_changes(root, seed_commit)? == []
     # The standard vocabulary Loaf declares the registration record's form, outside the compiler model directories.
     repository = repository_from_working_directory()?
     vocabulary_paths = [path for path in PROTOCOL_SOURCES if path.endswith("/_registration.incn")]

@@ -157,7 +157,7 @@ def check_support(
         return refused(failed)
     # The standard modules a check or a test imports are the seed's, published over the checkout's Rust facets.
     standards = seed_standard_context(context, seed, toolchain.joinpath("stdlib"))?
-    build_standard_packages(standards, helper, "support-check-", support_profiles(check.loaves))?
+    build_standard_packages(standards, helper, "support-check-", support_profiles(check.loaves), bootstrap=true)?
     if check.standard_checks:
         failed += check_loaves(context, standard_loaves(context.repo)?, "check-standard")?
     for loaf in check.loaves:

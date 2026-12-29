@@ -1,3 +1,8 @@
+"""Verify compiler publication counts and the native compile request contracts."""
+
+from native_compile_requests import (
+    AuthoredInputReference, EnvironmentBinding, MixedRustRequest, NativeLibraryCandidate, NativeLibraryReuseRequest,
+)
 from checker_publication import CheckerRecordCounts, encode_checker_counts, decode_checker_counts
 pub def test_checker_publication_round_trip() -> Result[None, str]:
     """One compiler admission preserves its counters and restored owners; malformed and old forms refuse."""
@@ -13,4 +18,46 @@ pub def test_checker_publication_round_trip() -> Result[None, str]:
     assert encode_checker_counts(restored)? == encoded
     assert decode_checker_counts(b'{"schema":"incan.checker-reuse/1"}').is_err()
     assert encode_checker_counts(CheckerRecordCounts(all_declarations=1, reusable_declarations=2)).is_err()
+    native_requests_round_trip()?
+    return Ok(None)
+
+
+def native_requests_round_trip() -> Result[None, str]:
+    """Both private native requests preserve selected facts and refuse malformed current records."""
+    mixed = MixedRustRequest(
+        root="/unit", source="/unit/native.rs", name="mixed", edition="2024",
+        arguments=["--cfg", "feature=\"enabled\""],
+        environment=[EnvironmentBinding(name="EMPTY", value=""), EnvironmentBinding(name="TEXT", value="a=b\nnext")],
+        dependencies=Some("/prepared/native.d"), analysis_only=true,
+        graph=Some("/prepared/graph"), incan_graph=Some("/prepared/incan-graph"),
+    )
+    encoded = mixed.encode()?
+    restored = MixedRustRequest.decode(encoded)?
+    assert restored.root == mixed.root and restored.source == mixed.source and restored.name == mixed.name
+    assert restored.edition == mixed.edition and restored.arguments == mixed.arguments
+    assert restored.environment == mixed.environment and restored.dependencies == mixed.dependencies
+    assert restored.analysis_only and restored.graph == mixed.graph and restored.incan_graph == mixed.incan_graph
+    assert restored.encode()? == encoded
+    assert MixedRustRequest.decode(encoded[:len(encoded) - 1]).is_err()
+    assert NativeLibraryReuseRequest.decode(encoded).is_err()
+    duplicate = MixedRustRequest(root="/unit", source="native.rs", name="unit", edition="2024",
+        environment=[EnvironmentBinding(name="SAME", value="first"), EnvironmentBinding(name="SAME", value="second")])
+    assert MixedRustRequest.decode(duplicate.encode()?).is_err()
+    for authored_only in [false, true]:
+        mut candidate: Option[NativeLibraryCandidate] = None
+        if not authored_only:
+            candidate = Some(NativeLibraryCandidate(
+                key="/bakery/key", key_digest="key-digest", archive="/bakery/archive", archive_digest="archive-digest",
+            ))
+        request = NativeLibraryReuseRequest(
+            scope="unchanged-native-identity", receipt=candidate,
+            authored=Some(AuthoredInputReference(path="/prepared/sources", digest="source-digest")),
+            authored_only=authored_only,
+        )
+        content = request.encode()?
+        selected = NativeLibraryReuseRequest.decode(content)?
+        assert selected.scope == request.scope and selected.authored_only == authored_only
+        assert selected.encode()? == content
+        assert NativeLibraryReuseRequest.decode(content[:len(content) - 1]).is_err()
+        assert MixedRustRequest.decode(content).is_err()
     return Ok(None)

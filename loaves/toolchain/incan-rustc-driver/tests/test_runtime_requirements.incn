@@ -1,0 +1,18 @@
+"""Verify the prepared inputs consumed by the installed runtime-closure fixture."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from verify_runtime_requirements import io_result, parse, write
+
+
+def test_runtime_compilation_reads_only_the_selected_prepared_form() -> Result[None, str]:
+    """Use the caller's current identity; a retained earlier argument file never supplies missing current inputs."""
+    private = io_result(TemporaryDirectory.try_new())?
+    root = private.path()
+    unit = root.joinpath("unit.comic")
+    settings = parse(["driver", "sysroot", "helper", root.0, unit.0, root.0, ".native-arguments-v1"])?
+    write(Path(unit.0 + ".arguments"), "earlier arguments are never read")?
+    assert settings.native_arguments(unit).is_err()
+    write(Path(unit.0 + settings.argument_suffix), "--no-codegraph\n")?
+    assert settings.native_arguments(unit)? == ["--no-codegraph"]
+    return Ok(None)
