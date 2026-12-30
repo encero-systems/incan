@@ -21,7 +21,6 @@ pub def earlier_link_member(name: str) -> bool:
     return name.endswith(".native-objects.json") or name.endswith(".native-shared.json")
 
 
-
 pub model LinkPredecessor:
     """The exact content-named predecessor payload selected under its Bakery lease."""
 
