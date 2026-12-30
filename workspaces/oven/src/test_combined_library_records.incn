@@ -6,7 +6,9 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.testing import fixture as test_fixture
-from files import make_directory, read_bytes, write
+from files import json_text, make_directory, parse_json, read, read_bytes, write
+from json_fields import required_int, required_text
+from error_text import json_result
 from lowering_record_fixtures import command_proof, metadata_native_starts, proof_count, stop_example_engine
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from test_native_library_fixtures import native_library_work
@@ -18,12 +20,50 @@ pub def pick[T](items: list[T], index: int = 1) -> T:
     let selected = 0
     let selected = index
     return items[selected]
+
+
+pub model IntColumn:
+    \"\"\"The integer mapping's precise result.\"\"\"
+
+    pub value: int
+
+
+pub model FloatColumn:
+    \"\"\"The float mapping's precise result.\"\"\"
+
+    pub value: float
+
+
+pub def column[T with Int]() -> IntColumn:
+    \"\"\"Map the integer type argument to its checked library result.\"\"\"
+    return IntColumn(value=7)
+
+
+pub def column[T with Float]() -> FloatColumn:
+    \"\"\"Map the float type argument to its checked library result.\"\"\"
+    return FloatColumn(value=2.5)
+
+
+pub def token_column(target: Type[int]) -> IntColumn:
+    \"\"\"Map the integer token to the same precise result.\"\"\"
+    return IntColumn(value=7)
+
+
+pub def token_column(target: Type[float]) -> FloatColumn:
+    \"\"\"Map the float token to the same precise result.\"\"\"
+    return FloatColumn(value=2.5)
 """
 
-const CONSUMER: str = """from pub::combined_provider import pick
+const CONSUMER: str = """from pub::combined_provider import FloatColumn, IntColumn, column, pick, token_column
 
 
 def main() -> None:
+    direct: IntColumn = column[int]()
+    direct_float: FloatColumn = column[float]()
+    token: IntColumn = token_column(int)
+    selected: FloatColumn = token_column(float)
+    assert direct.value == 7 and token.value == direct.value
+    assert direct_float.value == 2.5 and selected.value == direct_float.value
     println(pick[int]([11, 22], 0))
     println(pick[str](["left", "right"]))
 """
@@ -68,11 +108,11 @@ model CombinedLibrary:
         # An entry outside the empty source root is one consumer unit, with no incidental project library.
         return write(self.consumer().joinpath("main.incn"), CONSUMER)
 
-    def command(self, store: Path, phase: str) -> Result[Command, str]:
+    def command(self, store: Path, phase: str, program: str = "oven") -> Result[Command, str]:
         """Use the ordinary installed command with a phase-owned trace and the selected persistent store."""
         trace = self.root.joinpath(phase)
         make_directory(trace)?
-        mut command = named_program(self.binary, "oven")
+        mut command = named_program(self.binary, program)
         command.current_dir(self.consumer().0).env("INCAN_BAKERY", store.0)
             .env("OVEN_ENGINE_BINARY", self.binary).env("INCAN_ENGINE_TRACE", trace.0)
             .env_remove("INCAN_NATIVE_PLAN_REPORT")
@@ -121,6 +161,31 @@ model CombinedLibrary:
         require_warning(errors, line)?
         return command_proof(output.stdout)
 
+    def inspect_mappings(self, store: Path) -> Result[None, str]:
+        """Inspect the admitted producer's checked facts and each consumer call's exact selected result."""
+        mut facts_command = self.command(store, "mapping-facts")?
+        facts = facts_command.args(["inspect", "facts", "combined_provider"]).output()
+            .map_err((error) => str(error))?
+        assert facts.status.success(), str(from_utf8(facts.stderr).map_err((error) => str(error))?)
+        printed = str(from_utf8(facts.stdout).map_err((error) => str(error))?)
+        assert "combined_provider::column|" in printed and "combined_provider::token_column|" in printed
+        mut graph_command = self.command(store, "mapping-graph", program="incan")?
+        graph = graph_command.args([
+            "inspect", "codegraph", "main.incn", "--profile", "release", "--format", "jsonl",
+        ]).output().map_err((error) => str(error))?
+        assert graph.status.success(), str(from_utf8(graph.stderr).map_err((error) => str(error))?)
+        inspection = MappingInspection(root=self.consumer(), binary=self.binary, store=store, entry="main.incn")
+        return inspection.verify(
+            str(from_utf8(graph.stdout).map_err((error) => str(error))?),
+            read(self.consumer().joinpath("main.incn"))?,
+            [
+                ("direct", "generic-int", "IntColumn"),
+                ("direct_float", "generic-float", "FloatColumn"),
+                ("token", "token-int", "IntColumn"),
+                ("selected", "token-float", "FloatColumn"),
+            ],
+        )
+
     def compiler_invocations(self, phase: str) -> Result[int, str]:
         """Count driver invocations as a cold control; a metadata refresh can invoke it without native generation."""
         native = metadata_native_starts(
@@ -147,6 +212,7 @@ model CombinedLibrary:
         self.bake(baked)?
         self.admit(store)?
         initial = self.run(store, "initial", 4, plan=true)?
+        self.inspect_mappings(store)?
         assert self.compiler_invocations("initial")? > 0
         assert proof_count(initial, "native_bakes")? > 0
 
@@ -225,6 +291,169 @@ pub def test_an_admitted_library_combines_generics_defaults_and_checked_warnings
     )
     scenario.prepare()?
     return scenario.verify()
+
+
+pub def test_type_mapping_identities_survive_the_callable_contract_boundaries() -> Result[None, str]:
+    """
+    1. Stage the callable contract and bake its single producer before source-copy admission.
+    2. Run its exact-return matrix in a second Bakery, then inspect that consumer's admitted library.
+    3. Match selected calls to their canonical declarations and exact returns across alias boundaries.
+    """
+    scratch = scratch_directory()?
+    scenario = MappingLibrary(
+        root=scratch.path(), binary=get_or("OVEN_ENGINE_BINARY", f"{get_or('INCAN_HOME', '')}/bin/incan"),
+    )
+    # 1. Use the same authored source as the library contract, without its generated outputs.
+    scenario.prepare()?
+    _ = scenario.command("baked-store", ["build", "deps/formatters/src/lib.incn", "--profile", "release"])?
+    # 2. A second store admits the producer and retains its checked declarations.
+    admitted = scenario.command("consumer-store", ["lock"])?
+    assert "admitted the local Loaf formatters" in admitted, admitted
+    _ = scenario.command("consumer-store", ["run", "src/main.incn", "--profile", "release"])?
+    facts = scenario.command("consumer-store", ["inspect", "facts", "formatters"])?
+    assert "formatters::column|" in facts and "formatters::token_column|" in facts, facts
+    # 3. The public graph projects selected identities and the provider's return signatures.
+    graph = scenario.command(
+        "consumer-store", ["inspect", "codegraph", ".", "--profile", "release", "--format", "jsonl"], program="incan",
+    )?
+    inspection = MappingInspection(
+        root=scenario.root, binary=scenario.binary, store=scenario.root.joinpath("consumer-store"),
+        entry="src/main.incn",
+    )
+    return inspection.verify(graph, read(scenario.root.joinpath("src/main.incn"))?, boundary_mapping_rows())
+
+
+model MappingLibrary:
+    """One staged callable contract owns both Bakery selections and its public inspection assertions."""
+
+    root: Path
+    binary: str
+
+    def prepare(self) -> Result[None, str]:
+        """Copy only the contract's authored files into an independent source-admission root."""
+        fixture = Path("../contracts/fixtures/library/cli_dependencies/callable_signature_arguments")
+        for path in [
+            "loaf.toml", "src/main.incn", "src/mapping_facade.incn",
+            "deps/formatters/loaf.toml", "deps/formatters/src/lib.incn",
+        ]:
+            destination = self.root.joinpath(path)
+            make_directory(destination.parent())?
+            write(destination, read(fixture.joinpath(path))?)?
+        return Ok(None)
+
+    def command(self, store: str, arguments: list[str], program: str = "oven") -> Result[str, str]:
+        """Run one public command in the selected store, retaining both streams on a refusal."""
+        mut command = named_program(self.binary, program)
+        output = command.args(arguments).current_dir(self.root.0)
+            .env("INCAN_BAKERY", self.root.joinpath(store).0).env_remove("INCAN_ENGINE_TRACE")
+            .output().map_err((error) => str(error))?
+        printed = str(from_utf8(output.stdout).map_err((error) => str(error))?)
+        errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        assert output.status.success(), f"{arguments}: {printed}{errors}"
+        if arguments == ["lock"]:
+            return Ok(printed + errors)
+        return Ok(printed)
+
+
+model MappingInspection:
+    """One public inspection session owns its consumer, admitted store and declaration-query reuse scope."""
+
+    root: Path
+    binary: str
+    store: Path
+    entry: str
+
+    def verify(self, graph: str, source: str, mappings: list[tuple[str, str, str]]) -> Result[None, str]:
+        """
+        1. Index the consumer's public call records once.
+        2. Locate each typed source assignment without depending on fixed line numbers.
+        3. Query each original declaration once and compare exact returns and canonical identities.
+        """
+        # 1. Parse each public graph record once and retain the assertion inputs.
+        mut calls: Dict[int, JsonValue] = {}
+        for line in graph.split("\n"):
+            if line == "":
+                continue
+            record = parse_json(line)?
+            kind = required_text(record, "record")?
+            if kind == "call":
+                span = record.require("span").map_err((error) => error.message())?
+                if required_text(span, "file")?.endswith("/main.incn"):
+                    calls[required_int(span, "start_line")?] = record
+        # 2. Index the source once; the boundary matrix supplies the bindings to compare.
+        mut bindings: Dict[str, int] = {}
+        for index, row in enumerate(source.split("\n")):
+            if ":" in row:
+                bindings[row.strip().split(":")[0]] = index + 1
+        # 3. Each selected call names its original declaration and that declaration's exact result.
+        mut canonical: Dict[str, str] = {}
+        mut declarations: Dict[str, JsonValue] = {}
+        for binding, group, result in mappings:
+            assert binding in bindings, f"missing matrix binding {binding}"
+            assert bindings[binding] in calls, f"{binding}: missing selected graph call"
+            call = calls[bindings[binding]]
+            assert required_text(call, "provenance")? == "checked", json_text(call)?
+            identity = call.require("canonical_identity").map_err((error) => error.message())?
+            assert not identity.is_null(), f"{binding}: missing selected identity"
+            expected_name = match group.startswith("generic-"):
+                true => "column"
+                false => "token_column"
+            assert required_text(identity, "declaration_name")? == expected_name
+            key = json_text(identity)?
+            if group in canonical:
+                assert canonical[group] == key, f"{binding}: changed canonical {group}: {key}"
+            else:
+                canonical[group] = key
+                declarations[group] = self.definition(identity)?
+            target = declarations[group]
+            assert required_text(target, "provenance")? == "checked"
+            assert required_text(target, "name")? == expected_name
+            assert json_text(json_result(target.require("canonical_identity"))?)? == key
+            signature = required_text(target, "signature")?
+            assert signature.endswith(f" -> {result}"), f"{binding}: {signature}"
+        assert len(canonical) == 4
+        assert canonical["generic-int"] != canonical["generic-float"]
+        assert canonical["token-int"] != canonical["token-float"]
+        return Ok(None)
+
+    def definition(self, identity: JsonValue) -> Result[JsonValue, str]:
+        """Resolve one exact selected identity through the admitted library's published graph."""
+        mut command = named_program(self.binary, "incan")
+        output = command.args([
+            "inspect", "codegraph", self.entry, "--profile", "release",
+            "--query", "defs", json_text(identity)?,
+            "--format", "json", "--limit", "1",
+        ]).current_dir(self.root.0).env("INCAN_BAKERY", self.store.0).env_remove("INCAN_ENGINE_TRACE")
+            .output().map_err((error) => str(error))?
+        printed = str(from_utf8(output.stdout).map_err((error) => str(error))?)
+        errors = str(from_utf8(output.stderr).map_err((error) => str(error))?)
+        assert output.status.success(), f"{printed}{errors}"
+        records = json_result(parse_json(printed)?.expect_array())?
+        assert len(records) == 2, printed
+        assert required_text(records[1], "record")? == "declaration", printed
+        return Ok(records[1])
+
+
+def boundary_mapping_rows() -> list[tuple[str, str, str]]:
+    """Every typed assignment whose selected identity must survive the callable contract boundaries."""
+    return [
+        ("direct", "generic-int", "IntColumn"),
+        ("direct_float", "generic-float", "FloatColumn"),
+        ("local_int", "generic-int", "IntColumn"),
+        ("local_float", "generic-float", "FloatColumn"),
+        ("facade_int", "generic-int", "IntColumn"),
+        ("aliased", "generic-float", "FloatColumn"),
+        ("renamed", "generic-int", "IntColumn"),
+        ("facade", "generic-float", "FloatColumn"),
+        ("token", "token-int", "IntColumn"),
+        ("selected", "token-float", "FloatColumn"),
+        ("local_token_int", "token-int", "IntColumn"),
+        ("local_token_float", "token-float", "FloatColumn"),
+        ("facade_token", "token-int", "IntColumn"),
+        ("facade_token_float", "token-float", "FloatColumn"),
+        ("direct_token_float", "token-float", "FloatColumn"),
+        ("from_storage", "token-int", "IntColumn"),
+    ]
 
 
 @test_fixture(autouse=true)

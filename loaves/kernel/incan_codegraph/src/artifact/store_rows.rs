@@ -49,14 +49,15 @@ impl AddressModel {
         })
     }
 
-    /// Encode the row's selectors and export ordinal under the shared address model.
+    /// Encode the row's selectors and export ordinal under the shared address model. The identity selects the
+    /// declaration it names, so an alias, whose identity is its target's, is addressed by its own ID alone.
     fn encode(&self, position: usize, wire: &Value) -> Result<Vec<u8>, GraphArtifactError> {
         let kind = wire.get("record").and_then(Value::as_str).ok_or_else(malformed)?;
         let id = wire.get("id").and_then(Value::as_str).unwrap_or_default();
+        let declares =
+            kind == "declaration" && wire.get("kind").and_then(Value::as_str) != Some(crate::ALIAS_DECLARATION_KIND);
         let identity = match wire.get("canonical_identity") {
-            Some(identity) if kind == "declaration" && !identity.is_null() => {
-                Cell::Some(Box::new(canonical_identity(identity)?))
-            }
+            Some(identity) if declares && !identity.is_null() => Cell::Some(Box::new(canonical_identity(identity)?)),
             _ => Cell::Absent,
         };
         let values = [

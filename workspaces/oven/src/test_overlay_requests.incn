@@ -110,7 +110,7 @@ pub def test_a_hover_answers_an_imported_signature_from_the_editor_views_records
     encoded = json_text(JsonValue.string(imported_text))?
     expected = "pub def value(scale: int) -> int:"
     assert imported_text == expected, f"imported hover did not return its exact declaration: {encoded}"
-    return Ok(None)
+    return token_alias_hover(scratch.path().joinpath("tokens"), binary)
 
 
 pub def test_a_hover_reads_a_callable_from_a_compiled_path_dependency() -> Result[None, str]:
@@ -375,6 +375,63 @@ pub def test_a_keystroke_after_a_save_still_restores() -> Result[None, str]:
     return Ok(None)
 
 
+def token_alias_hover(root: Path, binary: str) -> Result[None, str]:
+    """
+    1. Ask for the declaration and call hovers and the same buffer's diagnostic twice.
+    2. Match alias spellings and the editor view/version across the public answers.
+    3. Tie the diagnostic's source digest and both name occurrences to one checked declaration.
+    """
+    # 1. Keep one authored buffer throughout the declaration, reference and diagnostic requests.
+    io_result(root.mkdir(true, true))?
+    source = root.joinpath("main.incn")
+    write(source, "type Count = int\n\ndef accept_count_token(target: Type[Count]) -> None:\n"
+        + "    pass\n\ndef main() -> None:\n    accept_count_token(str)\n")?
+    store = root.joinpath("store")
+    hovered = overlay_with(binary, source, source, store, ["--hover", "3:5"])
+    referred = overlay_with(binary, source, source, store, ["--hover", "7:5"])
+    diagnosed = overlay(binary, source, source, store)
+    repeated = overlay(binary, source, source, store)
+    if store.exists():
+        stop_example_engine(binary, store)?
+    hovered_answer = hovered?
+    referred_answer = referred?
+    answer = diagnosed?
+    replay = repeated?
+    # 2. The hovers and diagnostic identify the same view and version, preserving the written alias.
+    expected = "def accept_count_token(target: Type[Count]) -> None:"
+    assert required_text(hovered_answer, "hover")? == expected, json_text(hovered_answer)?
+    assert required_text(referred_answer, "hover")? == expected, json_text(referred_answer)?
+    for hover in [hovered_answer, referred_answer]:
+        assert required_text(hover, "editor_view")? == required_text(answer, "editor_view")?
+        assert required_int(hover, "version")? == required_int(answer, "version")?
+    # 3. The diagnostic and its retained document authenticate the same bytes and declaration identity.
+    digest = required_text(answer, "source_sha256")?
+    assert digest != "" and digest == required_text(replay, "source_sha256")?
+    for observed in [answer, replay]:
+        document = json_result(observed.require("document"))?
+        assert required_text(document, "source_sha256")? == digest
+        diagnostics = required_items(observed, "diagnostics")?
+        assert len(diagnostics) == 1, json_text(observed)?
+        message = required_text(diagnostics[0], "message")?
+        assert "'accept_count_token'" in message and "expected 'Type[Count]'" in message, message
+        assert "found 'Type[Str]'" in message and "Type[int]" not in message, message
+        assert required_int(diagnostics[0], "line")? == 7
+        occurrences = required_items(document, "occurrences")?
+        identities = [item for item in occurrences if required_text(
+            json_result(item.require("identity"))?, "declaration_name",
+        )? == "accept_count_token"]
+        assert len(identities) >= 2, json_text(document)?
+        first = json_text(json_result(identities[0].require("identity"))?)?
+        mut starts: set[int] = set()
+        for occurrence in identities:
+            assert json_text(json_result(occurrence.require("identity"))?)? == first
+            starts.add(required_int(json_result(occurrence.require("span"))?, "start")?)
+        # The declaration name at 3:5 and the mismatched call at 7:5 resolve to that same identity.
+        assert 22 in starts and 105 in starts, json_text(document)?
+        assert required_text(diagnostics[0], "path")? == source.0
+    return Ok(None)
+
+
 def changed_buffer_receipts(root: Path, binary: str) -> Result[None, str]:
     """A save with different disk bytes refuses the unsaved pair and reports the disk body's own error."""
     source, helper, original = keystroke_package(root)?
@@ -393,7 +450,7 @@ def changed_buffer_receipts(root: Path, binary: str) -> Result[None, str]:
     save_error = saved_overlay_failure(saved_answer)?
     assert "helper.incn" in save_error, save_error
     bounded = saved_overlay_failure(JsonValue.object({
-        "editor_view": JsonValue.string("editor"), "error": JsonValue.string("x" * 4096),
+        "editor_view": JsonValue.string("editor"), "error": JsonValue.string("".join(["x" for _ in range(4096)])),
     }))?
     assert len(bounded) < 2300, "save failure diagnostic was not bounded"
     answer = diagnosed?
@@ -425,7 +482,7 @@ def clean_module_owners(root: Path, binary: str) -> Result[None, str]:
     text = json_text(answer)?
     assert not required_flag(answer, "ok")?, text
     editor = required_text(answer, "editor_view")?
-    graph = snapshot(store, store_result(layered_view(editor, HOME_VIEW))?)?
+    graph = store_result(snapshot(store, store_result(layered_view(editor, HOME_VIEW))?))?
     scope = OutputSlots(origin="keystroke", identity_profile=IDENTITY_PROFILE)
     mut owners: set[str] = set()
     for encoded in family_outputs(graph, "local", CHECKER_PROFILE, Some(scope))?:

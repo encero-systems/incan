@@ -9,6 +9,7 @@ use super::{
     validate_canonical_identity, validate_member_identity, validate_method_identities,
     validate_nominal_member_identities,
 };
+use crate::api_metadata::PACKAGE_ROOT_MODULE;
 
 /// Validate the versioned canonical identity boundary before any consumer hydrates frontend facts from it.
 pub(super) fn validate_identity_graph(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {
@@ -470,7 +471,9 @@ pub(super) fn validate_root_export_projection(
                 let reaches_identity_declaration = raw_alias.target_path.last() == Some(&identity.declaration_name)
                     || dependency_hop(raw, identity, &raw_alias.target_path)
                     || api.is_some_and(|api| {
-                        api.alias_chain_reaches(&[], &raw_alias.target_path, &identity.declaration_name)
+                        // A root export spells its target in the package's root module, where a chain's hops are.
+                        let root = [PACKAGE_ROOT_MODULE.to_owned()];
+                        api.alias_chain_reaches(&root, &raw_alias.target_path, &identity.declaration_name)
                     });
                 if !reaches_identity_declaration {
                     return Err(LibraryManifestError::Invalid(format!(

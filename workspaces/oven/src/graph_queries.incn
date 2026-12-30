@@ -178,17 +178,24 @@ pub def canonical(value: JsonValue) -> str:
     return target.to_json().unwrap_or("")
 
 
+pub def is_alias(value: JsonValue) -> bool:
+    """Whether a declaration resolves to another one, whose identities its record carries beside its own name."""
+    return text(value, "record") == "declaration" and text(value, "kind") == "alias"
+
+
 pub def display(value: JsonValue) -> str:
     """
     Show the qualified semantic origin, with the declared name when the origin names only a module.
 
-    1. A record with a label shows it.
+    1. A record with a label shows it, and an alias its own name rather than its target's.
     2. Otherwise the origin's package, module path and path, then the declared name unless the path already ends in it.
     3. A record with no declared name shows its callee, name or id.
     """
-    # 1. A record that carries a label shows that label and nothing else.
+    # 1. A record that carries a label shows that label and nothing else. An alias's identity names its target.
     if text(value, "label") != "":
         return text(value, "label")
+    if is_alias(value):
+        return text(value, "name")
     # 2. Otherwise the origin supplies the package, module path and path that qualify the declared name.
     stable = nested(value, "stable_identity")
     origin = nested(stable, "origin")
@@ -274,14 +281,19 @@ def normalized_term(term: str) -> str:
 
 
 pub def matches(record: JsonValue, term: str) -> bool:
-    """Accept a complete compiler identity, a qualified name, or an exact final name component."""
+    """
+    Accept a complete compiler identity, a qualified name, or an exact final name component. A compiler identity
+    selects the declaration it names; an alias of that declaration is selected by its own name or record ID.
+    """
     label = display(record)
     parts = label.split("::")
     by_name = term == label or term == parts[len(parts) - 1]
-    by_id = term == text(record, "id") or term == text(record, "raw_id") or term == identity(record)
+    by_id = term == text(record, "id") or term == text(record, "raw_id")
     if by_name or by_id:
         return true
-    return term.startswith("{") and term == structured(record, "canonical_identity")
+    if is_alias(record):
+        return false
+    return term == identity(record) or (term.startswith("{") and term == structured(record, "canonical_identity"))
 
 
 def import_labels(record: JsonValue) -> list[str]:

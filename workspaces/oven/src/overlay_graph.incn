@@ -10,6 +10,7 @@ from std.json import JsonValue
 from pub::incan_platform.path_places import is_absolute_path, joined_place
 from engine_overlay import document_path
 from error_text import json_result
+from graph_queries import is_alias
 from json_fields import array_value, required_text
 
 # The schema of the document a graph ask answers with.
@@ -64,10 +65,10 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
     The hits of one ask over an export's records, each naming the editor's path; facts recovered from a unit that
     failed checking are never hits.
 
-    A definition or prepare ask answers the declarations of the identity; a references ask answers its references, and
-    its declarations when asked; an impact ask answers one count of its references, callers and their modules; an
-    incoming or outgoing ask answers each caller or callee once, with its call ranges; a named ask answers the public
-    declarations of a project module with that name.
+    A definition or prepare ask answers the declarations of the identity, never an alias, which only resolves to it; a
+    references ask answers its references, and its declarations when asked; an impact ask answers one count of its
+    references, callers and their modules; an incoming or outgoing ask answers each caller or callee once, with its
+    call ranges; a named ask answers the public declarations of a project module with that name.
     """
     if ask.query in ITEM_QUERIES:
         return calls(ask, records, overlay, program)
@@ -87,6 +88,8 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
         if kind == "reference" and ask.query != "references":
             continue
         if kind == "declaration" and ask.query == "references" and not ask.include_declaration:
+            continue
+        if is_alias(record):
             continue
         if exported_identity_key(nested(record, "canonical_identity")) != wanted:
             continue
@@ -185,17 +188,28 @@ def impact(wanted: str, records: list[JsonValue]) -> JsonValue:
 
 
 def named(name: str, records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
-    """The public, checked declarations of project modules named `name`, each with the module an import names."""
+    """
+    The public, checked declarations of project modules named `name`, each with the module an import names. An alias is
+    imported from the module that declares it, not from the one its identity names, which is its target's.
+    """
+    mut modules: Dict[str, str] = {}
+    for record in records:
+        if field(record, "record") == "module":
+            modules[field(record, "id")] = joined(nested(record, "module_path")).unwrap_or("").replace("::", ".")
     mut hits: list[JsonValue] = []
     for record in records:
         if field(record, "record") != "declaration" or degraded(record):
             continue
         if field(record, "name") != name or field(record, "visibility") != "public":
             continue
-        origin = nested(nested(record, "canonical_identity"), "origin")
-        if field(origin, "kind") != "module":
+        mut module = modules.get(field(record, "module_id")).unwrap_or("")
+        if not is_alias(record):
+            origin = nested(nested(record, "canonical_identity"), "origin")
+            if field(origin, "kind") != "module":
+                continue
+            module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
+        if module == "":
             continue
-        module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
         if let Some(found) = hit(record, overlay, program)?:
             mut entry = found.clone()
             json_result(entry.set("module", JsonValue.string(module)))?

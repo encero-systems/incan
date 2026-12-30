@@ -128,10 +128,13 @@ fn alias_projection_sources<'a, T>(
     sources
 }
 
+/// The module whose declarations a package publishes under its own name.
+pub(crate) const PACKAGE_ROOT_MODULE: &str = "lib";
+
 /// Whether a checked API module path names the package's root module, whose declarations the package publishes under
 /// its own name rather than under a module namespace.
 pub(crate) fn is_package_root_module(module_path: &[String]) -> bool {
-    matches!(module_path, [root] if root == "lib")
+    matches!(module_path, [root] if root == PACKAGE_ROOT_MODULE)
 }
 
 /// Materialize the deterministic public namespace graph owned by one checked package API.

@@ -230,7 +230,7 @@ pub(super) fn declaration_summary(declaration: &Declaration) -> Option<Declarati
             signature: Some(format_type_decl_signature("trait", &decl.name, &decl.type_params)),
         }),
         Declaration::Alias(decl) => Some(DeclarationSummary {
-            kind: "alias".to_string(),
+            kind: incan_codegraph::ALIAS_DECLARATION_KIND.to_string(),
             name: decl.name.clone(),
             visibility: decl.visibility,
             type_params: Vec::new(),

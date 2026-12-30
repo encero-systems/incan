@@ -18,16 +18,21 @@ def span(file: str, start: int, end: int) -> str:
 
 def records() -> Result[list[JsonValue], str]:
     """
-    The export of a two-module program: `helper` declared in `provider`, `main` in `main` calling and naming it, and a
-    reference recovered from a unit that failed checking.
+    The export of a three-module program: `helper` declared in `provider` beside an alias of it, `main` in `main`
+    calling and naming it, and a reference recovered from a unit that failed checking. The module `deep.facade` names
+    `helper` and an overload set, whose alias carries no single identity, by aliases of its own.
     """
     helper = "{\"record\": \"declaration\", \"id\": \"d.helper\", \"name\": \"helper\", \"kind\": \"function\", \"signature\": \"def helper() -> int\", \"visibility\": \"public\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("provider.incn", 0, 40) + "}"
+    renamed = "{\"record\": \"declaration\", \"id\": \"d.renamed\", \"name\": \"renamed\", \"kind\": \"alias\", \"signature\": \"renamed = alias helper\", \"visibility\": \"public\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("provider.incn", 42, 64) + "}"
     main = "{\"record\": \"declaration\", \"id\": \"d.main\", \"name\": \"main\", \"kind\": \"function\", \"visibility\": \"private\", \"degraded\": false, \"canonical_identity\": null, \"span\": " + span("main.incn", 30, 80) + "}"
     named = "{\"record\": \"reference\", \"id\": \"r.1\", \"name\": \"helper\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 60, 66) + "}"
     recovered = "{\"record\": \"reference\", \"id\": \"r.2\", \"name\": \"helper\", \"degraded\": true, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 70, 76) + "}"
     called = "{\"record\": \"call\", \"id\": \"c.1\", \"owner_id\": \"d.main\", \"target_id\": \"d.helper\", \"degraded\": false, \"span\": " + span("main.incn", 60, 68) + "}"
+    facade = "{\"record\": \"module\", \"id\": \"m.facade\", \"name\": \"deep_facade\", \"module_path\": [\"deep\", \"facade\"], \"degraded\": false}"
+    shown = "{\"record\": \"declaration\", \"id\": \"d.shown\", \"module_id\": \"m.facade\", \"name\": \"shown\", \"kind\": \"alias\", \"visibility\": \"public\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("deep/facade.incn", 30, 56) + "}"
+    chosen = "{\"record\": \"declaration\", \"id\": \"d.chosen\", \"module_id\": \"m.facade\", \"name\": \"chosen\", \"kind\": \"alias\", \"visibility\": \"public\", \"degraded\": false, \"canonical_identity\": null, \"span\": " + span("deep/facade.incn", 57, 80) + "}"
     mut parsed: list[JsonValue] = []
-    for text in [helper, main, named, recovered, called]:
+    for text in [renamed, helper, main, named, recovered, called, facade, shown, chosen]:
         parsed.append(parse_json(text)?)
     return Ok(parsed)
 
@@ -60,6 +65,7 @@ pub def test_identity_asks_answer_declarations_and_checked_references() -> Resul
     assert "r.1" in references and "r.2" not in references and "d.helper" not in references, references
     with_declaration = answered("{\"query\": \"references\", \"identity\": " + HELPER + ", \"include_declaration\": true}")?
     assert "r.1" in with_declaration and "d.helper" in with_declaration, with_declaration
+    assert "d.renamed" not in definition and "d.renamed" not in with_declaration, "an alias answered for its target"
     return Ok(None)
 
 
@@ -89,4 +95,13 @@ pub def test_a_named_ask_answers_public_project_declarations_with_their_module()
     helper = answered("{\"query\": \"named\", \"name\": \"helper\"}")?
     assert "\"module\"" in helper and "provider" in helper and "/program/provider.incn" in helper, helper
     assert answered("{\"query\": \"named\", \"name\": \"main\"}")? == "[]"
+    return Ok(None)
+
+
+pub def test_a_named_ask_answers_an_alias_with_the_module_that_declares_it() -> Result[None, str]:
+    """An alias is imported from its own module, whether its target is in another one or is a set of overloads."""
+    for name in ["shown", "chosen"]:
+        found = answered("{\"query\": \"named\", \"name\": \"" + name + "\"}")?
+        assert "\"module\":\"deep.facade\"" in found.replace(" ", ""), f"{name}: {found}"
+        assert "/program/deep/facade.incn" in found, found
     return Ok(None)
