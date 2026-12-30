@@ -168,6 +168,12 @@ fn shape_location() -> Description {
     )
 }
 
+/// Share the producer's stable declaration vocabulary with retained private entries without adding callable products
+/// to the namespace storage dictionary.
+pub(crate) fn stable_declaration_descriptions() -> [Description; 2] {
+    [shape_stable_declaration_id(), shape_location()]
+}
+
 /// Describe the checked callable product extension for readers that also admit the original export.
 pub(crate) fn callable_result_export_description() -> Description {
     shape_function_export(true)

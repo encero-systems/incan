@@ -43,6 +43,8 @@ impl TypeChecker {
     /// arguments leave open (`parse::<F>()` reads `F` from `Result<i64, _>`). Literal aggregates are checked against
     /// the specialized parameter before their concrete storage is retained for Body IR. Unsafe methods and associated
     /// constructors receive the same RFC 005 refusal as free functions, before any executable identity is retained.
+    /// Argument refusals name `callable_display`, while metadata continues to resolve against the receiver's owner
+    /// path.
     pub(in crate::typechecker) fn validate_rust_method_call_with_expected(
         &mut self,
         callable_display: &str,
@@ -144,6 +146,7 @@ impl TypeChecker {
                 false,
                 instantiated.as_ref(),
                 param.name.as_deref(),
+                Some(callable_display),
             );
         }
 

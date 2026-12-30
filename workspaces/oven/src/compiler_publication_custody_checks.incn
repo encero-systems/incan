@@ -5,7 +5,10 @@ from pub::incan_platform.store import Snapshot, Transaction, begin, commit, stag
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.error_text import store_result
-from pub::internal_models import CompiledBodyValue, CompiledNamespaceValue
+from pub::internal_models import (
+    CompiledBodyOutput, CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue, decode_compiled_body_row,
+    encode_compiled_body_rows,
+)
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, admitted_root
 from pub::internal_models.namespace_order import certified_namespace_order
 from pub::internal_models.namespace_references import namespace_layout_key
@@ -21,7 +24,7 @@ from compiler_namespace_products import ExecutableCallInputs
 from compiler_owner_records import read_body_frame
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_selected_body_roots import BodyRootSelection
-from compiler_source_projection import SourceProjection, project_source
+from compiler_source_projection import SourceProjection, compiler_generation_record, project_source
 from compiler_source_staging import stage_source_record, stage_source_value
 from files import write
 from scratch import scratch_directory
@@ -33,7 +36,7 @@ pub def verify_body_publication_custody() -> Result[None, str]:
     """
     Prove custody at the real successful staging boundaries, with two independently encoded owners per collection.
 
-    1. Prepare exact source witnesses, declaration records and valid executable output rows.
+    1. Bind the compiler generation and prepare exact source witnesses, declaration records and valid executable rows.
     2. Stage namespaces and layouts, requiring both passed collections to release their decoded payload owners.
     3. Stage checked bodies, require the passed body collection to empty, and verify all persisted products.
     """
@@ -43,9 +46,12 @@ pub def verify_body_publication_custody() -> Result[None, str]:
     modules = [("first.incn", "first"), ("second.incn", "second")]
     unit = publication_unit(scratch.path())
     empty = store_result(store_snapshot(memory_root()))?
-    scope = ReadScope(snapshot=empty.digest, profile=CHECKER_PROFILE)
+    generation = compiler_generation_record(origin, "custody fixture compiler")
+    scope = ReadScope(snapshot=generation.basis_name()?, profile=CHECKER_PROFILE)
     mut transaction = begin(empty)
     mut source = PreparedBodyRecordSource.open(scope)
+    stage_source_record(transaction, source, generation)?
+    source.bind_compiler(generation.key)
     mut projections: Dict[str, SourceProjection] = {}
     mut values: list[CompiledBodyValue] = []
     mut namespaces: list[CompiledNamespaceValue] = []
@@ -125,15 +131,23 @@ def stage_projection(
 
 
 def publication_body(module: str, name: str) -> Result[CompiledBodyValue, str]:
-    """Supply valid checker records and an executable body with the exact source provenance of one fixture owner."""
+    """Authenticate one fixture owner's exact checker and executable bytes through the canonical row codec."""
     identity = f"custody|module:{name}|{name}|function|module|0|() -> unit"
-    return Ok(CompiledBodyValue(
+    value = CompiledBodyValue(
         module=module, name=name, identity=identity,
         declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
         local=empty_checker_record(identity, CheckedFamily.Local)?,
         final=empty_checker_record(identity, CheckedFamily.Final)?,
         body_ir=executable_owner(module, name, identity)?, dependency_reads=[],
-    ))
+    )
+    rows = encode_compiled_body_rows(CompiledBodyOutputs(namespaces=[], values=[value], fallbacks=[])).map_err(
+        (error) => f"custody owner row encoding failed: {error:?}",
+    )?
+    assert len(rows) == 1, "one custody owner must produce exactly one row"
+    decoded = decode_compiled_body_row(rows[0]).map_err((error) => f"custody owner row admission failed: {error:?}")?
+    match decoded:
+        CompiledBodyOutput.Value(admitted) => return Ok(admitted)
+        _ => return Err("the custody owner row did not decode as a checked owner")
 
 
 def publication_namespace(module: str) -> Result[CompiledNamespaceValue, str]:

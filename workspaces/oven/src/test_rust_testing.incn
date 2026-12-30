@@ -4,7 +4,6 @@ from rust::incan_semantics_core::generated_names import component
 from core_process import issuing_oven, capture_compiler
 from native_jobs import apply_request_jobs, set_unit_job_limit, close_request_jobs
 from pub::incan_platform.children import join_search_path, split_search_path
-
 from std.fs import Path
 from std.environ import get_or
 from std.io import BytesIO
@@ -27,7 +26,8 @@ from intake import ManifestReader
 from features import FeatureRequest
 from request_environment import EnvironmentEntry, begin_environment, end_environment
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
-from rust_testing import build_rust_tests
+from rust_testing import build_rust_tests, build_rust_test_units
+from rust_binaries import BuiltBinary
 from rust_manifest import rust_facet
 from rust_test_source_fixtures import verify_conventional_test_units, verify_test_source_selection
 from loaf_local_graph import LocalEdge, LocalFacet
@@ -39,14 +39,23 @@ from rust_manifest import rust_facet
 from rust_registry import read_registry_units
 from rust_scheduler import RustUnitSchedule, RustWorkerProgram
 from rust_compile_memory import (
-    CompileMemory, CompileObservation, SerialSampler, UnitMemoryStore,
-    UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, UNIT_COMPILE_BYTES, MEMORY_ROW_ID, MEMORY_SHAPE,
-    default_reservation, portable_unit,
+    CompileMemory,
+    CompileObservation,
+    SerialSampler,
+    UnitMemoryStore,
+    UNKNOWN_DEBUG_BYTES,
+    UNKNOWN_RELEASE_BYTES,
+    UNIT_COMPILE_BYTES,
+    MEMORY_ROW_ID,
+    MEMORY_SHAPE,
+    default_reservation,
+    portable_unit,
 )
 from pub::incan_platform.probes import TreeUsage
 from rust_target import decoded
 from scratch import scratch_directory
-from testing import run_rust_harness, test_sources
+from testing import run_rust_harness, selected_rust_cases, test_sources
+from program_authority import ProgramPolicy
 from toolchain import Toolchain, load_toolchain, rust_compiler
 from unit import UnitDescription
 from unit_freshness import description_digest
@@ -60,7 +69,13 @@ from std.primitives.crumb.values import Value
 from source_graph_records import encode_imports
 from archive_member_ranges import member_ranges
 from rust::std::sync import Arc
-from compile_memory_prior import CompilePrior, CompilePriors, COMPILE_MEMORY_MEMBER, build_prior_path, export_compile_memory
+from compile_memory_prior import (
+    CompilePrior,
+    CompilePriors,
+    COMPILE_MEMORY_MEMBER,
+    build_prior_path,
+    export_compile_memory,
+)
 
 
 pub def test_rust_test_children_use_the_compiler_that_built_the_harness() -> Result[None, str]:
@@ -102,7 +117,8 @@ mode = "permissive"
     mut search = split_search_path(get_or("PATH", ""))
     search.insert(0, tools.0)
     path = join_search_path(search).map_err((error) => str(error))?
-    output = Command.new(oven)
+    output = Command
+        .new(oven)
         .args(["test", project.0, "--fail-on-empty", "--rust-only"])
         .env("PATH", path)
         .env("RUSTC", decoy.0)
@@ -138,7 +154,8 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     Exercise the real Rust test producer and reporter, including a test-only local dependency.
 
     1. Create a Rust library with a passing test and a failing test using a test-only helper, and a module of its own.
-    2. Compile and run both tests, requiring a failing command outcome; rediscover an unavailable old witness.
+    2. Compile and run both tests, requiring failure. Keep logical labels on cold/reused harnesses and rediscover an
+       old witness.
     3. Repair the failing assertion, remove and add a module with its file, and require the same harness path to rebuild
        and pass.
     4. Compile procedural macro unit and integration harnesses in their producer's host domain.
@@ -194,20 +211,24 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
         registry=read_registry_units(Path(toolchain.registry_units))?,
         toolchain=Some(toolchain),
         toolchain_search=toolchain.search,
-        worker_program=Some(RustWorkerProgram(executable=get_or(
-            "OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan",
-        ))),
+        worker_program=Some(
+            RustWorkerProgram(executable=get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")),
+        ),
         schedule_rust_units=true,
     )
     # 2. A failure must not hide the other test or become a successful command.
-    programs = build_rust_tests(request)?
+    harnesses = build_rust_test_units(request, false)?
+    programs = [harness.view for harness in harnesses]
     assert len(programs) == 3
+    verify_harness_labels(harnesses, project, request)?
     assert run_rust_harness(Path(programs[0]), project, request.rustc)? == 1
     for program in programs[1:]:
         assert run_rust_harness(Path(program), project, request.rustc)? == 0
     # An older target view's unlocatable dependency witness is rediscovered, never mistaken for current inputs.
     write(Path(programs[0] + ".d"), "old: /unavailable/checkout/src/lib.rs\n")?
-    assert build_rust_tests(request)? == programs
+    reused = build_rust_test_units(request, false)?
+    assert [harness.view for harness in reused] == programs
+    verify_harness_labels(reused, project, request)?
     # 3. Source edits invalidate the ordinary executable proof; the evidence that named a removed module is rescanned.
     write(source, rust_tests(7))?
     io_result(removed.unlink())?
@@ -225,6 +246,19 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     io_result(removed.unlink())?
     assert build_rust_tests(request)? == programs
     verify_incremental_revert(request, helper, helper_source, project)?
+    verify_macro_and_relocated_harnesses(root, project, helper, helper_source, request, toolchain)?
+    return Ok(None)
+
+
+def verify_macro_and_relocated_harnesses(
+    root: Path,
+    project: Path,
+    helper: Path,
+    helper_source: str,
+    request: RustBuild,
+    toolchain: Toolchain,
+) -> Result[None, str]:
+    """Finish the shared fixture's macro, optimized edit/revert and relocation controls under its caller's scratch guard."""
     # 4. A procedural macro retains its crate kind and sysroot proc_macro binding.
     macro = root.joinpath("macro")
     make_directory(macro.joinpath("src"))?
@@ -258,6 +292,21 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     verify_relocated_harnesses(optimized, project, root.joinpath("relocated"))?
     verify_native_graph_publication(helper, toolchain)?
     verify_mixed_provider(optimized, root.joinpath("mixed-consumer"))?
+    return Ok(None)
+
+
+def verify_harness_labels(harnesses: list[BuiltBinary], project: Path, request: RustBuild) -> Result[None, str]:
+    """Collect existing library, binary and integration harnesses under authored labels rather than physical names."""
+    labels = ["lib-facet_tests-tests", "bin-facet_tests-tests", "integration-imported-tests"]
+    for index, harness in enumerate(harnesses):
+        assert harness.label == labels[index], harness.label
+        assert Path(harness.view).name() != harness.label, "the physical harness name must stay bounded"
+        assert len(Path(harness.view).name().encode("utf-8")) <= 143, "the physical harness name exceeds its budget"
+        cases = selected_rust_cases(harness, project, request.rustc, ProgramPolicy(), request.profile)?
+        assert len(cases) > 0, "the existing Rust harness reported no tests"
+        for test_case in cases:
+            assert test_case.file == labels[index] and test_case.label == labels[index], test_case.label
+            assert test_case.binary == harness.view, "collection changed the selected harness view"
     return Ok(None)
 
 
@@ -335,7 +384,11 @@ def debug_selection_builds(project: Path, script: Path, store: Path, binary: str
 
 
 def debug_information_builds(
-    root: Path, store: Path, binary: str, arguments: list[str], name: str,
+    root: Path,
+    store: Path,
+    binary: str,
+    arguments: list[str],
+    name: str,
 ) -> Result[list[str], str]:
     """Each build's executable; producer counters prove the final default selection performs no compile work."""
     mut selected: list[str] = []
@@ -355,7 +408,11 @@ def debug_information_builds(
         if index == 2:
             proof = command_proof(built.stdout)?
             for counter in [
-                "unit_evaluations", "whole_unit_compiles", "body_evaluations", "native_bakes", "rust_unit_builds",
+                "unit_evaluations",
+                "whole_unit_compiles",
+                "body_evaluations",
+                "native_bakes",
+                "rust_unit_builds",
             ]:
                 count = proof_count(proof, counter)?
                 assert count == 0, f"the warm default build in {root.0} performed {counter}={count}"
@@ -372,7 +429,11 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     temporary = scratch_directory()?
     root = temporary.path()
     memory = UnitMemoryStore(
-        output=root.joinpath("records"), profile="release", compiler="compiler", target="target", machine="machine",
+        output=root.joinpath("records"),
+        profile="release",
+        compiler="compiler",
+        target="target",
+        machine="machine",
     )
     frontend = scheduling_facet(root.joinpath("incan_frontend").0)
     companion = scheduling_facet(root.joinpath("companion").0)
@@ -420,9 +481,7 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     left = scheduling_facet("left")
     right = scheduling_facet("right")
     dependent = scheduling_facet("dependent", [LocalEdge(alias="left", project="left", domain=DependencyDomain.Target)])
-    mut schedule = RustUnitSchedule.start(
-        [left, right, dependent], [3, 2, 1], jobs=2, memory=5,
-    )
+    mut schedule = RustUnitSchedule.start([left, right, dependent], [3, 2, 1], jobs=2, memory=5)
     assert schedule.admit() == [0, 1]
     schedule.finish(0)?
     assert schedule.admit() == [2], "a newly ready unit waited for an unrelated active unit"
@@ -437,12 +496,23 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
         assert admitted == match limit == 1:
             true => [1]
             false => [1, 2]
+
     mut zero = RustUnitSchedule.start([left, right], [3, 2], jobs=2, memory=0)
     assert zero.admit() == [0], "a zero-byte cap admitted more than one oversized unit"
     zero.finish(0)?
     assert zero.admit() == [1]
     mut fitting = RustUnitSchedule.start([left, right, unknown], [3, 8, 2], jobs=3, memory=5)
     assert fitting.admit() == [0, 2], "an earlier nonfitting unit hid a later fitting reservation"
+    verify_memory_observation_replacement(root, memory, frontend)?
+    return Ok(None)
+
+
+def verify_memory_observation_replacement(
+    root: Path,
+    memory: UnitMemoryStore,
+    frontend: LocalFacet,
+) -> Result[None, str]:
+    """Finish observation and damaged-row replacement controls while the caller retains its memory store and scratch."""
     # 4. A successful replacement updates this one slot; unreadable records receive conservative reservations.
     mut observed = CompileObservation()
     observed.observe(Ok(TreeUsage(footprint=17, root_peak=999)))
@@ -461,14 +531,16 @@ pub def test_rust_unit_memory_admission() -> Result[None, str]:
     make_directory(Path(frontend.project))?
     wrong_kind = encode_imports("other record", [])?
     # The earlier form may carry a scheduler share misrecorded as a lasting memory cap.
-    earlier_row = StoreRow.define(b"rumem2\x00", "incan.rust-unit-compile-memory/2", [
-        ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
-        ("jobs", "i64"), ("limit_jobs", "i64"),
-    ])
-    current_row = StoreRow.define(MEMORY_ROW_ID, MEMORY_SHAPE, [
-        ("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"),
-        ("jobs", "i64"), ("limit_jobs", "i64"),
-    ])
+    earlier_row = StoreRow.define(
+        b"rumem2\x00",
+        "incan.rust-unit-compile-memory/2",
+        [("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"), ("jobs", "i64"), ("limit_jobs", "i64")],
+    )
+    current_row = StoreRow.define(
+        MEMORY_ROW_ID,
+        MEMORY_SHAPE,
+        [("context", "string"), ("peak_bytes", "i64"), ("elapsed_ms", "i64"), ("jobs", "i64"), ("limit_jobs", "i64")],
+    )
     cells = store_result(current_row.decode("current", encoded))?
     earlier = store_result(earlier_row.encode("earlier", cells))?
     for damaged in [b"not a compile memory row", encoded[:12], earlier, wrong_kind]:
@@ -524,7 +596,9 @@ def verify_installed_compile_prior(root: Path, context: UnitMemoryStore) -> Resu
     observed = context.for_width(18)
     archive = root.joinpath("libmeasured.rlib").0
     observed.record(facet, CompileMemory(peak_bytes=UNIT_COMPILE_BYTES + 1073741824, elapsed_ms=30), artifact=archive)?
-    receipt = NativeUnitReceipt.retain({facet.key(): BuiltUnit(crate_name="measured", artifact=archive, directory=root.0)})?
+    receipt = NativeUnitReceipt.retain(
+        {facet.key(): BuiltUnit(crate_name="measured", artifact=archive, directory=root.0)},
+    )?
     io_result(observed.output.joinpath("units.crumb").write_bytes(receipt.encode()?))?
     # An obsolete slot that cannot even be read must not be visited by the export.
     make_directory(observed.output.joinpath("compile-prior-unused.crumb"))?
@@ -536,8 +610,13 @@ def verify_installed_compile_prior(root: Path, context: UnitMemoryStore) -> Resu
     # Versions can share archive filenames; only the live facet directory may retain an inherited observation.
     mut carried = priors.clone()
     removed = CompilePrior(
-        unit="removed", profile=context.profile, target=context.target, jobs=1, peak_bytes=17,
-        producer_artifact=Path(archive).name(), producer_directory="removed-facet-slot",
+        unit="removed",
+        profile=context.profile,
+        target=context.target,
+        jobs=1,
+        peak_bytes=17,
+        producer_artifact=Path(archive).name(),
+        producer_directory="removed-facet-slot",
     )
     carried.units[removed.key()] = removed
     carried.write(installed)?
@@ -588,8 +667,12 @@ def verify_installed_compile_prior(root: Path, context: UnitMemoryStore) -> Resu
     assert local.jobs == 18 and not local.installed_prior, "the installed prior overrode the unit's own row"
     # A scheduler share from a small installed peak must not become a lasting memory cap.
     narrow_prior = CompilePrior(
-        unit=portable_unit(moved)?, profile=context.profile, target=context.target,
-        jobs=1, peak_bytes=536870912, producer_artifact="libnarrow.rlib",
+        unit=portable_unit(moved)?,
+        profile=context.profile,
+        target=context.target,
+        jobs=1,
+        peak_bytes=536870912,
+        producer_artifact="libnarrow.rlib",
     )
     mut uncapped = context.for_width(18)
     uncapped.output = root.joinpath("uncapped-output")
@@ -597,24 +680,43 @@ def verify_installed_compile_prior(root: Path, context: UnitMemoryStore) -> Resu
     first = uncapped.plan(moved, false)?
     assert first.installed_prior and first.limit_jobs == 0, "an under-budget prior became a memory cap"
     # Match the product: record the actual worker width with the plan's carried memory limit.
-    uncapped.for_width(first.jobs).record(
-        moved, CompileMemory(peak_bytes=536870912, elapsed_ms=30), first.limit_jobs,
-    )?
+    uncapped.for_width(first.jobs).record(moved, CompileMemory(peak_bytes=536870912, elapsed_ms=30), first.limit_jobs)?
     second = uncapped.plan(moved, false)?
     assert second.jobs == 18 and second.limit_jobs == 0 and not second.installed_prior
+    verify_invalid_compile_priors(root, installed, removed)?
+    return Ok(None)
+
+
+def verify_invalid_compile_priors(root: Path, installed: Path, removed: CompilePrior) -> Result[None, str]:
+    """Refuse invalid observations and unreadable or retired prior forms after the caller's portable-width controls."""
     invalid = CompilePrior(
-        unit="invalid", profile="release", target="target", jobs=0, peak_bytes=17, producer_artifact="invalid.rlib",
+        unit="invalid",
+        profile="release",
+        target="target",
+        jobs=0,
+        peak_bytes=17,
+        producer_artifact="invalid.rlib",
         producer_directory="valid-facet-slot",
     )
     assert invalid.write(root.joinpath("invalid.crumb")).is_err()
     assert CompilePriors(units={"invalid": invalid}).write(root.joinpath("invalid-set.crumb")).is_err()
-    earlier_unit = StoreRow.define(b"rupri1\x00", "incan.rust-unit-compile-prior/1", [
-        ("unit", "string"), ("profile", "string"), ("target", "string"),
-        ("jobs", "i64"), ("peak_bytes", "i64"), ("producer_artifact", "string"),
-    ])
-    earlier_row = StoreRow.define(b"rupts1\x00", "incan.toolchain-compile-memory/1", [
-        ("units", "list<" + earlier_unit.selector() + ">"),
-    ])
+    earlier_unit = StoreRow.define(
+        b"rupri1\x00",
+        "incan.rust-unit-compile-prior/1",
+        [
+            ("unit", "string"),
+            ("profile", "string"),
+            ("target", "string"),
+            ("jobs", "i64"),
+            ("peak_bytes", "i64"),
+            ("producer_artifact", "string"),
+        ],
+    )
+    earlier_row = StoreRow.define(
+        b"rupts1\x00",
+        "incan.toolchain-compile-memory/1",
+        [("units", "list<" + earlier_unit.selector() + ">")],
+    )
     old_unit = store_result(earlier_unit.record("earlier", removed.cells()[:6]))?
     earlier = store_result(earlier_row.encode("earlier", [Value.List([old_unit])], [earlier_unit]))?
     encoded = read_bytes(installed)?
@@ -633,9 +735,13 @@ def verify_host_prior_target(root: Path, context: UnitMemoryStore) -> Result[Non
     shipping.target = "build-host\nselected-target"
     shipping.host_target = "shipping-host"
     prior = CompilePrior(
-        unit=portable_unit(facet)?, profile=shipping.profile, target="shipping-host", jobs=18,
+        unit=portable_unit(facet)?,
+        profile=shipping.profile,
+        target="shipping-host",
+        jobs=18,
         peak_bytes=UNIT_COMPILE_BYTES + 1073741824,
-        producer_artifact="libhost.rlib", producer_directory="host-facet-slot",
+        producer_artifact="libhost.rlib",
+        producer_directory="host-facet-slot",
     )
     shipping.priors = Arc.new(CompilePriors(units={prior.key(): prior}))
     assert shipping.plan(facet, false)?.jobs == 4
@@ -656,10 +762,9 @@ def verify_codegen_width_bytes(root: Path) -> Result[None, str]:
     make_directory(root)?
     mut modules: list[str] = []
     for index in range(16):
-        steps = " ".join([
-            f"x = x.wrapping_mul({index * 2 + step * 2 + 3}).rotate_left({step % 63 + 1});"
-            for step in range(128)
-        ])
+        steps = " ".join(
+            [f"x = x.wrapping_mul({index * 2 + step * 2 + 3}).rotate_left({step % 63 + 1});" for step in range(128)],
+        )
         modules.append(f"pub mod part{index} {{ #[inline(never)] pub fn value(mut x: u64) -> u64 {{ {steps} x }} }}")
     write(root.joinpath("lib.rs"), "\n".join(modules))?
     toolchain = load_toolchain()?
@@ -668,11 +773,27 @@ def verify_codegen_width_bytes(root: Path) -> Result[None, str]:
     for width in [0, 1]:
         previous = set_unit_job_limit(width)?
         mut command = Command.new(toolchain.driver)
-        command.args([
-            "--rust-compile-codegraph", graph.0, root.0, "--sysroot", toolchain.sysroot,
-            "--crate-name", "width_probe", "--crate-type", "rlib", "--edition=2024",
-            "-Copt-level=3", "-Ccodegen-units=16", "--out-dir", root.0, root.joinpath("lib.rs").0,
-        ]).current_dir(root.0)
+        command
+            .args(
+                [
+                    "--rust-compile-codegraph",
+                    graph.0,
+                    root.0,
+                    "--sysroot",
+                    toolchain.sysroot,
+                    "--crate-name",
+                    "width_probe",
+                    "--crate-type",
+                    "rlib",
+                    "--edition=2024",
+                    "-Copt-level=3",
+                    "-Ccodegen-units=16",
+                    "--out-dir",
+                    root.0,
+                    root.joinpath("lib.rs").0,
+                ],
+            )
+            .current_dir(root.0)
         apply_request_jobs(command)
         outcome = capture_compiler(command).map_err((error) => str(error))
         _ = set_unit_job_limit(previous)?
@@ -682,10 +803,13 @@ def verify_codegen_width_bytes(root: Path) -> Result[None, str]:
         darwin = archive[8:11] == b"#1/"
         assert len(member_ranges(archive, darwin)?) > 3, "the width probe merged to a single codegen object"
         mut artifacts = [archive, read_bytes(graph)?]
-        sidecars = sorted([
-            entry.0 for entry in io_result(root.iterdir())?
-            if entry.suffix() in [".incnfacts", ".incnlib", ".incnrecords"]
-        ])
+        sidecars = sorted(
+            [entry.0 for entry in io_result(root.iterdir())? if entry.suffix() in [
+                ".incnfacts",
+                ".incnlib",
+                ".incnrecords",
+            ]],
+        )
         assert len(sidecars) == 3, "the width probe omitted a facts artifact"
         artifacts.extend([read_bytes(Path(path))? for path in sidecars])
         if width == 0:
@@ -957,8 +1081,7 @@ def verify_macro_domains(macro: Path, helper: Path, request: RustBuild) -> Resul
     assert facet_slot(here, request.profile) == facet_slot(elsewhere, request.profile)
     match ordered([here, elsewhere]):
         Ok(_) => fail("two local Loaves declaring one name and version were compiled as one unit")
-        Err(reason) =>
-            assert "both declare helper 1.0.0" in reason
+        Err(reason) => assert "both declare helper 1.0.0" in reason
     return Ok(None)
 
 

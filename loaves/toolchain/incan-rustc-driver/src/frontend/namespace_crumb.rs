@@ -781,8 +781,67 @@ def main() -> None:
         )
     }
 
+    /// Compare fresh library facts while retaining the callable identities of the checker that produced the stored
+    /// bodies. A later package-mode check has different source identities and must not rename those producers.
+    fn expected_publication_api(
+        provider: &incan_frontend::ast::Program,
+        source_checker: &TypeChecker,
+        library_checker: &TypeChecker,
+        path: Vec<String>,
+    ) -> incan_frontend::api_metadata::CheckedApiMetadata {
+        use incan_frontend::api_metadata::{ApiDeclaration, collect_checked_api_metadata};
+
+        let source = collect_checked_api_metadata(provider, source_checker, path.clone());
+        let mut expected = collect_checked_api_metadata(provider, library_checker, path);
+        assert_eq!(expected.declarations.len(), source.declarations.len());
+        for (published, producer) in expected.declarations.iter_mut().zip(source.declarations) {
+            if let (ApiDeclaration::Function(published), ApiDeclaration::Function(producer)) = (published, producer) {
+                assert_eq!(published.name, producer.name);
+                assert!(producer.source_identity.is_some());
+                assert_ne!(published.source_identity, producer.source_identity);
+                published.source_identity = producer.source_identity;
+            }
+        }
+        expected
+    }
+
+    /// Compare the independent library entry while retaining the source identity of the private entry's producer.
+    ///
+    /// The package-facing entry identity and every other field still come from the fresh library check. The stored
+    /// producer identity must exist and differ from that fresh identity before it is retained for publication and
+    /// reopening comparisons.
+    fn expected_program_entry(
+        provider: &incan_frontend::ast::Program,
+        source_checker: &TypeChecker,
+        library_checker: &TypeChecker,
+        path: Vec<String>,
+    ) -> Result<incan_frontend::library_manifest::ProgramEntryExport, String> {
+        let producer_entry = incan_frontend::api_metadata::checked_program_entry(
+            provider,
+            source_checker,
+            "some-scope/some-tool",
+            path.clone(),
+        )
+        .ok_or("producer entry was absent")?;
+        let mut expected_entry = incan_frontend::api_metadata::checked_program_entry(
+            provider,
+            library_checker,
+            "some-scope/some-tool",
+            path,
+        )
+        .ok_or("independent library entry was absent")?;
+        assert!(producer_entry.function.source_identity.is_some());
+        assert_ne!(
+            expected_entry.function.source_identity,
+            producer_entry.function.source_identity
+        );
+        expected_entry.function.source_identity = producer_entry.function.source_identity;
+        Ok(expected_entry)
+    }
+
     /// Downstream uses the restored namespace with an empty provider AST. Only the value the real compiler
-    /// published can supply the callable, its model, the field type and the initializer's ownership proof.
+    /// published can supply the callable, its model, the field type and the initializer's ownership proof. Library
+    /// projection and reopening retain the private entry's original producer identity too.
     #[test]
     fn checked_namespace_crumb_installs_for_an_ordinary_consumer() -> Result<(), String> {
         let loaves = no_loaves()?;
@@ -847,19 +906,10 @@ def main() -> None:
             .ok_or("source facts did not yield a contribution")?;
         let contribution = derived.publication().ok_or("derived contribution was absent")?;
         assert_eq!(contribution.package, "some-scope/some-tool");
-        assert_eq!(
-            contribution.api,
-            incan_frontend::api_metadata::collect_checked_api_metadata(&provider, &library_checker, path.clone(),)
-        );
-        assert_eq!(
-            contribution.program_entry,
-            incan_frontend::api_metadata::checked_program_entry(
-                &provider,
-                &library_checker,
-                "some-scope/some-tool",
-                path.clone(),
-            )
-        );
+        let expected_api = expected_publication_api(&provider, &checker, &library_checker, path.clone());
+        assert_eq!(contribution.api, expected_api);
+        let expected_entry = expected_program_entry(&provider, &checker, &library_checker, path.clone())?;
+        assert_eq!(contribution.program_entry.as_ref(), Some(&expected_entry));
         // Source signatures name the checker that produced the bodies. A different package-mode check can have a
         // different nominal signature; projection must preserve the admitted producer rather than rename it.
         let expected = incan_frontend::library_exports::collect_checked_public_exports(&provider, &checker);
@@ -883,7 +933,9 @@ def main() -> None:
         drop(contribution);
         let derived_bytes = derived.to_bytes(&codec)?;
         let reopened = CheckedNamespaceInterface::from_bytes(&derived_bytes, &codec)?;
-        assert!(reopened.publication().is_some());
+        let reopened_contribution = reopened.publication().ok_or("reopened contribution was absent")?;
+        assert_eq!(reopened_contribution.api, expected_api);
+        assert_eq!(reopened_contribution.program_entry.as_ref(), Some(&expected_entry));
         assert_eq!(reopened.to_bytes(&codec)?, derived_bytes);
         assert!(
             reopened
