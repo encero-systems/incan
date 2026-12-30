@@ -8,7 +8,7 @@ from loaf.store.files import StoreError, ensure_directory, failure, io_failure
 from loaf.store.history_index import advance_history, all_revisions, historical_revision, history_due
 from loaf.store.history_policy import HistoricalRevision, HistoryPolicy, ViewHistory, time_left
 from loaf.store.history_state import check_policy, history_clock
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.public_views import contains_view
 
 
@@ -35,7 +35,7 @@ pub def current_revision(selected: Snapshot) -> int:
     return selected.generation
 
 
-pub def set_history(root: Path, name: str, policy: HistoryPolicy) -> Result[None, StoreError]:
+pub def set_history(root: StorePath, name: str, policy: HistoryPolicy) -> Result[None, StoreError]:
     """Atomically apply the new policy to a registered view's existing and future predecessors."""
     check_policy(policy)?
     locks = root.joinpath("locks")
@@ -96,7 +96,7 @@ pub def settle_all(latest: Snapshot) -> Result[Snapshot, StoreError]:
 
 
 pub def selected_history(
-    root: Path, name: str, default: HistoryPolicy,
+    root: StorePath, name: str, default: HistoryPolicy,
 ) -> Result[tuple[Snapshot, HistorySelection], StoreError]:
     """Read retention under the publication lock and commit any newly elapsed releases."""
     locks = root.joinpath("locks")
@@ -106,14 +106,16 @@ pub def selected_history(
     return settle_history(current, default)
 
 
-pub def acquire_revision(root: Path, name: str, revision: int, default: HistoryPolicy) -> Result[Snapshot, StoreError]:
+pub def acquire_revision(
+    root: StorePath, name: str, revision: int, default: HistoryPolicy,
+) -> Result[Snapshot, StoreError]:
     """Register a new lease only while the requested logical revision is still available."""
     selected, _ = acquire_revision_with_age(root, name, revision, default)?
     return Ok(selected)
 
 
 pub def acquire_revision_with_age(
-    root: Path, name: str, revision: int, default: HistoryPolicy,
+    root: StorePath, name: str, revision: int, default: HistoryPolicy,
 ) -> Result[tuple[Snapshot, Option[int]], StoreError]:
     """Lease the requested revision and supply the publication age when it is historical."""
     locks = root.joinpath("locks")

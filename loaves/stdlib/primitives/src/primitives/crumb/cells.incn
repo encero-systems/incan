@@ -3,14 +3,13 @@
 from rust::incan_std_primitives::crumb import encode_scalar_records
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
-from loaf.primitives.crumb.identity import closed_selector
 from loaf.primitives.crumb.ordering import compare, order_values, order_entries, compare_selectors
 from loaf.primitives.crumb.encoding_buffer import EncodingBuffer, indexed
 from loaf.primitives.crumb.descriptions import StoredDescription, StoredField
-from loaf.primitives.crumb.description_dictionary import Dictionary, slot
+from loaf.primitives.crumb.description_dictionary import Dictionary, slot_type
 from loaf.primitives.crumb.records import RowRecord
 from loaf.primitives.crumb.scalar_cells import scalar_cell, decimal_cell
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, NominalKind, ScalarKind, TypeNode
 from loaf.primitives.crumb.values import IntegerValue, Value, ValueField, Projection
 from loaf.primitives.hex import hexlify
@@ -283,7 +282,7 @@ def cell_inner(node: TypeNode, value: Value, dictionary: Dictionary, mut budget:
                 return Err(CrumbError.invalid_input("reference type arity"))
             return scalar_cell(ScalarKind.Reference, value, budget)
         TypeNode.Nominal(_, _, _, _) =>
-            index = slot(dictionary, closed_selector(node, budget)?, budget)?
+            index = slot_type(dictionary, node, budget)?
             return root(dictionary.entries[index], value, dictionary, budget)
         TypeNode.Container(kind, arguments) => return container(kind, arguments, value, dictionary, budget)
         _ => return Err(CrumbError.invalid_input("unsupported cell type"))
@@ -366,11 +365,11 @@ def union_cell(
         Value.Union(member, values) =>
             if len(values) != 1:
                 return Err(CrumbError.invalid_input("union cell arity"))
-            selected = selector_spelling(member, budget)?
+            selected = spelling_plan(member, true, budget)?
             mut found = false
             mut position = 0
             for candidate in arguments:
-                if selector_spelling(candidate, budget)? == selected:
+                if spelling_plan(candidate, true, budget)?.matches(selected, budget)?:
                     found = true
                 if compare_selectors(candidate, member, budget)? < 0:
                     position += 1

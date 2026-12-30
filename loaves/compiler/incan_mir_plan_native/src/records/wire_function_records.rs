@@ -9,9 +9,8 @@ use super::schema_function_records::{
     COLLECT_GENERATOR, FIELD_METADATA, INSTALL_PANIC_HOOK, MODULE_COMPLETE, MODULE_INITIALIZED,
     SHAPE_FUNCTION_RECORDS_STORED_TARGET, SHAPE_METADATA, SPAWN_GENERATOR, YIELD_GENERATOR,
 };
+use super::shape_authority::{decode_shape_authority, encode_shape_authority, read_reference, wire_reference};
 use super::wire_layout_type_records::{read_list_leaf, wire_list_leaf};
-use super::wire_shape_metadata::{read_shape, wire_shape};
-use crate::SharedShape;
 use crate::records::prelude::{
     ProductNominal, StoredOperand, StoredPlace, StoredSpan, StoredStatement, StoredType, Wire, WireField,
     WirePositions, alternative, boolean_value, list, number, read_list, read_product_nominal, read_stored_operand,
@@ -19,6 +18,7 @@ use crate::records::prelude::{
     wire_product_nominal, wire_stored_operand, wire_stored_place, wire_stored_span, wire_stored_statement,
     wire_stored_type, wire_variant,
 };
+use crate::shape_authority::{ShapeAuthority, ShapeReference};
 use crate::types::ListLeaf;
 
 /// The stored form of `StoredBlock` in the native-plan profile.
@@ -330,6 +330,8 @@ pub(crate) struct StoredProduct {
     pub(crate) runtime: Vec<StoredExternal>,
     pub(crate) nominals: Vec<ProductNominal>,
     pub(crate) frames: Vec<StoredFunction>,
+    /// File-level compact nodes and declaration facts, shared by every shape-bearing target and helper frame.
+    pub(crate) shapes: std::sync::Arc<ShapeAuthority>,
 }
 
 /// Project one `StoredProduct` onto its schema-admitted Crumb record.
@@ -340,18 +342,26 @@ pub(crate) fn wire_stored_product(value: &StoredProduct) -> Result<Wire, String>
         required(b"\xd9,j\x81\xb2\xff", list(&value.runtime, wire_stored_external)?),
         required(b"wYS3\xedF", list(&value.nominals, wire_product_nominal)?),
         required(b"YL\xfd&\x07\xd4", list(&value.frames, wire_stored_function)?),
+        required(b"shapes", Wire::Binary(encode_shape_authority(&value.shapes)?)),
     ]))
 }
 
 /// Read one `StoredProduct` record in its identity-ordered field slots.
 pub(crate) fn read_stored_product(value: &Wire, positions: &WirePositions) -> Result<StoredProduct, String> {
-    let fields = wire_fields(value, 5)?;
+    let fields = wire_fields(value, 6)?;
+    let Wire::Binary(shapes) = fields[1].value.resolved() else {
+        return Err(
+            "INCAN-NATIVE-SHAPE-AUTHORITY: native product has no compact shape authority; rebuild the native request"
+                .into(),
+        );
+    };
     Ok(StoredProduct {
-        schema: number(&fields[4].value)?,
-        function: read_stored_function(&fields[2].value, positions)?,
-        runtime: read_list(&fields[3].value, |item0| read_stored_external(item0, positions))?,
-        nominals: read_list(&fields[1].value, |item0| read_product_nominal(item0, positions))?,
+        schema: number(&fields[5].value)?,
+        function: read_stored_function(&fields[3].value, positions)?,
+        runtime: read_list(&fields[4].value, |item0| read_stored_external(item0, positions))?,
+        nominals: read_list(&fields[2].value, |item0| read_product_nominal(item0, positions))?,
         frames: read_list(&fields[0].value, |item0| read_stored_function(item0, positions))?,
+        shapes: std::sync::Arc::new(decode_shape_authority(shapes)?),
     })
 }
 
@@ -411,7 +421,7 @@ pub(crate) enum StoredTarget {
     YieldGenerator(ListLeaf, i64),
     CollectGenerator(ListLeaf, i64),
     FieldMetadata(i64, i64),
-    ShapeMetadata(String, i64, SharedShape),
+    ShapeMetadata(String, i64, ShapeReference),
     /// A native FnOnce call retains both auto traits in its exact receiver contract.
     CallNativeClosureOnce(Vec<StoredType>, bool, bool),
 }
@@ -502,7 +512,11 @@ pub(crate) fn wire_stored_target(value: &StoredTarget) -> Result<Wire, String> {
         }
         StoredTarget::ShapeMetadata(name, carrier, shape) => alternative(
             SHAPE_METADATA,
-            vec![Wire::Text(name.clone()), Wire::integer(*carrier), wire_shape(shape)?],
+            vec![
+                Wire::Text(name.clone()),
+                Wire::integer(*carrier),
+                wire_reference(*shape),
+            ],
         ),
     })
 }
@@ -603,7 +617,7 @@ fn read_stored_target_alternative(
         SHAPE_METADATA if fields.len() == 3 => StoredTarget::ShapeMetadata(
             text(&fields[0].value)?,
             number(&fields[1].value)?,
-            read_shape(&fields[2].value, positions)?.into(),
+            read_reference(&fields[2].value)?,
         ),
         _ => return Err("unknown or incomplete StoredTarget alternative".to_owned()),
     })

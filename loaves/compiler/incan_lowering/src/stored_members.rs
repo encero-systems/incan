@@ -116,6 +116,8 @@ pub(super) fn emit_shape(
         return Err("invalid generated stored shape carrier".into());
     };
     let callee = shape_accessor(module, builder, receiver, *index)?;
+    crate::stored_shape_runtime::retain_renderer(builder)?;
+    crate::stored_shape_runtime::retain_factory(builder, &output)?;
     lower_callable_result(builder, callee, Vec::new(), destination, output, span)
 }
 

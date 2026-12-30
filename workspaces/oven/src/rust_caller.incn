@@ -26,7 +26,7 @@ from rust_build import (
     BuiltUnit, RustBuild, extern_arguments, invoke_rustc, native_compiler_fingerprint, selected_toolchain,
 )
 from rust_caller_graph import caller_driver_bytes
-from pub::internal_models.caller_protocol import CallerNativeSelection as NativeSelectionRecord
+import pub::internal_models.caller_protocol
 from rust_caller_plan import CallerPlan
 from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
 from rust_target import target_configuration
@@ -224,9 +224,9 @@ def standard_interfaces(bake: CallerBake, request: RustBuild) -> Result[list[str
 
 pub def caller_native_document(
     selected: CallerNativeSelection, manifests: list[str], target: str, toolchain: Toolchain,
-) -> NativeSelectionRecord:
+) -> caller_protocol.CallerNativeSelection:
     """Pass the same admitted native closure to the compiler's header reader and to the caller linker."""
-    return NativeSelectionRecord(
+    return caller_protocol.CallerNativeSelection(
         sysroot=toolchain.sysroot, target=target, manifests=manifests,
         externs=[(binding.name, binding.path) for binding in selected.bindings], search=selected.search,
     )

@@ -3,7 +3,12 @@
 use super::CheckedNativeRoster;
 use crate::native_declarations::{CallableHeader, CallableHeaderAbi, DeclarationIndexes};
 use crate::native_requirements::{InjectedBody, NativeRequirements};
-use incan_mir_plan_native::{NativeCallableFacts, capture_native_callable, restore_native_callable};
+use incan_mir_plan_native::shape_authority::{ShapeAuthority, ShapeAuthorityBuilder};
+use incan_mir_plan_native::{
+    NativeCallableFacts, capture_native_callable_with_callees, capture_native_shape_authority,
+    capture_native_shape_callee, restore_native_callable_with_callees, restore_native_shape_authority,
+    restore_native_shape_callee,
+};
 use incan_mir_plan_native::{Plan, capture_native_declaration_tables, restore_native_declaration_tables};
 use internal_models_bindings::{complete_view, take_mapped_bytes};
 use std::cell::OnceCell;
@@ -14,7 +19,7 @@ mod injected;
 #[path = "active_checked_roster_requirements.rs"]
 mod requirements;
 
-const MAGIC: &[u8] = b"incan.native-roster/3\n";
+const MAGIC: &[u8] = b"incan.native-roster/4\n";
 const LIMIT: usize = 1_073_741_824;
 
 thread_local! {
@@ -52,12 +57,17 @@ pub(super) fn encode(roster: &CheckedNativeRoster) -> Result<Vec<u8>, String> {
         indexes: _,
         injected,
     } = roster;
+    let mut shapes = ShapeAuthorityBuilder::default();
     let receipt = internal_models::NativeRosterReceipt {
-        format: 1,
+        format: 2,
         declarations: capture_native_declaration_tables(declarations)?,
-        callables: callables.iter().map(capture_callable).collect::<Result<_, _>>()?,
-        requirements: requirements::capture(requirements)?,
-        injected: injected::capture_map(injected)?,
+        callables: callables
+            .iter()
+            .map(|value| capture_callable(value, &mut shapes))
+            .collect::<Result<_, _>>()?,
+        requirements: requirements::capture(requirements, &mut shapes)?,
+        injected: injected::capture_map(injected, &mut shapes)?,
+        shape_authority: capture_native_shape_authority(shapes.authority()?)?,
     };
     let record = with_codec(|codec| {
         incan_semantics_core::incan_call!(internal_models::encode_native_roster_rows(codec, receipt))
@@ -91,7 +101,7 @@ pub(super) fn decode(mut encoded: Vec<u8>) -> Result<RosterReceipt, String> {
         .ok_or("native roster payload lies outside its extent; rebuild the request")?;
     let mut directory =
         with_codec(|codec| incan_semantics_core::incan_call!(internal_models::open_native_roster_rows(codec, &view)))?;
-    // Keep the whole request owner alive while every selected callable uses its same view and declaration pool.
+    // Keep the whole request owner alive while every selected callable uses its same view and shape authority.
     for position in 0..directory.ranges.len() {
         let position = i64::try_from(position).map_err(|_| "native roster callable index exceeds its address")?;
         let callable = with_codec(|codec| {
@@ -104,11 +114,12 @@ pub(super) fn decode(mut encoded: Vec<u8>) -> Result<RosterReceipt, String> {
         directory.metadata.callables.push(callable);
     }
     let record = directory.metadata;
+    let shapes = restore_native_shape_authority(record.shape_authority)?;
     let declarations = restore_native_declaration_tables(record.declarations)?;
     let callables = record
         .callables
         .into_iter()
-        .map(restore_callable)
+        .map(|value| restore_callable(value, &shapes))
         .collect::<Result<Vec<_>, _>>()?;
     let indexes = DeclarationIndexes::for_names(
         callables.iter().map(|header| header.name.as_str()),
@@ -118,13 +129,16 @@ pub(super) fn decode(mut encoded: Vec<u8>) -> Result<RosterReceipt, String> {
         declarations,
         callables,
         indexes,
-        requirements: requirements::restore(record.requirements)?,
-        injected: injected::restore_map(record.injected)?,
+        requirements: requirements::restore(record.requirements, &shapes)?,
+        injected: injected::restore_map(record.injected, &shapes)?,
     })
 }
 
 /// Borrow the already placed ABI and effect declarations without examining its function body.
-fn capture_callable(value: &CallableHeader) -> Result<internal_models::NativeCallableRecord, String> {
+fn capture_callable(
+    value: &CallableHeader,
+    shapes: &mut ShapeAuthorityBuilder,
+) -> Result<internal_models::NativeCallableRecord, String> {
     let CallableHeader { abi, native_effects } = value;
     let CallableHeaderAbi {
         name,
@@ -143,29 +157,35 @@ fn capture_callable(value: &CallableHeader) -> Result<internal_models::NativeCal
         open_owner,
         leading_slots,
     } = abi;
-    capture_native_callable(NativeCallableFacts {
-        name,
-        parameters,
-        return_type,
-        is_async: *is_async,
-        span,
-        future_callee,
-        injected_call,
-        rust_items,
-        attributes,
-        signature_lifetimes,
-        generic_loans,
-        retained_result_source: *retained_result_source,
-        open_parameters,
-        open_owner,
-        leading_slots: [&leading_slots[0], &leading_slots[1]],
-        native_effects,
-    })
+    capture_native_callable_with_callees(
+        NativeCallableFacts {
+            name,
+            parameters,
+            return_type,
+            is_async: *is_async,
+            span,
+            future_callee,
+            injected_call,
+            rust_items,
+            attributes,
+            signature_lifetimes,
+            generic_loans,
+            retained_result_source: *retained_result_source,
+            open_parameters,
+            open_owner,
+            leading_slots: [&leading_slots[0], &leading_slots[1]],
+            native_effects,
+        },
+        &mut |callee| capture_native_shape_callee(callee, shapes),
+    )
 }
 
 /// Move each admitted ABI/effect fact into its existing driver owner; no inference runs at receipt admission.
-fn restore_callable(value: internal_models::NativeCallableRecord) -> Result<CallableHeader, String> {
-    let value = restore_native_callable(value)?;
+fn restore_callable(
+    value: internal_models::NativeCallableRecord,
+    shapes: &ShapeAuthority,
+) -> Result<CallableHeader, String> {
+    let value = restore_native_callable_with_callees(value, &mut |callee| restore_native_shape_callee(callee, shapes))?;
     Ok(CallableHeader {
         abi: CallableHeaderAbi {
             name: value.name,

@@ -190,7 +190,7 @@ fn cell_inner(
         Node::Decimal(precision, scale) => decimal(*precision, *scale, view, origin, budget),
         Node::Reference(_) => scalar("reference", view, origin, None, budget),
         Node::Nominal(..) => {
-            let key = hash::closed_selector_charged(node, budget).map_err(|kind| {
+            let key = hash::closed_selector_plan(node, Some(&mut *budget)).map_err(|kind| {
                 at(
                     if kind == "limit_exceeded" {
                         kind
@@ -204,7 +204,7 @@ fn cell_inner(
             budget.bytes(key.len().saturating_mul(2)).place(origin)?;
             let entry = dictionary
                 .iter()
-                .find(|entry| entry.key == key)
+                .find(|entry| key.matches(&entry.key))
                 .ok_or_else(|| at("invalid_selector", origin))?;
             read_root(entry, view, origin, dictionary, mapped, budget)
         }

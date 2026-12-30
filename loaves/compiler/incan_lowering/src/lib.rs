@@ -252,6 +252,8 @@ mod stored_reconstruction;
 mod stored_scalar;
 mod stored_sequence;
 mod stored_shapes;
+mod stored_shape_text;
+mod stored_shape_runtime;
 mod stored_types;
 mod stored_walking;
 mod string_conversion;

@@ -218,36 +218,13 @@ fn native_constant<'tcx>(tcx: TyCtxt<'tcx>, def: DefId, actual: Ty<'tcx>) -> Res
     ))
 }
 
-/// Construct the dependency-owned frozen wrapper only after verifying its single static string field.
+/// Construct the dependency-owned frozen wrapper after verifying its eager text and optional deferred source.
 ///
 /// The literal allocation is static; its operand takes the field's exact lifetime rather than a body borrow.
 fn frozen_text<'tcx>(tcx: TyCtxt<'tcx>, sources: &Sources<'_>, text: &Operand) -> Result<mir::Rvalue<'tcx>, PlanError> {
     // ---- Carrier: the dependency-owned static text layout ----
     let ty = native_type(tcx, &PlanType::FrozenStr)?;
-    let rustc_middle::ty::Adt(definition, args) = ty.kind() else {
-        return Err(PlanError::Invalid {
-            function: "FrozenStr".into(),
-            reason: "frozen carrier is not an ADT".into(),
-        });
-    };
-    if !definition.is_struct() || definition.non_enum_variant().fields.len() != 1 {
-        return Err(PlanError::Invalid {
-            function: "FrozenStr".into(),
-            reason: "frozen carrier must have one field".into(),
-        });
-    }
-    // The concrete frozen carrier has no parameters or associated-type projections to normalize.
-    let field = definition.non_enum_variant().fields[FieldIdx::from_usize(0)]
-        .ty(tcx, *args)
-        .skip_normalization();
-    if !matches!(field.kind(), rustc_middle::ty::Ref(region, pointee, rustc_hir::Mutability::Not)
-        if region.is_static() && pointee.is_str())
-    {
-        return Err(PlanError::Invalid {
-            function: "FrozenStr".into(),
-            reason: "frozen carrier field is not static shared text".into(),
-        });
-    }
+    let storage = crate::frozen_values::text_storage(tcx, ty)?;
 
     // ---- Literal: the existing allocation with the carrier field's lifetime ----
     let mir::Operand::Constant(mut literal) = operand(tcx, sources, text)? else {
@@ -262,18 +239,22 @@ fn frozen_text<'tcx>(tcx: TyCtxt<'tcx>, sources: &Sources<'_>, text: &Operand) -
             reason: "frozen text has no literal allocation".into(),
         });
     };
-    literal.const_ = mir::Const::Val(value, field);
+    literal.const_ = mir::Const::Val(value, storage.text);
 
-    // ---- Construction: the admitted single-field carrier ----
+    // ---- Construction: eager text with no deferred producer ----
+    let mut fields = vec![mir::Operand::Constant(literal)];
+    if let Some(deferred) = storage.deferred {
+        fields.push(crate::frozen_values::empty_option_operand(tcx, deferred)?);
+    }
     Ok(mir::Rvalue::Aggregate(
         Box::new(mir::AggregateKind::Adt(
-            definition.did(),
+            storage.definition.did(),
             rustc_abi::VariantIdx::from_usize(0),
-            *args,
+            storage.args,
             None,
             None,
         )),
-        IndexVec::from_raw(vec![mir::Operand::Constant(literal)]),
+        IndexVec::from_raw(fields),
     ))
 }
 

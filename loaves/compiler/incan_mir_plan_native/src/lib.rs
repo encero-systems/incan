@@ -31,6 +31,7 @@ pub mod positions;
 mod published_defaults;
 pub mod record_types;
 pub mod records;
+pub mod shape_authority;
 pub mod shape_metadata;
 mod span_file;
 pub mod types;
@@ -111,7 +112,7 @@ pub use records::plan_module::{
 };
 pub use records::plan_module_reuse::{PlanModuleReference, PlanModuleReuse, PlanModuleReuseMember};
 pub use records::unit_interface::UnitTable;
-pub use shape_metadata::{ShapeDeclaration, ShapeVariant, SharedShape, StoredShape};
+pub use shape_metadata::{ShapeDeclaration, ShapeText, ShapeTextNode, ShapeVariant, SharedShape, StoredShape};
 pub use span_file::{SpanFile, logical_span_path, with_logical_span_paths};
 pub use types::{
     ListLeaf, OPEN_CARRIER_PREFIX, PlanType, SharedPlanValue, SizedNumeric, SourceSpan, TupleElement, ZipElement,
@@ -138,3 +139,9 @@ pub use records::native_handoff_fields::{
 
 pub use native_checked_types::{capture_native_checked_type, restore_native_checked_type};
 pub use native_declaration_tables::{capture_native_declaration_tables, restore_native_declaration_tables};
+
+pub use records::native_handoff_fields::{
+    capture_native_callable_with_callees, capture_native_function_with_callees, capture_native_shape_authority,
+    capture_native_shape_callee, restore_native_callable_with_callees, restore_native_function_with_callees,
+    restore_native_shape_authority, restore_native_shape_callee,
+};

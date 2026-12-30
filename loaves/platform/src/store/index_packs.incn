@@ -13,7 +13,7 @@ from std.primitives.hex import hexlify
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import begin_work, record_work
 from loaf.store.index import IndexError, pack_path, record_written_page
-from loaf.store.path import StoreIoError, StorePath as Path
+from loaf.store.path import StoreIoError, StorePath
 from loaf.store.segment_io import write_segment
 from loaf.trace.schema import Operation
 
@@ -69,7 +69,7 @@ def placed_page(data: bytes, mut state: BorrowedMut[PackState], limit: Option[in
 
 
 pub def install_pack(
-    root: Path, writer: PageWriter, staged: Path, ordered: bool = true,
+    root: StorePath, writer: PageWriter, staged: StorePath, ordered: bool = true,
 ) -> Result[str, IndexError]:
     """
     Install the pages `writer` gathered as one pack in the index directory, named by its content digest: written in
@@ -105,6 +105,6 @@ pub def install_pack(
     return Ok(name)
 
 
-def not_installed(path: Path, error: StoreIoError) -> IndexError:
+def not_installed(path: StorePath, error: StoreIoError) -> IndexError:
     """A pack the host could not write, order or rename into place: an I/O failure, which damages no page."""
     return IndexError(kind=StoreFailure.Io, object=path.value, detail=error.message())

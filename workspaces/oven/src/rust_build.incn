@@ -33,7 +33,7 @@ from rust_activation import ActivationPurpose, DependencyDomain
 from rust_caller_receipt import CallerArtifact, STANDARD_CALLER_CRATE
 from link_policy import RECORDED_LINKER_ARGUMENT
 from target_selection import compile_only
-from target_link import ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
+from target_link import CrossLink, ShippedHostUnit, PLAN_ARGUMENT, cross_link, shipped_host_units, target_code_options
 from target_selection import (
     cross_target, host_program, output_profile, rustc_target_arguments, selected_target, toolchain_host,
     toolchain_linker,
@@ -386,7 +386,7 @@ def select_platform_link(
     Frame the effective platform link, including the SDK and tools chosen by the Apple system driver, or the target's
     platform files and link tools in a cross build.
     """
-    mut selected = None
+    mut selected: Option[CrossLink] = None
     if not host_domain and cross_target() != "":
         selected = cross_link()?
     if let Some(cross) = selected:

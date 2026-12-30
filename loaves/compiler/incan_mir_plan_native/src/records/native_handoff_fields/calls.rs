@@ -4,12 +4,20 @@ use crate::body::{BasicBlock, Callee, CalleeKind, ForeignFunction, Terminator, T
 
 use super::{
     capture_native_binary_op, capture_native_operand, capture_native_place, capture_native_source_span,
-    capture_native_statement, capture_native_stored_shape, restore_native_binary_op, restore_native_operand,
-    restore_native_place, restore_native_source_span, restore_native_statement, restore_native_stored_shape,
+    capture_native_stored_shape, restore_native_binary_op, restore_native_operand, restore_native_place,
+    restore_native_source_span, restore_native_stored_shape,
 };
 
 /// Borrow each BasicBlock fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_basic_block(value: &BasicBlock) -> Result<internal_models::NativeBasicBlock, String> {
+    capture_native_basic_block_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_basic_block_with_callees(
+    value: &BasicBlock,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeBasicBlock, String> {
     let BasicBlock {
         statements,
         terminator,
@@ -19,9 +27,9 @@ pub fn capture_native_basic_block(value: &BasicBlock) -> Result<internal_models:
     Ok(internal_models::NativeBasicBlock {
         statements: statements
             .iter()
-            .map(capture_native_statement)
+            .map(|value| super::values::capture_native_statement_with_callees(value, callees))
             .collect::<Result<_, String>>()?,
-        terminator: capture_native_terminator(terminator)?,
+        terminator: capture_native_terminator_with_callees(terminator, callees)?,
         cleanup: *cleanup,
         span: capture_native_source_span(span)?,
     })
@@ -29,13 +37,21 @@ pub fn capture_native_basic_block(value: &BasicBlock) -> Result<internal_models:
 
 /// Move admitted BasicBlock facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_basic_block(value: internal_models::NativeBasicBlock) -> Result<BasicBlock, String> {
+    restore_native_basic_block_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_basic_block_with_callees(
+    value: internal_models::NativeBasicBlock,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<BasicBlock, String> {
     Ok(BasicBlock {
         statements: value
             .statements
             .into_iter()
-            .map(restore_native_statement)
+            .map(|value| super::values::restore_native_statement_with_callees(value, callees))
             .collect::<Result<_, String>>()?,
-        terminator: restore_native_terminator(value.terminator)?,
+        terminator: restore_native_terminator_with_callees(value.terminator, callees)?,
         cleanup: value.cleanup,
         span: restore_native_source_span(value.span)?,
     })
@@ -192,6 +208,9 @@ pub fn capture_native_callee_kind(value: &CalleeKind) -> Result<internal_models:
 /// Move admitted CalleeKind facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_callee_kind(value: internal_models::NativeCalleeKind) -> Result<CalleeKind, String> {
     Ok(match value {
+        internal_models::NativeCalleeKind::ShapeReference(..) => {
+            return Err("INCAN-NATIVE-SHAPE-AUTHORITY: native shape reference has no file authority; rebuild the native request".into());
+        }
         internal_models::NativeCalleeKind::Planned(field0) => CalleeKind::Planned(field0),
         internal_models::NativeCalleeKind::External(field0) => CalleeKind::External(field0),
         internal_models::NativeCalleeKind::CloneEnum(field0, field1) => CalleeKind::CloneEnum(field0, field1),
@@ -361,30 +380,54 @@ pub fn restore_native_foreign_function(
 
 /// Borrow each Terminator fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_terminator(value: &Terminator) -> Result<internal_models::NativeTerminator, String> {
+    capture_native_terminator_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_terminator_with_callees(
+    value: &Terminator,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeTerminator, String> {
     let Terminator { kind, span } = value;
     Ok(internal_models::NativeTerminator {
-        kind: capture_native_terminator_kind(kind)?,
+        kind: capture_native_terminator_kind_with_callees(kind, callees)?,
         span: capture_native_source_span(span)?,
     })
 }
 
 /// Move admitted Terminator facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_terminator(value: internal_models::NativeTerminator) -> Result<Terminator, String> {
+    restore_native_terminator_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_terminator_with_callees(
+    value: internal_models::NativeTerminator,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<Terminator, String> {
     Ok(Terminator {
-        kind: restore_native_terminator_kind(value.kind)?,
+        kind: restore_native_terminator_kind_with_callees(value.kind, callees)?,
         span: restore_native_source_span(value.span)?,
     })
 }
 
 /// Borrow each TerminatorKind fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_terminator_kind(value: &TerminatorKind) -> Result<internal_models::NativeTerminatorKind, String> {
+    capture_native_terminator_kind_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_terminator_kind_with_callees(
+    value: &TerminatorKind,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeTerminatorKind, String> {
     Ok(match value {
         TerminatorKind::Goto(field0) => internal_models::NativeTerminatorKind::Goto(*field0),
         TerminatorKind::SwitchBool(field0, field1, field2) => {
             internal_models::NativeTerminatorKind::SwitchBool(capture_native_operand(field0)?, *field1, *field2)
         }
         TerminatorKind::Call(field0, field1, field2, field3, field4) => internal_models::NativeTerminatorKind::Call(
-            capture_native_callee(field0)?,
+            callees(field0)?,
             field1
                 .iter()
                 .map(capture_native_operand)
@@ -427,13 +470,21 @@ pub fn capture_native_terminator_kind(value: &TerminatorKind) -> Result<internal
 
 /// Move admitted TerminatorKind facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_terminator_kind(value: internal_models::NativeTerminatorKind) -> Result<TerminatorKind, String> {
+    restore_native_terminator_kind_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_terminator_kind_with_callees(
+    value: internal_models::NativeTerminatorKind,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<TerminatorKind, String> {
     Ok(match value {
         internal_models::NativeTerminatorKind::Goto(field0) => TerminatorKind::Goto(field0),
         internal_models::NativeTerminatorKind::SwitchBool(field0, field1, field2) => {
             TerminatorKind::SwitchBool(restore_native_operand(field0)?, field1, field2)
         }
         internal_models::NativeTerminatorKind::Call(field0, field1, field2, field3, field4) => TerminatorKind::Call(
-            restore_native_callee(field0)?,
+            callees(field0)?,
             field1
                 .into_iter()
                 .map(restore_native_operand)

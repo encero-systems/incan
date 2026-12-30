@@ -9,7 +9,7 @@ from std.primitives.views import MappedFile, MappedView
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, operation_budget, required_value
-from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer, number, text
+from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, number, text
 from pub::internal_models.records import RecordKey, encode_record_key
 from build_state import decoded_build_state
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, lookup, stage_put
@@ -73,10 +73,10 @@ pub def stage_source_reference(
     """Bind an authored path to its existing exact text in the same source-projection transaction."""
     start, size = source_extent(encoded_source)?
     encoded = encode_graph_row(SOURCE_REFERENCE, reference_description(), [
-        required_value(b"length", integer(size)),
+        required_value(b"length", signed(size)),
         required_value(b"module", Value.Text(module)),
         required_value(b"origin", Value.Text(origin)),
-        required_value(b"start_", integer(start)),
+        required_value(b"start_", signed(start)),
     ])?
     stage_put(transaction, source_reference_key(path), encoded)
     return Ok(None)

@@ -23,6 +23,7 @@ mod schema_function_records;
 mod schema_layout_records;
 mod schema_layout_type_records;
 mod schema_nominal_identities;
+pub mod shape_authority;
 pub(crate) mod unit_interface;
 mod wire_body_records;
 pub(crate) mod wire_function_records;

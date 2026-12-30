@@ -45,27 +45,52 @@ pub fn restore_native_local(value: internal_models::NativeLocal) -> Result<Local
 
 /// Borrow each Statement fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_statement(value: &Statement) -> Result<internal_models::NativeStatement, String> {
+    capture_native_statement_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_statement_with_callees(
+    value: &Statement,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeStatement, String> {
     let Statement { kind, span } = value;
     Ok(internal_models::NativeStatement {
-        kind: capture_native_statement_kind(kind)?,
+        kind: capture_native_statement_kind_with_callees(kind, callees)?,
         span: capture_native_source_span(span)?,
     })
 }
 
 /// Move admitted Statement facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_statement(value: internal_models::NativeStatement) -> Result<Statement, String> {
+    restore_native_statement_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_statement_with_callees(
+    value: internal_models::NativeStatement,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<Statement, String> {
     Ok(Statement {
-        kind: restore_native_statement_kind(value.kind)?,
+        kind: restore_native_statement_kind_with_callees(value.kind, callees)?,
         span: restore_native_source_span(value.span)?,
     })
 }
 
 /// Borrow each StatementKind fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_statement_kind(value: &StatementKind) -> Result<internal_models::NativeStatementKind, String> {
+    capture_native_statement_kind_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_statement_kind_with_callees(
+    value: &StatementKind,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeStatementKind, String> {
     Ok(match value {
-        StatementKind::Assign(field0, field1) => {
-            internal_models::NativeStatementKind::Assign(capture_native_place(field0)?, capture_native_rvalue(field1)?)
-        }
+        StatementKind::Assign(field0, field1) => internal_models::NativeStatementKind::Assign(
+            capture_native_place(field0)?,
+            capture_native_rvalue_with_callees(field1, callees)?,
+        ),
         StatementKind::StorageLive(field0) => internal_models::NativeStatementKind::StorageLive(*field0),
         StatementKind::StorageDead(field0) => internal_models::NativeStatementKind::StorageDead(*field0),
     })
@@ -73,10 +98,19 @@ pub fn capture_native_statement_kind(value: &StatementKind) -> Result<internal_m
 
 /// Move admitted StatementKind facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_statement_kind(value: internal_models::NativeStatementKind) -> Result<StatementKind, String> {
+    restore_native_statement_kind_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_statement_kind_with_callees(
+    value: internal_models::NativeStatementKind,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<StatementKind, String> {
     Ok(match value {
-        internal_models::NativeStatementKind::Assign(field0, field1) => {
-            StatementKind::Assign(restore_native_place(field0)?, restore_native_rvalue(field1)?)
-        }
+        internal_models::NativeStatementKind::Assign(field0, field1) => StatementKind::Assign(
+            restore_native_place(field0)?,
+            restore_native_rvalue_with_callees(field1, callees)?,
+        ),
         internal_models::NativeStatementKind::StorageLive(field0) => StatementKind::StorageLive(field0),
         internal_models::NativeStatementKind::StorageDead(field0) => StatementKind::StorageDead(field0),
     })
@@ -205,23 +239,47 @@ pub fn restore_native_field_projection(
 
 /// Borrow each Rvalue fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_rvalue(value: &Rvalue) -> Result<internal_models::NativeRvalue, String> {
+    capture_native_rvalue_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_rvalue_with_callees(
+    value: &Rvalue,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeRvalue, String> {
     let Rvalue { kind, span } = value;
     Ok(internal_models::NativeRvalue {
-        kind: capture_native_rvalue_kind(kind)?,
+        kind: capture_native_rvalue_kind_with_callees(kind, callees)?,
         span: capture_native_source_span(span)?,
     })
 }
 
 /// Move admitted Rvalue facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_rvalue(value: internal_models::NativeRvalue) -> Result<Rvalue, String> {
+    restore_native_rvalue_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_rvalue_with_callees(
+    value: internal_models::NativeRvalue,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<Rvalue, String> {
     Ok(Rvalue {
-        kind: restore_native_rvalue_kind(value.kind)?,
+        kind: restore_native_rvalue_kind_with_callees(value.kind, callees)?,
         span: restore_native_source_span(value.span)?,
     })
 }
 
 /// Borrow each RvalueKind fact once into its declared model; owned text is copied only at this transfer boundary.
 pub fn capture_native_rvalue_kind(value: &RvalueKind) -> Result<internal_models::NativeRvalueKind, String> {
+    capture_native_rvalue_kind_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn capture_native_rvalue_kind_with_callees(
+    value: &RvalueKind,
+    callees: &mut impl FnMut(&crate::body::Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeRvalueKind, String> {
     Ok(match value {
         RvalueKind::Use(field0) => internal_models::NativeRvalueKind::Use(capture_native_operand(field0)?),
         RvalueKind::NativeAlias(field0, field1, field2) => internal_models::NativeRvalueKind::NativeAlias(
@@ -308,9 +366,7 @@ pub fn capture_native_rvalue_kind(value: &RvalueKind) -> Result<internal_models:
             crate::capture_native_type(field1)?,
             crate::capture_native_type(field2)?,
         ),
-        RvalueKind::FunctionItem(field0) => {
-            internal_models::NativeRvalueKind::FunctionItem(capture_native_callee(field0)?)
-        }
+        RvalueKind::FunctionItem(field0) => internal_models::NativeRvalueKind::FunctionItem(callees(field0)?),
         RvalueKind::ReifyFunction(field0) => {
             internal_models::NativeRvalueKind::ReifyFunction(capture_native_operand(field0)?)
         }
@@ -349,6 +405,14 @@ pub fn capture_native_rvalue_kind(value: &RvalueKind) -> Result<internal_models:
 
 /// Move admitted RvalueKind facts into the native owner without parsing or retaining a second document.
 pub fn restore_native_rvalue_kind(value: internal_models::NativeRvalueKind) -> Result<RvalueKind, String> {
+    restore_native_rvalue_kind_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer the same complete facts while the owning file supplies each shape-bearing callee boundary.
+pub(crate) fn restore_native_rvalue_kind_with_callees(
+    value: internal_models::NativeRvalueKind,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<crate::body::Callee, String>,
+) -> Result<RvalueKind, String> {
     Ok(match value {
         internal_models::NativeRvalueKind::Use(field0) => RvalueKind::Use(restore_native_operand(field0)?),
         internal_models::NativeRvalueKind::NativeAlias(field0, field1, field2) => RvalueKind::NativeAlias(
@@ -435,9 +499,7 @@ pub fn restore_native_rvalue_kind(value: internal_models::NativeRvalueKind) -> R
             crate::restore_native_type(field1)?,
             crate::restore_native_type(field2)?,
         ),
-        internal_models::NativeRvalueKind::FunctionItem(field0) => {
-            RvalueKind::FunctionItem(restore_native_callee(field0)?)
-        }
+        internal_models::NativeRvalueKind::FunctionItem(field0) => RvalueKind::FunctionItem(callees(field0)?),
         internal_models::NativeRvalueKind::ReifyFunction(field0) => {
             RvalueKind::ReifyFunction(restore_native_operand(field0)?)
         }

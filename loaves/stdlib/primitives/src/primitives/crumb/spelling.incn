@@ -1,135 +1,382 @@
 """Canonical structural and nominal spellings with finite recursion and shared request budgets."""
 
+from rust::std::mem import size_of, take
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.types import (
-    AbsentPolicy,
-    ContainerKind,
-    FieldShape,
-    NominalKind,
-    ScalarKind,
-    TypeNode,
-    VariantShape,
+    AbsentPolicy, ContainerKind, FieldShape, NominalKind, ScalarKind, TypeNode, VariantShape,
 )
-from loaf.primitives.hash import sha256
+from loaf.primitives.crumb.spelling_parts import SpellingPlan
 from loaf.primitives.hex import hexlify
-from loaf.primitives.text import encode_utf8
 
 
-pub def selector_spelling(node: TypeNode, mut budget: Budget) -> Result[str, CrumbError]:
-    """Return N; explicit bound definitions are checked but never expanded into the returned selector."""
-    mut active: list[str] = []
-    return spell(node, true, active, budget)
+pub def selector_spelling(node: Borrowed[TypeNode], mut budget: Budget) -> Result[str, CrumbError]:
+    """Explicitly render N; bound definitions are validated but never expanded into the selector."""
+    return spelling_plan(node, true, budget)?.render(budget)
 
 
-pub def shape_spelling(node: TypeNode, mut budget: Budget) -> Result[str, CrumbError]:
-    """Return S from explicit structural definitions; a bare nominal selector supplies no shape."""
-    mut active: list[str] = []
-    return spell(node, false, active, budget)
+pub def shape_spelling(node: Borrowed[TypeNode], mut budget: Budget) -> Result[str, CrumbError]:
+    """Explicitly render S; internal hashing and admission consume its fragment plan instead."""
+    return spelling_plan(node, false, budget)?.render(budget)
 
 
-def spell(node: TypeNode, nominal: bool, mut active: list[str], mut budget: Budget) -> Result[str, CrumbError]:
-    """Balance the shared depth allowance on success and failure; consumed work is never refunded."""
-    budget.charge_elements(1)?
-    budget.enter()?
-    result = spell_inner(node, nominal, active, budget)
-    budget.leave()?
-    return result
+pub def spelling_plan(node: Borrowed[TypeNode], nominal: bool, mut budget: Budget) -> Result[SpellingPlan, CrumbError]:
+    """Validate once with explicit continuations, retaining exact fragments rather than expanded text."""
+    mut speller = ShapeSpeller.create(budget)
+    root = speller.spell(node, nominal)?
+    return Ok(speller.finish(root))
 
 
-def spell_inner(node: TypeNode, nominal: bool, mut active: list[str], mut budget: Budget) -> Result[str, CrumbError]:
-    """Dispatch a type's format meaning without executing its constructors, methods or validation."""
-    match node:
-        TypeNode.Scalar(kind) => return compose("", [scalar_spelling(kind)], "", "", budget)
-        TypeNode.Decimal(precision, scale) =>
-            if precision <= 0 or precision > 38 or scale < 0 or scale > precision:
-                return Err(CrumbError.invalid_input("decimal bounds"))
-            return compose("decimal<", [str(precision), str(scale)], ",", ">", budget)
-        TypeNode.Container(kind, items) => return container(kind, items, nominal, active, budget)
-        TypeNode.Nominal(kind, _, identity, arguments) =>
-            if not nominal:
-                return Err(CrumbError.invalid_input("structural definition required"))
-            return nominal_type(kind, identity, arguments, budget)
-        TypeNode.Reference(items) =>
-            if len(items) != 1:
-                return Err(CrumbError.invalid_input("reference type arity"))
-            if nominal:
-                return compose("ref<", [spell(items[0], true, active, budget)?], "", ">", budget)
-            return compose("", [ScalarKind.Reference.value()], "", "", budget)
-        TypeNode.Bound(items) =>
-            if len(items) != 2:
-                return Err(CrumbError.invalid_input("bound definition arity"))
-            match items[0]:
-                TypeNode.Nominal(kind, _, _, _) =>
-                    match items[1]:
-                        TypeNode.Record(_, _) =>
-                            if kind != NominalKind.Record:
-                                return Err(CrumbError.invalid_input("bound definition kind"))
-                        TypeNode.Enum(_, _) =>
-                            if kind != NominalKind.Enum:
-                                return Err(CrumbError.invalid_input("bound definition kind"))
-                        _ => return Err(CrumbError.invalid_input("bound definition required"))
-                _ => return Err(CrumbError.invalid_input("bound nominal required"))
-            if nominal:
-                # Validate supplied fields in their enclosing recursion context; N still contains only identity.
-                spell(items[1], true, active, budget)?
-                return spell(items[0], true, active, budget)
-            return spell(items[1], false, active, budget)
-        TypeNode.Record(key, fields) => return record(key, fields, nominal, active, budget)
-        TypeNode.Enum(key, variants) => return enumeration(key, variants, nominal, active, budget)
-        TypeNode.Recursive(key) => return back_reference(key, active, budget)
-        TypeNode.Underlying(items) =>
-            if len(items) != 1:
-                return Err(CrumbError.invalid_input("underlying type arity"))
-            return spell(items[0], nominal, active, budget)
-        TypeNode.Parameter(_) => return Err(CrumbError.invalid_input("unresolved type parameter"))
+pub def nominal_selector_parts(
+    node: Borrowed[TypeNode], mut budget: Budget,
+) -> Result[tuple[bytes, SpellingPlan, list[int]], CrumbError]:
+    """Transfer validated K argument roots without constructing and discarding an enclosing N spelling."""
+    mut speller = ShapeSpeller.create(budget)
+    identity, roots = speller.closed_parts(node)?
+    return Ok((identity, speller.finish(0), roots))
+
+
+enum SpellingTask:
+    """Continuations retain shared input views and small grammar tokens, never copied type subtrees."""
+
+    Node(Borrowed[TypeNode], bool)
+    Closed(Borrowed[TypeNode])
+    Restore(list[str])
+    Leave(int)
+    Fields(Borrowed[list[FieldShape]], bool)
+    Variants(Borrowed[list[VariantShape]], bool)
+    Assemble(SpellingAssembly)
+
+
+enum SpellingAssembly:
+    """Owned grammar continuations consume only completed scalar roots, never input views."""
+
+    Decorate(str, str)
+    Compose(str, str, str, int, Option[bool])
+    Nominal(str, int)
+    Literal(str)
+    Discard
+
+
+class ShapeSpeller:
+    """Own one spelling traversal, its nominal ancestors, fragment graph and shared request allowance."""
+
+    active: list[str]
+    plan: SpellingPlan
+    budget: Budget
+    entered: int = 0
+
+    @staticmethod
+    pub def create(budget: Budget) -> Self:
+        """Share the caller's counters while keeping this traversal's graph and nominal path private."""
+        return ShapeSpeller(active=[], plan=SpellingPlan.create(), budget=budget.shared())
+
+    pub def finish(mut self, root: int) -> SpellingPlan:
+        """Transfer the admitted fragment graph after selecting the requested root."""
+        self.plan.select_root(root)
+        return self.plan
+
+    pub def spell(mut self, node: Borrowed[TypeNode], nominal: bool) -> Result[int, CrumbError]:
+        """Balance logical depth on every result; native calls never follow nested type structure recursively."""
+        before = self.entered + 0
+        result = self.run(node, nominal)
+        self.restore_depth(before)?
+        return result
+
+    def restore_depth(mut self, depth: int) -> Result[None, CrumbError]:
+        """Failed continuations still release the caller's shared logical depth without refunding work."""
+        while self.entered > depth:
+            self.budget.leave()?
+            self.entered -= 1
+        return Ok(None)
+
+    def enter(mut self) -> Result[None, CrumbError]:
+        """Charge a logical input occurrence before keeping its continuation or inspecting its payload."""
+        self.budget.charge_elements(1)?
+        self.budget.enter()?
+        self.entered += 1
+        self.plan.record_node()
+        return Ok(None)
+
+    def run(mut self, node: Borrowed[TypeNode], nominal: bool) -> Result[int, CrumbError]:
+        """
+        1. Visit inputs and schedule their immediate children on one explicit task stack.
+        2. Assemble completed fragments and order union alternatives without re-entering construction.
+        3. Require one root after every logical-depth and nominal-scope continuation has completed.
+        """
+        self.task_capacity(1)?
+        mut tasks = [SpellingTask.Node(node, nominal)]
+        mut values: list[int] = []
+        while len(tasks) > 0:
+            # 1. A borrowed task keeps its root input alive; no recursive TypeNode is copied into the work queue.
+            match tasks.pop():
+                SpellingTask.Node(selected, mode) =>
+                    self.enter()?
+                    self.task_capacity(1)?
+                    tasks.append(SpellingTask.Leave(len(self.active)))
+                    # Views of dynamically indexed children stay inside this local queue, without a return boundary.
+                    match selected:
+                        TypeNode.Scalar(kind) =>
+                            self.task_capacity(1)?
+                            tasks.append(SpellingTask.Assemble(SpellingAssembly.Literal(scalar_spelling(kind))))
+                        TypeNode.Decimal(precision, scale) =>
+                            if precision <= 0 or precision > 38 or scale < 0 or scale > precision:
+                                return Err(CrumbError.invalid_input("decimal bounds"))
+                            self.task_capacity(1)?
+                            tasks.append(SpellingTask.Assemble(SpellingAssembly.Literal(f"decimal<{precision},{scale}>")))
+                        TypeNode.Container(kind, items) =>
+                            name = container_name(kind, len(items))?
+                            mut union: Option[bool] = None
+                            if kind == ContainerKind.Union:
+                                union = Some(mode)
+                            self.task_capacity(len(items) + 1)?
+                            tasks.append(SpellingTask.Assemble(SpellingAssembly.Compose(name + "<", ",", ">", len(items), union)))
+                            for offset in range(len(items)):
+                                tasks.append(SpellingTask.Node(items[len(items) - 1 - offset], mode))
+                        TypeNode.Nominal(kind, _, identity, arguments) =>
+                            if not mode:
+                                return Err(CrumbError.invalid_input("structural definition required"))
+                            bytes = nominal_identity(identity)?
+                            self.task_capacity(len(arguments) + 1)?
+                            tasks.append(SpellingTask.Assemble(SpellingAssembly.Nominal(nominal_name(kind) + "@" + hexlify(bytes), len(arguments))))
+                            for offset in range(len(arguments)):
+                                tasks.append(SpellingTask.Closed(arguments[len(arguments) - 1 - offset]))
+                        TypeNode.Reference(items) =>
+                            if len(items) != 1:
+                                return Err(CrumbError.invalid_input("reference type arity"))
+                            if mode:
+                                self.task_capacity(2)?
+                                tasks.append(SpellingTask.Assemble(SpellingAssembly.Compose("ref<", "", ">", 1, None)))
+                                tasks.append(SpellingTask.Node(items[0], true))
+                            else:
+                                self.task_capacity(1)?
+                                tasks.append(SpellingTask.Assemble(SpellingAssembly.Literal("reference")))
+                        TypeNode.Bound(items) =>
+                            validate_bound(items)?
+                            if mode:
+                                self.task_capacity(3)?
+                                tasks.append(SpellingTask.Node(items[0], true))
+                                tasks.append(SpellingTask.Assemble(SpellingAssembly.Discard))
+                                tasks.append(SpellingTask.Node(items[1], true))
+                            else:
+                                self.task_capacity(1)?
+                                tasks.append(SpellingTask.Node(items[1], false))
+                        TypeNode.Record(key, fields) =>
+                            self.enter_definition(key)?
+                            self.task_capacity(1)?
+                            tasks.append(SpellingTask.Fields(fields, mode))
+                        TypeNode.Enum(key, variants) =>
+                            self.enter_definition(key)?
+                            self.task_capacity(1)?
+                            tasks.append(SpellingTask.Variants(variants, mode))
+                        TypeNode.Recursive(key) =>
+                            mut distance: Option[int] = None
+                            for offset in range(len(self.active)):
+                                if self.active[len(self.active) - 1 - offset] == key:
+                                    distance = Some(offset)
+                                    break
+                            match distance:
+                                Some(offset) =>
+                                    self.task_capacity(1)?
+                                    tasks.append(SpellingTask.Assemble(SpellingAssembly.Literal("^" + str(offset))))
+                                None => return Err(CrumbError.invalid_input("unbound recursive type"))
+                        TypeNode.Underlying(items) =>
+                            if len(items) != 1:
+                                return Err(CrumbError.invalid_input("underlying type arity"))
+                            self.task_capacity(1)?
+                            tasks.append(SpellingTask.Node(items[0], mode))
+                        TypeNode.Parameter(_) => return Err(CrumbError.invalid_input("unresolved type parameter"))
+                SpellingTask.Closed(selected) =>
+                    self.task_capacity(2)?
+                    tasks.append(SpellingTask.Restore(take(self.active)))
+                    tasks.append(SpellingTask.Node(selected, true))
+                SpellingTask.Restore(previous) => self.active = previous
+                SpellingTask.Leave(length) =>
+                    while len(self.active) > length:
+                        self.active.pop()
+                    self.budget.leave()?
+                    self.entered -= 1
+                SpellingTask.Fields(fields, mode) =>
+                    by_identity = self.field_order(fields)?
+                    ordered = sorted(by_identity.keys())
+                    self.task_capacity(len(ordered) * 2 + 1)?
+                    tasks.append(SpellingTask.Assemble(SpellingAssembly.Compose("record{", ";", "}", len(ordered), None)))
+                    for offset in range(len(ordered)):
+                        # Own only this twelve-character identity token across pending-task mutation.
+                        self.budget.charge_bytes(12)?
+                        identity = ordered[len(ordered) - 1 - offset].clone()
+                        mut canonical = "0"
+                        if fields[by_identity[identity]].canonical:
+                            canonical = "1"
+                        tasks.append(SpellingTask.Assemble(SpellingAssembly.Decorate(identity + ":", ":" + canonical + ":" + absent_code(fields[by_identity[identity]].absent))))
+                        tasks.append(SpellingTask.Node(fields[by_identity[identity]].storage_type, mode))
+                SpellingTask.Variants(variants, mode) =>
+                    by_identity = self.variant_order(variants)?
+                    ordered = sorted(by_identity.keys())
+                    self.task_capacity(len(ordered) * 2 + 1)?
+                    tasks.append(SpellingTask.Assemble(SpellingAssembly.Compose("enum{", ";", "}", len(ordered), None)))
+                    for offset in range(len(ordered)):
+                        # Own only this twelve-character identity token across pending-task mutation.
+                        self.budget.charge_bytes(12)?
+                        identity = ordered[len(ordered) - 1 - offset].clone()
+                        tasks.append(SpellingTask.Assemble(SpellingAssembly.Decorate(identity + ":", "")))
+                        tasks.append(SpellingTask.Fields(variants[by_identity[identity]].fields, mode))
+                # 2. Assembly consumes only owned tokens and already completed fragment indices.
+                SpellingTask.Assemble(step) => self.assemble(step, values)?
+        # 3. Child results cannot leak into their parent's enclosing sequence.
+        if len(values) != 1:
+            return Err(CrumbError.invalid_input("spelling continuation result"))
+        return Ok(values.pop())
+
+    def field_order(mut self, fields: Borrowed[list[FieldShape]]) -> Result[dict[str, int], CrumbError]:
+        """Validate fixed-width field tokens and retain only their scalar source indices."""
+        mut by_identity: dict[str, int] = {}
+        for index in range(len(fields)):
+            self.budget.charge_elements(1)?
+            self.budget.charge_bytes(12)?
+            identity = fields[index].identity
+            if len(identity) != 6:
+                return Err(CrumbError.invalid_input("field identity width"))
+            name = hexlify(identity)
+            if name in by_identity:
+                return Err(CrumbError.invalid_input("duplicate field identity"))
+            by_identity[name] = index
+        return Ok(by_identity)
+
+    def variant_order(mut self, variants: Borrowed[list[VariantShape]]) -> Result[dict[str, int], CrumbError]:
+        """Validate fixed-width variant tokens and retain only their scalar source indices."""
+        mut by_identity: dict[str, int] = {}
+        for index in range(len(variants)):
+            self.budget.charge_elements(1)?
+            self.budget.charge_bytes(12)?
+            identity = variants[index].identity
+            if len(identity) != 6:
+                return Err(CrumbError.invalid_input("variant identity width"))
+            name = hexlify(identity)
+            if name in by_identity:
+                return Err(CrumbError.invalid_input("duplicate variant identity"))
+            by_identity[name] = index
+        return Ok(by_identity)
+
+    def assemble(mut self, step: SpellingAssembly, mut values: list[int]) -> Result[None, CrumbError]:
+        """Complete an admitted grammar continuation without retaining any borrowed input payload."""
+        match step:
+            SpellingAssembly.Literal(text) => values.append(self.plan.text(text, self.budget)?)
+            SpellingAssembly.Decorate(prefix, suffix) =>
+                selected = values.pop()
+                values.append(self.plan.compose(prefix, [selected], "", suffix, self.budget)?)
+            SpellingAssembly.Compose(prefix, separator, suffix, count, union) =>
+                mut parts = self.take_parts(values, count)?
+                match union:
+                    Some(mode) => parts = self.plan.ordered_union(parts, mode, self.budget)?
+                    None => pass
+                values.append(self.plan.compose(prefix, parts, separator, suffix, self.budget)?)
+            SpellingAssembly.Nominal(stem, count) =>
+                parts = self.take_parts(values, count)?
+                head = self.plan.text(stem, self.budget)?
+                if count == 0:
+                    values.append(head)
+                else:
+                    arguments = self.plan.compose("<", parts, ",", ">", self.budget)?
+                    values.append(self.plan.compose("", [head, arguments], "", "", self.budget)?)
+            SpellingAssembly.Discard => values.pop()
+        return Ok(None)
+
+    def task_capacity(mut self, count: int) -> Result[None, CrumbError]:
+        """Settle pending task slots and their possible scalar results before constructing them."""
+        width = int(size_of[SpellingTask]()) + 8
+        if count < 0 or count > 9223372036854775807 // width:
+            return Err(CrumbError.limit("bytes"))
+        self.budget.charge_elements(count)?
+        self.budget.charge_bytes(count * width)?
+        return Ok(None)
+
+    def take_parts(mut self, mut values: list[int], count: int) -> Result[list[int], CrumbError]:
+        """Transfer a continuation's completed scalar indices in source order without copying any fragment payload."""
+        if count < 0 or count > len(values):
+            return Err(CrumbError.invalid_input("spelling continuation arity"))
+        self.budget.charge_bytes(count * 8)?
+        parts = values[len(values) - count:]
+        for _ in range(count):
+            values.pop()
+        return Ok(parts)
+
+    def enter_definition(mut self, key: str) -> Result[None, CrumbError]:
+        """Names scope recursive edges only; sibling definitions never replace the exact fragment authority."""
+        if key in self.active:
+            return Err(CrumbError.invalid_input("duplicate active type definition"))
+        self.active.append(key)
+        return Ok(None)
+
+    pub def closed_parts(mut self, node: Borrowed[TypeNode]) -> Result[tuple[bytes, list[int]], CrumbError]:
+        """Follow transparent wrappers on a stack before spelling each independently closed generic argument."""
+        before = self.entered + 0
+        result = self.closed_parts_inner(node)
+        self.restore_depth(before)?
+        return result
+
+    def closed_parts_inner(mut self, node: Borrowed[TypeNode]) -> Result[tuple[bytes, list[int]], CrumbError]:
+        """Retain input views through wrapper selection; no wrapper or generic argument is cloned."""
+        self.task_capacity(1)?
+        mut pending = [SpellingTask.Node(node, true)]
+        while len(pending) > 0:
+            match pending.pop():
+                SpellingTask.Node(selected, _) =>
+                    self.enter()?
+                    match selected:
+                        TypeNode.Underlying(items) =>
+                            if len(items) != 1:
+                                return Err(CrumbError.invalid_input("underlying type arity"))
+                            self.task_capacity(1)?
+                            pending.append(SpellingTask.Node(items[0], true))
+                        TypeNode.Nominal(_, _, identity, arguments) =>
+                            bytes = nominal_identity(identity)?
+                            self.plan.literal("", self.budget)?
+                            mut parts: list[int] = []
+                            for argument in arguments:
+                                parts.append(self.spell(argument, true)?)
+                            return Ok((bytes, parts))
+                        _ => return Err(CrumbError.invalid_input("nominal selector required"))
+                _ => return Err(CrumbError.invalid_input("nominal selector task"))
+        return Err(CrumbError.invalid_input("nominal selector required"))
+
+
+def validate_bound(items: Borrowed[list[TypeNode]]) -> Result[None, CrumbError]:
+    """Check the nominal/definition pairing before either child can enter the continuation stack."""
+    if len(items) != 2:
+        return Err(CrumbError.invalid_input("bound definition arity"))
+    match items[0]:
+        TypeNode.Nominal(kind, _, _, _) =>
+            match items[1]:
+                TypeNode.Record(_, _) =>
+                    if kind != NominalKind.Record:
+                        return Err(CrumbError.invalid_input("bound definition kind"))
+                TypeNode.Enum(_, _) =>
+                    if kind != NominalKind.Enum:
+                        return Err(CrumbError.invalid_input("bound definition kind"))
+                _ => return Err(CrumbError.invalid_input("bound definition required"))
+        _ => return Err(CrumbError.invalid_input("bound nominal required"))
+    return Ok(None)
+
+
+def nominal_name(kind: NominalKind) -> str:
+    """Return the small grammar discriminator without requiring a synthetic enum-method ownership contract."""
+    return kind.value()
+
+
+def nominal_identity(identity: Option[bytes]) -> Result[bytes, CrumbError]:
+    """Copy only the six-byte closed identity across the small token boundary, never a structural description."""
+    bytes = match identity:
+        Some(value) => value
+        None => return Err(CrumbError.invalid_input("nominal identity unavailable"))
+    if len(bytes) != 6:
+        return Err(CrumbError.invalid_input("nominal identity width"))
+    return Ok(bytes)
 
 
 def scalar_spelling(kind: ScalarKind) -> str:
     """Return a scalar's canonical spelling after its sum-type payload crosses a typed boundary."""
     return kind.value()
-
-
-def nominal_type(
-    kind: NominalKind,
-    identity: Option[bytes],
-    arguments: list[TypeNode],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Keep the declaration's identity separate from its ordered closed type arguments."""
-    bytes = match identity:
-        Some(value) => value
-        None => return Err(CrumbError.invalid_input("nominal identity unavailable"))
-
-    if len(bytes) != 6:
-        return Err(CrumbError.invalid_input("nominal identity width"))
-    prefix = kind.value() + "@"
-    stem = compose(prefix, [hexlify(bytes)], "", "", budget)?
-    if len(arguments) == 0:
-        return Ok(stem)
-    mut parts: list[str] = []
-    mut closed: list[str] = []
-    for argument in arguments:
-        # Generic arguments are closed independently of the surrounding fields.
-        parts.append(spell(argument, true, closed, budget)?)
-    return compose(stem + "<", parts, ",", ">", budget)
-
-
-def container(
-    kind: ContainerKind,
-    items: list[TypeNode],
-    nominal: bool,
-    mut active: list[str],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Validate constructor arity and sort unions independently of source declaration order."""
-    name = container_name(kind, len(items))?
-    mut parts: list[str] = []
-    for item in items:
-        parts.append(spell(item, nominal, active, budget)?)
-    if kind == ContainerKind.Union:
-        parts = ordered_union(parts, nominal, budget)?
-    return compose(name + "<", parts, ",", ">", budget)
 
 
 def container_name(kind: ContainerKind, count: int) -> Result[str, CrumbError]:
@@ -143,125 +390,6 @@ def container_name(kind: ContainerKind, count: int) -> Result[str, CrumbError]:
     return Ok(kind.value())
 
 
-def ordered_union(parts: list[str], nominal: bool, mut budget: Budget) -> Result[list[str], CrumbError]:
-    """Sort hashed spellings with full-spelling tie breaks; N must distinguish every alternative."""
-    mut seen: set[str] = set()
-    mut keyed: list[tuple[str, str]] = []
-    for part in parts:
-        if nominal and part in seen:
-            return Err(CrumbError.invalid_input("ambiguous union selector"))
-        seen.add(part)
-        budget.charge_bytes(len(part))?
-        budget.charge_elements(1)?
-        keyed.append((hexlify(sha256.digest(encode_utf8(part))), part))
-    return Ok([pair[1] for pair in sorted(keyed)])
-
-
-def record(
-    key: str,
-    fields: list[FieldShape],
-    nominal: bool,
-    mut active: list[str],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Expand a structural definition once per active path, not once per incidental dictionary entry."""
-    if key in active:
-        return Err(CrumbError.invalid_input("duplicate active type definition"))
-    active.append(key)
-    result = record_fields(fields, nominal, active, budget)
-    active.pop()
-    return result
-
-
-def record_fields(
-    fields: list[FieldShape],
-    nominal: bool,
-    mut active: list[str],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Sort identities while retaining each field's declared absence and canonical participation."""
-    mut by_identity: dict[str, int] = {}
-    for index in range(len(fields)):
-        budget.charge_elements(1)?
-        budget.charge_bytes(12)?
-        identity = fields[index].identity
-        if len(identity) != 6:
-            return Err(CrumbError.invalid_input("field identity width"))
-        name = hexlify(identity)
-        if name in by_identity:
-            return Err(CrumbError.invalid_input("duplicate field identity"))
-        by_identity[name] = index
-    mut parts: list[str] = []
-    for identity in sorted(by_identity.keys()):
-        field = fields[by_identity[identity]]
-        spelling = spell(field.storage_type, nominal, active, budget)?
-        mut canonical = "0"
-        if field.canonical:
-            canonical = "1"
-        parts.append(compose(identity + ":", [spelling, canonical, absent_code(field.absent)], ":", "", budget)?)
-    return compose("record{", parts, ";", "}", budget)
-
-
-def enumeration(
-    key: str,
-    variants: list[VariantShape],
-    nominal: bool,
-    mut active: list[str],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Enum payload records share the enum ancestor stack; they do not add a nominal level."""
-    if key in active:
-        return Err(CrumbError.invalid_input("duplicate active type definition"))
-    active.append(key)
-    result = variant_fields(variants, nominal, active, budget)
-    active.pop()
-    return result
-
-
-def variant_fields(
-    variants: list[VariantShape],
-    nominal: bool,
-    mut active: list[str],
-    mut budget: Budget,
-) -> Result[str, CrumbError]:
-    """Sort variants by exact identity and refuse collisions before emitting a shape spelling."""
-    mut by_identity: dict[str, int] = {}
-    for index in range(len(variants)):
-        budget.charge_elements(1)?
-        budget.charge_bytes(12)?
-        identity = variants[index].identity
-        if len(identity) != 6:
-            return Err(CrumbError.invalid_input("variant identity width"))
-        name = hexlify(identity)
-        if name in by_identity:
-            return Err(CrumbError.invalid_input("duplicate variant identity"))
-        by_identity[name] = index
-    mut parts: list[str] = []
-    for identity in sorted(by_identity.keys()):
-        payload = record_fields(variants[by_identity[identity]].fields, nominal, active, budget)?
-        parts.append(compose(identity + ":", [payload], "", "", budget)?)
-    return compose("enum{", parts, ";", "}", budget)
-
-
-def back_reference(key: str, active: list[str], mut budget: Budget) -> Result[str, CrumbError]:
-    """A recursive edge names an active record/enum ancestor, never a global dictionary index."""
-    for offset in range(len(active)):
-        if active[len(active) - 1 - offset] == key:
-            return compose("^", [str(offset)], "", "", budget)
-    return Err(CrumbError.invalid_input("unbound recursive type"))
-
-
 def absent_code(policy: AbsentPolicy) -> str:
     """S distinguishes required values, admitted outer None and admitted empty collections."""
     return policy.value()[0:1]
-
-
-def compose(prefix: str, parts: list[str], separator: str, suffix: str, mut budget: Budget) -> Result[str, CrumbError]:
-    """Charge all output fragments before joining, avoiding unchecked summed lengths."""
-    budget.charge_bytes(len(prefix))?
-    budget.charge_bytes(len(suffix))?
-    for index in range(len(parts)):
-        budget.charge_bytes(len(parts[index]))?
-        if index > 0:
-            budget.charge_bytes(len(separator))?
-    return Ok(prefix + separator.join(parts) + suffix)

@@ -29,7 +29,8 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import HistorySelection, current_revision, settle_all, settle_history
 from loaf.store.history_policy import HistoryPolicy, ViewHistory
 from loaf.store.history_index import RetainedGenerations, historical_revision
-from loaf.store.index import IndexCursor, Location, page_file, page_working_bytes
+from loaf.store.frame_location import Location
+from loaf.store.index import IndexCursor, page_file, page_working_bytes
 from loaf.store.payloads import lock_payload_registrations, payload_lease_directory
 from loaf.store.payload_groups import retain_payload_groups
 from loaf.store.repacking import Relocated, compacted_packs, require_level
@@ -40,7 +41,7 @@ from loaf.store.collection_verified import PageVisit, VerifiedPages, open_visit
 from loaf.store.collection_page_walk import OpenedPage, PageWalk
 from loaf.store.memory import root as memory_root
 from loaf.store.page_request import begin_bounded_page_request, end_page_request
-from loaf.store.path import StoreDirectory, StorePath as Path, directory_entry_bytes
+from loaf.store.path import StoreDirectory, StorePath, directory_entry_bytes
 from loaf.store.reader_leases import ReaderStatus, lock_entry, probe_reader
 from loaf.store.releases import recover_releases
 from loaf.store.release_readers import exact_reader_path
@@ -68,7 +69,7 @@ const LEASE_VIEW_PART: int = 2
 
 
 pub def inspect_history(
-    root: Path, name: str, default: HistoryPolicy, working_bytes: int = COLLECTION_WORK_BYTES,
+    root: StorePath, name: str, default: HistoryPolicy, working_bytes: int = COLLECTION_WORK_BYTES,
 ) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
     """
     Measure selected historical layouts and identify live leases on unavailable revisions.
@@ -85,7 +86,7 @@ pub def inspect_history(
 
 
 def inspect_history_scoped(
-    root: Path, name: str, default: HistoryPolicy, working_bytes: int, manifests: CollectionManifests,
+    root: StorePath, name: str, default: HistoryPolicy, working_bytes: int, manifests: CollectionManifests,
 ) -> Result[tuple[HistorySelection, HistoryFootprint], StoreError]:
     """Keep the observation's projection owner through every marked selection and release it at the boundary."""
     work = WorkBudget.open(working_bytes)?
@@ -133,7 +134,7 @@ def inspect_history_scoped(
 model PayloadPlacement:
     """A committed content name or its adjacent preparation file, guarded by the same digest."""
 
-    path: Path
+    path: StorePath
     digest: str
     temporary: bool
 
@@ -169,7 +170,7 @@ model Marked:
 
     @staticmethod
     pub def open(
-        root: Path, work: WorkBudget, manifests: CollectionManifests, scope: str,
+        root: StorePath, work: WorkBudget, manifests: CollectionManifests, scope: str,
         verified: VerifiedPages = VerifiedPages(),
     ) -> Result[Marked, StoreError]:
         """
@@ -300,7 +301,9 @@ model Marked:
                 self.retain_edges_in(latest.root, visit)?
         return Ok(None)
 
-    def retain_edges_in(mut self, root: Path, visit: PageVisit, parent_level: int = 64) -> Result[None, StoreError]:
+    def retain_edges_in(
+        mut self, root: StorePath, visit: PageVisit, parent_level: int = 64,
+    ) -> Result[None, StoreError]:
         """Follow only index ranges intersecting the retaining prefix, keeping each ancestor charged until ascent."""
         if visit.reference == "":
             return Ok(None)
@@ -328,7 +331,7 @@ model Marked:
         return Ok(None)
 
 
-pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
+pub def collect_layouts(root: StorePath) -> Result[Reclaimed, StoreError]:
     """
     Reclaim superseded manifests, index pages and segments while preserving every current view and live old reader.
 
@@ -343,7 +346,7 @@ pub def collect_layouts(root: Path) -> Result[Reclaimed, StoreError]:
 
 
 pub def collect_records(
-    root: Path,
+    root: StorePath,
     references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     payloads: bool = true,
     working_bytes: int = COLLECTION_WORK_BYTES,
@@ -366,7 +369,7 @@ pub def collect_records(
 
 
 pub def collect_selected_records(
-    root: Path, marking: PayloadMarking, working_bytes: int = COLLECTION_WORK_BYTES, repack: bool = true,
+    root: StorePath, marking: PayloadMarking, working_bytes: int = COLLECTION_WORK_BYTES, repack: bool = true,
 ) -> Result[Reclaimed, StoreError]:
     """
     Protect retained old layouts, rewrite worthwhile current files, and sweep with checked payload ownership.
@@ -397,7 +400,7 @@ pub def collect_selected_records(
     return result
 
 
-def pause_publication(root: Path) -> Result[LockGuard, StoreError]:
+def pause_publication(root: StorePath) -> Result[LockGuard, StoreError]:
     """
     Pause publication, and every other collection or inspection of this store, for one maintenance operation.
 
@@ -410,7 +413,7 @@ def pause_publication(root: Path) -> Result[LockGuard, StoreError]:
 
 
 def collect_scoped(
-    root: Path, marking: PayloadMarking, work: WorkBudget, manifests: CollectionManifests, repack: bool,
+    root: StorePath, marking: PayloadMarking, work: WorkBudget, manifests: CollectionManifests, repack: bool,
 ) -> Result[Reclaimed, StoreError]:
     """Trace and sweep within one scope shared by all marking passes."""
     # 1. Writers keep computing; canonical publication waits until the caller ends this maintenance operation.
@@ -505,7 +508,7 @@ def collect_scoped(
 
 
 def steady_leases(
-    root: Path, work: WorkBudget, manifests: CollectionManifests, roots: list[str],
+    root: StorePath, work: WorkBudget, manifests: CollectionManifests, roots: list[str],
 ) -> Result[bool, StoreError]:
     """
     Under the registration gate, whether every live lease holds a root `RETAINED` already names. Ended registrations
@@ -526,7 +529,7 @@ def steady_leases(
     return Ok(unchanged)
 
 
-def retire_claims(directory: Path, work: WorkBudget) -> Result[int, StoreError]:
+def retire_claims(directory: StorePath, work: WorkBudget) -> Result[int, StoreError]:
     """Unlink ended claim files under their current exclusive guards, one name at a time."""
     if not directory.is_dir():
         return Ok(0)
@@ -547,7 +550,7 @@ def retire_claims(directory: Path, work: WorkBudget) -> Result[int, StoreError]:
     return Ok(retired)
 
 
-def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
+def collect_handshake(root: StorePath, latest: Snapshot, mut marked: Marked) -> Result[list[Snapshot], StoreError]:
     """Capture new live roots, or expire all other descriptors under the short registration gate."""
     gate = root.joinpath("locks/lifecycle").store_lock_exclusive().map_err((error) => io_failure(root, error))?
     pending = live_snapshots(root, marked, retire_ended=true)?
@@ -563,14 +566,16 @@ def collect_handshake(root: Path, latest: Snapshot, mut marked: Marked) -> Resul
     return Ok([])
 
 
-pub def registered_readers(root: Path) -> Result[list[Snapshot], StoreError]:
+pub def registered_readers(root: StorePath) -> Result[list[Snapshot], StoreError]:
     """Inventory earlier reader leases while the managed-layout migration holds the lifecycle gate."""
     manifests = CollectionManifests.for_inventory(root)
     mut marked = Marked.open(root, WorkBudget.open(COLLECTION_WORK_BYTES)?, manifests, "inventory")?
     return manifests.finish(live_snapshots(root, marked))
 
 
-def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -> Result[list[Snapshot], StoreError]:
+def live_snapshots(
+    root: StorePath, mut marked: Marked, retire_ended: bool = false,
+) -> Result[list[Snapshot], StoreError]:
     """Resolve immutable manifest descriptors only for locks the OS proves live; never infer liveness from a PID."""
     mut pending: list[Snapshot] = []
     _ = scan_leases(root, root.joinpath("leases"), marked, pending, retire_ended)?
@@ -580,7 +585,7 @@ def live_snapshots(root: Path, mut marked: Marked, retire_ended: bool = false) -
 
 
 def scan_grouped_leases(
-    root: Path, directory: Path, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
+    root: StorePath, directory: StorePath, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
 ) -> Result[None, StoreError]:
     """Visit each backing's reader registrations once and retire empty groups under the gate."""
     if not directory.is_dir():
@@ -596,7 +601,7 @@ def scan_grouped_leases(
 
 
 def scan_leases(
-    root: Path, leases: Path, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
+    root: StorePath, leases: StorePath, mut marked: Marked, mut pending: list[Snapshot], retire_ended: bool,
 ) -> Result[bool, StoreError]:
     """Open exact live registrations in this directory using the shared manifest inventory."""
     if not leases.is_dir():
@@ -701,7 +706,7 @@ model MarkSelection:
     bytes: int = 0
 
 
-def drain_marks(mut marked: Marked, root: Path, marking: Borrowed[PayloadMarking]) -> Result[None, StoreError]:
+def drain_marks(mut marked: Marked, root: StorePath, marking: Borrowed[PayloadMarking]) -> Result[None, StoreError]:
     """Admit discovered root metadata between complete page waves, never while a discovering page is held."""
     while true:
         while len(marked.pending_roots) > 0:
@@ -753,7 +758,7 @@ def mark_selection(
 
 
 def record_page(
-    mut marked: Marked, root: Path, opened: Borrowed[OpenedPage], marking: Borrowed[PayloadMarking],
+    mut marked: Marked, root: StorePath, opened: Borrowed[OpenedPage], marking: Borrowed[PayloadMarking],
 ) -> Result[None, StoreError]:
     """Mark one checked page's physical files and interpret payloads only for owning index visits."""
     marked.files.add(page_file(root, opened.reference).map_err(index_failure)?.value)?
@@ -818,7 +823,7 @@ def owns_payloads(prefixes: Borrowed[list[str]], key: str) -> bool:
 
 
 def mark_payloads(
-    mut marked: Marked, root: Path, key: str, location: Location, marking: Borrowed[PayloadMarking],
+    mut marked: Marked, root: StorePath, key: str, location: Location, marking: Borrowed[PayloadMarking],
 ) -> Result[None, StoreError]:
     """Use one ownership projection per immutable frame across current and retained selections."""
     identity = payload_frame(key, location)
@@ -856,12 +861,12 @@ class CollectionDirectory:
     charge: int = 0
 
     @staticmethod
-    pub def open(directory: Path, work: WorkBudget) -> Result[CollectionDirectory, StoreError]:
+    pub def open(directory: StorePath, work: WorkBudget) -> Result[CollectionDirectory, StoreError]:
         """Start a directory scan with no retained inventory."""
         cursor = directory.store_open_children().map_err((error) => io_failure(directory, error))?
         return Ok(CollectionDirectory(work=work, cursor=cursor))
 
-    pub def next(mut self) -> Result[Option[Path], StoreError]:
+    pub def next(mut self) -> Result[Option[StorePath], StoreError]:
         """Replace one admitted entry and give back its reservation at the end of the scan."""
         self.work.release(self.charge)?
         self.charge = 0
@@ -873,7 +878,7 @@ class CollectionDirectory:
         return Ok(None)
 
 
-def reserve_current_manifest(root: Path, work: WorkBudget) -> Result[None, StoreError]:
+def reserve_current_manifest(root: StorePath, work: WorkBudget) -> Result[None, StoreError]:
     """Check the selected descriptor's allocation before the collector opens CURRENT under publication."""
     pointer = root.joinpath("CURRENT")
     if not pointer.is_file():
@@ -891,7 +896,7 @@ def reserve_current_manifest(root: Path, work: WorkBudget) -> Result[None, Store
 
 
 def read_marked_manifest(
-    root: Path, generation: int, digest: str, view: str, work: WorkBudget,
+    root: StorePath, generation: int, digest: str, view: str, work: WorkBudget,
 ) -> Result[tuple[Snapshot, int], StoreError]:
     """Bound a decoded retained or leased manifest before adding it to the mark phase."""
     path = manifest_path(root, generation, digest)
@@ -913,7 +918,7 @@ def holds_view(manifest: Snapshot, name: str) -> bool:
     return false
 
 
-def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
+def sweep_layouts(root: StorePath, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
     # Publication is held, so every moved segment predates this bounded inventory of live preparation groups.
     preparation_groups(root, marked.prepared_segments, marked.work)?
@@ -957,7 +962,7 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
     return Ok(result)
 
 
-def retained_segment(mut result: Reclaimed, marked: Borrowed[Marked], path: Path) -> Result[None, StoreError]:
+def retained_segment(mut result: Reclaimed, marked: Borrowed[Marked], path: StorePath) -> Result[None, StoreError]:
     """Count a retained segment's bytes and the live bytes marking found in it, never more than the file holds."""
     size = path.store_stat().map_err((error) => io_failure(path, error))?.store_size().map_err(
         (error) => io_failure(path, error),
@@ -971,7 +976,7 @@ def retained_segment(mut result: Reclaimed, marked: Borrowed[Marked], path: Path
 
 
 def describe_removed_manifest(
-    root: Path, path: Path, live: set[str], mut removed: dict[str, ReclaimedRevision], work: WorkBudget,
+    root: StorePath, path: StorePath, live: set[str], mut removed: dict[str, ReclaimedRevision], work: WorkBudget,
 ) -> Result[None, StoreError]:
     """Identify obsolete logical revisions without counting a physical rewrite of a protected revision."""
     fields = path.name().split(".")
@@ -1000,7 +1005,7 @@ def no_payload_references(key: str, value: bytes) -> Result[list[str], StoreErro
 
 
 pub def inspect_payloads(
-    root: Path,
+    root: StorePath,
     prefixes: list[str],
     expiring_home_keys: set[str],
     references: Callable[(str, bytes) -> Result[list[str], StoreError]],
@@ -1030,7 +1035,7 @@ pub def inspect_payloads(
 
 
 def inspect_payloads_scoped(
-    root: Path, prefixes: list[str], expiring_home_keys: set[str],
+    root: StorePath, prefixes: list[str], expiring_home_keys: set[str],
     references: Callable[(str, bytes) -> Result[list[str], StoreError]],
     working_bytes: int, manifests: CollectionManifests,
 ) -> Result[list[StoredPayload], StoreError]:
@@ -1114,7 +1119,7 @@ def read_payload_references(
 
 
 def physical_payloads(
-    root: Path, retained: dict[str, str], held: CollectionNames, work: WorkBudget,
+    root: StorePath, retained: dict[str, str], held: CollectionNames, work: WorkBudget,
 ) -> Result[list[StoredPayload], StoreError]:
     """Measure files in the same canonical payload namespace the sweep visits, holding what the sweep would hold."""
     preparation_groups(root, held, work)?
@@ -1139,7 +1144,7 @@ def physical_payloads(
     return Ok(result)
 
 
-def preparation_groups(root: Path, held: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
+def preparation_groups(root: StorePath, held: CollectionNames, work: WorkBudget) -> Result[None, StoreError]:
     """Mark the members of every live payload group under the registration gate, retiring nothing."""
     directory = payload_lease_directory(root)
     if not directory.is_dir():
@@ -1148,7 +1153,7 @@ def preparation_groups(root: Path, held: CollectionNames, work: WorkBudget) -> R
     return retain_payload_groups(directory, held, work, retire=false)
 
 
-def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreError]:
+def preparation_held(root: StorePath, path: StorePath, digest: str) -> Result[bool, StoreError]:
     """Observe an existing preparation guard without creating a lock file for an unpublished name."""
     lease = payload_lease_directory(root).joinpath(digest)
     match probe_reader(lease).map_err((error) => io_failure(path, error))?:
@@ -1156,7 +1161,7 @@ def preparation_held(root: Path, path: Path, digest: str) -> Result[bool, StoreE
         _ => return Ok(false)
 
 
-def payload_size(path: Path) -> Result[int, StoreError]:
+def payload_size(path: StorePath) -> Result[int, StoreError]:
     """Read the physical file's logical byte length."""
     info = path.store_stat().map_err((error) => io_failure(path, error))?
     return info.store_size().map_err((error) => io_failure(path, error))
@@ -1171,7 +1176,7 @@ class PayloadDirectory:
     pub work: WorkBudget
 
     @staticmethod
-    pub def open(root: Path, work: WorkBudget) -> Result[PayloadDirectory, StoreError]:
+    pub def open(root: StorePath, work: WorkBudget) -> Result[PayloadDirectory, StoreError]:
         """Treat a Bakery without a payload directory as an empty inventory."""
         directory = root.joinpath("payloads")
         if not directory.is_dir():
@@ -1187,7 +1192,7 @@ class PayloadDirectory:
             if self.next_prefix()? is None:
                 return Ok(None)
 
-    pub def next_prefix(mut self) -> Result[Option[Path], StoreError]:
+    pub def next_prefix(mut self) -> Result[Option[StorePath], StoreError]:
         """Move to the next prefix directory, ending the current one's file stream."""
         self.files = None
         if let Some(prefixes) = self.prefixes.as_mut():
@@ -1208,7 +1213,7 @@ class PayloadDirectory:
         return Ok(None)
 
 
-def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
+def payload_placement(path: StorePath, prefix: str) -> Option[PayloadPlacement]:
     """Recognize only this placement's digest names and the nonce suffix written during installation."""
     parts = path.name().split(".")
     digest = parts[0]
@@ -1224,7 +1229,7 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
 
 
 def sweep_payloads(
-    root: Path, marked: CollectionNames, prepared: CollectionNames, work: WorkBudget,
+    root: StorePath, marked: CollectionNames, prepared: CollectionNames, work: WorkBudget,
 ) -> Result[Reclaimed, StoreError]:
     """
     Sweep one payload prefix at a time under the registration gate; producer leases are never waited on.
@@ -1256,7 +1261,7 @@ def sweep_payloads(
     return Ok(result)
 
 
-def reclaim_payload(directory: Path, file: PayloadPlacement) -> Result[Option[int], StoreError]:
+def reclaim_payload(directory: StorePath, file: PayloadPlacement) -> Result[Option[int], StoreError]:
     """Unlink under the caller's registration gate, preserving both legacy leases and private capture leases."""
     path = file.path
     lease = directory.joinpath(file.digest)
@@ -1273,7 +1278,7 @@ def reclaim_payload(directory: Path, file: PayloadPlacement) -> Result[Option[in
     return Ok(Some(size))
 
 
-def retire_payload_registrations(directory: Path, work: WorkBudget) -> Result[None, StoreError]:
+def retire_payload_registrations(directory: StorePath, work: WorkBudget) -> Result[None, StoreError]:
     """Retire ended preparations that may never have installed any payload bytes."""
     if not directory.is_dir():
         return Ok(None)

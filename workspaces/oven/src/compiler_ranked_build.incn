@@ -518,7 +518,7 @@ model PreparationReceiptInputs with Callable[(str) -> Result[bytes, str]]:
         if let Some(value) = held.deref().get(key):
             return Ok(value)
         value = snapshot_record(self.selected, key)?
-        held.deref_mut()[key] = value
+        _ = held.deref_mut().insert(key, value)
         return Ok(value)
 
     def take_inputs(self) -> Dict[str, bytes]:

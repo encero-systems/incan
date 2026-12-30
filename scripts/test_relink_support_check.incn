@@ -1,13 +1,16 @@
 """The `--support` form reports each Loaf's test outcomes from the console lines of its `incan test` report."""
 
-from relink_support_check import compiler_support_helper, outcome_counts, support_profiles
+from relink_support_check import (
+    compiler_support_helper, outcome_counts, support_fixture_producer, support_profiles, support_test_step,
+)
 from relink_driver_build import DriverBuild
 from relink_home import RelinkTools
 from std.fs import Path
-from native_build import StandardProfile
+from native_build import NativeContext, StandardProfile
 from relink_graph_check import compare_origins
 from std.json import JsonValue
-from check_support import json_result
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result, make_directory, write
 
 
 def test_the_support_check_counts_each_outcome_of_a_report() -> None:
@@ -97,7 +100,69 @@ def test_libtest_lines_of_every_outcome_add_nothing() -> None:
 
 
 def test_support_builds_only_the_standard_profiles_its_requested_tests_read() -> Result[None, str]:
-    """Support checks select only needed profiles and qualify installed graph origins outside Loaf tests."""
+    """
+    Support tests and audits use only the selected inputs their requested tests read.
+
+    1. Retain the seed standard projection for each support test.
+    2. Select the current reader and the standard profiles the requested Loaves require.
+    3. Compare the exact graph origins the selected records expose.
+    """
+    # 1. Project paths, environment and working directory stay together.
+    standards = NativeContext(
+        repo=Path("projected"), lane=Path("lane"), home=Path("private-home"), builder="seed-builder",
+        stdlib="projected/loaves/stdlib", evidence=Path("logs"), timings=Path("timings.tsv"),
+        jobs=1, memory=0, timeout_seconds=30, seed_driver_home="seed-home", private_home=true,
+    )
+    for loaf in ["loaves/stdlib/primitives", "loaves/compiler/incan_frontend"]:
+        test = support_test_step(standards, loaf)
+        assert test.arguments == ["test", "--rust-only", standards.repo.joinpath(loaf).0]
+        assert test.directory == Some(standards.repo)
+        assert test.executable == standards.builder
+        assert test.environment["INCAN_STDLIB"] == standards.stdlib
+        assert test.environment["SELFBUILD_STDLIB"] == standards.stdlib
+        assert test.environment["INCAN_HOME"] == standards.home.0
+        assert test.environment["SELFBUILD_SEED_DRIVER_HOME"] == standards.seed_driver_home
+        assert test.environment["INCAN_BAKERY"] == standards.home.joinpath("bakery").0
+        assert test.environment["OVEN_ENGINE_BINARY"] == standards.builder
+        assert test.environment["INCAN_TEST_OVEN"] == "" and test.environment["INCAN_TEST_HOME"] == ""
+        assert test.environment["INCAN_TEST_STDLIB"] == ""
+        assert test.log == standards.evidence.joinpath(f"support-test-{loaf.replace('/', '-')}.log")
+    assert support_fixture_producer("", "")? == ("", "", "")
+    temporary = io_result(TemporaryDirectory.try_new())?
+    fixture_home = temporary.path()
+    fixture_oven = fixture_home.joinpath("current-describer")
+    fixture_stdlib = fixture_home.joinpath("standard-sources")
+    write(fixture_oven, "fixture producer")?
+    make_directory(fixture_stdlib)?
+    selected_oven, selected_home, selected_stdlib = support_fixture_producer(
+        fixture_oven.0, fixture_home.0, fixture_stdlib.0,
+    )?
+    assert selected_oven == io_result(fixture_oven.absolute())?.0
+    assert selected_home == io_result(fixture_home.resolve())?.0
+    assert selected_stdlib == io_result(fixture_stdlib.resolve())?.0
+    described = support_test_step(
+        standards, "loaves/toolchain/incan-rustc-driver", selected_oven, selected_home, selected_stdlib,
+    )
+    assert described.executable == standards.builder
+    assert described.environment["OVEN_ENGINE_BINARY"] == standards.builder
+    assert described.environment["INCAN_HOME"] == standards.home.0
+    assert described.environment["INCAN_BAKERY"] == standards.home.joinpath("bakery").0
+    assert described.environment["INCAN_STDLIB"] == standards.stdlib
+    assert described.environment["SELFBUILD_STDLIB"] == standards.stdlib
+    assert described.environment["INCAN_TEST_OVEN"] == selected_oven
+    assert described.environment["INCAN_TEST_HOME"] == selected_home
+    assert described.environment["INCAN_TEST_STDLIB"] == selected_stdlib
+    for oven, home, stdlib, place in [
+        ("", fixture_home.0, "", fixture_home.0),
+        (fixture_oven.0, "", fixture_home.0, fixture_home.0),
+        (fixture_home.joinpath("absent").0, "", "", fixture_home.joinpath("absent").0),
+        (fixture_oven.0, fixture_home.joinpath("absent").0, "", fixture_home.joinpath("absent").0),
+        (fixture_oven.0, fixture_home.0, fixture_home.joinpath("absent").0, fixture_home.joinpath("absent").0),
+    ]:
+        match support_fixture_producer(oven, home, stdlib):
+            Ok(_) => return Err("an unavailable fixture producer was selected")
+            Err(reason) => assert "INCAN-C0019" in reason and place in reason and "set INCAN_TEST_" in reason, reason
+    # 2. Native-driver tests additionally need release descriptors.
     helper = Path("current-source-reader")
     mut built = DriverBuild(executable=Path("driver"), companion=Path("companion"), compiler_home=Path("home"))
     assert compiler_support_helper(built).is_err()
@@ -106,6 +171,7 @@ def test_support_builds_only_the_standard_profiles_its_requested_tests_read() ->
     assert support_profiles([]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/platform"]) == [StandardProfile.Debug]
     assert support_profiles(["loaves/toolchain/incan-rustc-driver"]) == [StandardProfile.Debug, StandardProfile.Release]
+    # 3. Repeated and damaged graph origins cannot count as the requested exact graph.
     first = "{\"kind\":\"package\",\"library\":\"first\",\"module_path\":[\"a\"]}"
     second = "{\"kind\":\"package\",\"library\":\"second\",\"module_path\":[\"b\"]}"
     canonical = f"{{\"canonical_identity\":{{\"origin\":{first}}}}}"

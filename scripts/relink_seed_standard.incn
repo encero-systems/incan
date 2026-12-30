@@ -10,6 +10,9 @@ from release_tool_protocols import seed_writes_earlier_native_arguments
 
 
 pub const SEED_STANDARD_SOURCE: str = "seed-standard-source"
+# The seed writes this carrier's one-field constants directly. Keep its exact native source through BASE publication;
+# NEW republishes the live two-field carrier with the new driver. Remove this list entry after the next seed update.
+pub const SEED_NATIVE_CARRIERS: FrozenList[str] = ["loaves/stdlib/primitives/rust/src/frozen.rs"]
 
 
 pub def has_unscoped_standard_names(installed: Path) -> Result[bool, str]:
@@ -72,8 +75,8 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
     catalog.
 
     The private checkout holds the working tree's HEAD with the seed's standard module sources, and the working tree's
-    own changes everywhere else: the support crates were built from the working tree, and the standard Loaves linking
-    them must read the same sources, or an edited crate's producer proof names other sources than the checkout's.
+    own changes elsewhere except the named seed-native carriers. Native support is built from this same projection
+    before the standard Loaves, so the linked carrier layout and authenticated source records agree.
     A standard Loaf's manifest is the candidate's too, with the dependencies its modules alone read set to the seed's.
     """
     # The provider context owns the seed protocol decision once, even when no source overlay is needed.
@@ -87,11 +90,12 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
         "git", ["-C", context.repo.0, "ls-tree", "-r", "-d", "--name-only", seed, "--", "loaves/stdlib"],
     )?
     directories = seed_directories.split("\n")
-    modules = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
+    module_roots = [directory for directory in directories if directory.endswith("/src") and len(directory.split("/")) == 4]
     # A listed Loaf keeps this tree's sources and manifest, as the checkout's HEAD and working changes hold them.
-    sources = [directory for directory in modules if directory[:-len("/src")] not in TREE_STANDARD]
-    if len(sources) == 0:
+    modules = [directory for directory in module_roots if directory[:-len("/src")] not in TREE_STANDARD]
+    if len(modules) == 0:
         return Err(f"the seed has no standard module sources at {seed}")
+    sources = modules + [source for source in SEED_NATIVE_CARRIERS]
     if not root.exists():
         make_directory(root.parent())?
         clone_relink_source(context.repo, root, revision)?
@@ -99,7 +103,7 @@ pub def seed_standard_context(context: NativeContext, seed: str, installed_stdli
         _ = command_text("git", arguments)?
     carry_working_changes(context.repo, root, sources)?
     _ = command_text("git", ["-C", root.0, "diff", "--exit-code", seed, "--"] + sources)?
-    match_seed_dependencies(root, seed, [source[:-len("/src")] for source in sources])?
+    match_seed_dependencies(root, seed, [source[:-len("/src")] for source in modules])?
     standards = standards.with_repo(root)
     standards.stdlib = root.joinpath("loaves/stdlib").0
     match_seed_standard_names(installed_stdlib, Path(standards.stdlib), directories)?

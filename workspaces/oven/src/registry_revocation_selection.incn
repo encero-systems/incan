@@ -6,6 +6,7 @@ own collection rules, but no selection binds it again. A new selection takes its
 records the unit, or a requirement nothing else satisfies, is refused with the revocation's reason.
 """
 
+from rust::std::mem import drop
 from home_paths import installation_catalog
 from registry_default import default_registries
 from registry_feed import VerifiedAudit
@@ -97,10 +98,17 @@ def refused(
     if unit.registry in UNNAMED_REGISTRIES:
         registries = defaults.clone()
     for registry in registries:
-        for kind, target, origin in [
+        targets: list[tuple[RevocationKind, str, str]] = [
             (RevocationKind.Artifact, unit.source_digest, ""), (RevocationKind.Artifact, unit.entry, ""),
             (RevocationKind.Publisher, unit.publisher, ""),
-        ] + [(RevocationKind.Artifact, archive, ADOPTED_UNIT) for archive in unit.adopted_archives]:
+        ]
+        adopted: list[tuple[RevocationKind, str, str]] = [
+            (RevocationKind.Artifact, archive, ADOPTED_UNIT) for archive in unit.adopted_archives
+        ]
+        checks = targets + adopted
+        drop(targets)
+        drop(adopted)
+        for kind, target, origin in checks:
             if target == "":
                 continue
             if let Some(revocation) = revoked.get(revocation_key(registry, kind, target)):

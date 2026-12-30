@@ -28,7 +28,8 @@ from native_references import NativeAnchors, closure_reference, native_anchors
 from observation import Observation, ObservationClock, now_seconds, observe, trace
 from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
-from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
+from pub::incan_registry_contract.registry_request import RegistryRequest
+from registry_units import RegistryUnit, RegistryDemand, RegistryUnits
 from registry_binding import RegistryBindings
 from registry_profile_bakes import realize_profiles
 from provider_body_work import ProviderBodyWork
@@ -570,14 +571,14 @@ pub def registry_features(value: JsonValue) -> Result[list[str], str]:
     return strings(selected, ["features"]).map_err((_) => "registry features must be a list of strings")
 
 
-pub def registry_selection(selected: JsonValue) -> Result[RegistrySelection, str]:
+pub def registry_selection(selected: JsonValue) -> Result[RegistryRequest, str]:
     """What one registry request of a facet asks for: its Loaf, its version requirement and its features."""
     loaf = required_text(selected, "loaf")?
     requirement = required_text(selected, "req")?
     mut defaults = true
     if selected.get("default-features") is not None:
         defaults = required_flag(selected, "default-features")?
-    return Ok(RegistrySelection(
+    return Ok(RegistryRequest(
         loaf=loaf, requirement=requirement, features=registry_features(selected)?,
         default_features=defaults,
     ))

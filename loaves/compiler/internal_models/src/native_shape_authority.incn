@@ -1,0 +1,20 @@
+"""One current file's exact compact spelling graph and unique declaration facts."""
+
+from native_handoff_models import NativeShapeDeclaration, NativeShapeTextNode
+
+
+pub model NativeShapeSelection:
+    """One root and its original ordered closure, authenticated by the referring function's semantic digest."""
+
+    pub root: int
+    pub declarations: Option[list[int]]
+    pub nodes: Option[list[int]]
+    pub digest: bytes
+
+
+pub model NativeShapeAuthority:
+    """File-local unique graph/declaration tables; selections never retain another copy of their payloads."""
+
+    pub nodes: list[NativeShapeTextNode]
+    pub declarations: list[NativeShapeDeclaration]
+    pub selections: list[NativeShapeSelection]

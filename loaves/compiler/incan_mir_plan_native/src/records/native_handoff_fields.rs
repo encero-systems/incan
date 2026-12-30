@@ -10,9 +10,15 @@ use crate::types::{PlanType, SourceSpan};
 
 mod calls;
 mod declarations;
+mod pooled_callees;
 mod shapes;
 mod staged_products;
 mod values;
+pub use declarations::{capture_native_function_with_callees, restore_native_function_with_callees};
+pub use pooled_callees::{
+    capture_native_shape_authority, capture_native_shape_callee, restore_native_shape_authority,
+    restore_native_shape_callee,
+};
 
 #[cfg(test)]
 pub(crate) use staged_products::staged_dictionary_preparations;
@@ -131,6 +137,14 @@ pub struct NativeCallableRecord {
 pub fn capture_native_callable(
     value: NativeCallableFacts<'_>,
 ) -> Result<internal_models::NativeCallableRecord, String> {
+    capture_native_callable_with_callees(value, &mut capture_native_callee)
+}
+
+/// Transfer complete callable authority while its owning file resolves every shape-bearing callee.
+pub fn capture_native_callable_with_callees(
+    value: NativeCallableFacts<'_>,
+    callees: &mut impl FnMut(&Callee) -> Result<internal_models::NativeCallee, String>,
+) -> Result<internal_models::NativeCallableRecord, String> {
     let NativeCallableFacts {
         name,
         parameters,
@@ -158,8 +172,8 @@ pub fn capture_native_callable(
         return_type: crate::capture_native_type(return_type)?,
         is_async,
         span: capture_native_source_span(span)?,
-        future_callee: future_callee.as_ref().map(capture_native_callee).transpose()?,
-        injected_call: injected_call.as_ref().map(capture_native_callee).transpose()?,
+        future_callee: future_callee.as_ref().map(&mut *callees).transpose()?,
+        injected_call: injected_call.as_ref().map(&mut *callees).transpose()?,
         rust_items: rust_items.to_vec(),
         attributes: attributes
             .iter()
@@ -180,15 +194,20 @@ pub fn capture_native_callable(
             leading_slots[0].as_ref().map(crate::capture_native_type).transpose()?,
             leading_slots[1].as_ref().map(crate::capture_native_type).transpose()?,
         ),
-        native_effects: native_effects
-            .iter()
-            .map(capture_native_callee)
-            .collect::<Result<_, _>>()?,
+        native_effects: native_effects.iter().map(&mut *callees).collect::<Result<_, _>>()?,
     })
 }
 
 /// Move an admitted complete declaration into its native authority owner, sharing its source file handles.
 pub fn restore_native_callable(value: internal_models::NativeCallableRecord) -> Result<NativeCallableRecord, String> {
+    restore_native_callable_with_callees(value, &mut restore_native_callee)
+}
+
+/// Transfer complete callable authority while its owning file resolves every shape-bearing callee.
+pub fn restore_native_callable_with_callees(
+    value: internal_models::NativeCallableRecord,
+    callees: &mut impl FnMut(internal_models::NativeCallee) -> Result<Callee, String>,
+) -> Result<NativeCallableRecord, String> {
     crate::span_file::with_decoded_span_files(|| {
         Ok(NativeCallableRecord {
             name: value.name,
@@ -200,8 +219,8 @@ pub fn restore_native_callable(value: internal_models::NativeCallableRecord) -> 
             return_type: crate::restore_native_type(value.return_type)?,
             is_async: value.is_async,
             span: restore_native_source_span(value.span)?,
-            future_callee: value.future_callee.map(restore_native_callee).transpose()?,
-            injected_call: value.injected_call.map(restore_native_callee).transpose()?,
+            future_callee: value.future_callee.map(&mut *callees).transpose()?,
+            injected_call: value.injected_call.map(&mut *callees).transpose()?,
             rust_items: value.rust_items,
             attributes: value
                 .attributes
@@ -228,7 +247,7 @@ pub fn restore_native_callable(value: internal_models::NativeCallableRecord) -> 
             native_effects: value
                 .native_effects
                 .into_iter()
-                .map(restore_native_callee)
+                .map(&mut *callees)
                 .collect::<Result<_, _>>()?,
         })
     })

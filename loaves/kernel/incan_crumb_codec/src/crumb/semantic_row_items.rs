@@ -204,10 +204,10 @@ fn reach(
     budget.enter()?;
     let result = match node {
         Node::Nominal(_, _, arguments) => {
-            let key = hash::closed_selector_charged(node, budget)?;
+            let key = hash::closed_selector_plan(node, Some(&mut *budget))?;
             budget.bytes(key.len().saturating_mul(2))?;
             let index = dictionary
-                .binary_search_by(|entry| entry.key.cmp(&key))
+                .binary_search_by(|entry| key.compare_bytes(&entry.key).reverse())
                 .map_err(|_| "missing_description")?;
             if !reached[index] {
                 reached[index] = true;

@@ -7,6 +7,7 @@ from semver_req import compare_version_order, parse_version
 from error_text import intake_result
 from pub::incan_platform.target_names import is_any_dynamic_library
 pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
+from pub::incan_registry_contract.registry_request import RegistryRequest
 from pub::incan_registry_contract.registry_offers import RegistryOffers
 pub from registry_demand import RegistryDemand
 from registry_runtime_demand import RuntimeRegistryDemand, restrict_demands
@@ -79,7 +80,7 @@ pub model RegistryUnit:
         """Versions may coexist; two producers of the same version in one native domain may not."""
         return f"{domain}:{self.loaf}@{self.version}"
 
-    pub def qualifies(self, selection: RegistrySelection) -> Result[bool, str]:
+    pub def qualifies(self, selection: RegistryRequest) -> Result[bool, str]:
         """Require the authored version and every requested feature without treating feature supersets as identity."""
         if self.loaf != selection.loaf:
             return Ok(false)
@@ -138,7 +139,7 @@ pub model RegistryUnits:
             installation_bindings=installed,
         )
 
-    pub def artifact_for(self, selection: RegistrySelection, domain: str) -> Result[str, str]:
+    pub def artifact_for(self, selection: RegistryRequest, domain: str) -> Result[str, str]:
         """Bind a root only from the graph's recorded selection, selecting a singleton request when needed."""
         demand = RegistryDemand(selection=selection, domain=domain)
         mut selected = self.clone()
@@ -152,7 +153,7 @@ pub model RegistryUnits:
 
     def artifact(self, loaf: str, requirement: str, domain: str, features: list[str] = []) -> Result[str, str]:
         """Bind the coherent closure of one explicit registry request."""
-        return self.artifact_for(RegistrySelection(loaf=loaf, requirement=requirement, features=features), domain)
+        return self.artifact_for(RegistryRequest(loaf=loaf, requirement=requirement, features=features), domain)
 
     pub def select(self, demands: list[RegistryDemand], profile: str = "") -> Result[RegistryUnits, str]:
         """

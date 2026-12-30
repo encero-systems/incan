@@ -1,11 +1,12 @@
 """Merge ordered changes through affected index paths with a page frontier per level."""
 
 from rust::std::mem import take
-from loaf.store.index import CHECKED_PAGE_BYTES, Entry, Location, Page, read_publication_page
+from loaf.store.frame_location import Location
+from loaf.store.index import CHECKED_PAGE_BYTES, Entry, Page, read_publication_page
 from loaf.store.page_request import PageRequest, private_page_request
 from loaf.store.collection_page_runs import VisitStream
 from loaf.store.packed_index import OrderedIndex
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.files import StoreError, index_failure
 from loaf.store.work_budget import WorkBudget
 
@@ -15,7 +16,7 @@ pub const PUBLICATION_PACK_BYTES: int = CHECKED_PAGE_BYTES
 pub class PublicationIndex:
     """One head per input, one old page per changed path level, and the bounded output frontier."""
 
-    root: Path
+    root: StorePath
     changes: VisitStream
     journal: Option[VisitStream] = None
     main_head: Option[Entry] = None
@@ -26,7 +27,8 @@ pub class PublicationIndex:
 
     @staticmethod
     pub def open(
-        root: Path, scratch: Path, changes: VisitStream, work: WorkBudget, journal: Option[VisitStream] = None,
+        root: StorePath, scratch: StorePath, changes: VisitStream, work: WorkBudget,
+        journal: Option[VisitStream] = None,
     ) -> Result[Self, StoreError]:
         """Reserve output independently from sequential change runs and the optional later journal input."""
         return Ok(PublicationIndex(

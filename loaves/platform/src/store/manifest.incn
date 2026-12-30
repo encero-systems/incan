@@ -9,7 +9,7 @@ from loaf.store.history_state import ViewHistory, add_history_line
 from loaf.store.history_manifest import managed_document, managed_publication_link, open_managed_document
 from loaf.store.index import view_digest
 from loaf.store.failure_kind import StoreFailure
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 
 pub const MANIFEST_SCHEMA: str = "incan.segment-manifest/3"
 pub const MANAGED_MANIFEST_SCHEMA: str = "incan.segment-manifest/4"
@@ -18,7 +18,7 @@ pub const VIEW_KEY_WORD: int = 1
 pub const VIEW_ROOT_WORD: int = 2
 
 
-pub def manifest_path(root: Path, generation: int, digest: str) -> Path:
+pub def manifest_path(root: StorePath, generation: int, digest: str) -> StorePath:
     """Where the manifest of one generation lives."""
     return root.joinpath("snapshots").joinpath(f"{generation}.{digest[:16]}.manifest")
 
@@ -43,7 +43,7 @@ pub model PublicationLink:
     pub parent_digest: str
 
 
-pub def publication_link(root: Path, generation: int, digest: str) -> Result[Option[PublicationLink], StoreError]:
+pub def publication_link(root: StorePath, generation: int, digest: str) -> Result[Option[PublicationLink], StoreError]:
     """Read outcome evidence for an exact manifest, returning None when it has been reclaimed."""
     path = manifest_path(root, generation, digest)
     if not path.exists():
@@ -81,7 +81,7 @@ pub def manifest_document(
     return Ok(("\n".join(lines) + "\n").encode("utf-8"))
 
 
-def manifest_extent(root: Path, generation: int, digest: str) -> Result[MappedView, StoreError]:
+def manifest_extent(root: StorePath, generation: int, digest: str) -> Result[MappedView, StoreError]:
     """Admit one immutable backing before either manifest reader opens its fields."""
     path = manifest_path(root, generation, digest)
     mapping = path.store_map_read().map_err((error) => unreadable_failure(path, error))?
@@ -98,7 +98,7 @@ def typed_manifest(image: MappedView) -> bool:
     return false
 
 
-def legacy_manifest_lines(data: MappedView, generation: int, path: Path) -> Result[list[str], StoreError]:
+def legacy_manifest_lines(data: MappedView, generation: int, path: StorePath) -> Result[list[str], StoreError]:
     """Check the common historical header before interpreting its line-oriented fields."""
     match decode_text(data.to_bytes()):
         None => return Err(failure(StoreFailure.Integrity, path.value, "manifest is not text"))
@@ -115,7 +115,7 @@ def legacy_manifest_lines(data: MappedView, generation: int, path: Path) -> Resu
 pub model ManifestProof:
     """The immutable inventory selected at one authenticated store coordinate."""
 
-    root: Path
+    root: StorePath
     generation: int
     digest: str
     views: Rc[list[ViewRoot]]
@@ -146,7 +146,7 @@ pub model ManifestProof:
         return snapshot.index == ""
 
 
-pub def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
+pub def checked_manifest(root: StorePath, generation: int, digest: str, view: str) -> Result[Snapshot, StoreError]:
     """Read, check and decode one committed generation's manifest."""
     path = manifest_path(root, generation, digest)
     image = manifest_extent(root, generation, digest)?

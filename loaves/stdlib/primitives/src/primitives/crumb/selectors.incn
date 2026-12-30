@@ -3,8 +3,8 @@
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.framing import Reader
-from loaf.primitives.crumb.identity import closed_selector
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.identity import closed_selector_key
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.types import ContainerKind, NominalKind, ScalarKind, TypeConstructorKind, TypeNode
 from loaf.primitives.text import decode_utf8
 
@@ -40,7 +40,8 @@ pub def parse_key(key: bytes, kind: NominalKind, mut budget: Budget) -> Result[T
     if reader.remaining() != 0:
         return Err(CrumbError.invalid_input("closed selector trailing bytes"))
     node = TypeNode.Nominal(kind, "", Some(identity), arguments)
-    if closed_selector(node, budget)? != key:
+    plan = closed_selector_key(node, budget)?
+    if plan.compare_hex_bytes(key, budget)? != 0:
         return Err(CrumbError.invalid_input("noncanonical closed selector"))
     return Ok(node)
 
@@ -59,7 +60,22 @@ class TypeParser:
     pub def parse(mut self, mut budget: Budget) -> Result[TypeNode, CrumbError]:
         """Require complete canonical input without exposing mutable cursor state."""
         node = self.node(budget)?
-        if self.position != len(self.text) or selector_spelling(node, budget)? != self.text:
+        if self.position != len(self.text):
+            return Err(CrumbError.invalid_input("noncanonical type selector"))
+        plan = spelling_plan(node, true, budget)?
+        mut cursor = plan.cursor()
+        mut position = 0
+        loop:
+            chunk = match cursor.next(plan, budget)?:
+                Some(text) => text
+                None => break
+            budget.charge_bytes(len(chunk))?
+            if len(chunk) > len(self.text) - position:
+                return Err(CrumbError.invalid_input("noncanonical type selector"))
+            if self.text[position:position + len(chunk)] != chunk:
+                return Err(CrumbError.invalid_input("noncanonical type selector"))
+            position += len(chunk)
+        if position != len(self.text):
             return Err(CrumbError.invalid_input("noncanonical type selector"))
         return Ok(node)
 

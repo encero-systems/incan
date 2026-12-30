@@ -1,10 +1,11 @@
 //! Preserve the complete native requirement vocabulary without re-inferring a body's checked obligations.
 
 use crate::native_requirements::{ClosureCloneUse, ForeignUse, NativeRequirements, StaticGuard};
+use incan_mir_plan_native::shape_authority::{ShapeAuthority, ShapeAuthorityBuilder, ShapeReference};
 use incan_mir_plan_native::{PlanType, TupleElement};
 use incan_mir_plan_native::{
-    capture_native_callee, capture_native_foreign_function, capture_native_stored_shape, restore_native_callee,
-    restore_native_foreign_function, restore_native_stored_shape,
+    capture_native_foreign_function, capture_native_shape_callee, restore_native_foreign_function,
+    restore_native_shape_callee,
 };
 use incan_mir_plan_native::{
     capture_native_tuple_element, capture_native_type, restore_native_tuple_element, restore_native_type,
@@ -12,7 +13,10 @@ use incan_mir_plan_native::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Capture only native declarations and metadata, once per roster boundary; no executable product is read.
-pub(super) fn capture(value: &NativeRequirements) -> Result<internal_models::NativeRosterRequirements, String> {
+pub(super) fn capture(
+    value: &NativeRequirements,
+    shapes: &mut ShapeAuthorityBuilder,
+) -> Result<internal_models::NativeRosterRequirements, String> {
     let NativeRequirements {
         roots,
         nominal_paths,
@@ -46,7 +50,7 @@ pub(super) fn capture(value: &NativeRequirements) -> Result<internal_models::Nat
             .collect::<Result<_, String>>()?,
         clone_bounds: clone_bounds
             .iter()
-            .map(capture_native_callee)
+            .map(|callee| capture_native_shape_callee(callee, shapes))
             .collect::<Result<_, _>>()?,
         closure_clones: closure_clones
             .iter()
@@ -65,12 +69,12 @@ pub(super) fn capture(value: &NativeRequirements) -> Result<internal_models::Nat
                 }
             })
             .collect(),
-        injected_bodies: super::injected::capture_map(injected_bodies)?,
+        injected_bodies: super::injected::capture_map(injected_bodies, shapes)?,
         formats: formats.clone(),
         field_metadata: field_metadata.clone(),
         shape_metadata: shape_metadata
             .iter()
-            .map(|(name, carrier, shape)| Ok((name.clone(), *carrier, capture_native_stored_shape(shape)?)))
+            .map(|(name, carrier, shape)| Ok((name.clone(), *carrier, shapes.admit(shape)?.digest.to_vec())))
             .collect::<Result<_, String>>()?,
         future_outputs: capture_types(future_outputs)?,
         zip_shapes: zip_shapes
@@ -90,7 +94,10 @@ pub(super) fn capture(value: &NativeRequirements) -> Result<internal_models::Nat
 
 /// Move the admitted exact facts into their existing owners, preserving first-use ordering and rejecting duplicate
 /// keys.
-pub(super) fn restore(value: internal_models::NativeRosterRequirements) -> Result<NativeRequirements, String> {
+pub(super) fn restore(
+    value: internal_models::NativeRosterRequirements,
+    shapes: &ShapeAuthority,
+) -> Result<NativeRequirements, String> {
     Ok(NativeRequirements {
         roots: unique_set(value.roots)?,
         nominal_paths: unique_map(value.nominal_paths)?,
@@ -107,7 +114,7 @@ pub(super) fn restore(value: internal_models::NativeRosterRequirements) -> Resul
         clone_bounds: value
             .clone_bounds
             .into_iter()
-            .map(restore_native_callee)
+            .map(|callee| restore_native_shape_callee(callee, shapes))
             .collect::<Result<_, _>>()?,
         closure_clones: value
             .closure_clones
@@ -128,13 +135,24 @@ pub(super) fn restore(value: internal_models::NativeRosterRequirements) -> Resul
                 internal_models::NativeRosterGuard::Linked(path, helper) => StaticGuard::Linked(path, helper),
             })
             .collect(),
-        injected_bodies: super::injected::restore_map(value.injected_bodies)?,
+        injected_bodies: super::injected::restore_map(value.injected_bodies, shapes)?,
         formats: value.formats,
         field_metadata: value.field_metadata,
         shape_metadata: value
             .shape_metadata
             .into_iter()
-            .map(|(name, carrier, shape)| Ok((name, carrier, restore_native_stored_shape(shape)?.into())))
+            .map(|(name, carrier, shape)| {
+                Ok((
+                    name,
+                    carrier,
+                    shapes.restore(ShapeReference {
+                        digest: shape
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "INCAN-NATIVE-SHAPE-AUTHORITY: native roster shape digest has another width; rebuild the native request")?,
+                    })?,
+                ))
+            })
             .collect::<Result<_, String>>()?,
         future_outputs: restore_types(value.future_outputs)?,
         zip_shapes: value

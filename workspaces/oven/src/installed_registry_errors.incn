@@ -1,12 +1,13 @@
 """Explain a selected standard Loaf's incompatible installed registry supply without exposing storage details."""
 
 from home_paths import TOOLCHAIN
-from registry_units import RegistrySelection, RegistryUnit
+from pub::incan_registry_contract.registry_request import RegistryRequest
+from registry_units import RegistryUnit
 
 
 pub def binding_refusal(
     package: str,
-    request: RegistrySelection,
+    request: RegistryRequest,
     units: Borrowed[list[RegistryUnit]],
     internal: str,
 ) -> str:

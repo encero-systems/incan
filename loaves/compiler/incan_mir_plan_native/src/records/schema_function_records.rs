@@ -131,6 +131,7 @@ pub(crate) static SHAPE_FUNCTION_RECORDS_STORED_PRODUCT: Shape = Shape {
         field(b"\xd9,j\x81\xb2\xff", "runtime", "list<record@74aa5e891644>"),
         field(b"wYS3\xedF", "nominals", "list<record@5b085623fef4>"),
         field(b"YL\xfd&\x07\xd4", "frames", "list<record@03a6258124ed>"),
+        field(b"shapes", "shapes", "binary"),
     ]),
 };
 

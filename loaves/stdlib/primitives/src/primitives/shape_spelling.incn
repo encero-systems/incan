@@ -1,0 +1,711 @@
+"""Observe canonical stored-shape spelling through bounded, context-keyed fragment plans."""
+
+from rust::incan_std_primitives::errors import raise_value_error
+from rust::incan_std_primitives::frozen import FrozenList as NativeFrozenList
+from rust::std::primitive import str as NativeText
+from rust::std::string import String as RustString
+from loaf.primitives.hash import sha256
+from loaf.primitives.hex import hexlify
+from loaf.primitives.shape_spelling_context import SpellingConditions
+from loaf.primitives.text import encode_utf8
+
+
+model SpellingAllowance:
+    """The single observation output-byte cap; the ordinary language route always uses 64 MiB."""
+
+    pub output_bytes: int = 67108864
+
+
+model SpellingObservation:
+    """Completed text and actual work, with no partially rendered result returned on refusal."""
+
+    pub text: str
+    pub output_bytes: int
+    pub visits: int
+    pub stream_visits: int
+    pub peak_pending: int
+    pub peak_depth: int
+    pub digest_computations: int
+    pub streamed_bytes: int
+    pub retained_bytes: int
+
+
+pub def render_stored_spelling(
+    texts: FrozenList[FrozenStr], nodes: FrozenList[FrozenList[int]], root: int,
+    type_name: FrozenStr = "stored shape",
+) -> str:
+    """Render exact RFC 173 text, or raise the coded runtime error when its expanded size exceeds 64 MiB."""
+    match render_stored_spelling_bounded(texts, nodes, root, SpellingAllowance(), type_name):
+        Ok(observed) => return observed.text
+        Err(reason) => return raise_value_error(reason)
+
+
+def render_stored_spelling_bounded(
+    texts: FrozenList[FrozenStr], nodes: FrozenList[FrozenList[int]], root: int, allowance: SpellingAllowance,
+    type_name: FrozenStr = "stored shape",
+) -> Result[SpellingObservation, str]:
+    """
+    1. Prepare each node under its outgoing back-reference distances with an explicit task stack.
+    2. Stream the already ordered fragments into one output after checking its complete expanded byte count.
+
+    Rows are a literal `[0, text]`, join `[1, prefix, separator, suffix, children...]`, nominal `[2, body]`, union
+    `[3, children...]`, or unavailable `[4]`. Hashes and exact-byte ties traverse completed plans iteratively and
+    retain no expanded member text. Only the output-byte allowance can refuse a valid observation. Counters measure
+    rather than limit other work.
+    """
+    # 1. Cache identities contain only outgoing back-reference distances, never the complete path.
+    mut renderer = SpellingRenderer.create(texts, nodes, root, allowance, type_name)
+    selected = renderer.prepare()?
+    # 2. Only a completely bounded successful observation owns the expanded result.
+    return renderer.observe(selected)
+
+
+model SpellingPart:
+    """A literal or concatenation of earlier parts with an already checked expanded UTF-8 byte count."""
+
+    text: str
+    children: list[int]
+    length: int
+
+
+model PartCursor:
+    """One traversal's pending part indices, independent of the native call stack."""
+
+    pending: list[int]
+
+
+model SpellingMemo:
+    """One completed result and the exact positive/negative observations required for its reuse."""
+
+    part: int
+    entry_depth: int
+    positives: int
+    negatives: int
+
+
+model SpellingFrame:
+    """A continuation owns its child-result boundary and the path state that nominal cleanup restores."""
+
+    node: int
+    entry_depth: int
+    active_root: int
+    result_start: int
+
+
+class SpellingRenderer:
+    """Own one preparation graph, outgoing-distance memo table and stack-independent observation cursors."""
+
+    texts: FrozenList[FrozenStr]
+    nodes: FrozenList[FrozenList[int]]
+    root: int
+    allowance: SpellingAllowance
+    type_name: FrozenStr
+    parts: list[SpellingPart]
+    completed: dict[int, list[int]]
+    memoized: list[SpellingMemo]
+    frames: list[SpellingFrame]
+    results: list[int]
+    conditions: SpellingConditions
+    in_progress: dict[tuple[int, int], bool]
+    children: dict[int, list[int]]
+    active_positions: dict[int, int]
+    nominal_depth: int = 0
+    active_root: int = 0
+    tasks: list[tuple[int, int, int, int]]
+    digests: dict[int, str]
+    visits: int = 0
+    stream_visits: int = 0
+    peak_pending: int = 0
+    peak_depth: int = 0
+    digest_computations: int = 0
+    streamed_bytes: int = 0
+    retained_bytes: int = 0
+    cursor_pending: int = 0
+
+    @staticmethod
+    pub def create(
+        texts: FrozenList[FrozenStr], nodes: FrozenList[FrozenList[int]], root: int, allowance: SpellingAllowance,
+        type_name: FrozenStr,
+    ) -> Self:
+        """Keep frozen input handles and begin with one empty ancestry context and no retained output."""
+        return SpellingRenderer(
+            texts=texts, nodes=nodes, root=root, allowance=allowance, type_name=type_name, parts=[], completed={},
+            memoized=[], frames=[], results=[], conditions=SpellingConditions.create(len(nodes)),
+            in_progress={}, children={}, active_positions={}, tasks=[], digests={},
+        )
+
+    pub def prepare(mut self) -> Result[int, str]:
+        """Complete children before parents; union hashing only sees finished plans and never re-enters preparation."""
+        self.prepare_references()?
+        self.push_task(0, self.root, 0, 0)?
+        while len(self.tasks) > 0:
+            self.charge_visit()?
+            kind, node, frame, depth = self.tasks.pop()
+            if kind == 0:
+                self.enter(node, depth)?
+            elif kind == 1:
+                self.finish(frame)?
+            else:
+                self.leave(frame)
+        if len(self.results) != 1:
+            return Err(self.invalid("spelling continuation result"))
+        return Ok(self.memoized[self.results.pop()].part)
+
+    def prepare_references(mut self) -> Result[None, str]:
+        """Validate every reachable raw instruction once before following the actual observation path."""
+        mut pending = [self.root]
+        while len(pending) > 0:
+            self.charge_visit()?
+            node = pending.pop()
+            if node in self.children:
+                continue
+            children = self.graph_children(node)?
+            self.children[node] = children
+            for child in children:
+                self.charge_visit()?
+                pending.append(child)
+        return Ok(None)
+
+    def graph_children(self, index: int) -> Result[list[int], str]:
+        """Check one instruction's row shape before following any node index in the shared graph."""
+        if index < 0 or index >= len(self.nodes):
+            return Err(self.invalid("node index is outside the graph"))
+        row = self.nodes[index].clone()
+        if len(row) == 0:
+            return Err(self.invalid("empty instruction"))
+        if (row[0] == 0 and len(row) == 2) or (row[0] == 4 and len(row) == 1):
+            return Ok([])
+        if row[0] == 2 and len(row) == 2:
+            return Ok([row[1]])
+        if row[0] == 1 and len(row) >= 4:
+            return Ok([row[position] for position in range(4, len(row))])
+        if row[0] == 3:
+            return Ok([row[position] for position in range(1, len(row))])
+        return Err(self.invalid("unknown or malformed instruction"))
+
+    pub def observe(mut self, root: int) -> Result[SpellingObservation, str]:
+        """Append only after the root's complete expanded byte count has passed the output limit."""
+        mut output = RustString.new()
+        mut cursor = self.cursor(root)?
+        loop:
+            match self.next_fragment(cursor)?:
+                Some(fragment) => output.push_str(fragment)
+                None => break
+        return Ok(SpellingObservation(
+            text=output, output_bytes=self.parts[root].length,
+            visits=self.visits + self.conditions.work_count(), stream_visits=self.stream_visits,
+            peak_pending=self.peak_pending, peak_depth=self.peak_depth,
+            digest_computations=self.digest_computations, streamed_bytes=self.streamed_bytes,
+            retained_bytes=self.retained_bytes,
+        ))
+
+    pub def prepared_context_count(self, node: int) -> int:
+        """Count completed dependency contracts for private source-local reuse controls."""
+        if node not in self.completed:
+            return 0
+        return len(self.completed[node])
+
+    pub def context_storage_count(self) -> int:
+        """Count retained memo/frame/condition entries for private linear-storage controls."""
+        return (
+            len(self.memoized) + len(self.frames) + len(self.in_progress) + len(self.results)
+            + len(self.active_positions) + self.conditions.storage_count()
+        )
+
+    def refusal(self) -> str:
+        """Name the observed type and saturated output size without returning None or partial text."""
+        limit = str(self.allowance.output_bytes)
+        return (
+            "INCAN-SHAPE-SPELLING-LIMIT: type " + str(self.type_name) + " needs more than " + limit
+            + " bytes of spelling; limit " + limit + " bytes; use stored_type or the model hash to compare types"
+        )
+
+    def invalid(self, detail: str) -> str:
+        """Use the same bounded-observation code for malformed public raw-graph input."""
+        return "INCAN-SHAPE-SPELLING-LIMIT: type " + str(self.type_name) + ": " + detail + "; rebuild the shape graph"
+
+    def charge_visit(mut self) -> Result[None, str]:
+        """Count preparation edges independently from the bytes and visits required by exact digest streams."""
+        self.visits += 1
+        return Ok(None)
+
+    def check_pending(mut self, count: int) -> Result[None, str]:
+        """Observe simultaneous preparation and cursor storage without imposing a second runtime limit."""
+        total = count + len(self.tasks) + self.cursor_pending
+        if total > self.peak_pending:
+            self.peak_pending = total
+        return Ok(None)
+
+    def push_task(mut self, kind: int, node: int, context: int, depth: int) -> Result[None, str]:
+        """Record logical depth and pending storage before allocating another explicit continuation."""
+        self.check_pending(1)?
+        if depth > self.peak_depth:
+            self.peak_depth = depth
+        self.tasks.append((kind, node, context, depth))
+        return Ok(None)
+
+    def enter(mut self, index: int, depth: int) -> Result[None, str]:
+        """Reuse only observed dependency contracts; a miss schedules one frame and its immediate children."""
+        if index in self.completed:
+            for selected in self.completed[index]:
+                self.charge_visit()?
+                candidate = self.memoized[selected]
+                if self.conditions.positives_match(
+                    candidate.positives, self.active_positions, candidate.entry_depth, self.nominal_depth,
+                ) and self.conditions.guard_matches(candidate.negatives, self.active_root):
+                    self.results.append(selected)
+                    return Ok(None)
+        row = self.nodes[index].clone()
+        if row[0] == 2 and index in self.active_positions:
+            distance = self.nominal_depth - self.active_positions[index] + 1
+            part = self.literal("backref<" + str(distance) + ">")?
+            positive = self.conditions.positive_add(0, index, self.active_positions[index])
+            self.retain(index, part, self.nominal_depth, positive, 0)
+            return Ok(None)
+        if row[0] == 0:
+            part = self.text(row[1])?
+            self.retain(index, part, self.nominal_depth, 0, 0)
+            return Ok(None)
+        if row[0] == 4:
+            return Err(self.invalid("target-dependent spelling is unavailable"))
+        identity = (index, self.active_root)
+        if identity in self.in_progress:
+            return Err(self.invalid("cycle has no nominal back-reference"))
+        self.in_progress[identity] = true
+        frame = len(self.frames)
+        self.frames.append(SpellingFrame(
+            node=index, entry_depth=self.nominal_depth, active_root=self.active_root,
+            result_start=len(self.results),
+        ))
+        if row[0] == 2:
+            self.nominal_depth += 1
+            self.active_positions[index] = self.nominal_depth + 0
+            self.active_root = self.conditions.guard_add(self.active_root, index)
+            self.push_task(2, index, frame, depth)?
+        self.push_task(1, index, frame, depth)?
+        mut position = len(self.children[index]) - 1
+        while position >= 0:
+            child = self.children[index][position] + 0
+            self.charge_visit()?
+            self.push_task(0, child, 0, depth + 1)?
+            position -= 1
+        return Ok(None)
+
+    def retain(mut self, node: int, part: int, entry_depth: int, positives: int, negatives: int) -> None:
+        """Publish one immutable completed result without retaining or keying an unrelated ancestor path."""
+        selected = len(self.memoized)
+        self.memoized.append(SpellingMemo(
+            part=part, entry_depth=entry_depth, positives=positives, negatives=negatives,
+        ))
+        if node not in self.completed:
+            self.completed[node] = []
+        self.completed[node].append(selected)
+        self.results.append(selected)
+
+    def leave(mut self, frame: int) -> None:
+        """Balance one nominal entry after its finished result, restoring the exact previous active-set root."""
+        node = self.frames[frame].node + 0
+        entry_depth = self.frames[frame].entry_depth + 0
+        active_root = self.frames[frame].active_root + 0
+        _ = self.active_positions.pop(node)
+        self.nominal_depth = entry_depth
+        self.active_root = active_root
+
+    def finish(mut self, frame: int) -> Result[None, str]:
+        """Join immediate child contracts and remove only the anchor bound by this nominal part."""
+        node = self.frames[frame].node + 0
+        entry_depth = self.frames[frame].entry_depth + 0
+        active_root = self.frames[frame].active_root + 0
+        result_start = self.frames[frame].result_start + 0
+        row = self.nodes[node].clone()
+        expected = len(self.children[node])
+        if len(self.results) - result_start != expected:
+            return Err(self.invalid("spelling continuation arity"))
+        mut parts: list[int] = []
+        mut positives = 0
+        mut negatives = 0
+        for position in range(result_start, len(self.results)):
+            self.charge_visit()?
+            child = self.memoized[self.results[position]]
+            parts.append(child.part)
+            rebased = self.conditions.positive_shift(child.positives, self.nominal_depth - child.entry_depth)
+            positives = self.conditions.positive_union(positives, rebased)
+            negatives = self.conditions.guard_union(negatives, child.negatives)
+        while len(self.results) > result_start:
+            self.results.pop()
+        if row[0] == 2:
+            positives = self.conditions.positive_remove(positives, node)
+            negatives = self.conditions.guard_remove(negatives, node)
+            negatives = self.conditions.guard_add(negatives, node)
+        part = self.compose_node(row, parts)?
+        _ = self.in_progress.pop((node, active_root))
+        self.retain(node, part, entry_depth, positives, negatives)
+        return Ok(None)
+
+    def compose_node(mut self, row: FrozenList[int], parts: list[int]) -> Result[int, str]:
+        """Compose already complete child plans, with exact union ordering and output extent checked first."""
+        mut children: list[int] = []
+        if row[0] == 1:
+            children.append(self.text(row[1])?)
+            for position in range(len(parts)):
+                self.charge_visit()?
+                if position > 0:
+                    children.append(self.text(row[2])?)
+                children.append(parts[position])
+            children.append(self.text(row[3])?)
+        elif row[0] == 2:
+            children.append(parts[0])
+        else:
+            self.union_extent(parts)?
+            ordered = self.ordered_members(parts)?
+            children.append(self.literal("union<")?)
+            for position in range(len(ordered)):
+                if position > 0:
+                    children.append(self.literal(",")?)
+                children.append(ordered[position])
+            children.append(self.literal(">")?)
+        return self.group(children)
+
+    def union_extent(mut self, members: list[int]) -> Result[None, str]:
+        """Reject the complete union extent before computing any sort digest or retaining its output pieces."""
+        length = 7 + max([0, len(members) - 1])
+        if length > self.allowance.output_bytes:
+            return Err(self.refusal())
+        mut total = length + 0
+        for member in members:
+            self.charge_visit()?
+            size = self.parts[member].length
+            if size > self.allowance.output_bytes - total:
+                return Err(self.refusal())
+            total += size
+        return Ok(None)
+
+    def text(mut self, index: int) -> Result[int, str]:
+        """Check a frozen token's UTF-8 extent before creating its one owned literal copy."""
+        if index < 0 or index >= len(self.texts):
+            return Err(self.invalid("text index is outside the graph"))
+        size = int(NativeText.as_bytes(self.texts[index]).len())
+        if size > self.allowance.output_bytes:
+            return Err(self.refusal())
+        return self.literal(str(self.texts[index]))
+
+    def literal(mut self, text: str) -> Result[int, str]:
+        """Retain only a small grammar token or source literal after admitting its exact byte extent."""
+        self.charge_visit()?
+        size = int(NativeText.as_bytes(text).len())
+        if size > self.allowance.output_bytes:
+            return Err(self.refusal())
+        self.retained_bytes += size
+        position = len(self.parts)
+        self.parts.append(SpellingPart(text=text, children=[], length=size))
+        return Ok(position)
+
+    def group(mut self, children: list[int]) -> Result[int, str]:
+        """Check expanded size before addition; repeated edges retain only references."""
+        mut length = 0
+        for child in children:
+            self.charge_visit()?
+            size = self.parts[child].length
+            if size > self.allowance.output_bytes - length:
+                return Err(self.refusal())
+            length += size
+        position = len(self.parts)
+        self.parts.append(SpellingPart(text="", children=children, length=length))
+        return Ok(position)
+
+    def cursor(mut self, root: int) -> Result[PartCursor, str]:
+        """Account for every live cursor together, including both sides of an exact-byte tie comparison."""
+        self.check_pending(1)?
+        self.cursor_pending += 1
+        return Ok(PartCursor(pending=[root]))
+
+    def next_fragment(mut self, mut cursor: PartCursor) -> Result[Option[str], str]:
+        """Visit prepared parts iteratively; this path cannot schedule union preparation or call a digest."""
+        while len(cursor.pending) > 0:
+            self.stream_visits += 1
+            index = cursor.pending.pop()
+            self.cursor_pending -= 1
+            count = len(self.parts[index].children)
+            if count == 0:
+                size = self.parts[index].length
+                self.streamed_bytes += size
+                return Ok(Some(self.parts[index].text.clone()))
+            self.check_pending(count)?
+            self.cursor_pending += count
+            mut position = count - 1
+            while position >= 0:
+                self.stream_visits += 1
+                cursor.pending.append(self.parts[index].children[position])
+                position -= 1
+        return Ok(None)
+
+    def digest(mut self, root: int) -> Result[str, str]:
+        """Hash each completed distance-specific part once; report the exact stream work separately from preparation."""
+        if root in self.digests:
+            return Ok(self.digests[root].clone())
+        self.digest_computations += 1
+        mut cursor = self.cursor(root)?
+        mut hasher = sha256.new()
+        loop:
+            match self.next_fragment(cursor)?:
+                Some(fragment) => hasher.update(encode_utf8(fragment))
+                None => break
+        key = hexlify(hasher.finalize_bytes())
+        self.digests[root] = key
+        return Ok(key)
+
+    def ordered_members(mut self, members: list[int]) -> Result[list[int], str]:
+        """Merge-sort completed members with charged comparisons, keeping the existing hashed/exact-byte ordering."""
+        self.check_pending(len(members) * 2)?
+        for member in members:
+            self.charge_visit()?
+            _ = self.digest(member)?
+        mut ordered = [member + 0 for member in members]
+        mut width = 1
+        while width < len(ordered):
+            mut merged: list[int] = []
+            mut start = 0
+            while start < len(ordered):
+                middle = min([start + width, len(ordered)])
+                end = min([start + width * 2, len(ordered)])
+                mut left = start + 0
+                mut right = middle + 0
+                while left < middle or right < end:
+                    self.charge_visit()?
+                    mut take_left = right >= end
+                    if left < middle and right < end:
+                        take_left = self.compare_keys(ordered[left], ordered[right])? <= 0
+                    if take_left:
+                        merged.append(ordered[left])
+                        left += 1
+                    else:
+                        merged.append(ordered[right])
+                        right += 1
+                start = end
+            ordered = merged
+            width *= 2
+        return Ok(ordered)
+
+    def compare_keys(mut self, left: int, right: int) -> Result[int, str]:
+        """Use fixed-size digests first and exact streamed bytes only when those digests are equal."""
+        self.charge_visit()?
+        if self.digests[left] < self.digests[right]:
+            return Ok(-1)
+        if self.digests[left] > self.digests[right]:
+            return Ok(1)
+        return self.compare(left, right)
+
+    def compare(mut self, left: int, right: int) -> Result[int, str]:
+        """Compare prepared fragments without entering preparation, ordering or hashing, even on exact digest ties."""
+        if left == right:
+            return Ok(0)
+        mut left_cursor = self.cursor(left)?
+        mut right_cursor = self.cursor(right)?
+        result = self.compare_cursors(left_cursor, right_cursor)
+        self.cursor_pending -= len(left_cursor.pending) + len(right_cursor.pending)
+        return result
+
+    def compare_cursors(mut self, mut left_cursor: PartCursor, mut right_cursor: PartCursor) -> Result[int, str]:
+        """Consume two iterative streams while preserving unmatched fragments across cursor advances."""
+        mut left_text = b""
+        mut right_text = b""
+        mut left_offset = 0
+        mut right_offset = 0
+        loop:
+            self.stream_visits += 1
+            if left_offset == len(left_text):
+                left_text = match self.next_fragment(left_cursor)?:
+                    Some(text) => encode_utf8(text)
+                    None => b""
+                left_offset = 0
+                if left_text == b"" and len(left_cursor.pending) > 0:
+                    continue
+            if right_offset == len(right_text):
+                right_text = match self.next_fragment(right_cursor)?:
+                    Some(text) => encode_utf8(text)
+                    None => b""
+                right_offset = 0
+                if right_text == b"" and len(right_cursor.pending) > 0:
+                    continue
+            left_ready = left_offset < len(left_text)
+            right_ready = right_offset < len(right_text)
+            if not left_ready or not right_ready:
+                if left_ready:
+                    return Ok(1)
+                if right_ready:
+                    return Ok(-1)
+                return Ok(0)
+            width = min([len(left_text) - left_offset, len(right_text) - right_offset])
+            first = left_text[left_offset:left_offset + width]
+            second = right_text[right_offset:right_offset + width]
+            if first < second:
+                return Ok(-1)
+            if first > second:
+                return Ok(1)
+            left_offset += width
+            right_offset += width
+
+
+module tests:
+    const TEXTS: FrozenList[FrozenStr] = ["", "x", "i64", "list<", ">"]
+    const CONTEXT_TEXTS: FrozenList[FrozenStr] = ["", "pair<", ",", ">", "bool"]
+
+    def test_stored_spelling_output_and_reuse() -> Result[None, str]:
+        """Keep exact deep text, output refusal and outgoing-reference reuse under the same observation contract."""
+        check_union_work()?
+        check_closed_and_contextual_reuse()?
+        check_size_refusal()?
+        for levels in [600, 10000]:
+            observed = render_stored_spelling_bounded(
+                TEXTS, nested_union_rows(levels), levels * 2, SpellingAllowance(),
+            )?
+            assert len(observed.text) == 3 + 17 * levels
+        return Ok(None)
+
+    def test_stored_spelling_condition_and_context_work() -> Result[None, str]:
+        """Persistent conditions bound preparation storage for both recursive review counterexamples."""
+        check_condition_storage()
+        small = cycle_work(200)?
+        large = cycle_work(400)?
+        assert large[0] <= small[0] * 2
+        assert large[1] <= small[1] * 2
+        _ = cycle_work(10000)?
+        first = shared_tail_work(200)?
+        second = shared_tail_work(400)?
+        assert second[0] <= first[0] * 2
+        assert second[1] <= first[1] * 2
+        return Ok(None)
+
+    def nested_union_rows(levels: int) -> FrozenList[FrozenList[int]]:
+        """Build the reader's linear-size list-wrapped union graph without directly nested source types."""
+        mut rows: list[FrozenList[int]] = [NativeFrozenList.leak([0, 2])]
+        for _ in range(levels):
+            previous = len(rows) - 1
+            rows.append(NativeFrozenList.leak([1, 3, 0, 4, previous]))
+            rows.append(NativeFrozenList.leak([3, 0, previous + 1]))
+        return NativeFrozenList.leak(rows)
+
+    def check_union_work() -> Result[None, str]:
+        """Separate linear preparations and completed digests from the required growing SHA input streams."""
+        small = render_stored_spelling_bounded(TEXTS, nested_union_rows(200), 400, SpellingAllowance())?
+        large = render_stored_spelling_bounded(TEXTS, nested_union_rows(400), 800, SpellingAllowance())?
+        assert small.digest_computations == 201
+        assert large.digest_computations == 401
+        assert large.digest_computations <= small.digest_computations * 2
+        assert large.visits <= small.visits * 2
+        assert large.streamed_bytes > small.streamed_bytes * 2
+        return Ok(None)
+
+    def check_size_refusal() -> Result[None, str]:
+        """Admit the exact output boundary and refuse its doubled DAG before allocating expanded text."""
+        mut rows: list[FrozenList[int]] = [NativeFrozenList.leak([0, 1])]
+        for index in range(1, 8):
+            rows.append(NativeFrozenList.leak([1, 0, 0, 0, index - 1, index - 1]))
+        graph = NativeFrozenList.leak(rows)
+        allowance = SpellingAllowance(output_bytes=64)
+        boundary = render_stored_spelling_bounded(TEXTS, graph, 6, allowance, "BoundaryShape")?
+        assert boundary.output_bytes == 64
+        assert len(boundary.text) == 64
+        match render_stored_spelling_bounded(TEXTS, graph, 7, allowance, "OversizedShape"):
+            Err(reason) => assert reason == (
+                "INCAN-SHAPE-SPELLING-LIMIT: type OversizedShape needs more than 64 bytes of spelling; "
+                + "limit 64 bytes; use stored_type or the model hash to compare types"
+            )
+            Ok(_) => return Err("oversized spelling observation was accepted")
+        return Ok(None)
+
+    def check_closed_and_contextual_reuse() -> Result[None, str]:
+        """Hash one closed union once across many paths and distinguish exactly two leaving-reference distances."""
+        mut closed: list[FrozenList[int]] = [NativeFrozenList.leak([0, 2]), NativeFrozenList.leak([3, 0])]
+        mut selected: list[int] = [1, 0, 0, 0]
+        for _ in range(200):
+            selected.append(len(closed))
+            closed.append(NativeFrozenList.leak([2, 1]))
+        closed.append(NativeFrozenList.leak(selected))
+        mut renderer = SpellingRenderer.create(
+            TEXTS, NativeFrozenList.leak(closed), 202, SpellingAllowance(), "SharedClosed",
+        )
+        root = renderer.prepare()?
+        assert renderer.prepared_context_count(1) == 1
+        observed = renderer.observe(root)?
+        assert observed.digest_computations == 1
+        assert observed.text == "".join(["union<i64>" for _ in range(200)])
+        contexts = NativeFrozenList.leak([
+            NativeFrozenList.leak([2, 4]), NativeFrozenList.leak([2, 2]), NativeFrozenList.leak([3, 0, 3]),
+            NativeFrozenList.leak([0, 4]), NativeFrozenList.leak([1, 1, 2, 3, 2, 1]),
+        ])
+        mut contextual = SpellingRenderer.create(CONTEXT_TEXTS, contexts, 0, SpellingAllowance(), "Contextual")
+        context_root = contextual.prepare()?
+        assert contextual.prepared_context_count(2) == 2
+        assert contextual.observe(context_root)?.text == "pair<union<backref<1>,bool>,union<backref<2>,bool>>"
+        return Ok(None)
+
+    def check_condition_storage() -> None:
+        """Persistent edits retain old roots, lazy shifts preserve distances and cached intersections reuse work."""
+        mut store = SpellingConditions.create(10000)
+        first = store.guard_add(0, 1)
+        both = store.guard_add(first, 40)
+        other = store.guard_add(0, 12)
+        assert store.guard_matches(0, both)
+        assert store.guard_matches(both, 0)
+        assert store.guard_matches(both, other)
+        assert not store.guard_matches(both, store.guard_add(other, 40))
+        assert store.guard_matches(store.guard_remove(both, 40), store.guard_add(0, 40))
+        assert not store.guard_matches(both, store.guard_add(0, 40))
+        assert not store.guard_matches(store.guard_union(first, store.guard_add(0, 40)), both)
+        positive = store.positive_union(store.positive_add(0, 1, 1), store.positive_add(0, 40, 2))
+        actual = {1: 8, 40: 9}
+        assert store.positives_match(positive, actual, 15, 22)
+        shifted = store.positive_shift(positive, 7)
+        assert store.positives_match(shifted, actual, 22, 22)
+        assert not store.positives_match(positive, actual, 22, 22)
+        assert store.positives_match(store.positive_remove(positive, 40), {1: 1}, 0, 0)
+        before_storage = store.storage_count()
+        before_work = store.work_count()
+        assert store.guard_matches(both, other)
+        assert store.storage_count() == before_storage
+        assert store.work_count() == before_work + 1
+
+    def cycle_work(levels: int) -> Result[tuple[int, int], str]:
+        """A closed nominal cycle has fixed-width condition work per anchor and emits only its back-reference."""
+        mut rows: list[FrozenList[int]] = []
+        for index in range(levels):
+            mut child = index + 1
+            if child == levels:
+                child = 0
+            rows.append(NativeFrozenList.leak([2, child]))
+        mut renderer = SpellingRenderer.create(
+            TEXTS, NativeFrozenList.leak(rows), 0, SpellingAllowance(), "Cycle",
+        )
+        root = renderer.prepare()?
+        storage = renderer.context_storage_count()
+        observed = renderer.observe(root)?
+        assert observed.text == "backref<" + str(levels) + ">"
+        assert observed.visits < levels * 2048
+        assert storage < levels * 1024
+        return Ok((observed.visits, storage))
+
+    def shared_tail_work(levels: int) -> Result[tuple[int, int], str]:
+        """All branches share each tail result under the same leaving A distance, regardless of B identity."""
+        mut branch: list[int] = [1, 0, 0, 0]
+        for index in range(levels):
+            branch.append(index + 2)
+        mut rows: list[FrozenList[int]] = [NativeFrozenList.leak([2, 1]), NativeFrozenList.leak(branch)]
+        tail = levels + 2
+        for _ in range(levels):
+            rows.append(NativeFrozenList.leak([2, tail]))
+        for index in range(levels):
+            mut child = tail + index + 1
+            if index + 1 == levels:
+                child = 0
+            rows.append(NativeFrozenList.leak([1, 0, 0, 0, child]))
+        mut renderer = SpellingRenderer.create(
+            TEXTS, NativeFrozenList.leak(rows), 0, SpellingAllowance(), "SharedTail",
+        )
+        root = renderer.prepare()?
+        for index in range(levels):
+            assert renderer.prepared_context_count(tail + index) == 1
+        storage = renderer.context_storage_count()
+        observed = renderer.observe(root)?
+        assert observed.text == "".join(["backref<2>" for _ in range(levels)])
+        return Ok((observed.visits, storage))

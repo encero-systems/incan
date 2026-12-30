@@ -33,6 +33,7 @@ from store_path_conversion import snapshot, store_path
 from features import FeatureRequest
 from observation import ReachRead, SourceReading, children, observe, trace
 from request_environment import environment_value
+from toolchain_types import Toolchain
 from rust_freshness import environment_observation, refresh_environment
 from unit import describe, discovered_project
 from unit_freshness import collected_program_reach, fingerprint
@@ -530,7 +531,7 @@ def capture_selected_reach(captured: CapturedRequest, entry_only: bool) -> Resul
 
 def publication_sources(captured: Borrowed[CapturedRequest]) -> CapturedSources:
     """Keep source snapshots only with a compiler generation that consumes them for checks and builds alike."""
-    toolchain = captured.selected.toolchain
+    let toolchain: Borrowed[Toolchain] = captured.selected.toolchain
     if toolchain.captured_source_inputs and toolchain.captured_source_checks:
         return CapturedSources(held=captured.readings)
     return CapturedSources()

@@ -8,7 +8,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.files import StoreError, failure, index_failure
 from loaf.store.frame_order import FrameOrder
 from loaf.store.index import Page, page_working_bytes
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_bytes
 
 
@@ -44,8 +44,8 @@ pub class PageWalk:
     the enclosing collection removes remaining scratch after all readers close.
     """
 
-    root: Path
-    scratch: Path
+    root: StorePath
+    scratch: StorePath
     work: WorkBudget
     verified: VerifiedPages
     ledger: VisitLedger
@@ -58,7 +58,7 @@ pub class PageWalk:
     level: int = 64
 
     @staticmethod
-    pub def open(root: Path, scratch: Path, work: WorkBudget, verified: VerifiedPages, tables: int) -> Self:
+    pub def open(root: StorePath, scratch: StorePath, work: WorkBudget, verified: VerifiedPages, tables: int) -> Self:
         """Allocate no frontier until a root arrives, and share the existing page-name allowance and budget."""
         limit = min([MARK_MEMORY_BYTES, max([8192, work.remaining() // 16])])
         return PageWalk(

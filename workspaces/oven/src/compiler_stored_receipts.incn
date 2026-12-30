@@ -15,7 +15,7 @@ from pub::internal_models_bindings import (
 )
 from pub::internal_models.graph_crumb_fields import (
     KEY_TYPE, REQUEST_TYPE, encode_graph_row, decode_graph_row,
-    key_value, read_key, request_value, read_request, integer, number, text, items, tuple_items,
+    key_value, read_key, request_value, read_request, integer as signed, number, text, items, tuple_items,
 )
 from pub::internal_models.records import (
     ReadReceipt, ReadScope, ReadWitness, PreparationEvidence, RecordRequest,
@@ -98,12 +98,12 @@ pub def stage_receipt(
         witnesses.append(Value.Tuple([
             Value.Text(kind), Value.Binary(identity),
             Value.List([Value.Text(value) for value in distinct]),
-            Value.List([integer(role) for role in roles]),
+            Value.List([signed(role) for role in roles]),
         ]))
     # 3. The authority is deliberately kept in this row so it is verifiable with its references alone.
     encoded = encode_graph_row(RECEIPT, receipt_description(), [
-        required_value(b"budget", integer(receipt.response_bytes)),
-        required_value(b"count_", integer(receipt.operations)),
+        required_value(b"budget", signed(receipt.response_bytes)),
+        required_value(b"count_", signed(receipt.operations)),
         required_value(b"output", key_value(receipt.preparation.output)),
         required_value(b"profil", Value.Text(receipt.scope.profile)),
         required_value(b"rank__", Value.Text(receipt.preparation.rank_certificate)),
@@ -223,9 +223,14 @@ def admitted_receipt(view: MappedView, mut budget: Budget) -> Result[RowSet, str
     match descriptions[0].mode:
         DescriptionMode.Reference => pass
         _ => return Err("unexpected inline stored receipt schema")
-    if row_key(rows, 0) != RECEIPT or row_field_count(rows, 0) != 9:
+    if not same_selector(row_key(rows, 0), RECEIPT) or row_field_count(rows, 0) != 9:
         return Err("unexpected stored receipt selector or field count")
     return Ok(rows)
+
+
+def same_selector(found: Borrowed[bytes], expected: Borrowed[bytes]) -> bool:
+    """Compare a row selector with its frozen schema key through read-only byte inputs."""
+    return found == expected
 
 
 def stored_witness(

@@ -5,7 +5,7 @@ from loaf.primitives.crumb.errors import CrumbError
 from loaf.primitives.crumb.values import MapEntry, Projection, Value, ValueField
 from loaf.primitives.crumb.native_numbers import normalize_decimal
 from loaf.primitives.crumb.scalars import float64_bits
-from loaf.primitives.crumb.spelling import selector_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
 from loaf.primitives.crumb.ordering import compare, order_values, order_entries
 from loaf.primitives.hex import hexlify
 
@@ -53,7 +53,7 @@ def validate_inner(value: Value, mut budget: Budget) -> Result[None, CrumbError]
         Value.Union(member, items) =>
             if len(items) != 1:
                 return Err(CrumbError.invalid_input("union payload arity"))
-            selector_spelling(member, budget)?
+            spelling_plan(member, true, budget)?
             validate(items[0], budget)?
         Value.Reference(target, identity) =>
             budget.charge_bytes(len(target))?

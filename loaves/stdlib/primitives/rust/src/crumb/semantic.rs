@@ -543,15 +543,51 @@ mod tests {
         assert!(unsupported.encoded.is_empty());
     }
 
+    /// Adaptation preserves value digests and streams changed model digests without capturing structural text.
     #[test]
-    fn adaptation_widens_integers_and_refuses_other_nominals() {
-        let widen = evaluate_semantic_case(
-            "adaptation".to_string(),
-            r#"{"written":{"nominal":"example.Customer","fields":[{"id":"013f54400c82","type":"i32","canonical":true,"absent":"required"}]},"requested":{"nominal":"example.Customer","fields":[{"id":"013f54400c82","type":"i64","canonical":true,"absent":"required"}]},"values":[{"kind":"int","type":"i32","value":"12"}]}"#.to_string(),
-        );
+    fn adaptation_widens_integers_and_refuses_other_nominals() -> Result<(), Box<dyn std::error::Error>> {
+        use super::hash;
+        use sha2::{Digest, Sha256};
+
+        let document = r#"{"written":{"nominal":"example.Customer","fields":[{"id":"013f54400c82","type":"i32","canonical":true,"absent":"required"}]},"requested":{"nominal":"example.Customer","fields":[{"id":"013f54400c82","type":"i64","canonical":true,"absent":"required"}]},"values":[{"kind":"int","type":"i32","value":"12"}]}"#;
+        let (widen, captured) = hash::measure_model_spelling_capture(|| {
+            evaluate_semantic_case("adaptation".to_string(), document.to_string())
+        });
         assert_eq!(widen.kind, 0);
         assert_eq!(widen.encoded[0], 0);
         assert_eq!(&widen.encoded[widen.encoded.len() - 3..], [0, 0, 1]);
+        assert_eq!(captured, 0);
+
+        // The same append observer must see exact positive work when a caller explicitly requests a preimage.
+        let parsed: serde_json::Value = serde_json::from_str(document)?;
+        for side in ["written", "requested"] {
+            let fields = hash::shapes(&parsed[side]).ok_or("adaptation field fixture was refused")?;
+            let node = Node::Record(side.to_string(), fields);
+            let spelling = hash::shape_spelling(&node).ok_or("adaptation spelling fixture was refused")?;
+            let ((preimage, nested), captured) = hash::measure_model_spelling_capture(|| {
+                hash::measure_model_spelling_capture(|| hash::model_preimage(&node))
+            });
+            let preimage = preimage.ok_or("explicit model preimage was refused")?;
+            assert!(!spelling.is_empty());
+            assert_eq!(captured, spelling.len());
+            assert_eq!(nested, captured);
+            let expected: [u8; 32] = Sha256::digest(&preimage).into();
+            assert_eq!(hash::model_digest(&node), Some(expected));
+
+            // An unwinding nested observer must restore its parent's accounting before another capture.
+            let (after_unwind, captured) = hash::measure_model_spelling_capture(|| {
+                let unwound = std::panic::catch_unwind(|| {
+                    hash::measure_model_spelling_capture::<()>(|| {
+                        let _ = hash::model_preimage(&node);
+                        std::panic::resume_unwind(Box::new("model capture scope control"));
+                    });
+                });
+                assert!(unwound.is_err());
+                hash::model_preimage(&node)
+            });
+            assert_eq!(after_unwind, Some(preimage));
+            assert_eq!(captured, spelling.len() * 2);
+        }
 
         let refused = evaluate_semantic_case(
             "adaptation".to_string(),
@@ -560,6 +596,7 @@ mod tests {
         assert_eq!(refused.kind, 0);
         assert_eq!(&refused.encoded[..17], b"\x01\x0fNominalMismatch");
         assert_eq!(&refused.encoded[17..], b"\x08/nominal");
+        Ok(())
     }
 
     #[test]

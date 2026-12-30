@@ -458,7 +458,7 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
     if command == "fetch":
         match parse_fetch(rest):
             Err(reason) => argument_error(command, reason)
-            Ok(request) => finish(command, fetch_project(request).map((_) => 0))
+            Ok(request) => finish(command, fetch_project(request).map((_) => 0i32))
         return true
     if command == "audit":
         match parse_audit(rest):

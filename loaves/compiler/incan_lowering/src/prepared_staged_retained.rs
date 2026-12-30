@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use incan_mir_plan_native::{
     EventReference, WirePositions, capture_native_native_attribute, decode_staged_retained_frame,
-    encode_staged_retained_frame, open_plan_function_record, place_mapped_product_record,
-    restore_native_native_attribute,
+    encode_staged_retained_frame, open_plan_function_record, restore_native_native_attribute,
 };
 use internal_models::{StagedFramePlacement, StagedRetainedFrame};
 use internal_models_bindings::{complete_view, take_mapped_bytes};
@@ -99,7 +98,7 @@ pub(super) fn encode(frame: &RetainedFrame) -> Result<Vec<u8>, String> {
 }
 
 impl StagedProducts {
-    /// Restore one admitted group, keeping the publication in a mapped owner while projecting its native field.
+    /// Restore one admitted request envelope, keeping its factored body in a mapped owner during native projection.
     fn restore_retained(&self, extent: &ProductExtent) -> Result<Vec<FrameProduct>, String> {
         #[cfg(test)]
         self.counts
@@ -138,7 +137,11 @@ impl StagedProducts {
         let record = incan_semantics_core::incan_call!(internal_models_bindings::slice_view(&view, offset, size))
             .ok_or("retained publication is outside its view; rebuild the native request")?;
         let (_, function) = open_plan_function_record(&record)?;
-        let placed = place_mapped_product_record(&function, &WirePositions::from(&placement))?;
+        let placed = incan_mir_plan_native::records::function::place_mapped_product_record_with_shapes(
+            &function,
+            &WirePositions::from(&placement),
+            self.authority()?.clone(),
+        )?;
         let references = references
             .into_iter()
             .map(|(kind, index, name)| EventReference { kind, index, name })

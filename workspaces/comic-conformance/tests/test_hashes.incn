@@ -4,7 +4,9 @@ from std.primitives.crumb import Budget
 from std.primitives.crumb.hashes import value_hash, model_hash, description_hash, seal_hash, verify_description_digest
 from std.primitives.crumb.values import IntegerValue, Value, ValueField, MapEntry, Metadata, MetadataEntry, Projection
 from std.primitives.crumb.types import AbsentPolicy, NominalKind, ScalarKind, TypeNode
-from std.primitives.crumb.ordering import order_values
+from std.primitives.crumb.ordering import compare_selectors, order_values
+from std.primitives.crumb.identity import closed_selector, closed_selector_key
+from std.primitives.crumb.order_keys import ordered_bytes
 from std.primitives.hex import hexlify
 from error_text import crumb_result
 
@@ -138,7 +140,25 @@ def test_nominal_union_identity_is_not_structural_equality() -> Result[None, str
     b = Value.Union(TypeNode.Nominal(NominalKind.Record, "", Some(b"bbbbbb"), []), [Value.Record([])])
     first = crumb_result(value_hash(a, Projection.Object, budget))?
     second = crumb_result(value_hash(b, Projection.Object, budget))?
+    captured = crumb_result(value_hash(a, Projection.Object, budget, true))?
+    assert captured.preimage == Some(b"crumb1\x00\x01\x0e\x13record@616161616161\x0c\x00")
+    assert captured.digest == first.digest
+    key = crumb_result(ordered_bytes(a, budget))?
+    assert key == b"\x01\x0161616161616100\x00\x00record\x00\x00\x01\x00\x00"
     assert first.digest != second.digest
+    argument = TypeNode.Nominal(NominalKind.Record, "", Some(b"bbbbbb"), [])
+    generic = TypeNode.Nominal(NominalKind.Record, "", Some(b"aaaaaa"), [argument])
+    generic_enum = TypeNode.Nominal(NominalKind.Enum, "", Some(b"aaaaaa"), [argument])
+    literal = b"aaaaaa\x01\x13record@626262626262"
+    assert crumb_result(closed_selector(generic, budget))? == literal
+    primary = crumb_result(closed_selector_key(generic, budget))?
+    assert crumb_result(primary.render(budget))? == hexlify(literal)
+    assert crumb_result(compare_selectors(generic_enum, generic, budget))? == -1
+    assert crumb_result(compare_selectors(generic, generic, budget))? == 0
+    assert crumb_result(compare_selectors(generic, argument, budget))? == -1
+    assert closed_selector_key(
+        TypeNode.Nominal(NominalKind.Record, "", Some(b"aaaaaa"), [TypeNode.Recursive("enclosing")]), budget,
+    ).is_err()
     return Ok(None)
 
 

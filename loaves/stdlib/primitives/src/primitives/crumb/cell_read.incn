@@ -1,11 +1,10 @@
 """Typed recursive binary admission and explicit logical materialization over bounded retained cells."""
 
 from loaf.primitives.crumb.budget import Budget
-from loaf.primitives.crumb.identity import closed_selector
 from loaf.primitives.crumb.ordering import compare, compare_selectors
 from loaf.primitives.crumb.encoding_cursor import EncodingCursor
 from loaf.primitives.crumb.descriptions import StoredDescription, StoredField, StoredVariant
-from loaf.primitives.crumb.description_dictionary import Dictionary, slot
+from loaf.primitives.crumb.description_dictionary import Dictionary, slot_type
 from loaf.primitives.crumb.encoding_errors import BinaryError, BinaryFailure, failure, primitive, in_field, in_variant
 from loaf.primitives.crumb.encoding_index import CellIndex, RecordIndex, read_record_index, read_index, selected, bit
 from loaf.primitives.crumb.scalar_read import scalar, decimal
@@ -162,8 +161,7 @@ def cell_inner(
                 return Err(failure(BinaryFailure.InvalidSelector, origin))
             return scalar(ScalarKind.Reference, view, origin, budget)
         TypeNode.Nominal(_, _, _, _) =>
-            key = closed_selector(node, budget).map_err((e) => primitive(e, origin, BinaryFailure.InvalidSelector))?
-            position = slot(dictionary, key, budget).map_err((e) => primitive(e, origin, BinaryFailure.InvalidSelector))?
+            position = slot_type(dictionary, node, budget).map_err((e) => primitive(e, origin, BinaryFailure.InvalidSelector))?
             decoded = read_root(dictionary.entries[position], view, origin, dictionary, budget)?
             return Ok(decoded.value)
         TypeNode.Container(kind, arguments) => return container(kind, arguments, view, origin, dictionary, budget)

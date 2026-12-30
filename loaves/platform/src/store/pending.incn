@@ -10,7 +10,7 @@ from std.primitives.views import MappedView
 from loaf.store.files import StoreError, failure, work_observed, work_observer
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.history import current_revision
-from loaf.store.index import Location
+from loaf.store.frame_location import Location
 from loaf.store.segment_reads import begin_segment_reads, end_segment_reads
 from loaf.store.view_layers import layer_name, binding_entries_for_keys, binding_location
 from loaf.store.publication_volume import PublicationVolume

@@ -26,6 +26,88 @@ fn invalid(reason: impl Into<String>) -> PlanError {
     }
 }
 
+/// The linked frozen-text carrier's const fields, including its optional deferred source.
+pub(crate) struct TextStorage<'tcx> {
+    /// The dependency-owned carrier constructed by a text literal.
+    pub(crate) definition: ty::AdtDef<'tcx>,
+    /// Generic arguments retained from the linked carrier.
+    pub(crate) args: ty::GenericArgsRef<'tcx>,
+    /// Its eager program-lifetime string slice.
+    pub(crate) text: Ty<'tcx>,
+    /// Its optional shared program-lifetime lazy cell, when the linked provider declares one.
+    pub(crate) deferred: Option<Ty<'tcx>>,
+}
+
+/// Share linked frozen-text field validation between MIR aggregates and nested constant allocations.
+/// A seed's single eager field and a provider with an additional deferred cell share the same literal contract.
+pub(crate) fn text_storage<'tcx>(tcx: TyCtxt<'tcx>, carrier: Ty<'tcx>) -> Result<TextStorage<'tcx>, PlanError> {
+    let ty::Adt(definition, args) = carrier.kind() else {
+        return Err(invalid("text carrier is not an ADT"));
+    };
+    if !definition.is_struct() {
+        return Err(invalid("text carrier is not a struct"));
+    }
+    let fields = &definition.non_enum_variant().fields;
+    if !matches!(fields.len(), 1 | 2) {
+        return Err(invalid("text carrier field arity"));
+    }
+    let text = fields[FieldIdx::from_usize(0)].ty(tcx, *args).skip_normalization();
+    if !matches!(text.kind(), ty::Ref(region, inner, rustc_hir::Mutability::Not) if region.is_static() && inner.is_str())
+    {
+        return Err(invalid("text field is not static text"));
+    }
+    let deferred = if fields.len() == 2 {
+        let field = fields[FieldIdx::from_usize(1)].ty(tcx, *args).skip_normalization();
+        let ty::Adt(option, arguments) = field.kind() else {
+            return Err(invalid("deferred text field is not an option"));
+        };
+        if Some(option.did()) != tcx.lang_items().option_type()
+            || !matches!(arguments.type_at(0).kind(), ty::Ref(region, _, rustc_hir::Mutability::Not) if region.is_static())
+        {
+            return Err(invalid(
+                "deferred text field is not an optional static shared reference",
+            ));
+        }
+        Some(field)
+    } else {
+        None
+    };
+    Ok(TextStorage {
+        definition: *definition,
+        args: *args,
+        text,
+        deferred,
+    })
+}
+
+/// Form `None` for a linked Option field through its target-derived allocation layout, never a guessed niche.
+pub(crate) fn empty_option_operand<'tcx>(tcx: TyCtxt<'tcx>, field: Ty<'tcx>) -> Result<mir::Operand<'tcx>, PlanError> {
+    let ty::Adt(definition, _) = field.kind() else {
+        return Err(invalid("empty option is not an ADT"));
+    };
+    if Some(definition.did()) != tcx.lang_items().option_type() {
+        return Err(invalid("empty option has a different owner"));
+    }
+    let layout = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(field))
+        .map_err(|error| invalid(format!("empty option layout: {error:?}")))?;
+    let mut allocation = Allocation::new(layout.size, layout.align.abi, AllocInit::Uninit, ());
+    write_empty_variant(tcx, &mut allocation, Size::ZERO, layout, *definition)?;
+    allocation.mutability = rustc_hir::Mutability::Not;
+    let alloc_id = tcx.reserve_and_set_memory_dedup(tcx.mk_const_alloc(allocation), mir::interpret::CTFE_ALLOC_SALT);
+    Ok(mir::Operand::Constant(Box::new(mir::ConstOperand {
+        span: rustc_span::DUMMY_SP,
+        user_ty: None,
+        const_: mir::Const::Val(
+            mir::ConstValue::Indirect {
+                alloc_id,
+                offset: Size::ZERO,
+            },
+            field,
+        ),
+    })))
+}
+
 /// Build the dependency-owned wrapper over its immutable data and any index field declared by the linked carrier.
 pub fn construct<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -327,18 +409,22 @@ fn write<'tcx>(
             put(tcx, allocation, offset, layout.size, Scalar::from_bool(*value))
         }
         (ty::Tuple(fields), FrozenValue::Scalar(Constant::Unit)) if fields.is_empty() => Ok(()),
-        (ty::Adt(definition, args), FrozenValue::Scalar(Constant::Text(value)))
-            if native_type(tcx, &PlanType::FrozenStr)? == ty =>
-        {
-            if !definition.is_struct() || definition.non_enum_variant().fields.len() != 1 {
-                return Err(invalid("frozen text wrapper layout"));
-            }
-            let field = definition.non_enum_variant().fields[FieldIdx::from_usize(0)]
-                .ty(tcx, *args)
-                .skip_normalization();
-            if !matches!(field.kind(), ty::Ref(region, inner, rustc_hir::Mutability::Not) if region.is_static() && inner.is_str())
-            {
-                return Err(invalid("frozen text field is not static text"));
+        (ty::Adt(..), FrozenValue::Scalar(Constant::Text(value))) if native_type(tcx, &PlanType::FrozenStr)? == ty => {
+            let storage = text_storage(tcx, ty)?;
+            if let Some(deferred) = storage.deferred {
+                let deferred_layout = tcx
+                    .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(deferred))
+                    .map_err(|error| invalid(format!("deferred text layout: {error:?}")))?;
+                let ty::Adt(definition, _) = deferred.kind() else {
+                    return Err(invalid("deferred text field is not an option"));
+                };
+                write_empty_variant(
+                    tcx,
+                    allocation,
+                    offset + layout.fields.offset(1),
+                    deferred_layout,
+                    *definition,
+                )?;
             }
             let id = tcx.allocate_bytes_dedup(value.as_bytes(), mir::interpret::CTFE_ALLOC_SALT);
             fat_pointer(

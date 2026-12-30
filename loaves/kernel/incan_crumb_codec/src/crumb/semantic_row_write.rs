@@ -242,7 +242,7 @@ fn write_cell_charged(
         Node::Reference(_) => write_scalar_charged("reference", value, budget),
         Node::Decimal(precision, scale) => write_decimal_charged(*precision, *scale, value, budget),
         Node::Nominal(..) => {
-            let key = hash::closed_selector_charged(node, budget)?;
+            let key = hash::closed_selector_plan(node, Some(&mut *budget))?;
             let index = dictionary_slot(dictionary, &key, budget)?;
             write_root_charged(&dictionary[index], value, dictionary, budget)
         }
@@ -254,12 +254,12 @@ fn write_cell_charged(
 }
 
 /// Find the dictionary entry whose key is `key`, charging the comparison; no match is `invalid_cell`.
-fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, Refused> {
+fn dictionary_slot(dictionary: &[Stored], key: &hash::SpellingPlan<'_>, budget: &mut Budget) -> Result<usize, Refused> {
     budget.elements(1)?;
     budget.bytes(key.len().saturating_mul(2))?;
     dictionary
         .iter()
-        .position(|entry| entry.key == key)
+        .position(|entry| key.matches(&entry.key))
         .ok_or("invalid_cell")
 }
 
@@ -738,8 +738,8 @@ pub(super) fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> O
             hash::zigzag(&mut output, coefficient.unsigned_abs(), *coefficient < 0)
         }
         (Node::Nominal(..), _) => {
-            let key = hash::closed_selector(node)?;
-            let entry = dictionary.iter().find(|entry| entry.key == key)?;
+            let key = hash::closed_selector_plan(node, None).ok()?;
+            let entry = dictionary.iter().find(|entry| key.matches(&entry.key))?;
             return write_root(entry, value, dictionary);
         }
         (Node::Container(kind, _), Value::Absent) if kind == "option" => output.push(0),

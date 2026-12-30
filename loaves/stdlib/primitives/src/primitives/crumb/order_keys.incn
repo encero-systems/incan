@@ -3,6 +3,7 @@
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.encoding_buffer import EncodingBuffer
 from loaf.primitives.crumb.errors import CrumbError
+from loaf.primitives.crumb.spelling_parts import SpellingPlan
 from loaf.primitives.crumb.native_numbers import normalize_decimal
 from loaf.primitives.crumb.ordering import absence_depth, fields_in_order, float_order_bytes
 from loaf.primitives.crumb.ordering import order_entries, order_values, selector_key
@@ -68,8 +69,8 @@ def append_present(mut output: EncodingBuffer, value: Value, mut budget: Budget)
                 return Err(CrumbError.invalid_input("indexed union payload arity"))
             category, selector, tie = selector_key(member, budget)?
             output.octet(category, budget)?
-            piece(output, encode_utf8(selector), budget)?
-            piece(output, encode_utf8(tie), budget)?
+            spelling_piece(output, selector, budget)?
+            spelling_piece(output, tie, budget)?
             return piece(output, ordered_bytes(contents[0], budget)?, budget)
         Value.Reference(target, identity) =>
             piece(output, target, budget)?
@@ -144,3 +145,16 @@ def wide_bytes(value: u128, mut budget: Budget) -> Result[bytes, CrumbError]:
         little.append((pending % 256u128).saturating_resize[u8]())
         pending = pending // 256u128
     return Ok([little[15 - index] for index in range(16)])
+
+
+def spelling_piece(mut output: EncodingBuffer, plan: Borrowed[SpellingPlan], mut budget: Budget) -> Result[None, CrumbError]:
+    """Stream a selector's ASCII bytes, which contain no NUL, followed by the ordinary piece terminator."""
+    mut cursor = plan.cursor()
+    loop:
+        chunk = match cursor.next(plan, budget)?:
+            Some(text) => text
+            None => break
+        budget.charge_bytes(len(chunk))?
+        output.append(encode_utf8(chunk), budget)?
+    output.octet(0, budget)?
+    return output.octet(0, budget)

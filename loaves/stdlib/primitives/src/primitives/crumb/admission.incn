@@ -2,7 +2,8 @@
 
 from loaf.primitives.crumb.budget import Budget
 from loaf.primitives.crumb.errors import CrumbError, CrumbFailure
-from loaf.primitives.crumb.spelling import selector_spelling, shape_spelling
+from loaf.primitives.crumb.spelling import spelling_plan
+from loaf.primitives.crumb.spelling_parts import SpellingPlan
 from loaf.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, ScalarKind, TypeNode, VariantShape
 from loaf.primitives.hex import hexlify
 
@@ -186,9 +187,9 @@ def check_fields(
         previous = identity
         check_nested(field.storage_type, ordered, path, admitted_nominals, budget)?
         if prefix == "":
-            selector_spelling(field.storage_type, budget).map_err((error) => type_failure(path, error))?
+            spelling_plan(field.storage_type, true, budget).map_err((error) => type_failure(path, error))?
             if not admitted_nominals:
-                shape_spelling(field.storage_type, budget).map_err((error) => type_failure(path, error))?
+                spelling_plan(field.storage_type, false, budget).map_err((error) => type_failure(path, error))?
         if not allows_absence(field.storage_type, field.absent):
             return Err(AdmissionError(kind=AdmissionFailure.InvalidType, path=path))
     return Ok(None)
@@ -240,7 +241,7 @@ def check_nested_inner(
         TypeNode.Reference(items) =>
             if len(items) != 1:
                 return Err(AdmissionError(kind=AdmissionFailure.InvalidType, path=path))
-            selector_spelling(items[0], budget).map_err((error) => type_failure(path, error))?
+            spelling_plan(items[0], true, budget).map_err((error) => type_failure(path, error))?
             return Ok(None)
         TypeNode.Bound(items) =>
             if len(items) != 2:
@@ -327,18 +328,14 @@ def compatible_inner(
             match target:
                 TypeNode.Nominal(target_kind, _, _, _) =>
                     if kind == target_kind:
-                        left = selector_spelling(source, budget).map_err((error) => type_failure(path, error))?
-                        right = selector_spelling(target, budget).map_err((error) => type_failure(path, error))?
-                        if left == right:
+                        if selectors_equal(source, target, path, budget)?:
                             return Ok(ValuePlan.Identity)
                 _ => pass
             return Err(AdmissionError(kind=AdmissionFailure.NominalMismatch, path=path))
         TypeNode.Bound(original) =>
             match target:
                 TypeNode.Bound(items) =>
-                    left = selector_spelling(original[0], budget).map_err((error) => type_failure(path, error))?
-                    right = selector_spelling(items[0], budget).map_err((error) => type_failure(path, error))?
-                    if left != right:
+                    if not selectors_equal(original[0], items[0], path, budget)?:
                         return Err(AdmissionError(kind=AdmissionFailure.NominalMismatch, path=path))
                     return compatible(original[1], items[1], path, active, admitted_nominals, budget)
                 _ => return Err(AdmissionError(kind=AdmissionFailure.NominalMismatch, path=path))
@@ -384,13 +381,7 @@ def compatible_inner(
             match target:
                 TypeNode.Reference(items) =>
                     if len(original) == 1 and len(items) == 1:
-                        source_spelling = selector_spelling(original[0], budget).map_err(
-                            (error) => type_failure(path, error),
-                        )?
-                        target_spelling = selector_spelling(items[0], budget).map_err(
-                            (error) => type_failure(path, error),
-                        )?
-                        if source_spelling == target_spelling:
+                        if selectors_equal(original[0], items[0], path, budget)?:
                             return Ok(ValuePlan.Identity)
                 _ => pass
         TypeNode.Scalar(name) =>
@@ -471,16 +462,38 @@ def plan_members(
     mut budget: Budget,
 ) -> Result[list[MemberPlan], AdmissionError]:
     """Match closed union discriminators, never a same-shaped alternative or source declaration order."""
-    mut targets: dict[str, int] = {}
+    mut targets: dict[str, list[int]] = {}
+    mut selectors: list[SpellingPlan] = []
     for index in range(len(requested)):
-        name = selector_spelling(requested[index], budget).map_err((error) => type_failure(path, error))?
-        targets[name] = index
+        mut selector = spelling_plan(requested[index], true, budget).map_err((error) => type_failure(path, error))?
+        digest = selector.root_digest(budget).map_err((error) => type_failure(path, error))?
+        if digest not in targets:
+            targets[digest] = []
+        targets[digest].append(index)
+        selectors.append(selector)
     mut plans: list[MemberPlan] = []
     for index in range(len(written)):
-        name = selector_spelling(written[index], budget).map_err((error) => type_failure(path, error))?
-        if name not in targets:
+        mut selector = spelling_plan(written[index], true, budget).map_err((error) => type_failure(path, error))?
+        digest = selector.root_digest(budget).map_err((error) => type_failure(path, error))?
+        if digest not in targets:
             return Err(AdmissionError(kind=AdmissionFailure.IncompatibleType, path=path))
-        target_index = targets[name]
+        mut selected: Option[int] = None
+        for candidate in targets[digest]:
+            if selector.matches(selectors[candidate], budget).map_err((error) => type_failure(path, error))?:
+                selected = Some(candidate)
+                break
+        target_index = match selected:
+            Some(found) => found
+            None => return Err(AdmissionError(kind=AdmissionFailure.IncompatibleType, path=path))
         plan = compatible(written[index], requested[target_index], path, active, admitted_nominals, budget)?
         plans.append(MemberPlan(written_index=index, requested_index=target_index, conversion=plan))
     return Ok(plans)
+
+
+def selectors_equal(
+    source: TypeNode, target: TypeNode, path: str, mut budget: Budget,
+) -> Result[bool, AdmissionError]:
+    """Compare validated selector fragments, never complete structural text or digest equality alone."""
+    left = spelling_plan(source, true, budget).map_err((error) => type_failure(path, error))?
+    right = spelling_plan(target, true, budget).map_err((error) => type_failure(path, error))?
+    return left.matches(right, budget).map_err((error) => type_failure(path, error))

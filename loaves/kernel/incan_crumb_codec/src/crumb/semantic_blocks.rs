@@ -178,7 +178,11 @@ pub fn from_node(node: &Node) -> Option<CellType> {
         Node::Container(kind, _) if matches!(kind.as_str(), "tuple" | "map" | "set" | "union") => {
             Some(CellType::Structural(node.clone()))
         }
-        _ => cell_type(&hash::selector_spelling(node)?),
+        Node::Scalar(kind) => cell_type(kind),
+        Node::Decimal(precision, scale) if *precision > 0 && *precision <= 38 && *scale >= 0 && scale <= precision => {
+            Some(CellType::Decimal(*precision, *scale))
+        }
+        _ => None,
     }
 }
 
@@ -573,10 +577,10 @@ fn cell(node: &CellType, raw: &[u8], dictionary: &[Stored], budget: &mut Budget)
     let mut cursor = Cursor::new(raw);
     let value = match node {
         CellType::Nominal(selector) => {
-            let key = hash::closed_selector(selector).ok_or("invalid_selector")?;
+            let key = hash::closed_selector_plan(selector, None).map_err(|_| "invalid_selector")?;
             let entry = dictionary
                 .iter()
-                .find(|entry| entry.key == key)
+                .find(|entry| key.matches(&entry.key))
                 .ok_or("invalid_selector")?;
             return super::row_cells::read_root(entry, raw, 0, dictionary, None, budget)
                 .map_err(|refusal| refusal.category);
@@ -843,8 +847,8 @@ fn pack(width: usize, values: &[u128]) -> Option<Vec<u8>> {
 pub(super) fn write_cell(node: &CellType, value: &Value, dictionary: &[Stored]) -> Option<Vec<u8>> {
     match (node, value) {
         (CellType::Nominal(selector), _) => {
-            let key = hash::closed_selector(selector)?;
-            let entry = dictionary.iter().find(|entry| entry.key == key)?;
+            let key = hash::closed_selector_plan(selector, None).ok()?;
+            let entry = dictionary.iter().find(|entry| key.matches(&entry.key))?;
             super::row_write::write_root(entry, value, dictionary)
         }
         (CellType::Structural(node), _) => super::row_write::write_cell(node, value, dictionary),

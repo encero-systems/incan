@@ -1,8 +1,8 @@
 """Explicit repair of a segment store: restore a damaged selection, quarantine damage and re-admit verified payloads."""
 
 from std.primitives.hex import hexlify
+from loaf.store.payload_owner import PreparedPayload
 from loaf.store import (
-    PreparedPayload,
     Snapshot,
     check_format,
     check_retained,
@@ -26,7 +26,7 @@ from loaf.store.files import (
 )
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import entries as index_entries, find as index_find
-from loaf.store.path import StorePath as Path
+from loaf.store.path import StorePath
 from loaf.store.payloads import checked_payload, payload_path, put_payload
 
 
@@ -110,7 +110,7 @@ pub def quarantine_record(view: Snapshot, key: str, codec_damage: bool = false) 
     return Ok(None)
 
 
-pub def quarantine_payload(root: Path, digest: str) -> Result[None, StoreError]:
+pub def quarantine_payload(root: StorePath, digest: str) -> Result[None, StoreError]:
     """
     Move damaged content out of its canonical name before explicit recomputation or verified re-admission.
 
@@ -130,7 +130,7 @@ pub def quarantine_payload(root: Path, digest: str) -> Result[None, StoreError]:
     return quarantine_ordered_payload(root, digest)
 
 
-def quarantine_ordered_payload(root: Path, digest: str) -> Result[None, StoreError]:
+def quarantine_ordered_payload(root: StorePath, digest: str) -> Result[None, StoreError]:
     """Recheck and preserve damage under the publication lock already held by the caller."""
     source = payload_path(root, digest)
     if not source.exists() and not source.is_symlink():
@@ -148,7 +148,7 @@ def quarantine_ordered_payload(root: Path, digest: str) -> Result[None, StoreErr
     return Ok(None)
 
 
-pub def readmit_payload(root: Path, source: Path, expected: str) -> Result[PreparedPayload, StoreError]:
+pub def readmit_payload(root: StorePath, source: StorePath, expected: str) -> Result[PreparedPayload, StoreError]:
     """
     Explicitly re-admit exact frozen bytes from a trusted replacement without editing the damaged inode.
 
@@ -165,7 +165,7 @@ pub def readmit_payload(root: Path, source: Path, expected: str) -> Result[Prepa
     return install_replacement(root, source, expected)
 
 
-pub def readmit_ordered_payload(root: Path, source: Path, expected: str) -> Result[None, StoreError]:
+pub def readmit_ordered_payload(root: StorePath, source: StorePath, expected: str) -> Result[None, StoreError]:
     """Restore one exact frozen digest under the caller's publication lock."""
     verify_replacement(source, expected)?
     quarantine_ordered_payload(root, expected)?
@@ -173,7 +173,7 @@ pub def readmit_ordered_payload(root: Path, source: Path, expected: str) -> Resu
     return Ok(None)
 
 
-def verify_replacement(source: Path, expected: str) -> Result[None, StoreError]:
+def verify_replacement(source: StorePath, expected: str) -> Result[None, StoreError]:
     """Require the proposed replacement to match the committed digest before moving any damaged content."""
     actual = hexlify(file_digest(source, "sha256").map_err((error) => io_failure(source, error))?)
     if actual != expected:
@@ -183,7 +183,7 @@ def verify_replacement(source: Path, expected: str) -> Result[None, StoreError]:
     return Ok(None)
 
 
-def install_replacement(root: Path, source: Path, expected: str) -> Result[PreparedPayload, StoreError]:
+def install_replacement(root: StorePath, source: StorePath, expected: str) -> Result[PreparedPayload, StoreError]:
     """Install verified replacement bytes and refuse a source that changed while it was installed."""
     prepared = put_payload(root, source)?
     if prepared.digest != expected:
