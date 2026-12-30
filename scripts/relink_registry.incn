@@ -10,6 +10,7 @@ from registry_checksums import (
     PreparedRegistrySupply, checksummed_closure, prepare_seed_registry, read_registry_supply, seed_registry_pins,
 )
 from registry_pin_transition import RegistryPinTransition, registry_pin_transition
+from registry_rows import JSON_HANDOFF_SEED, require_registry_rows, place_seed_registry
 from release_helpers import host_target, optional_string, read_json, replace_json
 from release_registry_index import RegistryIndex
 from release_archive_writer import registry_source_inputs
@@ -75,7 +76,12 @@ pub def registry_sources_changed(
     supply = read_registry_supply(repo, repo)?
     pins = tree_seed_pins(repo, seed, seed_source)?.unwrap_or(supply.pins)
     named = json_result(manifest.require("registry_units").and_then((value) => value.expect_str()))?
-    closure = checksummed_closure(read_json(seed.joinpath(named))?, pins)?
+    source = seed.joinpath(named)
+    mut inherited = read_json(source)?
+    if optional_string(manifest, "name")? == JSON_HANDOFF_SEED:
+        _ = place_seed_registry(inherited, source.0, host_target()?)?
+    require_registry_rows(inherited, source.0)?
+    closure = checksummed_closure(inherited, pins)?
     return Ok(registry_pin_transition(closure, supply.pins)?.needed())
 
 

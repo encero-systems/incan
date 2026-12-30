@@ -1,0 +1,126 @@
+"""Read registry placement once, admitting omitted targets only at the pinned seed's JSON boundary."""
+
+from std.json import JsonValue
+from check_support import json_result, required_items
+
+# The pinned released and intermediate seed generation writes JSON handoffs and sparse inherited rows.
+pub const JSON_HANDOFF_SEED: str = "0.6.0-dev.16"
+
+
+pub model RowPlacement:
+    """The recorded compilation domain, native triple and profile; domain never follows from a missing triple."""
+
+    pub domain: str
+    pub target: str
+    pub profile: str
+
+    pub def serves(self, target: str) -> bool:
+        """Host producers run on the seed host; only target producers must match the consumer target."""
+        return self.domain == "host" or self.target == target
+
+
+pub def row_text(row: JsonValue, field: str, source: str = "registry/closure.json") -> Result[str, str]:
+    """Read a required row field with its document, entry and remedy rather than a bare JSON key error."""
+    return row.require(field).and_then((value) => value.expect_str())
+        .map_err((error) => row_refusal(row, source, field, error.message()))
+
+
+pub def row_refusal(row: JsonValue, source: str, field: str, reason: str) -> str:
+    """Name the entry even when malformed input omitted its identity, without masking the original failure."""
+    mut identity = "<unnamed>"
+    if let Some(value) = row.get("entry"):
+        if let Ok(entry) = value.expect_str():
+            identity = entry
+    return f"INCAN-REGISTRY-ROW: {source}: row {identity}, field {field}: {reason}; regenerate the producer record"
+
+
+pub def row_placement(
+    row: JsonValue, source: str = "registry/closure.json", seed_target: Option[str] = None,
+) -> Result[RowPlacement, str]:
+    """
+    Preserve the explicit domain and profile. Only a pinned seed intake supplies `seed_target`: its native registry
+    omitted the triple on inherited rows, while still recording host versus target. A current row must name it.
+    """
+    domain = row_text(row, "domain", source)?
+    profile = row_text(row, "profile", source)?
+    if row.get("target") is None and optional_row_text(row, "registry", source)? != "":
+        return Err(row_refusal(row, source, "target", "an issued producer must record its triple"))
+    target = match row.get("target"):
+        Some(_) => row_text(row, "target", source)?
+        None => match seed_target:
+            Some(native) => native
+            None => return Err(row_refusal(row, source, "target", "missing required field"))
+    if target == "":
+        return Err(row_refusal(row, source, "target", "empty required triple"))
+    return Ok(RowPlacement(domain=domain, target=target, profile=profile))
+
+
+pub def place_seed_registry(mut document: JsonValue, source: str, native_target: str) -> Result[bool, str]:
+    """
+    Bind inherited rows of the pinned seed to its native triple before any planning or publication. Explicit triples
+    survive, including a host triple on a cross-target producer. Return whether any row changed. This boundary ends
+    when the next seed is pinned.
+    """
+    mut rows: list[JsonValue] = []
+    mut changed = false
+    for row in required_items(document, "units")?:
+        placed = row_placement(row, source, Some(native_target))?
+        if row.get("target") is None:
+            changed = true
+            # Array iteration borrows each value read-only; only an omitted triple needs an independent mutable row.
+            mut placed_row = row.clone()
+            json_result(placed_row.set("target", JsonValue.string(placed.target)))?
+            rows.append(placed_row)
+        else:
+            rows.append(row)
+    if changed:
+        json_result(document.set("units", JsonValue.array(rows)))?
+    return Ok(changed)
+
+
+pub def require_registry_rows(document: JsonValue, source: str) -> Result[None, str]:
+    """Validate required row facts once at intake, including the issued-only revision and recorded dependency edges."""
+    for row in required_items(document, "units")?:
+        for field in ["entry", "loaf", "version", "registry", "checksum"]:
+            _ = row_text(row, field, source)?
+        _ = row_placement(row, source)?
+        _ = row_revision(row, source)?
+        require_features(row, source)?
+        require_dependencies(row, source)?
+    return Ok(None)
+
+
+def optional_row_text(row: JsonValue, field: str, source: str) -> Result[str, str]:
+    """An optional fact retains its absence; a supplied value must still have its declared type."""
+    if row.get(field) is None:
+        return Ok("")
+    return row_text(row, field, source)
+
+
+pub def row_revision(row: JsonValue, source: str = "registry/closure.json") -> Result[str, str]:
+    """An upstream package has no publisher revision; an issued package must record its revision explicitly."""
+    if row_text(row, "registry", source)? == "":
+        written = optional_row_text(row, "revision", source)?
+        if written not in ["", "0"]:
+            return Err(row_refusal(row, source, "revision", "a revision without a registry"))
+        return Ok("")
+    return row_text(row, "revision", source)
+
+
+def require_features(row: JsonValue, source: str) -> Result[None, str]:
+    """Every recorded enabled feature is text, including an empty feature set."""
+    for value in required_items(row, "features").map_err((reason) => row_refusal(row, source, "features", reason))?:
+        _ = value.expect_str().map_err((error) => row_refusal(row, source, "features", error.message()))?
+    return Ok(None)
+
+
+def require_dependencies(row: JsonValue, source: str) -> Result[None, str]:
+    """Only a refused unrecorded slot may omit links; every recorded link names its exact entry."""
+    if row.get("dependencies") is None and optional_row_text(row, "refusal", source)? != "":
+        return Ok(None)
+    links = required_items(row, "dependencies")
+        .map_err((reason) => row_refusal(row, source, "dependencies", reason))?
+    for edge in links:
+        _ = edge.require("entry").and_then((entry) => entry.expect_str())
+            .map_err((error) => row_refusal(row, source, "dependencies.entry", error.message()))?
+    return Ok(None)

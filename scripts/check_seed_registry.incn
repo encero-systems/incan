@@ -1,0 +1,59 @@
+"""Plan real seed transitions and retained profiles, optionally matching a seed producer graph, without registry builds."""
+
+from std.fs import Path
+from std.json import JsonValue
+from check_support import command_line_args, required_items, required_text, repository_from_working_directory
+from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, seed_registry_pins
+from registry_pin_transition import registry_pin_transition, replacement_supply
+from registry_profiles import require_registry_profiles
+from registry_rows import require_registry_rows, place_seed_registry
+from release_helpers import host_target, read_json
+from release_registry_records import seed_release_roots, root_entries
+
+
+def main() -> Result[None, str]:
+    """
+    1. Admit the named pinned seed's complete installed record with its own source pins.
+    2. Plan the transition and retained profiles; with a producer handoff, match its actual graph.
+    3. Report the exact row and replacement counts; no artifact is built, selected or written.
+    """
+    arguments = command_line_args()?
+    if len(arguments) not in [3, 4]:
+        return Err("INCAN-REGISTRY-PLAN: usage: check_seed_registry.incn -- SEED_CLOSURE SEED_COMMIT [SEED_PRODUCER_CLOSURE]")
+    # 1. The source commit supplies the seed policy, not the current tree's replacement policy.
+    repo = repository_from_working_directory()?
+    source = Path(arguments[1])
+    pins = match seed_registry_pins(repo, arguments[2])?:
+        Some(recorded) => recorded
+        None => return Err(f"INCAN-REGISTRY-PLAN: {source.0}: pass the seed's recorded source commit")
+    mut inherited = read_json(source)?
+    _ = place_seed_registry(inherited, source.0, host_target()?)?
+    require_registry_rows(inherited, source.0)?
+    seed = checksummed_closure(inherited, pins)?
+    # 2. The seed handoff records exact compiled units, their links and the roots selected for its lock bytes.
+    current = read_json(repo.joinpath(REGISTRY_CHECKSUMS))?
+    transition = registry_pin_transition(seed, current)?
+    retired = transition.retired()
+    rows = required_items(seed, "units")?
+    kept = [row for row in rows if required_text(row, "entry")? not in retired]
+    require_registry_profiles(JsonValue.object({"units": JsonValue.array(kept)}))?
+    host = [row for row in rows if required_text(row, "domain")? == "host"]
+    println(f"seed rows {len(rows)}: host {len(host)}, target {len(rows) - len(host)}")
+    println(f"retired {len(retired)}; retained {len(kept)}")
+    if len(arguments) == 3:
+        return Ok(None)
+    producer_source = Path(arguments[3])
+    producer = read_json(producer_source)?
+    require_registry_rows(producer, producer_source.0)?
+    produced = required_items(checksummed_closure(producer, current)?, "units")?
+    roots = seed_release_roots(producer, producer_source.0)?
+    selected = root_entries(roots)
+    published = set([required_text(row, "entry")? for row in produced])
+    combined = checksummed_closure(JsonValue.object({"units": JsonValue.array(
+        [row for row in kept if required_text(row, "entry")? not in published] + produced,
+    )}), current)?
+    available = replacement_supply(required_items(combined, "units")?, published, selected, producer_source.0)?
+    replacements = transition.replacements(available, set(selected))?
+    # 3. Count the complete inputs and the exact retained graph the producer actually selected.
+    println(f"producer rows {len(produced)}; reused {len(available) - len(produced)}; replacements {len(replacements)}")
+    return Ok(None)

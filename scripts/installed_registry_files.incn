@@ -11,6 +11,7 @@ beside the closure it started from (`typed_facts`).
 
 from std.fs import Path
 from std.json import JsonValue
+from registry_rows import JSON_HANDOFF_SEED, place_seed_registry, row_placement, row_refusal, row_text
 from pub::incan_registry_contract import (
     ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, INSTALLED_REGISTRY,
     INSTALLED_SELECTION, InstalledRegistry, InstalledSelection, InstalledUnit, NativeOwner, SelectedUnit,
@@ -18,7 +19,7 @@ from pub::incan_registry_contract import (
 from pub::incan_registry_contract.comic_schema import OTHER_REVISION
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, read_offer
 from check_support import io_result, json_result, make_directory, read, required_items, required_text
-from release_helpers import optional_string, read_json, replace_json
+from release_helpers import host_target, optional_string, read_json, replace_json
 from release_paths import placed_path
 
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -172,7 +173,7 @@ pub def record_publishers(
 
 pub def write_registry(path: Path, document: JsonValue, facts: TypedFacts) -> Result[None, str]:
     """Write a closure document at `path` and the typed record of the same closure, with its `facts`, beside it."""
-    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document, facts)?.comic()?)?
+    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document, facts, source=path.0)?.comic()?)?
     # The JSON document serves homes an earlier Oven reads.
     return replace_json(path, document)
 
@@ -203,7 +204,7 @@ pub def own_seed_registry(toolchain: Path) -> Result[None, str]:
     registry preparation. The seed may hold only the JSON documents and is never written.
 
     1. Read the closure the manifest selects, and link the seed's entries and source archives beside the new files.
-    2. Copy the seed's documents, write the typed record of each from the same text, then select them.
+    2. Bind pinned-seed target omissions, write each document and its matching typed record, then select them.
     """
     # 1. The compiled artifacts keep the seed's identities and portable places.
     manifest = toolchain.joinpath("toolchain.json")
@@ -218,7 +219,7 @@ pub def own_seed_registry(toolchain: Path) -> Result[None, str]:
             io_result(link.symlink_to(inherited))?
     # 2. The manifest names files that already exist.
     mut selected = json_result(document.expect_object())?
-    own_receipt(source, registry)?
+    own_receipt(source, registry, seed=optional_string(document, "name")? == JSON_HANDOFF_SEED)?
     selected["registry_units"] = JsonValue.string("registry/closure.json")
     lock = optional_string(document, "registry_lock")?
     if lock != "":
@@ -248,16 +249,21 @@ pub def select_seed_registry(toolchain: Path, seed: Path) -> Result[None, str]:
     return replace_json(manifest, JsonValue.object(fields))
 
 
-pub def own_receipt(closure: Path, registry: Path) -> Result[None, str]:
-    """Copy a seed's closure into another home's `registry` directory, with the typed record made from that text."""
-    text = read(closure)?
-    typed = installed_registry(parsed(text, closure)?, typed_facts(closure)?)?
+pub def own_receipt(closure: Path, registry: Path, seed: bool = false) -> Result[None, str]:
+    """Copy a selected closure into another home, binding pinned-seed omissions before writing either current file."""
+    mut text = read(closure)?
+    mut document = parsed(text, closure)?
+    if seed and place_seed_registry(document, closure.0, host_target()?)?:
+        text = json_result(document.to_pretty_json())? + "\n"
+    typed = installed_registry(document, typed_facts(closure)?, source=closure.0)?
     replace_bytes(registry.joinpath(INSTALLED_REGISTRY), typed.comic()?)?
-    # The JSON document serves homes an earlier Oven reads.
+    # The seed reads the same explicit placement from the JSON document as the new Oven reads from COMIC.
     return replace_bytes(registry.joinpath("closure.json"), text.encode("utf-8"))
 
 
-pub def installed_registry(document: JsonValue, typed: TypedFacts) -> Result[InstalledRegistry, str]:
+pub def installed_registry(
+    document: JsonValue, typed: TypedFacts, source: str = "registry/closure.json",
+) -> Result[InstalledRegistry, str]:
     """
     1. Read and index the closure document's recorded extern digests.
     2. Carry units and facts forward, completing only absent unit digests from their exact recorded extern.
@@ -276,12 +282,15 @@ pub def installed_registry(document: JsonValue, typed: TypedFacts) -> Result[Ins
         if digest != "" and not digest.startswith(SHA256):
             digest = SHA256 + digest
         attested[entry] = len(externs)
-        externs.append(ClosureExtern(unit=entry, path=required_text(extern, "path")?, payload_digest=digest))
+        path = extern.require("path").and_then((value) => value.expect_str()).map_err((error) => row_refusal(
+            JsonValue.object({"entry": JsonValue.string(entry)}), source, "extern.path", error.message(),
+        ))?
+        externs.append(ClosureExtern(unit=entry, path=path, payload_digest=digest))
     # 2. Reuse an existing attestation only when both the entry and artifact path match.
     mut units: list[ClosureUnit] = []
     mut facts: list[InstalledUnit] = []
     for row in required_items(document, "units")?:
-        mut unit = installed_unit(row, typed.owners)?
+        mut unit = installed_unit(row, typed.owners, source)?
         # Earlier conductors attested the extern without repeating its digest on the unit row.
         if unit.artifact != "" and unit.payload_digest == "" and unit.entry in attested:
             extern = externs[attested[unit.entry]]
@@ -304,7 +313,7 @@ pub def installed_registry(document: JsonValue, typed: TypedFacts) -> Result[Ins
     )
     if document.get(DECLARED_SUPPLY).is_some():
         registry.offers = Some([read_offer(row)? for row in required_items(document, DECLARED_SUPPLY)?])
-    registry.admit()?
+    registry.admit().map_err((reason) => f"{source}: {reason}")?
     return Ok(registry)
 
 
@@ -317,15 +326,18 @@ pub def installed_selection(document: JsonValue) -> Result[InstalledSelection, s
     return Ok(InstalledSelection(producer=optional_string(document, "producer")?, units=units))
 
 
-def installed_unit(row: JsonValue, owners: Dict[str, list[NativeOwner]]) -> Result[ClosureUnit, str]:
+def installed_unit(
+    row: JsonValue, owners: Dict[str, list[NativeOwner]], source: str,
+) -> Result[ClosureUnit, str]:
     """One row's compiled unit; a decimal revision becomes a number and a unit no registry issued has revision 0."""
-    entry = required_text(row, "entry")?
+    placement = row_placement(row, source)?
+    entry = row_text(row, "entry", source)?
     mut revision = 0
     written = optional_string(row, "revision")?
     if written != "":
         for digit in written:
             if digit not in "0123456789":
-                return Err(f"registry unit {entry} has an invalid revision {written}")
+                return Err(row_refusal(row, source, "revision", f"invalid decimal {written}"))
         revision = int(written)
     mut artifact = ""
     if let Some(value) = row.get("artifact"):
@@ -338,17 +350,20 @@ def installed_unit(row: JsonValue, owners: Dict[str, list[NativeOwner]]) -> Resu
     mut dependencies: list[ClosureDependency] = []
     if row.get("dependencies").is_some():
         dependencies = [
-            ClosureDependency(entry=required_text(edge, "entry")?) for edge in required_items(row, "dependencies")?
+            ClosureDependency(entry=edge.require("entry").and_then((value) => value.expect_str())
+                .map_err((error) => row_refusal(row, source, "dependencies.entry", error.message()))?)
+            for edge in required_items(row, "dependencies")
+                .map_err((reason) => row_refusal(row, source, "dependencies", reason))?
         ]
     mut features: list[str] = []
     if row.get("features").is_some():
         features = [json_result(feature.expect_str())? for feature in required_items(row, "features")?]
     return Ok(ClosureUnit(
         entry=entry, unit=optional_string(row, "unit")?, payload_digest=optional_string(row, "payload_digest")?,
-        loaf=required_text(row, "loaf")?, version=required_text(row, "version")?,
+        loaf=row_text(row, "loaf", source)?, version=row_text(row, "version", source)?,
         registry=optional_string(row, "registry")?, revision=revision, checksum=optional_string(row, "checksum")?,
-        domain=required_text(row, "domain")?, kind=optional_string(row, "kind")?,
-        profile=optional_string(row, "profile")?, target=optional_string(row, "target")?,
+        domain=placement.domain, kind=optional_string(row, "kind")?,
+        profile=placement.profile, target=placement.target,
         name=optional_string(row, "name")?, crate_hash=optional_string(row, "crate_hash")?, artifact=artifact,
         refusal=refusal, features=features, dependencies=dependencies, native_owners=owners.get(entry),
     ))

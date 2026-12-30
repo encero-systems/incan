@@ -12,7 +12,8 @@ from installed_registry_files import (
     select_seed_registry, typed_facts, write_registry, write_selection,
 )
 from registry_checksums import prepare_seed_registry
-from release_helpers import read_json
+from release_helpers import host_target, read_json
+from registry_rows import place_seed_registry
 from release_registry_fixture import assert_paired_registry
 
 const BARE: str = "4444444444444444444444444444444444444444444444444444444444444444"
@@ -32,7 +33,7 @@ const CLOSURE: str = """{
 "domain":"target","entry":"sha256:1111111111111111111111111111111111111111111111111111111111111111","features":
 ["std"],"kind":"","loaf":"crates-io/itoa","name":"itoa","payload_digest":
 "sha256:4444444444444444444444444444444444444444444444444444444444444444",
-"profile":"release","refusal":"","registry":"",
+"profile":"release","target":"one-triple","refusal":"","registry":"",
 "resolved_modes":["lowest","newest"],"version":"1.0.0"},
 {"artifact":"entries/two/artifacts/libtwo.rlib","checksum":
 "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","crate_hash":"b","dependencies":[{"entry":
@@ -45,7 +46,7 @@ const CLOSURE: str = """{
 {"artifact":null,"checksum":
 "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","crate_hash":"","domain":"target","entry":
 "sha256:3333333333333333333333333333333333333333333333333333333333333333","features":[],"kind":"","loaf":
-"crates-io/three","name":"","profile":"release","refusal":"no library","registry":"","version":"3.0.0"}]}"""
+"crates-io/three","name":"","profile":"release","target":"one-triple","refusal":"no library","registry":"","version":"3.0.0"}]}"""
 const SELECTION: str = """{"producer":"first release","schema":"incan.oven.closure/1","units":[
 {"domain":"host","entry":"sha256:2222222222222222222222222222222222222222222222222222222222222222"},
 {"domain":"target","entry":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}]}"""
@@ -100,13 +101,17 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
     assert_paired_registry(registry)?
     # 4. Carry recorded evidence forward without inspecting a library or trusting its present bytes.
     earlier_text = CLOSURE.replace(f'"payload_digest":\n"sha256:{BARE}",', "")
+        .replace('"profile":"release","target":"one-triple",', '"profile":"release",')
     earlier = registry.joinpath("earlier.json")
     write(earlier, earlier_text)?
     owned = registry.joinpath("owned")
     make_directory(owned)?
-    own_receipt(earlier, owned)?
+    own_receipt(earlier, owned, seed=true)?
     assert_paired_registry(owned)?
     inherited = InstalledRegistry.read(io_result(owned.joinpath(INSTALLED_REGISTRY).read_bytes())?)?
+    assert inherited.closure.units[0].target == host_target()?
+    copied = required_items(read_json(owned.joinpath("closure.json"))?, "units")?
+    assert required_text(copied[0], "target")? == host_target()?
     assert inherited.closure.units[0].payload_digest == "sha256:" + BARE
     assert inherited.closure.units[0].payload_digest == inherited.closure.externs[0].payload_digest
     for damaged in [
@@ -114,12 +119,14 @@ pub def test_both_files_of_a_registry_describe_one_closure() -> Result[None, str
         earlier_text.replace('"externs":{"sha256:111', '"externs":{"sha256:999'),
         CLOSURE.replace(f'"sha256:{BARE}",', '"sha256:' + "".join(list.repeat("b", 64)) + '",'),
     ]:
-        match installed_registry(json_result(JsonValue.parse(damaged))?, TypedFacts()):
+        mut document = json_result(JsonValue.parse(damaged))?
+        _ = place_seed_registry(document, "seed/source/closure.json", host_target()?)?
+        match installed_registry(document, TypedFacts()):
             Ok(_) => return Err("a seed library inherited unrelated payload evidence")
             Err(reason) =>
                 assert "INCAN-REGISTRY-PAYLOAD" in reason and "regenerate" in reason, reason
                 assert inherited.closure.units[0].entry in reason, reason
-    return Ok(None)
+    return assert_seed_row_diagnostics()
 
 
 pub def test_a_home_seeded_from_json_documents_gets_both_files() -> Result[None, str]:
@@ -299,4 +306,25 @@ pub def test_a_registry_row_names_the_publisher_its_issuer_records() -> Result[N
         Ok(_) => return Err("an issued unit without a publisher was recorded")
         Err(reason) => assert record.0 in reason and "crates-io/two 2.0.0 revision 12" in reason, reason
     assert read(record)? == before
+    return Ok(None)
+
+
+def assert_seed_row_diagnostics() -> Result[None, str]:
+    """The raw seed-copy boundary names the selecting entry, source file and required extern or link fact."""
+    rows = required_items(json_result(JsonValue.parse(CLOSURE))?, "units")?
+    first = required_text(rows[0], "entry")?
+    parent = required_text(rows[1], "entry")?
+    link = '"dependencies":[{"entry":\n"' + first + '"}]'
+    cases = [
+        (CLOSURE.replace('"path":\n"entries/one/artifacts/libone.rlib"', '"other":"ignored"'), "extern.path", first),
+        (CLOSURE.replace(link, '"dependencies":[{}]'), "dependencies.entry", parent),
+    ]
+    source = "seed/source/closure.json"
+    for damaged, field, entry in cases:
+        assert damaged != CLOSURE, "the malformed fixture must omit the required fact"
+        match installed_registry(json_result(JsonValue.parse(damaged))?, TypedFacts(), source=source):
+            Ok(_) => return Err("a malformed raw seed record was admitted")
+            Err(reason) =>
+                for detail in ["INCAN-REGISTRY-ROW", source, entry, field, "regenerate"]:
+                    assert detail in reason, reason
     return Ok(None)

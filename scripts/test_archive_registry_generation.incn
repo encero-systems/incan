@@ -11,15 +11,20 @@ from check_support import io_result, json_result, make_directory, read, required
 from installed_registry_files import TypedFacts, other_contract_remedy, typed_facts, write_registry
 from link_owners import LINK_OWNER_EVIDENCE, record_link_owners
 from registry_checksums import PreparedRegistrySupply
-from registry_pin_transition import OfferedRequest, prepare_registry_transition, registry_pin_transition
-from release_helpers import read_json
+from registry_pin_transition import (
+    OfferedRequest, RegistryPinTransition, prepare_registry_transition, registry_pin_transition,
+)
+from release_helpers import host_target, read_json
+from registry_rows import place_seed_registry
 from registry_profiles import require_profile_supply, require_registry_profiles
 from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
 from registry_record_fixture import write_publisher
+from seed_registry_fixture import real_seed_document, real_seed_pins
+from registry_checksums import prepare_seed_registry
 from pub::incan_registry_contract import ClosureRoots, NativeOwner, RecordCodec
 from pub::incan_registry_contract.comic_schema import OTHER_REVISION
-from release_registry_records import closure_document, read_closure, release_roots
+from release_registry_records import closure_document, read_closure, release_roots, seed_release_roots, require_root_groups
 
 const TARGET: str = "aarch64-apple-darwin"
 const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
@@ -66,7 +71,9 @@ pub def test_a_payload_reached_through_a_linked_directory_is_admitted() -> Resul
     match require_new_payload(entry(directory, artifact, "a digest of other bytes")):
         Ok(_) => return Err("a payload whose bytes differ from its producer's record was admitted")
         Err(reason) => assert "disagrees with its producer" in reason, reason
-    return assert_target_profile_transition(temporary.path())
+    assert_target_profile_transition(temporary.path())?
+    assert_real_seed_replacements(temporary.path())?
+    return assert_reused_profile_transition(temporary.path())
 
 
 pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_its_parents() -> Result[None, str]:
@@ -214,14 +221,21 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     write_closure(producer.joinpath("closure.json"), [published])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="release", seed=true,
+        target=TARGET, profile="release", seed=true, roots=[REQUESTED],
     )
     prepared = prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition))?
     receipts = prepared.issued_entries
-    assert transition.replacements(receipts)?[serde] == REQUESTED
-    assert len(transition.superseded(receipts)?) == 0
-    notes = transition.feature_notes(receipts)?
+    assert transition.replacements(receipts, {required_text(published, "entry")?})?[serde] == REQUESTED
+    assert len(transition.superseded(receipts, {required_text(published, "entry")?})?) == 0
+    notes = transition.feature_notes(receipts, {required_text(published, "entry")?})?
     assert len(notes) == 1 and "its features are no longer asked for" in notes[0] and REQUESTED in notes[0], str(notes)
+    incidental = issued_row(producer, "crates-io/serde-json", MOVED_CHECKSUM, ["old", "std"])?
+    actual_root = required_text(published, "entry")?
+    incidental_root = required_text(incidental, "entry")?
+    assert transition.replacements(receipts + [incidental], {actual_root})?[serde] == REQUESTED
+    match transition.replacements(receipts + [incidental], {actual_root, incidental_root}):
+        Ok(_) => return Err("ambiguous offered roots guessed the old feature variant")
+        Err(reason) => assert "release_roots" in reason and "separate" in reason, reason
     generation = read_json(candidate.joinpath("refreshed/closure.json"))?
     carried = sorted([required_text(row, "entry")? for row in required_items(generation, "units")?])
     assert carried == sorted([REQUESTED, label_entry("crates-io/hex")]), str(carried)
@@ -319,7 +333,7 @@ pub def test_a_moved_library_only_a_retired_chain_links_is_retired_with_it() -> 
     kept = registry_pin_transition(linked, moved, [hex])?
     assert sorted(list(kept.withdrawn.keys())) == [hex], str(list(kept.withdrawn.keys()))
     assert sorted(list(kept.entries.keys())) == sorted([itoa, serde]), str(list(kept.entries.keys()))
-    match kept.replacements([]):
+    match kept.replacements([], set()):
         Ok(_) => return Err("a moved library a kept unit links was retired without a replacement")
         Err(reason) => assert f"linked by {serde}" in reason, reason
     return Ok(None)
@@ -464,10 +478,11 @@ def assert_target_profile_transition(root: Path) -> Result[None, str]:
         legacy_rows.append(JsonValue.object({
             key: fields[key] for key in fields.keys() if key not in ["target", "kind"]
         }))
-    alternate = JsonValue.object({
+    mut alternate = JsonValue.object({
         "toolchain": JsonValue.object({"target": JsonValue.string(TARGET)}),
         "units": JsonValue.array(legacy_rows + [JsonValue.object(release_child), JsonValue.object(release_parent)]),
     })
+    _ = place_seed_registry(alternate, "seed/closure.json", TARGET)?
     require_profile_supply(alternate, pins, retired)?
     replacement = JsonValue.object({"units": JsonValue.array([child, parent, JsonValue.object(host)])})
     require_registry_profiles(replacement)?
@@ -479,8 +494,22 @@ def assert_target_profile_transition(root: Path) -> Result[None, str]:
         fields["checksum"] = JsonValue.string(ARCHIVE)
         fields["revision"] = JsonValue.string("1")
         issued.append(JsonValue.object(fields))
-    replacements = transition.replacements(issued)?
+    replacements = transition.replacements(issued, set())?
     assert len(replacements) == 2, "profile migration lost exact native bindings"
+    # A source lock can unify extra features on the actual unit that satisfies a recorded request.
+    mut expanded = json_result(with_features(issued[0], ["unified"])?.expect_object())?
+    expanded["entry"] = JsonValue.string(REQUESTED)
+    wider = JsonValue.object(expanded)
+    child_entry = required_text(child, "entry")?
+    assert transition.replacements([wider, issued[1]], set())?[child_entry] == REQUESTED
+    assert transition.replacements([wider] + issued, set())?[child_entry] == child_entry
+    mut other = json_result(with_features(wider, ["different"])?.expect_object())?
+    other["entry"] = JsonValue.string(MOVED_CHECKSUM)
+    match transition.replacements([wider, JsonValue.object(other), issued[1]], set()):
+        Ok(_) => return Err("incomparable covering native graphs guessed a feature variant")
+        Err(reason) =>
+            for detail in ["INCAN-REGISTRY-PLAN", "found 2", "features", "actual graph", REQUESTED, MOVED_CHECKSUM]:
+                assert detail in reason, reason
     return Ok(None)
 
 
@@ -616,6 +645,31 @@ def assert_publisher_records(root: Path) -> Result[None, str]:
     assert required_text(projected, "refusal")? == ""
     externs = json_result(json_result(document.require("externs"))?.expect_object())?
     assert required_text(externs[row.entry], "payload_digest")? == row.payload_digest[7:]
+    # The seed decoder and the production request gate retain exact lock and root-count refusals.
+    mut seed_fields = json_result(document.expect_object())?
+    seed_fields["locks"] = JsonValue.array([JsonValue.string(CHECKSUM)])
+    seed_fields["release_roots"] = JsonValue.object({CHECKSUM: JsonValue.array([JsonValue.string(row.entry)])})
+    source = root.joinpath("seed-closure.json").0
+    seed_roots = seed_release_roots(JsonValue.object(seed_fields), source)?
+    require_root_groups(seed_roots, {CHECKSUM: 1}, source)?
+    for count in [2, 1]:
+        mut expected: Dict[str, int] = {CHECKSUM: count}
+        if count == 1:
+            expected = {"another-lock": 1}
+        match require_root_groups(seed_roots, expected, source):
+            Ok(_) => return Err("a publisher's roots did not match its requests")
+            Err(reason) =>
+                assert "INCAN-REGISTRY-PLAN" in reason and source in reason and "release_roots" in reason and "rerun" in reason, reason
+    seed_fields["release_roots"] = JsonValue.object({"another-lock": JsonValue.array([])})
+    for invalid in [
+        JsonValue.object(seed_fields),
+        JsonValue.object({key: seed_fields[key] for key in seed_fields.keys() if key != "release_roots"}),
+        JsonValue.object({"locks": JsonValue.array([]), "release_roots": JsonValue.array([])}),
+    ]:
+        match seed_release_roots(invalid, source):
+            Ok(_) => return Err("a malformed seed root handoff was admitted")
+            Err(reason) =>
+                assert "INCAN-REGISTRY-PLAN" in reason and source in reason and "release_roots" in reason and "rerun" in reason, reason
     assert release_roots(result).is_err()
     roots = ClosureRoots(lock=CHECKSUM, entries=[row.entry])
     result.release_roots = Some([ClosureRoots(lock="another-lock", entries=[]), roots])
@@ -647,4 +701,173 @@ def assert_publisher_records(root: Path) -> Result[None, str]:
     # Restore the original valid producer fixture for the generation's own refusal check.
     result.externs = result.externs[:1]
     io_result(path.write_bytes(RecordCodec.comic([result])?))?
+    return Ok(None)
+
+
+def assert_real_seed_replacements(root: Path) -> Result[None, str]:
+    """
+    Admit the seed's real sparse rows through the candidate boundary, then plan their exact issued replacements.
+    The refused unrecorded slot is excluded; host debug stays debug and target debug migrates to release.
+    """
+    seed = root.joinpath("real-seed")
+    document = real_seed_document()?
+    make_directory(seed)?
+    for row in required_items(document, "units")?:
+        library = seed.joinpath(required_text(row, "artifact")?)
+        make_directory(library.parent())?
+        write(library, "inert planning fixture")?
+    write_json(seed.joinpath("closure.json"), document)?
+    candidate = root.joinpath("real-candidate")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({
+        "registry_units": JsonValue.string(seed.joinpath("closure.json").0),
+        "name": JsonValue.string("0.6.0-dev.16"),
+    }))?
+    admitted = prepare_seed_registry(candidate, real_seed_pins()?, [], TARGET)?
+    rows = required_items(admitted, "units")?
+    mut issued: Dict[str, JsonValue] = {}
+    for row in rows:
+        if row.get("dependencies") is None:
+            continue
+        mut fields = json_result(row.expect_object())?
+        profile = match required_text(row, "domain")?:
+            "host" => "debug"
+            _ => "release"
+        fields["profile"] = JsonValue.string(profile)
+        fields["target"] = row.get("target").unwrap_or(JsonValue.string(host_target()?))
+        fields["registry"] = JsonValue.string(ISSUER)
+        fields["revision"] = JsonValue.string("1")
+        key = required_text(row, "domain")? + "/" + required_text(row, "loaf")?
+        issued[key] = JsonValue.object(fields)
+    # Retire explicitly as a moved pin does, keeping each original seed row and its recorded optional facts.
+    planned = RegistryPinTransition(
+        entries={required_text(row, "entry")?: row for row in rows if row.get("dependencies") is not None},
+        roots=[], withdrawn={}, parents={}, demands={}, reasons={},
+    )
+    replacements = planned.replacements(list(issued.values()), set())?
+    assert len(replacements) == 6, str(replacements)
+    assert len(rows) == 7
+    # The retained refused slot is not a usable debug producer and cannot force a nonexistent replacement.
+    retained = [row for row in rows if row.get("dependencies") is None]
+    require_registry_profiles(JsonValue.object({"units": JsonValue.array(retained)}))?
+    assert_row_refusals(root, admitted, list(issued.values()), planned)?
+    return assert_seed_entry_replay(root, document)
+
+
+def assert_row_refusals(
+    root: Path, admitted: JsonValue, issued: list[JsonValue], planned: RegistryPinTransition,
+) -> Result[None, str]:
+    """Current and seed boundary failures name the real file, entry and missing field; no use-site default is allowed."""
+    row = issued[0]
+    fields = json_result(row.expect_object())?
+    missing = JsonValue.object({key: fields[key] for key in fields.keys() if key != "target"})
+    entry = required_text(row, "entry")?
+    match planned.replacements([missing] + issued[1:], set()):
+        Ok(_) => return Err("a current producer with no target acquired a seed default")
+        Err(reason) =>
+            for detail in ["INCAN-REGISTRY-ROW", "registry/closure.json", entry, "target", "regenerate"]:
+                assert detail in reason, reason
+    rows = required_items(admitted, "units")?
+    mut document = json_result(admitted.expect_object())?
+    original = json_result(rows[0].expect_object())?
+    damaged = JsonValue.object({key: original[key] for key in original.keys() if key != "target"})
+    document["units"] = JsonValue.array([damaged] + rows[1:])
+    source = root.joinpath("invalid-current/closure.json")
+    make_directory(source.parent())?
+    match write_registry(source, JsonValue.object(document), TypedFacts()):
+        Ok(_) => return Err("a current installed record accepted a missing target")
+        Err(reason) =>
+            for detail in [source.0, required_text(rows[0], "entry")?, "target", "regenerate"]:
+                assert detail in reason, reason
+    # A missing profile cannot be inferred even at seed intake.
+    raw = real_seed_document()?
+    mut bad_seed = json_result(raw.expect_object())?
+    seed_rows = required_items(raw, "units")?
+    seed_fields = json_result(seed_rows[0].expect_object())?
+    bad_seed["units"] = JsonValue.array([JsonValue.object({
+        key: seed_fields[key] for key in seed_fields.keys() if key != "profile"
+    })])
+    mut broken = JsonValue.object(bad_seed)
+    match place_seed_registry(broken, "seed/closure.json", TARGET):
+        Ok(_) => return Err("a seed row with no profile was admitted")
+        Err(reason) =>
+            for detail in ["seed/closure.json", required_text(seed_rows[0], "entry")?, "profile", "regenerate"]:
+                assert detail in reason, reason
+    return Ok(None)
+
+
+def assert_seed_entry_replay(root: Path, seed_document: JsonValue) -> Result[None, str]:
+    """An upstream seed entry without revision and a producer spelling its revision as zero are the same source."""
+    row = required_items(seed_document, "units")?[0]
+    stage = root.joinpath("replay-seed")
+    artifact = required_text(row, "artifact")?
+    make_directory(stage.joinpath(artifact).parent())?
+    write(stage.joinpath(artifact), "same compiled payload")?
+    write_closure(stage.joinpath("closure.json"), [row])?
+    candidate = root.joinpath("replay-candidate")
+    make_directory(candidate)?
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object({
+        "registry_units": JsonValue.string(stage.joinpath("closure.json").0),
+        "name": JsonValue.string("0.6.0-dev.16"),
+    }))?
+    _ = prepare_seed_registry(candidate, real_seed_pins()?, [], TARGET)?
+    producer = root.joinpath("replay-producer")
+    make_directory(producer.joinpath(artifact).parent())?
+    write(producer.joinpath(artifact), "same compiled payload")?
+    mut fields = json_result(row.expect_object())?
+    fields["target"] = JsonValue.string(host_target()?)
+    fields["revision"] = JsonValue.string("0")
+    write_closure(producer.joinpath("closure.json"), [JsonValue.object(fields)])?
+    prepared = prepare_registry_generation(candidate, "replayed", [RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="release", seed=true,
+    )], real_seed_pins()?)?
+    assert len(prepared.issued_entries) == 1
+    assert required_text(prepared.issued_entries[0], "entry")? == required_text(row, "entry")?
+    return Ok(None)
+
+
+def assert_reused_profile_transition(root: Path) -> Result[None, str]:
+    """An entirely reused release graph replaces a debug preference once, ignoring an unselected equal binding."""
+    stage = root.joinpath("reused-stage")
+    mut old = json_result(unit_row(stage, "crates-io/itoa", "source/src/lib.rs", [])?.expect_object())?
+    old["profile"] = JsonValue.string("debug")
+    mut retained: list[JsonValue] = []
+    for entry in [REQUESTED, MOVED_CHECKSUM]:
+        mut fields = json_result(issued_row(stage, "crates-io/itoa", entry, [])?.expect_object())?
+        fields["registry"] = JsonValue.string("")
+        fields["revision"] = JsonValue.string("")
+        fields["checksum"] = JsonValue.string(CHECKSUM)
+        retained.append(JsonValue.object(fields))
+    candidate = stage_candidate(root.joinpath("reused"), stage, [JsonValue.object(old)] + retained)?
+    chosen = [JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string("target")})
+        for entry in [label_entry("crates-io/itoa"), REQUESTED]]
+    selected = stage.joinpath("selected.json")
+    write_json(selected, JsonValue.object({"schema": JsonValue.string("incan.oven.closure/1"),
+        "units": JsonValue.array(chosen)}))?
+    mut manifest = json_result(read_json(candidate.joinpath("toolchain.json"))?.expect_object())?
+    manifest["registry_lock"] = JsonValue.string(selected.0)
+    write_json(candidate.joinpath("toolchain.json"), JsonValue.object(manifest))?
+    pins = fixture_pins("crates-io/itoa", CHECKSUM)
+    admitted = admitted_stage(candidate, pins)?
+    transition = registry_pin_transition(admitted, pins)?
+    producer = root.joinpath("reused-producer")
+    make_directory(producer)?
+    write_closure(producer.joinpath("closure.json"), [])?
+    prepared = prepare_registry_generation(candidate, "reused-release", [RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="release", seed=true, roots=[REQUESTED],
+    )], pins, transition=Some(transition))?
+    assert len(prepared.issued_entries) == 0
+    assert len(prepared.replacement_units) == 1
+    assert required_text(prepared.replacement_units[0], "entry")? == REQUESTED
+    selection = required_items(read_json(candidate.joinpath("reused-release/selected.json"))?, "units")?
+    assert [required_text(row, "entry")? for row in selection] == [REQUESTED]
+    # A recorded stale root cannot reach a retired row through a placement-only guess.
+    match prepare_registry_generation(candidate, "stale-root", [RegistryProducerSelection(
+        closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="release", seed=true, roots=[label_entry("crates-io/itoa")],
+    )], pins, transition=Some(transition)):
+        Ok(_) => return Err("a retired recorded root was replaced by discovery facts")
+        Err(reason) => assert "absent or retired" in reason and "INCAN-REGISTRY-ROW" in reason, reason
     return Ok(None)

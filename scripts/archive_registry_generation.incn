@@ -2,13 +2,14 @@
 
 from std.fs import Path
 from std.json import JsonValue
+from registry_rows import require_registry_rows, row_placement, row_revision, row_text, row_refusal, place_seed_registry
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from registry_checksums import checked_offer_document, checksummed_closure, is_sha256
 from installed_registry_files import typed_facts, write_registry, write_selection
-from release_helpers import manifest_string, optional_string, read_json
+from release_helpers import host_target, manifest_string, optional_string, read_json
 from release_support import digest, write_json
 from check_support import io_result, json_result, required_items
-from registry_pin_transition import RegistryPinTransition
+from registry_pin_transition import RegistryPinTransition, replacement_supply
 from registry_supply import qualify_registry_modes
 from release_paths import placed_path
 from release_registry_records import closure_document, read_closure
@@ -27,6 +28,8 @@ pub model RegistryProducerSelection:
     pub target: str
     pub profile: str
     pub seed: bool = false
+    # Exact roots the authenticated producer selected for its lock bytes, including borrowed installed roots.
+    pub roots: list[str] = []
 
 
 pub model PreparedRegistryGeneration:
@@ -36,6 +39,9 @@ pub model PreparedRegistryGeneration:
     pub closure_sha256: str
     pub selected_sha256: str
     pub issued_entries: list[JsonValue]
+    # Invocation-local admitted producer graph, retained for truthful feature notes after selection.
+    pub replacement_units: list[JsonValue] = []
+    pub replacement_roots: set[str] = set()
 
 
 @derive(Clone)
@@ -46,6 +52,7 @@ pub model RegistryEntry:
     pub external: JsonValue
     pub directory: Path
     pub artifact: Path
+    pub source: str = "registry/closure.json"
 
 
 pub def prepare_registry_generation(
@@ -72,8 +79,10 @@ pub def prepare_registry_generation(
     current = read_json(manifest)?
     old_closure = selected_document(toolchain, current, "registry_units")?
     old = read_json(old_closure)?
-    prior_entries = registry_entries(old, old_closure.parent())?
+    require_registry_rows(old, old_closure.0)?
+    prior_entries = registry_entries(old, old_closure.parent(), old_closure.0)?
     mut additions: Dict[str, RegistryEntry] = {}
+    mut producer_roots: list[str] = []
     mut carried = [row for row in closure_rows(old, "units")? if manifest_string(row, "entry")? not in retired]
     mut products: Dict[str, JsonValue] = {}
     # A retired entry the candidate pins compile again under the same identity, from their own source binding.
@@ -83,17 +92,20 @@ pub def prepare_registry_generation(
             products[key] = prior_entries[key].external
     mut facts = typed_facts(old_closure)?
     for producer in producers:
+        producer_roots.extend(producer.roots)
         # The release's published seed, which predates typed records, wrote the earlier JSON document.
         mut result = JsonValue.null()
         if producer.seed:
             result = read_json(producer.closure)?
+            _ = place_seed_registry(result, producer.closure.0, host_target()?)?
         else:
             typed = read_closure(producer.closure)?
             facts.add_owners(typed.units)
             result = closure_document(typed)?
+        require_registry_rows(result, producer.closure.0)?
         require_compiled_selection(result, producer)?
         new = checksummed_closure(result, pins)?
-        entries = registry_entries(new, producer.closure.parent())?
+        entries = registry_entries(new, producer.closure.parent(), producer.closure.0)?
         for unit in closure_rows(new, "units")?:
             entry = manifest_string(unit, "entry")?
             if entry in retired:
@@ -127,12 +139,18 @@ pub def prepare_registry_generation(
     if len(retired) != 0 or offers is not None:
         closure = checksummed_closure(closure, pins)?
     issued_entries = issued_entry_receipts(additions)?
+    mut replacement_units: list[JsonValue] = []
+    if transition.is_some():
+        replacement_units = replacement_supply(
+            closure_rows(closure, "units")?, set(list(additions.keys())), producer_roots,
+            toolchain.joinpath(generation).joinpath("closure.json").0,
+        )?
     replacements: Option[Dict[str, str]] = match transition:
-        Some(planned) => Some(planned.replacements(issued_entries)?)
+        Some(planned) => Some(planned.replacements(replacement_units, set(producer_roots))?)
         None => None
     # An offered entry the offers now ask for with other features leaves the selection without a replacement.
     if let Some(planned) = transition:
-        for entry in planned.superseded(issued_entries)?:
+        for entry in planned.superseded(replacement_units, set(producer_roots))?:
             withdrawn.add(entry)
     # A rebound entry keeps its place in the selection.
     withdrawn = set([entry for entry in list(withdrawn) if entry not in rebound])
@@ -155,6 +173,8 @@ pub def prepare_registry_generation(
         closure_sha256=digest(new_closure)?,
         selected_sha256=digest(new_selection)?,
         issued_entries=issued_entries,
+        replacement_units=replacement_units,
+        replacement_roots=set(producer_roots),
     ))
 
 
@@ -178,7 +198,8 @@ pub def select_publisher_view(toolchain: Path, generation: str, retired: set[str
     current = read_json(manifest)?
     old_closure = selected_document(toolchain, current, "registry_units")?
     old = read_json(old_closure)?
-    prior_entries = registry_entries(old, old_closure.parent())?
+    require_registry_rows(old, old_closure.0)?
+    prior_entries = registry_entries(old, old_closure.parent(), old_closure.0)?
     mut closure_fields = json_result(old.expect_object())?
     closure_fields["units"] = JsonValue.array(
         [row for row in closure_rows(old, "units")? if manifest_string(row, "entry")? not in retired],
@@ -243,9 +264,12 @@ def issued_entry_receipts(entries: Dict[str, RegistryEntry]) -> Result[list[Json
         selected = entries[entry]
         mut fields: Dict[str, JsonValue] = {}
         for name in ["entry", "loaf", "version", "registry", "revision", "checksum", "domain", "profile", "target", "name", "crate_hash"]:
-            fields[name] = JsonValue.string(manifest_string(selected.row, name)?)
+            value = match name:
+                "revision" => row_revision(selected.row, selected.source)?
+                _ => row_text(selected.row, name, selected.source)?
+            fields[name] = JsonValue.string(value)
         fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in closure_features(selected.row)?])
-        fields["payload_sha256"] = JsonValue.string(manifest_string(selected.external, "payload_digest")?)
+        fields["payload_sha256"] = JsonValue.string(external_text(selected.external, "payload_digest", selected.row, selected.source)?)
         listed.append(JsonValue.object(fields))
     return Ok(listed)
 
@@ -263,31 +287,37 @@ def require_compiled_selection(result: JsonValue, producer: RegistryProducerSele
     found = [json_result(lock.expect_str())? for lock in locks]
     if sorted(found) != sorted(["sha256:" + digest for digest in producer.lock_sha256]):
         return Err("the registry producer returned different issued locks")
-    if len(closure_rows(result, "refused")?) != 0 or len(closure_rows(result, "units")?) == 0:
+    if len(closure_rows(result, "refused")?) != 0 or (
+        len(closure_rows(result, "units")?) == 0 and len(producer.roots) == 0
+    ):
         return Err("the registry producer refused or omitted selected native results")
     return Ok(None)
 
 
-def registry_entries(closure: JsonValue, directory: Path) -> Result[Dict[str, RegistryEntry], str]:
+def registry_entries(
+    closure: JsonValue, directory: Path, source: str,
+) -> Result[Dict[str, RegistryEntry], str]:
     """Join the selected rows to the existing portable layout without resolving another registry."""
     if manifest_string(closure, "schema")? != CLOSURE_SCHEMA:
         return Err(f"{directory.0}: unexpected registry closure schema")
     externs = json_result(closure.require("externs").and_then((value) => value.expect_object()))?
     mut result: Dict[str, RegistryEntry] = {}
     for row in closure_rows(closure, "units")?:
-        entry = manifest_string(row, "entry")?
+        entry = row_text(row, "entry", source)?
         if not is_sha256(entry) or entry in result or entry not in externs:
             return Err(f"{directory.0}: invalid, duplicate or missing registry entry {entry}")
         location = f"entries/sha256-{entry[7:]}"
         external = externs[entry]
-        path = manifest_string(external, "path")?
+        path = external_text(external, "path", row, source)?
         artifact = directory.joinpath(path)
         expected = f"{location}/artifacts/{artifact.name()}"
         if not path.startswith(location + "/artifacts/") or path != expected or not artifact.is_file():
             return Err(f"{directory.0}: missing or nonportable registry artifact for {entry}")
-        if manifest_string(row, "artifact")? != path:
+        if row_text(row, "artifact", source)? != path:
             return Err(f"{directory.0}: registry artifact and extern selections differ for {entry}")
-        result[entry] = RegistryEntry(row=row, external=external, directory=directory.joinpath(location), artifact=artifact)
+        result[entry] = RegistryEntry(
+            row=row, external=external, directory=directory.joinpath(location), artifact=artifact, source=source,
+        )
     if len(result) != len(externs):
         return Err(f"{directory.0}: the registry closure has unselected externs")
     return Ok(result)
@@ -298,18 +328,18 @@ pub def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
     Rejoin the ordinary compiled result to the selected regular native file at the transport boundary. The file itself
     is never a link; the directories that hold the producer's output may be reached through one.
     """
-    if entry.artifact.is_symlink() or digest(entry.artifact)? != manifest_string(entry.external, "payload_digest")?:
+    if entry.artifact.is_symlink() or digest(entry.artifact)? != external_text(entry.external, "payload_digest", entry.row, entry.source)?:
         return Err(f"{entry.artifact.0}: compiled registry payload disagrees with its producer")
     return Ok(None)
 
 
 def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[None, str]:
     """Allow an already installed entry only when its native and issued identities are unchanged."""
-    if binding_key(prior.row)? != binding_key(current.row)?:
+    if binding_key(prior.row, prior.source)? != binding_key(current.row, current.source)?:
         return Err("a registry generation changed the compiled binding of an existing entry")
-    if manifest_string(prior.row, "checksum")? != manifest_string(current.row, "checksum")?:
+    if row_text(prior.row, "checksum", prior.source)? != row_text(current.row, "checksum", current.source)?:
         return Err("a registry generation changed the source binding of an existing entry")
-    if manifest_string(prior.row, "revision")? != manifest_string(current.row, "revision")?:
+    if row_revision(prior.row, prior.source)? != row_revision(current.row, current.source)?:
         return Err("a registry generation changed the issued revision of an existing entry")
     old_artifact = prior.artifact
     new_artifact = current.artifact
@@ -338,7 +368,7 @@ def merge_registry_selection(
         None => set(list(new_entries.keys()))
     compiled_bindings: set[str] = match replacements:
         Some(_) => set()
-        None => set([binding_key(entry.row)? for entry in new_entries.values()])
+        None => set([binding_key(entry.row, entry.source)? for entry in new_entries.values()])
     for row in closure_rows(prior, "units")?:
         entry = manifest_string(row, "entry")?
         if entry not in old_entries:
@@ -350,10 +380,16 @@ def merge_registry_selection(
                 elif entry not in withdrawn:
                     selected.append(row)
             None =>
-                if binding_key(old_entries[entry].row)? not in compiled_bindings:
+                if binding_key(old_entries[entry].row, old_entries[entry].source)? not in compiled_bindings:
                     selected.append(row)
+    selected_entries = set([manifest_string(row, "entry")? for row in selected])
     for entry in sorted(list(preferred)):
-        domain = manifest_string(new_entries[entry].row, "domain")?
+        if entry in selected_entries:
+            continue
+        chosen = match new_entries.get(entry):
+            Some(value) => value
+            None => old_entries[entry]
+        domain = row_text(chosen.row, "domain", chosen.source)?
         selected.append(JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string(domain)}))
     mut fields = json_result(prior.expect_object())?
     fields["units"] = JsonValue.array(selected)
@@ -368,10 +404,11 @@ def rebinds_source(retired: JsonValue, issued: JsonValue) -> Result[bool, str]:
     return Ok(false)
 
 
-def binding_key(row: JsonValue) -> Result[str, str]:
+def binding_key(row: JsonValue, source: str) -> Result[str, str]:
     """Encode the compiled demand for exact equality, including sorted feature membership."""
-    fields = ["registry", "loaf", "version", "domain", "profile", "target"]
-    values = [optional_string(row, field)? for field in fields] + closure_features(row)?
+    placed = row_placement(row, source)?
+    fields = [row_text(row, field, source)? for field in ["registry", "loaf", "version"]]
+    values = fields + [placed.domain, placed.profile, placed.target] + closure_features(row)?
     return Ok("".join([f"{len(value)}:{value}" for value in values]))
 
 
@@ -410,3 +447,9 @@ pub def selected_document(toolchain: Path, manifest: JsonValue, key: str) -> Res
 def closure_rows(document: JsonValue, field: str) -> Result[list[JsonValue], str]:
     """Read one existing registry wire array."""
     return required_items(document, field)
+
+
+def external_text(external: JsonValue, field: str, row: JsonValue, source: str) -> Result[str, str]:
+    """An extern's required fact belongs to its selecting row, so failures name that row and its document."""
+    return external.require(field).and_then((value) => value.expect_str())
+        .map_err((error) => row_refusal(row, source, "extern." + field, error.message()))

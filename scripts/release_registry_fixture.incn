@@ -41,7 +41,7 @@ pub def assert_paired_registry(registry: Path) -> Result[None, str]:
     closure = registry.joinpath("closure.json")
     document = read_json(closure)?
     record = io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?
-    typed = installed_registry(document, typed_facts(closure)?)?
+    typed = installed_registry(document, typed_facts(closure)?, source=closure.0)?
     assert typed.comic()? == record, f"{registry.0}: the two closure files differ"
     if registry.joinpath("selected.json").is_file():
         choices = read_json(registry.joinpath("selected.json"))?

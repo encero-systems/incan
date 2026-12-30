@@ -37,6 +37,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_test_program import default_jobs, host_memory, shared_memory
+from registry_rows import JSON_HANDOFF_SEED
 from installed_registry_files import own_seed_registry
 from registry_checksums import link_seed_entries
 from release_git import command_text
@@ -651,7 +652,10 @@ pub def seed_candidate_toolchain(seed: Path, candidate: Path, private: bool = fa
     closure = registry_text(manifest, "registry_units")
     if closure != "":
         named = absolute(closure, seed.0)
-        link_seed_entries(Path(named), candidate.joinpath("registry"), receipt=private)?
+        link_seed_entries(
+            Path(named), candidate.joinpath("registry"), receipt=private,
+            seed=registry_text(manifest, "name") == JSON_HANDOFF_SEED,
+        )?
     _ = share_tree(seed.joinpath("compile-memory.crumb"), candidate.joinpath("compile-memory.crumb"))?
     share_seed_tree(seed, candidate, "loaves")?
     share_seed_generations(seed, candidate, "native")?
