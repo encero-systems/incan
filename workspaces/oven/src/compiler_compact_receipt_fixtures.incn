@@ -1,0 +1,155 @@
+"""Focused compact receipt and shared request proofs within the existing publication case."""
+
+from compiler_stored_receipts import RECEIPT_PREFIX, stage_receipt
+from compiler_graph_rows import (
+    READER_IDENTITY_PREFIX, encode_incoming, encode_reader_identity, read_incoming, read_reader_identity,
+)
+from compiler_stored_receipts import evidence_roles, REQUEST_PREFIX
+from compiler_graph_records import PublishedEvaluation, publish_evaluation, reusable_evaluation
+from compiler_graph_record_fixtures import count_prefix, request, key, required
+from pub::internal_models import ProducerRank, ProducerStage
+from pub::internal_models.records import (
+    ReadReceipt, ReadScope, ReadWitness, PreparationEvidence, RecordRequest, RecordSelection, PayloadSelection,
+    MemberSelection, RevisionEvidence, DeletedFact, AbsentFact, READ_SCHEMA,
+)
+from pub::incan_platform.store import Snapshot, snapshot, begin, commit, put, keys
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.error_text import store_result
+from pub::internal_models import encode_read_receipt
+from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.graph_crumb_fields import encode_graph_row
+from std.primitives.crumb.values import Value
+from std.primitives.hash import sha256
+from std.encoding.hex import hexlify
+from std.fs import Path
+
+
+pub def verify_compact_receipt(
+    before: Snapshot, published: PublishedEvaluation, receipt: ReadReceipt,
+) -> Result[None, str]:
+    """Verify role equality, shared identities, duplicate producer edges and old persisted-family absence."""
+    verify_incoming_size()?
+    fixture = publisher_fixture_path()
+    saved = fixture.read_text("utf-8", "strict").map_err((error) => error.message())?
+    assert saved == publisher_fixture()?, "regenerate the native fixture with this publisher's encoder"
+    current_bytes = published.snapshot
+    stored_size = len(required(current_bytes, published.receipt_key)?)
+    assert stored_size < len(encode_read_receipt(receipt)?), "stored receipt grew"
+    selected = store_result(keys(published.snapshot))?
+    assert count_prefix(selected, READER_IDENTITY_PREFIX) == 1
+    assert count_prefix(selected, REQUEST_PREFIX) == 4
+    # Shared request identities do not lose any role, even when all three digests are equal.
+    for evidence in [["a", "a", "a"], ["a", "b", "a"], ["a", "b", "c"], ["a", ""]]:
+        distinct, roles = evidence_roles(evidence)
+        assert [distinct[role] for role in roles] == evidence
+    mut repeated = receipt.clone()
+    repeated.witnesses.append(receipt.witnesses[0])
+    if let ReadWitness.Found(found, selection) = receipt.witnesses[0]:
+        mut different = found.clone()
+        different.request = RecordRequest(key=found.request.key, selection=found.request.selection,
+            byte_limit=found.request.byte_limit - 1)
+        repeated.witnesses.append(ReadWitness.Found(different, selection))
+    more = publish_evaluation(published.snapshot, "claim-again", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"checked local", repeated)?
+    assert more.edge_count == 4, "a repeated read wrote another identical producer edge"
+    assert count_prefix(store_result(keys(more.snapshot))?, REQUEST_PREFIX) == 5
+    # Earlier persisted families are invisible to the current selector and are produced in the new family.
+    earlier_base = store_result(snapshot(memory_root()))?
+    earlier = store_result(commit(put(begin(earlier_base), "incan.engine.receipt\torphan", b"earlier form")))?
+    assert reusable_evaluation(earlier, receipt.preparation.output, receipt.scope.profile)? is None
+    renewed = publish_evaluation(earlier, "claim", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"checked local", receipt)?
+    assert count_prefix(store_result(keys(renewed.snapshot))?, RECEIPT_PREFIX) == 1
+    return Ok(None)
+
+pub def witnessed_receipt() -> ReadReceipt:
+    """Build one complete receipt containing present, deleted, absent and member witnesses."""
+    scope = ReadScope(snapshot="snapshot", profile="profile")
+    present = request("present", RecordSelection.Payload(PayloadSelection(reference="payload", offset=0, length=2)))
+    deleted = request("deleted", RecordSelection.Field("value"))
+    absent = request("absent", RecordSelection.Field("value"))
+    members = request(
+        "members",
+        RecordSelection.Members(
+            MemberSelection(selector="children", order="canonical", lower="", upper="", continuation=""),
+        ),
+    )
+    return ReadReceipt(
+        schema=READ_SCHEMA,
+        scope=scope,
+        preparation=PreparationEvidence(
+            output=key("output"),
+            rank_certificate="rank-certificate",
+            selector_witnesses="selector-witnesses",
+        ),
+        witnesses=[
+            ReadWitness.Found(
+                RevisionEvidence(
+                    scope=scope,
+                    request=present,
+                    revision="present-revision",
+                    semantic_digest="value-digest",
+                ),
+                "selection-digest",
+            ),
+            ReadWitness.Deleted(DeletedFact(scope=scope, request=deleted, revision="tombstone-revision")),
+            ReadWitness.Absent(AbsentFact(scope=scope, request=absent, exclusion_digest="exclusion-digest")),
+            ReadWitness.Members(scope, members, "membership-digest", "end"),
+        ],
+        operations=4,
+        response_bytes=2,
+    )
+
+
+def verify_incoming_size() -> Result[None, str]:
+    """The new row alone is smaller for the same fact, independent of any later row or amortization."""
+    slot = "local\tidentity/1\tpackage\toutput\tchecked"
+    profile = "profile"
+    identity = encode_reader_identity(slot, profile)?
+    encoded = encode_incoming(sha256.digest(identity), "context")?
+    reference = read_incoming(encoded)?
+    assert reference.context == "context" and reference.identity == sha256.digest(identity)
+    assert read_reader_identity(identity)? == (slot, profile)
+    prior_shape = model_description(b"edgctx\x00", "incan.engine.incoming-edge/4", [
+        ModelField(identity=b"profil", name="profile", storage="string"),
+        ModelField(identity=b"reader", name="reader", storage="string"),
+        ModelField(identity=b"target", name="target_context", storage="string"),
+    ])
+    prior = encode_graph_row(b"edgctx\x00", prior_shape, [
+        required_value(b"profil", Value.Text(profile)), required_value(b"reader", Value.Text(slot)),
+        required_value(b"target", Value.Text("context")),
+    ])?
+    assert len(encoded) < len(prior), f"incoming row grew: {len(encoded)} >= {len(prior)}"
+    assert read_incoming(encoded[:len(encoded) - 1]).is_err()
+    return Ok(None)
+
+
+pub def publisher_fixture() -> Result[str, str]:
+    """Encode native-reader fixture bytes with the actual publisher and the completed-read wire encoder."""
+    mut rows: list[str] = []
+    for variant in range(2):
+        mut receipt = witnessed_receipt()
+        if variant == 1:
+            if let ReadWitness.Found(found, _) = receipt.witnesses[0]:
+                mut equal = found.clone()
+                equal.semantic_digest = equal.revision
+                receipt.witnesses[0] = ReadWitness.Found(equal, equal.revision)
+        mut transaction = begin(store_result(snapshot(memory_root()))?)
+        encoded, _ = stage_receipt(transaction, receipt)?
+        rows.append(f"wire/{variant} " + hexlify(encode_read_receipt(receipt)?))
+        rows.append(f"receipt/{variant} " + hexlify(encoded))
+        for write in transaction.writes:
+            rows.append(write.as_ref().key + " " + hexlify(write.as_ref().copy_payload()?))
+    return Ok("\n".join(rows) + "\n")
+
+
+def main() -> Result[None, str]:
+    """Regenerate the native fixture using the publisher and wire encoders, from the Oven project directory."""
+    text = publisher_fixture()?
+    _ = publisher_fixture_path().write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+    return Ok(None)
+
+
+def publisher_fixture_path() -> Path:
+    """The one saved fixture consumed by the native receipt reader and checked by the publisher test."""
+    return Path("../../loaves/compiler/internal_models_native/tests/fixtures/publisher_receipts.txt")

@@ -2,6 +2,7 @@
 
 from pub::incan_platform.trace import Operation, enter_producer, finish_producer
 from rust::std::mem import take
+from rust::std::collections import HashMap, VecDeque
 from std.fs import Path
 from std.encoding.hex import hexlify, unhexlify
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, encode_lowering_event, placed_admission, read_module_admission
@@ -60,10 +61,11 @@ def staged_module_key(origin: str, file: str, value: StagedValue) -> RecordKey:
     return body_key(PLAN_MODULE_FAMILY, origin, file, "checked", hexlify(value.payload_digest()))
 
 
-pub def folded_modules(staged: list[StagedPlan]) -> Dict[str, list[StagedPlan]]:
-    """Group this request's keyed functions by the file that owns their aggregate."""
+pub def folded_modules(mut staged: BorrowedMut[list[StagedPlan]]) -> Dict[str, list[StagedPlan]]:
+    """Move keyed functions to their owning module; the scalar staging list retains no encoded events."""
     mut modules: Dict[str, list[StagedPlan]] = {}
-    for plan in staged:
+    mut pending: VecDeque[StagedPlan] = VecDeque.from(take(staged))
+    while let Some(plan) = pending.pop_front():
         if plan.file == "" or plan.module == "":
             continue
         if plan.file not in modules:
@@ -500,7 +502,7 @@ pub def stage_plan_modules(
     selected: Option[Snapshot],
     origin: str,
     rechecked: list[str],
-    staged: list[StagedPlan],
+    mut staged: BorrowedMut[list[StagedPlan]],
     admissions: Borrowed[PlanModuleAdmissions],
     admitted: list[AdmittedPlanModule],
     cutoff: EditCutoff = EditCutoff(),
@@ -572,7 +574,10 @@ pub def stage_plan_modules(
     if len(seen) != len(admissions.scalar) + len(admissions.compact):
         return Err("module admission note has no selected page")
     for file in sorted([name for name in modules.keys()]):
-        plans = ordered_plans(modules[file])?
+        members = match HashMap.remove(modules, file):
+            Some(found) => found
+            None => []
+        plans = ordered_plans(members)?
         if len(plans) == 0:
             continue
         attempt = enter_producer("oven", "plan-module", file, "fold")
@@ -601,7 +606,7 @@ pub def stage_plan_modules(
         stage_produced_summary(prepared, origin, evaluation, key, folded_value, namespace, receipt)?
         folded.append(file)
         if file in rebuilt:
-            source.add(encode_record_key(key)?, value)
+            source.add_staged(encode_record_key(key)?, staged_value)
             carried.append(key)
             carried_namespace = max([carried_namespace, namespace])
     # 2. Every other rechecked module's earlier record describes bodies that no longer have those products.

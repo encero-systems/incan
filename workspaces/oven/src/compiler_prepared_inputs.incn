@@ -5,9 +5,11 @@ from rust::std::ops import Deref, DerefMut
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from pub::incan_platform.store.segment_data import StagedValue
+from pub::internal_models.record_scope import valid_request
 from pub::internal_models.overload_members import OVERLOAD_MEMBERS, read_method_members
 from pub::internal_models.records import (
-    ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest, RevisionEvidence, SelectedFact, selected_record_bytes,
+    ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest, RecordSelection, RevisionEvidence, SelectedFact,
+    selected_record_bytes,
 )
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
@@ -29,6 +31,11 @@ pub class PreparedBodyInput:
     pub def open(value: bytes) -> PreparedBodyInput:
         """Take the supplied bytes without projecting, hashing, or copying them until a reader needs evidence."""
         return PreparedBodyInput(physical=StagedValue.create(value))
+
+    @staticmethod
+    pub def from_staged(value: StagedValue) -> PreparedBodyInput:
+        """Share the transaction's custody cell, including its later leased extent, instead of owning another buffer."""
+        return PreparedBodyInput(physical=value)
 
     pub def length(self) -> int:
         """Return the physical extent used to authorize a complete checked-row selection."""
@@ -63,18 +70,28 @@ pub class PreparedBodyInput:
         logical = match self.projected(request.key):
             Ok(value) => value
             Err(_) => return RecordRead.Failed(ReadFault.DamagedRecord)
-        view = match logical.payload_view():
-            Ok(Some(value)) => value
-            _ => return RecordRead.Failed(ReadFault.DamagedRecord)
-        selected = match selected_record_bytes(view.0.as_bytes(), request):
-            Some(value) => value
-            None => return RecordRead.Failed(ReadFault.InvalidEvidence)
+        selected = match self.select_bytes(logical, request):
+            Ok(value) => value
+            Err(fault) => return RecordRead.Failed(fault)
         # 3. Selected ranges never replace complete-value evidence, including zero-byte payload selections.
         semantic = hexlify(logical.payload_digest())
         evidence = RevisionEvidence(
             scope=scope.clone(), request=request.clone(), revision=self.digest(), semantic_digest=semantic,
         )
         return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
+
+    def select_bytes(self, logical: StagedValue, request: Borrowed[RecordRequest]) -> Result[bytes, ReadFault]:
+        """Use admitted identity for a zero-byte selection; only consumers of actual bytes open a leased extent."""
+        if valid_request(request):
+            if let RecordSelection.Payload(selection) = request.selection:
+                if selection.length == 0 and selection.offset <= logical.payload_length():
+                    return Ok(b"")
+        view = match logical.payload_view():
+            Ok(Some(value)) => value
+            _ => return Err(ReadFault.DamagedRecord)
+        match selected_record_bytes(view.0.as_bytes(), request):
+            Some(value) => return Ok(value)
+            None => return Err(ReadFault.InvalidEvidence)
 
     pub def projected(self, key: Borrowed[RecordKey]) -> Result[StagedValue, str]:
         """Project this input under its exact owning key once. The returned shared handle keeps the logical payload

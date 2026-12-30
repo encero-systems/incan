@@ -1,8 +1,9 @@
 """Authenticate receipt frames and the rank certificates read through them."""
 
+from compiler_stored_receipts import RECEIPT_PREFIX
 from pub::incan_platform.store import Lookup, Snapshot, locate_value, read_frame
 from pub::incan_platform.store.index import Location
-from pub::internal_models import decode_read_receipt_view
+from compiler_stored_receipts import stored_receipt, snapshot_record
 from pub::internal_models.records import encode_record_key
 from std.primitives.views import MappedView
 from compiler_graph_rows import Evaluation
@@ -13,7 +14,7 @@ from pub::incan_platform.error_text import store_result
 
 pub def receipt_record_key(receipt_root: str) -> str:
     """Address the immutable receipt of one completed evaluation."""
-    return "incan.engine.receipt\t" + receipt_root
+    return RECEIPT_PREFIX + receipt_root
 
 
 pub def authenticated_receipt(selected: Snapshot, receipt_root: str) -> Result[MappedView, str]:
@@ -54,6 +55,6 @@ pub def receipt_certificate(selected: Snapshot, evaluation: Evaluation, frames: 
     mapped = match frames.frame(selected, key, "receipt-frame", Some(location))?:
         Some(found) => found
         None => return Err("selected compiler evaluation is incomplete")
-    receipt = decode_read_receipt_view(mapped)?
+    receipt = stored_receipt(mapped, (key) => snapshot_record(selected, key))?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
     return Ok(receipt.preparation.rank_certificate)

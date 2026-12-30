@@ -7,6 +7,7 @@ touches only its own, and only the home's default location loses an older genera
 from rust::std::mem import drop
 from std.fs import Path
 from bakery_generations import retire_orphaned_generations
+from bakery_records import record_key as unit_record_key
 from bakery_roots import collect
 from files import make_directory, write
 from generation_folders import folder_generation, provision_generation
@@ -16,8 +17,14 @@ from scratch import scratch_directory
 from store_path_conversion import snapshot
 from storage_admission import tree_bytes
 from store_status import status_text, store_status
-from pub::incan_platform.store import begin, commit, get, put, view_descriptor
+from pub::incan_platform.store import (
+    begin, commit, get, put, view_descriptor, FORMAT_GENERATION, UNSUFFIXED_GENERATION, keys,
+)
 from pub::incan_platform.error_text import io_result, store_result
+from compiler_compact_receipt_fixtures import witnessed_receipt
+from compiler_graph_records import publish_evaluation
+from pub::internal_models import ProducerRank, ProducerStage
+from std.encoding.hex import hexlify
 
 
 def located(location: Path, source: str, generation: int) -> BakeryLocation:
@@ -161,6 +168,8 @@ pub def test_a_collection_touches_only_its_own_generation() -> Result[None, str]
     location = scratch.path().joinpath("bakery")
     older = located(location, "config", 4)
     newer = located(location, "config", 6)
+    assert FORMAT_GENERATION > UNSUFFIXED_GENERATION, "compact records reuse the released store generation"
+    verify_released_store_isolation(scratch.path().joinpath("released"))?
     for turn in range(3):
         store_record(older.path, f"older-{turn}", "four")?
         store_record(newer.path, f"newer-{turn}", "six")?
@@ -271,4 +280,50 @@ pub def test_each_generation_binds_the_home_view_through_its_own_file() -> Resul
         None => return Err("a configured location bound no view")
     assert home.joinpath("bakery-g6.view").is_file(), "generation 6 bound no view file of its own"
     assert not home.joinpath("bakery.view").exists(), "generation 6 wrote generation 4's view file"
+    return Ok(None)
+
+
+def file_contents(directory: Path, prefix: str = "") -> Result[list[str], str]:
+    """The exact filenames and complete bytes of a released store, excluding another generation's directory."""
+    mut found: list[str] = []
+    for entry in directory.iterdir().map_err((error) => error.message())?:
+        if prefix == "" and folder_generation(entry.name()) is not None:
+            continue
+        name = prefix + entry.name()
+        if entry.is_dir() and not entry.is_symlink():
+            found.extend(file_contents(entry, name + "/")?)
+        else:
+            data = entry.read_bytes().map_err((error) => error.message())?
+            found.append(name + " " + hexlify(data))
+    return Ok(sorted(found))
+
+
+def verify_released_store_isolation(location: Path) -> Result[None, str]:
+    """Build and collect in the current generation beside released pointer/value/evaluation/receipt/edge records."""
+    home = location.joinpath("home")
+    make_directory(home)?
+    older = select_bakery(location.0, Ok(home), UNSUFFIXED_GENERATION)?
+    released = [
+        "incan.engine.output/2\tprofile\tfamily\tidentity-profile\torigin\tidentity\tfacet",
+        "family\tidentity-profile\torigin\tidentity\tfacet\tcontext",
+        "incan.engine.evaluation\tprior", "incan.engine.receipt\tprior", "incan.engine.edge-in/3\tprior",
+        unit_record_key("prior-baked-unit"),
+    ]
+    for key in released:
+        store_record(older.path, key, "released bytes")?
+    before = file_contents(location)?
+    current = select_bakery(location.0, Ok(home))?
+    assert current.generation == FORMAT_GENERATION and current.path.0 != older.path.0
+    _ = provision_generation(current.resolved(), current.generation)?
+    empty = store_result(snapshot(current.path))?
+    assert len(store_result(keys(empty))?) == 0, "the current store inherited released bindings"
+    published = publish_evaluation(empty, "claim", ProducerRank(namespace=2,
+        stage=ProducerStage.CheckBody, dependency=3), b"newly built", witnessed_receipt())?
+    drop(published)
+    drop(empty)
+    _ = collect(current.path, 0)?
+    current_keys = store_result(keys(store_result(snapshot(current.path))?))?
+    for key in released:
+        assert key not in current_keys, f"the current store inherited {key}"
+    assert file_contents(location)? == before, "a current build or collection changed released files"
     return Ok(None)

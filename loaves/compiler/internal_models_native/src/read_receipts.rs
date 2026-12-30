@@ -1,4 +1,5 @@
-//! Typed completed-read Crumb rows shared by compiler workers and the engine graph publisher.
+//! Completed-read wire envelopes shared by compiler workers and the request coordinator.
+//! Persisted engine receipts use the distinct compact form in `stored_read_receipts`.
 
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{
@@ -16,7 +17,7 @@ pub const RECEIPT_SCHEMA: &str = "incan.engine.read-receipt/3";
 const SELECTOR: &[u8] = b"readrc\x00";
 
 /// Each receipt commits the selected scope, producing activation, exact reads and measured work.
-fn description() -> Description {
+pub(crate) fn description() -> Description {
     let witnesses = format!("list<tuple<string,{REQUEST_TYPE},list<string>>>");
     model_description(
         SELECTOR,
@@ -35,7 +36,7 @@ fn description() -> Description {
     )
 }
 
-/// Persist every completed witness, including a valid zero-read activation.
+/// Encode every completed witness for transport, including a valid zero-read activation.
 pub fn encode_read_receipt(receipt: &ReadReceipt) -> Result<Vec<u8>, String> {
     encode_record_key(&receipt.preparation.output)?;
     let witnesses = receipt
@@ -287,6 +288,7 @@ mod tests {
         assert!(legacy_truncated.is_err());
         assert_eq!(decode_read_receipt_view(&fixture_view(truncated)?), legacy_truncated);
 
+        crate::stored_read_receipts::verify_publisher_receipts()?;
         let mut unsupported = expected;
         unsupported.schema = "unknown-read-receipt".into();
         let unknown_schema = encode_read_receipt(&unsupported)?;

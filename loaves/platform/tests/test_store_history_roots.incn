@@ -30,7 +30,8 @@ pub def test_a_commit_writes_the_history_of_its_views_in_its_own_pack() -> Resul
     before = [store_result(snapshot(store, name))? for name in names]
     updated = store_result(commit_group([put(begin(view), "value", b"next") for view in before]))?
     written = len(store_io_result(page_directory(store).store_children())?) - packs
-    assert written == 1, f"one commit wrote {written} index packs"
+    # Bounded main-index output closes before history; all three views still share each equal pack.
+    assert written == 2, f"expected one main pack and one shared history pack, wrote {written}"
     for view in before:
         prior = store_result(acquire_revision(store, view.view, current_revision(view), policy))?
         assert prior.generation < updated.generation, f"{view.view} was not replaced"

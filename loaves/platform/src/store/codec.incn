@@ -62,9 +62,31 @@ model SegmentEntry:
     inline_value: bool
 
 
+model DirectoryWork:
+    """Constant-size process total for directory input rows."""
+
+    rows: int = 0
+
+
+static DIRECTORY_WORK: DirectoryWork = DirectoryWork()
+
+
+pub def directory_work() -> int:
+    """Return the number of input rows processed during canonical directory construction."""
+    return DIRECTORY_WORK.rows
+
+
 pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[SegmentData, FrameIndex], StoreError]:
-    """Index each distinct frame and keep a handle to its payload for the canonical write."""
-    mut entries: Dict[str, SegmentEntry] = {}
+    """
+    1. Capture bounded row metadata while borrowing shared payloads.
+    2. Sort locator, full key and digest coordinates, keeping the final supplier of each equal frame.
+    3. Emit the canonical directory and shared frame handles without inserting text-map entries.
+
+    The caller bounds row metadata by its segment group. Equal frame identities encode once.
+    """
+    # 1. Capture row coordinates without making another encoded payload owner.
+    mut entries: list[SegmentEntry] = []
+    mut order: list[tuple[str, str, str, int]] = []
     mut uses_value_digests = false
     for position in range(len(writes)):
         let write: Borrowed[Write] = writes[position].as_ref()
@@ -75,17 +97,30 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
         inline_value = not write.legacy_digest and write.kind == KIND_VALUE
         uses_value_digests = uses_value_digests or inline_value
         digest = match inline_value:
-            true => frame_digest(b"", write)
-            false => frame_digest(prefix, write)
-        order = fingerprint(key) + "\t" + frame_identity(write.key, digest, write.kind == KIND_TOMBSTONE, inline_value)
+            true => frame_digest(b"", write)?
+            false => frame_digest(prefix, write)?
+        digest_key = frame_digest_key(digest, write.kind == KIND_TOMBSTONE, inline_value)
+        order.append((fingerprint(key), write.key, digest_key, position))
         mut length = len(prefix)
         if write.kind == KIND_VALUE:
             length += write.payload_length()
-        entries[order] = SegmentEntry(
+        entries.append(SegmentEntry(
             position=position, prefix=prefix, digest=digest, length=length, inline_value=inline_value,
-        )
+        ))
+        DIRECTORY_WORK.rows += 1
 
-    ordered = sorted([order for order in entries.keys()])
+    # 2. Adjacent equal identities replace the old text map's duplicate suppression without hashing text keys.
+    mut ordered: list[tuple[str, int]] = []
+    mut previous: Option[tuple[str, str, str]] = None
+    for locator, key, digest_kind, position in sorted(order):
+        identity = (locator, key, digest_kind)
+        if previous is None or previous != Some(identity):
+            ordered.append((locator, position))
+            previous = Some(identity)
+        else:
+            # The public encoder keeps the last equal frame's supplier, including its backing failure behavior.
+            ordered[len(ordered) - 1] = (locator, position)
+    # 3. Emit frames in canonical directory order, retaining only shared payload handles.
     mut buffer: list[u8] = []
     if uses_value_digests:
         append(buffer, segment_magic())
@@ -95,11 +130,11 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
     mut offset = DIRECTORY_HEADER_BYTES + len(ordered) * DIRECTORY_ROW_BYTES
     mut result = FrameIndex(keys=[], offsets=[], lengths=[], digests=[], tombstones=[], inline_values=[])
     mut frames: list[SegmentFrame] = []
-    for order in ordered:
-        entry = entries[order]
+    for locator, position in ordered:
+        entry = entries[position]
         let write: Borrowed[Write] = writes[entry.position].as_ref()
         kind = write.kind
-        append(buffer, order[:LOCATOR_BYTES].encode("utf-8"))
+        append(buffer, locator.encode("utf-8"))
         write_u64(buffer, offset)?
         write_u64(buffer, entry.length)?
         append(buffer, entry.digest)
@@ -120,12 +155,17 @@ pub def encoded_frames(writes: Borrowed[list[Rc[Write]]]) -> Result[tuple[Segmen
 
 pub def frame_identity(key: str, digest: bytes, tombstone: bool, inline_value: bool) -> str:
     """Key a complete frame by its full key, digest and digest kind."""
+    return key + "\t" + frame_digest_key(digest, tombstone, inline_value)
+
+
+pub def frame_digest_key(digest: bytes, tombstone: bool, inline_value: bool) -> str:
+    """Order a complete digest and its directory kind identically in encoding and prepared-row matching."""
     mut kind = "0"
     if tombstone:
         kind = "1"
     elif inline_value:
         kind = str(INLINE_VALUE_DIGEST_KIND)
-    return key + "\t" + hexlify(digest) + kind
+    return hexlify(digest) + kind
 
 
 pub def binding_revision(key: str, location: Location) -> str:
@@ -158,11 +198,11 @@ pub def matches_value_frame(write: Borrowed[Write], location: Location) -> Resul
     if location.length != 8 + len(key) + write.payload_length():
         return Ok(false)
     if location.inline_value:
-        return Ok(frame_digest(b"", write) == location.digest)
-    return Ok(frame_digest(frame_prefix(key)?, write) == location.digest)
+        return Ok(frame_digest(b"", write)? == location.digest)
+    return Ok(frame_digest(frame_prefix(key)?, write)? == location.digest)
 
 
-def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
+pub def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
     """The little-endian key length and full key at the start of each frame."""
     mut buffer: list[u8] = []
     write_u64(buffer, len(key))?
@@ -170,11 +210,13 @@ def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
     return Ok(buffer)
 
 
-pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
+pub def frame_digest(prefix: bytes, write: Borrowed[Write]) -> Result[bytes, StoreError]:
     """Return the SHA-256 digest of the frame prefix and, for a value frame, its payload."""
     if prefix == b"" and write.kind == KIND_VALUE:
-        return write.payload_digest()
-    return write.prefixed_digest(prefix, write.kind == KIND_VALUE)
+        return Ok(write.payload_digest())
+    return write.prefixed_digest(prefix, write.kind == KIND_VALUE).map_err(
+        (detail) => failure(StoreFailure.Integrity, write.key, detail),
+    )
 
 
 def entry_tail(kind: int, inline_value: bool) -> bytes:

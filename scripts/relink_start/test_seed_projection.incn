@@ -291,11 +291,18 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
 
 
 def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
-    """The check uses current sources, the private home's descriptor and the new driver, then removes all scratch."""
+    """Use current sources, the writer's store folder and the new driver; refuse a missing folder and remove scratch."""
     home = location.lane.joinpath("provider-home")
     oven = home.joinpath("toolchains/.generation-check/bin/incan")
-    fixture_file(oven, "#!/bin/sh\n[ \"$1\" = describe-unit ] || exit 2\n"
+    fixture_file(oven, "#!/bin/sh\n"
         + '[ "$OVEN_ENGINE_BINARY" = "$0" ] || exit 2\n'
+        + '[ "$INCAN_BAKERY" = "$INCAN_HOME/bakery" ] || exit 2\n'
+        + 'if [ "$1" = bakery ]; then\n'
+        + '  [ "$2" = status ] && [ "$3" = --format ] && [ "$4" = json ] && [ "$#" = 4 ] || exit 2\n'
+        + '  printf "query\\n" >> "$INCAN_HOME/store-queries"\n'
+        + '  cat "$INCAN_HOME/store-response"\n'
+        + '  exit "$(cat "$INCAN_HOME/store-query-code")"\nfi\n'
+        + '[ "$1" = describe-unit ] || exit 2\n'
         + 'root=${2%/workspaces/oven/src/main.incn}\n'
         + '[ "$(cat "$root/loaves/platform/loaf.toml")" = "# current Platform" ] || exit 2\n'
         + '[ "$(cd "$root/loaves/platform" && pwd -P)" = "$(cd "$INCAN_STDLIB/../platform" && pwd -P)" ] || exit 2\n'
@@ -311,7 +318,10 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
     observed = location.lane.joinpath("driver-arguments")
     # The current Platform, rather than the old installation's copy, is projected on this route.
     fixture_file(location.repo.joinpath("loaves/platform/loaf.toml"), "# current Platform\n")?
-    for code in [0, 1]:
+    for store, code in [(home.joinpath("bakery"), 0), (home.joinpath("writer store"), 1)]:
+        fixture_file(home.joinpath("store-response"), f'{{"store": "{store.0}"}}\n')?
+        fixture_file(home.joinpath("store-query-code"), "0\n")?
+        fixture_file(home.joinpath("store-queries"), "")?
         fixture_file(driver, "#!/bin/sh\n"
             + f"[ \"$INCAN_HOME\" = '{home.0}' ] || exit 2\n"
             + '[ "$SELFBUILD_HOME" = "$INCAN_HOME" ] || exit 2\n'
@@ -326,14 +336,25 @@ def bootstrap_check_outcomes(location: RelinkLocation) -> Result[None, str]:
         _ = command_text("chmod", ["755", driver.0])?
         request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
         assert check_home_bootstrap(location, request)? == code
+        assert read(home.joinpath("store-queries"))? == "query\n", "the store folder was queried more than once"
         arguments = read(observed)?.strip().split("\n")
         assert arguments[0] == "--check" and arguments[2] == "pinned-sysroot", str(arguments)
         assert arguments[3] == "--entry-module", str(arguments)
         assert arguments[4].endswith("/workspaces/oven/src/main.incn"), str(arguments)
         assert arguments[5:] == ["--toolchain-root", oven.parent().parent().0,
-                                 "--bakery-root", home.joinpath("bakery").0], str(arguments)
+                                 "--bakery-root", store.0], str(arguments)
         assert not Path(arguments[1]).exists(), "the check retained its unit description"
         assert not Path(arguments[1]).parent().exists(), "the check retained its projection"
+    # A missing answer never guesses the location or reaches the driver's check command.
+    for response, code in [('not a document\n', 0), ('{"store": ""}\n', 0), ('query refused\n', 1)]:
+        fixture_file(home.joinpath("store-response"), response)?
+        fixture_file(home.joinpath("store-query-code"), f"{code}\n")?
+        fixture_file(observed, "not checked\n")?
+        request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]
+        match check_home_bootstrap(location, request):
+            Ok(result) => assert false, f"a missing store folder reached the driver: {result}"
+            Err(_) => pass
+        assert read(observed)? == "not checked\n", "a missing store folder reached the driver's check"
     fixture_file(driver, "#!/bin/sh\n[ \"$1\" = --library-forms ] || exit 2\necho absent\n")?
     _ = command_text("chmod", ["755", driver.0])?
     request = [driver.0, home.0, oven.0, "pinned-sysroot", oven.parent().parent().0, location.lane.0]

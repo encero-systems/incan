@@ -8,7 +8,6 @@ from std.primitives.locking import LockGuard
 from pub::incan_platform.store.backing import CapturedPayload, StoreBacking
 from pub::incan_platform.store.disk import root as disk_root
 from pub::incan_platform.store.path import StoreContextRef, StoreIoError, StorePath, StorePathOps, store_context
-from pub::incan_platform.store.segment_data import SegmentData
 
 
 pub enum DiskAction(str):
@@ -120,7 +119,7 @@ pub def traced_root(base: str, stop: str = "", occurrence: int = 0, selection: s
         create_directory=create_directory,
         read_all=read_all,
         write_all=write_all,
-        write_segment=write_segment,
+        segment_written=Some(segment_written),
         children=children,
         length=length,
         copy=copy,
@@ -218,11 +217,9 @@ def write_all(_context: StoreContextRef, path: str, data: bytes) -> Result[None,
     return written(path)
 
 
-def write_segment(_context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
-    """Use the native disk frame writer and trace the bytes it actually wrote."""
-    digest = disk_root(path).store_write_segment(data).map_err((error) => error.detail)?
-    written(path)?
-    return Ok(digest)
+def segment_written(_context: StoreContextRef, path: str, _digest: str) -> Result[None, str]:
+    """Trace an already successful disk segment write using only its completed placement and content name."""
+    return written(path)
 
 
 def children(_context: StoreContextRef, path: str, maximum: int) -> Result[Option[list[str]], str]:

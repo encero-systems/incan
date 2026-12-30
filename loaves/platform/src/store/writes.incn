@@ -1,0 +1,27 @@
+"""Stage transaction writes without changing their shared immutable payload custody."""
+
+from rust::std::rc import Rc
+from rust::std::vec import Vec
+from loaf.store import Transaction
+from loaf.store.codec import EXPECT_ANY, KIND_VALUE, KIND_TOMBSTONE, Write
+
+
+pub def put(transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> Transaction:
+    """`transaction` with a value written under `key`, valid only while `expect` holds at commit."""
+    mut next, _ = transaction, 0
+    stage_put(next, key, value, expect)
+    return next
+
+pub def delete(transaction: Transaction, key: str) -> Transaction:
+    """`transaction` with a tombstone written under `key`."""
+    mut next, _ = transaction, 0
+    stage_delete(next, key)
+    return next
+
+pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
+    """Give the transaction a shared handle to one newly staged value."""
+    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=expect)))
+
+pub def stage_delete(mut transaction: Transaction, key: str) -> None:
+    """Give the transaction a shared handle to one newly staged tombstone."""
+    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))

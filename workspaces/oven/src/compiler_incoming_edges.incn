@@ -1,0 +1,74 @@
+"""Derive stable incoming keys from the facts reverse readers actually observe."""
+
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_graph_rows import (
+    OutgoingEdge, encode_reader_identity, encode_incoming, READER_IDENTITY_PREFIX,
+)
+from pub::incan_platform.store import Transaction, stage_put
+from pub::incan_platform.store.segment_data import StagedValue
+from pub::incan_platform.store.staged_values import stage_value
+from compiler_graph_readers import record_slot
+from pub::internal_models.records import encode_record_key
+from std.primitives.hash import sha256
+from std.encoding.hex import hexlify
+
+
+pub def stage_incoming(
+    mut transaction: Transaction, reader: str, profile: str, edges: list[OutgoingEdge],
+) -> Result[int, str]:
+    """Write one reader identity when it has edges, then one row per distinct producer fact."""
+    if len(edges) == 0:
+        return Ok(0)
+    slot = record_slot(reader)?
+    value = StagedValue.create(encode_reader_identity(slot, profile)?)
+    identity = value.payload_digest()
+    key = READER_IDENTITY_PREFIX + hexlify(identity)
+    if key not in transaction.identities:
+        stage_value(transaction, key, value)
+        transaction.identities.add(key)
+    incoming = incoming_keys(edges, hexlify(identity))?
+    mut written: set[str] = set()
+    for index in range(len(edges)):
+        if incoming[index] not in written:
+            stage_put(transaction, incoming[index], encode_incoming(
+                identity, edges[index].request.key.context,
+            )?)
+            written.add(incoming[index])
+    return Ok(len(written))
+
+
+pub def incoming_keys(edges: list[OutgoingEdge], reader_identity: str = "") -> Result[list[str], str]:
+    """
+    One key per distinct producer slot, exact context, absence category and reader/profile identity.
+    Absence remains distinct for Rust rebinding. Other selections and byte limits stay in the receipt.
+    Sorted context ordinals preserve stable edge slots when an evaluation replaces its target contexts.
+    """
+    if len(edges) == 0:
+        return Ok([])
+    identity = match reader_identity == "":
+        true => hexlify(sha256.digest(encode_reader_identity(record_slot(edges[0].reader)?, edges[0].profile)?))
+        false => reader_identity
+    mut reads: list[str] = []
+    mut targets: list[str] = []
+    mut by_read: Dict[str, set[str]] = {}
+    for edge in edges:
+        target = encode_record_key(edge.request.key)?
+        # Rust absence rebinding queries this category from keys without opening reader bodies.
+        category = match edge.kind == "absent":
+            true => "absent"
+            false => "read"
+        read = f"{record_slot(target)?}\t{category}\t{identity}"
+        mut seen = by_read.get(read).unwrap_or(set())
+        seen.add(target)
+        by_read[read] = seen
+        reads.append(read)
+        targets.append(target)
+    mut places: Dict[str, Dict[str, int]] = {}
+    for read in by_read.keys():
+        ordered = sorted([target for target in by_read[read]])
+        places[read] = {ordered[position]: position for position in range(len(ordered))}
+    mut keys: list[str] = []
+    for index in range(len(reads)):
+        place = places[reads[index]][targets[index]]
+        keys.append(f"{REVERSE_EDGE}\t{reads[index]}\t{place}")
+    return Ok(keys)

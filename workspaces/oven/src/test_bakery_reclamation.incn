@@ -11,7 +11,7 @@ from bakery import claim, find, find_earlier_executable_payload, seal, staging, 
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from bakery_records import claim_file, staging_root
-from bakery_roots import collect, project_roots, register_root, unit_facts
+from bakery_roots import collect, collection_preview, project_roots, register_root, unit_facts
 from bakery_registration import Registration, unit_uses
 from pub::incan_platform.store.files import observe_work
 from pub::incan_platform.trace import Clock, Operation, WorkObserver, begin as begin_span
@@ -26,6 +26,7 @@ from publication import publish_binary
 from darwin_debug_positions import mapped_link_input
 from scratch import scratch_directory
 from unit_freshness import fingerprint
+from storage_admission import Reservation, reservations_root
 from pub::incan_platform.error_text import io_result, store_result
 
 static store_work: dict[str, int] = {}
@@ -329,26 +330,90 @@ def digest_of(prefix: str) -> str:
 
 pub def test_an_idle_compiler_exchange_pins_no_link_input() -> Result[None, str]:
     """
-    A resident native compiler keeps its exchange and the claim it is named by for its whole life, idle or busy. A bake
-    it serves holds its own reserved claim, so the exchange pins no link input: an unread input leaves and the exchange
-    stays.
+    An idle native exchange pins no link input. Collection accounts modern and legacy staging by its recorded claim:
+    held owners survive, ended owners leave, and unrecorded or unknown owners stay with their bytes and reason.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
     loose = link_input(store, digest_of("d6"), "o")?
     owner = digest_of("d7")
-    exchange = staging_root(store).joinpath(f"{owner}.native-compiler-idle")
-    make_directory(exchange)?
     claim_path = claim_file(store, owner)
     make_directory(claim_path.parent())?
     worker = io_result(claim_path.lock_exclusive())?
-    inputs = collect(store, 0)?.link_inputs
-    held = exchange.is_dir()
+    exchange = staging_fixture(store, f"{owner}.native-compiler-idle", "modern active")?
+    idle = collect(store, 0)?
+    assert idle.link_inputs.deferred == "", f"an idle exchange pinned link inputs: {idle.link_inputs.deferred}"
+    assert not loose.exists() and exchange.is_dir(), "an idle exchange lost its staging or kept an unread input"
+    modern_ended = staging_fixture(store, f"{digest_of("d8")}.native-compiler-ended", "modern ended")?
+    legacy_ended = staging_fixture(store, ".native-compiler-ended", "legacy ended")?
+    legacy_active = staging_fixture(store, ".native-compiler-active", "legacy active")?
+    unknown = staging_fixture(store, ".native-compiler-unrecorded", "legacy unrecorded")?
+    staging_reservation(store, legacy_ended, claim_file(store, digest_of("d9")).0)?
+    staging_reservation(store, legacy_active, claim_path.0)?
+    ended_bytes = len("modern ended") + len("legacy ended")
+    active_bytes = len("modern active") + len("legacy active")
+    unknown_bytes = len("legacy unrecorded")
+    preview = collection_preview(store)?.collectable
+    assert preview.staging == 2 and preview.staging_bytes == ended_bytes
+    during = collect(store, 0)?
+    assert during.link_inputs.deferred != "", "a held reservation failed to protect its pending link inputs"
+    assert during.staging_cleared == 2 and during.staging_bytes == ended_bytes
+    assert not modern_ended.exists() and not legacy_ended.exists()
+    assert exchange.is_dir() and legacy_active.is_dir(), "collection removed a live compiler's exchange"
+    retained = during.staging_retained
+    assert len(retained) == 3
+    assert len([entry for entry in retained if entry.live]) == 2
+    assert len([entry for entry in retained if not entry.live]) == 1
+    assert sum([entry.bytes for entry in retained]) == active_bytes + unknown_bytes
+    assert set([entry.path.0 for entry in retained]) == set([exchange.0, legacy_active.0, unknown.0])
+    for entry in retained:
+        assert entry.bytes > 0 and entry.reason != "", f"unexplained retained staging: {entry.path.0}"
+        if entry.path == unknown:
+            assert not entry.live and "no recorded producer claim" in entry.reason
+        else:
+            assert entry.live and "claim is held" in entry.reason
     drop(worker)
-    assert inputs.deferred == "", f"an idle compiler exchange pinned the link inputs: {inputs.deferred}"
-    assert not loose.exists(), "the unread link input was kept"
-    assert held, "collection removed the exchange of a live compiler"
+    after = collect(store, 0)?
+    assert after.staging_cleared == 2 and after.staging_bytes == active_bytes
+    assert not exchange.exists() and not legacy_active.exists()
+    assert len(after.staging_retained) == 1 and not after.staging_retained[0].live
+    assert sum([entry.bytes for entry in after.staging_retained]) == unknown_bytes
+    assert unknown.is_dir(), "collection guessed ownership for unrecorded staging"
+    again = collect(store, 0)?
+    assert again.staging_cleared == 0 and again.staging_bytes == 0
+    assert sum([entry.bytes for entry in again.staging_retained]) == unknown_bytes
+    # An unopenable lock is ambiguous, not evidence that the recorded owner ended.
+    blocked_owner = digest_of("db")
+    blocked = staging_fixture(store, f"{blocked_owner}.native-compiler-blocked", "unreadable claim")?
+    blocked_claim = claim_file(store, blocked_owner)
+    make_directory(blocked_claim.parent().joinpath(f".{blocked_claim.name()}.incan.lock"))?
+    assert collection_preview(store)?.collectable.staging == 0
+    failed_lock = collect(store, 0)?
+    assert failed_lock.staging_cleared == 0 and blocked.is_dir()
+    assert len(failed_lock.staging_retained) == 2
+    for entry in failed_lock.staging_retained:
+        assert not entry.live
+        if entry.path == blocked:
+            assert "cannot observe producer claim" in entry.reason and entry.bytes == len("unreadable claim")
+    assert sum([entry.bytes for entry in failed_lock.staging_retained]) == unknown_bytes + len("unreadable claim")
     return Ok(None)
+
+
+def staging_fixture(store: Path, name: str, content: str) -> Result[Path, str]:
+    """Place one bounded staging payload whose bytes the collection must either reclaim or explain."""
+    directory = staging_root(store).joinpath(name)
+    write(directory.joinpath("in/payload"), content)?
+    return Ok(directory)
+
+
+def staging_reservation(store: Path, staged: Path, claim: str) -> Result[None, str]:
+    """Publish the current authenticated reservation form under its exact staging name, including hidden names."""
+    record = Reservation(
+        name=staged.name(), work="staging fixture", claim=claim, reserved=0, basis="exact", phase="staging", created=0,
+    )
+    directory = reservations_root(store)
+    make_directory(directory)?
+    return publish_binary(directory.joinpath(staged.name() + ".crumb"), record.encoded()?)
 
 
 pub def test_an_unsealed_bake_keeps_every_link_input() -> Result[None, str]:
@@ -368,4 +433,34 @@ pub def test_an_unsealed_bake_keeps_every_link_input() -> Result[None, str]:
     assert during.deferred != "" and kept, "a bake in progress lost a link input it may read"
     after = collect(store, 0)?.link_inputs
     assert after.deferred == "" and not loose.exists(), f"an ended bake still pinned the link inputs: {after.deferred}"
+    # A reservation with unknown ownership must not release inputs an active producer might still read.
+    unknown_input = link_input(store, digest_of("da"), "o")?
+    unknown = staging_fixture(store, ".native-compiler-unknown-owner", "unknown owner")?
+    staging_reservation(store, unknown, "")?
+    ambiguous = collect(store, 0)?
+    assert ambiguous.link_inputs.deferred != "" and unknown_input.is_file()
+    assert len(ambiguous.staging_retained) == 1 and not ambiguous.staging_retained[0].live
+    assert ambiguous.staging_retained[0].path == unknown
+    assert ambiguous.staging_retained[0].bytes == len("unknown owner")
+    blocked = staging_fixture(store, ".native-compiler-unreadable-reservation", "unreadable reservation")?
+    blocked_claim = claim_file(store, digest_of("db"))
+    make_directory(blocked_claim.parent().joinpath(f".{blocked_claim.name()}.incan.lock"))?
+    staging_reservation(store, blocked, blocked_claim.0)?
+    protected = collect(store, 0)?
+    assert protected.link_inputs.deferred != "" and unknown_input.is_file()
+    blocked_rows = [entry for entry in protected.staging_retained if entry.path == blocked]
+    assert len(blocked_rows) == 1 and not blocked_rows[0].live
+    assert blocked_rows[0].bytes == len("unreadable reservation") and "cannot observe" in blocked_rows[0].reason
+    # An invalid claim parent must also retain and explain staging instead of aborting the collection.
+    parent = store.joinpath("invalid-claim-parent")
+    write(parent, "a regular file cannot hold a claim")?
+    unavailable = staging_fixture(store, ".native-compiler-unavailable-claim", "unavailable claim parent")?
+    staging_reservation(store, unavailable, parent.joinpath("owner").0)?
+    unavailable_result = collect(store, 0)?
+    unavailable_rows = [entry for entry in unavailable_result.staging_retained if entry.path == unavailable]
+    assert unavailable.is_dir() and len(unavailable_rows) == 1 and not unavailable_rows[0].live
+    assert unavailable_rows[0].bytes == len("unavailable claim parent")
+    assert "cannot prepare producer claim" in unavailable_rows[0].reason
+    assert "ownership is ambiguous" in unavailable_rows[0].reason
+    assert unavailable_result.link_inputs.deferred != "" and unknown_input.is_file()
     return Ok(None)

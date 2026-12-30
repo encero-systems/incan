@@ -1,5 +1,6 @@
 """Replay the measured request's semantic graph selections against the committed index for each selection."""
 
+from compiler_stored_receipts import RECEIPT_PREFIX
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from std.fs import Path
@@ -8,7 +9,8 @@ from std.json import JsonValue
 from pub::incan_platform.store import Snapshot, get, lookup_members, read_manifest
 from pub::incan_platform.store.codec import binding_revision
 from pub::incan_platform.store.index import Location, find
-from pub::internal_models import decode_read_receipt
+from compiler_stored_receipts import stored_receipt, snapshot_record, receipt_request_keys
+from compiler_receipt_projections import authenticated_receipt
 from pub::internal_models.overload_members import OVERLOAD_MEMBERS
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordRequest, RecordSelection, encode_record_key
 from compiler_graph_rows import read_evaluation
@@ -20,7 +22,7 @@ from json_fields import array_value, required_int, required_items, required_text
 from store_path_conversion import store_path
 from pub::incan_platform.error_text import store_result
 
-const RECEIPT_KEY_PREFIX: str = "incan.engine.receipt\t"
+const RECEIPT_KEY_PREFIX: str = RECEIPT_PREFIX
 
 
 pub model GraphFrames:
@@ -60,7 +62,8 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
                 return Err("capture belongs to another bakery or lacks a revision")
         if role not in [
             "capture-mode", "program-handle", "standalone-selector", "baked-unit", "bakery-name", "output-slot",
-            "reverse-edge", "evaluation", "evaluation-digest", "evaluation-frame", "evaluation-value", "receipt-frame",
+            "reverse-edge", "reader-identity", "receipt-request", "evaluation", "evaluation-digest",
+            "evaluation-frame", "evaluation-value", "receipt-frame",
             "retained-evaluation",
             "witness", "retired-outgoing-edge", "bakery-staging-estimate", "cutoff-trust", "namespace-order",
             "source-documentation", "source-feature", "source-header", "source-tree", "source-positions",
@@ -218,7 +221,7 @@ def select_graph_frames(
             if live and found.tombstone:
                 return Err(f"selected graph value is deleted: {key}")
             if role == "receipt-frame":
-                _ = receipts.read(selected, key)?
+                _ = receipts.read(selected, key, result)?
             if role == "evaluation" and not found.tombstone:
                 evaluation = read_evaluation(required_value(selected, key)?)?
                 if evaluation_record_key(evaluation.profile, evaluation.output) != key:
@@ -244,7 +247,7 @@ def select_witness_frames(
     ordinal = int(ordinal_text)
     # Only the first two delimiters belong to the event. The canonical key can end in an empty field.
     key = selection[len(fields[0]) + len(ordinal_text) + 2:]
-    receipt = receipts.read(selected, RECEIPT_KEY_PREFIX + fields[0])?
+    receipt = receipts.read(selected, RECEIPT_KEY_PREFIX + fields[0], result)?
     selected_receipt = receipt.as_ref()
     if ordinal >= len(selected_receipt.witnesses) or str(ordinal) != ordinal_text:
         return Err("graph witness ordinal is outside its receipt")
@@ -289,7 +292,7 @@ class ReceiptViews:
 
     by_view: Dict[str, Rc[ReadReceipt]] = {}
 
-    pub def read(mut self, selected: Snapshot, key: str) -> Result[Rc[ReadReceipt], str]:
+    pub def read(mut self, selected: Snapshot, key: str, mut result: GraphFrames) -> Result[Rc[ReadReceipt], str]:
         """Authenticate the selected content root once, sharing the immutable receipt across its witnesses."""
         if not key.startswith(RECEIPT_KEY_PREFIX) or len(key) != len(RECEIPT_KEY_PREFIX) + 64:
             return Err(f"invalid graph receipt key {key}")
@@ -300,7 +303,12 @@ class ReceiptViews:
         payload = required_value(selected, key)?
         if hexlify(sha256.digest(payload)) != key[len(RECEIPT_KEY_PREFIX):]:
             return Err("graph receipt payload differs from its content root")
-        receipt = Rc.new(decode_read_receipt(payload)?)
+        mapped = authenticated_receipt(selected, key[len(RECEIPT_KEY_PREFIX):])?
+        for reference in receipt_request_keys(mapped)?:
+            match frame_location(selected, reference)?:
+                Some(found) if not found.tombstone => add_frame(result, reference, found)
+                _ => return Err("graph receipt has an absent request reference")
+        receipt = Rc.new(stored_receipt(mapped, (request) => snapshot_record(selected, request))?)
         self.by_view[identity] = receipt.clone()
         return Ok(receipt)
 

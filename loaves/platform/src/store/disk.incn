@@ -1,6 +1,6 @@
 """Disk placement for the shared segment-store engine."""
 
-from rust::std::fs import File, metadata, read_dir
+from rust::std::fs import OpenOptions, metadata, read_dir
 from rust::std::io import ErrorKind
 from rust::std::path import Path as RustPath
 from rust::incan_std_primitives::file_status import FileStatus
@@ -33,7 +33,6 @@ def _operations() -> StorePathOps:
         create_directory=_create_directory,
         read_all=_read_all,
         write_all=_write_all,
-        write_segment=_write_segment,
         children=_children,
         length=_length,
         copy=_copy,
@@ -110,9 +109,17 @@ def _write_all(_context: StoreContextRef, path: str, data: bytes) -> Result[None
     return _path(path).write_all(data)
 
 
-def _write_segment(_context: StoreContextRef, path: str, data: SegmentData) -> Result[str, str]:
-    """Write large frames directly and coalesce small writes in a bounded host buffer."""
-    file = File.create(path).map_err((error) => str(error))?
+pub def write_segment(
+    _context: StoreContextRef, path: str, data: SegmentData, create_new: bool = false,
+) -> Result[str, str]:
+    """Stream with a bounded host buffer; exclusive private creation atomically refuses existing files or links."""
+    mut options = OpenOptions.new()
+    options.write(true)
+    if create_new:
+        options.create_new(true)
+    else:
+        options.create(true).truncate(true)
+    file = options.open(path).map_err((error) => str(error))?
     return data.write_file(file)
 
 

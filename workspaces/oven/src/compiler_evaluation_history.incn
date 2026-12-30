@@ -3,15 +3,23 @@ Where a compiler evaluation whose slot moved on can still be read: the committed
 moved on, or the current view while another slot's current evaluation still reads its record.
 """
 
+from compiler_graph_rows import READER_IDENTITY_PREFIX
 from rust::std::mem import drop
+from std.primitives.hash import sha256
+from std.encoding.hex import hexlify
 from compiler_graph_readers import (
     REVERSE_EDGE, current_reader, decode_record_key, record_slot, required_value, reverse_prefix, slot_index_key,
 )
-from compiler_graph_rows import read_evaluation, read_incoming, read_pointer
+from compiler_graph_rows import (
+    IncomingEdge, read_evaluation, read_incoming, read_pointer, read_reader_identity, evaluation_record_key,
+)
 from compiler_receipt_projections import receipt_record_key
+from compiler_shared_records import settle_shared_records, mark_receipt_changed
 from graph_read_demands import note_graph_demand
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Snapshot, Transaction, begin, get, keys_with_prefix, stage_delete, stage_put
+from pub::incan_platform.store import (
+    Snapshot, Transaction, begin, get, keys_with_prefix, stage_delete, stage_put,
+)
 from pub::incan_platform.store import view_snapshot
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, Write
 from pub::incan_platform.store.historical_views import historical_view
@@ -20,7 +28,6 @@ from pub::incan_platform.store.record_rows import StoreRow
 from std.primitives.crumb.values import Value
 
 
-const EVALUATION_PREFIX: str = "incan.engine.evaluation\t"
 const HISTORY_PREFIX: str = "incan.engine.evaluation-history/1\t"
 # The generation that still holds an evaluation which left the current view, keyed by its evaluation key.
 pub const RETAINED_PREFIX: str = "incan.engine.evaluation-history/1\tretained\t"
@@ -76,6 +83,7 @@ pub def stage_superseded(
         if publishes(transaction, staged, prior.output):
             if not publishes(transaction, staged, prior.receipt_key):
                 stage_delete(transaction, prior.receipt_key)
+                mark_receipt_changed(transaction, prior.receipt_key)?
             continue
         # 3. A reader's witness names the exact record, so the record stays where that witness is checked.
         if has_current_reader(selected, transaction, staged, edges, prior.output)?:
@@ -84,6 +92,7 @@ pub def stage_superseded(
             stage_put(transaction, key, store_result(marked.encode(key, cells))?)
             continue
         # 4. The generation the transaction is based on is the last one in which the evaluation was current.
+        mark_receipt_changed(transaction, prior.receipt_key)?
         for record in [prior.output, prior.evaluation_key, prior.receipt_key]:
             if not publishes(transaction, staged, record):
                 stage_delete(transaction, record)
@@ -134,9 +143,14 @@ pub def settle_evaluation_history(current: Snapshot, mut home: Transaction) -> R
         selected = store_result(view_snapshot(current, entry.view))?
         mut transaction = begin(selected)
         settle_view_history(selected, transaction)?
+        others.append(transaction)
+    settle_shared_records(current, home, others)?
+    mut changed: list[Transaction] = []
+    while len(others) > 0:
+        transaction = others.pop()
         if len(transaction.writes) > 0:
-            others.append(transaction)
-    return Ok(others)
+            changed.append(transaction)
+    return Ok(changed)
 
 
 pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
@@ -147,9 +161,7 @@ pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) ->
     2. A kept evaluation whose slot names it again, or that has left the view, needs its mark no longer.
     3. A kept evaluation that no current evaluation reads any more leaves with its value and receipt. Collection keeps
        no generation by age, so the one that holds it expires in the same collection, and no retained row follows.
-    Before these, a receipt no evaluation of the view names leaves.
     """
-    settle_unnamed_receipts(selected, transaction)?
     rows = store_result(keys_with_prefix(selected, HISTORY_PREFIX))?
     if len(rows) == 0:
         return Ok(None)
@@ -162,31 +174,6 @@ pub def settle_view_history(selected: Snapshot, mut transaction: Transaction) ->
                 stage_delete(transaction, key)
         elif key.startswith(READ_PREFIX):
             settle_kept(selected, transaction, staged, key)?
-    return Ok(None)
-
-
-def settle_unnamed_receipts(selected: Snapshot, mut transaction: Transaction) -> Result[None, str]:
-    """
-    Remove the receipts no evaluation of the view names. A receipt is reached only through the evaluation that names
-    it, so one that none names is never read again; an earlier Oven left one in the view each time a slot published
-    its record again.
-
-    Each evaluation names its own receipt, so only a view holding more receipts than evaluations holds such a receipt,
-    and only that view's evaluations are read. A view without evaluations is staging space whose receipts other
-    records name, and stays as it is.
-    """
-    evaluations = store_result(keys_with_prefix(selected, EVALUATION_PREFIX))?
-    if len(evaluations) == 0:
-        return Ok(None)
-    receipts = store_result(keys_with_prefix(selected, receipt_record_key("")))?
-    if len(receipts) <= len(evaluations):
-        return Ok(None)
-    mut named: set[str] = set()
-    for key in evaluations:
-        named.add(receipt_record_key(read_evaluation(required_value(selected, key)?)?.receipt_root))
-    for key in receipts:
-        if key not in named:
-            stage_delete(transaction, key)
     return Ok(None)
 
 
@@ -208,11 +195,11 @@ def settle_kept(
     selected: Snapshot, mut transaction: Transaction, staged: Borrowed[Dict[str, int]], key: str,
 ) -> Result[None, str]:
     """Release one evaluation the current view kept for its readers once none of them reads it."""
+    evaluation_key = key[len(READ_PREFIX):]
     cells = store_result(read_shape().decode(key, required_value(selected, key)?))?
     profile, output = match (cells[0], cells[1]):
         (Value.Text(profile), Value.Text(output)) => (profile, output)
         _ => return Err(f"invalid kept compiler evaluation {key}")
-    evaluation_key = key[len(READ_PREFIX):]
     note_graph_demand("evaluation", selected, evaluation_key)
     encoded = match store_result(get(selected, evaluation_key))?:
         Some(found) => found
@@ -232,6 +219,7 @@ def settle_kept(
     evaluation = read_evaluation(encoded)?
     if evaluation.output != output or evaluation.profile != profile:
         return Err("a kept compiler evaluation has mismatched authority")
+    mark_receipt_changed(transaction, receipt_record_key(evaluation.receipt_root))?
     for record in [output, evaluation_key, receipt_record_key(evaluation.receipt_root), key]:
         stage_delete(transaction, record)
     return Ok(None)
@@ -256,7 +244,17 @@ def has_current_reader(
         encoded = match entry_value(selected, transaction, staged, indexed)?:
             Some(found) => found
             None => continue
-        edge = read_incoming(encoded, slot)?
+        reference = read_incoming(encoded)?
+        identity_key = READER_IDENTITY_PREFIX + hexlify(reference.identity)
+        if identity_key not in staged:
+            note_graph_demand("reader-identity", selected, identity_key)
+        identity = match entry_value(selected, transaction, staged, identity_key)?:
+            Some(found) => found
+            None => return Err("compiler reverse edge has no reader identity")
+        if sha256.digest(identity) != reference.identity:
+            return Err("compiler reverse edge has a mismatched reader identity")
+        reader, profile = read_reader_identity(identity)?
+        edge = IncomingEdge(reader=reader, profile=profile, context=reference.context)
         if edge.context != context:
             continue
         match staged.get(slot_index_key(edge.profile, edge.reader)):
@@ -277,7 +275,7 @@ def entry_value(
         let write: Borrowed[Write] = transaction.writes[position].as_ref()
         if write.kind == KIND_TOMBSTONE:
             return Ok(None)
-        return Ok(Some(write.copy_payload()))
+        return Ok(Some(write.copy_payload()?))
     note_graph_demand("reverse-edge", selected, indexed)
     return Ok(Some(required_value(selected, indexed)?))
 

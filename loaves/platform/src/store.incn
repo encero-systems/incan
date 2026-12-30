@@ -20,8 +20,8 @@ format bytes without naming host paths:
 - `snapshots/<generation>.<digest>.manifest`: one generation's parent, transaction and the index root of each view, in
   bytes that do not grow with the generations: the segments a generation reaches are named by its views' indexes.
 - `segments/<sha256>.seg`: immutable segments of frames: full key and value, or full key alone for a tombstone.
-- `indexes/<sha256>.pack`: each commit's new copy-on-write B+tree pages from full keys to frame locations, one pack
-  per commit (`crate.store.index`); a store written before packs also holds `indexes/<sha256>.page` files.
+- `indexes/<sha256>.pack`: immutable copy-on-write B+tree pages from full keys to frame locations.
+  Main-record publication writes bounded packs (`crate.store.index`); older stores also hold `indexes/<sha256>.page`.
 - `payloads/<aa>/<sha256>`: content-named objects, exposed as files by the disk placement.
 - `publication-staging/<transaction>/`, `locks/publication`, and `claims/<key>`.
 - `root-readers/<backing>/<lease>` and `manifest-readers/<digest>/<lease>` group exact managed leases.
@@ -116,14 +116,15 @@ from loaf.store.publication_receipt import pinned_publication
 from loaf.store.own_publications import note_own_publication
 pub from loaf.store.own_publications import begin_own_publications, end_own_publications, moved_only_by_own
 pub from loaf.store.publication_receipt import Publication
+pub from loaf.store.payload_owner import PreparedPayload
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
 
 const FORMAT: str = "incan.segment-store/4"
-# The store generation `FORMAT` belongs to. A format step raises both, and each generation's store lives in a folder of
-# its own, so toolchains of two generations share a Bakery location without reading each other's format.
-pub const FORMAT_GENERATION: int = 4
+# The toolchain record generation selects its own directory, including baked units. Physical frame formats may
+# remain equal while semantic record families change; the directory boundary still prevents cross-line reuse.
+pub const FORMAT_GENERATION: int = 5
 # The generation of every store written before generations had folders: its store is the Bakery location itself.
 pub const UNSUFFIXED_GENERATION: int = 4
 const MANAGED_FORMAT: str = "incan.segment-store/5"
@@ -284,6 +285,9 @@ pub model Snapshot:
         return Ok(pinned.finish_selection())
 
 
+pub from loaf.store.writes import put, delete, stage_put, stage_delete
+
+
 pub model Transaction:
     """Unpublished writes shared by reconciliation and publication, with leases over any prepared payloads."""
 
@@ -293,6 +297,15 @@ pub model Transaction:
     pub fork: str
     pub id: str
     pub writes: list[Rc[Write]]
+    # Producer staging visits appended writes once. Reordering or removing writes ends the append-only staging phase.
+    pub pending_cursor: int = 0
+    pub pending_groups: int = 0
+    pub pending_peak_bytes: int = 0
+    pub pending_seen: int = 0
+    pub pending_estimated_bytes: int = 0
+    pub pending_estimated_records: int = 0
+    # Membership of immutable identities already staged; payloads remain solely in writes.
+    pub identities: set[str] = set()
     pub payloads: list[PreparedPayload] = []
     pub snapshot_pins: list[Snapshot] = []
     # Requested change feeds derive their before and after revisions from this commit's selected frames.
@@ -802,26 +815,6 @@ pub def begin_compared(view: Snapshot) -> Transaction:
     return transaction
 
 
-pub def put(transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> Transaction:
-    """`transaction` with a value written under `key`, valid only while `expect` holds at commit."""
-    mut next, _ = transaction, 0
-    stage_put(next, key, value, expect)
-    return next
-
-pub def delete(transaction: Transaction, key: str) -> Transaction:
-    """`transaction` with a tombstone written under `key`."""
-    mut next, _ = transaction, 0
-    stage_delete(next, key)
-    return next
-
-pub def stage_put(mut transaction: Transaction, key: str, value: bytes, expect: int = EXPECT_ANY) -> None:
-    """Give the transaction a shared handle to one newly staged value."""
-    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_VALUE, value=value, expect=expect)))
-
-pub def stage_delete(mut transaction: Transaction, key: str) -> None:
-    """Give the transaction a shared handle to one newly staged tombstone."""
-    Vec.push(transaction.writes, Rc.new(Write.create(key=key, kind=KIND_TOMBSTONE, value=b"", expect=EXPECT_ANY)))
-
 pub def fork(view: Snapshot, name: str) -> Result[Snapshot, StoreError]:
     """
     Fork `view` at its current root, sharing its pages and excluding later source writes.
@@ -1028,7 +1021,7 @@ def stage_and_switch(
     """Install the staged group under the writer lock and switch its complete selection."""
     ensure_directory(staged)?
     publication_boundary("staging-created")
-    # 2. Stage every view before switching the manifest. Pack all new index pages into one file.
+    # 2. Stage every view in bounded packs before switching their roots together; history uses its own pack.
     writer = PageWriter()
     mut staged_roots: Dict[str, str] = {}
     for name in sorted([view for view in changed.keys()]):
@@ -1038,7 +1031,7 @@ def stage_and_switch(
             None => return Err(failure(StoreFailure.Format, name, "publication lost a pending view"))
         mut current, remaining = change
         let observed: Borrowed[RecordObservations] = observations[name]
-        staged_roots[name] = stage_view(root, current, remaining, observed, directory, writer)?
+        staged_roots[name] = stage_view(root, current, remaining, observed, directory)?
     mut histories = latest.histories.clone()
     if len(histories.as_ref()) > 0 or len(defaults) > 0:
         changed_views = [name for name in staged_roots.keys()]
@@ -1217,11 +1210,6 @@ def lease_path(view: Snapshot) -> Path:
 # ---- Payloads ----
 
 
-pub model PreparedPayload:
-    """An immutable digest with a placement lease spanning preparation through commit or abandonment."""
-
-    pub digest: str
-    pub pin: Rc[ReaderLease]
 
 
 pub def quarantine_path(root: Path, object: str) -> Result[Path, StoreError]:

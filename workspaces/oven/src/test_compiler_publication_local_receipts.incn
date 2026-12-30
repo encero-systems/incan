@@ -1,6 +1,8 @@
 """Count the local evaluation selected by both stages of one body publication."""
 
 from std.io import BytesIO
+from std.encoding.hex import hexlify
+from compiler_stored_receipts import REQUEST_PREFIX, request_identity
 from pub::incan_platform.store import (
     Snapshot, begin, commit, delete, finish_frame_reads, fork, locate_value, measure_frame_reads, put, snapshot,
 )
@@ -57,6 +59,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     assert [(entry.role, entry.key) for entry in demands] == [
         ("evaluation", published.evaluation_key),
         ("receipt-frame", published.receipt_key),
+        ("receipt-request", REQUEST_PREFIX + hexlify(request_identity(dependency)?)),
         ("evaluation-value", published.value_key),
         ("evaluation", missing),
         ("retained-evaluation", RETAINED_PREFIX + missing),
@@ -68,6 +71,9 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     assert len(exact) == 1, "the publication must name one exact physical revision"
     assert exact[0].reads == 1, f"publication reopened the local frame: {exact[0].reads} opens of {exact[0].frame_bytes} bytes"
     assert exact[0].frame_bytes > exact[0].value_bytes
+    request_key = REQUEST_PREFIX + hexlify(request_identity(dependency)?)
+    shared = [read for read in reads if read.key == request_key]
+    assert len(shared) == 1 and shared[0].reads == 1, "publication reopened its shared request frame"
 
     separate = store_result(fork(graph, "separate-publication-view"))?
     other = store_result(commit(delete(begin(separate), published.evaluation_key)))?

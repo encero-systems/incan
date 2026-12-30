@@ -5,7 +5,7 @@ from std.fs import Path
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from engine_client import admitted_installation, project_view_name, record_installation
 from home_views import REBIND_COMMAND, bind_home_view, binding_note, rebind_home_view
-from pub::incan_platform.store import HOME_VIEW, begin, commit, get, put
+from pub::incan_platform.store import HOME_VIEW, FORMAT_GENERATION, view_descriptor, begin, commit, get, put
 from store_path_conversion import snapshot
 from scratch import scratch_directory
 from files import parse_json
@@ -37,7 +37,7 @@ pub def test_each_home_binds_its_own_view_of_its_configured_bakery() -> Result[N
     match bind_home_view(third, override)?:
         Some(view) => return Err(f"an invocation's INCAN_BAKERY was bound to the home as {view}")
         None => pass
-    assert not third.joinpath("bakery.view").exists()
+    assert not third.joinpath(view_descriptor(FORMAT_GENERATION)).exists()
     return Ok(None)
 
 
@@ -58,7 +58,7 @@ pub def test_a_replaced_bakery_is_refused_with_its_recovery_and_rebind_binds_the
         Err(reason) =>
             assert "the bakery was replaced" in reason, reason
             assert f"run `{REBIND_COMMAND}`" in reason, reason
-            assert home.joinpath("bakery.view").0 in reason and shared.0 in reason, reason
+            assert home.joinpath(view_descriptor(FORMAT_GENERATION)).0 in reason and shared.0 in reason, reason
     match binding_note(home, configured)?:
         Some(note) => assert "names another bakery" in note and f"run `{REBIND_COMMAND}`" in note, note
         None => return Err("bakery status said nothing of a replaced bakery")
@@ -108,8 +108,8 @@ def bound(view: Option[str]) -> Result[str, str]:
 
 
 def field(home: Path, key: str) -> Result[str, str]:
-    """One string field of a home's `bakery.view`."""
-    text = io_result(home.joinpath("bakery.view").read_text("utf-8", "strict"))?
+    """One string field of the home descriptor for the current store generation."""
+    text = io_result(home.joinpath(view_descriptor(FORMAT_GENERATION)).read_text("utf-8", "strict"))?
     document = parse_json(text)?
     return required_text(document, key)
 
@@ -150,7 +150,9 @@ pub def test_installation_admission_lives_in_the_home_view() -> Result[None, str
     assert admitted_installation(store, "home-first", key, "another-page")? is None
     older = b'{"admission":"page-1","compiler":"older-compiler"}'
     _ = store_result(commit(put(begin(selected), key, older)))?
-    assert admitted_installation(store, "home-first", key, "page-1")? == Some("older-compiler")
+    assert admitted_installation(store, "home-first", key, "page-1")? is None
+    assert record_installation(store, "home-first", key, "page-1", "compiler-2")? == "compiler-2"
+    assert admitted_installation(store, "home-first", key, "page-1")? == Some("compiler-2")
     for other in ["home-second", HOME_VIEW]:
         match admitted_installation(store, other, key, "page-1")?:
             Some(_) => return Err(f"one home's installation admission is visible in view {other}")

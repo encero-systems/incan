@@ -71,7 +71,7 @@ pub def stage_snapshot(
     Stage one content-named `SnapshotHandle` in the owner home's own view of that physical bakery.
 
     The returned value keeps the target revision and descriptor publication leased across `Prepare` or `Evaluate`;
-    the worker receives only its digest and independently resolves `<home>/bakery.view`.
+    the worker receives only its digest and independently resolves the home descriptor for this store generation.
     """
     root = store_path(store)
     if selected.root.placement != root.placement or selected.root.value != root.value:

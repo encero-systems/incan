@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use incan_worker_host_bindings::{
-    Lookup, Snapshot, StoreError, begin, commit, disk_root, fork, get, lease_token, owned, put, store_error_text,
-    store_identity, store_snapshot,
+    Lookup, Snapshot, StoreError, begin, commit, disk_root, fork, get, home_view_descriptor, lease_token, owned, put,
+    store_error_text, store_identity, store_snapshot,
 };
 
 use crate::record_snapshot::{
@@ -87,9 +87,10 @@ fn found_text(found: Lookup) -> Result<String, String> {
     }
 }
 
-/// The home's own view of `store`, bound once through `<home>/bakery.view` as Oven's `home_view` binds it.
+/// The home's own view of `store`, bound once through its generation descriptor as Oven's `home_view` binds it.
 fn home_view(home: &Path, store: &Path, identity: &str) -> Result<String, String> {
-    let descriptor = home.join("bakery.view");
+    let name = home_view_descriptor();
+    let descriptor = home.join(&name);
     if descriptor.is_file() {
         let bound = select_store_view(&text(&descriptor))?.binding;
         if bound.store_id != identity {
@@ -104,7 +105,7 @@ fn home_view(home: &Path, store: &Path, identity: &str) -> Result<String, String
         locator: text(store),
         home_view: view.clone(),
     };
-    let crumb = home.join("bakery.view.crumb");
+    let crumb = home.join(format!("{name}.crumb"));
     std::fs::write(&crumb, encode_store_binding(&binding)?)
         .map_err(|error| format!("cannot write {}: {error}", crumb.display()))?;
     std::fs::write(&descriptor, portable_store_view(&binding)?)
@@ -148,9 +149,9 @@ fn fault_kind<T>(result: Result<T, crate::record_snapshot::SnapshotFault>) -> Op
     result.err().map(|fault| fault.kind)
 }
 
-/// Select the store view that the home's `bakery.view` binds.
+/// Select the store view that the current generation's home descriptor binds.
 fn bound(home: &Path) -> Result<StoreView, String> {
-    Ok(select_store_view(&text(&home.join("bakery.view")))?.binding)
+    Ok(select_store_view(&text(&home.join(home_view_descriptor())))?.binding)
 }
 
 /// Pins that a staged descriptor resolves by its digest to the revision it leased even after the project head moves;
@@ -289,7 +290,8 @@ fn two_homes_over_one_bakery_keep_their_own_views() -> Result<(), String> {
     // Staging again keeps a home's view, and a copied portable descriptor names the same view.
     assert_eq!(bound(&first)?.home_view, first_binding.home_view);
     let copy = scratch.dir("copy")?;
-    std::fs::copy(first.join("bakery.view"), copy.join("bakery.view"))
+    let descriptor = home_view_descriptor();
+    std::fs::copy(first.join(&descriptor), copy.join(&descriptor))
         .map_err(|error| format!("cannot copy the bakery view descriptor: {error}"))?;
     let copied = stage_snapshot(&copy, &store, &project, &["compiler.input"], SNAPSHOT_FORMAT_PROFILE)?;
     assert_eq!(bound(&copy)?.home_view, first_binding.home_view);

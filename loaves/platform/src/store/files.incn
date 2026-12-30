@@ -9,6 +9,7 @@ from loaf.store.failure_kind import StoreFailure
 from loaf.store.index import IndexError, unreadable_kind
 from loaf.store.path import StoreIoError, StorePath as Path
 from loaf.store.segment_data import SegmentData
+from loaf.store.segment_io import write_segment
 
 static WORK: WorkObserver = WorkObserver()
 
@@ -29,8 +30,13 @@ pub def begin_work() -> Option[Clock]:
 
 
 pub def work_observed() -> bool:
-    """Whether this process observes store work, so that a caller counts what only an observation reads."""
-    return WORK.finish is not None
+    """Whether the caller keeps store work records, before doing record-only preparation."""
+    return WORK.recording()
+
+
+pub def work_observer() -> WorkObserver:
+    """Share the caller's small callback policy with leaf accounting helpers that must not import the store."""
+    return WORK
 
 
 pub def record_work(operation: Operation, key: str, clock: Option[Clock], bytes: int = 0, records: int = 0) -> None:
@@ -176,7 +182,7 @@ pub def place_segment(target: Path, data: SegmentData) -> Result[str, StoreError
     ensure_directory(target.parent())?
     temporary = target.at(f"{target.value}.{id()}.tmp")
     writing = begin_work()
-    name = temporary.store_write_segment(data).map_err((error) => io_failure(temporary, error))?
+    name = write_segment(temporary, data).map_err((error) => io_failure(temporary, error))?
     record_work(Operation.StoreFileWrite, target.value, writing, bytes=data.length)
     replace_synced(temporary, target, FileOrder.Contents)?
     return Ok(name)

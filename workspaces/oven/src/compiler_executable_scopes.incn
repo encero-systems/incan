@@ -1,9 +1,11 @@
 """Publish executable scopes and bind them to the checked records that use them."""
 
 from std.encoding.hex import hexlify
+from rust::std::collections import HashMap
 from std.fs import Path
 from std.primitives.hash import sha256
 from pub::incan_platform.store import Transaction, stage_put
+from pub::incan_platform.store.pending_payloads import stage_pending_if_full
 from pub::internal_models import CompiledBodyOutputs
 from pub::internal_models.executable_body_wire import (
     prepare_executable_namespace_reader, prepare_executable_owner_reader,
@@ -21,7 +23,7 @@ from compiler_executable_metadata import (
 )
 from compiler_prepared_records import PreparedBodyRecordSource
 from files import read_bytes
-from pub::incan_platform.error_text import io_result
+from pub::incan_platform.error_text import io_result, store_result
 
 const MAX_SCOPE_BYTES: int = 67108864
 
@@ -167,15 +169,16 @@ def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -
 
 
 pub def stage_executable_scopes(
-    mut transaction: Transaction, mut source: PreparedBodyRecordSource, inputs: Borrowed[ExecutableScopeInputs],
+    mut transaction: Transaction, mut source: PreparedBodyRecordSource, mut inputs: BorrowedMut[ExecutableScopeInputs],
 ) -> Result[None, str]:
     """
     Stage each authenticated scope before a dependent body or namespace writes its receipt, unless the graph the
     transaction stages over already holds it: a scope or item is named by its content, so it is not written again.
     """
     for key in sorted([key for key in inputs.values.keys()]):
-        payload = inputs.values[key]
-        if not source.staged_over_has(key, payload.digest)?:
-            stage_put(transaction, key, payload.value)
-        source.add_verified_executable_scope(key, payload.digest)
+        if let Some(payload) = HashMap.remove(inputs.values, key):
+            if not source.staged_over_has(key, payload.digest)?:
+                stage_put(transaction, key, payload.value)
+            source.add_verified_executable_scope(key, payload.digest)
+            store_result(stage_pending_if_full(transaction))?
     return Ok(None)

@@ -1,0 +1,332 @@
+"""Settle changed receipt ownership across current views without reopening unchanged receipts or incoming rows."""
+
+pub from compiler_shared_ownership import stage_receipt_references, mark_receipt_changed, receipt_reference_keys
+from compiler_shared_ownership import (
+    INVENTORY_PREFIX, CHANGED_PREFIX, OWNERS_PREFIX, VIEW_PREFIX, COUNT_PREFIX, SEAL_PREFIX, KNOWN_PREFIX, seal_shape,
+    inventory_keys, owner_views, inventory_shape, owners_shape, count_shape, marker_shape,
+)
+from compiler_graph_readers import REVERSE_EDGE, index_components
+from rust::std::mem import take
+from compiler_graph_rows import READER_IDENTITY_PREFIX
+from compiler_stored_receipts import RECEIPT_PREFIX, REQUEST_PREFIX
+from pub::incan_platform.store import (
+    HOME_VIEW, Snapshot, Transaction, get, stage_put,
+)
+from pub::incan_platform.store.codec import KIND_REMOVE, KIND_TOMBSTONE
+from pub::incan_platform.store.index import IndexCursor, find_many
+from pub::incan_platform.store.pending import stage_release_binding
+from pub::incan_platform.store.files import index_failure
+from pub::incan_platform.store.history_index import history_int, history_integer
+from pub::incan_platform.error_text import store_result
+from std.primitives.crumb.values import Value
+
+
+pub def settle_shared_records(
+    current: Snapshot, mut home: Transaction, mut others: list[Transaction],
+) -> Result[None, str]:
+    """
+    1. Gather only changed receipt names, including the receipts of views that disappeared.
+    2. Account each distinct receipt once while any current view has its own binding of it.
+    3. Mark reader identities from incoming keys alone and clear unowned local bindings without tombstones.
+    Root ownership lives in the home view; live overlays and copied views keep their referenced shared records.
+    An unchanged collection opens no frame here. Earlier pinned indexes retain their own bindings.
+    """
+    # 1. Collection already owns one transaction for every current view, after staging history retirement.
+    mut shared = SharedRecords.open(current, home, others)?
+    shared.receipts()?
+    # 2. Changes to a shared request are coalesced before its one owner-count read and write.
+    shared.requests()?
+    # 3. Shared immutable names may be inherited again; clearing a local override must not mask its parent.
+    shared.readers()?
+    shared.apply(home, others)?
+    return Ok(None)
+
+
+class SharedView:
+    """One current index and the exact local bindings this collection retires or publishes in it."""
+
+    pub selected: Snapshot
+    pub retired: set[str]
+    staged: set[str]
+    removed: set[str] = set()
+    written: list[tuple[str, bytes]] = []
+
+    @staticmethod
+    pub def open(selected: Snapshot, transaction: Borrowed[Transaction]) -> SharedView:
+        """Borrow staged write names, retaining no payload or mutable transaction inside the plan."""
+        return SharedView(selected=selected,
+            retired=set([write.as_ref().key for write in transaction.writes
+                if write.as_ref().kind in [KIND_REMOVE, KIND_TOMBSTONE]]),
+            staged=set([write.as_ref().key for write in transaction.writes]))
+
+    pub def keys(self, prefix: str) -> Result[list[str], str]:
+        """List live keys in this view's own index; inherited bindings are owned by their parent instead."""
+        mut keys: list[str] = []
+        mut cursor = IndexCursor.open(self.selected.root, self.selected.index, prefix)
+        while let Some(entry) = store_result(cursor.next().map_err(index_failure))?:
+            if let Some(location) = entry.location:
+                if not location.tombstone:
+                    keys.append(entry.key)
+        return Ok(keys)
+
+    pub def mark_readers(self, mut roots: set[str]) -> Result[None, str]:
+        """Stream incoming keys through one page cursor, retaining only distinct reader identities, never edge payloads."""
+        mut cursor = IndexCursor.open(self.selected.root, self.selected.index, REVERSE_EDGE + "\t")
+        while let Some(entry) = store_result(cursor.next().map_err(index_failure))?:
+            if let Some(location) = entry.location:
+                if not location.tombstone and entry.key not in self.retired:
+                    roots.add(incoming_reader_key(entry.key)?)
+        return Ok(None)
+
+    pub def has_receipts(self) -> Result[bool, str]:
+        """Skip views without a local receipt before a changed-key lookup batch; open no receipt frame."""
+        mut cursor = IndexCursor.open(self.selected.root, self.selected.index, RECEIPT_PREFIX)
+        while let Some(entry) = store_result(cursor.next().map_err(index_failure))?:
+            if let Some(location) = entry.location:
+                if not location.tombstone:
+                    return Ok(true)
+        return Ok(false)
+
+    pub def remove(mut self, key: str) -> None:
+        """Plan one relinquished binding; final index selection removes duplicate or absent work."""
+        self.removed.add(key)
+
+    pub def put(mut self, key: str, data: bytes) -> None:
+        """Transfer one encoded metadata payload to its publication plan without re-encoding it."""
+        self.written.append((key, data))
+
+    pub def apply(mut self, mut transaction: Transaction) -> Result[None, str]:
+        """Clear only local bindings or staged writes, then transfer each new metadata value once."""
+        keys = sorted([key for key in self.removed])
+        local = store_result(find_many(self.selected.root, self.selected.index, keys).map_err(index_failure))?
+        for key in keys:
+            if key in local or key in self.staged:
+                stage_release_binding(transaction, key)
+        mut written = take(self.written)
+        while len(written) > 0:
+            key, data = written.pop()
+            stage_put(transaction, key, data)
+        return Ok(None)
+
+
+class SharedRecords:
+    """The collection's view plans, changed roots and request deltas, released with its single atomic publication."""
+
+    views: list[SharedView]
+    token: str
+    changed: Dict[str, set[int]] = {}
+    deltas: Dict[str, int] = {}
+
+    @staticmethod
+    pub def open(
+        current: Snapshot, home: Borrowed[Transaction], others: Borrowed[list[Transaction]],
+    ) -> Result[SharedRecords, str]:
+        """Require the complete current view selection; a receipt can survive in an overlay or a copied view."""
+        if current.view != HOME_VIEW or home.view != HOME_VIEW:
+            return Err("shared record settlement requires the store's home view")
+        roots = {entry.view: entry.root for entry in current.views.as_ref()}
+        mut views = [SharedView.open(current, home)]
+        for transaction in others:
+            if transaction.view not in roots:
+                return Err("shared record settlement names an unregistered view")
+            # The collector holds publication order; share its authenticated roots without another lease or scan.
+            selected = current.scope_to(transaction.view, roots[transaction.view])
+            views.append(SharedView.open(selected, transaction))
+        expected = set([name for name in roots.keys() if roots[name] != ""])
+        supplied = set([view.selected.view for view in views])
+        if len([name for name in expected if name not in supplied]) > 0:
+            return Err("shared record settlement requires every current view")
+        return Ok(SharedRecords(views=views, token=f"{current.generation}:{current.digest}"))
+
+    pub def receipts(mut self) -> Result[None, str]:
+        """Find changed roots and their current local bindings, then account only roots whose lifetime changed."""
+        for index in range(len(self.views)):
+            # A copied view can carry home's old accounting rows. Only home owns these mutable indexes.
+            if index > 0:
+                for prefix in [OWNERS_PREFIX, VIEW_PREFIX, COUNT_PREFIX, KNOWN_PREFIX]:
+                    for key in self.views[index].keys(prefix)?:
+                        self.views[index].remove(key)
+            changed = self.views[index].keys(CHANGED_PREFIX)?
+            for key in changed:
+                self.note(key[len(CHANGED_PREFIX):], index)
+                self.views[index].remove(key)
+            retired = [key[len(RECEIPT_PREFIX):] for key in self.views[index].retired
+                if key.startswith(RECEIPT_PREFIX)]
+            for root in retired:
+                self.note(root, index)
+                self.views[index].remove(CHANGED_PREFIX + root)
+            self.seal(index, len(changed) > 0 or len(retired) > 0)?
+        # Reverse ownership keys survive their view and identify exactly which roots its removal can retire.
+        present = set([view.selected.view for view in self.views])
+        for view in index_components(self.views[0].selected, VIEW_PREFIX)?:
+            if view not in present:
+                prefix = VIEW_PREFIX + view + "\t"
+                for key in self.views[0].keys(prefix)?:
+                    self.note(key[len(prefix):], 0)
+        for key in self.views[0].keys(KNOWN_PREFIX)?:
+            name = key[len(KNOWN_PREFIX):].split("\t")[0]
+            if name not in present:
+                self.views[0].remove(key)
+        if len(self.changed) == 0:
+            return Ok(None)
+        keys = [RECEIPT_PREFIX + root for root in sorted([root for root in self.changed.keys()])]
+        mut owners: Dict[str, set[str]] = {}
+        for view in self.views:
+            if not view.has_receipts()?:
+                continue
+            found = store_result(find_many(view.selected.root, view.selected.index, keys).map_err(index_failure))?
+            for key in found.keys():
+                if not found[key].tombstone and key not in view.retired:
+                    root = key[len(RECEIPT_PREFIX):]
+                    mut names = owners.get(root).unwrap_or(set())
+                    names.add(view.selected.view)
+                    owners[root] = names
+        for root in sorted([root for root in self.changed.keys()]):
+            self.receipt(root, sorted([name for name in owners.get(root).unwrap_or(set())]))?
+        return Ok(None)
+
+    def seal(mut self, index: int, dirty: bool) -> Result[None, str]:
+        """
+        Pair key-only receipt-set seals across the local view and home's accounting. A copied or restored view whose
+        pair differs is discovered once through compact inventory keys and prior reverse owners, never receipt frames.
+        Every canonical local index has exactly one seal, for its own view; foreign seals cannot survive a copy chain.
+        """
+        name = self.views[index].selected.view
+        local_prefix = SEAL_PREFIX + name + "\t"
+        known_prefix = KNOWN_PREFIX + name + "\t"
+        previous_prefix = VIEW_PREFIX + name + "\t"
+        local = self.views[index].keys(SEAL_PREFIX)?
+        known = self.views[0].keys(known_prefix)?
+        mut matched = false
+        if len(local) == 1 and len(known) == 1 and local[0].startswith(local_prefix):
+            matched = known[0] == known_prefix + local[0][len(local_prefix):]
+        if not matched:
+            for key in self.views[index].keys(INVENTORY_PREFIX)?:
+                self.note(key[len(INVENTORY_PREFIX):], index)
+            for key in self.views[0].keys(previous_prefix)?:
+                self.note(key[len(previous_prefix):], index)
+        if matched and not dirty:
+            return Ok(None)
+        for key in local:
+            self.views[index].remove(key)
+        for key in known:
+            self.views[0].remove(key)
+        shape = seal_shape()
+        local_key = local_prefix + self.token
+        known_key = known_prefix + self.token
+        self.views[index].put(local_key, store_result(shape.encode(local_key, []))?)
+        self.views[0].put(known_key, store_result(shape.encode(known_key, []))?)
+        return Ok(None)
+
+    def note(mut self, root: str, view: int) -> None:
+        """Coalesce a receipt's changes across views before opening its one global ownership record."""
+        mut sources = self.changed.get(root).unwrap_or(set())
+        sources.add(view)
+        self.changed[root] = sources
+
+    def receipt(mut self, root: str, owners: list[str]) -> Result[None, str]:
+        """Increment or decrement request ownership only at the first or last current binding of this receipt."""
+        selected = self.views[0].selected
+        key = OWNERS_PREFIX + root
+        mut prior: list[str] = []
+        if let Some(data) = store_result(get(selected, key))?:
+            prior = owner_views(key, data)?
+        was_owned = len(prior) > 0
+        is_owned = len(owners) > 0
+        if was_owned != is_owned or not is_owned:
+            data = self.inventory(root, was_owned)?
+            references = inventory_keys(INVENTORY_PREFIX + root, data)?
+            mut delta = 0
+            if not was_owned and is_owned:
+                delta = 1
+                self.views[0].put(INVENTORY_PREFIX + root, data)
+            elif was_owned and not is_owned:
+                delta = -1
+            for request in references:
+                self.deltas[request] = self.deltas.get(request).unwrap_or(0) + delta
+        for view in prior:
+            if view not in owners:
+                self.views[0].remove(VIEW_PREFIX + view + "\t" + root)
+        for view in owners:
+            if view not in prior:
+                marker = VIEW_PREFIX + view + "\t" + root
+                self.views[0].put(marker, store_result(marker_shape(true).encode(marker, []))?)
+        if len(owners) == 0:
+            self.views[0].remove(key)
+            for index in range(len(self.views)):
+                self.views[index].remove(INVENTORY_PREFIX + root)
+        elif owners != prior:
+            cells = [Value.List([Value.Text(view) for view in owners])]
+            self.views[0].put(key, store_result(owners_shape().encode(key, cells))?)
+        return Ok(None)
+
+    def inventory(self, root: str, counted: bool) -> Result[bytes, str]:
+        """An accounted root's inventory is durable in home, even after its last owning view disappears."""
+        key = INVENTORY_PREFIX + root
+        if counted:
+            match store_result(get(self.views[0].selected, key))?:
+                Some(data) => return Ok(data)
+                None => return Err("an accounted compiler receipt has no ownership inventory")
+        for source in sorted([index for index in self.changed[root]]):
+            if let Some(data) = store_result(get(self.views[source].selected, key))?:
+                return Ok(data)
+        return Err("a changed compiler receipt has no ownership inventory")
+
+    pub def requests(mut self) -> Result[None, str]:
+        """Read each affected global count once, retaining a request while any current receipt anywhere owns it."""
+        shape = count_shape()
+        for request in sorted([key for key in self.deltas.keys()]):
+            key = COUNT_PREFIX + request[len(REQUEST_PREFIX):]
+            mut count = 0
+            selected = self.views[0].selected
+            prior = store_result(get(selected, key))?
+            if let Some(data) = prior:
+                cells = store_result(shape.decode(key, data))?
+                count = store_result(history_int(key, cells[0]))?
+                if count <= 0:
+                    return Err("a settled request has a nonpositive owner count")
+            delta = self.deltas[request]
+            count += delta
+            if count < 0:
+                return Err("a settled request lost more receipt owners than it held")
+            if count == 0:
+                self.views[0].remove(key)
+                for index in range(len(self.views)):
+                    self.views[index].remove(request)
+            elif delta != 0:
+                self.views[0].put(key, store_result(shape.encode(key, [history_integer(count)]))?)
+        return Ok(None)
+
+    pub def readers(mut self) -> Result[None, str]:
+        """Take identities directly from local incoming keys; inherited duplicates add neither reads nor ownership."""
+        mut roots: set[str] = set()
+        for view in self.views:
+            view.mark_readers(roots)?
+        for index in range(len(self.views)):
+            for key in self.views[index].keys(READER_IDENTITY_PREFIX)?:
+                if key not in roots:
+                    self.views[index].remove(key)
+        return Ok(None)
+
+    pub def apply(mut self, mut home: Transaction, mut others: list[Transaction]) -> Result[None, str]:
+        """Publish every view's plan in the collector's existing group; no mutable transaction was copied."""
+        self.views[0].apply(home)?
+        mut applied: list[Transaction] = []
+        while len(others) > 0:
+            mut transaction = others.pop()
+            self.views[len(others) + 1].apply(transaction)?
+            applied.append(transaction)
+        while len(applied) > 0:
+            others.append(applied.pop())
+        return Ok(None)
+
+
+def incoming_reader_key(key: str) -> Result[str, str]:
+    """Project the full content identity from the authenticated incoming key without reading an edge payload."""
+    fields = key.split("\t")
+    if len(fields) != 9 or len(fields[7]) != 64:
+        return Err("invalid incoming key in shared identity collection")
+    for character in fields[7]:
+        if character not in "0123456789abcdef":
+            return Err("invalid reader identity in incoming key")
+    return Ok(READER_IDENTITY_PREFIX + fields[7])

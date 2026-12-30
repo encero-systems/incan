@@ -142,6 +142,12 @@ struct NativeFixtureArtifact {
     path: PathBuf,
 }
 
+/// The store folder reported by Oven; its remaining inventory fields are skipped during decoding.
+#[derive(serde::Deserialize)]
+struct NativeFixtureStore {
+    store: PathBuf,
+}
+
 /// Compile direct writable, lent shared, and cloneable erased callable environments.
 #[test]
 fn callable_lending_preserves_native_capture_access() -> Result<(), Box<dyn std::error::Error>> {
@@ -444,6 +450,27 @@ pub(super) fn native_fixture_oven() -> Result<PathBuf, Box<dyn std::error::Error
         return Ok(PathBuf::from(engine).with_file_name("oven"));
     }
     Ok(native_fixture_home()?.join("bin/oven"))
+}
+
+/// Ask the describing Oven for its store folder, whose layout belongs to that executable's generation.
+pub(super) fn native_fixture_bakery() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let oven = native_fixture_oven()?;
+    let output = std::process::Command::new(&oven)
+        .args(["bakery", "status", "--format", "json"])
+        .output()
+        .map_err(|error| format!("cannot ask {} for the fixture's store folder: {error}", oven.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not query the fixture's store folder: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let status: NativeFixtureStore = serde_json::from_slice(&output.stdout)?;
+    if status.store.as_os_str().is_empty() {
+        return Err("the describing Oven reported an empty store folder".into());
+    }
+    Ok(status.store)
 }
 
 /// Use the ordinary unit description to admit derives and runtime libraries for the fixture.

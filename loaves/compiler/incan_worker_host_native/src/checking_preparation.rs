@@ -21,6 +21,7 @@ use internal_models_native::record_service::{
 };
 use internal_models_native::selection_bindings::read_binding;
 use internal_models_native::store_record_source::{StoreRecordSource, encode_record_key};
+use internal_models_native::stored_read_receipts::{STORED_RECEIPT_PREFIX, decode_stored_receipt};
 
 use crate::record_protocol::{Prepare, Prepared};
 use crate::record_snapshot::{ResolvedSnapshot, digest, resolve_snapshot};
@@ -54,11 +55,11 @@ fn required_record(snapshot: &ResolvedSnapshot, key: &str) -> Result<Vec<u8>, St
 
 /// One supplier receipt, verified against its content root before it is decoded.
 fn verified_receipt(snapshot: &ResolvedSnapshot, root: &str, differs: &str) -> Result<ReadReceipt, String> {
-    let encoded = required_record(snapshot, &format!("incan.engine.receipt\t{root}"))?;
+    let encoded = required_record(snapshot, &format!("{STORED_RECEIPT_PREFIX}{root}"))?;
     if digest(&encoded) != root {
         return Err(differs.to_owned());
     }
-    decode_read_receipt(&encoded)
+    decode_stored_receipt(&encoded, |key| required_record(snapshot, key))
 }
 
 /// Whether a supplier selects the whole scalar value of a project record.

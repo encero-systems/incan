@@ -3,8 +3,9 @@
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from bootstrap_io import io_result, write, write_stderr
+from bootstrap_io import io_result, json_result, required_text, write, write_stderr
 from options import RelinkLocation
 from projection import prepare_bootstrap
 
@@ -19,7 +20,7 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
     1. Project exactly the current bootstrap program and its current source providers in disposable scratch.
     2. Describe it with the explicitly selected matched provider home's Oven, without building an executable.
     3. Require the selected libraries in the new driver's forms before handing it the descriptor.
-    4. Check that description with the newly built driver, preserving its diagnostic and exit status.
+    4. Ask that Oven for its store folder and check with the new driver, preserving its diagnostic and exit status.
 
     Args:
         location: The source checkout and the original seed home that compiled this launcher.
@@ -40,12 +41,7 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
     )
     project = prepare_bootstrap(checking, location.repo.joinpath("loaves/platform"), "", check_only=true)?
     # 2. The private home already holds this tree's native providers; description creates no bootstrap artifact.
-    mut describe = Command.new(oven.0)
-    describe.current_dir(location.repo.0).env("INCAN_HOME", home.0)
-    describe.env("INCAN_STDLIB", location.repo.joinpath("loaves/stdlib").0)
-    describe.env("OVEN_ENGINE_BINARY", oven.0).env("SELFBUILD_OVEN", oven.0)
-    describe.env("SELFBUILD_SEED_DRIVER_HOME", "")
-    describe.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_HOME", home.0)
+    mut describe = describing_oven(location.repo, home, oven)
     describe.args(["describe-unit", project.joinpath("src/main.incn").0, "--profile", "release"])
     output = describe.output().map_err((error) => f"cannot describe the relink bootstrap: {error}")?
     write_stderr(RustString.from_utf8_lossy(output.stderr).into_owned())
@@ -72,14 +68,42 @@ pub def check_home_bootstrap(location: RelinkLocation, arguments: list[str]) -> 
         reply => return Err(pair_refusal(oven, driver, description)
                            + f"library form response {reply}; expected current or absent")
     # 4. Selecting the entry uses the build's semantic boundary, without preparing an executable or publishing it.
+    store = describing_store(location.repo, home, oven)?
     mut check = Command.new(driver.0)
     check.current_dir(location.repo.0).env("INCAN_HOME", home.0)
     check.env("OVEN_ENGINE_BINARY", oven.0).env("SELFBUILD_OVEN", oven.0).env("SELFBUILD_HOME", home.0)
     check.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_SEED_DRIVER_HOME", "")
     check.args(["--check", unit.0, arguments[3], "--entry-module", project.joinpath("src/main.incn").0,
-                "--toolchain-root", arguments[4], "--bakery-root", home.joinpath("bakery").0])
+                "--toolchain-root", arguments[4], "--bakery-root", store.0])
     status = check.status().map_err((error) => f"cannot check the relink bootstrap: {error}")?
     return Ok(status.code().unwrap_or(1))
+
+
+def describing_oven(repo: Path, home: Path, oven: Path) -> Command:
+    """The selected describing Oven with the same home, location and source providers for every query."""
+    mut command = Command.new(oven.0)
+    command.current_dir(repo.0).env("INCAN_HOME", home.0)
+    command.env("INCAN_STDLIB", repo.joinpath("loaves/stdlib").0)
+    command.env("OVEN_ENGINE_BINARY", oven.0).env("SELFBUILD_OVEN", oven.0)
+    command.env("SELFBUILD_SEED_DRIVER_HOME", "")
+    command.env("INCAN_BAKERY", home.joinpath("bakery").0).env("SELFBUILD_HOME", home.0)
+    return command
+
+
+def describing_store(repo: Path, home: Path, oven: Path) -> Result[Path, str]:
+    """Ask the description's writer for its store folder; its generation owns the layout below the location."""
+    mut query = describing_oven(repo, home, oven)
+    query.args(["bakery", "status", "--format", "json"])
+    output = query.output().map_err((error) => f"cannot ask the describing Oven for its store: {error}")?
+    diagnostic = RustString.from_utf8_lossy(output.stderr).into_owned()
+    if not output.status.success():
+        return Err(f"cannot ask the describing Oven {oven.0} for its store: {diagnostic}")
+    write_stderr(diagnostic)
+    status = json_result(JsonValue.parse(RustString.from_utf8_lossy(output.stdout).into_owned()))?
+    store = required_text(status, "store")?
+    if store == "":
+        return Err(f"the describing Oven {oven.0} reported an empty store folder")
+    return Ok(Path(store))
 
 
 def pair_refusal(oven: Path, driver: Path, description: str) -> str:
