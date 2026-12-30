@@ -33,7 +33,7 @@ pub def prepare_link_invocation(
     objects: Path,
 ) -> Result[LinkInvocation, str]:
     """Resolve selected data and ordered argv after all source names and compiler owner bytes are admitted."""
-    if selected.identity != link.executable.owner:
+    if selected.identity != link.executable.owner and not selected.substituted:
         return Err(f"{link.name}: compiler owner differs from the selected link record")
     if len(link.environment) != 0:
         return Err(f"{link.name}: compiler environment needs its governed producer selection")

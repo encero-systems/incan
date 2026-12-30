@@ -1,7 +1,7 @@
 """
-Find exactly the admitted registry bindings a release must compile again: those a pin change invalidates, and those
-whose inherited library names a path of a build host. What the candidate compiles is decided by the line, through its
-offers and the links of the units it keeps; an inherited unit is only a source of reuse.
+Find exactly the admitted registry bindings a release must compile again: those a pin or target profile invalidates,
+and those whose inherited library names a path of a build host. The line
+decides what the candidate compiles through its offers and retained unit links; inherited units only supply reuse.
 
 - An inherited library nothing kept links and no offer asks for is retired without a replacement.
 - An inherited library nothing kept links but an offer asks for is requested with exactly what the offers ask for. Its
@@ -16,6 +16,7 @@ from pub::incan_registry_contract.declared_supply import RegistryOffer
 from check_support import io_result, json_result, required_items, required_text
 from registry_checksums import PreparedRegistrySupply, moved_registry_source, prepare_seed_registry
 from release_helpers import optional_string
+from registry_profiles import profile_replacements, registry_profile
 from relocation_host_paths import HostPath, host_scan, learned_host_paths
 
 
@@ -214,7 +215,8 @@ pub def prepare_registry_transition(
     relocating = relocating_entries(stage, toolchain.joinpath("registry"), learned_host_paths([toolchain.0]))?
     offered = offered_requests(candidate.offers)
     if stage_pins is None:
-        return planned_transition(required_items(stage, "units")?, [], relocating, offered)
+        rows = required_items(stage, "units")?
+        return planned_transition(rows, profile_replacements(rows)?, relocating, offered)
     return registry_pin_transition(stage, candidate.pins, relocating, offered)
 
 
@@ -241,18 +243,18 @@ pub def registry_pin_transition(
     """
     Plan a transition from the already admitted stage closure to the candidate source policy.
 
-    1. Find source bindings that moved in their own checksum domain, beside the `relocating` entries.
+    1. Find source bindings that moved in their own checksum domain and target producers needing release.
     2. Settle which old units the line still keeps, then follow the exact reverse dependency edges once, keeping the
        roots that can request the replacement graph.
     """
     # 1. Legacy rows compare upstream packages. Issued rows compare their publisher, revision and archive.
     checksums = json_result(pins.require("checksums"))?
     units = required_items(closure, "units")?
-    mut moved: list[str] = []
+    mut moved = set(profile_replacements(units)?)
     for row in units:
         if moved_registry_source(row, pins, checksums)?:
-            moved.append(required_text(row, "entry")?)
-    return planned_transition(units, moved, relocating, offered)
+            moved.add(required_text(row, "entry")?)
+    return planned_transition(units, sorted(list(moved)), relocating, offered)
 
 
 def planned_transition(
@@ -301,7 +303,9 @@ def planned_transition(
                 changed = true
             elif len(linked) != 0:
                 withdrawn[entry] = row
-                reasons[entry] = unkept_reason(true, false)
+                reasons[entry] = unkept_reason(
+                    true, false, registry_profile(row)? != required_text(row, "profile")?,
+                )
                 changed = true
         released = set(list(withdrawn.keys()) + list(demands.keys()))
         mut pending = [entry for entry in moved + relocating if entry not in withdrawn] + list(demands.keys())
@@ -324,7 +328,7 @@ def planned_transition(
             if len(kept) == 0 and key in requests:
                 request = requests[key]
                 demands[entry] = RefreshDemand(
-                    loaf=request.loaf, version=request.version, profile=required_text(row, "profile")?,
+                    loaf=request.loaf, version=request.version, profile=registry_profile(row)?,
                     features=request.features, defaults=request.defaults,
                 )
                 changed = true
@@ -350,13 +354,15 @@ def coordinate(row: JsonValue) -> Result[str, str]:
     return Ok(required_text(row, "loaf")? + "@" + required_text(row, "version")?)
 
 
-def unkept_reason(linked: bool, relocating: bool) -> str:
+def unkept_reason(linked: bool, relocating: bool, profile_changed: bool = false) -> str:
     """Say why an old unit has no demand in the new closure."""
     mut reason = "nothing links it"
     if linked:
         reason = "only units the line no longer keeps linked it"
     if relocating:
         return "its library names a build host and " + reason
+    if profile_changed:
+        return "its target producer requires release and " + reason
     return "its pin moved and " + reason
 
 
@@ -395,11 +401,13 @@ def reached_in_profile(row: JsonValue, parents: list[str], affected: Dict[str, J
 
 def binding(row: JsonValue) -> Result[str, str]:
     """Key the demand independently of the artifact and old source identities."""
-    fields = [required_text(row, field)? for field in ["loaf", "version", "domain", "target", "profile"]]
+    mut fields = [required_text(row, field)? for field in ["loaf", "version", "domain", "target"]]
+    fields.append(registry_profile(row)?)
     features = sorted([json_result(item.expect_str())? for item in required_items(row, "features")?])
     return Ok("|".join(fields + features))
 
 
 def placement(row: JsonValue) -> Result[str, str]:
     """Key a unit by its package version and where it is compiled for, without its features."""
-    return Ok("|".join([required_text(row, field)? for field in ["loaf", "version", "domain", "target", "profile"]]))
+    mut fields = [required_text(row, field)? for field in ["loaf", "version", "domain", "target"]]
+    return Ok("|".join(fields + [registry_profile(row)?]))

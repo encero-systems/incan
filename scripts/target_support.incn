@@ -2,7 +2,7 @@
 Write a target's support component into a candidate home (RFC 163, "Target support").
 
     incan run scripts/target_support.incn -- describe SOURCE HOME TARGET DISTRIBUTION
-    incan run scripts/target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT
+    incan run scripts/target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT [--link-owner DIR]
 
 `describe` assembles `toolchains/<release>/targets/<triple>/` in the home selected by HOME:
 
@@ -19,6 +19,8 @@ Then, with the candidate's own Oven and support helper, into this component and 
 - `registry` starts the target's registry closure from the release's, keeping what already serves the target, and
   compiles the toolchain's declared registry supply for the target through Oven's registry route;
 - `support` builds the support crates (the runtime and the crates every unit may name) for the target.
+
+`--link-owner` names one local compiler owner for a C link fact whose recorded owner this host does not hold (RFC 116).
 
 The standard Loaves follow with `release_target.incn standard`. Nothing here is written by hand, and a component
 that exists is refused, not changed.
@@ -38,6 +40,7 @@ from pub::incan_platform.target_support import (
 )
 from pub::incan_platform.toolchain_location import selected_generation
 from check_support import io_result, json_result, write_stderr
+from link_owners import offered_link_owners, take_link_owner
 from native_build import NativeContext, publish_support
 from oven_test_program import host_memory, shared_memory
 from relink_registry import declare_tree_registry, registry_publication_context
@@ -48,7 +51,7 @@ from release_support import digest
 
 const USAGE: str = (
     "usage: target_support.incn -- describe SOURCE HOME TARGET DISTRIBUTION\n"
-    + "       target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT"
+    + "       target_support.incn -- registry|support SOURCE HOME TARGET OVEN HELPER OUT [--link-owner DIR]"
 )
 # The channel manifest every installed Rust sysroot ships, which pins each component archive by its digest.
 const CHANNEL_MANIFEST: str = "lib/rustlib/multirust-channel-manifest.toml"
@@ -102,8 +105,9 @@ def main() -> None:
 
 def run(arguments: list[str]) -> Result[Path, str]:
     """Read the stage and its arguments, and run it."""
-    if len(arguments) == 7 and arguments[0] in ["registry", "support"]:
-        return later_stage(arguments)
+    operands, link_owner = take_link_owner(arguments)?
+    if len(operands) == 7 and operands[0] in ["registry", "support"]:
+        return later_stage(operands, link_owner)
     if len(arguments) != 5 or arguments[0] != "describe":
         return Err(USAGE)
     home = Path(arguments[2])
@@ -114,14 +118,14 @@ def run(arguments: list[str]) -> Result[Path, str]:
     return describe(request)
 
 
-def later_stage(arguments: list[str]) -> Result[Path, str]:
+def later_stage(arguments: list[str], link_owner: str) -> Result[Path, str]:
     """
     Run `registry` or `support` for a support `describe` wrote: the candidate home's native production context, with
     the target selected, so every step writes the target's component and not the release's.
     """
     output = Path(arguments[6])
     io_result(output.mkdir(true, true))?
-    context = later_context(arguments)?
+    context = later_context(arguments, link_owner)?
     support = context.toolchain_directory()
     if not support.joinpath(SUPPORT_RECORD).is_file():
         return Err(f"{support.0} has no support record; run `describe` first")
@@ -135,7 +139,7 @@ def later_stage(arguments: list[str]) -> Result[Path, str]:
     return Ok(support)
 
 
-pub def later_context(arguments: list[str]) -> Result[NativeContext, str]:
+pub def later_context(arguments: list[str], link_owner: str = "") -> Result[NativeContext, str]:
     """Use the same installed generation as describe for every following target-support stage."""
     output = Path(arguments[6])
     return Ok(NativeContext(
@@ -151,6 +155,8 @@ pub def later_context(arguments: list[str]) -> Result[NativeContext, str]:
         memory=shared_memory(host_memory()),
         timeout_seconds=7200,
         target=arguments[3],
+        link_owner=link_owner,
+        link_owners=offered_link_owners()?,
     ))
 
 

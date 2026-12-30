@@ -138,7 +138,9 @@ def publish_support(repository: Path) -> Result[None, str]:
     packages = standard_packages()?
     facets = support_facets(repository, rustc, packages)?
     # A fresh support generation has no installed providers to bind.
-    registry = selected_registry(read_registry_units(Path(toolchain.registry_units))?, facets, "release")?
+    registry = selected_registry(
+        read_registry_units(Path(toolchain.registry_units))?, facets, "release", project=repository.0,
+    )?
     mut sources = SourceReads()
     records = production_source_records(repository, facets, registry, packages, sources)?
     # 2. These are the runtime and its Rust support crates, never compiled Incan standard facades.
@@ -217,7 +219,7 @@ def prepared_source_unit(
         available, facets, support_producers(facets, toolchain, reader)?, toolchain.native_closures, reader,
     )?
     bind_standard_registry_facets(available, stdlib, facets, toolchain.native_closures, reader)?
-    registry = selected_registry(available, facets, "release")?
+    registry = selected_registry(available, facets, "release", project=project.0)?
     built = installed_support(facets, toolchain, registry)?
     own_key = f"{project.0}@target"
     if own_key in built:

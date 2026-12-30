@@ -210,10 +210,10 @@ def registry_closure_controls() -> Result[None, str]:
         recorded_bindings=[("target", "serde-a"), ("target", "serde-debug")],
     )
     assert profiled.select([serde], "release")?.bindings[serde.key()] == "serde-a"
-    assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-debug"
+    assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     unrecorded_profiles = RegistryUnits(units=[serde_a, debug_serde, core_a], search=[])
     assert unrecorded_profiles.select([serde], "release")?.bindings[serde.key()] == "serde-a"
-    assert unrecorded_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-debug"
+    assert unrecorded_profiles.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     profiled.anchors = [("target", "serde-a")]
     assert profiled.select([serde], "debug")?.bindings[serde.key()] == "serde-a"
     host_serde = RegistryDemand(selection=serde.selection, domain="host")
@@ -470,8 +470,10 @@ def check_support_registry_binding(home: Path, root: Path) -> Result[None, str]:
     assert alone.artifact_for(selection, "target")? == exact.artifact, "the facet alone must prefer the exact entry"
     mut bound = RegistryUnits(units=[wide.clone(), exact.clone()], search=[])
     bind_support_registry_facets(bound, [facet], {facet.key(): producer}, NativeClosureInput(), ManifestReader())?
-    selected = bound.select([demand], "release")?
-    assert selected.artifact_for(selection, "target")? == wide.artifact, "the facet left its support build's entry"
+    assert bound.select([demand], "debug").is_err(), "debug consumer linked an unoptimized native anchor"
+    match bound.select([demand], "release"):
+        Ok(_) => return Err("a release replaced the support build's pinned debug producer")
+        Err(reason) => assert "profile release" in reason and "available profiles" in reason, reason
     return Ok(None)
 
 
@@ -488,15 +490,15 @@ pub def test_a_consumer_of_a_support_built_crate_takes_its_installed_entries() -
 
 
 def check_consumer_support_binding(home: Path, root: Path) -> Result[None, str]:
-    """Two debug serde entries both satisfy the facet's request; only the installed build's record decides."""
+    """Two release serde entries both satisfy the facet's request; only the installed build's record decides."""
     installed_entry = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     mut installed = registry_product(home.joinpath("installed"), installed_entry, "installed payload")?
     installed.features = ["alloc", "derive"]
-    installed.profile = "debug"
+    installed.profile = "release"
     other_entry = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
     mut other = registry_product(home.joinpath("other"), other_entry, "other payload")?
     other.features = ["derive"]
-    other.profile = "debug"
+    other.profile = "release"
     producer = root.joinpath("support/clock")
     make_directory(producer)?
     pair = JsonValue.array([JsonValue.string("serde"), JsonValue.string("absolute:" + installed.artifact)])

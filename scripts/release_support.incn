@@ -118,6 +118,8 @@ pub model ReleaseOptions:
     pub retain_verified_home: bool = false
     # Where reusable seed censuses are stored and read; empty selects the seed home's own cache.
     pub reference_cache: str = ""
+    # The one local compiler owner for C link facts whose recorded owner this host does not hold; empty names none.
+    pub link_owner: str = ""
 
 
 @derive(Clone, Eq)
@@ -231,7 +233,7 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
         return Err(
             "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
             + "[--seed-source SHA] [--seed-bridge SHA] [--stage-seed-release DIR] [--jobs N] [--timeout SECONDS] "
-            + "[--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
+            + "[--reference-cache DIR] [--link-owner DIR] [--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE "
             + "| --fixed-point-only | --build-stage]",
         )
     require_release_mode(options, positional[0])?
@@ -298,6 +300,13 @@ def decode_release_options(arguments: list[str]) -> Result[tuple[ReleaseOptions,
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
                 return Err("--reference-cache needs the directory of reusable seed censuses")
             options.reference_cache = str(arguments[index + 1])
+            index += 2
+        elif argument == "--link-owner":
+            if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                return Err("--link-owner needs the directory of one local compiler owner")
+            if options.link_owner != "":
+                return Err("--link-owner names one owner: pass it once")
+            options.link_owner = str(arguments[index + 1])
             index += 2
         elif argument == "--jobs" or argument == "--timeout":
             if index + 1 >= len(arguments):

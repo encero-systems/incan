@@ -8,7 +8,7 @@ from archive_registry_generation import (
     RegistryProducerSelection, prepare_registry_generation, select_registry_generation,
 )
 from pub::incan_registry_contract import INSTALLED_REGISTRY, INSTALLED_SELECTION
-from installed_registry_files import installed_registry, installed_selection
+from installed_registry_files import installed_registry, installed_selection, unit_owners
 from check_support import (
     io_result, json_result, make_directory, read, required_items, required_text, toml_result, write,
 )
@@ -38,9 +38,11 @@ const UNCHANGED: str = "crates-io/hex"
 
 pub def assert_paired_registry(registry: Path) -> Result[None, str]:
     """Require a home's JSON documents and its typed records to describe the same closure and producer choices."""
-    document = read_json(registry.joinpath("closure.json"))?
+    closure = registry.joinpath("closure.json")
+    document = read_json(closure)?
     record = io_result(registry.joinpath(INSTALLED_REGISTRY).read_bytes())?
-    assert installed_registry(document)?.comic()? == record, f"{registry.0}: the two closure files differ"
+    typed = installed_registry(document, unit_owners(closure)?)?
+    assert typed.comic()? == record, f"{registry.0}: the two closure files differ"
     if registry.joinpath("selected.json").is_file():
         choices = read_json(registry.joinpath("selected.json"))?
         chosen = io_result(registry.joinpath(INSTALLED_SELECTION).read_bytes())?
@@ -54,7 +56,7 @@ pub def assert_stage_registry_pin_transition(
     """
     Admit an older stage through release or relink, replace its affected graph and retain unchanged producers.
 
-    1. Check both profiles against their own pins and refuse a stage whose archive disagrees with that policy.
+    1. Check domain-appropriate profiles against their own pins and refuse an archive that disagrees.
     2. Give the conductor's registry children the stage home that authenticated the driver.
     3. Carry only the unaffected bindings into the candidate and keep both stage documents byte-for-byte.
     """
@@ -68,11 +70,15 @@ pub def assert_stage_registry_pin_transition(
     registry = root.joinpath("stage")
     candidate = root.joinpath("candidate")
     make_directory(candidate)?
-    unchanged = registry_row(UNCHANGED, "debug", "", "stage", [], domain=domain)?
+    profile = match host_only:
+        true => "debug"
+        false => "release"
+    unchanged = registry_row(UNCHANGED, profile, "", "stage", [], domain=domain)?
     reused_entry = required_text(unchanged, "entry")?
-    old_debug = registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry, domain=domain)?
     old_release = registry_rows("release", OLD_ARCHIVE, "stage", reused_entry, domain=domain)?
-    mut stage_rows = old_debug + old_release + [unchanged]
+    mut stage_rows = old_release + [unchanged]
+    if host_only:
+        stage_rows.extend(registry_rows("debug", OLD_ARCHIVE, "stage", reused_entry, domain=domain)?)
     if host_only:
         stage_rows.append(registry_row(UNCHANGED, "release", "", "stage", [])?)
     selected_rows = old_release + [row for row in stage_rows if required_text(row, "loaf")? == UNCHANGED]
@@ -95,10 +101,10 @@ pub def assert_stage_registry_pin_transition(
     transition = fixture_transition(candidate, stage_pins, supply, relink, host_only)?
     stage = read_json(candidate.joinpath("registry/closure.json"))?
     assert not registry_pin_transition(stage, stage_pins)?.needed()
-    roots = match host_only:
-        true => 2
-        false => 4
-    assert len(transition.entries) == 4 and len(transition.roots) == roots
+    count = match host_only:
+        true => 4
+        false => 2
+    assert len(transition.entries) == count and len(transition.roots) == 2
     assert reused_entry not in transition.entries
     assert_refused_registry_slot(stage, stage_pins, candidate_pins, transition)?
 
@@ -109,7 +115,10 @@ pub def assert_stage_registry_pin_transition(
     mut producers: list[RegistryProducerSelection] = []
     mut expected_closure = [reused_entry]
     mut expected_selection = [reused_entry]
-    for profile in ["debug", "release"]:
+    profiles = match host_only:
+        true => ["debug", "release"]
+        false => ["release"]
+    for profile in profiles:
         carriers = refresh_carriers(transition.roots, profile)?
         assert len(carriers) == 1
         carrier = toml_result(TomlValue.parse(carriers[0]))?

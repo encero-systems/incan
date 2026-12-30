@@ -15,7 +15,7 @@ from pub::incan_registry_contract.registry_offers import index_offers
 from closure_fixture import ADOPTER
 from closure_sources import stage_sources
 from dependency_plans import plan_add, plan_update
-from files import make_directory
+from files import make_directory, write
 from home_paths import written_installation_catalog
 from intake import ManifestReader
 from observation import now_seconds
@@ -43,7 +43,7 @@ pub def test_a_home_without_registrations_refuses_units_its_default_registry_rev
     """
     1. The installed archive writer pins the default registry; the home registers none and holds a verified feed.
     2. Its revoked unit is refused as a direct, transitive and host-domain dependency, also when the unit records no
-       registry id; a requirement another version meets selects that version.
+       registry id or has only its source; a requirement another version meets selects that version.
     3. A recorded lock choice of the revoked unit is refused, not replaced.
     4. `oven add` and `oven update` pass over the revoked version and name the revocation when no other is left.
     5. A unit of another registry with the same archive digest is not touched, nor is anything before a feed is seen.
@@ -60,9 +60,17 @@ pub def test_a_home_without_registrations_refuses_units_its_default_registry_rev
     user.dependencies = ["example/widget 1.0.0"]
     mut macro_unit = unit("example/macros", "1.0.0", issuer, REVOKED)
     macro_unit.domain = "host"
+    # A row without a compiled artifact, whose source a build could otherwise compile.
+    archive = scratch.path().joinpath("source-only.loaf")
+    write(archive, "never opened\n")?
+    mut source_row = unit("example/source", "1.0.0", issuer, REVOKED)
+    source_row.recorded = true
+    source_row.profile = ""
+    source_row.source_archive = archive.0
     installed = RegistryUnits(units=[
         writer, unit("example/widget", "1.0.0", issuer, REVOKED), unit("example/widget", "1.1.0", issuer, KEPT), user,
-        macro_unit, unit("example/unnamed", "1.0.0", "", REVOKED), unit("other/widget", "1.0.0", other, REVOKED),
+        macro_unit, source_row, unit("example/unnamed", "1.0.0", "", REVOKED),
+        unit("other/widget", "1.0.0", other, REVOKED),
     ], search=[], installation_bindings=[("target", writer.entry)])
     unseen = project_registry(installed, "", ManifestReader(), false)?
     assert len([unit for unit in unseen.units if unit.refusal != ""]) == 0
@@ -73,7 +81,7 @@ pub def test_a_home_without_registrations_refuses_units_its_default_registry_rev
     revocation = f"artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: fixture removal"
     for loaf, domain in [
         ("example/widget", "target"), ("example/user", "target"), ("example/macros", "host"),
-        ("example/unnamed", "target"),
+        ("example/unnamed", "target"), ("example/source", "target"),
     ]:
         match selected.select([demand(loaf, "=1.0.0", domain)]):
             Ok(_) => return Err(f"a build of {loaf} bound a revoked unit")
@@ -256,10 +264,10 @@ def staging(root: Path, name: str) -> Result[Path, str]:
 
 
 def unit(loaf: str, version: str, registry: str, source: str) -> RegistryUnit:
-    """One resident compiled unit of `loaf` from `registry`, built from the archive `source`."""
+    """One resident release-compiled unit of `loaf` from `registry`, built from the archive `source`."""
     return RegistryUnit(
         loaf=loaf, version=version, domain="target", directory=f"/units/{loaf}/{version}", registry=registry,
-        entry=f"{loaf} {version}", source_digest=source,
+        entry=f"{loaf} {version}", source_digest=source, profile="release",
     )
 
 

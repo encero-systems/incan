@@ -806,7 +806,7 @@ pub def prepare_native(
         record_work(Operation.EngineGraphStaging, "native-resolve-dependencies", resolving)
     else:
         linked = prepare_linked(unit, toolchain)?
-        natives, registry = standalone_selection(unit, toolchain, Some(linked))?
+        natives, registry = standalone_selection(unit, toolchain, Some(linked), provider_body_work)?
         if len(natives) == 0:
             return Ok(linked)
         for native in natives:
@@ -1031,7 +1031,7 @@ def resolve_dependencies(
         return Ok(prepared)
     # 2. The edges are activated for the features the unit already has, against the toolchain's compiled registry.
     selecting = begin_work()
-    rustc, facets, registry = selected_dependencies(prepared, toolchain)?
+    rustc, facets, registry = selected_dependencies(prepared, toolchain, provider_body_work)?
     record_work(Operation.EngineGraphStaging, "native-selected-dependencies", selecting)
     trusting = begin_work()
     local_trust = decide(facets, prepared.project_root, prepared.unattended, prepared.manifests)?
@@ -1093,10 +1093,9 @@ pub def linked_crates(built: Dict[str, BuiltUnit], registry: RegistryUnits) -> R
 
 
 pub def selected_dependencies(
-    unit: UnitDescription,
-    toolchain: Toolchain,
+    unit: UnitDescription, toolchain: Toolchain, work: Option[ProviderBodyWork] = None,
 ) -> Result[tuple[str, list[LocalFacet], RegistryUnits], str]:
-    """Read the unit's selected facets and registry inputs before acquiring compiler products."""
+    """Read the unit's selected facets and prepare compatible registry products before preparing local providers."""
     rustc = rust_compiler(toolchain)
     configuration = target_configuration(rustc)?
     demand = LocalDemand(
@@ -1108,7 +1107,7 @@ pub def selected_dependencies(
     mut facets = unit.facets.clone()
     if len(facets) == 0:
         facets = local_facets(demand, configuration, {}, unit.manifests)?
-    registry = registry_for_unit(unit, facets, toolchain)?
+    registry = registry_for_unit(unit, facets, toolchain, work)?
     return Ok((rustc, facets, registry))
 
 
@@ -1130,7 +1129,7 @@ def with_prepared_loaves(unit: UnitDescription, missing: list[MissingTrust]) -> 
 def registry_for_unit(
     unit: UnitDescription,
     facets: list[LocalFacet],
-    toolchain: Toolchain,
+    toolchain: Toolchain, work: Option[ProviderBodyWork] = None,
 ) -> Result[RegistryUnits, str]:
     """Bind the unit's authored Rust roots to Loaf-offered artifacts without importing private ambient dependencies."""
     mut registry = linked_registry(facets, toolchain, unit.manifests, unit.project_root)?
@@ -1144,7 +1143,7 @@ def registry_for_unit(
             if name not in roots:
                 roots.append(name)
     registry = bind_published(registry, unit, toolchain, roots)?
-    return selected_registry(registry, facets, unit.profile)
+    return selected_registry(registry, facets, unit.profile, work, unit.unattended, unit.project_root)
 
 
 def linked_registry(

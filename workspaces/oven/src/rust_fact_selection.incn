@@ -3,6 +3,7 @@
 from std.toml import TomlValue
 from pub::incan_platform.path_components import is_portable_relative_path
 from rust_fact_values import RecordedOutFile, fact_digest
+from rust_link_owner import LINK_OWNERS, owner_mismatches
 from rust_link_records import LinkRecord, read_links, refuse_tool_out
 from toml_fields import required_string, optional_strings
 from error_text import toml_result
@@ -66,17 +67,14 @@ pub def recorded_facts(document: TomlValue) -> Result[list[RecordedRustFact], st
 pub def selected_fact(
     package: str, required: bool, requested: FactBinding, facts: list[RecordedRustFact],
 ) -> Result[SelectedFact, str]:
-    """Match one exact normalized binding. An absent required fact is the ordinary policy refusal inventory."""
-    binding = FactBinding(
-        toolchain=requested.toolchain, target=requested.target, profile=requested.profile,
-        features=sorted(requested.features),
-    )
-    mut matches: list[RecordedRustFact] = []
-    for fact in facts:
-        if fact.binding == binding:
-            matches.append(fact)
+    """
+    Match one exact normalized binding. An absent required fact is the ordinary policy refusal inventory. The registry
+    keeps one fact for each compiler owner of a binding, so among several the offered owner decides.
+    """
+    binding = normalized(requested)
+    matches = bound_facts(binding, facts)
     if len(matches) > 1:
-        return Err(f"{package}: multiple recorded build facts for the exact binding")
+        return Ok(SelectedFact.Recorded(proven_fact(package, matches)?))
     if len(matches) == 1:
         return Ok(SelectedFact.Recorded(matches[0]))
     if required:
@@ -93,6 +91,59 @@ pub def fact_cfg(fact: RecordedRustFact) -> list[str]:
         arguments.append("--cfg")
         arguments.append(value)
     return arguments
+
+
+pub def bound_facts(requested: FactBinding, facts: list[RecordedRustFact]) -> list[RecordedRustFact]:
+    """Every fact recorded for exactly this binding, whatever compiler owner recorded it."""
+    binding = normalized(requested)
+    return [fact for fact in facts if fact.binding == binding]
+
+
+def normalized(requested: FactBinding) -> FactBinding:
+    """The binding with its features in the recorded order."""
+    return FactBinding(
+        toolchain=requested.toolchain, target=requested.target, profile=requested.profile,
+        features=sorted(requested.features),
+    )
+
+
+def proven_fact(package: str, matches: list[RecordedRustFact]) -> Result[RecordedRustFact, str]:
+    """
+    The one fact whose native links an offered compiler owner proves. A substitute owner can stand in for any of them,
+    so it decides nothing here. A fact without links needs no owner and counts as proven.
+    """
+    mut proven: list[RecordedRustFact] = []
+    mut owners: set[str] = set()
+    mut refused: list[str] = []
+    for fact in matches:
+        mismatches = unproven_owners(fact)?
+        if len(mismatches) == 0:
+            proven.append(fact)
+        refused.extend(mismatches)
+        for link in fact.links:
+            owners.add(link.executable.owner)
+    if len(proven) == 1:
+        return Ok(proven[0])
+    return Err(f"{package}: {len(matches)} build facts are recorded for the exact binding, and {LINK_OWNERS} proves "
+        + f"{len(proven)} of them; offer the directory of exactly one of their compiler owners: "
+        + ", ".join(sorted(list(owners))) + "".join([f"\n  {reason}" for reason in refused]))
+
+
+def unproven_owners(fact: RecordedRustFact) -> Result[list[str], str]:
+    """
+    Why the offered directories do not hold a recorded owner of this fact's native links; empty when they hold all.
+    Each owner is read once, however many links name it: the link that is compiled is verified again on its own.
+    """
+    mut asked: set[str] = set()
+    for link in fact.links:
+        if link.executable.owner in asked:
+            continue
+        asked.add(link.executable.owner)
+        if let Some(reasons) = owner_mismatches(link)?:
+            if len(reasons) == 0:
+                return Ok([f"no directory is offered for {link.executable.owner}"])
+            return Ok(reasons)
+    return Ok([])
 
 
 def read_fact(record: TomlValue) -> Result[RecordedRustFact, str]:

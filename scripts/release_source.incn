@@ -318,6 +318,8 @@ pub def native_context(run: ReleaseRun, builder: Path, home: Path) -> NativeCont
         memory=shared_memory(host_memory()),
         timeout_seconds=run.options.timeout_seconds,
         trace=Some(run.trace),
+        link_owner=run.options.link_owner,
+        link_owners=run.link_owners,
     )
 
 

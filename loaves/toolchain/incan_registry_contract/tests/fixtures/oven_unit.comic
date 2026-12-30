@@ -1,3 +1,5 @@
+n_8f8a4c96437100.NativeOwner = Record { recorded: string, substitute: string? = None, library: string }
+
 n_92c01e138e3c00.ClosureUnit = Record {
     kind: string
     profile: string
@@ -13,6 +15,7 @@ n_92c01e138e3c00.ClosureUnit = Record {
     registry: string
     entry: string
     checksum: string
+    native_owners: list<n_8f8a4c96437100.NativeOwner>? = None
     artifact: string
     crate_hash: string
     loaf: string
@@ -35,6 +38,14 @@ n_92c01e138e3c00.ClosureUnit << (
     registry="sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     entry="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     checksum="sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    native_owners=[
+        ("sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", library="first"),
+        (
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "second",
+        ),
+    ],
     artifact="entries/fixture/artifacts/libfixture.dylib",
     crate_hash="hash",
     loaf="crates-io/fixture",

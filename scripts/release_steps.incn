@@ -65,6 +65,7 @@ pub model RunIdentity:
     pub stamp_signer: bool
     pub pinned: bool
     pub build_stage: bool
+    pub link_owner: str = ""
 
     pub def differences(self, other: Borrowed[RunIdentity]) -> list[str]:
         """Name each fact that differs from `other`, with both values."""
@@ -189,6 +190,7 @@ def identity_fields(identity: RunIdentity) -> list[tuple[str, FieldValue]]:
         ("stamp_signer", flag_field(identity.stamp_signer)),
         ("pinned", flag_field(identity.pinned)),
         ("build_stage", flag_field(identity.build_stage)),
+        ("link_owner", text_field(identity.link_owner)),
     ]
 
 
@@ -360,6 +362,7 @@ def identity_of(path: Path, fields: Borrowed[Dict[str, Value]]) -> Result[RunIde
         stamp_signer=flag_of(path, fields, "stamp_signer")?,
         pinned=flag_of(path, fields, "pinned")?,
         build_stage=flag_of(path, fields, "build_stage")?,
+        link_owner=text_of(path, fields, "link_owner")?,
     ))
 
 

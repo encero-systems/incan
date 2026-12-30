@@ -278,6 +278,7 @@ pub def selected_build_registry(request: RustBuild, facets: list[LocalFacet]) ->
     producers = support_producers(facets, toolchain, request.manifests)?
     return selected_source_registry(
         request.registry, facets, request.profile, toolchain.native_closures, producers, request.manifests,
+        request.provider_body_work, request.unattended, request.project,
     )
 
 

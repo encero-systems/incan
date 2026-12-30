@@ -9,6 +9,10 @@ from std.primitives.crumb.values import MapEntry, Value, ValueField
 from std.primitives.hex import hexlify
 
 
+# How a record of another revision of the contract is refused, so a caller can tell it from a damaged one.
+pub const OTHER_REVISION: str = "registry COMIC descriptions differ from the declared contract"
+
+
 model ComicMembers:
     """Index checked member positions and both identity spellings once for a held description closure."""
 
@@ -143,7 +147,7 @@ pub model ComicSchema:
         work.charge_bytes(self.comparison_bytes).map_err((error) => error.message())?
         work.charge_elements(self.comparison_elements).map_err((error) => error.message())?
         if a != self.canonical:
-            return Err("registry COMIC descriptions differ from the declared contract")
+            return Err(str(OTHER_REVISION))
         return Ok(None)
 
     def project(self, checked: Borrowed[ComicDeclaration], mut work: Budget) -> Result[TextDescription, str]:

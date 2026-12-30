@@ -30,6 +30,8 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record as record_work
 from registry_units import RegistryUnit, RegistrySelection, RegistryDemand, RegistryUnits
 from registry_binding import RegistryBindings
+from registry_profile_bakes import realize_profiles
+from provider_body_work import ProviderBodyWork
 from registry_runtime_demand import restrict_demands
 from registry_revocation_selection import without_revoked
 from registry_metadata import complete_legacy, completion_selection
@@ -312,9 +314,10 @@ pub def selected_registry(
     registry: RegistryUnits,
     facets: list[LocalFacet],
     profile: str,
+    work: Option[ProviderBodyWork] = None, unattended: bool = false, project: str = "",
 ) -> Result[RegistryUnits, str]:
-    """Select every local facet's registry roots together before any producer compiles or any alias is bound."""
-    selected = resolve_registry(registry, facets, profile)?
+    """Select registry roots together and realize their source work before binding any artifact alias."""
+    selected = realize_profiles(resolve_registry(registry, facets, profile)?, profile, work, unattended, project)?
     for unit in selected.units:
         if unit.entry != "":
             import_payload(Path(registry_artifact(unit)?), unit.entry)?
@@ -328,9 +331,13 @@ pub def selected_source_registry(
     readings: NativeClosureInput,
     producers: Dict[str, Path],
     reader: ManifestReader,
+    work: Option[ProviderBodyWork] = None, unattended: bool = false, project: str = "",
 ) -> Result[RegistryUnits, str]:
     """Resolve and import source registry inputs after binding the installed generation."""
-    return selected_registry(installed_source_registry(registry, facets, readings, producers, reader)?, facets, profile)
+    return selected_registry(
+        installed_source_registry(registry, facets, readings, producers, reader)?, facets, profile,
+        work, unattended, project,
+    )
 
 
 pub def installed_source_registry(

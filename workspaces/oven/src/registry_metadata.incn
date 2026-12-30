@@ -8,6 +8,7 @@ from observation import ObservationClock, observe
 from retained_reading_records import ReadingKind
 from retained_readings import file_reading
 from registry_units import RegistryUnit, sole_library
+from registry_profile_selection import source_only
 from rust_target import decoded
 from toolchain import load_toolchain, rust_compiler
 from jec import begin, record
@@ -31,7 +32,9 @@ pub def complete_legacy(units: list[RegistryUnit]) -> Result[list[RegistryUnit],
 
 
 def has_native_metadata(unit: RegistryUnit) -> bool:
-    """A baked closure records the exact native identity or its producer's refusal; neither needs rediscovery."""
+    """Baked identities and refusals need no rediscovery; an admitted source-only row describes production work."""
+    if source_only(unit):
+        return true
     return unit.refusal != "" or (unit.recorded and unit.name != "" and unit.crate_hash != "" and unit.artifact != "")
 
 
@@ -55,6 +58,8 @@ def completed_units(units: list[RegistryUnit], rustc: str, sysroot: str) -> Resu
     mut artifacts: Dict[str, str] = {}
     mut refusals: Dict[str, str] = {}
     for unit in units:
+        if source_only(unit):
+            continue
         match unit_metadata(unit, rustc):
             Err(reason) => refusals[unit.entry] = reason
             Ok((artifact, printed, name, digest)) =>
@@ -70,6 +75,9 @@ def completed_units(units: list[RegistryUnit], rustc: str, sysroot: str) -> Resu
     # 2. Every registry dependency must have the exact hash its producer recorded.
     mut completed: list[RegistryUnit] = []
     for original in units:
+        if source_only(original):
+            completed.append(original)
+            continue
         mut unit = original.clone()
         if unit.entry in refusals:
             unit.refusal = refusals[unit.entry]

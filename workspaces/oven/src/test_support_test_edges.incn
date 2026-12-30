@@ -119,7 +119,7 @@ def declaration(loaf: str, requirement: str, features: list[str], defaults: bool
 
 
 def registry_product(catalog: Path, name: str, digit: str, payload: str) -> Result[RegistryUnit, str]:
-    """Publish a tiny debug registry artifact and the transport record that owns its entry and digest."""
+    """Publish a tiny release registry artifact and the transport record that owns its entry and digest."""
     entry = "sha256:" + "".join([digit for _ in range(64)])
     relative = f"entries/sha256-{entry[7:]}/artifacts/lib{name}.rlib"
     artifact = catalog.joinpath(relative)
@@ -129,6 +129,6 @@ def registry_product(catalog: Path, name: str, digit: str, payload: str) -> Resu
     return Ok(
         RegistryUnit(
             loaf=f"crates-io/{name}", version="1.0.0", domain="target", directory=artifact.parent().0, entry=entry,
-            dependencies=[], features=[], profile="debug", artifact=artifact.0,
+            dependencies=[], features=[], profile="release", artifact=artifact.0,
         ),
     )

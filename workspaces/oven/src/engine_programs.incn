@@ -393,7 +393,7 @@ def finish_prepared_program(
 ) -> ProgramOutcome:
     """Keep the request's preparation diagnostics and provider work with its selected root outcome."""
     bodies, incomplete = providers.with_root(outcome.body_evaluations)
-    outcome.body_evaluations = bodies
+    outcome.body_evaluations, outcome.native_bakes = bodies, providers.with_native_bakes(outcome.native_bakes)
     outcome.rust_unit_builds = providers.rust_unit_builds
     outcome.incomplete_provider_proof = incomplete
     if let Some(mut unit) = take(outcome.unit):

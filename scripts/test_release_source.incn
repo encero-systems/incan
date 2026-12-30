@@ -14,7 +14,7 @@ from release_archive_writer import require_archive_writer
 from release_git import command_text
 from release_helpers import host_target
 from release_run import ReleasePaths, ReleaseRun, release_paths
-from release_source import SEED_READ_PROJECTS, require_seed_manifest_forms, seed_tool_source
+from release_source import SEED_READ_PROJECTS, native_context, require_seed_manifest_forms, seed_tool_source
 from release_support import parse_release_options
 from release_trace import ReleaseTrace
 
@@ -41,7 +41,11 @@ def test_seed_tools_check_out_the_seed_commit_whole() -> Result[None, str]:
     repository = paths.source
     seed = commit_sources(repository, "seed")?
     qualified = commit_sources(repository, "qualified")?
-    run = fixture_run(paths, repository, qualified, seed, paths.home)?
+    mut run = fixture_run(paths, repository, qualified, seed, paths.home)?
+    run.options.link_owner = "/owner"
+    run.link_owners = "/offered"
+    native = native_context(run, paths.home, paths.home)
+    assert native.link_owner == "/owner" and native.link_owners == "/offered"
     checkout = seed_tool_source(run)?
     # 1. Every source is the seed's.
     for source in SOURCES:

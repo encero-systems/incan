@@ -140,7 +140,7 @@ pub def test_native_receipts_and_worker_completions(mut env: TestEnv) -> Result[
 
 def registry_receipt_round_trip(root: Path, artifact: Path) -> Result[None, str]:
     """Retain registry facts, distinguish producer profiles, and miss then replace the earlier typed receipt."""
-    # Registry provenance survives the same receipt and report; requested release is not a debug producer's profile.
+    # Registry provenance records the producer profile; debug consumers may also reuse release producers.
     record_payload(artifact, "sha256:producer")?
     registry = RegistryBuildInput(
         loaf="crates-io/serde_json", version="1.0.151", checksum="sha256:source", domain="target",

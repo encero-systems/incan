@@ -20,6 +20,7 @@ test_develop.incn	tool:git	-	-	-
 test_host_tools.incn	tool:/bin/sh,tool:/bin/sleep,tool:/bin/kill,tool:/bin/ps	-	-	-
 test_installed_registry_files.incn	-	-	-	-
 test_line_version.incn	tool:git	-	-	-
+test_link_owners.incn	installed-incan,file:scripts/fixtures/host_programs/loaf.toml,file:scripts/fixtures/host_programs/environment.incn	-	-	-
 test_memory_budget.incn	tool:/usr/bin/true,file:loaves/compiler/incan_mir_plan_native/src/carriers.rs	-	-	-
 test_name_glob_imports.incn	installed-clippy	-	-	-
 test_native_build.incn	tool:/bin/sh,tool:/bin/sleep,tool:awk,tool:chmod,tool:mv	-	-	-

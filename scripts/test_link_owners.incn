@@ -1,0 +1,124 @@
+"""The compiler owners a release and a relink offer Oven, the option that names a substitute, and what they record."""
+
+from rust::std::env import split_paths
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, json_result, make_directory, read, write
+from fixture_programs import fixture_program
+from installed_registry_files import write_registry
+from link_owners import (
+    LINK_OWNER_EVIDENCE, developer_directory, forget_link_owners, named_owner_refusal, owner_list, record_link_owners,
+    take_link_owner,
+)
+from native_build import NativeContext, common_environment, step
+from release_registry_supply import publisher_environment, run_publisher
+from release_support import parse_release_options
+from relink_options import relink_arguments
+
+const SHA: str = "0123456789abcdef0123456789abcdef01234567"
+const OWNERS: str = "INCAN_OVEN_LINK_OWNERS"
+const SUBSTITUTE: str = "INCAN_OVEN_LINK_OWNER_SUBSTITUTE"
+
+
+def test_the_operators_owners_come_first_and_an_absent_developer_directory_is_not_offered() -> Result[None, str]:
+    """Named directories keep their order; discovered ones follow only when they exist, and none appears twice."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    tools = temporary.path().joinpath("CommandLineTools")
+    make_directory(tools)?
+    absent = temporary.path().joinpath("Xcode").0
+    joined = owner_list(["/operator/owner", tools.0], [tools.0, absent])?
+    offered = [str(path.to_string_lossy().into_owned()) for path in split_paths(joined)]
+    assert offered == ["/operator/owner", tools.0], joined
+    assert owner_list([], [absent])? == ""
+
+    selected = "/Applications/Xcode.app/Contents/Developer"
+    assert developer_directory(f"{selected}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk") == selected
+    assert developer_directory("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk") == (
+        "/Library/Developer/CommandLineTools"
+    )
+    assert developer_directory("/elsewhere/MacOSX.sdk") == ""
+    return Ok(None)
+
+
+def test_the_release_units_step_receives_the_owners_the_native_build_passes() -> Result[None, str]:
+    """The registry publisher's child sees the same offered owners and substitute as every other native step."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    probe = fixture_program(root, "environment")?
+    context = owner_context(root, "/named/owner")
+    native = common_environment(context)
+    publisher = publisher_environment(context, root.joinpath("index"))
+    for name, expected in [(OWNERS, "/offered/owner"), (SUBSTITUTE, "/named/owner")]:
+        assert native[name] == expected, name
+        log = root.joinpath(f"{name}.log")
+        run_publisher(context, step(context, name, probe.0, [name], publisher, root, log))?
+        assert read(log)?.strip() == expected, name
+    # An exported substitute the option did not name never reaches Oven.
+    assert common_environment(owner_context(root, ""))[SUBSTITUTE] == ""
+    copied = context.with_repo(root)
+    assert copied.link_owners == "/offered/owner" and copied.link_owner == "/named/owner"
+    return Ok(None)
+
+
+def test_a_registry_without_native_owners_leaves_no_evidence() -> Result[None, str]:
+    """The evidence follows the final registry: an earlier run's file goes when no unit there names an owner."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    evidence = root.joinpath(LINK_OWNER_EVIDENCE)
+    closure = root.joinpath("closure.json")
+    document = "{\"schema\":\"incan.oven.closure/1\",\"units\":[],\"externs\":{}}"
+    write_registry(closure, json_result(JsonValue.parse(document))?, {})?
+    write(evidence, "native link crates-io/ring 0.17.14 ring_core: recorded owner sha256:aa\n")?
+    record_link_owners(closure, root)?
+    assert not evidence.exists()
+    write(evidence, "an earlier run\n")?
+    forget_link_owners(root)?
+    assert not evidence.exists()
+    return Ok(None)
+
+
+def test_a_missing_owner_names_the_option_and_other_refusals_stay() -> None:
+    """Only a refusal for want of an owner, without the option given, gains the help line."""
+    refusal = "ring: no configured link owner matches sha256:aa"
+    hinted = named_owner_refusal(refusal, "")
+    assert hinted.startswith(refusal) and "--link-owner DIR" in hinted, hinted
+    assert named_owner_refusal(refusal, "/named/owner") == refusal
+    assert named_owner_refusal("ring: another reason", "") == "ring: another reason"
+    seeded = named_owner_refusal(refusal, "/named/owner", seed=true)
+    assert "newer seed" in seeded and "= help" not in seeded, seeded
+
+
+def test_the_release_and_the_relink_take_one_named_owner() -> Result[None, str]:
+    """Both routes read `--link-owner DIR`; a missing, repeated or absent directory is refused by name."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    owner = io_result(temporary.path().resolve())?.0
+    assert parse_release_options([SHA, "/out", "--link-owner", owner])?.link_owner == owner
+    assert parse_release_options([SHA, "/out"])?.link_owner == ""
+    match parse_release_options([SHA, "/out", "--link-owner"]):
+        Ok(_) => assert false, "a release option without its directory passed"
+        Err(reason) => assert "--link-owner needs the directory" in reason, reason
+    match parse_release_options([SHA, "/out", "--link-owner", owner, "--link-owner", owner]):
+        Ok(_) => assert false, "a repeated release option passed"
+        Err(reason) => assert "pass it once" in reason, reason
+
+    chosen = relink_arguments(["--release", "--link-owner", owner, "--standard"], true)?
+    assert chosen.link_owner == owner and chosen.profile == "release" and chosen.standard
+    for arguments, expected in [
+        (["--link-owner"], "needs the directory"),
+        (["--link-owner", owner, "--link-owner", owner], "pass it once"),
+        (["--link-owner", f"{owner}/absent"], "needs the directory"),
+    ]:
+        match take_link_owner(arguments):
+            Ok(_) => assert false, "an unusable owner option passed"
+            Err(reason) => assert expected in reason, reason
+    return Ok(None)
+
+
+def owner_context(root: Path, link_owner: str) -> NativeContext:
+    """A build context that offers one owner directory and names an optional substitute."""
+    return NativeContext(
+        repo=root, lane=root, home=root.joinpath("home"), builder="", stdlib="", evidence=root,
+        timings=root.joinpath("timings.tsv"), jobs=1, memory=0, timeout_seconds=30, link_owner=link_owner,
+        link_owners="/offered/owner",
+    )

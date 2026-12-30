@@ -8,14 +8,18 @@ from archive_registry_generation import (
     restore_registry_manifest, select_publisher_view,
 )
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
+from installed_registry_files import write_registry
+from link_owners import LINK_OWNER_EVIDENCE, record_link_owners
 from registry_checksums import PreparedRegistrySupply
 from registry_pin_transition import OfferedRequest, prepare_registry_transition, registry_pin_transition
 from release_helpers import read_json
+from registry_profiles import require_profile_supply, require_registry_profiles
 from release_registry_supply import refresh_carriers
 from release_support import digest, write_json
 from registry_record_fixture import write_publisher
-from pub::incan_registry_contract import ClosureRoots, RecordCodec
-from release_registry_records import closure_document, read_closure, release_roots
+from pub::incan_registry_contract import ClosureRoots, NativeOwner, RecordCodec
+from pub::incan_registry_contract.comic_schema import OTHER_REVISION
+from release_registry_records import closure_document, other_contract_remedy, read_closure, release_roots
 
 const TARGET: str = "aarch64-apple-darwin"
 const CHECKSUM: str = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
@@ -62,7 +66,7 @@ pub def test_a_payload_reached_through_a_linked_directory_is_admitted() -> Resul
     match require_new_payload(entry(directory, artifact, "a digest of other bytes")):
         Ok(_) => return Err("a payload whose bytes differ from its producer's record was admitted")
         Err(reason) => assert "disagrees with its producer" in reason, reason
-    return Ok(None)
+    return assert_target_profile_transition(temporary.path())
 
 
 pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_its_parents() -> Result[None, str]:
@@ -102,7 +106,7 @@ pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_i
     write_closure(producer.joinpath("closure.json"), [unit_row(producer, "crates-io/itoa", "source/src/lib.rs", none)?])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug", seed=true,
+        target=TARGET, profile="release", seed=true,
     )
     match prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition)):
         Ok(_) => return Err("a unit compiled again under its retired key was admitted")
@@ -112,7 +116,7 @@ pub def test_an_inherited_library_naming_a_build_folder_is_compiled_again_with_i
     mut issued = json_result(unit_row(typed, "crates-io/itoa", "source/src/lib.rs", none)?.expect_object())?
     issued["registry"] = JsonValue.string(CHECKSUM)
     issued["revision"] = JsonValue.string("1")
-    write_publisher(typed, [JsonValue.object(issued)], "debug", TARGET, CHECKSUM)?
+    write_publisher(typed, [JsonValue.object(issued)], "release", TARGET, CHECKSUM)?
     assert_publisher_records(typed)?
     return Ok(None)
 
@@ -147,9 +151,9 @@ pub def test_an_unlinked_inherited_library_naming_a_build_folder_is_retired() ->
     assert transition.needed(), "a withdrawn library left the generation unchanged"
     assert len(transition.entries) == 0, str(sorted(list(transition.entries.keys())))
     assert sorted(list(transition.withdrawn.keys())) == [hex], str(sorted(list(transition.withdrawn.keys())))
-    assert len(transition.roots) == 0 and len(refresh_carriers(transition.roots, "debug")?) == 0
+    assert len(transition.roots) == 0 and len(refresh_carriers(transition.roots, "release")?) == 0
     notes = transition.withdrawal_notes()?
-    assert len(notes) == 1 and "retired crates-io/hex 1.0.0 (debug" in notes[0], str(notes)
+    assert len(notes) == 1 and "retired crates-io/hex 1.0.0 (release" in notes[0], str(notes)
     assert "nothing links it" in notes[0], notes[0]
     prepared = prepare_registry_generation(candidate, "refreshed", [], pins, transition=Some(transition))?
     generation = read_json(candidate.joinpath("refreshed/closure.json"))?
@@ -165,7 +169,7 @@ pub def test_an_unlinked_inherited_library_naming_a_build_folder_is_retired() ->
     offered = registry_pin_transition(admitted, pins, [hex], [offer])?
     assert len(offered.withdrawn) == 0 and sorted(list(offered.entries.keys())) == [hex]
     assert len(offered.roots) == 0 and len(offered.demands) == 1
-    carriers = refresh_carriers(offered.roots, "debug", offered.requested())?
+    carriers = refresh_carriers(offered.roots, "release", offered.requested())?
     assert len(carriers) == 1 and OFFERED_HEX in carriers[0], str(carriers)
     return Ok(None)
 
@@ -199,8 +203,8 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     assert "only units the line no longer keeps linked it" in transition.withdrawal_notes()?[0]
     assert len(transition.roots) == 0
     demand = transition.demands[serde]
-    assert demand.features == ["std"] and not demand.defaults and demand.profile == "debug"
-    carriers = refresh_carriers(transition.roots, "debug", transition.requested())?
+    assert demand.features == ["std"] and not demand.defaults and demand.profile == "release"
+    carriers = refresh_carriers(transition.roots, "release", transition.requested())?
     assert len(carriers) == 1 and "crates-io/itoa" not in carriers[0], str(carriers)
     assert "{ loaf = \"crates-io/serde-json\", version = \"=1.0.0\", features = [\"std\"]" in carriers[0], carriers[0]
 
@@ -210,7 +214,7 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     write_closure(producer.joinpath("closure.json"), [published])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug", seed=true,
+        target=TARGET, profile="release", seed=true,
     )
     prepared = prepare_registry_generation(candidate, "refreshed", [selection], pins, transition=Some(transition))?
     receipts = prepared.issued_entries
@@ -223,6 +227,48 @@ pub def test_an_offered_library_whose_features_changed_is_requested_as_the_offer
     assert carried == sorted([REQUESTED, label_entry("crates-io/hex")]), str(carried)
     chosen = str(read_json(candidate.joinpath("refreshed/selected.json"))?.to_json())
     assert serde not in chosen and itoa not in chosen, chosen
+    return Ok(None)
+
+
+pub def test_a_generation_names_the_owner_of_inherited_and_new_native_libraries() -> Result[None, str]:
+    """
+    1. A stage unit whose record names a substitute stays in the generation, beside a unit compiled now.
+    2. The evidence lists both from the generation itself, once per unit, and drops what an earlier catalog held.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
+    stage = root.joinpath("seed/registry")
+    none: list[str] = []
+    units = [
+        unit_row(stage, "crates-io/itoa", "source/src/lib.rs", none)?,
+        unit_row(stage, "crates-io/hex", "source/src/lib.rs", none)?,
+    ]
+    candidate = stage_candidate(root, stage, units)?
+    itoa = label_entry("crates-io/itoa")
+    inherited = NativeOwner(library="first", recorded="sha256:aa", substitute=Some("sha256:bb"))
+    closure = stage.joinpath("closure.json")
+    write_registry(closure, read_json(closure)?, {itoa: [inherited]})?
+    pins = fixture_pins("crates-io/itoa", CHECKSUM)
+    _ = admitted_stage(candidate, pins)?
+    # 1. The publisher compiles another library under the recorded owner.
+    producer = root.joinpath("publisher")
+    compiled = NativeOwner(library="second", recorded="sha256:aa", substitute=None)
+    issued = issued_row(producer, "crates-io/serde-json", REQUESTED, none)?
+    write_publisher(producer, [issued], "release", TARGET, CHECKSUM, {REQUESTED: [compiled]})?
+    selection = RegistryProducerSelection(
+        closure=producer.joinpath("closure.comic"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
+        target=TARGET, profile="release",
+    )
+    _ = prepare_registry_generation(candidate, "supplied", [selection], pins)?
+    # 2. The earlier file is replaced, not added to.
+    evidence = root.joinpath("evidence")
+    make_directory(evidence)?
+    write(evidence.joinpath(LINK_OWNER_EVIDENCE), "native link crates-io/gone 1.0.0 gone: recorded owner sha256:aa\n")?
+    record_link_owners(candidate.joinpath("supplied/closure.json"), evidence)?
+    assert read(evidence.joinpath(LINK_OWNER_EVIDENCE))? == (
+        f"native link crates-io/itoa 1.0.0 first: substitute owner sha256:bb, recorded owner sha256:aa, unit {itoa}\n"
+        + f"native link crates-io/serde-json 1.0.0 second: recorded owner sha256:aa, unit {REQUESTED}\n"
+    )
     return Ok(None)
 
 
@@ -318,7 +364,7 @@ pub def test_a_moved_library_compiled_again_under_its_identity_is_bound_to_the_n
     write_closure(producer.joinpath("closure.json"), [rebuilt])?
     selection = RegistryProducerSelection(
         closure=producer.joinpath("closure.json"), lock_sha256=[CHECKSUM[7:]], compiler="fixture", rustc="fixture",
-        target=TARGET, profile="debug", seed=true,
+        target=TARGET, profile="release", seed=true,
     )
     prepare_registry_generation(candidate, "refreshed", [selection], moved, transition=Some(transition))?
     generation = read_json(candidate.joinpath("refreshed/closure.json"))?
@@ -367,6 +413,68 @@ pub def test_the_publisher_sees_the_stage_without_its_retired_entries() -> Resul
     restore_registry_manifest(candidate, stage_manifest, "view")?
     assert str(read_json(candidate.joinpath("toolchain.json"))?.to_json()) == manifest
     assert not candidate.joinpath("view").exists()
+    return Ok(None)
+
+
+def assert_target_profile_transition(root: Path) -> Result[None, str]:
+    """Retire a legacy debug target and its release parent with unchanged source pins, preserving host producers."""
+    stage = root.joinpath("profile-stage")
+    child = unit_row(stage, "crates-io/itoa", "source/src/lib.rs", [])?
+    parent = unit_row(stage, "crates-io/serde-json", "source/src/lib.rs", ["crates-io/itoa"])?
+    mut legacy = json_result(child.expect_object())?
+    legacy["profile"] = JsonValue.string("debug")
+    mut host = json_result(unit_row(stage, "crates-io/hex", "source/src/lib.rs", [])?.expect_object())?
+    host["domain"] = JsonValue.string("host")
+    host["profile"] = JsonValue.string("debug")
+    units = [JsonValue.object(legacy), parent, JsonValue.object(host)]
+    closure = JsonValue.object({"units": JsonValue.array(units)})
+    pins = fixture_pins("crates-io/itoa", CHECKSUM)
+    transition = registry_pin_transition(closure, pins)?
+    assert sorted(list(transition.entries.keys())) == sorted([
+        label_entry("crates-io/itoa"), label_entry("crates-io/serde-json"),
+    ])
+    assert len(refresh_carriers(transition.roots, "debug")?) == 0
+    assert len(refresh_carriers(transition.roots, "release")?) == 1
+    assert require_registry_profiles(closure).is_err()
+    published_pins = issued_pins("1", ARCHIVE)?
+    retired = sorted(list(transition.entries.keys()))
+    match require_profile_supply(closure, pins, retired):
+        Ok(_) => return Err("a profile migration accepted an absent issued source pin")
+        Err(reason) =>
+            for detail in ["crates-io/itoa", "1.0.0", "features", "profile release", "source archive pin"]:
+                assert detail in reason, reason
+    # A pinned locator is eligible even when uncached; ordinary staging fetches and authenticates its bytes.
+    require_profile_supply(closure, published_pins, retired)?
+    child_fields = json_result(child.expect_object())?
+    mut release_child = {key: child_fields[key] for key in child_fields.keys() if key != "kind"}
+    release_child["entry"] = JsonValue.string(REQUESTED)
+    parent_fields = json_result(parent.expect_object())?
+    mut release_parent = {key: parent_fields[key] for key in parent_fields.keys() if key != "kind"}
+    release_parent["entry"] = JsonValue.string(MOVED_CHECKSUM)
+    release_parent["dependencies"] = JsonValue.array([JsonValue.object({"entry": JsonValue.string(REQUESTED)})])
+    mut legacy_rows: list[JsonValue] = []
+    for row in units:
+        fields = json_result(row.expect_object())?
+        legacy_rows.append(JsonValue.object({
+            key: fields[key] for key in fields.keys() if key not in ["target", "kind"]
+        }))
+    alternate = JsonValue.object({
+        "toolchain": JsonValue.object({"target": JsonValue.string(TARGET)}),
+        "units": JsonValue.array(legacy_rows + [JsonValue.object(release_child), JsonValue.object(release_parent)]),
+    })
+    require_profile_supply(alternate, pins, retired)?
+    replacement = JsonValue.object({"units": JsonValue.array([child, parent, JsonValue.object(host)])})
+    require_registry_profiles(replacement)?
+    assert not registry_pin_transition(replacement, pins)?.needed()
+    mut issued: list[JsonValue] = []
+    for row in [child, parent]:
+        mut fields = json_result(row.expect_object())?
+        fields["registry"] = JsonValue.string(ISSUER)
+        fields["checksum"] = JsonValue.string(ARCHIVE)
+        fields["revision"] = JsonValue.string("1")
+        issued.append(JsonValue.object(fields))
+    replacements = transition.replacements(issued)?
+    assert len(replacements) == 2, "profile migration lost exact native bindings"
     return Ok(None)
 
 
@@ -439,7 +547,8 @@ def issued_row(registry: Path, loaf: str, entry: str, features: list[str]) -> Re
     return Ok(JsonValue.object({
         "entry": JsonValue.string(entry), "loaf": JsonValue.string(loaf), "version": JsonValue.string("1.0.0"),
         "registry": JsonValue.string(ISSUER), "revision": JsonValue.string("1"), "checksum": JsonValue.string(ARCHIVE),
-        "domain": JsonValue.string("target"), "target": JsonValue.string(TARGET), "profile": JsonValue.string("debug"),
+        "domain": JsonValue.string("target"), "target": JsonValue.string(TARGET),
+        "profile": JsonValue.string("release"), "kind": JsonValue.string("lib"),
         "name": JsonValue.string(loaf[10:]), "crate_hash": JsonValue.string("fixture"),
         "artifact": JsonValue.string(artifact),
         "features": JsonValue.array([JsonValue.string(feature) for feature in features]),
@@ -460,7 +569,7 @@ def write_closure(path: Path, units: list[JsonValue]) -> Result[None, str]:
         "compiler": JsonValue.string("fixture"), "rustc": JsonValue.string("fixture"), "target": JsonValue.string(TARGET),
     })
     return write_json(path, JsonValue.object({
-        "schema": JsonValue.string("incan.oven.closure/1"), "profile": JsonValue.string("debug"),
+        "schema": JsonValue.string("incan.oven.closure/1"), "profile": JsonValue.string("release"),
         "toolchain": toolchain, "locks": JsonValue.array([JsonValue.string(CHECKSUM)]), "refused": JsonValue.array([]),
         "units": JsonValue.array(units), "externs": JsonValue.object(externs),
     }))
@@ -482,7 +591,7 @@ def unit_row(registry: Path, loaf: str, compiled: str, linked: list[str]) -> Res
     return Ok(JsonValue.object({
         "entry": JsonValue.string(entry), "loaf": JsonValue.string(loaf), "version": JsonValue.string("1.0.0"),
         "registry": JsonValue.string(""), "checksum": JsonValue.string(CHECKSUM), "domain": JsonValue.string("target"),
-        "target": JsonValue.string(TARGET), "profile": JsonValue.string("debug"),
+        "target": JsonValue.string(TARGET), "profile": JsonValue.string("release"), "kind": JsonValue.string("lib"),
         "artifact": JsonValue.string(artifact), "features": JsonValue.array([]),
         "dependencies": JsonValue.array(dependencies),
     }))
@@ -509,6 +618,16 @@ def assert_publisher_records(root: Path) -> Result[None, str]:
     assert release_roots(saved)? == {CHECKSUM: [row.entry], "another-lock": []}
     io_result(path.write_bytes(RecordCodec.comic([result, result])?))?
     assert read_closure(path).is_err()
+    # The result of an Oven with another contract is refused with the homes to start from.
+    io_result(path.write_bytes(RecordCodec.comic([result])?))?
+    write(path, read(path)?.replace("refusal", "refused"))?
+    match read_closure(path):
+        Ok(_) => return Err("a result in another contract's form was read")
+        Err(reason) => assert path.0 in reason and "BUILD_TOOLCHAIN names" in reason, reason
+    # The home's own Oven says the same of the publisher's view, inside a failed step's text.
+    step_refusal = f"lock failed with status 1\noven lock: {path.0}: {OTHER_REVISION}\n"
+    assert "BUILD_TOOLCHAIN names" in other_contract_remedy(step_refusal)
+    assert other_contract_remedy("lock failed with status 1") == ""
     result.release_roots = Some([roots, roots])
     assert release_roots(result).is_err()
     result.release_roots = None

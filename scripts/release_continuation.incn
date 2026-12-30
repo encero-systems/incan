@@ -77,6 +77,7 @@ pub def run_identity(run: ReleaseRun) -> Result[RunIdentity, str]:
         stamp_signer=options.stamp_signer,
         pinned=options.pinned,
         build_stage=options.build_stage,
+        link_owner=options.link_owner,
     ))
 
 

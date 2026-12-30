@@ -8,7 +8,7 @@ from closure_fixture import archived
 from closure_operator_index import selected_operator_index
 from rust_registry import read_registry_units
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, RecordCodec, ROOT_FILE
-from codegen import SOURCE_PREFIX
+from codegen import SOURCE_PREFIX, rust_arguments
 from error_text import toml_result
 from files import make_directory, read, read_bytes, write
 from lock_format import (
@@ -20,8 +20,9 @@ from lock_format import (
     read_lock,
     write_lock,
 )
-from observation import file_digest
+from observation import file_digest, load_ledger
 from registry_default import default_registries
+from rust_freshness import recorded_sources, source_paths
 from rust_target import host_triple
 from scratch import scratch_directory
 from test_closure_registry_fixture import ClosureRegistry
@@ -54,6 +55,26 @@ def names_no_build_folder(library: Path, target: str) -> Result[None, str]:
     for folder in folders:
         assert folder not in compiled, f"{library.name()} for {target} names {folder}"
     assert not library.parent().joinpath("library.d").exists(), f"{library.name()} shipped its dependency scan"
+    return Ok(None)
+
+
+def verify_include_bindings(root: Path) -> Result[None, str]:
+    """Both profiles bind literal parent traversals and duplicate spellings to the same distinct source inputs."""
+    project = io_result(Path("tests/fixtures/compile-closure/tiny-a").resolve())?
+    source = project.joinpath("src/lib.rs").0
+    canonical = [source, project.joinpath("src/docs/method/merge.md").0, project.joinpath("src/docs/route/merge.md").0]
+    aliases = [
+        source,
+        project.joinpath("src/docs/method/../method/merge.md").0,
+        project.joinpath("src/docs/route/../route/merge.md").0,
+        canonical[1],
+    ]
+    mut ledger = load_ledger(root.joinpath("include-observations.crumb"))
+    expected = recorded_sources(canonical, project, ledger)?
+    assert len(expected) == 3
+    for profile in ["debug", "release"]:
+        selected = source_paths(project, root.joinpath("unused.d"), [source] + rust_arguments(profile), aliases)?
+        assert recorded_sources(selected, project, ledger)? == expected, profile
     return Ok(None)
 
 
@@ -193,10 +214,11 @@ def conflicting_revisions(
 pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure_document() -> Result[None, str]:
     """
     Each registry Loaf the lock names is admitted from the archive its digest names, given the index's manifest and
-    compiled at the profile asked for, with its locked features. The closure document names each unit by the identity
-    this Oven computed, with its payload digest, its lock's registry, revision and archive digest, and the entries it
-    links; its entry holds `artifact.comic` and the library. Missing or mislabeled archives, a wrong resolved graph,
-    and conflicting locks refuse without replacing the first admitted closure.
+    compiled at the profile asked for, with its locked features. Parent-component include spellings retain their
+    distinct in-Loaf bindings, including two documentation files named `merge.md`. The closure document names each unit
+    by the identity this Oven computed, with its payload digest, its lock's registry, revision and archive digest, and
+    the entries it links; its entry holds `artifact.comic` and the library. Missing or mislabeled archives, a wrong
+    resolved graph, and conflicting locks refuse without replacing the first admitted closure.
 
     The fixture's home configuration preserves the Bakery path's backslashes and quotes on every host.
     """
@@ -231,6 +253,7 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     result = root.joinpath("result")
     status, stdout, stderr = registry.produce(root, [lock], sources, result)?
     assert status == 0i32, f"compile-closure exited {status}: {stdout}{stderr}"
+    verify_include_bindings(root)?
     assert read(lock)? == original, "compile-closure rewrote its input lock"
     closure = result.joinpath("closure.comic")
     original_closure = read_bytes(closure)?

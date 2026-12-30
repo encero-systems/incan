@@ -85,9 +85,9 @@ pub class ClosureRegistry:
         )
 
     pub def produce(
-        self, root: Path, locks: list[Path], sources: Path, out: Path, owners: str = "",
+        self, root: Path, locks: list[Path], sources: Path, out: Path, owners: str = "", substitute: str = "",
     ) -> Result[tuple[i32, str, str], str]:
-        """Run the installed Oven producer on this registry's index, in the home that registers its root key."""
+        """Run the installed Oven producer on this registry's index, in its own home, with the operator's owners."""
         mut arguments = ["compile-closure"]
         for lock in locks:
             arguments.append(lock.0)
@@ -98,6 +98,7 @@ pub class ClosureRegistry:
         mut command = Command.new(installed_oven()?.0)
         command.args(arguments).current_dir(root.0).env("INCAN_HOME", self.home.0)
         command.env("INCAN_OVEN_LINK_OWNERS", owners).env("OVEN_OWNER", "off")
+        command.env("INCAN_OVEN_LINK_OWNER_SUBSTITUTE", substitute)
         result = command.output().map_err((error) => str(error))?
         stdout = from_utf8(result.stdout).map_err((error) => str(error))?
         stderr = from_utf8(result.stderr).map_err((error) => str(error))?

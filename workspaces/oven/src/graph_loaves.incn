@@ -123,7 +123,7 @@ def standard_graph(
             profile,
             toolchain.native_closures,
             support_producers(facets, toolchain, reader)?,
-            reader,
+            reader, unattended=true, project=owner.0,
         )?,
         toolchain_search=toolchain.search,
         toolchain=Some(toolchain),

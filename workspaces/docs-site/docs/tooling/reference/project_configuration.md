@@ -126,6 +126,10 @@ Every file is then created new, and a name the folder already holds is refused w
 
 Declaring a target or profile does not install its artifacts.
 
+Every build links only release-built target-domain registry units, including transitive dependencies. If the selected unit has no release producer, Oven builds it from its admitted source archive in the user's Bakery and reuses that producer afterwards. Without the required producer or admitted source, the build is refused with the unit's name, version and features, the required producer profile and the available profiles. A unit that contains compiled C is never built this way; the refusal names the release unit that is missing. An installed native producer's exact dependency entries cannot be replaced under its compiled artifact; an incompatible installed closure is refused.
+
+A `debug` build uses the same release-built registry dependencies; it does not promise debug assertions, overflow checks or debug information for those dependencies. Host-domain registry code runs during compilation and may reuse any available producer profile without rebuilding for the consumer's profile.
+
 `registry-lock` is not an accepted `[build]` field. Exact selected producers are generated in [`oven.lock`](lock_file.md); the project manifest does not name a second producer record.
 
 The Loaf's Incan units are its programs, its tests and its library. A unit enables only the unstable features its Loaf declares and links only the toolchain libraries its Loaf declares; a library the Loaf does not declare is refused when a `rust::` import names it. A declared component that the pinned toolchain does not have installed is refused, as is a declared sysroot dependency that does not name exactly one library in the toolchain's `lib/rustlib/HOST/lib`. A declared library is importable through `rust::`. An executable that links one loads it, with the standard library it was built with, from the pinned toolchain's sysroot, and never links shared development libraries. The declaration is part of each unit's identity: declaring, changing or removing it compiles the unit again.

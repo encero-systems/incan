@@ -1,0 +1,144 @@
+"""
+The compiler owners a release or relink offers Oven for the C link facts of registry Loaves.
+
+A fact records the owner its objects were compiled under: one directory with a compiler, its resources and an SDK.
+Oven proves each offered directory under the fact, so an offer selects nothing by itself. `--link-owner DIR` names one
+local owner for a fact none of the offered directories proves; what it compiles is keyed by its own identity (RFC 116).
+"""
+
+from rust::std::env import join_paths, split_paths
+from std.environ import get_or
+from std.fs import Path
+from pub::incan_registry_contract import INSTALLED_REGISTRY, InstalledRegistry
+from check_support import io_result, read, write
+from rust_std_dispatch import macos_sdk
+
+pub const LINK_OWNER_OPTION: str = "--link-owner"
+pub const LINK_OWNERS: str = "INCAN_OVEN_LINK_OWNERS"
+# The evidence of the owner each native library in the final registry was compiled under, one unit's library per line.
+pub const LINK_OWNER_EVIDENCE: str = "native-link-owners.txt"
+# Apple's Command Line Tools. The SDK discovery names only the selected developer directory, which may be Xcode's.
+const COMMAND_LINE_TOOLS: str = "/Library/Developer/CommandLineTools"
+const OWNER_REFUSAL: str = "no configured link owner matches"
+# How an Oven without substitute support refuses one.
+const SUBSTITUTE_REFUSAL: str = "compiler owner differs from the selected link record"
+
+
+pub def offered_link_owners() -> Result[str, str]:
+    """
+    The owner directories to offer, as one path list: those the operator names in `INCAN_OVEN_LINK_OWNERS`, then the
+    Command Line Tools and the selected developer directory where this host has them.
+    """
+    named = [str(path.to_string_lossy().into_owned()) for path in split_paths(get_or(LINK_OWNERS, ""))]
+    return owner_list(named, host_developer_directories())
+
+
+pub def owner_list(named: list[str], discovered: list[str]) -> Result[str, str]:
+    """Join the operator's directories and the existing discovered ones in that order, each once."""
+    mut offered: list[str] = []
+    for directory in named:
+        if directory != "" and directory not in offered:
+            offered.append(directory)
+    for directory in discovered:
+        if directory not in offered and Path(directory).is_dir():
+            offered.append(directory)
+    if len(offered) == 0:
+        return Ok("")
+    joined = join_paths(offered).map_err((error) => f"cannot offer the native link owners: {error}")?
+    return Ok(str(joined.to_string_lossy().into_owned()))
+
+
+def host_developer_directories() -> list[str]:
+    """Apple's developer directories; a host without `xcrun` has no selected one."""
+    mut directories = [str(COMMAND_LINE_TOOLS)]
+    if let Ok(sdk) = macos_sdk():
+        selected = developer_directory(sdk)
+        if selected != "":
+            directories.append(selected)
+    return directories
+
+
+pub def developer_directory(sdk: str) -> str:
+    """The developer directory that holds an SDK, in Xcode's layout or the Command Line Tools'; empty otherwise."""
+    for layout in ["/Platforms/MacOSX.platform/Developer/SDKs/", "/SDKs/"]:
+        parts = sdk.split(layout)
+        if len(parts) == 2:
+            return parts[0]
+    return ""
+
+
+pub def take_link_owner(arguments: list[str]) -> Result[tuple[list[str], str], str]:
+    """Separate `--link-owner DIR` from the other arguments; the owner is empty when the option is absent."""
+    if LINK_OWNER_OPTION not in arguments:
+        return Ok((arguments, ""))
+    at = arguments.index(LINK_OWNER_OPTION)
+    if at + 1 >= len(arguments):
+        return Err(f"{LINK_OWNER_OPTION} needs the directory of one local compiler owner")
+    rest = arguments[:at] + arguments[at + 2:]
+    if LINK_OWNER_OPTION in rest:
+        return Err(f"{LINK_OWNER_OPTION} names one owner: pass it once")
+    return Ok((rest, link_owner_directory(arguments[at + 1])?))
+
+
+pub def optional_link_owner(value: str) -> Result[str, str]:
+    """The directory an optional `--link-owner` names; empty when it was not given."""
+    if value == "":
+        return Ok("")
+    return link_owner_directory(value)
+
+
+def link_owner_directory(value: str) -> Result[str, str]:
+    """The physical directory `--link-owner` names, since Oven admits no owner reached through a link."""
+    if value == "" or not Path(value).is_dir():
+        return Err(f"{LINK_OWNER_OPTION} needs the directory of one local compiler owner, got `{value}`")
+    return Ok(io_result(Path(value).resolve())?.0)
+
+
+pub def named_owner_refusal(reason: str, link_owner: str, seed: bool = false) -> str:
+    """
+    Add what the operator can do to a refusal for want of an owner; any other refusal stays.
+
+    `seed` marks a step the pinned seed's Oven conducts, which refuses every substitute.
+    """
+    if seed and (OWNER_REFUSAL in reason or SUBSTITUTE_REFUSAL in reason):
+        return (
+            reason + f"\n  = note: the pinned seed's Oven compiles it, and it takes no `{LINK_OWNER_OPTION}`: "
+            + "use a host that has the recorded compiler owner, or a newer seed"
+        )
+    if link_owner != "" or OWNER_REFUSAL not in reason:
+        return reason
+    return (
+        reason + f"\n  = help: pass `{LINK_OWNER_OPTION} DIR` to compile it under one local compiler owner with the "
+        + "recorded roles, keyed by that owner's own identity"
+    )
+
+
+pub def forget_link_owners(evidence: Path) -> Result[None, str]:
+    """Drop the record of an earlier run that used the same evidence folder."""
+    path = evidence.joinpath(LINK_OWNER_EVIDENCE)
+    if path.is_file():
+        return io_result(path.unlink())
+    return Ok(None)
+
+
+pub def record_link_owners(closure: Path, evidence: Path) -> Result[None, str]:
+    """
+    Retain the compiler owner of every native library in the registry `closure`, inherited units included, and print
+    each one the evidence did not hold yet. A unit whose producer recorded no owner is not listed.
+    """
+    path = evidence.joinpath(LINK_OWNER_EVIDENCE)
+    mut known: list[str] = []
+    if path.is_file():
+        known = read(path)?.split("\n")
+    mut lines: list[str] = []
+    typed = InstalledRegistry.read(io_result(closure.parent().joinpath(INSTALLED_REGISTRY).read_bytes())?)?
+    for unit in typed.closure.units:
+        if let Some(owners) = unit.native_owners:
+            for owner in owners:
+                line = f"{owner.statement(unit.loaf, unit.version)}, unit {unit.entry}"
+                lines.append(line)
+                if line not in known:
+                    println(line)
+    if len(lines) == 0:
+        return forget_link_owners(evidence)
+    return write(path, "\n".join(sorted(lines)) + "\n")

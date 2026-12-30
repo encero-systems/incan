@@ -3,14 +3,18 @@
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import (
-    ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, RecordCodec,
+    ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, NativeOwner,
+    RecordCodec,
 )
 from check_support import io_result, json_result, required_items, required_text
 from release_helpers import optional_string
 from release_support import digest
 
 
-pub def write_publisher(root: Path, units: list[JsonValue], profile: str, target: str, lock: str) -> Result[None, str]:
+pub def write_publisher(
+    root: Path, units: list[JsonValue], profile: str, target: str, lock: str,
+    owners: Dict[str, list[NativeOwner]] = {},
+) -> Result[None, str]:
     """Use shared models to encode the existing native fixture's units and their exact payload digests."""
     mut rows: list[ClosureUnit] = []
     mut externs: list[ClosureExtern] = []
@@ -32,6 +36,7 @@ pub def write_publisher(root: Path, units: list[JsonValue], profile: str, target
             features=[json_result(item.expect_str())? for item in required_items(unit, "features")?],
             dependencies=[ClosureDependency(entry=required_text(edge, "entry")?)
                 for edge in required_items(unit, "dependencies")?],
+            native_owners=owners.get(entry),
         ))
         externs.append(ClosureExtern(unit=entry, path=artifact, payload_digest=payload))
     result = ClosureResult(

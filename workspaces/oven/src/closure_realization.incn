@@ -1,6 +1,7 @@
 """Join actual native invocation results to the publisher's activated source demand graph."""
 
 from std.fs import Path
+from pub::incan_registry_contract import NativeOwner
 from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, SelectedEdge
 from closure_products import NativeProducts, borrowed_products, native_products
 from registry_units import ReusedRegistryUnit
@@ -16,6 +17,7 @@ pub model CompiledRustFacet:
     pub kind: str
     pub qualified_name: str
     pub externs: list[NativeCrate]
+    pub native_owners: list[NativeOwner]
 
 
 model ObservedProduct:
@@ -49,7 +51,7 @@ pub def realize_compiled_units(
                 kind=actual.kind, crate_name=artifacts.crate_name, metadata_name=artifacts.metadata_name,
                 crate_hash=artifacts.crate_hash,
                 library=artifacts.library, graph=artifacts.graph, portable=artifacts.portable,
-                reused=request.reused is not None,
+                native_owners=actual.native_owners, reused=request.reused is not None,
             ),
         )
     return Ok(observed)

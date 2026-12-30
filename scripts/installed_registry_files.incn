@@ -4,15 +4,17 @@ Write an installed registry as its two files of one content.
 A home's registry is read by programs of two generations while a relink or a release replaces its Oven: the program
 that conducts a step and the ones it builds. An earlier Oven reads the JSON documents that `toolchain.json` names; this
 tree's Oven reads only the typed record beside each. Every writer here takes one in-memory document and writes both, so
-the two files of a home never describe different closures.
+the two files of a home never describe different closures. Only the typed record names the compiler owners of a unit's
+native libraries, so a writer also takes those, from the record beside the closure it started from (`unit_owners`).
 """
 
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import (
     ClosureCompiler, ClosureDependency, ClosureExtern, ClosureResult, ClosureUnit, INSTALLED_REGISTRY,
-    INSTALLED_SELECTION, InstalledRegistry, InstalledSelection, InstalledUnit, SelectedUnit,
+    INSTALLED_SELECTION, InstalledRegistry, InstalledSelection, InstalledUnit, NativeOwner, SelectedUnit,
 )
+from pub::incan_registry_contract.comic_schema import OTHER_REVISION
 from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RESOLVED_MODES, read_offer
 from check_support import io_result, json_result, make_directory, read, required_items, required_text
 from release_helpers import optional_string, read_json, replace_json
@@ -24,9 +26,35 @@ const REGISTRY_SOURCES: str = "sources"
 const SHA256: str = "sha256:"
 
 
-pub def write_registry(path: Path, document: JsonValue) -> Result[None, str]:
-    """Write a closure document at `path` and the typed record of the same closure beside it."""
-    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document)?.comic()?)?
+pub def unit_owners(closure: Path) -> Result[Dict[str, list[NativeOwner]], str]:
+    """
+    The compiler owners the typed record beside a closure document names, by unit entry. A home that has no record or
+    one of another revision was written by an earlier toolchain, which compiled under the recorded owners only.
+    """
+    record = closure.parent().joinpath(INSTALLED_REGISTRY)
+    mut owners: Dict[str, list[NativeOwner]] = {}
+    if not record.is_file():
+        return Ok(owners)
+    match InstalledRegistry.read(io_result(record.read_bytes())?):
+        Err(reason) =>
+            if reason != OTHER_REVISION:
+                return Err(f"{record.0}: {reason}")
+        Ok(registry) => add_owners(owners, registry.closure.units)
+    return Ok(owners)
+
+
+pub def add_owners(mut owners: Dict[str, list[NativeOwner]], units: list[ClosureUnit]) -> None:
+    """Name the owners each of these units records beside those already known."""
+    for unit in units:
+        if let Some(recorded) = unit.native_owners:
+            owners[unit.entry] = recorded
+
+
+pub def write_registry(
+    path: Path, document: JsonValue, owners: Dict[str, list[NativeOwner]],
+) -> Result[None, str]:
+    """Write a closure document at `path` and the typed record of the same closure beside it, with its `owners`."""
+    replace_bytes(path.parent().joinpath(INSTALLED_REGISTRY), installed_registry(document, owners)?.comic()?)?
     # The JSON document serves homes an earlier Oven reads.
     return replace_json(path, document)
 
@@ -105,12 +133,15 @@ pub def select_seed_registry(toolchain: Path, seed: Path) -> Result[None, str]:
 pub def own_receipt(closure: Path, registry: Path) -> Result[None, str]:
     """Copy a seed's closure into another home's `registry` directory, with the typed record made from that text."""
     text = read(closure)?
-    replace_bytes(registry.joinpath(INSTALLED_REGISTRY), installed_registry(parsed(text, closure)?)?.comic()?)?
+    typed = installed_registry(parsed(text, closure)?, unit_owners(closure)?)?
+    replace_bytes(registry.joinpath(INSTALLED_REGISTRY), typed.comic()?)?
     # The JSON document serves homes an earlier Oven reads.
     return replace_bytes(registry.joinpath("closure.json"), text.encode("utf-8"))
 
 
-pub def installed_registry(document: JsonValue) -> Result[InstalledRegistry, str]:
+pub def installed_registry(
+    document: JsonValue, owners: Dict[str, list[NativeOwner]],
+) -> Result[InstalledRegistry, str]:
     """The typed record of a closure document. A fact an earlier producer never recorded stays empty."""
     require_schema(document)?
     mut externs: list[ClosureExtern] = []
@@ -124,7 +155,7 @@ pub def installed_registry(document: JsonValue) -> Result[InstalledRegistry, str
     mut units: list[ClosureUnit] = []
     mut facts: list[InstalledUnit] = []
     for row in required_items(document, "units")?:
-        units.append(installed_unit(row)?)
+        units.append(installed_unit(row, owners)?)
         facts.append(InstalledUnit(
             entry=required_text(row, "entry")?, modes=resolved_modes(row)?, source=optional_string(row, "source")?,
             recorded=row.get("dependencies").is_some(),
@@ -151,7 +182,7 @@ pub def installed_selection(document: JsonValue) -> Result[InstalledSelection, s
     return Ok(InstalledSelection(producer=optional_string(document, "producer")?, units=units))
 
 
-def installed_unit(row: JsonValue) -> Result[ClosureUnit, str]:
+def installed_unit(row: JsonValue, owners: Dict[str, list[NativeOwner]]) -> Result[ClosureUnit, str]:
     """One row's compiled unit; a decimal revision becomes a number and a unit no registry issued has revision 0."""
     entry = required_text(row, "entry")?
     mut revision = 0
@@ -184,7 +215,7 @@ def installed_unit(row: JsonValue) -> Result[ClosureUnit, str]:
         domain=required_text(row, "domain")?, kind=optional_string(row, "kind")?,
         profile=optional_string(row, "profile")?, target=optional_string(row, "target")?,
         name=optional_string(row, "name")?, crate_hash=optional_string(row, "crate_hash")?, artifact=artifact,
-        refusal=refusal, features=features, dependencies=dependencies,
+        refusal=refusal, features=features, dependencies=dependencies, native_owners=owners.get(entry),
     ))
 
 
