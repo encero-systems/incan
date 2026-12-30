@@ -476,9 +476,11 @@ impl GraphBodyRecords {
     /// Read one exact declaration's already codec-validated pair without scanning unrelated owner pages.
     pub(crate) fn get(&self, identity: &str) -> Result<Option<GraphBodyRecord>, RecordAdapterFault> {
         if self.demanded_owner() == Some(identity) {
+            tracing::debug!(target: "incan::invocation", owner = identity, reason = "demanded owner", "graph body selection absent");
             return Ok(None);
         }
         if !self.allows_ranked_summary(identity) {
+            tracing::debug!(target: "incan::invocation", owner = identity, reason = "owner is not an admitted ranked summary", "graph body selection absent");
             return Ok(None);
         }
         let current = self.current.get(identity).map(|body| &body.record);
@@ -489,6 +491,9 @@ impl GraphBodyRecords {
                 None => None,
             },
         };
+        if record.is_none() {
+            tracing::debug!(target: "incan::invocation", owner = identity, selected_source = self.source.is_some(), reason = "selected owner record absent", "graph body selection absent");
+        }
         if let Some(selected) = &mut record
             && let Some(frame) = &mut selected.body_ir
         {

@@ -255,10 +255,14 @@ impl TypeChecker {
         let ranked = self.graph_body_records.ranked_owner().is_some();
         let identity = match SemanticNodeBindings::identity(self, program, owner) {
             Ok(identity) => identity.render_compact(),
-            Err(_) if ranked => return Ok(false),
+            Err(error) if ranked => {
+                tracing::debug!(target: "incan::invocation", ?owner, ?error, reason = "ranked owner identity unavailable", "graph body selection absent");
+                return Ok(false);
+            }
             Err(error) => return Err(error),
         };
         if ranked && !self.graph_body_records.allows_ranked_summary(&identity) {
+            tracing::debug!(target: "incan::invocation", owner = %identity, reason = "owner is not an admitted ranked summary", "graph body selection absent");
             return Ok(false);
         }
         let Some(selected) = self.graph_body_records.get(&identity)? else {

@@ -5,9 +5,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, DefaultComputation, Operand};
 use incan_semantics_core::executable_representation::CheckedBodyRole;
-use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
+use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanPrimitiveType, IncanType};
 use internal_models_native::namespace_layout_records::PlanFrameWitness;
 
 use crate::checked_values::line_starts;
@@ -253,7 +253,63 @@ impl AuthoredFrameMeanings {
     }
 }
 
+/// Whether a source default reads a value that none of its statements computes. A default is a closed computation: it
+/// cannot read its callable's locals, so a local it returns without any statement was never given a value. A planning
+/// roster keeps an ordinary callable's default in this form until its computation is read.
+fn lacks_statements(default: &CallableParamDefault) -> bool {
+    let CallableParamDefault::Source(computation) = default else {
+        return false;
+    };
+    computation.stmts.is_empty()
+        && matches!(&computation.result, Operand::Place(read) if read.place.local_id().is_some())
+}
+
 impl RecordedLayouts {
+    /// Acquire exactly the authored roles read by the library's publication audit and checked archive, before
+    /// fragment projection. Ordinary callables are archived regardless of visibility; static and decorator roles
+    /// participate in the execution-closure audit. Fresh bodies are already complete. Restored bodies borrow their
+    /// existing authority and transfer their execution into private publication custody after projection. Refuse an
+    /// incomplete non-unit body or parameter default here, before a producer could authenticate it for a consumer.
+    pub fn prepare_publication_bodies(&self, modules: &mut [BodyIrModule]) -> Result<(), String> {
+        for (frame, role) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+            if let Some(source) = self.executable_source(frame, role)? {
+                *frame = source.demand(frame, NamespaceBodyDemand::Publication(role))?;
+            }
+            if frame.return_type != IncanType::Primitive(IncanPrimitiveType::Unit) && frame.block.stmts.is_empty() {
+                return Err(format!(
+                    "error[INCAN-I0105]: cannot publish incomplete non-unit checked body `{}` at {}; \
+                     report this compiler failure with the producer's source and retained-body records",
+                    frame.name,
+                    role.record_owner(&frame.direct_call_id),
+                ));
+            }
+            if let Some(parameter) = frame.params.iter().find(|param| lacks_statements(&param.default)) {
+                return Err(format!(
+                    "error[INCAN-I0105]: cannot publish the incomplete default of `{}` in `{}` at {}; \
+                     report this compiler failure with the producer's source and retained-body records",
+                    parameter.name,
+                    frame.name,
+                    role.record_owner(&frame.direct_call_id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move restored publication execution out after fragment projection, so lowering sees the same declaration-only
+    /// bodies as a cold compilation. This holder is never registered as an executable authority; the existing selected
+    /// source still supplies native frames. Restore the holder only when encoding the checked archive.
+    pub fn detach_publication_bodies(&self, modules: &mut [BodyIrModule]) -> Result<ResidentExecutables, String> {
+        let mut publication = ResidentExecutables::new(BodyCustody::Publication);
+        for (frame, role) in modules.iter_mut().flat_map(BodyIrModule::executable_roles_mut) {
+            if self.executable_source(frame, role)?.is_some() {
+                let execution = BodyExecution::detach(frame);
+                publication.hold(frame, role, execution)?;
+            }
+        }
+        Ok(publication)
+    }
+
     /// Take the bodies out of the unit's own modules and answer for them in this invocation.
     ///
     /// Each body leaves its declaration's layout facts, its checked meaning and its node placements, by which lowering,
@@ -270,8 +326,7 @@ impl RecordedLayouts {
             self.admit_authored_frames(authored.module);
         }
         let mut resident = ResidentExecutables::new(custody);
-        let mut plan_frames =
-            BTreeMap::<String, Vec<(PlanFrameWitness, Arc<PreparedScopeMeaning>)>>::new();
+        let mut plan_frames = BTreeMap::<String, Vec<(PlanFrameWitness, Arc<PreparedScopeMeaning>)>>::new();
         let mut retained_frames = BTreeMap::new();
         let mut scopes = HashMap::<usize, Arc<PreparedScopeMeaning>>::new();
         for authored in modules {

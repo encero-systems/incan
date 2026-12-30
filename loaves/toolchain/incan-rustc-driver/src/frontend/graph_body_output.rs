@@ -455,20 +455,24 @@ impl GraphBodyOutput {
                                 ..value
                             });
                         }
-                        Err(refusal) => self.fallbacks.push(PendingBodyFallback {
-                            module: module_path.to_owned(),
-                            name: fields.name,
-                            identity: fallback_identity(Some(fields.identity)),
-                            reason: refusal.reason,
-                            artifact_refusals: refusal.artifact_refusals,
-                            dependency_reads: compiled_dependency_reads(
-                                &fields.dependency_reads,
-                                exact_project_modules,
-                            ),
-                        }),
+                        Err(refusal) => {
+                            tracing::debug!(target: "incan::invocation", module = module_path, owner = %fields.name, identity = %fields.identity, reason = %refusal.reason, "checked owner output refused");
+                            self.fallbacks.push(PendingBodyFallback {
+                                module: module_path.to_owned(),
+                                name: fields.name,
+                                identity: fallback_identity(Some(fields.identity)),
+                                reason: refusal.reason,
+                                artifact_refusals: refusal.artifact_refusals,
+                                dependency_reads: compiled_dependency_reads(
+                                    &fields.dependency_reads,
+                                    exact_project_modules,
+                                ),
+                            });
+                        }
                     }
                 }
                 incan_frontend::checker_records::CheckedOwnerRecordOutput::Fallback(fallback) => {
+                    tracing::debug!(target: "incan::invocation", module = module_path, owner = %fallback.name, identity = ?fallback.identity, reason = %fallback.reason, "checked owner output refused");
                     self.fallbacks.push(PendingBodyFallback {
                         module: module_path.to_owned(),
                         name: fallback.name,

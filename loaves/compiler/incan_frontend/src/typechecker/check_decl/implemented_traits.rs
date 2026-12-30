@@ -52,6 +52,30 @@ impl TypeChecker {
         self.record_authored_standard_overrides(&authored_equalities, TraitId::Eq, eq_method);
     }
 
+    /// Project dependency method adoptions without installing own-module implementation facts. The source interface
+    /// uses the ordinary overload pairing while its lexical trait bindings are still active.
+    pub(in crate::typechecker) fn source_method_implementations(
+        &self,
+        program: &Program,
+    ) -> BTreeMap<CanonicalSymbolId, Vec<ImplementedTrait>> {
+        let mut implemented = BTreeMap::new();
+        for declaration in &program.declarations {
+            let Some(name) = nominal_name(&declaration.node) else {
+                continue;
+            };
+            let Some(symbol) = self.symbols.lookup(name).and_then(|id| self.symbols.get(id)) else {
+                continue;
+            };
+            let Some((adoptions, overloads)) = adoptions_and_overloads(&symbol.kind) else {
+                continue;
+            };
+            if !adoptions.is_empty() {
+                self.implemented_by_overloads(adoptions, overloads, &mut implemented);
+            }
+        }
+        implemented
+    }
+
     /// Retain the checked implementation of standard cloning and equality supplied by an authored method.
     /// Generic dispatch needs the exact declaration even when the owner has no written trait adoption.
     fn record_authored_standard_overrides(&mut self, owners: &[&str], trait_id: TraitId, method_name: &str) {

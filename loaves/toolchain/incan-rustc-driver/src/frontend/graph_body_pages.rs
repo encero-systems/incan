@@ -284,7 +284,10 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         let path = self.owner_page(identity);
         let status = match internal_models_bindings::FileStatus::of_path(&path, true) {
             Ok(status) => status,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!(target: "incan::invocation", owner = identity, path = %path.display(), reason = "selected owner page does not exist", "graph body selection absent");
+                return Ok(None);
+            }
             Err(error) => {
                 return Err(incan_frontend::checker_records::RecordAdapterFault::InvalidField(
                     format!("cannot inspect graph body page {}: {error}", path.display()),

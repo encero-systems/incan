@@ -76,6 +76,7 @@ impl TypeChecker {
         self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, true);
+        self.record_dependency_method_keys(module_ast, true);
         self.cache_dependency_registry_definitions(module_name, module_ast, true);
         self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, true);
@@ -155,6 +156,7 @@ impl TypeChecker {
         self.capture_header_source_callables(module_name, module_ast);
         self.register_dependency_derivable_metadata(module_name, module_ast);
         self.cache_dependency_direct_member_symbols(module_name, module_ast, false);
+        self.record_dependency_method_keys(module_ast, false);
         self.cache_dependency_registry_definitions(module_name, module_ast, false);
         self.cache_dependency_registry_consts(module_ast, false);
         self.cache_dependency_member_symbols(module_name, module_ast, false);

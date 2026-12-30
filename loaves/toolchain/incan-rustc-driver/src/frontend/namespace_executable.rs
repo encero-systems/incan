@@ -206,15 +206,15 @@ impl NamespaceExecutableFrames {
         .entered();
         let position = slot.position;
         let fetch = |demand: ExecutableItemDemand<'_>| self.scopes.fetch(source, demand, reason).map_err(String::from);
-        match demand {
-            NamespaceBodyDemand::StaticInitializer => rows.static_initializer(
+        match demand.role() {
+            CheckedBodyRole::StaticInitializer => rows.static_initializer(
                 position,
                 frame,
                 slot.static_scope.ok_or("missing selected initializer scope")?,
                 fetch,
             ),
-            NamespaceBodyDemand::DecoratorOriginal => rows.decorator_original(position, frame, fetch),
-            NamespaceBodyDemand::DecoratorInitializer => rows.decorator_initializer(position, frame, fetch),
+            CheckedBodyRole::OriginalCallable => rows.decorator_original(position, frame, fetch),
+            CheckedBodyRole::DecoratorInitializer => rows.decorator_initializer(position, frame, fetch),
             _ => rows.body(position, frame, fetch),
         }
         .map(BodyExecution::from)

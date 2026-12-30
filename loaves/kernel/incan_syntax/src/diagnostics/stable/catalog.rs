@@ -608,6 +608,22 @@ pub(super) const PACKAGE_FEATURE_DISABLED: DiagnosticCatalogEntry = DiagnosticCa
     docs_url: Some("https://encero-systems.github.io/incan/tooling/reference/sdk_components_and_package_features/"),
 };
 
+/// A producer must never authenticate a declaration-only non-unit body as a complete callable implementation.
+pub(super) const INCOMPLETE_CHECKED_PUBLICATION: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
+    code: "INCAN-I0105",
+    title: "Incomplete checked library body",
+    severity: "error",
+    phase: "import",
+    summary: "A library producer received a checked body or parameter default without its executable statements.",
+    explanation: "A restored declaration roster holds neither executable bodies nor the statements of parameter defaults. Publication must acquire each checked role before projecting or archiving it; otherwise a consumer would receive an incomplete implementation, or a default that reads a value nothing computed. This is a compiler failure, not a source-level type error.",
+    examples: &[],
+    common_causes: &["A compiler stage passed a retained declaration without acquiring its executable body."],
+    fixes: &[
+        "Report the named body and producer source together with the retained-body records to the compiler maintainer.",
+    ],
+    docs_url: None,
+};
+
 pub(super) const IMPORT_LINK_LOOP: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-I0104",
     title: "Imported name link loop",
@@ -1197,6 +1213,7 @@ pub(super) const CATALOG: &[DiagnosticCatalogEntry] = &[
     SDK_COMPONENT_UNAVAILABLE,
     PACKAGE_FEATURE_DISABLED,
     IMPORT_LINK_LOOP,
+    INCOMPLETE_CHECKED_PUBLICATION,
     TOOLING,
     rust_source::RUST_SOURCE_REFUSED,
     UNKNOWN,
