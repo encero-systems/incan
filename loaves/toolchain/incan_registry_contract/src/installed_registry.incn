@@ -22,8 +22,13 @@ pub model InstalledUnit:
     # Whether the producer recorded the unit's dependency edges. An older unit's edges are read from its library.
     pub recorded: bool
     # The identity the issuing registry's index records as the publisher of the unit's version, which a publisher
-    # revocation names; empty for a unit no registry issued. A release refuses an issued unit without it.
+    # revocation names. A unit compiled from another registry's archive names the publisher that adopted this archive,
+    # and is empty when none did. A release refuses an issued unit without it.
     pub publisher: str
+    # The digests of the registry archives its index states as adopted from the archive this unit was compiled from,
+    # sorted and unique; an artifact revocation of any of them reaches the unit. Empty for a unit compiled from an
+    # archive of the registry itself, which its `checksum` names, and for one whose archive the registry never adopted.
+    pub adopted_archives: list[str]
 
 
 pub model InstalledRegistry:
@@ -58,6 +63,11 @@ pub model InstalledRegistry:
                     if (mode != "lowest" and mode != "newest") or mode <= previous:
                         return Err(f"invalid compiled registry resolution modes for {fact.entry}")
                     previous = mode
+            mut archive = ""
+            for adopted in fact.adopted_archives:
+                if not is_digest(adopted) or adopted <= archive:
+                    return Err(f"the adopted archives of unit {fact.entry} are not sorted, unique digests")
+                archive = adopted
         mut entries: set[str] = set()
         for unit in self.closure.units:
             if unit.entry in entries:
@@ -145,16 +155,21 @@ pub def unit_revision(unit: ClosureUnit) -> str:
     return str(unit.revision)
 
 
+def is_digest(value: str) -> bool:
+    """Whether `value` is `sha256:` and 64 lowercase hexadecimal digits."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return false
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return false
+    return true
+
+
 def payload_digest(record: str, value: str) -> Result[None, str]:
     """Refuse a recorded payload digest that no artifact's digest could equal; an empty one was never recorded."""
     if value == "":
         return Ok(None)
-    mut valid = value.startswith("sha256:") and len(value) == 71
-    if valid:
-        for character in value[7:]:
-            if character not in "0123456789abcdef":
-                valid = false
-    if not valid:
+    if not is_digest(value):
         return Err(f"INCAN-REGISTRY-PAYLOAD: the installed registry's {record} has the malformed "
             + f"payload_digest `{value}`; regenerate it with `sha256:` and 64 lowercase hexadecimal digits")
     return Ok(None)

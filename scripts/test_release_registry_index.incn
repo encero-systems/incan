@@ -5,7 +5,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 from fixture_programs import fixture_program
-from registry_index_reader import index_root_member
+from registry_index_reader import IndexRow, index_root_member
 from native_build import NativeContext
 from registry_checksums import PreparedRegistrySupply
 from relink_registry import registry_publication_context
@@ -111,6 +111,38 @@ def test_a_pin_the_index_issues_passes_and_a_withdrawn_or_unissued_one_is_refuse
     reopened.refuse_stale_pins()?
     assert reopened.root_key == "fixture-key"
     return Ok(None)
+
+
+def test_an_adopted_checksum_counts_only_for_its_own_package_and_version() -> Result[None, str]:
+    """A row states an upstream archive only when its adoption names the row's own package and version."""
+    mut row = index_version("crates-io/tower_http", "0.5.3", ISSUED, 1)
+    row.adopted = Some(adoption("tower-http", "0.5.3"))
+    assert IndexRow.from_typed(row).upstream() == "upstream"
+    for package, version in [("tower", "0.5.3"), ("tower-http", "0.5.2")]:
+        row.adopted = Some(adoption(package, version))
+        assert IndexRow.from_typed(row).upstream() == "", f"{package} {version}"
+    row.adopted = None
+    assert IndexRow.from_typed(row).upstream() == ""
+    return Ok(None)
+
+
+def adoption(package: str, version: str) -> AdoptedProvenance:
+    """An adoption of one upstream package version."""
+    return AdoptedProvenance(registry="crates.io", package=package, version=version, checksum="upstream", revision=1)
+
+
+def test_a_pinned_version_without_a_signed_manifest_is_refused() -> Result[None, str]:
+    """The statement of every pinned version's manifest is a required member, so its absence stops the staging."""
+    members = RegistryIndexPins.read(JsonValue.object({
+        "source_archives": json_result(JsonValue.parse(pin(ISSUED, "1")))?, "checksums": JsonValue.object({}),
+    }))?.members()?
+    held = ["keys/root", "audit/v2/head.comic", "index/crates-io/tower", "index/crates-io/tower.statement"]
+    unsigned = [f"100644 blob abc\t{path}" for path in held + ["crates-io/tower/0.5.3/loaf.toml"]]
+    match require_index_members("\n".join(unsigned), members):
+        Ok(_) => return Err("a version without a signed manifest was accepted")
+        Err(reason) => assert "crates-io/tower/0.5.3/loaf.toml.statement" in reason, reason
+    signed = unsigned + ["100644 blob abc\tcrates-io/tower/0.5.3/loaf.toml.statement"]
+    return require_index_members("\n".join(signed), members)
 
 
 def test_a_pinned_commit_whose_files_were_not_signed_again_is_refused() -> Result[None, str]:

@@ -16,6 +16,7 @@ from observation import now_seconds
 from project_lock import root_project
 from registry_audit_selection import (
     LockedRegistryAudit, PackageFinding, PackageState, audit_locked_registries, audit_text, issuing_registries,
+    revoked_findings,
 )
 from registry_client import RegistryClient, default_registration
 from registry_configuration import RegistryConfiguration, configured_registries
@@ -23,9 +24,11 @@ from registry_default import default_registries
 from registry_feed import VerifiedAudit
 from registry_freshness import require_within_bounds, stated_bounds
 from registry_observation import observed_registries
-from registry_revocation import RevocationKind, require_not_revoked
+from registry_revocation_selection import UNNAMED_REGISTRIES
+from registry_units import RegistryUnit, RegistryUnits
 from rust_registry import installed_catalog
 from toolchain import load_toolchain
+from withdrawn_pins import recorded_units, registry_entries
 
 pub const AUDIT_USAGE: str = "oven audit [--offline] [--deny yanked|unknown]... [--project PATH]"
 # The warnings; a package no registry read here answers for is one, as a yanked version is.
@@ -74,19 +77,22 @@ pub def audit_command(request: AuditRequest) -> Result[i32, str]:
     root = match root_project(Path(request.project))?:
         Some(found) => found
         None => return Err(f"{request.project}: no loaf.toml in this directory or above it")
+    installed = installation_units()?
     report = audited_project(
-        root, pinned_registries()?, configured_registries(root)?, request.offline, now_seconds(),
+        root, default_registries(installed), installed.units, configured_registries(root)?, request.offline,
+        now_seconds(),
     )?
     println(audit_text(report))
     if request.offline:
-        println("yanked versions and revoked publishers: not checked offline")
+        println("yanked versions, and publishers the toolchain does not record: not checked offline")
     if refused_by(report, request.denied):
         return Ok(1)
     return Ok(0)
 
 
 pub def audited_project(
-    root: Path, defaults: list[str], registrations: list[RegistryConfiguration], offline: bool, now: int,
+    root: Path, defaults: list[str], installed: list[RegistryUnit], registrations: list[RegistryConfiguration],
+    offline: bool, now: int,
 ) -> Result[LockedRegistryAudit, str]:
     """
     Audit the lock of the project at `root`. Without a lock the audit is refused, but online the feeds are fetched
@@ -94,7 +100,7 @@ pub def audited_project(
     """
     path = lock_path(root)
     if discover_project_file(path)?:
-        return audited_lock(read_lock(path)?, defaults, registrations, offline, now)
+        return audited_lock(read_lock(path)?, defaults, installed, registrations, offline, now)
     if not offline:
         for registration in audited_registries(defaults, registrations, defaults)?:
             _ = RegistryClient.connect(registration, now)?
@@ -102,10 +108,12 @@ pub def audited_project(
 
 
 pub def audited_lock(
-    lock: OvenLock, defaults: list[str], registrations: list[RegistryConfiguration], offline: bool, now: int,
+    lock: OvenLock, defaults: list[str], installed: list[RegistryUnit], registrations: list[RegistryConfiguration],
+    offline: bool, now: int,
 ) -> Result[LockedRegistryAudit, str]:
     """
     Judge every package of a lock by the registries that issued it, and by `defaults`, those the toolchain pins.
+    `installed` are the toolchain's units, which name what a revocation can reach of a package it compiled.
 
     1. Read each registry's verified feed, and online the pages of the locked packages.
     2. Project them over the lock.
@@ -119,24 +127,25 @@ pub def audited_lock(
     else:
         for registration in audited_registries(issuers, registrations, defaults)?:
             mut client = RegistryClient.connect(registration, now)?
-            judged.extend(judged_rows(lock, client, defaults)?)
+            judged.extend(judged_rows(lock, client, defaults, installed)?)
             audits.append(client.index.trust.audit)
-    # 2. Registries sign yanks and publishers into their pages, which are not kept, so only an online audit has them.
-    mut report = audit_locked_registries(lock, audits, defaults)?
+    # 2. Registries sign yanks and publishers into their pages, which are not kept. Offline, only the toolchain's own
+    # record names a publisher.
+    mut report = audit_locked_registries(lock, audits, defaults, installed)?
     known = set([f"{item.package}@{item.version}" for item in report.findings])
     report.findings.extend([item for item in judged if f"{item.package}@{item.version}" not in known])
     return Ok(report)
 
 
-def pinned_registries() -> Result[list[str], str]:
+def installation_units() -> Result[RegistryUnits, str]:
     """
-    The ids of the registries the installed toolchain pins by itself, read without judging its units: the audit is
-    what renews an observation that is too old to judge them by.
+    The installed toolchain's units, which also name the registries it pins by itself. They are read without being
+    judged: the audit is what renews an observation that is too old to judge them by.
     """
     toolchain = load_toolchain()?
     if toolchain.registry_units == "":
-        return Ok([])
-    return Ok(default_registries(installed_catalog(Path(toolchain.registry_units))?))
+        return Ok(RegistryUnits(units=[], search=[]))
+    return installed_catalog(Path(toolchain.registry_units))
 
 
 def issuers_of(lock: OvenLock, defaults: list[str]) -> list[str]:
@@ -201,36 +210,51 @@ def registration_of(
 
 
 def judged_rows(
-    lock: OvenLock, mut client: BorrowedMut[RegistryClient], defaults: list[str],
+    lock: OvenLock, mut client: BorrowedMut[RegistryClient], defaults: list[str], installed: list[RegistryUnit],
 ) -> Result[list[PackageFinding], str]:
     """
-    The locked packages whose signed row says they are yanked or names a revoked publisher, and those the registry's
-    signed page has no row for: without one, neither can be told.
+    What the registry's signed pages say of its locked packages.
+
+    1. Read each package's row: its publisher and, for a package compiled from the archive that the registry adopted,
+       every archive it did so with. Without a row neither can be told.
+    2. Judge the packages with these facts as a build does; a revocation is reported in place of any warning.
     """
-    entries = [entry for entry in lock.loaves if client.index.issuer in issuing_registries(entry, defaults)]
-    client.read_pages([entry.name for entry in entries])?
-    mut found: list[PackageFinding] = []
-    for entry in entries:
-        match client.locked_row(entry)?:
-            None =>
-                found.append(PackageFinding(
-                    package=entry.name, version=entry.version, state=PackageState.Unknown,
-                    reason=f"registry {client.index.issuer} has no signed index entry for this version",
-                ))
-            Some(row) =>
-                match require_not_revoked(
-                    RevocationKind.Publisher, row.publisher, client.index.trust.audit.revocations,
-                ):
-                    Err(reason) =>
-                        found.append(PackageFinding(
-                            package=entry.name, version=entry.version, state=PackageState.Revoked, reason=reason,
-                        ))
-                    Ok(_) =>
-                        if row.yanked:
-                            found.append(PackageFinding(
-                                package=entry.name, version=entry.version, state=PackageState.Yanked,
-                                reason="its publisher withdrew this version",
-                            ))
+    recorded = registry_entries(lock)
+    issuer = client.index.issuer.clone()
+    client.read_pages([entry.name for entry in recorded if issuer in issuing_registries(entry, defaults)])?
+    mut units = recorded_units(recorded, installed)
+    mut warned: list[PackageFinding] = []
+    # 1. A taken-over package's checksum is that of the archive it came from, which no row is published under.
+    for position in range(len(recorded)):
+        entry = recorded[position]
+        if issuer not in issuing_registries(entry, defaults):
+            continue
+        mut rows: list[IndexVersion] = []
+        if let Some(row) = client.locked_row(entry)?:
+            rows.append(row)
+        elif entry.registry in UNNAMED_REGISTRIES:
+            rows = client.adopting_rows(entry)?
+            units[position].adopted_archives = sorted(list(set([row.cksum for row in rows])))
+        if len(rows) == 0:
+            warned.append(PackageFinding(
+                package=entry.name, version=entry.version, state=PackageState.Unknown,
+                reason=f"registry {issuer} has no signed index entry for this version",
+            ))
+            continue
+        mut newest = rows[0].clone()
+        for row in rows:
+            if row.revision() > newest.revision():
+                newest = row.clone()
+        units[position].publisher = newest.publisher
+        if len([row for row in rows if not row.yanked]) == 0:
+            warned.append(PackageFinding(
+                package=entry.name, version=entry.version, state=PackageState.Yanked,
+                reason="its publisher withdrew this version",
+            ))
+    # 2. The feed is the one the pages were verified under.
+    mut found = revoked_findings(units, [client.index.trust.audit], defaults)
+    revoked = set([f"{item.package}@{item.version}" for item in found])
+    found.extend([item for item in warned if f"{item.package}@{item.version}" not in revoked])
     return Ok(found)
 
 

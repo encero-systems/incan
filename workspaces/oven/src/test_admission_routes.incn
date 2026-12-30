@@ -245,7 +245,7 @@ def include_original_registry(original: OriginalBake, mut toolchain: Toolchain) 
     declared.closure.externs.extend(original.closure.externs)
     # Its registry issued it, so the row names the publisher that registry's index records.
     declared.facts.append(InstalledUnit(
-        entry=original.unit.entry, modes=None, source="", recorded=true, publisher=ADOPTER,
+        entry=original.unit.entry, modes=None, source="", recorded=true, publisher=ADOPTER, adopted_archives=[],
     ))
     # 3. Supply is explicit, like the surrounding installed registry's existing requests.
     mut offers = match declared.offers:

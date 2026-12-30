@@ -481,9 +481,65 @@ pub def test_a_revoked_publisher_withdraws_the_source_rows_that_name_it(mut env:
         if sourced.loaves[index].name == "example/source":
             sourced.loaves[index].entry = "sha256:an entry of another installation"
     refused_naming(retained_bindings(sourced, [requesting("example/source")], selected, []), revocation)?
+    # Beside another revision of that version, the entry is judged by the publisher of its own archive.
+    mut later = published_by("example/source", "1.0.0", issuer, "another/repository maintainers")
+    later.entry = "example/source 1.0.0 revision 2"
+    later.source_digest = WRITER
+    mut resident = selected.clone()
+    resident.units.append(later)
+    refused_naming(retained_bindings(sourced, [requesting("example/source")], resident, []), revocation)?
+    for index in range(len(sourced.loaves)):
+        if sourced.loaves[index].name == "example/source":
+            sourced.loaves[index].checksum = WRITER
+    assert retained_bindings(sourced, [requesting("example/source")], resident, []).is_ok()
     # 2. Only the issuer's own rows that name the publisher are withdrawn.
     assert selected.select([demand("example/unnamed", "^1"), demand("other/widget", "^1")]).is_ok()
     return Ok(None)
+
+
+pub def test_a_revoked_archive_refuses_the_unit_compiled_from_the_archive_it_adopts(
+    mut env: TestEnv,
+) -> Result[None, str]:
+    """
+    1. A unit without a registry that names the revoked archive as adopted is refused with the reason, and so is a unit
+       that links it.
+    2. One that names another version's adopted archive stays selectable, and so does a unit of another registry.
+    3. A lock that records the unit is refused also when the installation holds it under another entry.
+    """
+    scratch = scratch_directory()?
+    now = now_seconds()
+    fixture = revoking_feed(env, scratch.path(), now)?
+    issuer = "sha256:" + fixture.root.registry
+    writer = unit("crates-io/ar_archive_writer", "0.5.3", issuer, WRITER)
+    adopted = taken_over("example/widget", "1.0.0", "", [KEPT, REVOKED])
+    mut user = unit("example/user", "1.0.0", issuer, KEPT)
+    user.dependencies = [adopted.entry]
+    installed = RegistryUnits(units=[
+        writer, adopted, user, taken_over("example/widget", "1.1.0", "", [KEPT]),
+        taken_over("other/widget", "1.0.0", "sha256:" + "".join(list.repeat("3", 64)), [REVOKED]),
+    ], search=[], installation_bindings=[("target", writer.entry)])
+    _ = retain_audit(written_installation_catalog()?, fixture.root, fixture.directory, now)?
+    selected = project_registry(installed, "", ManifestReader(), false)?
+    # 1. The unit's own checksum is the other registry's, which the revocation does not name.
+    revocation = (f"example/widget 1.0.0: artifact {REVOKED} is revoked by registry {issuer} at feed sequence 4: "
+        + "fixture removal; the unit was taken over from crates.io")
+    refused_naming(selected.select([demand("example/widget", "=1.0.0")]), revocation)?
+    refused_naming(selected.select([demand("example/user", "=1.0.0")]), revocation)?
+    # 2. The other version answers a requirement both meet.
+    assert [unit.version for unit in selected.select([demand("example/widget", "^1")])?.units] == ["1.1.0"]
+    assert selected.select([demand("other/widget", "^1")]).is_ok()
+    # 3. The lock records the checksum the installed row was compiled from.
+    mut recorded = recorded_lock([adopted])
+    for index in range(len(recorded.loaves)):
+        recorded.loaves[index].entry = "sha256:an entry of another installation"
+    return refused_naming(retained_bindings(recorded, [requesting("example/widget")], selected, []), revocation)
+
+
+def taken_over(loaf: str, version: str, registry: str, archives: list[str]) -> RegistryUnit:
+    """A resident unit compiled from an upstream archive that the registry's `archives` were adopted from."""
+    mut named = unit(loaf, version, registry, WRITER)
+    named.adopted_archives = archives
+    return named
 
 
 def published_by(loaf: str, version: str, registry: str, publisher: str) -> RegistryUnit:

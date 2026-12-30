@@ -165,7 +165,9 @@ def check_pack_source_evidence(scratch: Path) -> Result[None, str]:
     entry = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     mut recorded = fixture_unit(entry, "")
     recorded.loaf = "crates-io/legacy"
-    fact = InstalledUnit(entry=entry, modes=None, source="", recorded=false, publisher="")
+    fact = InstalledUnit(
+        entry=entry, modes=None, source="", recorded=false, publisher="", adopted_archives=[],
+    )
     unit = RegistryUnit(loaf="crates-io/legacy", version="1.0.0", domain="target", directory="", entry=entry)
     closure = scratch.joinpath("registry").joinpath(INSTALLED_REGISTRY)
     mut contents = ToolchainStage(path=scratch.joinpath("stage"))
@@ -239,7 +241,9 @@ def verify_shared_registry_graph(
     alternate.artifact = library.0
     mut other = recorded.clone()
     other.entry = alternate_entry
-    fact = InstalledUnit(entry=alternate_entry, modes=None, source="", recorded=false, publisher="")
+    fact = InstalledUnit(
+        entry=alternate_entry, modes=None, source="", recorded=false, publisher="", adopted_archives=[],
+    )
     contents.registry_unit(closure, other, fact, alternate)?
     archive = scratch.joinpath("registry-pack.tar")
     contents.write_archive(archive)?
@@ -490,6 +494,7 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
     sourced.source_digest = "sha256:source"
     sourced.target = "x86_64-pc-windows-msvc"
     sourced.publisher = "example/source maintainers"
+    sourced.adopted_archives = ["sha256:first", "sha256:second"]
     sourced_catalog = Catalog(
         units=[sourced], listings=[catalog.listings[0]], artifacts=[catalog.artifacts[0]], offers=catalog.offers,
     )
@@ -501,6 +506,7 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
         assert decoded.registry == sourced.registry
         assert decoded.source_archive == sourced.source_archive and decoded.source_digest == sourced.source_digest
         assert decoded.publisher == sourced.publisher, "the page lost the publisher"
+        assert decoded.adopted_archives == sourced.adopted_archives, "the page lost the adopted archives"
         assert decoded.target == sourced.target, f"the page kept target {decoded.target}"
     valid_digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert source_archive_name(valid_digest)? == ("sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.loaf")
