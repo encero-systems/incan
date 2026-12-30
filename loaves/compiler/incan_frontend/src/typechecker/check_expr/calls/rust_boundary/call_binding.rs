@@ -465,7 +465,7 @@ impl TypeChecker {
 
     /// Validate one native function without discarding a selected variant's owner bindings or repeating initial
     /// payload intake. The same scalar, borrow, callable, predicate and retained-signature checks apply to both entry
-    /// routes.
+    /// routes. Argument refusals retain the callable path separately from their inspected parameter type.
     pub(in crate::typechecker) fn validate_rust_function_call_with_inputs(
         &mut self,
         path: &str,
@@ -477,25 +477,8 @@ impl TypeChecker {
     ) -> ResolvedType {
         let errors_before = self.errors.len();
         let explicit_type_args = inputs.written_type_arguments;
-        let mut explicit_bindings = inputs.owner_type_arguments;
-        if !explicit_type_args.is_empty() {
-            if explicit_type_args.len() != sig.type_params.len() {
-                self.errors.push(errors::explicit_type_arg_arity(
-                    path,
-                    &sig.type_params,
-                    &Self::written_type_args(explicit_type_args),
-                    span,
-                ));
-            } else {
-                explicit_bindings.extend(
-                    sig.type_params.iter().cloned().zip(
-                        explicit_type_args
-                            .iter()
-                            .map(|argument| self.resolve_type_checked(argument)),
-                    ),
-                );
-            }
-        }
+        let explicit_bindings =
+            self.rust_explicit_type_bindings(path, sig, explicit_type_args, inputs.owner_type_arguments, span);
         if sig.is_unsafe {
             self.check_call_args(args);
             self.errors.push(errors::rust_unsafe_call_not_supported(path, span));
@@ -578,6 +561,7 @@ impl TypeChecker {
                 false,
                 instantiated.as_ref(),
                 param.name.as_deref(),
+                Some(path),
             );
         }
 
@@ -642,6 +626,40 @@ impl TypeChecker {
         } else {
             instantiated
         }
+    }
+
+    /// Extend the selected owner's bindings with written function type arguments, or report their arity mismatch.
+    ///
+    /// The caller transfers its existing map so owner bindings survive without a copy. Written arguments are resolved
+    /// only when arity matches, in declaration order, and any refusal is recorded before the caller checks safety or
+    /// argument expressions.
+    fn rust_explicit_type_bindings(
+        &mut self,
+        path: &str,
+        sig: &RustFunctionSig,
+        explicit_type_args: &[Spanned<Type>],
+        mut bindings: HashMap<String, ResolvedType>,
+        span: Span,
+    ) -> HashMap<String, ResolvedType> {
+        if !explicit_type_args.is_empty() {
+            if explicit_type_args.len() != sig.type_params.len() {
+                self.errors.push(errors::explicit_type_arg_arity(
+                    path,
+                    &sig.type_params,
+                    &Self::written_type_args(explicit_type_args),
+                    span,
+                ));
+            } else {
+                bindings.extend(
+                    sig.type_params.iter().cloned().zip(
+                        explicit_type_args
+                            .iter()
+                            .map(|argument| self.resolve_type_checked(argument)),
+                    ),
+                );
+            }
+        }
+        bindings
     }
 }
 

@@ -33,6 +33,8 @@ pub(crate) struct NamespacePublicationInputs {
 pub(crate) struct NamespaceEntryInputs {
     pub(crate) binding: crate::typechecker::FunctionBindingInfo,
     pub(crate) function: NamespaceEntryBinding,
+    /// The producer's optional declaration fact, retained unchanged rather than recomputed in the package reader.
+    pub(crate) source_identity: Option<incan_semantics_core::stable_identity::StableDeclarationId>,
     pub(crate) ownership: Option<crate::ownership_metadata::CheckedOwnershipContract>,
     pub(crate) span: crate::ast::Span,
     pub(crate) invalid_exit_status: Option<i64>,
@@ -48,7 +50,8 @@ pub(crate) enum NamespaceEntryBinding {
 }
 
 impl NamespaceEntryInputs {
-    /// Retain the completed entry binding selected during the existing API walk, without scanning declarations.
+    /// Retain the completed entry binding and its producer-owned source identity during the existing API walk. The
+    /// sparse publication reader cannot reconstruct that identity from a package-facing binding.
     fn capture(span: crate::ast::Span, checker: &TypeChecker) -> Option<Self> {
         let binding = checker.type_info().declarations.function_bindings_by_span.get(&span)?;
         let symbol = checker.lookup_symbol(incan_lang::lang::conventions::ENTRYPOINT_NAME)?;
@@ -78,6 +81,11 @@ impl NamespaceEntryInputs {
             }
         }
         Some(NamespaceEntryInputs {
+            source_identity: binding
+                .identity
+                .as_ref()
+                .and_then(|owner| checker.type_info().declarations.source_identities.get(owner))
+                .cloned(),
             ownership: binding
                 .identity
                 .as_ref()
@@ -137,7 +145,7 @@ impl NamespacePublicationInputs {
 
     /// Project retained facts under the declaring package and the selected entry's registry path. Source syntax
     /// supplies only authored imports and migration annotations; its exact revision is admitted by the namespace.
-    /// Nothing here checks declarations or evaluates a body.
+    /// Nothing here checks declarations, evaluates a body or recomputes the producer's entry identity.
     pub(crate) fn project(
         &self,
         api: CheckedApiMetadata,
@@ -214,6 +222,13 @@ impl NamespacePublicationInputs {
                 .function_bindings_by_span
                 .insert(entry.span, entry.binding.clone());
             reader.type_info.declarations.invalid_exit_status = entry.invalid_exit_status;
+            if let (Some(owner), Some(identity)) = (&entry.binding.identity, &entry.source_identity) {
+                reader
+                    .type_info
+                    .declarations
+                    .source_identities
+                    .insert(owner.clone(), identity.clone());
+            }
             if let (Some(owner), Some(contract)) = (&entry.binding.identity, &entry.ownership) {
                 reader
                     .type_info

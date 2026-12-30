@@ -428,7 +428,8 @@ impl TypeChecker {
     ///
     /// This is the shared Rust-boundary argument plan for free functions, methods, and named-field Rust constructors.
     /// Callers provide the Rust display from metadata; this method resolves owner-relative displays, prewarms identity
-    /// metadata, and records the chosen coercion in the same artifact map lowering already consumes.
+    /// metadata, and records the chosen coercion in the same artifact map lowering already consumes. The owner resolves
+    /// metadata and does not imply a call, so non-call value mismatches retain the generic diagnostic.
     pub(in crate::typechecker) fn validate_rust_boundary_value(
         &mut self,
         owner_path: &str,
@@ -445,6 +446,7 @@ impl TypeChecker {
             record_exact_builtin_coercion,
             None,
             None,
+            None,
         );
     }
 
@@ -452,7 +454,10 @@ impl TypeChecker {
     /// structural match needs no conversion; all other arguments still require the ordinary native boundary plan.
     /// The optional target never authorizes a new borrow, numeric widening, or nominal-name equivalence. A refused
     /// value for a shared reference to a Rust type the checker knows names `parameter`, when the signature names it.
-    #[allow(clippy::too_many_arguments)] // The parameter's display, name and instantiation are independent facts.
+    /// Optional borrowed call context names the callee and parameter in a refusal without changing compatibility,
+    /// coercions, or the argument span. The metadata owner may be a receiver type rather than the callee; non-call
+    /// boundaries provide no callee and retain the generic diagnostic.
+    #[allow(clippy::too_many_arguments)] // Boundary metadata and optional diagnostic context remain independent facts.
     pub(super) fn validate_rust_boundary_value_with_target(
         &mut self,
         owner_path: &str,
@@ -462,6 +467,7 @@ impl TypeChecker {
         record_exact_builtin_coercion: bool,
         instantiated: Option<&ResolvedType>,
         parameter: Option<&str>,
+        callee: Option<&str>,
     ) {
         self.record_rust_callable_parameter_displays(rust_type_display, owner_path, arg_expr, arg_ty);
         let param_display = self.rust_display_for_owner_path(rust_type_display, owner_path);
@@ -561,33 +567,58 @@ impl TypeChecker {
                     },
                 );
             }
-            RustArgBoundaryMatch::NoMatch => {
-                let wanted = self.diagnostic_rust_syntax(rust_type_display);
-                let path_target =
-                    incan_lang::interop::rust_text_path_target(&Self::rust_display_without_lifetimes(&param_display));
-                let given = if path_target.is_some() {
-                    self.type_info.checked_signature_type_name(arg_ty)
-                } else {
-                    self.diagnostic_type(arg_ty)
-                };
-                let mut error = errors::type_mismatch(&wanted, &given, arg_expr.span);
-                if let Some(referent) = path_target
-                    .map(|target| target.path.to_owned())
-                    .or_else(|| self.refused_known_rust_referent(arg_ty, param_display.as_str()))
-                {
-                    error = error.with_note(match parameter {
-                        Some(name) => format!("The Rust parameter `{name}` takes `{wanted}`, and `{given}` is not one"),
-                        None => format!("This Rust parameter takes `{wanted}`, and `{given}` is not one"),
-                    });
-                    error = error.with_hint(if path_target.is_some() {
-                        "Pass text or a text-backed path value; use `str(...)` to make text of another value".to_owned()
-                    } else {
-                        format!("Pass a `{referent}` value, made with one of its Rust constructors")
-                    });
-                }
-                self.errors.push(error);
-            }
+            RustArgBoundaryMatch::NoMatch => self.report_rust_boundary_type_mismatch(
+                rust_type_display,
+                &param_display,
+                arg_ty,
+                arg_expr.span,
+                parameter,
+                callee,
+            ),
         }
+    }
+
+    /// Report a refused native value with its argument span and existing Rust path or referent guidance.
+    ///
+    /// The caller has already refused compatibility. Borrowed callee context selects the catalog's call-specific
+    /// mismatch without changing type facts; a non-call value keeps the generic diagnostic. This helper constructs and
+    /// records the error without recording coercions or inspecting the argument again.
+    fn report_rust_boundary_type_mismatch(
+        &mut self,
+        rust_type_display: &str,
+        param_display: &str,
+        arg_ty: &ResolvedType,
+        span: Span,
+        parameter: Option<&str>,
+        callee: Option<&str>,
+    ) {
+        let wanted = self.diagnostic_rust_syntax(rust_type_display);
+        let path_target =
+            incan_lang::interop::rust_text_path_target(&Self::rust_display_without_lifetimes(param_display));
+        let given = if path_target.is_some() {
+            self.type_info.checked_signature_type_name(arg_ty)
+        } else {
+            self.diagnostic_type(arg_ty)
+        };
+        let mut error = match callee {
+            Some(callee) => errors::call_argument_type_mismatch(callee, parameter, &wanted, &given, span),
+            None => errors::type_mismatch(&wanted, &given, span),
+        };
+        if let Some(referent) = path_target
+            .map(|target| target.path.to_owned())
+            .or_else(|| self.refused_known_rust_referent(arg_ty, param_display))
+        {
+            error = error.with_note(match parameter {
+                Some(name) => format!("The Rust parameter `{name}` takes `{wanted}`, and `{given}` is not one"),
+                None => format!("This Rust parameter takes `{wanted}`, and `{given}` is not one"),
+            });
+            error = error.with_hint(if path_target.is_some() {
+                "Pass text or a text-backed path value; use `str(...)` to make text of another value".to_owned()
+            } else {
+                format!("Pass a `{referent}` value, made with one of its Rust constructors")
+            });
+        }
+        self.errors.push(error);
     }
 
     /// Retain an explicit owned-list mapping only when native From metadata proves each element conversion.

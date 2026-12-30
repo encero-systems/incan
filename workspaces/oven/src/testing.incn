@@ -27,7 +27,11 @@ from ended_test_folders import remove_ended_test_folders
 from incan_units import Made, ProgramLaunch, make_unit, stored_executable, test_report, test_source_name
 from library_preparation import PreparedLibrary
 from pub::incan_platform.children import (
-    ChildTerminal, bind_receipt_pipe, spawn_unmasked, standalone_receipts, terminal_from_status,
+    ChildTerminal,
+    bind_receipt_pipe,
+    spawn_unmasked,
+    standalone_receipts,
+    terminal_from_status,
 )
 from core_process import minimal_search_path
 from exit_status import crash_text, crashed, signal_text
@@ -141,7 +145,9 @@ pub def tests_binary(unit: UnitDescription) -> Path:
 
 
 pub def compile_tests(
-    unit: UnitDescription, toolchain: Toolchain, test_worker: Option[Rc[TestWorker]] = None,
+    unit: UnitDescription,
+    toolchain: Toolchain,
+    test_worker: Option[Rc[TestWorker]] = None,
     prepared_library: Option[PreparedLibrary] = None,
 ) -> Result[Made, str]:
     """
@@ -149,7 +155,12 @@ pub def compile_tests(
     test module of a project links the project's shared library (`project_library`) rather than compiling its modules.
     """
     return make_unit(
-        with_project_library(unit)?, toolchain, tests_binary(unit), true, for_execution=true, test_worker=test_worker,
+        with_project_library(unit)?,
+        toolchain,
+        tests_binary(unit),
+        true,
+        for_execution=true,
+        test_worker=test_worker,
         prepared_library=prepared_library,
     )
 
@@ -170,9 +181,9 @@ pub def run_collected(binary: Path, file: str) -> Result[i32, str]:
 
 
 pub def run_rust_harness(binary: Path, project: Path, rustc: str) -> Result[i32, str]:
-    """Report each discovered Rust unit test with the same outcome and exit semantics as Incan tests."""
+    """Report a path-only harness under its filename, with the same outcome and exit semantics as Incan tests."""
     selected = ProgramLaunch.rust_harness(binary.0, binary.0, None)
-    return run_session(listed_rust_cases(binary, project, selected, rustc)?, RunnerOptions(), 0)
+    return run_session(listed_rust_cases(binary, binary.name(), project, selected, rustc)?, RunnerOptions(), 0)
 
 
 pub model TestCase:
@@ -275,7 +286,11 @@ pub model TestCase:
         )
 
     pub def judged(
-        self, item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
+        self,
+        item: Running,
+        terminal: ChildTerminal,
+        elapsed: int,
+        runner: RunnerOptions,
     ) -> Result[Finished, str]:
         """
         One ended test's outcome under its collected policy.
@@ -354,6 +369,7 @@ pub model TestCase:
                 directory = match private:
                     Some(made) => made
                     None => private_directory(scratch, output.stem() + ".tmp")?
+
                 temporary = Some((directory.0, scratch.0))
             return selected.start(command, Stdio.null(), printed, complained, cases, temporary, receipts=true)
         if let Some(group) = cases:
@@ -466,7 +482,12 @@ pub def test_project(unit: UnitDescription) -> str:
 
 
 pub def selected_cases(
-    made: Made, binary: Path, file: str, label: str, path: str = "", policy: ProgramPolicy = ProgramPolicy(),
+    made: Made,
+    binary: Path,
+    file: str,
+    label: str,
+    path: str = "",
+    policy: ProgramPolicy = ProgramPolicy(),
     project: str = "",
 ) -> Result[list[TestCase], str]:
     """
@@ -485,6 +506,7 @@ pub def selected_cases(
     metadata = match made.test_manifest:
         Some(manifest) => manifest.tests
         None => decode_test_manifest(read_query_bytes(report)?)?.tests
+
     mut cases: list[TestCase] = []
     for test_case in decode_cases(metadata, binary, file, label, path, Some(launch))?:
         mut started = test_case.clone()
@@ -494,7 +516,12 @@ pub def selected_cases(
 
 
 def cases_from_report(
-    report: Path, binary: Path, file: str, label: str, path: str, selected: Option[ProgramLaunch],
+    report: Path,
+    binary: Path,
+    file: str,
+    label: str,
+    path: str,
+    selected: Option[ProgramLaunch],
 ) -> Result[list[TestCase], str]:
     """Collect metadata without running a program or reopening a replaceable report."""
     document = decode_test_manifest(read_query_bytes(report)?)?
@@ -502,17 +529,34 @@ def cases_from_report(
 
 
 pub def decode_cases(
-    tests: list[TestCaseMetadata], binary: Path, file: str, label: str, path: str,
+    tests: list[TestCaseMetadata],
+    binary: Path,
+    file: str,
+    label: str,
+    path: str,
     selected: Option[ProgramLaunch] = None,
 ) -> Result[list[TestCase], str]:
     """Name cases from fully admitted census or executable metadata, preserving every runner policy."""
     mut cases: list[TestCase] = []
     for test in tests:
         mut test_case = TestCase(
-            file=file, label=label, path=path, name=test.name, native=test.entry, binary=binary.0,
-            selected=selected, skip=test.skip, xfail=test.xfail, parameters=test.parameters, sessions=test.sessions,
-            marked=true, marks=test.marks, unregistered=test.unregistered, resources=test.resources,
-            serial=test.serial, slow=test.slow,
+            file=file,
+            label=label,
+            path=path,
+            name=test.name,
+            native=test.entry,
+            binary=binary.0,
+            selected=selected,
+            skip=test.skip,
+            xfail=test.xfail,
+            parameters=test.parameters,
+            sessions=test.sessions,
+            marked=true,
+            marks=test.marks,
+            unregistered=test.unregistered,
+            resources=test.resources,
+            serial=test.serial,
+            slow=test.slow,
         )
         if let Some(module) = test.file:
             test_case.module = module
@@ -525,18 +569,28 @@ pub def decode_cases(
 
 
 pub def selected_rust_cases(
-    built: BuiltBinary, project: Path, rustc: str, policy: ProgramPolicy, profile: str,
+    built: BuiltBinary,
+    project: Path,
+    rustc: str,
+    policy: ProgramPolicy,
+    profile: str,
 ) -> Result[list[TestCase], str]:
-    """List and run the same Rust harness with its build compiler and selected authority."""
+    """List and run the owned Rust harness under its logical label, build compiler and selected authority."""
     mut selected = ProgramLaunch.rust_harness(built.launch, built.view, built.temporary)
     if policy.requested():
         selected.select_authority(policy, Some(rust_harness_catalog(profile)?), test=true)?
         selected.check_test_provision()?
-    return listed_rust_cases(Path(built.view), project, selected, rustc)
+    return listed_rust_cases(Path(built.view), built.label, project, selected, rustc)
 
 
-def listed_rust_cases(binary: Path, project: Path, selected: ProgramLaunch, rustc: str) -> Result[list[TestCase], str]:
-    """Ask the selected harness for the exact tests it compiled."""
+def listed_rust_cases(
+    binary: Path,
+    label: str,
+    project: Path,
+    selected: ProgramLaunch,
+    rustc: str,
+) -> Result[list[TestCase], str]:
+    """List the owned harness's tests under its logical name, independently of its bounded physical filename."""
     mut command = test_command(selected.program, binary.0, Some(rustc))
     command.arg("--list").arg("--format").arg("terse").current_dir(project.0)
     child = selected.start(command, Stdio.null(), Stdio.piped(), Stdio.piped())?
@@ -550,8 +604,14 @@ def listed_rust_cases(binary: Path, project: Path, selected: ProgramLaunch, rust
         name = line[0:len(line) - len(": test")]
         cases.append(
             TestCase(
-                file=binary.name(), label=binary.name(), name=name, native=name,
-                binary=binary.0, project=project.0, selected=Some(selected), rustc=Some(rustc),
+                file=label,
+                label=label,
+                name=name,
+                native=name,
+                binary=binary.0,
+                project=project.0,
+                selected=Some(selected),
+                rustc=Some(rustc),
             ),
         )
     return Ok(cases)
@@ -778,7 +838,10 @@ def retire_remaining(selected: Borrowed[list[TestCase]], mut owners: Dict[str, i
 
 
 def execute_jobs(
-    selected: Borrowed[list[TestCase]], runner: RunnerOptions, scratch: Path, mut active: list[Running],
+    selected: Borrowed[list[TestCase]],
+    runner: RunnerOptions,
+    scratch: Path,
+    mut active: list[Running],
     mut owners: Dict[str, int],
 ) -> Result[list[Outcome], str]:
     """Launch admitted jobs, observe their settlements, and report cases in their selection order."""
@@ -801,6 +864,7 @@ def execute_jobs(
                     mut started = match test_case.member:
                         "" => test_case.launch(position, scratch)?
                         _ => launch_group(selected, job.positions, scratch, runner)?
+
                     started.job = next
                     active.append(started)
             next += 1
@@ -985,7 +1049,10 @@ def planned_jobs(selected: Borrowed[list[TestCase]]) -> list[TestJob]:
 
 
 def launch_group(
-    selected: list[TestCase], members: list[int], scratch: Path, runner: RunnerOptions,
+    selected: list[TestCase],
+    members: list[int],
+    scratch: Path,
+    runner: RunnerOptions,
 ) -> Result[Running, str]:
     """Start a group with each member's limit and exit-first policy, and retain its capture cursor."""
     lead = selected[members[0]]
@@ -998,6 +1065,7 @@ def launch_group(
     written = match marker:
         Some(path) => path.0
         None => ""
+
     mut rules = [",".join([selected[member].member for member in members]) + ",", written]
     for member in members:
         test_case = selected[member]
@@ -1007,6 +1075,7 @@ def launch_group(
             stop = match test_case.xfail is not None and not runner.run_xfail:
                 true => "passed"
                 false => "failed"
+
         limit = test_case.limit(runner)
         has_deadline = has_deadline or limit > 0
         rules.append(f"{test_case.member},{limit},{stop}")
@@ -1022,6 +1091,7 @@ def launch_group(
             _ = child.kill()
             _ = child.wait()
             return Err(str(error))
+
     return Ok(
         Running(
             position=members[0],
@@ -1031,9 +1101,17 @@ def launch_group(
             errors=errors,
             members=members,
             monitor_group=runner.exitfirst or has_deadline,
-            group=Some(Rc.new(RefCell.new(GroupCapture(
-                reader=Rc.new(RefCell.new(BufReader.new(reader))), marker=marker, positions=positions,
-            )))),
+            group=Some(
+                Rc.new(
+                    RefCell.new(
+                        GroupCapture(
+                            reader=Rc.new(RefCell.new(BufReader.new(reader))),
+                            marker=marker,
+                            positions=positions,
+                        ),
+                    ),
+                ),
+            ),
         ),
     )
 
@@ -1068,7 +1146,11 @@ model GroupCapture:
             None => return Ok(false)
 
     def observe(
-        mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, ended: Option[ChildTerminal],
+        mut self,
+        selected: list[TestCase],
+        item: Running,
+        runner: RunnerOptions,
+        ended: Option[ChildTerminal],
     ) -> Result[Option[ChildTerminal], str]:
         """Read only new output and stop the process if its active case cannot leave in time."""
         self.read_cases(selected, item, runner, ended is not None)?
@@ -1093,7 +1175,11 @@ model GroupCapture:
         return Ok(None)
 
     def read_cases(
-        mut self, selected: list[TestCase], item: Running, runner: RunnerOptions, ended: bool,
+        mut self,
+        selected: list[TestCase],
+        item: Running,
+        runner: RunnerOptions,
+        ended: bool,
     ) -> Result[None, str]:
         """Feed newly appended complete lines to the transcript and observe their case transitions."""
         reader = self.reader.clone()
@@ -1125,8 +1211,13 @@ model GroupCapture:
 
 
 def settle_group(
-    selected: list[TestCase], item: Running, terminal: ChildTerminal, elapsed: int, runner: RunnerOptions,
-    capture: Borrowed[GroupCapture], mut settled: list[Option[Finished]],
+    selected: list[TestCase],
+    item: Running,
+    terminal: ChildTerminal,
+    elapsed: int,
+    runner: RunnerOptions,
+    capture: Borrowed[GroupCapture],
+    mut settled: list[Option[Finished]],
 ) -> Result[None, str]:
     """
     Keep finished cases, report the overrun once, and report as not run the cases a stop prevented: those that had not
@@ -1145,15 +1236,19 @@ def settle_group(
         tail = match test_case.member == transcript.last:
             true => transcript.tail()
             false => ""
+
         if test_case.member == capture.timed_out or found.timed_out:
             reason = f"timed out after {test_case.limit(runner)}ms"
             duration = match found.finished:
                 true => found.duration_ms
                 false => test_case.limit(runner)
-            settled[member] = Some(Finished(
-                outcome=test_case.outcome(Status.Failed, reason, duration),
-                output=RustString.from(found.output + tail).into_bytes(),
-            ))
+
+            settled[member] = Some(
+                Finished(
+                    outcome=test_case.outcome(Status.Failed, reason, duration),
+                    output=RustString.from(found.output + tail).into_bytes(),
+                ),
+            )
         elif stopped and not found.finished and (terminal.succeeded() or halted or not started):
             settled[member] = Some(Finished(outcome=test_case.outcome(Status.Skipped, "group stopped", 0)))
         else:

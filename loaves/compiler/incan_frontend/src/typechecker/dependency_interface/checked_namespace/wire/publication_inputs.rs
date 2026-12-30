@@ -15,6 +15,7 @@ model! { crate::library_publication::NamespacePublicationInputs {
 model! { crate::library_publication::NamespaceEntryInputs {
     binding: 0x80f70afeef3c,
     function: 0x78f9ac018e55,
+    source_identity: 0x73726369645f,
     ownership: 0x01b8016fdce4,
     span: 0x37a0025aa1f2,
     invalid_exit_status: 0xa530f0940112,

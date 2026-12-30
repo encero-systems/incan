@@ -616,17 +616,25 @@ def staged_values(transaction: Borrowed[Transaction]) -> list[str]:
 
 
 def verify_namespace_predecessors() -> Result[None, str]:
-    """Every earlier namespace identity retires through its bounded index; current and other-origin slots survive."""
+    """
+    1. Publish opaque predecessors, current products and an origin with only predecessors.
+    2. Retire earlier identities while preserving current products, other origins and prior snapshots.
+    3. Publish each missing current product once, then select that evaluation repeatedly without another publication.
+    """
     namespace = NAMESPACE_IDENTITY_PROFILE.split("/")
+    families = ["namespace", "namespace-header", NAMESPACE_INTERFACE_FAMILY, "namespace-layout"]
     empty = store_result(store_snapshot(memory_root()))?
     projection = project_source("namespace-input", "main.incn", "def pick() -> int:\n    return 1\n")?
     mut graph = publish_source_projection(empty, projection)?.snapshot
     dependency = projection.owners[0]
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     mut outputs: list[RecordKey] = []
-    for origin in ["app", "other"]:
+    # 1. Opaque predecessor payloads cannot be consulted as a substitute for the missing current identity.
+    for origin in ["app", "other", "old-only"]:
         for version in range(1, int(namespace[1]) + 1):
-            for family in ["namespace", "namespace-header", NAMESPACE_INTERFACE_FAMILY, "namespace-layout"]:
+            if origin == "old-only" and version == int(namespace[1]):
+                continue
+            for family in families:
                 output = RecordKey(
                     family=family, identity_profile=namespace[0] + "/" + str(version),
                     origin=origin, identity="main", facet="checked", context="context",
@@ -637,15 +645,37 @@ def verify_namespace_predecessors() -> Result[None, str]:
                 receipt = source.receipt(scope, output, [prepared_product_request(dependency.key)])?
                 graph = publish_evaluation(graph, encode_record_key(output)?, rank, b"namespace", receipt)?.snapshot
                 outputs.append(output)
+    # 2. Retire by identity and index, retaining both the other origin and the immutable prior view.
     mut transaction = begin(graph)
-    retire_executable_predecessors(graph, transaction, "app", CHECKER_PROFILE)?
+    for origin in ["app", "old-only"]:
+        retire_executable_predecessors(graph, transaction, origin, CHECKER_PROFILE)?
     supersede_outputs(graph, transaction)?
-    retired = store_result(commit(transaction))?
+    mut retired = store_result(commit(transaction))?
     for output in outputs:
         encoded = encode_record_key(output)?
-        survives = output.origin != "app" or output.identity_profile == NAMESPACE_IDENTITY_PROFILE
+        survives = output.origin == "other" or output.identity_profile == NAMESPACE_IDENTITY_PROFILE
         assert (store_result(get(retired, encoded))? is not None) == survives, encoded
         slots = OutputSlots(origin=output.origin, identity_profile=output.identity_profile)
         assert (encoded in family_outputs(retired, output.family, CHECKER_PROFILE, Some(slots))?) == survives
         assert store_result(get(graph, encoded))? == Some(b"namespace"), "the prior snapshot lost its namespace"
+    # 3. A current-key miss needs a new producer result; subsequent requests reuse that result and its receipt.
+    for family in families:
+        output = RecordKey(
+            family=family, identity_profile=NAMESPACE_IDENTITY_PROFILE,
+            origin="old-only", identity="main", facet="checked", context="context",
+        )
+        assert reusable_evaluation(retired, output, CHECKER_PROFILE)? is None, "a predecessor supplied current facts"
+        scope = ReadScope(snapshot=retired.digest, profile=CHECKER_PROFILE)
+        mut source = PreparedBodyRecordSource.open(scope)
+        source.add(encode_record_key(dependency.key)?, dependency.encoded()?)
+        receipt = source.receipt(scope, output, [prepared_product_request(dependency.key)])?
+        published = publish_evaluation(retired, encode_record_key(output)?, rank, b"current namespace", receipt)?
+        retired = published.snapshot
+        for repeat in range(2):
+            reused = match reusable_evaluation(retired, output, CHECKER_PROFILE)?:
+                Some(found) => found
+                None => return Err(f"current {family} was not reusable on request {repeat}")
+            assert reused.value == b"current namespace"
+            assert reused.value_digest == published.value_digest
+            assert reused.receipt_root == published.receipt_root
     return Ok(None)

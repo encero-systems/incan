@@ -799,7 +799,19 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
 
     selected = store_result(store_snapshot(memory_root()))?
     published = publish_source_projection(selected, before)?
-    assert len(published.keys) == 20
+    mut expected_keys = [encode_record_key(record.key)? for record in [before.header, before.declarations, before.census, before.positioned]]
+    for facet in before.placements.keys():
+        expected_keys.append(encode_record_key(before.placements[facet].key)?)
+    for owner in before.owners:
+        expected_keys.append(encode_record_key(owner.key)?)
+        expected_keys.append(encode_record_key(compiler_source_projection.owner_signature_key(owner.key))?)
+    for owner in ["first", "model:Item", "second"]:
+        expected_keys.append(encode_record_key(
+            compiler_source_projection.reflected_documentation_key("package", "src/main.incn", owner),
+        )?)
+    expected_keys.append(encode_record_key(before.documentation_key())?)
+    assert len(published.keys) == 23, f"published keys: {published.keys}"
+    assert sorted(published.keys) == sorted(expected_keys), f"published keys: {published.keys}"
     assert before.placements["first"].key == after.placements["first"].key
     assert before.placements["first"].text != after.placements["first"].text
     assert before.placements["second"].text == after.placements["second"].text

@@ -588,7 +588,8 @@ fn rust_method_call_rejects_missing_required_arguments_after_receiver() {
     );
 }
 
-/// A method's first authored argument is checked after the receiver and retains structured mismatch facts.
+/// A method's first authored argument is checked after the receiver and names the actual callee and parameter alongside
+/// structured mismatch facts.
 #[test]
 fn rust_method_call_rejects_type_mismatch_after_receiver() {
     let mut checker = TypeChecker::new();
@@ -620,6 +621,8 @@ fn rust_method_call_rejects_type_mismatch_after_receiver() {
     assert!(
         checker.errors.iter().any(|error| {
             error.span == span
+                && error.message.contains("rust::regex::Regex.is_match")
+                && error.message.contains("pattern")
                 && error.expected() == Some("&str")
                 && error.actual() == Some(numerics::descriptor(NumericTypeId::I64))
         }),

@@ -2,9 +2,10 @@
 use super::publication::publication_description;
 use super::{Description, ModelField, enum_schema, variant_schema};
 
-/// The exact raw facts required beside the ordinary namespace API.
+/// The exact raw facts required beside the ordinary namespace API, including the private entry's producer identity.
 pub(super) fn descriptions() -> Vec<Description> {
     let mut descriptions = source_descriptions();
+    descriptions.extend(crate::callable_schema::stable_declaration_descriptions());
     descriptions.extend(binding_descriptions());
     descriptions.extend(registry_descriptions());
     descriptions.extend(value_descriptions());
@@ -52,6 +53,7 @@ fn source_descriptions() -> Vec<Description> {
                 ModelField::new(b"\x01\xb8\x01\x6f\xdc\xe4", "ownership", "option<record@fc9714e531a2>"),
                 ModelField::new(b"\x80\xf7\x0a\xfe\xef\x3c", "binding", "record@d3d60313a65b"),
                 ModelField::new(b"\x78\xf9\xac\x01\x8e\x55", "function", "enum@9b4ef77dfd4f"),
+                ModelField::new(b"srcid_", "source_identity", "option<record@cc1467c513c3>"),
                 ModelField::new(b"\x37\xa0\x02\x5a\xa1\xf2", "span", "record@74a6fa8e9339"),
                 ModelField::new(b"\xa5\x30\xf0\x94\x01\x12", "invalid_exit_status", "option<i64>"),
             ],

@@ -132,8 +132,9 @@ struct NamespaceCompiledType {
 }
 
 impl CheckedNamespaceInterface {
-    /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 32;
+    /// Schema of the compiler-owned checked declaration root, including producer identities retained for private
+    /// entries.
+    pub const SCHEMA: u32 = 35;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
