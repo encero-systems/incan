@@ -117,6 +117,7 @@ from loaf.store.own_publications import note_own_publication
 pub from loaf.store.own_publications import begin_own_publications, end_own_publications, moved_only_by_own
 pub from loaf.store.publication_receipt import Publication
 pub from loaf.store.payload_owner import PreparedPayload
+from loaf.store.publication_payloads import PublicationPayloads
 pub from loaf.store.reader_leases import ReaderLease
 from loaf.store.reader_leases import acquire_reader
 from loaf.store.releases import prepare_publication, recover_releases
@@ -300,6 +301,9 @@ pub model Transaction:
     # Producer staging visits appended writes once. Reordering or removing writes ends the append-only staging phase.
     pub pending_cursor: int = 0
     pub pending_groups: int = 0
+    pub pending_lease: Option[PublicationPayloads] = None
+    # One compared root pins every already-installed extent reused during append-only preparation.
+    pub pending_snapshot: Option[Snapshot] = None
     pub pending_peak_bytes: int = 0
     pub pending_seen: int = 0
     pub pending_estimated_bytes: int = 0

@@ -279,7 +279,7 @@ model Marked:
                 result.relocated_segment_bytes = relocated.segment_bytes
                 result.claims += retire_claims(root.joinpath("claims"), self.work)?
                 if len(marking.prefixes) > 0:
-                    reclaimed = sweep_payloads(root, self.payloads, self.work)?
+                    reclaimed = sweep_payloads(root, self.payloads, self.prepared_segments, self.work)?
                     result.include_payloads(reclaimed)
                 result.mark_peak_bytes = self.work.peak()
                 return Ok(result)
@@ -480,7 +480,8 @@ def collect_scoped(
                 result.claims += retire_claims(root.joinpath("claims"), work)?
                 if len(marking.prefixes) > 0:
                     recorded_payloads = found.payload_names(manifests.namespace("recorded")?, work)?
-                    reclaimed = sweep_payloads(root, recorded_payloads, work)?
+                    prepared_names = CollectionNames.open(manifests.namespace("preparations")?, work, MARKED_TABLES)
+                    reclaimed = sweep_payloads(root, recorded_payloads, prepared_names, work)?
                     result.include_payloads(reclaimed)
                 found.release(work)?
                 result.mark_peak_bytes = work.peak()
@@ -1222,12 +1223,14 @@ def payload_placement(path: Path, prefix: str) -> Option[PayloadPlacement]:
     return Some(PayloadPlacement(path=path, digest=digest, temporary=temporary))
 
 
-def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Result[Reclaimed, StoreError]:
+def sweep_payloads(
+    root: Path, marked: CollectionNames, prepared: CollectionNames, work: WorkBudget,
+) -> Result[Reclaimed, StoreError]:
     """
     Sweep one payload prefix at a time under the registration gate; producer leases are never waited on.
 
-    Each hold first marks the groups enrolled since the previous hold, so a batch that adopts an existing payload
-    keeps it, while preparation waits for one prefix's unlinks at most, never for the walk or a directory sync.
+    Share the layout sweep's preparation marks, admitting each immutable group once across both sweeps. Each hold
+    also marks later enrollments, so an adopter keeps its payload while waiting for only one prefix's unlinks.
     """
     mut result = Reclaimed()
     directory = payload_lease_directory(root)
@@ -1236,9 +1239,9 @@ def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Res
     while let Some(prefix) = files.next_prefix()?:
         mut touched = false
         gate = lock_payload_registrations(directory)?
-        retain_payload_groups(directory, marked, work)?
+        retain_payload_groups(directory, prepared, work)?
         while let Some(file) = files.next_in_prefix()?:
-            if marked.contains(file.digest):
+            if marked.contains(file.digest) or prepared.contains(file.digest):
                 continue
             if let Some(size) = reclaim_payload(directory, file)?:
                 result.files += 1
@@ -1248,6 +1251,7 @@ def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Res
         if touched:
             sync_directory(prefix)?
     gate = lock_payload_registrations(directory)?
+    retain_payload_groups(directory, prepared, work)?
     retire_payload_registrations(directory, work)?
     return Ok(result)
 

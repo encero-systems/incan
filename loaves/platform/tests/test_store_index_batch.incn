@@ -209,7 +209,11 @@ def bounded_publication_groups() -> Result[None, str]:
     unchanged = match edited.writes[1].as_ref().prepared_location():
         Some(location) => location
         None => return Err("the unchanged edit measurement lost its prepared frame")
-    assert prepared.segment == unchanged.segment, "the edit measurement did not share one prepared group"
+    assert prepared.segment != unchanged.segment, "an equal installed row was written into the pending group"
+    owner = match edited.writes[1].as_ref().prepared_owner():
+        Some(found) => found
+        None => return Err("the unchanged edit lost its installed custody")
+    assert owner.installed is not None and owner.source is None
     second = store_result(commit(edited))?
     retained = store.joinpath("segments").joinpath(f"{prepared.segment}.seg")
     retained_bytes = store_io_result(retained.store_stat().and_then((info) => info.store_size()))?
@@ -221,7 +225,7 @@ def bounded_publication_groups() -> Result[None, str]:
     assert held_pending_bytes(edited) == 0
     println(
         f"edited preparation: staged segment bytes={staged_bytes}; retained segment bytes={retained_bytes}; "
-        + "staged value bytes=11; kept value bytes=5; dropped value bytes=6; held value bytes=0",
+        + "staged value bytes=5; kept value bytes=5; reused installed bytes=6; held value bytes=0",
     )
     assert store_result(get(first, f"100000-{suffix}"))? == Some(b"before")
     assert store_result(get(second, f"100000-{suffix}"))? == Some(b"after")

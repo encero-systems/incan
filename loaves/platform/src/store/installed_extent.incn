@@ -1,0 +1,21 @@
+"""Owned installed coordinates and a reader supplied by preparation, without depending on segment encoding."""
+
+from std.primitives.views import MappedView
+from loaf.store.frame_location import Location
+from loaf.store.path import StorePath
+
+
+pub model InstalledExtent:
+    """Owned frame coordinates whose supplied reader understands physical relocation and retains no mapping.
+
+    This record supplies no independent protection: the enclosing PreparedPayload must retain its compared
+    snapshot lease until every read and publication using these coordinates ends.
+    """
+
+    pub root: StorePath
+    pub location: Location
+    pub open: Callable[(StorePath, Location, int) -> Result[MappedView, str]]
+
+    pub def read(self, length: int) -> Result[MappedView, str]:
+        """Lend the owned coordinates to the store's relocation reader for one short-lived value view."""
+        return self.open(self.root, self.location, length)
