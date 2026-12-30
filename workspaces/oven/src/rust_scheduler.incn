@@ -192,13 +192,13 @@ def digits_only(value: str) -> bool:
     return true
 
 
-pub def scheduler_executable() -> Result[str, str]:
-    """
-    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
-    program that cannot be located is refused with the cause.
-    """
-    configured = get_or("OVEN_ENGINE_BINARY", "")
-    if configured != "":
-        return Ok(configured)
-    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
-    return Ok(str(found.to_string_lossy().into_owned()))
+pub model RustWorkerProgram:
+    """The engine implementation selected for this build's private worker codec, independent of ambient overrides."""
+
+    pub executable: str
+
+    @staticmethod
+    pub def current() -> Result[RustWorkerProgram, str]:
+        """Select the running engine; an in-process caller supplies its matching engine explicitly instead."""
+        found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+        return Ok(RustWorkerProgram(executable=str(found.to_string_lossy().into_owned())))

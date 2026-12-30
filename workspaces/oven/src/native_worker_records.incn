@@ -61,7 +61,7 @@ pub model NativeWorkerCompletion:
 
 def completion_descriptions() -> list[Description]:
     """Describe the root completion and the same binding facts used by native build receipts."""
-    return [model_description(REPLY_ROW, "incan.oven.native-worker-completion/1", [
+    return [model_description(REPLY_ROW, "incan.oven.native-worker-completion/2", [
         ModelField(identity=b"errors", name="errors", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),
         ModelField(identity=b"output", name="output", storage="string"),

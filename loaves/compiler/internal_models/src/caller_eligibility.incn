@@ -1,0 +1,289 @@
+"""Typed checked caller eligibility and source anchors, shared by Oven and its native driver."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import IntegerValue, MapEntry, Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import items, text
+from native_request_codec import decode_request_value, encode_request, request_fields
+
+
+@derive(Eq)
+pub model CallerAnchor:
+    """A checked declaration anchor, preserving namespace, ownership and original source coordinates."""
+
+    pub namespace: str
+    pub origin: str
+    pub library: str
+    pub module_path: list[str]
+    pub path: list[str]
+    pub declaration_name: str
+    pub kind: str
+    pub expansion: Option[bytes]
+    pub start: i128
+    pub end: i128
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"namesp", Value.Text(self.namespace)),
+            required_value(b"origin", Value.Text(self.origin)),
+            required_value(b"librar", Value.Text(self.library)),
+            required_value(b"module", list_str_value(self.module_path)),
+            required_value(b"path__", list_str_value(self.path)),
+            required_value(b"name__", Value.Text(self.declaration_name)),
+            required_value(b"kind__", Value.Text(self.kind)),
+            required_value(b"expand", option_bytes_value(self.expansion)),
+            required_value(b"start_", Value.Integer(IntegerValue.Signed(self.start))),
+            required_value(b"end___", Value.Integer(IntegerValue.Signed(self.end))),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerAnchor, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerAnchor(
+            namespace=text(fields[b"namesp"])?,
+            origin=text(fields[b"origin"])?,
+            library=text(fields[b"librar"])?,
+            module_path=list_str_read(fields[b"module"])?,
+            path=list_str_read(fields[b"path__"])?,
+            declaration_name=text(fields[b"name__"])?,
+            kind=text(fields[b"kind__"])?,
+            expansion=option_bytes_read(fields[b"expand"])?,
+            start=wide(fields[b"start_"])?,
+            end=wide(fields[b"end___"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clanch\x00", caller_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerAnchor, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return CallerAnchor.restore(decode_request_value(data, b"clanch\x00", caller_descriptions())?)
+
+
+pub def encode_caller_anchor(value: Borrowed[CallerAnchor]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_anchor(data: Borrowed[bytes]) -> Result[CallerAnchor, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return CallerAnchor.decode(data)
+
+
+@derive(Eq)
+pub model CallerEligibility:
+    """Checked eligible exports and ineligible reasons for one library interface."""
+
+    pub package: str
+    pub version: str
+    pub eligible: Dict[str, CallerAnchor]
+    pub ineligible: Dict[str, str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"packag", Value.Text(self.package)),
+            required_value(b"versio", Value.Text(self.version)),
+            required_value(b"eligib", dict_str_caller_anchor_value(self.eligible)),
+            required_value(b"refuse", dict_str_str_value(self.ineligible)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerEligibility, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerEligibility(
+            package=text(fields[b"packag"])?,
+            version=text(fields[b"versio"])?,
+            eligible=dict_str_caller_anchor_read(fields[b"eligib"])?,
+            ineligible=dict_str_str_read(fields[b"refuse"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clelig\x00", caller_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerEligibility, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return CallerEligibility.restore(decode_request_value(data, b"clelig\x00", caller_descriptions())?)
+
+
+pub def encode_caller_eligibility(value: Borrowed[CallerEligibility]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_eligibility(data: Borrowed[bytes]) -> Result[CallerEligibility, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return CallerEligibility.decode(data)
+
+
+@derive(Eq)
+pub model StoredCallerEligibility:
+    """Eligibility facts bound to an exact manifest, driver selection and proven file generation."""
+
+    pub source: str
+    pub selection: str
+    pub stamp: str
+    pub facts: CallerEligibility
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"select", Value.Text(self.selection)),
+            required_value(b"stamp_", Value.Text(self.stamp)),
+            required_value(b"facts_", self.facts.value()),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[StoredCallerEligibility, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(StoredCallerEligibility(
+            source=text(fields[b"source"])?,
+            selection=text(fields[b"select"])?,
+            stamp=text(fields[b"stamp_"])?,
+            facts=CallerEligibility.restore(fields[b"facts_"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clelim\x00", caller_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[StoredCallerEligibility, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return StoredCallerEligibility.restore(decode_request_value(data, b"clelim\x00", caller_descriptions())?)
+
+
+pub def encode_stored_caller_eligibility(value: Borrowed[StoredCallerEligibility]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_stored_caller_eligibility(data: Borrowed[bytes]) -> Result[StoredCallerEligibility, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return StoredCallerEligibility.decode(data)
+
+
+pub def caller_descriptions() -> list[Description]:
+    """The referenced declaration closure shared by caller anchors and eligibility."""
+    return anchor_descriptions() + [
+        model_description(b"clelig\x00", "incan.caller-eligibility/1", [
+            ModelField(identity=b"packag", name="package", storage="string"),
+            ModelField(identity=b"versio", name="version", storage="string"),
+            ModelField(identity=b"eligib", name="eligible", storage="map<string,record@636c616e6368>"),
+            ModelField(identity=b"refuse", name="ineligible", storage="map<string,string>"),
+        ]),
+        model_description(b"clelim\x00", "incan.stored-caller-eligibility/1", [
+            ModelField(identity=b"source", name="source", storage="string"),
+            ModelField(identity=b"select", name="selection", storage="string"),
+            ModelField(identity=b"stamp_", name="stamp", storage="string"),
+            ModelField(identity=b"facts_", name="facts", storage="record@636c656c6967"),
+        ]),
+    ]
+
+
+def list_str_value(value: list[str]) -> Value:
+    """Encode a declared list[str] field without text conversion."""
+    return Value.List([Value.Text(item) for item in value])
+
+
+def list_str_read(value: Value) -> Result[list[str], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[str] = []
+    for item in items(value)?:
+        result.append(text(item)?)
+    return Ok(result)
+
+
+def option_bytes_value(value: Option[bytes]) -> Value:
+    """Encode a declared Option[bytes] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([Value.Binary(item)])
+
+
+def option_bytes_read(value: Value) -> Result[Option[bytes], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(binary(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def dict_str_caller_anchor_value(value: Dict[str, CallerAnchor]) -> Value:
+    """Encode a declared Dict[str, CallerAnchor] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_anchor_read(value: Value) -> Result[Dict[str, CallerAnchor], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerAnchor] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerAnchor.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def dict_str_str_value(value: Dict[str, str]) -> Value:
+    """Encode a declared Dict[str, str] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=Value.Text(item)) for key, item in value.items()])
+
+
+def dict_str_str_read(value: Value) -> Result[Dict[str, str], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, str] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = text(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def binary(value: Value) -> Result[bytes, str]:
+    """Read an admitted byte field."""
+    if let Value.Binary(data) = value:
+        return Ok(data)
+    return Err("expected caller bytes")
+
+
+def wide(value: Value) -> Result[i128, str]:
+    """Preserve unsigned source coordinates in a checked wide signed carrier."""
+    if let Value.Integer(IntegerValue.Signed(found)) = value:
+        return Ok(found)
+    return Err("expected caller source coordinate")
+
+
+pub def anchor_descriptions() -> list[Description]:
+    """The canonical caller anchor has no dependency on eligibility or retained-query roots."""
+    return [
+        model_description(b"clanch\x00", "incan.caller-anchor/1", [
+            ModelField(identity=b"namesp", name="namespace", storage="string"),
+            ModelField(identity=b"origin", name="origin", storage="string"),
+            ModelField(identity=b"librar", name="library", storage="string"),
+            ModelField(identity=b"module", name="module_path", storage="list<string>"),
+            ModelField(identity=b"path__", name="path", storage="list<string>"),
+            ModelField(identity=b"name__", name="declaration_name", storage="string"),
+            ModelField(identity=b"kind__", name="kind", storage="string"),
+            ModelField(identity=b"expand", name="expansion", storage="option<binary>"),
+            ModelField(identity=b"start_", name="start", storage="i128"),
+            ModelField(identity=b"end___", name="end", storage="i128"),
+        ]),
+    ]

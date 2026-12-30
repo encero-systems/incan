@@ -369,8 +369,7 @@ fn parse_dependencies(
         match option.as_str() {
             "--rustc-arg" => options.rustc_args.push(value.clone()),
             "--rust-caller-activation" if allow_provider_body_count && options.caller_activation.is_none() => {
-                options.caller_activation =
-                    Some(serde_json::from_str(value).map_err(|error| format!("invalid caller activation: {error}"))?);
+                options.caller_activation = Some(crate::rust_caller_demand::Activation::read(Path::new(value))?);
             }
             "--native-library-reuse-request"
                 if options.native_library_reuse.is_none() && unit.kind == UnitKind::Library =>

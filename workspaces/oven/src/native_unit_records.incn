@@ -1,14 +1,12 @@
 """Typed native binding facts shared by build receipts and scheduler completions."""
 
 from std.fs import Path
-from std.encoding.hex import hexlify
-from std.hash import sha256
+from rust::std::rc import Rc
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import items, text
-from files import json_text
-from json_fields import required_text
+from pub::internal_models.caller_receipt_models import CallerReceipt, receipt_descriptions
 from rust_build import BuiltUnit
 from rust_caller_receipt import CALLER_ABI, CALLER_RECEIPT_SCHEMA, CallerArtifact, caller_artifact
 
@@ -20,60 +18,49 @@ pub const CALLER_TYPE: str = "record@6e63616c6c5f"
 
 
 pub model CallerReference:
-    """An exact reference to an independently authenticated caller, without embedding its published JSON format."""
+    """An exact reference to an independently authenticated caller, with its directly nested typed receipt."""
 
     pub artifact: str
     pub payload: str
-    pub receipt_digest: str
-    pub schema: str
-    pub abi: str
+    pub receipt: Rc[CallerReceipt]
 
     @staticmethod
     pub def retain(caller: CallerArtifact) -> Result[CallerReference, str]:
-        """Retain the same canonical receipt equality checked by CallerArtifact.verified, as a digest."""
-        digest = caller_receipt_digest(caller)?
-        return Ok(CallerReference(
-            artifact=caller.artifact, payload=caller.payload, receipt_digest=digest,
-            schema=required_text(caller.receipt, "schema")?, abi=required_text(caller.receipt, "abi")?,
-        ))
+        """Retain the same complete typed receipt checked by CallerArtifact.verified."""
+        return Ok(CallerReference(artifact=caller.artifact, payload=caller.payload, receipt=caller.receipt))
 
     pub def value(self) -> Value:
         """Bind every caller reference fact by field identity."""
         return Value.Record([
-            required_value(b"abi___", Value.Text(self.abi)),
             required_value(b"artifa", Value.Text(self.artifact)),
             required_value(b"paylod", Value.Text(self.payload)),
-            required_value(b"receip", Value.Text(self.receipt_digest)),
-            required_value(b"schema", Value.Text(self.schema)),
+            required_value(b"receip", self.receipt.as_ref().value()),
         ])
 
     @staticmethod
     pub def restore(value: Value) -> Result[CallerReference, str]:
         """Restore only the typed reference; authenticity remains the consumer's next step."""
         fields = record_fields(value)?
-        schema = text(fields[b"schema"])?
-        abi = text(fields[b"abi___"])?
-        if schema != CALLER_RECEIPT_SCHEMA or abi != CALLER_ABI:
+        receipt = CallerReceipt.restore(fields[b"receip"])?
+        if receipt.schema != CALLER_RECEIPT_SCHEMA or receipt.abi != CALLER_ABI:
             return Err("unsupported native caller receipt form")
         return Ok(CallerReference(
-            artifact=text(fields[b"artifa"])?, payload=text(fields[b"paylod"])?,
-            receipt_digest=text(fields[b"receip"])?, schema=schema, abi=abi,
+            artifact=text(fields[b"artifa"])?, payload=text(fields[b"paylod"])?, receipt=Rc.new(receipt),
         ))
+
 
 
 pub class NativeCallerVerification:
     """One read operation's authenticated immutable caller records, released when that operation ends."""
 
-    admitted: Dict[str, tuple[CallerArtifact, str]] = {}
+    admitted: Dict[str, CallerArtifact] = {}
 
     pub def verify(mut self, reference: CallerReference) -> Result[CallerArtifact, str]:
-        """Read and hash each actual caller once, while checking every independently promised reference."""
+        """Read each actual caller once, while checking every independently promised reference."""
         if reference.artifact not in self.admitted:
-            caller = caller_artifact(Path(reference.artifact))?
-            digest = caller_receipt_digest(caller)?
-            self.admitted[reference.artifact] = (caller, digest)
-        caller, digest = self.admitted[reference.artifact]
-        if caller.payload != reference.payload or digest != reference.receipt_digest:
+            self.admitted[reference.artifact] = caller_artifact(Path(reference.artifact))?
+        caller = self.admitted[reference.artifact]
+        if caller.payload != reference.payload or caller.receipt != reference.receipt:
             return Err(
                 f"{reference.artifact}: caller receipt differs from the selected Rust unit receipt; "
                 + "bake the Loaves together",
@@ -155,7 +142,7 @@ pub model NativeBinding:
 
 pub def binding_descriptions() -> list[Description]:
     """Describe nested bindings and caller references once per encoded or decoded record."""
-    return [model_description(BINDING_ROW, "incan.oven.native-binding/1", [
+    return [model_description(BINDING_ROW, "incan.oven.native-binding/2", [
         ModelField(identity=b"artifa", name="artifact", storage="string"),
         ModelField(identity=b"caller", name="caller", storage=f"option<{CALLER_TYPE}>"),
         ModelField(identity=b"cover_", name="covered_by", storage="string"),
@@ -166,13 +153,11 @@ pub def binding_descriptions() -> list[Description]:
         ModelField(identity=b"nartif", name="native_artifact", storage="string"),
         ModelField(identity=b"ncrate", name="native_crate", storage="string"),
         ModelField(identity=b"search", name="search", storage="list<string>"),
-    ]), model_description(CALLER_ROW, "incan.oven.native-caller-reference/1", [
-        ModelField(identity=b"abi___", name="abi", storage="string"),
+    ]), model_description(CALLER_ROW, "incan.oven.native-caller-reference/2", [
         ModelField(identity=b"artifa", name="artifact", storage="string"),
         ModelField(identity=b"paylod", name="payload", storage="string"),
-        ModelField(identity=b"receip", name="receipt_digest", storage="string"),
-        ModelField(identity=b"schema", name="schema", storage="string"),
-    ])]
+        ModelField(identity=b"receip", name="receipt", storage="record@636c72637074"),
+    ])] + receipt_descriptions()
 
 
 pub def record_fields(value: Value) -> Result[Dict[bytes, Value], str]:
@@ -204,8 +189,3 @@ pub def read_texts(value: Value) -> Result[list[str], str]:
     for item in items(value)?:
         result.append(text(item)?)
     return Ok(result)
-
-
-def caller_receipt_digest(caller: CallerArtifact) -> Result[str, str]:
-    """Hash the exact canonical projection that the existing caller API compares for equality."""
-    return Ok(hexlify(sha256.digest(json_text(caller.receipt)?.encode())))

@@ -1,0 +1,1218 @@
+"""Concrete caller projection metadata shared by Oven and its matched native driver."""
+
+from std.primitives.crumb.values import IntegerValue, MapEntry, Value
+from crumb_rows import required_value
+from graph_crumb_fields import items, text
+from native_request_codec import decode_request_value, encode_request, request_fields
+from caller_eligibility import CallerAnchor, caller_descriptions as anchor_descriptions
+
+
+from caller_metadata_fields import (
+    list_str_value,
+    list_str_read,
+    option_i128_value,
+    option_i128_read,
+    option_str_value,
+    option_str_read,
+    dict_str_caller_anchor_value,
+    dict_str_caller_anchor_read,
+    option_list_str_value,
+    option_list_str_read,
+    dict_str_str_value,
+    dict_str_str_read,
+    binary,
+    wide,
+    flag,
+)
+from caller_metadata_schemas import caller_descriptions, library_shape_descriptions, standard_shape_descriptions
+
+@derive(Eq)
+pub model CallerPackage:
+    """The exact selected provider package, digest and public feature projection."""
+
+    pub name: str
+    pub version: str
+    pub digest: str
+    pub features: list[str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"versio", Value.Text(self.version)),
+            required_value(b"digest", Value.Text(self.digest)),
+            required_value(b"featur", list_str_value(self.features)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerPackage, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerPackage(
+            name=text(fields[b"name__"])?,
+            version=text(fields[b"versio"])?,
+            digest=text(fields[b"digest"])?,
+            features=list_str_read(fields[b"featur"])?,
+        ))
+
+@derive(Eq)
+pub model CallerSymbol:
+    """A semantic symbol with its public anchor, optional local scope and explicit unknown-kind spelling."""
+
+    pub anchor: CallerAnchor
+    pub scope: Option[i128]
+    pub other_kind: Option[str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"anchor", self.anchor.value()),
+            required_value(b"scope_", option_i128_value(self.scope)),
+            required_value(b"other_", option_str_value(self.other_kind)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerSymbol, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerSymbol(
+            anchor=CallerAnchor.restore(fields[b"anchor"])?,
+            scope=option_i128_read(fields[b"scope_"])?,
+            other_kind=option_str_read(fields[b"other_"])?,
+        ))
+
+@derive(Eq)
+pub model CallerNominalOrigin:
+    """A foreign nominal declaration bound to its independently selected provider artifact."""
+
+    pub provider: CallerPackage
+    pub canonical: CallerAnchor
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"provid", self.provider.value()),
+            required_value(b"canoni", self.canonical.value()),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerNominalOrigin, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerNominalOrigin(
+            provider=CallerPackage.restore(fields[b"provid"])?,
+            canonical=CallerAnchor.restore(fields[b"canoni"])?,
+        ))
+
+@derive(Eq)
+pub model CallerSemanticParameter:
+    """The named passing and omission facts of one checked semantic callable slot."""
+
+    pub name: Option[str]
+    pub types: list[CallerSemanticType]
+    pub kind: str
+    pub has_default: bool
+    pub is_partial_preset: bool
+    pub is_mut: bool
+    pub native_owned: bool
+    pub input_access: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", option_str_value(self.name)),
+            required_value(b"types_", list_caller_semantic_type_value(self.types)),
+            required_value(b"kind__", Value.Text(self.kind)),
+            required_value(b"defaul", Value.Boolean(self.has_default)),
+            required_value(b"preset", Value.Boolean(self.is_partial_preset)),
+            required_value(b"mutabl", Value.Boolean(self.is_mut)),
+            required_value(b"owned_", Value.Boolean(self.native_owned)),
+            required_value(b"access", Value.Text(self.input_access)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerSemanticParameter, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerSemanticParameter(
+            name=option_str_read(fields[b"name__"])?,
+            types=list_caller_semantic_type_read(fields[b"types_"])?,
+            kind=text(fields[b"kind__"])?,
+            has_default=flag(fields[b"defaul"])?,
+            is_partial_preset=flag(fields[b"preset"])?,
+            is_mut=flag(fields[b"mutabl"])?,
+            native_owned=flag(fields[b"owned_"])?,
+            input_access=text(fields[b"access"])?,
+        ))
+
+@derive(Eq)
+pub model CallerSemanticType:
+    """A checked semantic type carried by a producer-owned native union; child order is significant."""
+
+    pub kind: str
+    pub name: str
+    pub children: list[CallerSemanticType]
+    pub parameters: list[CallerSemanticParameter]
+    pub primitive: str
+    pub numeric: str
+    pub precision: i128
+    pub scale: i128
+    pub length: i128
+    pub mutable: bool
+    pub send: bool
+    pub sync: bool
+    pub identity: Option[CallerSymbol]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"kind__", Value.Text(self.kind)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"child_", list_caller_semantic_type_value(self.children)),
+            required_value(b"params", list_caller_semantic_parameter_value(self.parameters)),
+            required_value(b"primit", Value.Text(self.primitive)),
+            required_value(b"numeri", Value.Text(self.numeric)),
+            required_value(b"precis", Value.Integer(IntegerValue.Signed(self.precision))),
+            required_value(b"scale_", Value.Integer(IntegerValue.Signed(self.scale))),
+            required_value(b"length", Value.Integer(IntegerValue.Signed(self.length))),
+            required_value(b"mutabl", Value.Boolean(self.mutable)),
+            required_value(b"send__", Value.Boolean(self.send)),
+            required_value(b"sync__", Value.Boolean(self.sync)),
+            required_value(b"identi", option_caller_symbol_value(self.identity)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerSemanticType, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerSemanticType(
+            kind=text(fields[b"kind__"])?,
+            name=text(fields[b"name__"])?,
+            children=list_caller_semantic_type_read(fields[b"child_"])?,
+            parameters=list_caller_semantic_parameter_read(fields[b"params"])?,
+            primitive=text(fields[b"primit"])?,
+            numeric=text(fields[b"numeri"])?,
+            precision=wide(fields[b"precis"])?,
+            scale=wide(fields[b"scale_"])?,
+            length=wide(fields[b"length"])?,
+            mutable=flag(fields[b"mutabl"])?,
+            send=flag(fields[b"send__"])?,
+            sync=flag(fields[b"sync__"])?,
+            identity=option_caller_symbol_read(fields[b"identi"])?,
+        )
+        validate_semantic(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerNativeUnion:
+    """The producer-owned native union wrapper, payload order, checked closures and local nominal bindings."""
+
+    pub owner: Option[CallerPackage]
+    pub rust_name: str
+    pub members: list[CallerDeclarationType]
+    pub closure_members: list[CallerSemanticType]
+    pub closure_items: list[str]
+    pub semantic_type: list[CallerSemanticType]
+    pub local_nominals: Dict[str, CallerAnchor]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"owner_", option_caller_package_value(self.owner)),
+            required_value(b"rustnm", Value.Text(self.rust_name)),
+            required_value(b"member", list_caller_declaration_type_value(self.members)),
+            required_value(b"closur", list_caller_semantic_type_value(self.closure_members)),
+            required_value(b"clitem", list_str_value(self.closure_items)),
+            required_value(b"semant", list_caller_semantic_type_value(self.semantic_type)),
+            required_value(b"locals", dict_str_caller_anchor_value(self.local_nominals)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerNativeUnion, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerNativeUnion(
+            owner=option_caller_package_read(fields[b"owner_"])?,
+            rust_name=text(fields[b"rustnm"])?,
+            members=list_caller_declaration_type_read(fields[b"member"])?,
+            closure_members=list_caller_semantic_type_read(fields[b"closur"])?,
+            closure_items=list_str_read(fields[b"clitem"])?,
+            semantic_type=list_caller_semantic_type_read(fields[b"semant"])?,
+            local_nominals=dict_str_caller_anchor_read(fields[b"locals"])?,
+        )
+        validate_union(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerDeclarationType:
+    """A public declaration type alternative with its exact nested arguments and ownership or passing facts."""
+
+    pub kind: str
+    pub name: str
+    pub origin: Option[CallerNominalOrigin]
+    pub children: list[CallerDeclarationType]
+    pub parameters: list[CallerDeclarationType]
+    pub identity: Option[CallerSymbol]
+    pub union: list[CallerNativeUnion]
+    pub ownership: str
+    pub parameter_name: Option[str]
+    pub parameter_kind: str
+    pub has_default: bool
+    pub is_mut: bool
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"kind__", Value.Text(self.kind)),
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"origin", option_caller_nominal_origin_value(self.origin)),
+            required_value(b"child_", list_caller_declaration_type_value(self.children)),
+            required_value(b"params", list_caller_declaration_type_value(self.parameters)),
+            required_value(b"identi", option_caller_symbol_value(self.identity)),
+            required_value(b"union_", list_caller_native_union_value(self.union)),
+            required_value(b"owners", Value.Text(self.ownership)),
+            required_value(b"pname_", option_str_value(self.parameter_name)),
+            required_value(b"pkind_", Value.Text(self.parameter_kind)),
+            required_value(b"defaul", Value.Boolean(self.has_default)),
+            required_value(b"mutabl", Value.Boolean(self.is_mut)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerDeclarationType, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerDeclarationType(
+            kind=text(fields[b"kind__"])?,
+            name=text(fields[b"name__"])?,
+            origin=option_caller_nominal_origin_read(fields[b"origin"])?,
+            children=list_caller_declaration_type_read(fields[b"child_"])?,
+            parameters=list_caller_declaration_type_read(fields[b"params"])?,
+            identity=option_caller_symbol_read(fields[b"identi"])?,
+            union=list_caller_native_union_read(fields[b"union_"])?,
+            ownership=text(fields[b"owners"])?,
+            parameter_name=option_str_read(fields[b"pname_"])?,
+            parameter_kind=text(fields[b"pkind_"])?,
+            has_default=flag(fields[b"defaul"])?,
+            is_mut=flag(fields[b"mutabl"])?,
+        )
+        validate_declaration(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerAssociatedType:
+    """One implementation-bound associated-type equality."""
+
+    pub name: str
+    pub types: list[CallerDeclarationType]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"types_", list_caller_declaration_type_value(self.types)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerAssociatedType, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerAssociatedType(
+            name=text(fields[b"name__"])?,
+            types=list_caller_declaration_type_read(fields[b"types_"])?,
+        ))
+
+@derive(Eq)
+pub model CallerImplementationBound:
+    """A native or source implementation requirement with its exact arguments and associated equalities."""
+
+    pub trait_path: str
+    pub type_args: list[CallerDeclarationType]
+    pub associated_types: list[CallerAssociatedType]
+    pub origin: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"trait_", Value.Text(self.trait_path)),
+            required_value(b"args__", list_caller_declaration_type_value(self.type_args)),
+            required_value(b"associ", list_caller_associated_type_value(self.associated_types)),
+            required_value(b"origin", Value.Text(self.origin)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerImplementationBound, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerImplementationBound(
+            trait_path=text(fields[b"trait_"])?,
+            type_args=list_caller_declaration_type_read(fields[b"args__"])?,
+            associated_types=list_caller_associated_type_read(fields[b"associ"])?,
+            origin=text(fields[b"origin"])?,
+        ))
+
+@derive(Eq)
+pub model CallerImplementationParameter:
+    """A generic parameter of an implementation header, separate from the nominal type parameters."""
+
+    pub name: str
+    pub bounds: list[CallerImplementationBound]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"bounds", list_caller_implementation_bound_value(self.bounds)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerImplementationParameter, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerImplementationParameter(
+            name=text(fields[b"name__"])?,
+            bounds=list_caller_implementation_bound_read(fields[b"bounds"])?,
+        ))
+
+@derive(Eq)
+pub model CallerTypeBound:
+    """A published generic bound, including optional source provenance and inferred implementation requirements."""
+
+    pub name: str
+    pub source_name: Option[str]
+    pub module_path: Option[list[str]]
+    pub type_args: list[CallerDeclarationType]
+    pub implementation_type_params: list[CallerImplementationParameter]
+    pub inferred: bool
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"source", option_str_value(self.source_name)),
+            required_value(b"module", option_list_str_value(self.module_path)),
+            required_value(b"args__", list_caller_declaration_type_value(self.type_args)),
+            required_value(b"implpa", list_caller_implementation_parameter_value(self.implementation_type_params)),
+            required_value(b"inferr", Value.Boolean(self.inferred)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerTypeBound, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerTypeBound(
+            name=text(fields[b"name__"])?,
+            source_name=option_str_read(fields[b"source"])?,
+            module_path=option_list_str_read(fields[b"module"])?,
+            type_args=list_caller_declaration_type_read(fields[b"args__"])?,
+            implementation_type_params=list_caller_implementation_parameter_read(fields[b"implpa"])?,
+            inferred=flag(fields[b"inferr"])?,
+        ))
+
+@derive(Eq)
+pub model CallerTypeParameter:
+    """One nominal type parameter and its ordered published bounds."""
+
+    pub name: str
+    pub bounds: list[CallerTypeBound]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"bounds", list_caller_type_bound_value(self.bounds)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerTypeParameter, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerTypeParameter(
+            name=text(fields[b"name__"])?,
+            bounds=list_caller_type_bound_read(fields[b"bounds"])?,
+        ))
+
+@derive(Eq)
+pub model CallerParameter:
+    """A named checked Rust-visible parameter or public record slot."""
+
+    pub name: str
+    pub type_name: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"type__", Value.Text(self.type_name)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerParameter, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerParameter(
+            name=text(fields[b"name__"])?,
+            type_name=text(fields[b"type__"])?,
+        ))
+
+@derive(Eq)
+pub model CallerFunction:
+    """The published calling mode, ownership, capability, slots and error shape of one caller export."""
+
+    pub mode: str
+    pub runtime: str
+    pub ownership: str
+    pub host_capability: Option[str]
+    pub parameters: list[CallerParameter]
+    pub return_type: str
+    pub domain_error: Option[str]
+    pub error: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"mode__", Value.Text(self.mode)),
+            required_value(b"runtim", Value.Text(self.runtime)),
+            required_value(b"owners", Value.Text(self.ownership)),
+            required_value(b"hostcp", option_str_value(self.host_capability)),
+            required_value(b"params", list_caller_parameter_value(self.parameters)),
+            required_value(b"return", Value.Text(self.return_type)),
+            required_value(b"domain", option_str_value(self.domain_error)),
+            required_value(b"error_", Value.Text(self.error)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerFunction, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerFunction(
+            mode=text(fields[b"mode__"])?,
+            runtime=text(fields[b"runtim"])?,
+            ownership=text(fields[b"owners"])?,
+            host_capability=option_str_read(fields[b"hostcp"])?,
+            parameters=list_caller_parameter_read(fields[b"params"])?,
+            return_type=text(fields[b"return"])?,
+            domain_error=option_str_read(fields[b"domain"])?,
+            error=text(fields[b"error_"])?,
+        )
+        validate_function(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerExport:
+    """A type export or one concrete function contract; absence of a function denotes the type alternative."""
+
+    pub function: Option[CallerFunction]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"functi", option_caller_function_value(self.function)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerExport, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerExport(
+            function=option_caller_function_read(fields[b"functi"])?,
+        ))
+
+@derive(Eq)
+pub model CallerEnumVariant:
+    """A public variant with positional payload types and at most one explicit value."""
+
+    pub name: str
+    pub text_value: Option[str]
+    pub integer_value: Option[i128]
+    pub fields: list[str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)),
+            required_value(b"textvl", option_str_value(self.text_value)),
+            required_value(b"intval", option_i128_value(self.integer_value)),
+            required_value(b"fields", list_str_value(self.fields)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerEnumVariant, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerEnumVariant(
+            name=text(fields[b"name__"])?,
+            text_value=option_str_read(fields[b"textvl"])?,
+            integer_value=option_i128_read(fields[b"intval"])?,
+            fields=list_str_read(fields[b"fields"])?,
+        )
+        validate_variant(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerRecordShape:
+    """Public record slots, derives and generic headers, with their checked constructibility."""
+
+    pub fields: list[CallerParameter]
+    pub derives: list[str]
+    pub type_parameters: list[CallerTypeParameter]
+    pub constructible: bool
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"fields", list_caller_parameter_value(self.fields)),
+            required_value(b"derive", list_str_value(self.derives)),
+            required_value(b"params", list_caller_type_parameter_value(self.type_parameters)),
+            required_value(b"constr", Value.Boolean(self.constructible)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerRecordShape, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerRecordShape(
+            fields=list_caller_parameter_read(fields[b"fields"])?,
+            derives=list_str_read(fields[b"derive"])?,
+            type_parameters=list_caller_type_parameter_read(fields[b"params"])?,
+            constructible=flag(fields[b"constr"])?,
+        ))
+
+@derive(Eq)
+pub model CallerEnumShape:
+    """Public enum variants and derives, with an optional value-enum carrier."""
+
+    pub variants: list[CallerEnumVariant]
+    pub derives: list[str]
+    pub carrier: Option[str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"varian", list_caller_enum_variant_value(self.variants)),
+            required_value(b"derive", list_str_value(self.derives)),
+            required_value(b"carrie", option_str_value(self.carrier)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerEnumShape, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerEnumShape(
+            variants=list_caller_enum_variant_read(fields[b"varian"])?,
+            derives=list_str_read(fields[b"derive"])?,
+            carrier=option_str_read(fields[b"carrie"])?,
+        ))
+
+@derive(Eq)
+pub model CallerNewtypeShape:
+    """A checked newtype carrier, derives and validation boundary."""
+
+    pub carrier: str
+    pub derives: list[str]
+    pub validated: bool
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"carrie", Value.Text(self.carrier)),
+            required_value(b"derive", list_str_value(self.derives)),
+            required_value(b"valida", Value.Boolean(self.validated)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerNewtypeShape, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerNewtypeShape(
+            carrier=text(fields[b"carrie"])?,
+            derives=list_str_read(fields[b"derive"])?,
+            validated=flag(fields[b"valida"])?,
+        ))
+
+@derive(Eq)
+pub model CallerNominalShape:
+    """Exactly one record, enum or newtype layout in the selected public caller surface."""
+
+    pub record: Option[CallerRecordShape]
+    pub enumeration: Option[CallerEnumShape]
+    pub newtype_shape: Option[CallerNewtypeShape]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"record", option_caller_record_shape_value(self.record)),
+            required_value(b"enum__", option_caller_enum_shape_value(self.enumeration)),
+            required_value(b"newtyp", option_caller_newtype_shape_value(self.newtype_shape)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerNominalShape, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        selected = CallerNominalShape(
+            record=option_caller_record_shape_read(fields[b"record"])?,
+            enumeration=option_caller_enum_shape_read(fields[b"enum__"])?,
+            newtype_shape=option_caller_newtype_shape_read(fields[b"newtyp"])?,
+        )
+        validate_nominal(selected)?
+        return Ok(selected)
+
+@derive(Eq)
+pub model CallerNativeBinding:
+    """One exact native crate spelling and the admitted artifact path selected for it."""
+
+    pub name: str
+    pub path: str
+
+    pub def value(self) -> Value:
+        """Nest a crate name and its path as distinct native binding facts."""
+        return Value.Record([
+            required_value(b"name__", Value.Text(self.name)), required_value(b"path__", Value.Text(self.path)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerNativeBinding, str]:
+        """Restore an admitted binding without reopening or authenticating its native artifact."""
+        fields = request_fields(value)?
+        return Ok(CallerNativeBinding(name=text(fields[b"name__"])?, path=text(fields[b"path__"])?))
+
+
+@derive(Eq)
+pub model LibraryCallerSurface:
+    """The checked library projection, complete metadata and exact native bindings of one caller request."""
+
+    pub package: str
+    pub version: str
+    pub compiler: str
+    pub manifest_format: i128
+    pub source_map: Dict[str, CallerAnchor]
+    pub exports: Dict[str, CallerExport]
+    pub types: Dict[str, CallerNominalShape]
+    pub source: str
+    pub native_externs: list[CallerNativeBinding]
+    pub callee_extern: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"packag", Value.Text(self.package)),
+            required_value(b"versio", Value.Text(self.version)),
+            required_value(b"compil", Value.Text(self.compiler)),
+            required_value(b"manife", Value.Integer(IntegerValue.Signed(self.manifest_format))),
+            required_value(b"srcmap", dict_str_caller_anchor_value(self.source_map)),
+            required_value(b"export", dict_str_caller_export_value(self.exports)),
+            required_value(b"types_", dict_str_caller_nominal_shape_value(self.types)),
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"native", Value.List([binding.value() for binding in self.native_externs])),
+            required_value(b"callee", Value.Text(self.callee_extern)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[LibraryCallerSurface, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(LibraryCallerSurface(
+            package=text(fields[b"packag"])?,
+            version=text(fields[b"versio"])?,
+            compiler=text(fields[b"compil"])?,
+            manifest_format=wide(fields[b"manife"])?,
+            source_map=dict_str_caller_anchor_read(fields[b"srcmap"])?,
+            exports=dict_str_caller_export_read(fields[b"export"])?,
+            types=dict_str_caller_nominal_shape_read(fields[b"types_"])?,
+            source=text(fields[b"source"])?,
+            native_externs=read_native_bindings(fields[b"native"])?,
+            callee_extern=text(fields[b"callee"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clsurf\x00", caller_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[LibraryCallerSurface, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return LibraryCallerSurface.restore(decode_request_value(data, b"clsurf\x00", caller_descriptions())?)
+
+
+pub def encode_library_caller_surface(value: Borrowed[LibraryCallerSurface]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_library_caller_surface(data: Borrowed[bytes]) -> Result[LibraryCallerSurface, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return LibraryCallerSurface.decode(data)
+
+@derive(Eq)
+pub model StandardCallerSurface:
+    """The complete selected standard namespace, native ABI, capabilities and generated facade source."""
+
+    pub source: str
+    pub source_map: Dict[str, CallerAnchor]
+    pub modes: Dict[str, str]
+    pub compiler: str
+    pub host_capabilities: Dict[str, str]
+    pub abi_shape: str
+    pub native_externs: list[CallerNativeBinding]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"source", Value.Text(self.source)),
+            required_value(b"srcmap", dict_str_caller_anchor_value(self.source_map)),
+            required_value(b"modes_", dict_str_str_value(self.modes)),
+            required_value(b"compil", Value.Text(self.compiler)),
+            required_value(b"hostcp", dict_str_str_value(self.host_capabilities)),
+            required_value(b"abisha", Value.Text(self.abi_shape)),
+            required_value(b"native", Value.List([binding.value() for binding in self.native_externs])),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[StandardCallerSurface, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(StandardCallerSurface(
+            source=text(fields[b"source"])?,
+            source_map=dict_str_caller_anchor_read(fields[b"srcmap"])?,
+            modes=dict_str_str_read(fields[b"modes_"])?,
+            compiler=text(fields[b"compil"])?,
+            host_capabilities=dict_str_str_read(fields[b"hostcp"])?,
+            abi_shape=text(fields[b"abisha"])?,
+            native_externs=read_native_bindings(fields[b"native"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clssrf\x00", caller_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[StandardCallerSurface, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return StandardCallerSurface.restore(decode_request_value(data, b"clssrf\x00", caller_descriptions())?)
+
+
+pub def encode_standard_caller_surface(value: Borrowed[StandardCallerSurface]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_standard_caller_surface(data: Borrowed[bytes]) -> Result[StandardCallerSurface, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return StandardCallerSurface.decode(data)
+
+
+def list_caller_semantic_type_value(value: list[CallerSemanticType]) -> Value:
+    """Encode a declared list[CallerSemanticType] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_semantic_type_read(value: Value) -> Result[list[CallerSemanticType], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerSemanticType] = []
+    for item in items(value)?:
+        result.append(CallerSemanticType.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_semantic_parameter_value(value: list[CallerSemanticParameter]) -> Value:
+    """Encode a declared list[CallerSemanticParameter] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_semantic_parameter_read(value: Value) -> Result[list[CallerSemanticParameter], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerSemanticParameter] = []
+    for item in items(value)?:
+        result.append(CallerSemanticParameter.restore(item)?)
+    return Ok(result)
+
+
+def option_caller_symbol_value(value: Option[CallerSymbol]) -> Value:
+    """Encode a declared Option[CallerSymbol] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_symbol_read(value: Value) -> Result[Option[CallerSymbol], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerSymbol.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def option_caller_package_value(value: Option[CallerPackage]) -> Value:
+    """Encode a declared Option[CallerPackage] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_package_read(value: Value) -> Result[Option[CallerPackage], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerPackage.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def list_caller_declaration_type_value(value: list[CallerDeclarationType]) -> Value:
+    """Encode a declared list[CallerDeclarationType] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_declaration_type_read(value: Value) -> Result[list[CallerDeclarationType], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerDeclarationType] = []
+    for item in items(value)?:
+        result.append(CallerDeclarationType.restore(item)?)
+    return Ok(result)
+
+
+def option_caller_nominal_origin_value(value: Option[CallerNominalOrigin]) -> Value:
+    """Encode a declared Option[CallerNominalOrigin] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_nominal_origin_read(value: Value) -> Result[Option[CallerNominalOrigin], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerNominalOrigin.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def list_caller_native_union_value(value: list[CallerNativeUnion]) -> Value:
+    """Encode a declared list[CallerNativeUnion] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_native_union_read(value: Value) -> Result[list[CallerNativeUnion], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerNativeUnion] = []
+    for item in items(value)?:
+        result.append(CallerNativeUnion.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_associated_type_value(value: list[CallerAssociatedType]) -> Value:
+    """Encode a declared list[CallerAssociatedType] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_associated_type_read(value: Value) -> Result[list[CallerAssociatedType], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerAssociatedType] = []
+    for item in items(value)?:
+        result.append(CallerAssociatedType.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_implementation_bound_value(value: list[CallerImplementationBound]) -> Value:
+    """Encode a declared list[CallerImplementationBound] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_implementation_bound_read(value: Value) -> Result[list[CallerImplementationBound], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerImplementationBound] = []
+    for item in items(value)?:
+        result.append(CallerImplementationBound.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_implementation_parameter_value(value: list[CallerImplementationParameter]) -> Value:
+    """Encode a declared list[CallerImplementationParameter] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_implementation_parameter_read(value: Value) -> Result[list[CallerImplementationParameter], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerImplementationParameter] = []
+    for item in items(value)?:
+        result.append(CallerImplementationParameter.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_type_bound_value(value: list[CallerTypeBound]) -> Value:
+    """Encode a declared list[CallerTypeBound] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_type_bound_read(value: Value) -> Result[list[CallerTypeBound], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerTypeBound] = []
+    for item in items(value)?:
+        result.append(CallerTypeBound.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_parameter_value(value: list[CallerParameter]) -> Value:
+    """Encode a declared list[CallerParameter] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_parameter_read(value: Value) -> Result[list[CallerParameter], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerParameter] = []
+    for item in items(value)?:
+        result.append(CallerParameter.restore(item)?)
+    return Ok(result)
+
+
+def option_caller_function_value(value: Option[CallerFunction]) -> Value:
+    """Encode a declared Option[CallerFunction] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_function_read(value: Value) -> Result[Option[CallerFunction], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerFunction.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def list_caller_type_parameter_value(value: list[CallerTypeParameter]) -> Value:
+    """Encode a declared list[CallerTypeParameter] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_type_parameter_read(value: Value) -> Result[list[CallerTypeParameter], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerTypeParameter] = []
+    for item in items(value)?:
+        result.append(CallerTypeParameter.restore(item)?)
+    return Ok(result)
+
+
+def list_caller_enum_variant_value(value: list[CallerEnumVariant]) -> Value:
+    """Encode a declared list[CallerEnumVariant] field without text conversion."""
+    return Value.List([item.value() for item in value])
+
+
+def list_caller_enum_variant_read(value: Value) -> Result[list[CallerEnumVariant], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: list[CallerEnumVariant] = []
+    for item in items(value)?:
+        result.append(CallerEnumVariant.restore(item)?)
+    return Ok(result)
+
+
+def option_caller_record_shape_value(value: Option[CallerRecordShape]) -> Value:
+    """Encode a declared Option[CallerRecordShape] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_record_shape_read(value: Value) -> Result[Option[CallerRecordShape], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerRecordShape.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def option_caller_enum_shape_value(value: Option[CallerEnumShape]) -> Value:
+    """Encode a declared Option[CallerEnumShape] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_enum_shape_read(value: Value) -> Result[Option[CallerEnumShape], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerEnumShape.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def option_caller_newtype_shape_value(value: Option[CallerNewtypeShape]) -> Value:
+    """Encode a declared Option[CallerNewtypeShape] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_caller_newtype_shape_read(value: Value) -> Result[Option[CallerNewtypeShape], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(CallerNewtypeShape.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def dict_str_caller_export_value(value: Dict[str, CallerExport]) -> Value:
+    """Encode a declared Dict[str, CallerExport] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_export_read(value: Value) -> Result[Dict[str, CallerExport], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerExport] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerExport.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def dict_str_caller_nominal_shape_value(value: Dict[str, CallerNominalShape]) -> Value:
+    """Encode a declared Dict[str, CallerNominalShape] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_nominal_shape_read(value: Value) -> Result[Dict[str, CallerNominalShape], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerNominalShape] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerNominalShape.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+pub def library_caller_shape(
+    exports: Dict[str, CallerExport], types: Dict[str, CallerNominalShape],
+) -> Result[bytes, str]:
+    """Encode only ABI facts; source bodies, locations of functions and generated source do not enter the shape."""
+    return encode_request(b"clabis\x00", library_shape_descriptions(), Value.Record([
+        required_value(b"export", dict_str_caller_export_value(exports)),
+        required_value(b"types_", dict_str_caller_nominal_shape_value(types)),
+    ]))
+
+
+pub def standard_caller_shape(native: str, capabilities: Dict[str, str]) -> Result[bytes, str]:
+    """Bind the native standard ABI and checked capabilities without a report-text representation."""
+    return encode_request(b"clsabi\x00", standard_shape_descriptions(), Value.Record([
+        required_value(b"native", Value.Text(native)),
+        required_value(b"capabi", dict_str_str_value(capabilities)),
+    ]))
+
+
+def read_native_bindings(value: Value) -> Result[list[CallerNativeBinding], str]:
+    """Read exact selected native bindings in order without a signature-slot or JSON projection."""
+    mut bindings: list[CallerNativeBinding] = []
+    for item in items(value)?:
+        bindings.append(CallerNativeBinding.restore(item)?)
+    return Ok(bindings)
+
+
+
+def validate_declaration(value: Borrowed[CallerDeclarationType]) -> Result[None, str]:
+    """Require a known declaration alternative and its exact child and identity cardinalities."""
+    kind = value.kind
+    unary = kind in ["Function", "TypeToken", "Ref", "MutParam", "Ownership", "SignatureParam"]
+    if kind not in [
+        "Named", "Applied", "Function", "TypeToken", "Tuple", "TypeParam", "SelfType", "Ref", "RustPath",
+        "Unknown", "NativeUnion", "MutParam", "Ownership", "Trait", "SignatureParam",
+    ]:
+        return Err("unknown caller declaration type alternative")
+    if unary and len(value.children) != 1:
+        return Err("caller declaration alternative requires exactly one child")
+    if not unary and kind not in ["Applied", "Tuple"] and len(value.children) != 0:
+        return Err("caller declaration alternative has unexpected children")
+    if kind != "Function" and len(value.parameters) != 0:
+        return Err("caller declaration alternative has unexpected parameter types")
+    if value.identity.is_some() != (kind == "Trait"):
+        return Err("caller declaration trait identity does not match its alternative")
+    if (kind == "NativeUnion" and len(value.union) != 1) or (kind != "NativeUnion" and len(value.union) != 0):
+        return Err("caller declaration union facts do not match its alternative")
+    if value.origin.is_some() and kind not in ["Named", "Applied"]:
+        return Err("caller declaration alternative has unexpected nominal provenance")
+    if kind == "Ownership" and value.ownership not in ["Borrowed", "BorrowedMut", "Owned", "Reference"]:
+        return Err("unknown caller declaration ownership mode")
+    if kind == "SignatureParam" and value.parameter_kind not in [
+        "normal", "rest_positional", "rest_keyword", "positional_only", "keyword_only",
+    ]:
+        return Err("unknown caller declaration parameter kind")
+    return Ok(None)
+
+
+def validate_semantic(value: Borrowed[CallerSemanticType]) -> Result[None, str]:
+    """Require the checked semantic alternative's child and trait-identity contract."""
+    kind = value.kind
+    unary = kind in ["Function", "TypeToken", "Ref", "RefMut", "NativeArray", "NativePointer"]
+    if kind not in [
+        "Never", "Primitive", "Named", "Generic", "Decimal", "Function", "TypeToken", "Tuple", "TypeVar",
+        "SelfType", "Ref", "RefMut", "RustInteropPath", "NativeBuiltin", "Unsupported", "Infer", "Unknown",
+        "NativeArray", "NativeTraitObject", "NativePointer", "NativeCChar", "Trait",
+    ]:
+        return Err("unknown caller semantic type alternative")
+    if unary and len(value.children) != 1:
+        return Err("caller semantic alternative requires exactly one child")
+    if not unary and kind not in ["Generic", "Tuple"] and len(value.children) != 0:
+        return Err("caller semantic alternative has unexpected children")
+    if kind != "Function" and len(value.parameters) != 0:
+        return Err("caller semantic alternative has unexpected parameters")
+    if value.identity.is_some() != (kind == "Trait"):
+        return Err("caller semantic trait identity does not match its alternative")
+    return Ok(None)
+
+
+def validate_nominal(value: Borrowed[CallerNominalShape]) -> Result[None, str]:
+    """Require the sole record, enum or newtype layout before consumers can select any of its facts."""
+    count = int(value.record.is_some()) + int(value.enumeration.is_some()) + int(value.newtype_shape.is_some())
+    if count != 1:
+        return Err("caller nominal metadata requires exactly one layout alternative")
+    return Ok(None)
+
+
+def validate_variant(value: Borrowed[CallerEnumVariant]) -> Result[None, str]:
+    """Keep a value-enum variant's string and signed integer alternatives disjoint."""
+    if value.text_value.is_some() and value.integer_value.is_some():
+        return Err("caller enum variant has two values")
+    if let Some(number) = value.integer_value:
+        if number < -9223372036854775808 or number > 9223372036854775807:
+            return Err("caller enum variant value exceeds its signed integer range")
+    return Ok(None)
+
+
+def validate_function(value: Borrowed[CallerFunction]) -> Result[None, str]:
+    """Require the caller function's declared mode, runtime and ownership alternatives."""
+    if value.mode not in ["synchronous", "async", "blocking"]:
+        return Err("unknown caller function mode")
+    if value.runtime not in ["none", "host"] or value.ownership not in ["owned", "borrowed"]:
+        return Err("unknown caller function runtime or ownership")
+    return Ok(None)
+
+
+def validate_union(value: Borrowed[CallerNativeUnion]) -> Result[None, str]:
+    """A native union carries at most one checked semantic type, independently of its closure payloads."""
+    if len(value.semantic_type) > 1:
+        return Err("caller native union has more than one semantic type")
+    return Ok(None)

@@ -25,7 +25,10 @@ from loaf_local_graph import LocalDemand, local_facets
 from registry_inspection import inspect_registry
 from retained_readings import file_reading
 from rust_activation import DependencyDomain
-from rust_caller_graph import CallerIntake, caller_driver, can_supply_caller
+from pub::internal_models.caller_eligibility import CallerEligibility
+from caller_readings import recalled_eligibility, retain_eligibility
+from caller_eligibility_report import eligibility_document
+from rust_caller_graph import CallerIntake, caller_driver_bytes, can_supply_caller
 from rust_metadata_admission import write_metadata_unit
 from rust_target import target_configuration
 from toolchain import Toolchain, load_toolchain, rust_compiler
@@ -301,14 +304,12 @@ def caller_document(path: Path, profile: str) -> Result[JsonValue, str]:
 def checked_caller_facts(manifest: Path, toolchain: Toolchain) -> Result[JsonValue, str]:
     """Reuse the caller eligibility projection for the checked semantic-facts generation."""
     mut reading = file_reading(manifest, f"caller-eligibility/1:{toolchain.driver_observation}")?
-    if let Some(value) = reading.recalled():
-        if let Some(encoded) = value.as_str():
-            return parse_json(encoded)
+    if let Some(facts) = recalled_eligibility(reading):
+        return Ok(eligibility_document(facts))
     reading.before_read()
-    output = caller_driver(toolchain, ["--rust-caller-eligibility", manifest.0])?
-    eligible = parse_json(output)?
-    reading.retain(JsonValue.string(output))
-    return Ok(eligible)
+    facts = CallerEligibility.decode(caller_driver_bytes(toolchain, ["--rust-caller-eligibility", manifest.0])?)?
+    retain_eligibility(reading, facts)
+    return Ok(eligibility_document(facts))
 
 
 def checked_interface(

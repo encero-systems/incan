@@ -204,7 +204,7 @@ pub model FileReading:
         if let Some(record) = reading_record(self.source, self.selection):
             _ = remember(record, self.source, self.selection, self.key(), value, self.kind)
 
-    def key(self) -> str:
+    pub def key(self) -> str:
         """Require the freshness proof on mutable records while keeping the admitted generation identity."""
         if self.observed.is_frozen():
             return self.observed.stamp
@@ -224,7 +224,7 @@ def admitted_observation(source: Path) -> Result[Observation, str]:
         None => return observe(source)
 
 
-def reading_record(source: Path, selection: str) -> Option[Path]:
+pub def reading_record(source: Path, selection: str) -> Option[Path]:
     """Where the reading of `source` for one selection is retained; `None` without a home."""
     match home():
         Err(_) => return None

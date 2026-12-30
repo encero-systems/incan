@@ -1,0 +1,78 @@
+"""Retain typed caller reference facts under the existing proven file observation."""
+
+from std.fs import Path
+from pub::internal_models.caller_protocol import StoredCallerReferences
+from pub::internal_models.caller_eligibility import CallerEligibility, StoredCallerEligibility
+from retained_readings import FileReading, reading_record
+from publication import publish_binary
+from home_paths import written_home
+
+
+pub def recalled_references(reading: FileReading) -> Option[Dict[str, Dict[str, str]]]:
+    """Earlier record forms are absent; damaged current bytes cannot supply reusable facts."""
+    path = match reading_record(reading.source, reading.selection):
+        Some(selected) => selected
+        None => return None
+    if not path.is_file():
+        return None
+    match path.read_bytes():
+        Err(_) => return None
+        Ok(data) =>
+            match StoredCallerReferences.decode(data):
+                Err(_) => return None
+                Ok(found) =>
+                    if (found.source, found.selection, found.stamp) == (
+                        reading.source.0, reading.selection, reading.key(),
+                    ):
+                        return Some(found.references)
+    return None
+
+
+pub def retain_references(reading: FileReading, references: Dict[str, Dict[str, str]]) -> None:
+    """Retain a successful probe only while the same observation proof remains valid."""
+    if not reading.current():
+        return
+    if let Some(path) = reading_record(reading.source, reading.selection):
+        record = StoredCallerReferences(
+            source=reading.source.0, selection=reading.selection, stamp=reading.key(), references=references,
+        )
+        _ = record.encode().and_then((data) => publish_reading(path, data))
+
+
+pub def recalled_eligibility(reading: FileReading) -> Option[CallerEligibility]:
+    """Admit only facts bound to this manifest, driver selection and proven observation."""
+    path = match reading_record(reading.source, reading.selection):
+        Some(selected) => selected
+        None => return None
+    if not path.is_file():
+        return None
+    match path.read_bytes():
+        Err(_) => return None
+        Ok(data) =>
+            match StoredCallerEligibility.decode(data):
+                Err(_) => return None
+                Ok(found) =>
+                    if (found.source, found.selection, found.stamp) == (
+                        reading.source.0, reading.selection, reading.key(),
+                    ):
+                        return Some(found.facts)
+    return None
+
+
+pub def retain_eligibility(reading: FileReading, facts: CallerEligibility) -> None:
+    """Retain the typed eligibility model only while its manifest generation proof holds."""
+    if not reading.current():
+        return
+    if let Some(path) = reading_record(reading.source, reading.selection):
+        record = StoredCallerEligibility(
+            source=reading.source.0, selection=reading.selection, stamp=reading.key(), facts=facts,
+        )
+        _ = record.encode().and_then((data) => publish_reading(path, data))
+
+
+
+def publish_reading(path: Path, data: bytes) -> Result[None, str]:
+    """Publish an already typed reading with the existing home, directory and atomic-publication lifecycle."""
+    _ = written_home()?
+    path.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    return publish_binary(path, data)

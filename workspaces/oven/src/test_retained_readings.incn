@@ -19,6 +19,12 @@ from scratch import scratch_directory
 from files import json_text, parse_json, read_bytes
 from pub::incan_platform.error_text import io_result
 
+from pub::internal_models.caller_protocol import StoredCallerReferences
+from pub::internal_models.caller_eligibility import StoredCallerEligibility
+from caller_readings import recalled_references, retain_references, recalled_eligibility, retain_eligibility
+from caller_record_fixtures import caller_eligibility
+from retained_readings import reading_record
+
 
 pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Result[None, str]:
     """The same string in different families has a different nominal contract. Worker field absence survives."""
@@ -104,6 +110,7 @@ pub def test_home_cache_ignores_older_forms_and_recomputes_each_family() -> Resu
         assert recall(source, selected, stamp, kind) is None
         io_result(typed.unlink())?
         io_result(older.unlink())?
+    prove_old_caller_readings_are_absent_and_replaced_once()?
     return Ok(None)
 
 
@@ -199,4 +206,58 @@ def verify_search_generation() -> Result[None, str]:
     assert selected != current
     assert decode_search_paths(read_bytes(Path(selected))?)? == ["/new-registry", "/own", "/same"]
     assert search_index(changed)? == selected
+    return Ok(None)
+
+
+def prove_old_caller_readings_are_absent_and_replaced_once() -> Result[None, str]:
+    """The former retained JSON response bytes miss; one typed replacement is reused and current damage is refused."""
+    scratch = scratch_directory()?
+    source = scratch.path().joinpath("caller.rs")
+    io_result(source.write_bytes(b"caller source"))?
+    mut references = file_reading(source, "caller-reference-fixture")?
+    references.before_read()
+    path = match reading_record(source, references.selection):
+        Some(selected) => selected
+        None => return Err("caller reading fixture has no home")
+    io_result(path.parent().mkdir(true, true))?
+    # These are the earlier driver's println bytes, inside the earlier retained RustProbe string cell.
+    typed_references = {"callee": {"evaluate": source.0}}
+    old_response = JsonValue.object({"callee": JsonValue.object({"evaluate": JsonValue.string(source.0)})})
+    previous = ReadingKind.RustProbe.encode(
+        source.0, references.selection, references.key(), JsonValue.string(json_text(old_response)? + "\n"),
+    )?
+    io_result(path.write_bytes(previous))?
+    assert recalled_references(references).is_none()
+    mut produced = 0
+    for _index in range(2):
+        if recalled_references(references).is_none():
+            produced += 1
+            retain_references(references, typed_references)
+    assert produced == 1 and recalled_references(references).is_some()
+    current = read_bytes(path)?
+    assert StoredCallerReferences.decode(current)?.references == typed_references
+    assert StoredCallerReferences.decode(current[:len(current) - 1]).is_err()
+    io_result(path.write_bytes(current[:len(current) - 1]))?
+    assert recalled_references(references).is_none()
+    io_result(path.unlink())?
+    mut eligibility = file_reading(source, "caller-eligibility-fixture")?
+    eligibility.before_read()
+    retained = match reading_record(source, eligibility.selection):
+        Some(selected) => selected
+        None => return Err("caller eligibility fixture has no home")
+    # The previous eligibility query was a default retained string, including the driver's newline.
+    earlier_eligibility = ReadingKind.Digest.encode(source.0, eligibility.selection, eligibility.key(), JsonValue.string(
+        '{"eligible":{},"ineligible":{},"package":"library","version":"1"}\n',
+    ))?
+    io_result(retained.write_bytes(earlier_eligibility))?
+    assert recalled_eligibility(eligibility).is_none()
+    produced = 0
+    for _index in range(2):
+        if recalled_eligibility(eligibility).is_none():
+            produced += 1
+            retain_eligibility(eligibility, caller_eligibility())
+    assert produced == 1 and recalled_eligibility(eligibility) == Some(caller_eligibility())
+    current_eligibility = read_bytes(retained)?
+    assert StoredCallerEligibility.decode(current_eligibility[:len(current_eligibility) - 1]).is_err()
+    io_result(retained.unlink())?
     return Ok(None)

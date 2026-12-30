@@ -1,0 +1,72 @@
+"""Render published caller export and nominal-layout metadata from typed private records."""
+
+from std.json import JsonValue
+from pub::internal_models.caller_metadata import CallerExport, CallerNominalShape, CallerParameter
+from caller_type_reports import optional_text, parameter_document, strings
+
+
+pub def parameters_document(values: list[CallerParameter]) -> JsonValue:
+    """Preserve named public slots with their checked Rust-visible type spellings."""
+    return JsonValue.array([JsonValue.object({
+        "name": JsonValue.string(value.name), "type": JsonValue.string(value.type_name),
+    }) for value in values])
+
+
+pub def exports_document(values: Dict[str, CallerExport]) -> JsonValue:
+    """Render the existing public type/function alternatives without using them as private storage."""
+    mut result: Dict[str, JsonValue] = {}
+    for name, item in values.items():
+        mut document = JsonValue.object({"kind": JsonValue.string("type")})
+        if let Some(function) = item.function:
+            document = JsonValue.object({
+                "kind": JsonValue.string("function"), "mode": JsonValue.string(function.mode),
+                "runtime": JsonValue.string(function.runtime), "ownership": JsonValue.string(function.ownership),
+                "host_capability": optional_text(function.host_capability),
+                "parameters": parameters_document(function.parameters),
+                "return": JsonValue.string(function.return_type),
+                "domain_error": optional_text(function.domain_error), "error": JsonValue.string(function.error),
+            })
+        result[name] = document
+    return JsonValue.object(result)
+
+
+pub def types_document(values: Dict[str, CallerNominalShape]) -> Result[JsonValue, str]:
+    """Render each nominal's sole layout alternative with the original report fields."""
+    mut result: Dict[str, JsonValue] = {}
+    for name, shape in values.items():
+        alternatives = (
+            int(shape.record.is_some()) + int(shape.enumeration.is_some()) + int(shape.newtype_shape.is_some())
+        )
+        if alternatives != 1:
+            return Err("caller nominal metadata requires exactly one layout alternative")
+        if let Some(record) = shape.record:
+            mut parameters: list[JsonValue] = []
+            for parameter in record.type_parameters:
+                parameters.append(parameter_document(parameter)?)
+            result[name] = JsonValue.object({
+                "fields": parameters_document(record.fields), "derives": strings(record.derives),
+                "type_parameters": JsonValue.array(parameters), "constructible": JsonValue.bool(record.constructible),
+            })
+        if let Some(enumeration) = shape.enumeration:
+            mut variants: list[JsonValue] = []
+            for variant in enumeration.variants:
+                mut value = JsonValue.null()
+                if let Some(text) = variant.text_value:
+                    value = JsonValue.string(text)
+                if let Some(number) = variant.integer_value:
+                    if variant.text_value.is_some():
+                        return Err("caller value-enum variant has two values")
+                    value = JsonValue.int(int(number))
+                variants.append(JsonValue.object({
+                    "name": JsonValue.string(variant.name), "value": value, "fields": strings(variant.fields),
+                }))
+            result[name] = JsonValue.object({
+                "variants": JsonValue.array(variants), "derives": strings(enumeration.derives),
+                "carrier": optional_text(enumeration.carrier),
+            })
+        if let Some(newtype_shape) = shape.newtype_shape:
+            result[name] = JsonValue.object({
+                "carrier": JsonValue.string(newtype_shape.carrier), "derives": strings(newtype_shape.derives),
+                "validated": JsonValue.bool(newtype_shape.validated),
+            })
+    return Ok(JsonValue.object(result))

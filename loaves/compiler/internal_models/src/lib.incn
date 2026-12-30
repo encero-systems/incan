@@ -369,3 +369,49 @@ pub from query_editor import (
     encode_editor_signature,
     decode_editor_signature,
 )
+
+# Private native callers use these same Incan codecs as Oven.
+pub from caller_protocol import (
+    CallerNativeSelection, encode_caller_native_selection, decode_caller_native_selection,
+    CallerReferences, encode_caller_references, decode_caller_references,
+    CallerInventory, encode_caller_inventory, decode_caller_inventory,
+    CallerActivationRequest, encode_caller_activation_request, decode_caller_activation_request,
+    CallerActivationResult, encode_caller_activation_result, decode_caller_activation_result,
+)
+
+pub from caller_eligibility import (
+    CallerAnchor, CallerEligibility, encode_caller_eligibility, decode_caller_eligibility,
+)
+
+pub from caller_metadata import (
+    CallerNativeBinding,
+    CallerPackage,
+    CallerSymbol,
+    CallerNominalOrigin,
+    CallerSemanticParameter,
+    CallerSemanticType,
+    CallerNativeUnion,
+    CallerDeclarationType,
+    CallerAssociatedType,
+    CallerImplementationBound,
+    CallerImplementationParameter,
+    CallerTypeBound,
+    CallerTypeParameter,
+    CallerParameter,
+    CallerFunction,
+    CallerExport,
+    CallerEnumVariant,
+    CallerRecordShape,
+    CallerEnumShape,
+    CallerNewtypeShape,
+    CallerNominalShape,
+    LibraryCallerSurface,
+    StandardCallerSurface,
+    encode_library_caller_surface, decode_library_caller_surface,
+    encode_standard_caller_surface, decode_standard_caller_surface,
+)
+
+pub from caller_receipt_models import (
+    CallerCallee, LibraryCallerReceipt, StandardCallerReceipt, CallerReceipt,
+    encode_caller_receipt, decode_caller_receipt,
+)

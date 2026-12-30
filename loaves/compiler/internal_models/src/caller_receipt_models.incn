@@ -1,0 +1,384 @@
+"""Directly nested library and standard caller receipts in the matched native protocol."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import IntegerValue, MapEntry, Value
+from crumb_rows import ModelField, model_description, required_value
+from graph_crumb_fields import text
+from caller_metadata_fields import (
+    dict_str_caller_anchor_read, dict_str_caller_anchor_value, dict_str_str_read, dict_str_str_value,
+    list_str_read, list_str_value, wide,
+)
+from native_request_codec import decode_request_value, encode_request, request_fields
+from caller_eligibility import CallerAnchor
+from caller_metadata import CallerExport, CallerNominalShape
+from caller_metadata_schemas import metadata_descriptions
+
+
+@derive(Eq)
+pub model CallerCallee:
+    """An exact callee producer identity and its independently authenticated native payload digest."""
+
+    pub unit: str
+    pub payload: str
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"unit__", Value.Text(self.unit)),
+            required_value(b"paylod", Value.Text(self.payload)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerCallee, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(CallerCallee(
+            unit=text(fields[b"unit__"])?,
+            payload=text(fields[b"paylod"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clcale\x00", receipt_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerCallee, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return CallerCallee.restore(decode_request_value(data, b"clcale\x00", receipt_descriptions())?)
+
+
+pub def encode_caller_callee(value: Borrowed[CallerCallee]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_callee(data: Borrowed[bytes]) -> Result[CallerCallee, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return CallerCallee.decode(data)
+
+
+@derive(Eq)
+pub model LibraryCallerReceipt:
+    """Retained library caller facts without generated implementation source or report text."""
+
+    pub manifest_format: i128
+    pub support_unit: str
+    pub callee_unit: str
+    pub callee_payload: str
+    pub features: list[str]
+    pub exports: Dict[str, CallerExport]
+    pub types: Dict[str, CallerNominalShape]
+    pub panic_policy: str
+    pub items: list[str]
+    pub source_map: Dict[str, CallerAnchor]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"manife", Value.Integer(IntegerValue.Signed(self.manifest_format))),
+            required_value(b"suppor", Value.Text(self.support_unit)),
+            required_value(b"callee", Value.Text(self.callee_unit)),
+            required_value(b"calpay", Value.Text(self.callee_payload)),
+            required_value(b"featur", list_str_value(self.features)),
+            required_value(b"export", dict_str_caller_export_value(self.exports)),
+            required_value(b"types_", dict_str_caller_nominal_shape_value(self.types)),
+            required_value(b"panic_", Value.Text(self.panic_policy)),
+            required_value(b"items_", list_str_value(self.items)),
+            required_value(b"srcmap", dict_str_caller_anchor_value(self.source_map)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[LibraryCallerReceipt, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(LibraryCallerReceipt(
+            manifest_format=wide(fields[b"manife"])?,
+            support_unit=text(fields[b"suppor"])?,
+            callee_unit=text(fields[b"callee"])?,
+            callee_payload=text(fields[b"calpay"])?,
+            features=list_str_read(fields[b"featur"])?,
+            exports=dict_str_caller_export_read(fields[b"export"])?,
+            types=dict_str_caller_nominal_shape_read(fields[b"types_"])?,
+            panic_policy=text(fields[b"panic_"])?,
+            items=list_str_read(fields[b"items_"])?,
+            source_map=dict_str_caller_anchor_read(fields[b"srcmap"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"cllrct\x00", receipt_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[LibraryCallerReceipt, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return LibraryCallerReceipt.restore(decode_request_value(data, b"cllrct\x00", receipt_descriptions())?)
+
+
+pub def encode_library_caller_receipt(value: Borrowed[LibraryCallerReceipt]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_library_caller_receipt(data: Borrowed[bytes]) -> Result[LibraryCallerReceipt, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return LibraryCallerReceipt.decode(data)
+
+
+@derive(Eq)
+pub model StandardCallerReceipt:
+    """Retained standard caller facts with the exact selected callee roster and public source map."""
+
+    pub callees: Dict[str, CallerCallee]
+    pub source_map: Dict[str, CallerAnchor]
+    pub modes: Dict[str, str]
+    pub host_capabilities: Dict[str, str]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"callee", dict_str_caller_callee_value(self.callees)),
+            required_value(b"srcmap", dict_str_caller_anchor_value(self.source_map)),
+            required_value(b"modes_", dict_str_str_value(self.modes)),
+            required_value(b"hostcp", dict_str_str_value(self.host_capabilities)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[StandardCallerReceipt, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        return Ok(StandardCallerReceipt(
+            callees=dict_str_caller_callee_read(fields[b"callee"])?,
+            source_map=dict_str_caller_anchor_read(fields[b"srcmap"])?,
+            modes=dict_str_str_read(fields[b"modes_"])?,
+            host_capabilities=dict_str_str_read(fields[b"hostcp"])?,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        return encode_request(b"clsrct\x00", receipt_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[StandardCallerReceipt, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return StandardCallerReceipt.restore(decode_request_value(data, b"clsrct\x00", receipt_descriptions())?)
+
+
+pub def encode_standard_caller_receipt(value: Borrowed[StandardCallerReceipt]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_standard_caller_receipt(data: Borrowed[bytes]) -> Result[StandardCallerReceipt, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return StandardCallerReceipt.decode(data)
+
+
+@derive(Eq)
+pub model CallerReceipt:
+    """One retained caller artifact contract with exactly one library or standard metadata alternative."""
+
+    pub schema: str
+    pub abi: str
+    pub package_name: str
+    pub package_version: str
+    pub compiler_version_range: str
+    pub caller_facet_id: str
+    pub caller_abi_version: str
+    pub caller_unit: str
+    pub target: str
+    pub profile: str
+    pub library: Option[LibraryCallerReceipt]
+    pub standard: Option[StandardCallerReceipt]
+
+    pub def value(self) -> Value:
+        """Nest each fact under its declared field identity."""
+        return Value.Record([
+            required_value(b"schema", Value.Text(self.schema)),
+            required_value(b"abi___", Value.Text(self.abi)),
+            required_value(b"packag", Value.Text(self.package_name)),
+            required_value(b"versio", Value.Text(self.package_version)),
+            required_value(b"compil", Value.Text(self.compiler_version_range)),
+            required_value(b"facet_", Value.Text(self.caller_facet_id)),
+            required_value(b"abiver", Value.Text(self.caller_abi_version)),
+            required_value(b"unit__", Value.Text(self.caller_unit)),
+            required_value(b"target", Value.Text(self.target)),
+            required_value(b"profil", Value.Text(self.profile)),
+            required_value(b"librar", option_library_caller_receipt_value(self.library)),
+            required_value(b"std___", option_standard_caller_receipt_value(self.standard)),
+        ])
+
+    @staticmethod
+    pub def restore(value: Value) -> Result[CallerReceipt, str]:
+        """Restore concrete facts only after their referenced schemas are admitted."""
+        fields = request_fields(value)?
+        library = option_library_caller_receipt_read(fields[b"librar"])?
+        standard = option_standard_caller_receipt_read(fields[b"std___"])?
+        if library.is_some() == standard.is_some():
+            return Err("caller receipt requires exactly one library or standard alternative")
+        return Ok(CallerReceipt(
+            schema=text(fields[b"schema"])?,
+            abi=text(fields[b"abi___"])?,
+            package_name=text(fields[b"packag"])?,
+            package_version=text(fields[b"versio"])?,
+            compiler_version_range=text(fields[b"compil"])?,
+            caller_facet_id=text(fields[b"facet_"])?,
+            caller_abi_version=text(fields[b"abiver"])?,
+            caller_unit=text(fields[b"unit__"])?,
+            target=text(fields[b"target"])?,
+            profile=text(fields[b"profil"])?,
+            library=library,
+            standard=standard,
+        ))
+
+    pub def encode(self) -> Result[bytes, str]:
+        """Write the current model and its complete nested declaration closure."""
+        if self.library.is_some() == self.standard.is_some():
+            return Err("caller receipt requires exactly one library or standard alternative")
+        return encode_request(b"clrcpt\x00", receipt_descriptions(), self.value())
+
+    @staticmethod
+    pub def decode(data: bytes) -> Result[CallerReceipt, str]:
+        """Refuse another live form and malformed current content without a compatibility reader."""
+        return CallerReceipt.restore(decode_request_value(data, b"clrcpt\x00", receipt_descriptions())?)
+
+
+pub def encode_caller_receipt(value: Borrowed[CallerReceipt]) -> Result[bytes, str]:
+    """Expose the shared Incan model encoder at the native boundary."""
+    return value.encode()
+
+
+pub def decode_caller_receipt(data: Borrowed[bytes]) -> Result[CallerReceipt, str]:
+    """Expose the shared Incan model decoder at the native boundary."""
+    return CallerReceipt.decode(data)
+
+
+pub def receipt_descriptions() -> list[Description]:
+    """The caller receipt roots and the complete typed metadata closure they share."""
+    return [
+        model_description(b"clcale\x00", "incan.caller-callee/1", [
+            ModelField(identity=b"unit__", name="unit", storage="string"),
+            ModelField(identity=b"paylod", name="payload", storage="string"),
+        ]),
+        model_description(b"cllrct\x00", "incan.library-caller-receipt/1", [
+            ModelField(identity=b"manife", name="manifest_format", storage="i128"),
+            ModelField(identity=b"suppor", name="support_unit", storage="string"),
+            ModelField(identity=b"callee", name="callee_unit", storage="string"),
+            ModelField(identity=b"calpay", name="callee_payload", storage="string"),
+            ModelField(identity=b"featur", name="features", storage="list<string>"),
+            ModelField(identity=b"export", name="exports", storage="map<string,record@636c65787074>"),
+            ModelField(identity=b"types_", name="types", storage="map<string,record@636c73686170>"),
+            ModelField(identity=b"panic_", name="panic_policy", storage="string"),
+            ModelField(identity=b"items_", name="items", storage="list<string>"),
+            ModelField(identity=b"srcmap", name="source_map", storage="map<string,record@636c616e6368>"),
+        ]),
+        model_description(b"clsrct\x00", "incan.standard-caller-receipt/1", [
+            ModelField(identity=b"callee", name="callees", storage="map<string,record@636c63616c65>"),
+            ModelField(identity=b"srcmap", name="source_map", storage="map<string,record@636c616e6368>"),
+            ModelField(identity=b"modes_", name="modes", storage="map<string,string>"),
+            ModelField(identity=b"hostcp", name="host_capabilities", storage="map<string,string>"),
+        ]),
+        model_description(b"clrcpt\x00", "incan.caller-receipt/1", [
+            ModelField(identity=b"schema", name="schema", storage="string"),
+            ModelField(identity=b"abi___", name="abi", storage="string"),
+            ModelField(identity=b"packag", name="package_name", storage="string"),
+            ModelField(identity=b"versio", name="package_version", storage="string"),
+            ModelField(identity=b"compil", name="compiler_version_range", storage="string"),
+            ModelField(identity=b"facet_", name="caller_facet_id", storage="string"),
+            ModelField(identity=b"abiver", name="caller_abi_version", storage="string"),
+            ModelField(identity=b"unit__", name="caller_unit", storage="string"),
+            ModelField(identity=b"target", name="target", storage="string"),
+            ModelField(identity=b"profil", name="profile", storage="string"),
+            ModelField(identity=b"librar", name="library", storage="option<record@636c6c726374>"),
+            ModelField(identity=b"std___", name="standard", storage="option<record@636c73726374>"),
+        ]),
+    ] + metadata_descriptions()
+
+
+def dict_str_caller_export_value(value: Dict[str, CallerExport]) -> Value:
+    """Encode a declared Dict[str, CallerExport] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_export_read(value: Value) -> Result[Dict[str, CallerExport], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerExport] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerExport.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def dict_str_caller_nominal_shape_value(value: Dict[str, CallerNominalShape]) -> Value:
+    """Encode a declared Dict[str, CallerNominalShape] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_nominal_shape_read(value: Value) -> Result[Dict[str, CallerNominalShape], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerNominalShape] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerNominalShape.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def dict_str_caller_callee_value(value: Dict[str, CallerCallee]) -> Value:
+    """Encode a declared Dict[str, CallerCallee] field without text conversion."""
+    return Value.Map([MapEntry(key=Value.Text(key), value=item.value()) for key, item in value.items()])
+
+
+def dict_str_caller_callee_read(value: Value) -> Result[Dict[str, CallerCallee], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    mut result: Dict[str, CallerCallee] = {}
+    if let Value.Map(entries) = value:
+        for entry in entries:
+            key = text(entry.key)?
+            if key in result:
+                return Err("duplicate caller map key")
+            result[key] = CallerCallee.restore(entry.value)?
+        return Ok(result)
+    return Err("expected caller map")
+
+
+def option_library_caller_receipt_value(value: Option[LibraryCallerReceipt]) -> Value:
+    """Encode a declared Option[LibraryCallerReceipt] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_library_caller_receipt_read(value: Value) -> Result[Option[LibraryCallerReceipt], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(LibraryCallerReceipt.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")
+
+
+def option_standard_caller_receipt_value(value: Option[StandardCallerReceipt]) -> Value:
+    """Encode a declared Option[StandardCallerReceipt] field without text conversion."""
+    match value:
+        None => return Value.NoneValue
+        Some(item) => return Value.Some([item.value()])
+
+
+def option_standard_caller_receipt_read(value: Value) -> Result[Option[StandardCallerReceipt], str]:
+    """Restore only the declared field type and refuse invalid alternatives."""
+    match value:
+        Value.NoneValue => return Ok(None)
+        Value.Some(parts) =>
+            if len(parts) == 1:
+                return Ok(Some(StandardCallerReceipt.restore(parts[0])?))
+        _ => pass
+    return Err("invalid caller option")

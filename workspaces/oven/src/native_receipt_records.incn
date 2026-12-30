@@ -109,7 +109,7 @@ def restored_units(value: Value) -> Result[list[NativeBinding], str]:
 
 def receipt_descriptions() -> list[Description]:
     """Bind the receipt and every reachable nested model to their exact current schemas."""
-    return [model_description(RECEIPT_ROW, "incan.oven.native-unit-receipt/2", [
+    return [model_description(RECEIPT_ROW, "incan.oven.native-unit-receipt/3", [
         ModelField(identity=b"plan__", name="plan", storage=f"option<{PLAN_TYPE}>"),
         ModelField(identity=b"regist", name="registry_units", storage=f"list<{REGISTRY_INPUT_TYPE}>"),
         ModelField(identity=b"select", name="selection", storage=f"option<{SELECTION_TYPE}>"),

@@ -35,7 +35,7 @@ from rust_units import build_rust
 from rust_build import RustBuild, facet_slot, ordered, rust_output, rust_library_view
 from rust_manifest import rust_facet
 from rust_registry import read_registry_units
-from rust_scheduler import RustUnitSchedule
+from rust_scheduler import RustUnitSchedule, RustWorkerProgram
 from rust_compile_memory import (
     CompileMemory, CompileObservation, SerialSampler, UnitMemoryStore,
     UNKNOWN_DEBUG_BYTES, UNKNOWN_RELEASE_BYTES, UNIT_COMPILE_BYTES, default_reservation,
@@ -186,6 +186,10 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
         registry=read_registry_units(Path(toolchain.registry_units))?,
         toolchain=Some(toolchain),
         toolchain_search=toolchain.search,
+        worker_program=Some(RustWorkerProgram(executable=get_or(
+            "OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan",
+        ))),
+        schedule_rust_units=true,
     )
     # 2. A failure must not hide the other test or become a successful command.
     programs = build_rust_tests(request)?

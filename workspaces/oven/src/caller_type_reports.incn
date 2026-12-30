@@ -1,0 +1,249 @@
+"""Public JSON rendering of the concrete generic declaration facts retained in caller metadata."""
+
+from std.json import JsonValue
+from error_text import json_result
+from pub::internal_models.caller_metadata import (
+    CallerPackage, CallerSymbol, CallerDeclarationType, CallerTypeParameter, CallerTypeBound,
+    CallerSemanticType, CallerNativeUnion,
+)
+from caller_eligibility_report import anchor_document
+
+
+pub def strings(values: list[str]) -> JsonValue:
+    """Render an ordered string lane at the published report boundary."""
+    return JsonValue.array([JsonValue.string(value) for value in values])
+
+
+pub def optional_text(value: Option[str]) -> JsonValue:
+    """Preserve explicit null in reports whose old contract included it."""
+    match value:
+        None => return JsonValue.null()
+        Some(selected) => return JsonValue.string(selected)
+
+
+pub def package_document(package: CallerPackage) -> JsonValue:
+    """Keep the library selection's public field names and ordered feature projection."""
+    return JsonValue.object({
+        "name": JsonValue.string(package.name), "version": JsonValue.string(package.version),
+        "digest": JsonValue.string(package.digest), "feature_projection": strings(package.features),
+    })
+
+
+pub def symbol_document(symbol: CallerSymbol) -> Result[JsonValue, str]:
+    """Render semantic symbol alternatives separately from the compiled public anchor vocabulary."""
+    anchor = symbol.anchor
+    mut document = anchor_document(anchor)
+    mut origin = JsonValue.string("builtin")
+    if anchor.origin == "module":
+        origin = JsonValue.object({"module": strings(anchor.module_path)})
+    elif anchor.origin == "rust_crate":
+        origin = JsonValue.object({"rust_crate": strings(anchor.path)})
+    elif anchor.origin == "package":
+        origin = JsonValue.object({"package": JsonValue.object({
+            "library": JsonValue.string(anchor.library), "module_path": strings(anchor.module_path),
+        })})
+    json_result(document.set("origin", origin))?
+    mut scope = JsonValue.null()
+    if let Some(value) = symbol.scope:
+        scope = JsonValue.int(int(value))
+    json_result(document.set("scope_discriminant", scope))?
+    if let Some(name) = symbol.other_kind:
+        json_result(document.set("kind", JsonValue.object({"other": JsonValue.string(name)})))?
+    return Ok(document)
+
+
+pub def parameter_document(parameter: CallerTypeParameter) -> Result[JsonValue, str]:
+    """Render the original generic parameter and every published bound fact."""
+    mut bounds: list[JsonValue] = []
+    for bound in parameter.bounds:
+        bounds.append(bound_document(bound)?)
+    return Ok(JsonValue.object({"name": JsonValue.string(parameter.name), "bounds": JsonValue.array(bounds)}))
+
+
+def bound_document(bound: CallerTypeBound) -> Result[JsonValue, str]:
+    """Preserve absent source paths and the conditional inferred implementation metadata."""
+    mut document: Dict[str, JsonValue] = {
+        "name": JsonValue.string(bound.name), "type_args": declaration_list(bound.type_args)?,
+    }
+    if let Some(name) = bound.source_name:
+        document["source_name"] = JsonValue.string(name)
+    if let Some(path) = bound.module_path:
+        document["module_path"] = strings(path)
+    if bound.inferred:
+        document["inferred"] = JsonValue.bool(true)
+    mut parameters: list[JsonValue] = []
+    for parameter in bound.implementation_type_params:
+        mut bounds: list[JsonValue] = []
+        for item in parameter.bounds:
+            mut facts = {"trait_path": JsonValue.string(item.trait_path), "origin": JsonValue.string(item.origin)}
+            if len(item.type_args) > 0:
+                facts["type_args"] = declaration_list(item.type_args)?
+            if len(item.associated_types) > 0:
+                mut associated: list[JsonValue] = []
+                for field in item.associated_types:
+                    associated.append(JsonValue.object({
+                        "name": JsonValue.string(field.name),
+                        "ty": declaration_document(one_declaration(field.types)?)?,
+                    }))
+                facts["associated_types"] = JsonValue.array(associated)
+            bounds.append(JsonValue.object(facts))
+        parameters.append(JsonValue.object({
+            "name": JsonValue.string(parameter.name), "bounds": JsonValue.array(bounds),
+        }))
+    if len(parameters) > 0:
+        document["implementation_type_params"] = JsonValue.array(parameters)
+    return Ok(JsonValue.object(document))
+
+
+pub def one_declaration(values: list[CallerDeclarationType]) -> Result[CallerDeclarationType, str]:
+    """Require the one child owned by a declaration alternative."""
+    if len(values) != 1:
+        return Err("caller declaration requires exactly one child")
+    return Ok(values[0])
+
+
+pub def declaration_list(values: list[CallerDeclarationType]) -> Result[JsonValue, str]:
+    """Render ordered declaration arguments only for the public report."""
+    mut result: list[JsonValue] = []
+    for value in values:
+        result.append(declaration_document(value)?)
+    return Ok(JsonValue.array(result))
+
+
+pub def declaration_document(value: CallerDeclarationType) -> Result[JsonValue, str]:
+    """Render every original TypeRef alternative without a private JSON decoder."""
+    kind = value.kind
+    if kind in ["SelfType", "Unknown"]:
+        return Ok(JsonValue.string(kind))
+    mut facts: Dict[str, JsonValue] = {}
+    if kind in ["Named", "Applied", "TypeParam"]:
+        facts["name"] = JsonValue.string(value.name)
+        if let Some(origin) = value.origin:
+            facts["origin"] = JsonValue.object({
+                "provider": package_document(origin.provider), "canonical": anchor_document(origin.canonical),
+            })
+        if kind == "Applied":
+            facts["args"] = declaration_list(value.children)?
+    elif kind == "Function":
+        facts["params"] = declaration_list(value.parameters)?
+        facts["return_type"] = declaration_document(one_declaration(value.children)?)?
+    elif kind in ["TypeToken", "Ref", "MutParam", "Ownership", "SignatureParam"]:
+        facts["inner"] = declaration_document(one_declaration(value.children)?)?
+        if kind == "Ownership":
+            facts["mode"] = JsonValue.string(value.ownership)
+        if kind == "SignatureParam":
+            facts["name"] = optional_text(value.parameter_name)
+            facts["kind"] = JsonValue.string(value.parameter_kind)
+            facts["has_default"] = JsonValue.bool(value.has_default)
+            facts["is_mut"] = JsonValue.bool(value.is_mut)
+    elif kind == "Tuple":
+        facts["elements"] = declaration_list(value.children)?
+    elif kind == "RustPath":
+        facts["path"] = JsonValue.string(value.name)
+    elif kind == "Trait":
+        identity = match value.identity:
+            Some(found) => found
+            None => return Err("caller trait declaration has no identity")
+        facts["identity"] = symbol_document(identity)?
+    elif kind == "NativeUnion":
+        if len(value.union) != 1:
+            return Err("caller native union requires its producer facts")
+        return Ok(JsonValue.object({kind: union_document(value.union[0])?}))
+    else:
+        return Err(f"unknown caller declaration type {kind}")
+    return Ok(JsonValue.object({kind: JsonValue.object(facts)}))
+
+
+def union_document(value: CallerNativeUnion) -> Result[JsonValue, str]:
+    """Render the producer-owned native union without recomputing its wrapper or semantic order."""
+    owner = match value.owner:
+        None => JsonValue.string("ContainingArtifact")
+        Some(package) => JsonValue.object({"SelectedArtifact": package_document(package)})
+    mut document = {
+        "owner": owner, "rust_name": JsonValue.string(value.rust_name), "members": declaration_list(value.members)?,
+    }
+    if len(value.closure_members) > 0:
+        document["closure_members"] = semantic_list(value.closure_members)?
+    if len(value.closure_items) > 0:
+        document["closure_items"] = strings(value.closure_items)
+    if len(value.semantic_type) == 1:
+        document["semantic_type"] = semantic_document(value.semantic_type[0])?
+    elif len(value.semantic_type) > 1:
+        return Err("caller native union has more than one semantic type")
+    if len(value.local_nominals) > 0:
+        document["local_nominals"] = JsonValue.object({name: anchor_document(anchor)
+            for name, anchor in value.local_nominals.items()})
+    return Ok(JsonValue.object(document))
+
+
+def semantic_list(values: list[CallerSemanticType]) -> Result[JsonValue, str]:
+    """Render checked semantic children in their retained order."""
+    mut result: list[JsonValue] = []
+    for value in values:
+        result.append(semantic_document(value)?)
+    return Ok(JsonValue.array(result))
+
+
+def semantic_child(values: list[CallerSemanticType]) -> Result[JsonValue, str]:
+    """Require the sole semantic child of a checked unary alternative."""
+    if len(values) != 1:
+        return Err("caller semantic type requires exactly one child")
+    return semantic_document(values[0])
+
+
+def semantic_document(value: CallerSemanticType) -> Result[JsonValue, str]:
+    """Render checked union payload types with the existing semantic enum contract."""
+    kind = value.kind
+    if kind in ["Never", "SelfType", "Infer", "Unknown", "NativeCChar"]:
+        return Ok(JsonValue.string(kind))
+    mut payload = JsonValue.null()
+    if kind in ["Named", "TypeVar", "RustInteropPath", "Unsupported", "NativeBuiltin"]:
+        payload = JsonValue.string(value.name)
+    elif kind == "Primitive":
+        payload = JsonValue.string(value.primitive)
+        if value.primitive == "Numeric":
+            payload = JsonValue.object({"Numeric": JsonValue.string(value.numeric)})
+    elif kind in ["TypeToken", "Ref", "RefMut"]:
+        payload = semantic_child(value.children)?
+    elif kind == "Tuple":
+        payload = semantic_list(value.children)?
+    elif kind == "Generic":
+        payload = JsonValue.object({"base": JsonValue.string(value.name), "args": semantic_list(value.children)?})
+    elif kind == "Decimal":
+        payload = JsonValue.object({
+            "precision": JsonValue.int(int(value.precision)), "scale": JsonValue.int(int(value.scale)),
+        })
+    elif kind == "NativeArray":
+        payload = JsonValue.object({
+            "element": semantic_child(value.children)?, "length": JsonValue.int(int(value.length)),
+        })
+    elif kind == "NativeTraitObject":
+        payload = JsonValue.object({
+            "path": JsonValue.string(value.name),
+            "send": JsonValue.bool(value.send), "sync": JsonValue.bool(value.sync),
+        })
+    elif kind == "NativePointer":
+        payload = JsonValue.object({
+            "mutable": JsonValue.bool(value.mutable), "pointee": semantic_child(value.children)?,
+        })
+    elif kind == "Trait":
+        match value.identity:
+            Some(identity) => payload = symbol_document(identity)?
+            None => return Err("caller semantic trait has no identity")
+    elif kind == "Function":
+        mut parameters: list[JsonValue] = []
+        for parameter in value.parameters:
+            parameters.append(JsonValue.object({
+                "name": optional_text(parameter.name), "ty": semantic_child(parameter.types)?,
+                "kind": JsonValue.string(parameter.kind), "has_default": JsonValue.bool(parameter.has_default),
+                "is_partial_preset": JsonValue.bool(parameter.is_partial_preset),
+                "is_mut": JsonValue.bool(parameter.is_mut),
+                "native_owned": JsonValue.bool(parameter.native_owned),
+                "input_access": JsonValue.string(parameter.input_access),
+            }))
+        payload = JsonValue.object({
+            "params": JsonValue.array(parameters), "return_type": semantic_child(value.children)?,
+        })
+    else:
+        return Err(f"unknown caller semantic type {kind}")
+    return Ok(JsonValue.object({kind: payload}))

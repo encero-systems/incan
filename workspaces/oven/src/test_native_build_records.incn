@@ -15,19 +15,44 @@ from registry_build_records import RegistryBuildInput, retain_registry_inputs
 from registry_units import RegistryUnit, RegistryUnits
 from unit_publication import record_payload, verified_payload
 from json_fields import required_items, required_text, string_value
-from rust_build import BuiltUnit
+from rust_build import BuiltUnit, RustBuild
 from rust_unit_receipts import (
     publish_receipt, read_receipt, read_receipt_bindings, publish_worker_inputs, read_worker_inputs, receipt_report,
 )
 from rust_worker_reply import RustWorkerReply, publish_worker_reply, read_worker_reply, worker_completion
 
+from pub::internal_models.caller_protocol import (
+    CallerNativeSelection, CallerReferences, CallerInventory, CallerActivationRequest, CallerActivationResult,
+)
 
-pub def test_native_receipts_and_worker_completions() -> Result[None, str]:
+from rust::std::env import current_exe
+from rust::incan_std_testing import TestEnv
+from rust_scheduler import RustWorkerProgram
+from caller_record_fixtures import library_surface, standard_surface, library_receipt, standard_receipt
+from caller_receipt_report import caller_receipt_document
+from pub::internal_models.caller_metadata import (
+    CallerEnumVariant, LibraryCallerSurface, StandardCallerSurface, library_caller_shape,
+)
+from pub::internal_models.caller_receipt_models import CallerReceipt
+from error_text import json_result
+from caller_eligibility_report import eligibility_document
+from caller_record_fixtures import caller_eligibility
+
+from build_state import read_build_state
+from publication import publish_binary
+
+
+pub def test_native_receipts_and_worker_completions(mut env: TestEnv) -> Result[None, str]:
     """
     1. Treat the earlier receipt as absent and replace it with a complete typed native binding.
     2. Round-trip distinct caller report and worker selections without changing the report's bytes.
     3. Ignore earlier completion storage and publish a fresh typed success or refusal, rejecting invalid results.
     """
+    # An ambient engine choice must never replace the production worker implementation.
+    env.set("OVEN_ENGINE_BINARY", "an-older-engine")
+    prove_caller_exchange_models()?
+    prove_caller_metadata_models()?
+    prove_old_caller_metadata_is_absent_and_replaced_once()?
     temporary = scratch_directory()?
     root = temporary.path()
     artifact = root.joinpath("library.rlib")
@@ -166,4 +191,119 @@ def registry_receipt_round_trip(root: Path, artifact: Path) -> Result[None, str]
     assert read_receipt_bindings(prior)?.is_none(), "the earlier typed receipt supplied reusable state"
     publish_receipt(prior, {}, registry_units=[registry])?
     assert NativeUnitReceipt.decode(read_bytes(prior)?)?.registry_units == [registry]
+    return Ok(None)
+
+
+def prove_caller_exchange_models() -> Result[None, str]:
+    """Round-trip current caller facts and refuse malformed or mismatched live forms without a legacy decoder."""
+    native = CallerNativeSelection(
+        sysroot="native/sysroot", target="target", externs=[("callee", "callee.rlib")],
+        search=["first", "second"], manifests=["checked.incnlib"],
+    )
+    encoded = native.encode()?
+    selected = CallerNativeSelection.decode(encoded)?
+    assert selected.externs == native.externs and selected.manifests == native.manifests
+    assert selected.encode()? == encoded
+    assert CallerNativeSelection.decode(encoded[:len(encoded) - 1]).is_err()
+    references = CallerReferences(references={
+        "other": {"z": "src/other.rs:2"}, "callee": {"evaluate": "src/main.rs:4", "first": "src/main.rs:1"},
+    })
+    reference_bytes = references.encode()?
+    decoded_references = CallerReferences.decode(reference_bytes)?
+    assert decoded_references.references == references.references
+    assert decoded_references.encode()? == reference_bytes
+    inventory = CallerInventory(names=["duplicate", "evaluate"])
+    assert CallerInventory.decode(inventory.encode()?)?.names == inventory.names
+    request = CallerActivationRequest(names=["duplicate"], receipt="selection.crumb")
+    assert CallerActivationRequest.decode(request.encode()?)?.receipt == request.receipt
+    reply = CallerActivationResult(opened=true, inventory=inventory.names)
+    restored = CallerActivationResult.decode(reply.encode()?)?
+    assert restored.opened and restored.inventory == inventory.names
+    assert CallerActivationResult.decode(request.encode()?).is_err()
+    return Ok(None)
+
+
+def prove_caller_metadata_models() -> Result[None, str]:
+    """Keep rich current metadata typed, refuse damaged replies and select the parent's own worker implementation."""
+    library = library_surface()
+    encoded = library.encode()?
+    assert LibraryCallerSurface.decode(encoded)? == library
+    assert LibraryCallerSurface.decode(encoded[:len(encoded) - 1]).is_err()
+    invalid_variant = CallerEnumVariant(
+        name="ambiguous", fields=[], text_value=Some("text"), integer_value=Some(1),
+    )
+    assert CallerEnumVariant.restore(invalid_variant.value()).is_err()
+    standard = standard_surface()
+    assert StandardCallerSurface.decode(standard.encode()?)? == standard
+    assert LibraryCallerSurface.decode(standard.encode()?).is_err()
+    selected = library_receipt()
+    assert CallerReceipt.decode(selected.encode()?)? == selected
+    installed = standard_receipt()
+    assert CallerReceipt.decode(installed.encode()?)? == installed
+    mut invalid = selected.clone()
+    invalid.standard = installed.standard
+    assert invalid.encode().is_err(), "a receipt selected two metadata alternatives"
+    # The published report still has the original fields, including the complete generic nominal header.
+    report = caller_receipt_document(selected)?
+    assert required_text(report, "callee_unit")? == "callee"
+    assert report.contains_key("exports") and report.contains_key("types") and report.contains_key("source_map")
+    exports = json_result(report.require("exports"))?
+    function = json_result(exports.require("evaluate"))?
+    assert required_text(function, "mode")? == "synchronous"
+    types = json_result(report.require("types"))?
+    box = json_result(types.require("Box"))?
+    parameters = required_items(box, "type_parameters")?
+    assert required_text(parameters[0], "name")? == "T"
+    bounds = required_items(parameters[0], "bounds")?
+    assert required_text(bounds[0], "name")? == "Clone"
+    assert required_text(bounds[0], "source_name")? == "cloning"
+    arguments = required_items(bounds[0], "type_args")?
+    named = json_result(arguments[0].require("Named"))?
+    assert required_text(named, "name")? == "Value"
+    implementations = required_items(bounds[0], "implementation_type_params")?
+    implementation_bounds = required_items(implementations[0], "bounds")?
+    associated = required_items(implementation_bounds[0], "associated_types")?
+    assert required_text(associated[0], "name")? == "Item"
+    eligibility = eligibility_document(caller_eligibility())
+    eligible = json_result(eligibility.require("eligible"))?
+    anchor = json_result(eligible.require("evaluate"))?
+    assert required_text(anchor, "namespace")? == "ordinary_lexical"
+
+    # Both exported functions and nominal facts enter the typed library ABI projection.
+    before = library_caller_shape(library.exports, library.types)?
+    assert library_caller_shape({}, library.types)? != before, "export facts did not enter the ABI shape"
+    assert library_caller_shape(library.exports, {})? != before, "nominal facts did not enter the ABI shape"
+    parent = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    assert RustWorkerProgram.current()?.executable == str(parent)
+    request = RustBuild(project="worker-owner", rustc="unused", registry=RegistryUnits(units=[], search=[]))
+    assert request.selected_worker_program()?.executable == str(parent)
+    mut selected = request.clone()
+    selected.worker_program = Some(RustWorkerProgram(executable="selected-engine"))
+    assert selected.selected_worker_program()?.executable == "selected-engine"
+    assert request.worker_program.is_none(), "selecting an explicit worker changed another build request"
+    return Ok(None)
+
+
+def prove_old_caller_metadata_is_absent_and_replaced_once() -> Result[None, str]:
+    """The former caller JSON file and exact report serialization supply no current private record."""
+    temporary = scratch_directory()?
+    old = temporary.path().joinpath("caller.json")
+    current = temporary.path().joinpath("caller.crumb")
+    mut earlier = library_receipt()
+    earlier.schema = "incan.oven.rust-caller/2"
+    # The earlier writer used this compact public field projection verbatim as its private file.
+    old_bytes = json_text(caller_receipt_document(earlier)?)?.encode()
+    io_result(old.write_bytes(old_bytes))?
+    assert read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none()
+    io_result(current.write_bytes(old_bytes))?
+    assert read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none()
+    mut produced = 0
+    for _index in range(2):
+        if read_build_state(current, (data) => CallerReceipt.decode(data))?.is_none():
+            produced += 1
+            publish_binary(current, library_receipt().encode()?)?
+    assert produced == 1
+    assert CallerReceipt.decode(read_bytes(current)?)? == library_receipt()
+    bytes = read_bytes(current)?
+    assert CallerReceipt.decode(bytes[:len(bytes) - 1]).is_err()
     return Ok(None)

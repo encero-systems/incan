@@ -1,6 +1,6 @@
 //! Project authored Rust caller references and their checked Incan declaration identities for Oven.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,8 +17,7 @@ use incan_semantics_core::authority::{AuthorityRequest, CapabilityGrantDeclarati
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{BORROWING_CALLABLE_STORAGE, MUTABLE_CALLABLE_STORAGE, OWNED_CALLABLE_STORAGE};
 
-use serde::Deserialize;
-use serde_json::json;
+use std::io::Write;
 
 use crate::rust_caller_callback::Callback;
 use crate::rust_caller_references::{collect_references, is_name, rust_tokens};
@@ -31,13 +30,11 @@ const CALLEE_CRATE: &str = "__incan_callee";
 pub(crate) const SUPPORT_CRATE: &str = incan_lang::lang::stdlib::facets::PRIMITIVES;
 
 /// One verified native closure that the carrier and Rust ABI probe both use.
-#[derive(Deserialize)]
 pub(crate) struct NativeInputs {
     pub(crate) sysroot: PathBuf,
     pub(crate) target: String,
     pub(crate) externs: Vec<(String, PathBuf)>,
     pub(crate) search: Vec<PathBuf>,
-    #[serde(default)]
     pub(crate) manifests: Vec<PathBuf>,
 }
 
@@ -45,6 +42,23 @@ pub(crate) struct NativeInputs {
 pub(crate) type LoadedCrates = BTreeMap<String, BTreeSet<PathBuf>>;
 
 impl NativeInputs {
+    /// Admit the matched Oven's typed closure and move its path facts into the native probe API.
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let bytes = crate::frontend::native_request_bytes(path)?;
+        let request = internal_models::decode_caller_native_selection(&bytes)?;
+        Ok(Self {
+            sysroot: request.sysroot.into(),
+            target: request.target,
+            externs: request
+                .externs
+                .into_iter()
+                .map(|(name, path)| (name, path.into()))
+                .collect(),
+            search: request.search.into_iter().map(PathBuf::from).collect(),
+            manifests: request.manifests.into_iter().map(PathBuf::from).collect(),
+        })
+    }
+
     /// Ask pinned rustc for the abbreviated headers of the emitted native items under their exact selected bindings.
     pub(crate) fn describe(
         &self,
@@ -124,7 +138,15 @@ pub(crate) fn references(arguments: &[String]) -> Result<(), Box<dyn std::error:
         let source = fs::read_to_string(path)?;
         collect_references(&source, path, &mut references);
     }
-    println!("{}", serde_json::to_string(&references)?);
+    std::io::stdout().write_all(&internal_models::encode_caller_references(
+        &internal_models::CallerReferences {
+            // The Incan Dict ABI owns hash maps; move the lexer indexes without copying their strings.
+            references: references
+                .into_iter()
+                .map(|(alias, sites)| (alias, sites.into_iter().collect()))
+                .collect(),
+        },
+    )?)?;
     Ok(())
 }
 
@@ -161,30 +183,28 @@ pub(crate) fn exports(arguments: &[String]) -> Result<(), Box<dyn std::error::Er
             .map_err(|reason| format!("Loaf `{}` cannot project `{name}`: {reason}", manifest.name))?;
         source_map.insert(name, canonical);
     }
-    let native: NativeInputs = serde_json::from_slice(&fs::read(selection)?)?;
+    let native = NativeInputs::read(Path::new(selection))?;
     let mut loaded = LoadedCrates::new();
     let signatures = carrier_signatures(&surface, &names, crate_name, &native, &mut loaded)?;
     let authorities = provider_authorities(&surface, &source_map, &native)?;
     let source = carrier_source(&surface, &source_map, &signatures, &authorities, &blocking, receipt)?;
-    let native_externs = native
-        .named_transitives(&source, &loaded)?
-        .into_iter()
-        .collect::<Vec<_>>();
-    println!(
-        "{}",
-        json!({
-            "package": manifest.name,
-            "version": manifest.version,
-            "compiler": manifest.incan_version,
-            "manifest_format": manifest.manifest_format,
-            "source_map": source_map,
-            "exports": export_metadata(&surface, &names, &authorities, &signatures, &blocking)?,
-            "types": nominal_metadata(&surface, &names)?,
-            "source": source,
-            "native_externs": native_externs,
-            "callee_extern": CALLEE_CRATE,
-        })
-    );
+    let native_externs = native.named_transitives(&source, &loaded)?;
+    let reply = internal_models::LibraryCallerSurface {
+        package: manifest.name.clone(),
+        version: manifest.version.clone(),
+        compiler: manifest.incan_version.clone(),
+        manifest_format: i128::from(manifest.manifest_format),
+        source_map: source_map
+            .into_iter()
+            .map(|(name, anchor)| Ok((name.clone(), caller_anchor(anchor)?)))
+            .collect::<Result<_, String>>()?,
+        exports: export_metadata(&surface, &names, &authorities, &signatures, &blocking)?,
+        types: nominal_metadata(&surface, &names)?,
+        source,
+        native_externs: caller_native_externs(native_externs)?,
+        callee_extern: CALLEE_CRATE.into(),
+    };
+    std::io::stdout().write_all(&internal_models::encode_library_caller_surface(&reply)?)?;
     Ok(())
 }
 
@@ -237,19 +257,55 @@ pub(crate) fn eligibility(arguments: &[String]) -> Result<(), Box<dyn std::error
         .filter(|entry| entry.public_path.len() == 2)
         .map(|entry| entry.public_name.as_str())
         .collect::<BTreeSet<_>>();
-    let mut eligible = BTreeMap::new();
-    let mut refused = BTreeMap::new();
+    let mut eligible = HashMap::new();
+    let mut refused = HashMap::new();
     for name in names {
         match surface.select(name) {
-            Ok(anchor) => eligible.insert(name, json!(anchor)),
-            Err(reason) => refused.insert(name, json!(reason)),
+            Ok(anchor) => {
+                eligible.insert(name.to_owned(), caller_anchor(anchor)?);
+            }
+            Err(reason) => {
+                refused.insert(name.to_owned(), reason);
+            }
         };
     }
-    println!(
-        "{}",
-        json!({"package": manifest.name, "version": manifest.version, "eligible": eligible, "ineligible": refused})
-    );
+    let reply = internal_models::CallerEligibility {
+        package: manifest.name,
+        version: manifest.version,
+        eligible,
+        ineligible: refused,
+    };
+    std::io::stdout().write_all(&internal_models::encode_caller_eligibility(&reply)?)?;
     Ok(())
+}
+
+/// Preserve each checked declaration fact without a JSON or display-name identity projection.
+pub(crate) fn caller_anchor(anchor: &CanonicalIdentityExport) -> Result<internal_models::CallerAnchor, String> {
+    use incan_frontend::library_manifest::CanonicalIdentityNamespaceExport;
+    let (origin, library, module_path, path) = match &anchor.origin {
+        CanonicalIdentityOriginExport::Package { library, module_path } => {
+            ("package", library.clone(), module_path.clone(), Vec::new())
+        }
+        CanonicalIdentityOriginExport::RustCrate { path } => ("rust_crate", String::new(), Vec::new(), path.clone()),
+        CanonicalIdentityOriginExport::Builtin => ("builtin", String::new(), Vec::new(), Vec::new()),
+    };
+    let namespace = match anchor.namespace {
+        CanonicalIdentityNamespaceExport::OrdinaryLexical => "ordinary_lexical",
+        CanonicalIdentityNamespaceExport::Member => "member",
+        CanonicalIdentityNamespaceExport::ModulePath => "module_path",
+    };
+    Ok(internal_models::CallerAnchor {
+        namespace: namespace.into(),
+        origin: origin.into(),
+        library,
+        module_path,
+        path,
+        declaration_name: anchor.declaration_name.clone(),
+        kind: anchor.kind.clone(),
+        expansion: anchor.declaration_span.expansion.map(|bytes| bytes.to_vec()),
+        start: i128::from(anchor.declaration_span.start),
+        end: i128::from(anchor.declaration_span.end),
+    })
 }
 
 /// One checked public API with its ordinary Rust facade. Selection and discovery use the same eligibility rules.
@@ -724,7 +780,7 @@ fn carrier_source(
         pub use ::{SUPPORT_CRATE}::errors::caller::{{CallerError, CallerErrorKind, CallerSite, VERSION as SUPPORT_VERSION}};\n\
         const _: () = assert!(SUPPORT_VERSION.as_bytes().len() == 1 && SUPPORT_VERSION.as_bytes()[0] == b'1');\n\
         pub const RECEIPT_ID: &str = {receipt:?};\n\
-        pub const METADATA: &str = include_str!(\"caller.json\");\n}}\n"
+        pub const METADATA: &[u8] = include_bytes!(\"caller.crumb\");\n}}\n"
     ));
     Ok(source)
 }
@@ -896,11 +952,11 @@ fn export_metadata(
     authorities: &BTreeMap<String, ProviderAuthority>,
     signatures: &BTreeMap<String, RustFunctionSig>,
     blocking: &BTreeSet<&str>,
-) -> Result<serde_json::Value, String> {
-    let mut exports = BTreeMap::new();
+) -> Result<HashMap<String, internal_models::CallerExport>, String> {
+    let mut exports = HashMap::new();
     for name in names {
         let Some(function) = surface.function(name) else {
-            exports.insert(name, json!({"kind": "type"}));
+            exports.insert(name.clone(), internal_models::CallerExport { function: None });
             continue;
         };
         let mut parameters = Vec::new();
@@ -914,37 +970,51 @@ fn export_metadata(
                 None => surface.rust_type(&parameter.ty)?,
             };
             borrowed |= ty.starts_with('&') || parameter.is_mut;
-            parameters.push(json!({"name": parameter.name, "type": surface.public_type(&ty, &parameter.ty)?}));
+            parameters.push(internal_models::CallerParameter {
+                name: parameter.name.clone(),
+                type_name: surface.public_type(&ty, &parameter.ty)?,
+            });
         }
         let result = surface.rust_type(&function.return_type)?;
         borrowed |= result.starts_with('&');
         let public_result = surface.public_type(&result, &function.return_type)?;
         let (success, domain) = CallResult::new(&public_result).slots();
         exports.insert(
-            name,
-            json!({
-                "kind": "function",
-                "mode": if blocking.contains(name.as_str()) { "blocking" } else if function.is_async { "async" } else { "synchronous" },
-                "runtime": if function.is_async { "host" } else { "none" },
-                "ownership": if borrowed { "borrowed" } else { "owned" },
-                "host_capability": authorities.get(name).map(|authority| &authority.capability),
-                "parameters": parameters,
-                "return": success,
-                "domain_error": domain,
-                "error": if domain.is_some() {
-                    format!("{CALLER_MODULE}::errors::{name}::CallError")
-                } else {
-                    format!("{CALLER_MODULE}::CallerError")
-                },
-            }),
+            name.clone(),
+            internal_models::CallerExport {
+                function: Some(internal_models::CallerFunction {
+                    mode: if blocking.contains(name.as_str()) {
+                        "blocking"
+                    } else if function.is_async {
+                        "async"
+                    } else {
+                        "synchronous"
+                    }
+                    .into(),
+                    runtime: if function.is_async { "host" } else { "none" }.into(),
+                    ownership: if borrowed { "borrowed" } else { "owned" }.into(),
+                    host_capability: authorities.get(name).map(|authority| authority.capability.clone()),
+                    parameters,
+                    return_type: success.to_owned(),
+                    domain_error: domain.map(str::to_owned),
+                    error: if domain.is_some() {
+                        format!("{CALLER_MODULE}::errors::{name}::CallError")
+                    } else {
+                        format!("{CALLER_MODULE}::CallerError")
+                    },
+                }),
+            },
         );
     }
-    Ok(json!(exports))
+    Ok(exports)
 }
 
-/// Record the public shape of the types named in selected signatures without hashing source positions or bodies.
-fn nominal_metadata(surface: &CallerSurface<'_>, names: &[String]) -> Result<serde_json::Value, String> {
-    let mut shapes = BTreeMap::new();
+/// Preserve the public layouts and complete generic headers of nominals reached by selected signatures.
+fn nominal_metadata(
+    surface: &CallerSurface<'_>,
+    names: &[String],
+) -> Result<HashMap<String, internal_models::CallerNominalShape>, String> {
+    let mut shapes = HashMap::new();
     for name in names {
         if let Some(function) = surface.function(name) {
             for parameter in &function.params {
@@ -955,14 +1025,14 @@ fn nominal_metadata(surface: &CallerSurface<'_>, names: &[String]) -> Result<ser
             collect_nominal(surface, name, &mut shapes)?;
         }
     }
-    Ok(json!(shapes))
+    Ok(shapes)
 }
 
 /// Visit local named types in a compound signature. Foreign types retain their own published ABI identity.
 fn collect_nominals(
     surface: &CallerSurface<'_>,
     ty: &TypeRef,
-    shapes: &mut BTreeMap<String, serde_json::Value>,
+    shapes: &mut HashMap<String, internal_models::CallerNominalShape>,
 ) -> Result<(), String> {
     match ty {
         TypeRef::Named { name, origin: None } => collect_nominal(surface, name, shapes)?,
@@ -993,7 +1063,7 @@ fn collect_nominals(
 fn collect_nominal(
     surface: &CallerSurface<'_>,
     name: &str,
-    shapes: &mut BTreeMap<String, serde_json::Value>,
+    shapes: &mut HashMap<String, internal_models::CallerNominalShape>,
 ) -> Result<(), String> {
     if shapes.contains_key(name) {
         return Ok(());
@@ -1011,20 +1081,25 @@ fn collect_nominal(
         let slots = public
             .clone()
             .map(|field| {
-                Ok(json!({
-                    "name": field.name,
-                    "type": surface.public_type(&surface.rust_type(&field.ty)?, &field.ty)?,
-                }))
+                Ok(internal_models::CallerParameter {
+                    name: field.name.clone(),
+                    type_name: surface.public_type(&surface.rust_type(&field.ty)?, &field.ty)?,
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let constructible = parameters.is_empty() && slots.len() == fields.len();
         shapes.insert(
             name.to_owned(),
-            json!({
-                "fields": slots,
-                "derives": derives,
-                "type_parameters": parameters,
-                "constructible": parameters.is_empty() && slots.len() == fields.len(),
-            }),
+            internal_models::CallerNominalShape {
+                record: Some(internal_models::CallerRecordShape {
+                    fields: slots,
+                    derives: derives.clone(),
+                    type_parameters: crate::rust_caller_type_records::parameters(parameters)?,
+                    constructible,
+                }),
+                enumeration: None,
+                newtype_shape: None,
+            },
         );
         for field in public {
             collect_nominals(surface, &field.ty, shapes)?;
@@ -1034,17 +1109,41 @@ fn collect_nominal(
             .variants
             .iter()
             .map(|variant| {
-                let slots = variant
+                let fields = variant
                     .fields
                     .iter()
                     .map(|ty| surface.public_type(&surface.rust_type(ty)?, ty))
                     .collect::<Result<Vec<_>, String>>()?;
-                Ok(json!({"name": variant.name, "value": variant.value, "fields": slots}))
+                let (text_value, integer_value) = match &variant.value {
+                    Some(incan_frontend::library_manifest::EnumValueExport::Str(value)) => (Some(value.clone()), None),
+                    Some(incan_frontend::library_manifest::EnumValueExport::Int(value)) => {
+                        (None, Some(i128::from(*value)))
+                    }
+                    None => (None, None),
+                };
+                Ok(internal_models::CallerEnumVariant {
+                    name: variant.name.clone(),
+                    fields,
+                    text_value,
+                    integer_value,
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let carrier = item.value_type.map(|value| match value {
+            incan_frontend::library_manifest::EnumValueTypeExport::Str => "str".into(),
+            incan_frontend::library_manifest::EnumValueTypeExport::Int => "int".into(),
+        });
         shapes.insert(
             name.to_owned(),
-            json!({"variants": variants, "derives": item.derives, "carrier": item.value_type}),
+            internal_models::CallerNominalShape {
+                record: None,
+                enumeration: Some(internal_models::CallerEnumShape {
+                    variants,
+                    derives: item.derives.clone(),
+                    carrier,
+                }),
+                newtype_shape: None,
+            },
         );
         for variant in &item.variants {
             for ty in &variant.fields {
@@ -1056,7 +1155,15 @@ fn collect_nominal(
         let validated = !item.constraints.is_empty() || item.checked_constructor.is_some();
         shapes.insert(
             name.to_owned(),
-            json!({"carrier": carrier, "derives": item.derives, "validated": validated}),
+            internal_models::CallerNominalShape {
+                record: None,
+                enumeration: None,
+                newtype_shape: Some(internal_models::CallerNewtypeShape {
+                    carrier,
+                    derives: item.derives.clone(),
+                    validated,
+                }),
+            },
         );
         collect_nominals(surface, &item.underlying, shapes)?;
     }
@@ -1106,4 +1213,22 @@ impl CallerSurface<'_> {
         }
         Ok(())
     }
+}
+
+/// Move the exact selected native externs into their shared pair records.
+pub(crate) fn caller_native_externs(
+    values: impl IntoIterator<Item = (String, PathBuf)>,
+) -> Result<Vec<internal_models::CallerNativeBinding>, String> {
+    values
+        .into_iter()
+        .map(|(name, path)| {
+            Ok(internal_models::CallerNativeBinding {
+                name,
+                path: path
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "caller native path is not UTF-8")?,
+            })
+        })
+        .collect()
 }

@@ -6,6 +6,7 @@ use caller_case_policy::caller::{
 };
 use std::collections::HashSet;
 
+/// Exercise blocking caller behavior, derived nominal types and the embedded typed metadata.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let decision: i64 = evaluate(19, 1)?;
     assert_eq!(decision, default_quantity()?);
@@ -18,12 +19,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_time().build()?;
     let _runtime_scope = runtime.enter();
     assert!(matches!(evaluate_blocking(19), Err(CallError::Domain(reason)) if reason == "denied"));
-    let metadata: String = METADATA.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(metadata.contains(r#""mode":"blocking""#));
-    assert!(metadata.contains(r#""blocking::evaluate_remote""#));
+    assert!(METADATA.starts_with(b"CRMB"));
+    assert!(METADATA.windows(b"blocking".len()).any(|value| value == b"blocking"));
+    assert!(
+        METADATA
+            .windows(b"blocking::evaluate_remote".len())
+            .any(|value| value == b"blocking::evaluate_remote")
+    );
     Ok(())
 }
 
+/// Run the complete Rust-hosted synchronous caller fixture.
 #[test]
 fn synchronous_binary_calls_incan() -> Result<(), Box<dyn std::error::Error>> {
     main()

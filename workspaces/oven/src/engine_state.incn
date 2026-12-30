@@ -7,6 +7,8 @@ from pub::incan_platform.ipc import Owner
 from retained_readings import installed_digest
 from unit_freshness import fingerprint
 
+pub const ENGINE_UNIT_PROFILE: str = "incan.engine.unit-records/2"
+
 pub const IDLE_SECONDS: int = 600
 
 
