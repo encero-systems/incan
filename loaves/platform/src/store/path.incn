@@ -2,14 +2,13 @@
 
 from rust::std::cell import RefCell
 from rust::std::collections import BTreeSet
-from rust::std::fs import ReadDir, read_dir
+from rust::std::fs import File, ReadDir, read_dir
 from rust::std::iter import Iterator
 from rust::std::ops import RangeFrom
 from rust::std::path import Path as RustPath
 from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from std.primitives.views import MappedFile
-from loaf.store.segment_data import SegmentData
 from loaf.store.backing import CapturedPayload, StoreBacking
 
 
@@ -26,7 +25,8 @@ pub model SpoolPolicy:
 
     pub threshold: int
     pub write_bytes: Callable[(bytes) -> Result[MappedFile, str]]
-    pub write_segment: Callable[(SegmentData) -> Result[tuple[MappedFile, str], str]]
+    # The allocator returns a readable/writable anonymous file; the placement owns streaming and mapping it.
+    pub open_segment: Callable[() -> Result[File, str]]
 
 
 pub model SpoolUsage:
@@ -108,6 +108,22 @@ pub def directory_entry_bytes(path: str) -> int:
     return 1024 + len(path) * 8
 
 
+pub enum SegmentPlacement:
+    """The concrete segment sink, dispatched without storing a whole-owner callable signature."""
+
+    Disk
+    Memory
+
+
+pub model SegmentSink:
+    """Owned placement inputs for the higher-level streaming boundary, without any segment payload dependency."""
+
+    pub placement: SegmentPlacement
+    pub context: StoreContextRef
+    pub path: str
+    pub written: Option[Callable[(StoreContextRef, str, str) -> Result[None, str]]]
+
+
 pub model StorePathOps:
     """The complete placement seam used by store paths and no higher-level store policy."""
 
@@ -121,7 +137,9 @@ pub model StorePathOps:
     pub create_directory: Callable[(StoreContextRef, str, bool, bool) -> Result[None, str]]
     pub read_all: Callable[(StoreContextRef, str) -> Result[bytes, str]]
     pub write_all: Callable[(StoreContextRef, str, bytes) -> Result[None, str]]
-    pub write_segment: Callable[(StoreContextRef, str, SegmentData) -> Result[str, str]]
+    pub segment_placement: SegmentPlacement = SegmentPlacement.Disk
+    # A placement observer sees the completed write, never its payload owner or an incomplete stream.
+    pub segment_written: Option[Callable[(StoreContextRef, str, str) -> Result[None, str]]] = None
     pub children: Callable[(StoreContextRef, str, int) -> Result[Option[list[str]], str]]
     pub length: Callable[(StoreContextRef, str) -> Result[int, StoreIoError]]
     pub copy: Callable[(StoreContextRef, str, str) -> Result[None, str]]
@@ -148,8 +166,8 @@ pub model StorePath:
     """
     One logical store object selected through a placement.
 
-    The shared store engine carries this value without importing a filesystem or a memory implementation. Child paths
-    retain the same operations and placement identity.
+    Child paths retain the same operations and placement identity. Segment sinks expose only their placement inputs,
+    so this module and its stored operations never depend on the segment owner that can itself hold deferred paths.
     """
 
     pub value: str
@@ -248,10 +266,12 @@ pub model StorePath:
         write_all = self.operations.write_all
         return write_all(self.context.clone(), self.value, data).map_err((detail) => self.io_error(detail))
 
-    pub def store_write_segment(self, data: SegmentData) -> Result[str, StoreIoError]:
-        """Write the canonical segment to this staging object and return its content name."""
-        write_segment = self.operations.write_segment
-        return write_segment(self.context.clone(), self.value, data).map_err((detail) => self.io_error(detail))
+    pub def segment_sink(self) -> SegmentSink:
+        """Share only the placement inputs required by the higher-level segment streaming boundary."""
+        return SegmentSink(
+            placement=self.operations.segment_placement, context=self.context.clone(), path=self.value,
+            written=self.operations.segment_written,
+        )
 
     pub def store_children(self) -> Result[list[StorePath], StoreIoError]:
         """Return direct child objects in placement iteration order."""

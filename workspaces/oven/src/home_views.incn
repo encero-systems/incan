@@ -68,9 +68,9 @@ pub def rebind_home_view(home: Path, location: BakeryLocation) -> Result[tuple[s
 
 pub def binding_note(home: Path, location: BakeryLocation) -> Result[Option[str], str]:
     """
-    What `<home>/bakery.view` says when it names another place than the bakery the configuration selects, read without
-    binding or provisioning anything: a copy of this bakery, which the next build binds to the configured place, or
-    another bakery, which only `oven bakery rebind` replaces. A bakery that `INCAN_BAKERY` selects uses no view.
+    Report whether this generation's home descriptor points to a copy of the configured bakery or a different bakery.
+    A copy binds to the configured place on the next build; a different bakery requires `oven bakery rebind`.
+    An invocation's `INCAN_BAKERY` uses no home view. No location is provisioned or bound here.
     """
     descriptor = home.joinpath(view_descriptor(location.generation))
     if location.source == BAKERY_OVERRIDE or not descriptor.is_file():

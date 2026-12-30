@@ -1,6 +1,7 @@
 """Bounded page frontiers and exact visited membership, using ordinary immutable index pages."""
 
 from rust::std::mem import drop, take
+from rust::std::collections import VecDeque
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from loaf.store.collection_names import membership_bytes
@@ -16,35 +17,56 @@ from loaf.store.work_budget import MARK_MEMORY_BYTES, WorkBudget, inventory_byte
 
 
 pub class VisitStream:
-    """One sorted frontier, in its original charged buffer or a private cursor whose run closes with it."""
+    """A charged sorted tail and disjoint runs, with at most one private cursor open at a time."""
 
     work: WorkBudget
     rows: list[Entry] = []
     charge: int = 0
     position: int = 0
     cursor: Option[IndexCursor] = None
+    cursor_charge: int = 0
     run: Option[FrameRun] = None
+    pending: VecDeque[FrameRun] = VecDeque.new()
     pub count: int = 0
 
     @staticmethod
     pub def open(mut order: FrameOrder, work: WorkBudget) -> Result[Self, StoreError]:
-        """Move the unspilled rows or the final run out of their sorter, retaining its existing reservation."""
+        """Transfer existing reservations for ordered runs/tail, or the general sorter's single merged run."""
+        if let Some((runs, run_charge, rows, row_charge)) = order.take_ordered()?:
+            count = len(rows) + sum([run.count for run in runs])
+            return Ok(VisitStream(
+                work=work, rows=rows, charge=run_charge + row_charge, count=count,
+                pending=VecDeque.from(runs),
+            ))
         if let Some((rows, charge)) = order.take_memory()?:
             return Ok(VisitStream(work=work, rows=rows, charge=charge, count=len(rows)))
         if let Some(run) = order.take_run()?:
-            charge = run.cursor_bytes() + run.owned_bytes()
             work.reserve(run.cursor_bytes(), "page frontier reader")?
             return Ok(VisitStream(
-                work=work, charge=charge, cursor=Some(run.cursor()), run=Some(run), count=run.count,
+                work=work, charge=run.owned_bytes(), cursor_charge=run.cursor_bytes(),
+                cursor=Some(run.cursor()), run=Some(run), count=run.count,
             ))
         return Ok(VisitStream(work=work))
 
     pub def next(mut self) -> Result[Option[Entry], StoreError]:
-        """Move through memory by position, or advance one bounded private cursor."""
-        if let Some(mut cursor) = take(self.cursor):
-            found = cursor.next().map_err(index_failure)?
-            self.cursor = Some(cursor)
-            return Ok(found)
+        """Close each exhausted run before opening its successor, then move through the bounded memory tail."""
+        while true:
+            if let Some(mut cursor) = take(self.cursor):
+                found = cursor.next().map_err(index_failure)?
+                if found is not None:
+                    self.cursor = Some(cursor)
+                    return Ok(found)
+                drop(cursor)
+                if let Some(run) = take(self.run):
+                    run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+                self.work.release(take(self.cursor_charge))?
+            match self.pending.pop_front():
+                Some(run) =>
+                    self.work.reserve(run.cursor_bytes(), "page frontier reader")?
+                    self.cursor_charge = run.cursor_bytes()
+                    self.cursor = Some(run.cursor())
+                    self.run = Some(run)
+                None => break
         if self.position >= len(self.rows):
             return Ok(None)
         # Move the consumed row's payload, keeping only empty slots until this stream releases its reservation.
@@ -63,8 +85,12 @@ pub class VisitStream:
         drop(rows)
         if let Some(run) = take(self.run):
             run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
-        self.work.release(self.charge)?
+        while let Some(run) = self.pending.pop_front():
+            run.root.store_remove_tree().map_err((error) => io_failure(run.root, error))?
+        drop(take(self.pending))
+        self.work.release(self.charge + self.cursor_charge)?
         self.charge = 0
+        self.cursor_charge = 0
         return Ok(None)
 
 

@@ -107,7 +107,7 @@ from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
 from pub::incan_platform.trace import WorkObserver
 from pub::incan_platform.store.files import observe_work
 from pub::incan_platform.children import adopt_receipt_run, finish_receipt_run
-from trace_adapter import finish as finish_trace, notice_former_compiler_variables
+from trace_adapter import finish as finish_trace, keeps_work_records, notice_former_compiler_variables
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 
@@ -152,7 +152,9 @@ def main() -> None:
                 Err(reason) => fail(f"cannot record the final link: {reason}", 1)
         Ok(None) => pass
     adopt_receipt_run()
-    observe_work(WorkObserver(start=Some(begin_work), finish=Some(record_work)))
+    observe_work(WorkObserver(
+        start=Some(begin_work), finish=Some(record_work), keeps_records=Some(keeps_work_records),
+    ))
     command_line(arguments)
     finish_command()
 

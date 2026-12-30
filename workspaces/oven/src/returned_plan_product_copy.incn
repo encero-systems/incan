@@ -1,5 +1,6 @@
 """Measure owned scalar product bytes in canonical returned Plan reconciliation."""
 
+from compiler_stored_receipts import RECEIPT_PREFIX
 from compiler_body_keys import body_key
 from compiler_graph_record_fixtures import required
 from compiler_graph_records import (
@@ -102,7 +103,7 @@ pub def verify_returned_plan_product_copy() -> Result[None, str]:
     scalar_revision = binding_revision(scalar_key, scalar_location)
     scalar_eval = evaluation_record_key(LOWERING_PROFILE, scalar_key)
     scalar_receipt = match evaluation_authority(current, scalar, LOWERING_PROFILE)?:
-        Some((evaluation, _)) => "incan.engine.receipt\t" + evaluation.receipt_root
+        Some((evaluation, _)) => RECEIPT_PREFIX + evaluation.receipt_root
         None => return Err("the partial scalar fixture has no current receipt")
     pointer = "incan.engine.output/2\t" + LOWERING_PROFILE + "\t" + "\t".join(scalar_key.split("\t")[:5])
     expected_scalar = (scalar_key, scalar_revision, len(product))

@@ -2,7 +2,7 @@
 
 from pub::incan_mir_plan import LoweringEvent
 from pub::incan_platform.store import Snapshot
-from pub::internal_models import CompiledBodyFallback, CompiledBodyValue
+from pub::internal_models import CompiledBodyFallback, CompiledBodyValue, NamespaceOrder
 from pub::internal_models.checker_records import CheckedFamily, admitted_root
 from pub::internal_models.compiler_records import RUNTIME_INSTANCE_IDENTITY
 from pub::internal_models.records import RecordKey, RecordRequest
@@ -17,7 +17,7 @@ from compiler_body_values import NamespacePlanDemand
 from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_body_projection import dependency_read_keys, dependency_signature_key
 from compiler_graph_records import EditCutoff
-from compiler_lowering_order import LoweringOrder, LoweringOrders
+from compiler_lowering_order import LoweringOrder, LoweringOrders, fresh_lowering_order
 from compiler_plan_reads import PlanReads
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
@@ -56,16 +56,16 @@ pub def add_fresh_lowering_witnesses(
     mut witnesses: BorrowedMut[list[LoweringBody]],
     mut witnessed: BorrowedMut[set[str]],
     projections: Borrowed[Dict[str, SourceProjection]],
-    fresh: list[CompiledBodyValue],
+    fresh: Borrowed[list[CompiledBodyValue]],
     unit: UnitDescription,
     origin: str,
     project_sources: Borrowed[Dict[str, str]],
-    orders: Borrowed[LoweringOrders],
+    orders: Borrowed[Dict[str, NamespaceOrder]],
     scopes: Borrowed[ExecutableScopeInputs],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
     documentation: Borrowed[Dict[str, list[RecordKey]]],
 ) -> Result[None, str]:
-    """Read the current checker outputs and collect the exact inputs each fresh lowering owner consumed."""
+    """Borrow current checker outputs while retaining only the compact inputs each fresh lowering owner consumed."""
     editable_packages = [dependency[0] for dependency in dependency_source_roots(unit)]
     for value in fresh:
         projection = projections[value.module]
@@ -95,7 +95,7 @@ pub def add_fresh_lowering_witnesses(
                 identity=value.identity,
                 symbol=header.symbol,
                 module=value.module,
-                order=orders.fresh(value.module),
+                order=fresh_lowering_order(orders, value.module),
                 final_root=admitted_root(value, CheckedFamily.Final)?,
                 signature_reads=signatures,
             ),

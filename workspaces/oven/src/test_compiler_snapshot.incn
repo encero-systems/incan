@@ -7,7 +7,7 @@ from std.primitives.hash import sha256
 from std.json import JsonValue
 from compiler_snapshot import stage_selected_snapshot, stage_snapshot
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
-from pub::incan_platform.store import begin, commit, fork, put
+from pub::incan_platform.store import begin, commit, fork, put, FORMAT_GENERATION, view_descriptor
 from pub::incan_worker_host.record_snapshot import SNAPSHOT_FORMAT_PROFILE, SnapshotFaultKind, resolve_snapshot
 from pub::incan_worker_host.record_snapshot import SnapshotFault, StagedCompilerOutputs
 from pub::incan_worker_host.record_snapshot import (
@@ -85,7 +85,7 @@ pub def test_two_homes_over_one_bakery_keep_their_own_views() -> Result[None, st
     """
     Two homes over one physical bakery bind the same store under their own home views (BE-01): each resolves only the
     descriptors it staged, advancing one home's project never changes what the other home's descriptor reads, and a
-    copied `bakery.view` keeps naming the view it names rather than forking one, including after the store moves.
+    copied home descriptor keeps naming the view it names rather than forking one, including after the store moves.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -120,8 +120,8 @@ pub def test_two_homes_over_one_bakery_keep_their_own_views() -> Result[None, st
     assert field(binding(first)?, "home_view")? == field(first_binding, "home_view")?
     copy = scratch.path().joinpath("copy")
     io_result(copy.mkdir(true, true))?
-    descriptor = io_result(first.joinpath("bakery.view").read_text("utf-8", "strict"))?
-    io_result(copy.joinpath("bakery.view").write_text(descriptor, "utf-8", "strict", None))?
+    descriptor = io_result(first.joinpath(view_descriptor(FORMAT_GENERATION)).read_text("utf-8", "strict"))?
+    io_result(copy.joinpath(view_descriptor(FORMAT_GENERATION)).write_text(descriptor, "utf-8", "strict", None))?
     _ = stage_snapshot(copy, store, project, ["compiler.input"], SNAPSHOT_FORMAT_PROFILE)?
     assert field(binding(copy)?, "home_view")? == field(first_binding, "home_view")?
     # A moved store leaves the copied locator unusable until staging binds it to the current location.
@@ -153,25 +153,25 @@ pub def test_worker_snapshot_authority_isolated_from_socket_and_bakery_override(
     first = store_result(commit(put(begin(store_result(snapshot(base))?), "input", b"normal")))?
     second = store_result(commit(put(begin(store_result(snapshot(other))?), "input", b"override")))?
     ordinary = stage_selected_snapshot(home, workers, normal, base, first, ["input"], SNAPSHOT_FORMAT_PROFILE)?
-    original = read_bytes(home.joinpath("bakery.view"))?
+    original = read_bytes(home.joinpath(view_descriptor(FORMAT_GENERATION)))?
     chosen = stage_selected_snapshot(home, workers, override, other, second, ["input"], SNAPSHOT_FORMAT_PROFILE)?
     assert ordinary.authority.0 == home.0
     assert chosen.authority.0 != home.0 and chosen.authority.0 != workers.0
-    assert read_bytes(home.joinpath("bakery.view"))? == original
+    assert read_bytes(home.joinpath(view_descriptor(FORMAT_GENERATION)))? == original
     for selected, expected in [(ordinary, "normal"), (chosen, "override")]:
         resolved = snapshot_result(resolve_snapshot(selected.authority.0, selected.digest))?
         assert text(snapshot_value_result(resolved.read_value("input"))?)? == expected
     assert resolve_snapshot(home.0, chosen.digest).is_err()
     assert resolve_snapshot(chosen.authority.0, ordinary.digest).is_err()
-    assert not workers.joinpath("bakery.view").exists()
+    assert not workers.joinpath(view_descriptor(FORMAT_GENERATION)).exists()
     assert stage_selected_snapshot(home, workers, override, base, first, ["input"], SNAPSHOT_FORMAT_PROFILE).is_err()
     assert stage_selected_snapshot(home, workers, override, other, first, ["input"], SNAPSHOT_FORMAT_PROFILE).is_err()
     return Ok(None)
 
 
 def binding(home: Path) -> Result[JsonValue, str]:
-    """One home's `bakery.view` descriptor."""
-    text = io_result(home.joinpath("bakery.view").read_text("utf-8", "strict"))?
+    """One home descriptor for the current store generation."""
+    text = io_result(home.joinpath(view_descriptor(FORMAT_GENERATION)).read_text("utf-8", "strict"))?
     return parse_json(text)
 
 

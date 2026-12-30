@@ -1041,6 +1041,16 @@ pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, 
     if collected.claims_retired > 0:
         summary += f", retired {collected.claims_retired} ended claims"
     println(summary)
+    retained = collected.staging_retained
+    live_staging = len([entry for entry in retained if entry.live])
+    ambiguous_staging = len(retained) - live_staging
+    retained_bytes = sum([entry.bytes for entry in retained])
+    println(
+        f"kept {len(retained)} staging directories ({retained_bytes} bytes): "
+        + f"{live_staging} live, {ambiguous_staging} ambiguous",
+    )
+    for entry in retained:
+        println(f"kept staging {entry.path.0} ({entry.bytes} bytes): {entry.reason}")
     inputs = collected.link_inputs
     println(
         f"superseded {collected.tests_superseded} test slots, segments held {collected.segment_bytes} bytes "

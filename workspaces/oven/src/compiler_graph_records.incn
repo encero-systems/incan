@@ -1,7 +1,11 @@
 """Atomic ranked-graph publication for compiler values, completed receipts and their forward and reverse edges."""
 
+from compiler_stored_receipts import RECEIPT_PREFIX
+from compiler_shared_records import stage_receipt_references, receipt_reference_keys
+from compiler_graph_rows import READER_IDENTITY_PREFIX
 from rust::std::rc import Rc
 from cfg_predicate import identifier
+from compiler_incoming_edges import incoming_keys, stage_incoming
 from compiler_body_keys import EXECUTABLE_BODY_PROFILE, IDENTITY_PROFILE
 from compiler_source_projection import SourceFamily
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
@@ -31,11 +35,13 @@ from pub::incan_platform.store import (
     stage_put,
 )
 from pub::incan_platform.store.segment_data import StagedValue, payload_hash_work
+from pub::incan_platform.store.pending_payloads import stage_pending_if_full
 from pub::incan_platform.store.staged_values import stage_value
 from pub::incan_platform.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, binding_revision, matches_value_frame
 from pub::incan_platform.store.index import Entry, Location
 from pub::incan_platform.store.view_layers import visible_entries_for_prefixes, visible_prefix_entries
-from pub::internal_models import ProducerRank, decode_read_receipt_view, encode_read_receipt
+from pub::internal_models import ProducerRank
+from compiler_stored_receipts import stage_receipt, stored_receipt, snapshot_record, request_identity, REQUEST_PREFIX
 from pub::internal_models.records import (
     ReadReceipt,
     ReadWitness,
@@ -44,6 +50,7 @@ from pub::internal_models.records import (
     RecordRequest,
     encode_record_key,
 )
+pub from compiler_graph_rows import evaluation_record_key
 pub from compiler_graph_witnesses import witness_request, witnesses_validate
 from compiler_receipt_projections import (
     authenticated_receipt, receipt_certificate, receipt_record_key, validate_receipt_authority,
@@ -55,14 +62,13 @@ from compiler_evaluation_history import SupersededOutput, retained_evaluation, s
 from compiler_slot_renewal import SlotRenewal, prior_slot_ranges
 from compiler_graph_rows import (
     Evaluation,
-    IncomingEdge,
     OutgoingEdge,
     encode_evaluation,
-    encode_incoming,
     encode_pointer,
     evaluation_value_digest,
     read_evaluation,
     read_identity,
+    encode_reader_identity,
     read_outgoing,
     read_pointer,
 )
@@ -176,6 +182,7 @@ pub def publish_evaluation(
     """Publish a value, evaluation, completed receipt and both edge directions in one store transaction."""
     mut transaction = begin(selected)
     prepared = prepare_evaluation(transaction, claim_key, rank, value, receipt)?
+    supersede_outputs(selected, transaction)?
     published = store_result(commit(transaction))?
     return Ok(
         PublishedEvaluation(
@@ -228,14 +235,16 @@ pub def prepare_staged_evaluation(
     if expected_value_digest != "" and value_digest != expected_value_digest:
         return Err("retained compiler value differs from its selected witness")
     edges = normalized_edges(receipt.witnesses)?
-    receipt_value = StagedValue.create(encode_read_receipt(receipt)?)
+    encoded_receipt, references = stage_receipt(transaction, receipt)?
+    receipt_value = StagedValue.create(encoded_receipt)
     receipt_root = hexlify(receipt_value.payload_digest())
-    receipt_key = "incan.engine.receipt\t" + receipt_root
+    receipt_key = RECEIPT_PREFIX + receipt_root
     evaluation_key = evaluation_record_key(receipt.scope.profile, value_key)
     evaluation = encode_evaluation(receipt.scope.profile, value_key, claim_key, value_digest, receipt_root, rank)?
 
     stage_value(transaction, value_key, value)
     stage_value(transaction, receipt_key, receipt_value)
+    stage_receipt_references(transaction, receipt_key, references)?
     pointer = encode_pointer(value_key)?
     staged_pointer = hexlify(sha256.digest(pointer))
     staged_evaluation = hexlify(sha256.digest(evaluation))
@@ -246,11 +255,8 @@ pub def prepare_staged_evaluation(
             transaction, receipt.scope.profile, value_key, staged_evaluation, receipt.preparation.rank_certificate,
         )?
     forward = forward_reads(value_key, receipt.scope.profile, edges)
-    incoming = incoming_keys(forward)?
-    slot = record_slot(value_key)?
-    for index in range(len(forward)):
-        reverse = IncomingEdge(reader=slot, profile=receipt.scope.profile, context=edges[index].request.key.context)
-        stage_put(transaction, incoming[index], encode_incoming(reverse)?)
+    edge_count = stage_incoming(transaction, value_key, receipt.scope.profile, forward)?
+    store_result(stage_pending_if_full(transaction))?
     return Ok(
         PreparedEvaluation(
             value_key=value_key,
@@ -258,7 +264,7 @@ pub def prepare_staged_evaluation(
             receipt_key=receipt_key,
             receipt_root=receipt_root,
             evaluation_key=evaluation_key,
-            edge_count=len(edges),
+            edge_count=edge_count,
             pointer_revision=staged_pointer,
             evaluation_revision=staged_evaluation,
         ),
@@ -331,7 +337,9 @@ def sized_evaluation_authority(
         None => return Ok(None)
     mapped = evaluation_receipt_frame(selected, evaluation, plan_reads, holder)?
     receipt_bytes = mapped.len()
-    receipt = decode_read_receipt_view(mapped)?
+    requests = holder.clone().unwrap_or(selected.clone())
+    shared = holder is None
+    receipt = stored_receipt(mapped, (key) => receipt_request(requests, plan_reads, shared, key))?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
     return Ok(Some((evaluation, receipt, receipt_bytes, holder)))
 
@@ -1064,7 +1072,7 @@ pub def supersede_outputs(
             stage_delete(transaction, slot + "\t")
     # Every reverse entry the transaction retires is staged, so a reader that remains is a current one.
     stage_superseded(selected, transaction, superseded)?
-    renewal.drop_held(transaction)
+    renewal.drop_held(transaction)?
     return Ok(None)
 
 
@@ -1081,7 +1089,7 @@ pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str
         if key.startswith("incan.engine.output/2\t") and len(key.split("\t")) == 7:
             slots.add(key)
         if write.kind != KIND_TOMBSTONE:
-            if key.startswith("incan.engine.edge-in/3\t"):
+            if key.startswith(REVERSE_EDGE + "\t"):
                 writing[key] = position
             if is_demanded_scope_edge(key):
                 renewed_scopes.add("\t".join(key.split("\t")[1:6]))
@@ -1091,8 +1099,8 @@ pub def output_replacements(writes: Borrowed[list[Rc[Write]]]) -> tuple[Dict[str
 def is_demanded_scope_edge(key: str) -> bool:
     """Identify independent graph inputs whose last consumer controls retirement."""
     return (
-        key.startswith("incan.engine.edge-in/3\tscope-name\t")
-        or key.startswith("incan.engine.edge-in/3\t" + EXECUTABLE_SCOPE_FAMILY + "\t")
+        key.startswith(REVERSE_EDGE + "\tscope-name\t")
+        or key.startswith(REVERSE_EDGE + "\t" + EXECUTABLE_SCOPE_FAMILY + "\t")
         or (key.startswith(RUST_READER_PREFIX) and "\tselected\t" in key)
         or key.startswith(RUST_DECLARATION_READER_PREFIX)
     )
@@ -1142,8 +1150,9 @@ def retire_edges(
                 selected, transaction, profile, slot, pointer, prior.evaluation_key, prior.receipt_key, prior.output,
                 incoming_edges,
             )?:
+                renewal.keep_shared_reads(profile, earlier)?
                 return Ok(None)
-    renewal.keep_held_edges(transaction, profile, earlier, incoming_edges, writing)?
+    renewal.keep_held_edges(selected, transaction, profile, earlier, incoming_edges, writing)?
     mut retired: set[str] = set()
     for incoming in incoming_edges:
         if incoming not in writing and incoming not in retired:
@@ -1167,7 +1176,8 @@ def prior_evaluation_reads(
             if profile == LOWERING_PROFILE and decode_record_key(reader)?.family == "plan-function":
                 return Ok(None)
             return Err("a selected output has no evaluation to retire its reads from")
-    receipt = decode_read_receipt_view(evaluation_receipt_frame(selected, evaluation, plan_reads)?)?
+    mapped = evaluation_receipt_frame(selected, evaluation, plan_reads)?
+    receipt = stored_receipt(mapped, (key) => receipt_request(selected, plan_reads, true, key))?
     validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, evaluation)?
     for read in forward_reads(reader, profile, normalized_edges(receipt.witnesses)?):
         earlier.append(read)
@@ -1185,41 +1195,6 @@ def forward_reads(reader: str, profile: str, edges: list[EdgeFact]) -> list[Outg
             OutgoingEdge(reader=reader, profile=profile, kind=fact.kind, request=fact.request, evidence=fact.evidence),
         )
     return forward
-
-
-def incoming_keys(edges: list[OutgoingEdge]) -> Result[list[str], str]:
-    """
-    The reverse index entries of one evaluation's encoded edges, in their order. Each is the slot of the edge's target
-    and its kind, the identity of the read itself (the reading slot, profile and selection), and the edge's place among
-    the evaluation's edges with that read, counted in the order of their exact targets.
-
-    Neither the target's evaluated context, the read's evidence nor the reader's context is in the key, so the next
-    evaluation of the slot that makes the same read writes over the entry in place, also when the edit replaced the
-    record it reads. An evaluation that makes the same read of two contexts of one record keeps an entry for each.
-    """
-    mut reads: list[str] = []
-    mut targets: list[str] = []
-    mut by_read: Dict[str, set[str]] = {}
-    for edge in edges:
-        target = encode_record_key(edge.request.key)?
-        identity = read_identity(record_slot(edge.reader)?, edge)?
-        read = f"{record_slot(target)?}\t{edge.kind}\t{identity}"
-        mut seen = by_read.get(read).unwrap_or(set())
-        seen.add(target)
-        by_read[read] = seen
-        reads.append(read)
-        targets.append(target)
-    mut keys: list[str] = []
-    for index in range(len(reads)):
-        place = len([other for other in by_read[reads[index]] if other < targets[index]])
-        keys.append(f"incan.engine.edge-in/3\t{reads[index]}\t{place}")
-    return Ok(keys)
-
-
-pub def evaluation_record_key(profile: str, output: str) -> str:
-    """Return the selected evaluation identity for one output under one exact producer profile."""
-    identity = digest(("crumb-evaluation/2\n" + profile + "\n" + output).encode("utf-8"))
-    return "incan.engine.evaluation\t" + identity
 
 
 pub const NAMESPACE_ORDER_FAMILY: str = "incan.compiler.namespace-order"
@@ -1243,7 +1218,12 @@ pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[s
     profile = receipt.scope.profile
     value_key = encode_record_key(receipt.preparation.output)?
     mut written = [value_key, receipt_key, evaluation_record_key(profile, value_key)]
+    written.extend(receipt_reference_keys(receipt_key))
     written.append(output_index_key(profile, value_key)?)
+    if len(receipt.witnesses) > 0:
+        written.append(READER_IDENTITY_PREFIX + digest(encode_reader_identity(record_slot(value_key)?, profile)?))
+    for witness in receipt.witnesses:
+        written.append(REQUEST_PREFIX + hexlify(request_identity(witness_request(witness))?))
     written.extend(incoming_keys(forward_reads(value_key, profile, normalized_edges(receipt.witnesses)?))?)
     return Ok(written)
 
@@ -1292,3 +1272,12 @@ pub def retire_output(mut transaction: Transaction, profile: str, output: Record
     """
     stage_delete(transaction, output_index_key(profile, encode_record_key(output)?)?)
     return Ok(None)
+
+
+def receipt_request(selected: Snapshot, plan_reads: PlanReads, shared: bool, key: str) -> Result[bytes, str]:
+    """Use the owning read walk's existing frame inventory; a retained view resolves in its own pinned scope."""
+    if not shared:
+        return snapshot_record(selected, key)
+    match plan_reads.value(selected, key, "receipt-request")?:
+        Some(value) => return Ok(value)
+        None => return Err("selected compiler receipt has an unresolved request")

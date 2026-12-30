@@ -1,5 +1,8 @@
-"""Ranked compiler graph records publish their value, receipt and both edge directions atomically."""
+"""Ranked compiler graph records publish their value, receipt and incoming edges atomically."""
 
+from compiler_graph_readers import REVERSE_EDGE
+from compiler_stored_receipts import RECEIPT_PREFIX
+from compiler_graph_rows import EVALUATION_PREFIX
 from compiler_graph_record_fixtures import count_prefix, family_key, key, projected_owner, record_request, request, required
 from compiler_graph_record_fixtures import verify_documentation_changes_no_record, verify_statement_boundaries
 from std.encoding.hex import hexlify
@@ -59,6 +62,10 @@ from pub::internal_models.namespace_references import (
     namespace_layout_reference_filename,
     namespace_reference_filename,
 )
+from compiler_stored_receipts import stored_receipt, snapshot_record
+from compiler_compact_receipt_fixtures import verify_compact_receipt, witnessed_receipt
+from compiler_receipt_projections import authenticated_receipt
+from std.primitives.views import MappedFile
 from compiler_graph_records import (
     EditCutoff,
     authenticated_bytes,
@@ -292,13 +299,20 @@ pub def test_value_evaluation_and_edges_publish_in_one_generation() -> Result[No
     assert store_result(get(published.snapshot, published.value_key))? == Some(b"checked local")
     receipt_bytes = required(before=published.snapshot, key=published.receipt_key)?
     assert receipt_bytes[:4] == b"CRMB"
-    assert decode_read_receipt(receipt_bytes)?.operations == receipt.operations
-    assert decode_read_receipt(receipt_bytes[:-1].clone()).is_err()
+    stored = authenticated_receipt(published.snapshot, published.receipt_root)?
+    decoded = stored_receipt(stored, (key) => snapshot_record(published.snapshot, key))?
+    assert decoded == receipt
+    truncated = MappedFile.owned(receipt_bytes[:-1].clone())?
+    if let Some(view) = truncated.view(0, truncated.len()):
+        assert stored_receipt(view, (key) => snapshot_record(published.snapshot, key)).is_err()
+    else:
+        return Err("truncated receipt fixture has no view")
     assert required(before=published.snapshot, key=published.evaluation_key)?[:4] == b"CRMB"
     selected = store_result(keys(published.snapshot))?
     assert count_prefix(selected, "incan.engine.edge-out/3\t") == 0
-    assert count_prefix(selected, "incan.engine.edge-in/3\t") == 4
+    assert count_prefix(selected, REVERSE_EDGE + "\t") == 4
     assert published.edge_count == 4
+    verify_compact_receipt(before, published, receipt)?
     return Ok(None)
 
 
@@ -404,8 +418,8 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
             assert [row.module for row in decoded.modules] == ["left", "right"]
         _ => return Err("the same modules under another selected graph generation lost their authority")
     for read in reads:
-        assert not read.key.startswith("incan.engine.evaluation\t"), "an unchanged slot's evaluation was read again"
-        assert not read.key.startswith("incan.engine.receipt\t"), "an unchanged slot's receipt was read again"
+        assert not read.key.startswith(EVALUATION_PREFIX), "an unchanged slot's evaluation was read again"
+        assert not read.key.startswith(RECEIPT_PREFIX), "an unchanged slot's receipt was read again"
     # Republish one module's plan: only its slot is selected again.
     function = PlanModuleFunction(identity="function:right::read|signature", symbol="native-right", function="read", key=token, event=b"other event")
     value = encode_plan_module(PlanModuleValue(module="right", functions=[function])).map_err((_) => "plan")?
@@ -417,7 +431,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     third = changed?
     assert len(third.pages) == 2 and len(third.records) == 2
     assert [entry.module for entry in third.refreshed] == ["right"], "only the republished slot's stale summary is replaced"
-    evaluations = [read.key for read in reads if read.key.startswith("incan.engine.evaluation\t")]
+    evaluations = [read.key for read in reads if read.key.startswith(EVALUATION_PREFIX)]
     assert len(evaluations) == 1, f"{len(evaluations)} evaluations were read for one republished slot"
     return verify_returned_plan_product_copy()
 
@@ -1259,42 +1273,3 @@ def reused_value(selected: Snapshot, identity: str) -> Result[Option[bytes], str
     match reusable_evaluation(selected, key(identity), "profile")?:
         Some(value) => return Ok(Some(value.value))
         None => return Ok(None)
-
-
-def witnessed_receipt() -> ReadReceipt:
-    """Build one complete receipt containing present, deleted, absent and member witnesses."""
-    scope = ReadScope(snapshot="snapshot", profile="profile")
-    present = request("present", RecordSelection.Payload(PayloadSelection(reference="payload", offset=0, length=2)))
-    deleted = request("deleted", RecordSelection.Field("value"))
-    absent = request("absent", RecordSelection.Field("value"))
-    members = request(
-        "members",
-        RecordSelection.Members(
-            MemberSelection(selector="children", order="canonical", lower="", upper="", continuation=""),
-        ),
-    )
-    return ReadReceipt(
-        schema=READ_SCHEMA,
-        scope=scope,
-        preparation=PreparationEvidence(
-            output=key("output"),
-            rank_certificate="rank-certificate",
-            selector_witnesses="selector-witnesses",
-        ),
-        witnesses=[
-            ReadWitness.Found(
-                RevisionEvidence(
-                    scope=scope,
-                    request=present,
-                    revision="present-revision",
-                    semantic_digest="value-digest",
-                ),
-                "selection-digest",
-            ),
-            ReadWitness.Deleted(DeletedFact(scope=scope, request=deleted, revision="tombstone-revision")),
-            ReadWitness.Absent(AbsentFact(scope=scope, request=absent, exclusion_digest="exclusion-digest")),
-            ReadWitness.Members(scope, members, "membership-digest", "end"),
-        ],
-        operations=4,
-        response_bytes=2,
-    )

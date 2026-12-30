@@ -120,6 +120,7 @@ pub mod signature_reflection_records;
 pub mod source_position_records;
 pub mod source_value_records;
 pub mod store_record_source;
+pub mod stored_read_receipts;
 pub mod toolchain_search;
 pub mod unit_document;
 pub mod vocabulary_replies;

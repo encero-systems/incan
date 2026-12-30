@@ -2,6 +2,7 @@
 
 from rust::std::env import current_exe
 from rust::std::fs import remove_dir_all
+from rust::std::mem import drop
 from store_selection_records import read_binding
 from std.fs import Path
 from bakery_records import (
@@ -41,7 +42,7 @@ from pub::incan_platform.store.failure_kind import StoreFailure
 from pub::incan_platform.store.files import StoreError, failure, index_failure
 from pub::incan_platform.store.registrations import RegistrationSlot
 from store_path_conversion import claim as claim_key, pin_payload, snapshot, store_path
-from storage_admission import Collectable, read_reservations, release, tree_bytes
+from storage_admission import Collectable, reservation_owners, release
 from bakery_registration import (
     canonical_digest, registration_index, registration_lock,
 )
@@ -53,7 +54,7 @@ pub model Collected:
     """
     Unit, root and staging counts, obsolete layout files and their logical bytes removed, the ended claims retired, the
     test slots a newer library replaced, retained segment bytes and their live and deferred frame bytes, and the
-    link inputs collected.
+    link inputs collected. Every retained staging directory names its observed bytes and live or ambiguous ownership.
     """
 
     pub kept: int
@@ -61,6 +62,7 @@ pub model Collected:
     pub roots_dropped: int
     pub staging_cleared: int
     pub staging_bytes: int = 0
+    pub staging_retained: list[RetainedStaging] = []
     pub layouts_removed: int = 0
     pub bytes_reclaimed: int = 0
     pub payloads_removed: int = 0
@@ -87,10 +89,11 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     2. Retire editor views whose owners ended, then mark and reclaim storage without a current record or live lease.
        Settle evaluation history against the generations that mark expired and publish it once. Finally compact
        layouts once, rewriting only unprotected files whose dead bytes reach the shared debt threshold.
-    3. Clear abandoned staging and report the count retained by expiry.
+    3. Clear abandoned staging under free recorded claims; report each retained directory, its bytes and reason.
 
     Current views and live snapshots retain their unit and sealed-set payloads. Preparation descriptors protect
-    unpublished content. Unit staging is removed only under its free claim. Nothing expires by age: `keep_days`
+    unpublished content. Staging without a recorded claim stays with an explicit ownership warning. Unit staging
+    is removed only under its free claim. Nothing expires by age: `keep_days`
     remains accepted for CLI compatibility and does not expire a registration.
     """
     # 1. Retire vanished projects before tracing the surviving selections that keep units.
@@ -130,9 +133,10 @@ pub def collect(store: Path, keep_days: int, installed: list[Path] = []) -> Resu
     if settled or not collected.census_clean:
         collect_settled_layouts(store, result, marking)?
     # 3. Staging is cleared only under its producer's free claim.
-    staging_cleared, staging_bytes = collect_staging(store)?
+    staging_cleared, staging_bytes, retained = collect_staging(store)?
     result.staging_cleared = staging_cleared
     result.staging_bytes = staging_bytes
+    result.staging_retained = retained
     return Ok(result)
 
 
@@ -323,8 +327,12 @@ def running_producer(store: Path, facts: Borrowed[dict[str, list[Fact]]], leased
         if identity not in facts:
             return Ok(f"a producer is publishing {identity}")
     for entry in staging_owners(store)?:
-        if entry.reserved and claim_is_held(Path(entry.claim))?:
-            return Ok(f"a producer is staging {entry.path.name()}")
+        if entry.reserved:
+            if entry.claim == "":
+                return Ok(f"a producer has staging with unknown ownership: {entry.path.name()}")
+            match claim_is_held(Path(entry.claim)):
+                Ok(false) => pass
+                _ => return Ok(f"a producer may be staging {entry.path.name()}")
     return Ok("")
 
 def remove_expired_layouts(
@@ -505,7 +513,7 @@ def expiring(
 def claim_is_held(path: Path) -> Result[bool, str]:
     """Observe an existing claim without creating a lock entry in a read-only preview."""
     lock = path.parent().joinpath(f".{path.name()}.incan.lock")
-    return Ok(lock.is_file() and not claim_free(path)?)
+    return Ok(io_result(lock.try_exists())? and not claim_free(path)?)
 
 
 pub model CollectionPreview:
@@ -553,7 +561,7 @@ pub def collection_preview(store: Path, installed: list[Path] = []) -> Result[Co
     mut staging_bytes = 0
     for entry in ended_staging(store)?:
         staging += 1
-        staging_bytes += tree_bytes(entry)
+        staging_bytes += staging_tree_bytes(entry)?
     return Ok(
         CollectionPreview(
             expiring=expired,
@@ -755,24 +763,90 @@ def checked_variants(key: str, value: bytes) -> Result[list[UnitVariant], StoreE
     return Ok(variants)
 
 
-def collect_staging(store: Path) -> Result[tuple[int, int], str]:
-    """Count and clear ended staging under its producer's free claim, including any reservation."""
+pub model RetainedStaging:
+    """
+    One staging directory kept by collection, its observed logical regular-file bytes and ownership evidence.
+    A live producer may keep writing after this observation; the report never treats its size as a fixed allocation.
+    """
+
+    pub path: Path
+    pub bytes: int
+    pub reason: str
+    # A held recorded claim proves live ownership; false means ownership could not be established safely.
+    pub live: bool
+
+
+def collect_staging(store: Path) -> Result[tuple[int, int, list[RetainedStaging]], str]:
+    """Clear ended staging under its free recorded claim; explain every live or ambiguous directory that stays."""
     mut cleared = 0
     mut bytes = 0
+    mut retained: list[RetainedStaging] = []
     for entry in staging_owners(store)?:
+        if entry.claim == "":
+            retained.append(RetainedStaging(
+                path=entry.path, bytes=staging_tree_bytes(entry.path)?, live=false,
+                reason="no recorded producer claim; ownership is ambiguous, so collection keeps this directory",
+            ))
+            continue
         # Holding the claim during removal keeps a new producer of the same staging name out.
-        make_directory(Path(entry.claim).parent())?
-        free = Path(entry.claim).try_lock_exclusive().map_err((error) => f"cannot {error.message()}")?
-        if free is not None and entry.path.is_dir():
-            bytes += tree_bytes(entry.path)
-            entry.path.remove_tree().map_err((error) => f"cannot {error.message()}")?
-            release(store, entry.path.name())
-            cleared += 1
-    return Ok((cleared, bytes))
+        if let Err(reason) = make_directory(Path(entry.claim).parent()):
+            retained.append(RetainedStaging(
+                path=entry.path, bytes=staging_tree_bytes(entry.path)?, live=false,
+                reason=f"cannot prepare producer claim {entry.claim}: {reason}; ownership is ambiguous",
+            ))
+            continue
+        match Path(entry.claim).try_lock_exclusive():
+            Err(error) =>
+                retained.append(RetainedStaging(
+                    path=entry.path, bytes=staging_tree_bytes(entry.path)?, live=false,
+                    reason=f"cannot observe producer claim {entry.claim}: {error.message()}; ownership is ambiguous",
+                ))
+            Ok(None) =>
+                retained.append(RetainedStaging(
+                    path=entry.path, bytes=staging_tree_bytes(entry.path)?, live=true,
+                    reason=f"producer claim is held: {entry.claim}",
+                ))
+            Ok(Some(free)) =>
+                if entry.path.is_dir():
+                    size = staging_tree_bytes(entry.path)?
+                    entry.path.remove_tree().map_err((error) => f"cannot {error.message()}")?
+                    release(store, entry.path.name())
+                    bytes += size
+                    cleared += 1
+                drop(free)
+    return Ok((cleared, bytes, retained))
+
+
+def staging_tree_bytes(directory: Path) -> Result[int, str]:
+    """Count regular-file bytes without following symlinks; fail rather than report unreadable staging as empty."""
+    if directory.is_symlink():
+        return Ok(0)
+    entries = match directory.iterdir():
+        Ok(found) => found
+        Err(error) =>
+            # A live producer may withdraw its exchange while collection inventories retained staging.
+            if error.kind == "not_found":
+                return Ok(0)
+            return Err(error.message())
+    mut total = 0
+    for entry in entries:
+        if entry.is_symlink():
+            continue
+        info = match entry.lstat():
+            Ok(found) => found
+            Err(error) =>
+                if error.kind == "not_found":
+                    continue
+                return Err(error.message())
+        if io_result(info.is_dir())?:
+            total += staging_tree_bytes(entry)?
+        elif io_result(info.is_file())?:
+            total += io_result(info.size())?
+    return Ok(total)
 
 
 pub model StagingOwner:
-    """A staging directory and the claim whose lock its producer holds while the attempt is alive."""
+    """A staging directory and its producer's recorded claim, empty when its ownership cannot be established."""
 
     pub path: Path
     pub claim: str
@@ -781,42 +855,43 @@ pub model StagingOwner:
 
 
 pub def ended_staging(store: Path) -> Result[list[Path], str]:
-    """The staging directories whose producer's claim is free: the ended attempts collection clears."""
+    """The known-claim staging whose producer ended; unknown ownership never authorizes reclamation."""
     mut ended: list[Path] = []
     for entry in staging_owners(store)?:
-        if not claim_is_held(Path(entry.claim))?:
-            ended.append(entry.path)
+        if entry.claim != "":
+            if let Ok(false) = claim_is_held(Path(entry.claim)):
+                ended.append(entry.path)
     return Ok(ended)
 
 
 def staging_owners(store: Path) -> Result[list[StagingOwner], str]:
     """
-    Each staging directory whose owner is known: the claim its reservation names, or, for staging without one, the
-    claim of the canonical identity it is named by. That identity may name a bakery unit or a native exchange owner.
-    Staging whose owner is not known is never listed.
+    Inventory every real staging directory, including old dot-prefixed native exchanges. A current authenticated
+    reservation supplies its claim; otherwise a canonical unit or native owner prefix supplies one. No name or age
+    proves an unrecorded producer ended: such directories carry an empty claim and collection explains their retention.
     """
     directory = staging_root(store)
     mut owners: list[StagingOwner] = []
     if not directory.is_dir():
         return Ok(owners)
     mut recorded: dict[str, str] = {}
-    for reservation in read_reservations(store)?:
+    for reservation in reservation_owners(store)?:
         recorded[reservation.name] = reservation.claim
     for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
         if not entry.is_dir() or entry.is_symlink():
             continue
         if entry.name() in recorded:
-            if recorded[entry.name()] != "":
-                owners.append(StagingOwner(path=entry, claim=recorded[entry.name()], reserved=true))
+            owners.append(StagingOwner(path=entry, claim=recorded[entry.name()], reserved=true))
             continue
         parts = entry.name().split(".")
-        if len(parts) != 2:
-            continue
-        mut digest = parts[0].clone()
-        if digest.startswith("sha256:"):
-            digest = digest[7:]
-        if canonical_digest(digest):
-            owners.append(StagingOwner(path=entry, claim=claim_file(store, parts[0]).0, reserved=false))
+        if len(parts) == 2:
+            mut digest = parts[0].clone()
+            if digest.startswith("sha256:"):
+                digest = digest[7:]
+            if canonical_digest(digest):
+                owners.append(StagingOwner(path=entry, claim=claim_file(store, parts[0]).0, reserved=false))
+                continue
+        owners.append(StagingOwner(path=entry, claim="", reserved=false))
     return Ok(owners)
 
 

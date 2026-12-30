@@ -4,6 +4,8 @@ compiler generation, so after a toolchain update over the same Bakery the first 
 the next one reuses what the new compiler wrote.
 """
 
+from compiler_stored_receipts import RECEIPT_PREFIX
+from compiler_graph_rows import EVALUATION_PREFIX
 from pub::incan_platform.store import begin, commit, get
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.codec import Write
@@ -144,12 +146,12 @@ pub def test_the_same_compile_again_stages_the_receipts_and_evaluations_the_grap
     mut evaluations = 0
     for staged in again.transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        receipt = write.key.startswith("incan.engine.receipt\t")
-        evaluation = write.key.startswith("incan.engine.evaluation\t")
+        receipt = write.key.startswith(RECEIPT_PREFIX)
+        evaluation = write.key.startswith(EVALUATION_PREFIX)
         if not receipt and not evaluation:
             continue
         held = store_result(get(original.snapshot, write.key))?
-        assert held == Some(write.copy_payload()), f"the same compile staged a new or changed {write.key}"
+        assert held == Some(write.copy_payload()?), f"the same compile staged a new or changed {write.key}"
         if receipt:
             receipts += 1
         else:

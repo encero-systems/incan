@@ -78,7 +78,7 @@ pub def test_a_moved_root_keeps_the_original_group_until_a_confirmed_retry() -> 
     assert refused.published is None and refused.moved is not None
     assert len(group) == 2 and len(group[0].writes) == 1 and len(group[1].writes) == 1
     assert group[0].compared == Some(base.index), "a moved root replaced the original comparison"
-    assert group[0].writes[0].as_ref().copy_payload() == b"original bytes"
+    assert group[0].writes[0].as_ref().copy_payload()? == b"original bytes"
     selected = publish_unmoved(
         admission, group, HOME_VIEW, false, "retry", CaptureCounters(), produced, Some(latest.index),
         0, Some(replacement),

@@ -10,6 +10,9 @@ from std.primitives.hash import sha256
 from pub::internal_models import CompiledNamespaceValue, NamespaceOrder, ProducerRank, ProducerStage, checking_basis_key
 from pub::internal_models.namespace_order import encode_checking_basis
 from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_delete, stage_put
+from pub::incan_platform.store.segment_data import StagedValue
+from pub::incan_platform.store.pending_payloads import stage_pending_if_full
+from pub::incan_platform.store.staged_values import stage_value
 from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_plan_function_record
 from pub::internal_models.record_scope import (
     MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request, valid_key, valid_request,
@@ -36,7 +39,7 @@ from compiler_body_keys import body_key, namespace_key
 from compiler_rust_witnesses import RustWitnessValues, prior_rust_absence, rust_evidence_key
 from compiler_source_projection import SourceFamily
 from compiler_body_fallbacks import member_event, member_namespace
-from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation
+from compiler_graph_records import EditCutoff, evaluation_authority, prepare_evaluation, prepare_staged_evaluation
 from compiler_plan_reads import LOWERING_PROFILE, PlanReads
 pub from compiler_product_requests import prepared_product_request
 from compiler_lowering_order import LoweringOrder, LoweringOrders
@@ -121,6 +124,17 @@ pub class PreparedBodyRecordSource with RecordSource:
     pub def add(mut self, key: str, value: bytes) -> None:
         """Replace a pending value's owner; later readers derive its logical projection and digests only once."""
         self.add_prepared(key, PreparedBodyInput.open(value))
+
+    pub def add_staged(mut self, key: str, value: StagedValue) -> None:
+        """Share the staged supplier so append-only backing releases every alias of its encoded owner together."""
+        self.add_prepared(key, PreparedBodyInput.from_staged(value))
+
+    pub def stage_input(mut self, mut transaction: Transaction, key: str, value: bytes) -> Result[None, str]:
+        """Stage and retain one shared encoded input, spilling completed producer groups at the store's bound."""
+        staged = StagedValue.create(value)
+        stage_value(transaction, key, staged)
+        self.add_staged(key, staged)
+        return store_result(stage_pending_if_full(transaction))
 
     pub def add_prepared(mut self, key: str, value: PreparedBodyInput) -> None:
         """Transfer an already prepared input, sharing its physical owner and any logical projection across readers."""
@@ -292,10 +306,11 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Stage a checked phase and retain its standalone checking basis only when independently witnessed."""
         receipt = self.receipt(scope, key, reads, position.evidence)?
-        evaluation = prepare_evaluation(
+        staged = StagedValue.create(value)
+        evaluation = prepare_staged_evaluation(
             transaction, label,
             ProducerRank(namespace=position.rank, stage=ProducerStage.CheckBody, dependency=dependency),
-            value, receipt,
+            staged, receipt,
         )?
         basis = checking_basis_key(key)?
         if independent:
@@ -304,7 +319,7 @@ pub class PreparedBodyRecordSource with RecordSource:
                 stage_put(transaction, basis, recorded)
         else:
             stage_delete(transaction, basis)
-        self.add(encode_record_key(key)?, value)
+        self.add_staged(encode_record_key(key)?, staged)
         return Ok(None)
 
     pub def stage_body_ir_value(
@@ -313,13 +328,14 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Stage the positioned Body IR and carry its authenticated frame into lowering."""
         receipt = self.receipt(scope, key, reads, position.evidence)?
-        _ = prepare_evaluation(
+        staged = StagedValue.create(frame)
+        _ = prepare_staged_evaluation(
             transaction, label, ProducerRank(namespace=position.rank, stage=ProducerStage.BodyIr, dependency=0),
-            frame, receipt,
+            staged, receipt,
         )?
+        self.add_staged(encode_record_key(key)?, staged)
         if restored:
-            return self.add_positioned_body(key, frame)
-        self.add(encode_record_key(key)?, frame)
+            self.positioned_bodies[key.identity] = key
         return Ok(None)
 
     pub def receipt(
@@ -502,8 +518,9 @@ pub class PreparedBodyRecordSource with RecordSource:
     ) -> Result[None, str]:
         """Bind an opaque compiler-authored semantic value to its own canonical store address and read receipt."""
         encoded = projection_value(key, semantic)?
-        _ = prepare_evaluation(transaction, key.family + "-" + key.identity, rank, encoded, receipt)?
-        self.add(encode_record_key(key)?, encoded)
+        staged = StagedValue.create(encoded)
+        _ = prepare_staged_evaluation(transaction, key.family + "-" + key.identity, rank, staged, receipt)?
+        self.add_staged(encode_record_key(key)?, staged)
         return Ok(None)
 
     pub def stage_call_contracts(
@@ -535,8 +552,9 @@ pub class PreparedBodyRecordSource with RecordSource:
                 slot = encode_record_key(key)?
                 encoded = projection_value(key, contract.digest.encode("utf-8"))?
                 if self.holds(slot) or not self.staged_over_holds(slot, encoded)?:
-                    stage_put(transaction, slot, encoded)
-                self.add(slot, encoded)
+                    self.stage_input(transaction, slot, encoded)?
+                else:
+                    self.add(slot, encoded)
                 supplied[contract.target] = contract.digest
             mut targets: set[str] = set()
             mut module_reads: list[RecordKey] = []

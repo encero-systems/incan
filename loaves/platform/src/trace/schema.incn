@@ -95,10 +95,21 @@ pub model WorkObserver:
     An empty observer neither starts a clock nor calls a sink. The caller supplies both callbacks together and owns
     their destination, compatibility exports and flushing. Callbacks must not change the observed operation's result.
     `finish` receives the operation's byte count, then its record count.
+    An installed adapter can supply `keeps_records` when its destination is optional; without that predicate, a
+    fully configured observer is treated as a record sink.
     """
 
     pub start: Option[Callable[() -> Option[Clock]]] = None
     pub finish: Option[Callable[(Operation, str, Option[Clock], int, int) -> None]] = None
+    pub keeps_records: Option[Callable[() -> bool]] = None
+
+    pub def recording(self) -> bool:
+        """Whether record-only preparation is needed, without allocating a span or reading the clock."""
+        if self.start is None or self.finish is None:
+            return false
+        if let Some(keeps) = self.keeps_records:
+            return keeps()
+        return true
 
     pub def begin(self) -> Option[Clock]:
         """Start only a fully configured observer; the empty observer allocates no observation state."""

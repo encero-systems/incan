@@ -217,9 +217,7 @@ pub def stage_source_value(
     if not source.holds(key) and source.staged_over_holds(key, value)?:
         source.add(key, value)
         return Ok(None)
-    stage_put(prepared, key, value)
-    source.add(key, value)
-    return Ok(None)
+    return source.stage_input(prepared, key, value)
 
 
 pub def stage_editable_dependency(

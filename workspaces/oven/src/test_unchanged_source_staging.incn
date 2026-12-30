@@ -55,5 +55,6 @@ pub def test_an_executable_scope_the_graph_holds_is_not_staged() -> Result[None,
     mut source = source_over(graph)
     mut transaction = begin(graph)
     stage_executable_scopes(transaction, source, inputs)?
+    assert len(inputs.values) == 0, "staged executable scopes retained their decoded payload owners"
     assert [write.as_ref().key for write in transaction.writes] == ["executable-item\tnew"]
     return Ok(None)

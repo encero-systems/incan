@@ -33,7 +33,10 @@ from pub::internal_models.library_fact_archive import encode_signature_documenta
 from compiler_source_projection import project_source
 from compiler_source_signature_documentation import SourceDocRead, SourceDocValues
 from pub::internal_models.source_lookup_records import RUST_LOOKUP_PROFILE, validate_rust_lookup_view
-from pub::incan_platform.store.segment_data import payload_hash_work
+from pub::incan_platform.store.segment_data import StagedValue, payload_hash_work
+from pub::incan_platform.store.staged_values import stage_value
+from pub::incan_platform.store.pending_payloads import stage_pending
+from pub::incan_platform.store.payloads import payload_work
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_captured_sources import PreparedSourceInputs
 from compiler_rust_witnesses import (
@@ -345,6 +348,30 @@ pub def test_prepared_opaque_products_use_their_bounded_selection() -> Result[No
             _ => return Err("prepared opaque read did not return the staged value")
         receipt = reads.finish().map_err((fault) => f"prepared opaque receipt failed: {fault:?}")?
         assert receipt.response_bytes == 0 and len(receipt.witnesses) == 1
+    # Repeated opaque receipts use the admitted identity after spilling and never reopen the completed payload.
+    graph = store_result(store_snapshot(memory_root()))?
+    mut writing = begin(graph)
+    opaque = StagedValue.create(oversized)
+    stage_value(writing, encode_record_key(body)?, opaque)
+    mut spilled = PreparedBodyRecordSource.open(checking_scope)
+    spilled.add_staged(encode_record_key(body)?, opaque)
+    store_result(stage_pending(writing))?
+    assert opaque.held_payload_bytes() == 0
+    before_reads = payload_work().read_bytes
+    for _attempt in range(3):
+        request = prepared_product_request(body)
+        preparation = PreparationEvidence(
+            output=output, rank_certificate="compiled-check", selector_witnesses="compiled-check",
+        )
+        mut reads = RecordReads.start(checking_scope, preparation, [request])
+        match reads.read(spilled, request):
+            RecordRead.Found(found) => assert len(found.value) == 0
+            _ => return Err("a spilled opaque product lost its admitted identity")
+        receipt = reads.finish().map_err((fault) => f"spilled opaque receipt failed: {fault:?}")?
+        assert receipt.response_bytes == 0 and len(receipt.witnesses) == 1
+    assert payload_work().read_bytes == before_reads, "an empty opaque receipt reopened deferred payload bytes"
+    view = opaque.payload_view()?
+    assert view is not None and payload_work().read_bytes > before_reads
     # A function with many native signatures can publish a lowering demand larger than a scalar field answer.
     # The plan observes every demand byte through its semantic witness even when no payload bytes are returned.
     demand_key = encode_record_key(output)?

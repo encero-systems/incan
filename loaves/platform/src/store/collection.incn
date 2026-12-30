@@ -138,8 +138,8 @@ model PayloadPlacement:
     temporary: bool
 
 
-# The name tables one marking keeps open together: files, pages, payloads, payload frames and live bytes.
-const MARKED_TABLES: int = 5
+# One marking's bounded tables: files, pages, payloads, payload frames, live bytes and preparation-only segments.
+const MARKED_TABLES: int = 6
 
 
 model Protection:
@@ -160,6 +160,7 @@ model Marked:
     pages: PageWalk
     pending_roots: list[MarkSelection] = []
     payloads: CollectionNames
+    prepared_segments: CollectionNames
     logical: set[str] = set()
     holders: list[HistoryHolder] = []
     leased: CollectionManifests
@@ -181,6 +182,7 @@ model Marked:
             files=CollectionNames.open(directory.joinpath("files"), work, MARKED_TABLES),
             pages=PageWalk.open(root, directory.joinpath("pages"), work, verified, MARKED_TABLES),
             payloads=CollectionNames.open(directory.joinpath("payloads"), work, MARKED_TABLES),
+            prepared_segments=CollectionNames.open(directory.joinpath("prepared-segments"), work, MARKED_TABLES),
             payload_frames=CollectionNames.open(directory.joinpath("frames"), work, MARKED_TABLES),
             live_bytes=CollectionNames.open(directory.joinpath("live-bytes"), work, MARKED_TABLES),
         ))
@@ -912,6 +914,8 @@ def holds_view(manifest: Snapshot, name: str) -> bool:
 
 def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed, StoreError]:
     """Unlink only unmarked immutable layouts after descriptor expiry; deletion errors preserve an honest failure."""
+    # Publication is held, so every moved segment predates this bounded inventory of live preparation groups.
+    preparation_groups(root, marked.prepared_segments, marked.work)?
     mut result = Reclaimed()
     mut removed: dict[str, ReclaimedRevision] = {}
     for name in ["snapshots", "indexes", "segments", "evacuated"]:
@@ -935,6 +939,11 @@ def sweep_layouts(root: Path, marked: Marked, managed: bool) -> Result[Reclaimed
             layout_file = path.name().endswith(suffix) or (name == "indexes" and path.name().endswith(".pack"))
             if not layout_file or path.is_symlink():
                 continue
+            if name == "segments":
+                digest = path.name()[:len(path.name()) - len(".seg")]
+                if marked.prepared_segments.contains(digest) or preparation_held(root, path, digest)?:
+                    retained_segment(result, marked, path)?
+                    continue
             info = path.store_stat().map_err((error) => io_failure(path, error))?
             size = info.store_size().map_err((error) => io_failure(path, error))?
             if managed and name == "snapshots":
@@ -1229,7 +1238,7 @@ def sweep_payloads(root: Path, marked: CollectionNames, work: WorkBudget) -> Res
         gate = lock_payload_registrations(directory)?
         retain_payload_groups(directory, marked, work)?
         while let Some(file) = files.next_in_prefix()?:
-            if not file.temporary and marked.contains(file.digest):
+            if marked.contains(file.digest):
                 continue
             if let Some(size) = reclaim_payload(directory, file)?:
                 result.files += 1

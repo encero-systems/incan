@@ -364,11 +364,15 @@ Reads are owned. A read copies the selected value once, out of the store's mappe
 
 Graph facts live in the bakery, in engine families owned by Oven:
 
-- `evaluation`, per output key and producer profile: claim key, value digest, receipt root, rank and outcome (`Produced` or `SemanticRefusal`);
-- `edge-out`, per evaluation and witness;
-- `edge-in`, per target key, read kind and reader.
+- `evaluation`, per output key and producer profile: claim key, value digest, receipt root and rank;
+- `receipt`, per completed read set, with content-addressed complete requests and distinct evidence values indexed by role;
+- `reader-identity`, per reader slot and producer profile;
+- `edge-in`, per target slot, absence category, reader identity and exact-context ordinal. Its value holds the reader reference and exact target context.
 
-All three are written in the one transaction that publishes the value. The reverse index is a range of `edge-in` keys, read in bounded pages, and is filtered to evaluations selected in the requesting view. The claim key is the digest of the producer profile, the output key and the prepared envelope's value digests and selector witnesses; it never includes the physical manifest, the home or trace configuration.
+The receipt retains every witness; incoming edges coalesce reads of the same producer fact. Forward edges are derived from the receipt when an evaluation retires. These records are written in the one transaction that publishes the value. The reverse index is a range of `edge-in` keys, read in bounded pages, and is filtered to evaluations selected in the requesting view. The claim key is the digest of the producer profile, the output key and the prepared envelope's value digests and selector witnesses; it never includes the physical manifest, the home or trace configuration.
+
+Receipt publication records its distinct request references and marks its name changed; retirement marks the same name. Collection accounts only for those changed names and the recorded receipts of removed views. Paired key-only seals identify each settled view’s receipt set; a copied or restored selection with a different seal is discovered once through compact inventory keys and prior reverse owners. Home owns one request count per distinct receipt across current local view bindings; overlays and copied views keep their receipts after another view releases them. Collection takes reader identities directly from incoming keys. An unchanged settlement opens no receipt inventory, receipt or incoming frame. Clearing an unowned immutable local binding exposes any later parent binding, while pinned earlier indexes retain their own references.
+
 
 For a new epoch the engine:
 

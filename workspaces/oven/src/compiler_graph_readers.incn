@@ -1,9 +1,15 @@
 """Find a changed input’s current readers and derive the reuse cutoff in a pinned compiler graph."""
 
+from compiler_graph_rows import READER_IDENTITY_PREFIX
+pub from compiler_graph_rows import slot_index_key
 from graph_read_demands import note_graph_demand
 from pub::incan_platform.store import Snapshot, get, first_stored_key, keys_with_prefix, owned
 from pub::internal_models.records import RecordKey, encode_record_key
-from compiler_graph_rows import IncomingEdge, read_incoming, read_pointer
+from compiler_graph_rows import (
+    IncomingReference, read_incoming, read_pointer, read_reader_identity, evaluation_record_key,
+)
+from std.primitives.hash import sha256
+from std.encoding.hex import hexlify
 from pub::incan_platform.error_text import store_result
 
 # Where each field sits in an encoded six-field record key.
@@ -14,7 +20,7 @@ pub const KEY_IDENTITY_FIELD: int = 3
 pub const KEY_FACET_FIELD: int = 4
 pub const KEY_CONTEXT_FIELD: int = 5
 # Reverse entries are listed under the slot of the record each one reads.
-pub const REVERSE_EDGE: str = "incan.engine.edge-in/3"
+pub const REVERSE_EDGE: str = "incan.engine.edge-in/4"
 
 
 pub model EditCutoff:
@@ -116,8 +122,8 @@ model ReaderRanges:
     """
 
     visited: set[str] = set()
-    incoming: Dict[str, Dict[str, list[IncomingEdge]]] = {}
-    outputs: Dict[str, Option[RecordKey]] = {}
+    incoming: Dict[str, Dict[str, list[IncomingReference]]] = {}
+    outputs: Dict[str, ReaderOutput] = {}
 
     def select(
         mut self, selected: Snapshot, inputs: list[RecordKey], profiles: list[str], any_profile: bool = false,
@@ -136,49 +142,68 @@ model ReaderRanges:
             self.visited.add(exact)
             slot = record_slot(exact)?
             if slot not in self.incoming:
-                self.incoming[slot] = read_incoming_range(selected, slot)?
+                self.incoming[slot] = self.read_incoming_range(selected, slot)?
             if target.context not in self.incoming[slot]:
                 continue
-            readers = select_input_readers(
-                selected, self.incoming[slot][target.context], self.outputs, profiles, any_profile,
+            readers = self.select_input_readers(
+                selected, self.incoming[slot][target.context], profiles, any_profile,
             )?
             if len(readers) > 0:
                 result.append(InputReaders(input=target, readers=readers))
         return Ok(result)
 
 
-def read_incoming_range(selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingEdge]], str]:
-    """Read one reverse range, grouping its authenticated readers by exact target context."""
-    mut edges: Dict[str, list[IncomingEdge]] = {}
-    for indexed in store_result(keys_with_prefix(selected, reverse_prefix(slot)))?:
-        note_graph_demand("reverse-edge", selected, indexed)
-        edge = read_incoming(required_value(selected, indexed)?, slot)?
-        if edge.context not in edges:
-            edges[edge.context] = []
-        edges[edge.context].append(edge)
-    return Ok(edges)
+    def read_incoming_range(self, selected: Snapshot, slot: str) -> Result[Dict[str, list[IncomingReference]], str]:
+        """Read one reverse range, grouping its authenticated compact references by exact target context."""
+        mut edges: Dict[str, list[IncomingReference]] = {}
+        for indexed in store_result(keys_with_prefix(selected, reverse_prefix(slot)))?:
+            note_graph_demand("reverse-edge", selected, indexed)
+            edge = read_incoming(required_value(selected, indexed)?)?
+            if edge.context not in edges:
+                edges[edge.context] = []
+            edges[edge.context].append(edge)
+        return Ok(edges)
+
+    def select_input_readers(
+        mut self, selected: Snapshot, edges: Borrowed[list[IncomingReference]],
+        profiles: list[str], any_profile: bool = false,
+    ) -> Result[list[DirectReader], str]:
+        """Resolve shared identities and current authority through the walk's existing output inventory."""
+        mut readers: list[DirectReader] = []
+        for edge in edges:
+            identity = hexlify(edge.identity)
+            if identity not in self.outputs:
+                identity_key = READER_IDENTITY_PREFIX + identity
+                note_graph_demand("reader-identity", selected, identity_key)
+                encoded = required_value(selected, identity_key)?
+                if sha256.digest(encoded) != edge.identity:
+                    return Err("compiler reader identity differs from its content root")
+                reader, profile = read_reader_identity(encoded)?
+                self.outputs[identity] = ReaderOutput(
+                    reader=reader, profile=profile,
+                )
+            if not any_profile and self.outputs[identity].profile not in profiles:
+                continue
+            if not self.outputs[identity].selected:
+                mut pending = self.outputs[identity]
+                pending.output = match current_reader(selected, pending.profile, pending.reader)?:
+                    Some(output) => Some(decode_record_key(output)?)
+                    None => None
+                pending.selected = true
+                self.outputs[identity] = pending
+            let current: Borrowed[ReaderOutput] = self.outputs[identity]
+            if let Some(output) = current.output:
+                readers.append(DirectReader(profile=current.profile, output=output))
+        return Ok(readers)
 
 
-def select_input_readers(
-    selected: Snapshot, edges: Borrowed[list[IncomingEdge]], mut outputs: Dict[str, Option[RecordKey]],
-    profiles: list[str], any_profile: bool = false,
-) -> Result[list[DirectReader], str]:
-    """
-    Resolve prior witnesses of an exact input through each selected profile's current output index, or every
-    profile's with `any_profile`.
-    """
-    mut readers: list[DirectReader] = []
-    for edge in edges:
-        if not any_profile and edge.profile not in profiles:
-            continue
-        key = edge.profile + "\t" + edge.reader
-        if key not in outputs:
-            outputs[key] = match current_reader(selected, edge.profile, edge.reader)?:
-                Some(output) => Some(decode_record_key(output)?)
-                None => None
-        if let Some(output) = outputs[key]:
-            readers.append(DirectReader(profile=edge.profile, output=output))
-    return Ok(readers)
+model ReaderOutput:
+    """One entry in the existing walk inventory: shared identity plus the lazily selected output."""
+
+    reader: str
+    profile: str
+    selected: bool = false
+    output: Option[RecordKey] = None
 
 
 pub def stale_readers(selected: Snapshot, changed: list[RecordKey]) -> Result[list[InputReaders], str]:
@@ -214,11 +239,6 @@ pub def record_slot(key: str) -> Result[str, str]:
     return Ok("\t".join(fields[:5]))
 
 
-pub def slot_index_key(profile: str, slot: str) -> str:
-    """Where one profile's output index names the current record of `slot`."""
-    return "incan.engine.output/2\t" + profile + "\t" + slot
-
-
 pub def outgoing_prefix(profile: str, slot: str) -> str:
     """
     Where an evaluation's outgoing edges are listed: under its profile and slot, not its evaluated context, so the next
@@ -251,16 +271,17 @@ pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
 
 pub def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Option[str], str]:
     """
-    The record an incoming entry's reader names now. The entry names the reading slot, and the output index names the
-    slot's current record; an entry an earlier Oven wrote names the reading record itself.
+    The current record selected by a current incoming identity's slot and profile in this pinned view.
+    The identity has already admitted a five-field slot; predecessor full-record identities have no reader.
     """
-    if len(reader.split("\t")) == 6:
-        return Ok(Some(reader))
     indexed = slot_index_key(profile, reader)
     note_graph_demand("output-slot", selected, indexed)
     match store_result(get(selected, indexed))?:
-        Some(output) =>
-            return Ok(Some(read_pointer(output)?))
+        Some(value) =>
+            output = read_pointer(value)?
+            if record_slot(output)? != reader:
+                return Err("compiler reader pointer names another output slot")
+            return Ok(Some(output))
         None => return Ok(None)
 
 

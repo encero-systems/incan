@@ -1,6 +1,7 @@
 //! Activation keys, source projection and early refusals, compared with the reference worker host's outputs
 //! (`run1/golden/worker-activation-1.log`, label `runtime-worker-ref-8`).
 
+use incan_worker_host_bindings::home_view_descriptor;
 use internal_models_native::namespace_references::NamespaceReference;
 use internal_models_native::records::{RecordKey, encode_record_key};
 
@@ -111,10 +112,8 @@ fn checking_preparation_refuses_before_reading_the_store() {
         prepare(D1, "incan.other/1").err().as_deref(),
         Some("unsupported checking producer profile")
     );
-    assert_eq!(
-        prepare(D1, CHECKER).err().as_deref(),
-        Some("missing-binding: /nonexistent-runtime-home/bakery.view")
-    );
+    let missing = format!("missing-binding: {HOME}/{}", home_view_descriptor());
+    assert_eq!(prepare(D1, CHECKER).err().as_deref(), Some(missing.as_str()));
     assert_eq!(
         prepare("short", CHECKER).err().as_deref(),
         Some("missing-descriptor: short")
@@ -128,10 +127,8 @@ fn checking_evaluation_requires_a_reservation_and_a_bound_snapshot() {
     let refusal = "checking evaluation requires a reservation and cancellation generation";
     assert_eq!(evaluate("", 0).as_deref(), Some(refusal));
     assert_eq!(evaluate("r", -1).as_deref(), Some(refusal));
-    assert_eq!(
-        evaluate("r", 0).as_deref(),
-        Some("missing-binding: /nonexistent-runtime-home/bakery.view")
-    );
+    let missing = format!("missing-binding: {HOME}/{}", home_view_descriptor());
+    assert_eq!(evaluate("r", 0).as_deref(), Some(missing.as_str()));
 }
 
 /// Pins the refusals of a namespace frame read: a segment name of the wrong length or with a non-hex digit, a key field

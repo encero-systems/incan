@@ -372,6 +372,11 @@ pub def read_reservations(store: Path) -> Result[list[Reservation], str]:
     return observe_reservations(store, ReservationAllocation.Status)
 
 
+pub def reservation_owners(store: Path) -> Result[list[Reservation], str]:
+    """Read reservation ownership without traversing staging payloads that only collection or status measures."""
+    return observe_reservations(store, ReservationAllocation.OwnersOnly)
+
+
 enum ReservationAllocation:
     """Which staging allocations a reservation inventory needs for its operation."""
 
@@ -399,7 +404,9 @@ def observe_reservations(store: Path, allocation: ReservationAllocation) -> Resu
                 return Ok(found)
             return Err(f"{directory.0}: {error.message()}")
     for entry in entries:
-        if not entry.name().endswith(RECORD_SUFFIX) or entry.name().startswith("."):
+        # Dot-prefixed staging names have equally valid authenticated reservations. Publication temporaries
+        # end in `.tmp`, so the record suffix still excludes incomplete writes and the admission lock.
+        if not entry.name().endswith(RECORD_SUFFIX):
             continue
         # A writer can legitimately release its reservation after enumeration.
         match read_record(entry)?:

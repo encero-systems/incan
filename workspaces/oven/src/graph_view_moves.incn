@@ -10,7 +10,7 @@ request on the new view.
 from rust::std::rc import Rc
 from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin_compared, get, locate_value, lookup
 from pub::incan_platform.store.codec import KIND_VALUE, Write, matches_value_frame
-from pub::internal_models import decode_read_receipt_view
+from compiler_stored_receipts import stored_receipt, snapshot_record, RECEIPT_PREFIX, REQUEST_PREFIX
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.namespace_order import checking_basis_key
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, RecordRequest, encode_record_key
@@ -25,9 +25,6 @@ from compiler_owner_retirement import OWNER_FAMILIES, retire_stale_readers
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import position_only_frame_read
 from pub::incan_platform.error_text import store_result
-
-# Where a request stages each evaluation's read receipt; every evaluation it made has one.
-const RECEIPT_PREFIX: str = "incan.engine.receipt\t"
 
 
 pub model FreshEvaluation:
@@ -77,10 +74,14 @@ pub def settle_on_moved_view(
     mut stale = sources.conflicts.clone()
     stale.extend(carried_evaluation_changes(base, current, transaction, carried, sources.already_current)?)
     mut validated = 0
+    positions = {
+        transaction.writes[index].as_ref().key: index for index in range(len(transaction.writes))
+        if transaction.writes[index].as_ref().key.startswith(REQUEST_PREFIX)
+    }
     # Full publication already has the index writes. Inspect each receipt once and release it before the next.
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        if let Some(receipt) = staged_receipt(write)?:
+        if let Some(receipt) = staged_receipt(write, transaction, positions)?:
             key = encode_record_key(receipt.preparation.output)?
             root = write.key[len(RECEIPT_PREFIX):]
             if not holds(current, root, receipt, written)?:
@@ -136,8 +137,9 @@ def carried_evaluation_changes(
             return Err("a carried evaluation has mismatched authority")
         if old.value_digest != new.value_digest or old.namespace != new.namespace:
             return Ok([key])
-        prior = decode_read_receipt_view(authenticated_receipt(base, old.receipt_root)?)?
-        receipt = decode_read_receipt_view(authenticated_receipt(current, new.receipt_root)?)?
+        prior = stored_receipt(authenticated_receipt(base, old.receipt_root)?, (key) => snapshot_record(base, key))?
+        current_receipt = authenticated_receipt(current, new.receipt_root)?
+        receipt = stored_receipt(current_receipt, (key) => snapshot_record(current, key))?
         validate_receipt_authority(prior.scope.profile, encode_record_key(prior.preparation.output)?, old)?
         validate_receipt_authority(receipt.scope.profile, encode_record_key(receipt.preparation.output)?, new)?
         if prior.preparation.rank_certificate != receipt.preparation.rank_certificate:
@@ -218,7 +220,7 @@ pub def holding_evaluations(current: Snapshot, transaction: Borrowed[Transaction
     """
     # 1. Resolve exact staged keys without copying their payloads.
     positions = {transaction.writes[index].as_ref().key: index for index in range(len(transaction.writes))}
-    evaluations = fresh_evaluations(transaction)?
+    evaluations = fresh_evaluations(transaction, positions)?
     captured = missing_captured_inputs(current, transaction.writes, positions, evaluations)?
 
     # 2. A discarded output can invalidate another owner.
@@ -351,22 +353,26 @@ def holding_keys(evaluation: Borrowed[FreshEvaluation], captured: Borrowed[set[s
     return Ok(keys)
 
 
-def staged_receipt(write: Borrowed[Write]) -> Result[Option[ReadReceipt], str]:
+def staged_receipt(
+    write: Borrowed[Write], transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]],
+) -> Result[Option[ReadReceipt], str]:
     """Decode only newly staged receipts, which already own their complete publication writes."""
     if write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX):
         return Ok(None)
     view = match write.payload_view()?:
         Some(value) => value
         None => return Err("Crumb row envelope has no complete view")
-    return Ok(Some(decode_read_receipt_view(view)?))
+    return Ok(Some(stored_receipt(view, (key) => staged_request(transaction, positions, key))?))
 
 
-def fresh_evaluations(transaction: Borrowed[Transaction]) -> Result[list[FreshEvaluation], str]:
-    """Each evaluation `transaction` stages, read from its receipt."""
+def fresh_evaluations(
+    transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]],
+) -> Result[list[FreshEvaluation], str]:
+    """Read each staged receipt through the holding operation's existing write-position inventory."""
     mut fresh: list[FreshEvaluation] = []
     for staged in transaction.writes:
         let write: Borrowed[Write] = staged.as_ref()
-        if let Some(receipt) = staged_receipt(write)?:
+        if let Some(receipt) = staged_receipt(write, transaction, positions)?:
             output = receipt.preparation.output
             value_key = encode_record_key(output)?
             # An owner's outputs follow from one check; any other evaluation stands alone.
@@ -436,7 +442,7 @@ def compare_sources(
         now = store_result(get(current, write.key))?
         mut mine: Option[bytes] = None
         if write.kind == KIND_VALUE:
-            mine = Some(write.copy_payload())
+            mine = Some(write.copy_payload()?)
         if same(now, mine):
             compared.already_current.add(write.key)
         elif not same(now, store_result(get(base, write.key))?):
@@ -480,3 +486,14 @@ def same(left: Option[bytes], right: Option[bytes]) -> bool:
                 Some(other) => return value == other
                 None => return false
         None => return right is None
+
+
+def staged_request(
+    transaction: Borrowed[Transaction], positions: Borrowed[Dict[str, int]], key: str,
+) -> Result[bytes, str]:
+    """Resolve a fresh receipt's request from its publication group without a per-witness transaction scan."""
+    if let Some(position) = positions.get(key):
+        let write: Borrowed[Write] = transaction.writes[position].as_ref()
+        if write.kind == KIND_VALUE:
+            return Ok(write.copy_payload()?)
+    return Err("staged compiler receipt has an unresolved request")

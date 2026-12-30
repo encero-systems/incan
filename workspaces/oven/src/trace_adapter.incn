@@ -105,6 +105,11 @@ model ObservationChannels:
             self.canonical != "" or self.legacy_work != "" or self.counting_prefix != "" or len(self.frozen_prefixes) > 0,
         )
 
+    def keeps_work_records(mut self) -> bool:
+        """Whether a requested work destination retains records, before preparing record-only volume totals."""
+        self.load()
+        return self.canonical != "" or self.legacy_work != ""
+
     def work(mut self, category: Operation, key: str, clock: Option[Clock], bytes: int, records: int) -> None:
         """Publish a completed operation and its requested compatibility projection."""
         match clock:
@@ -332,6 +337,11 @@ pub def request_label() -> str:
 pub def work_clock() -> Option[Clock]:
     """Start work only when its canonical channel or existing JEC export was requested at process start."""
     return CHANNELS.work_clock()
+
+
+pub def keeps_work_records() -> bool:
+    """Report record destinations independently of installed callbacks and scoped operation counters."""
+    return CHANNELS.keeps_work_records()
 
 
 pub def work(category: Operation, key: str, clock: Option[Clock], bytes: int, records: int = 0) -> None:

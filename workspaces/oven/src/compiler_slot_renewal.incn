@@ -5,13 +5,18 @@ view already holds, and each reverse edge a changed slot writes with the bytes i
 
 from rust::std::rc import Rc
 from compiler_graph_readers import outgoing_prefix, record_slot
-from compiler_graph_rows import IncomingEdge, OutgoingEdge, encode_incoming
+from compiler_shared_records import receipt_reference_keys
+from compiler_graph_rows import (
+    OutgoingEdge, encode_incoming, encode_reader_identity, READER_IDENTITY_PREFIX,
+)
+from compiler_stored_receipts import REQUEST_PREFIX, RECEIPT_PREFIX, request_identity, receipt_request_keys
+from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
-from pub::incan_platform.store import Snapshot, Transaction, locate_value
+from pub::incan_platform.store import Snapshot, Transaction
 from pub::incan_platform.store.codec import KIND_VALUE, Write
 from pub::incan_platform.store.index import Entry
-from pub::incan_platform.store.view_layers import visible_entries_for_prefixes
+from pub::incan_platform.store.view_layers import binding_location, layer_parent, visible_entries_for_prefixes
 
 
 pub model SlotRenewal:
@@ -44,65 +49,128 @@ pub model SlotRenewal:
         its evaluation record is byte-identical. The evaluation names the receipt and the value by digest, and the
         receipt holds every read the reverse edges derive from, so then none of the slot's records changes and none is
         published again. The held evaluation is compared by the digest its index entry names: the supersession has
-        already read its bytes once, and reads them no second time.
+        already read its bytes once, and reads them no second time. An inherited evaluation must be staged locally:
+        the parent can retire it independently after this transaction gives the layer its own output pointer.
         """
         if not self.stages_bytes(transaction, slot, prior_pointer):
             return Ok(false)
-        match store_result(locate_value(selected, evaluation_key))?:
+        location, inherited = store_result(binding_location(selected, evaluation_key))?
+        if inherited:
+            return Ok(false)
+        match location:
             Some(found) if found.inline_value and not found.tombstone =>
                 if not self.stages_digest(transaction, evaluation_key, found.digest):
                     return Ok(false)
             _ => return Ok(false)
         for key in [evaluation_key, receipt_key, output]:
             self.held_records.add(key)
+        for key in receipt_reference_keys(receipt_key):
+            self.held_records.add(key)
         for key in earlier_incoming:
             self.held_records.add(key)
         return Ok(true)
 
+    pub def keep_shared_reads(mut self, profile: str, earlier: Borrowed[list[OutgoingEdge]]) -> Result[None, str]:
+        """An identical selected receipt already holds every shared identity, so none needs publication again."""
+        if len(earlier) == 0:
+            return Ok(None)
+        slot = record_slot(earlier[0].reader)?
+        identity = hexlify(sha256.digest(encode_reader_identity(slot, profile)?))
+        self.held_records.add(READER_IDENTITY_PREFIX + identity)
+        for edge in earlier:
+            self.held_records.add(REQUEST_PREFIX + hexlify(request_identity(edge.request)?))
+        return Ok(None)
+
     pub def keep_held_edges(
-        mut self, transaction: Borrowed[Transaction], profile: str, earlier: Borrowed[list[OutgoingEdge]],
+        mut self, selected: Snapshot, transaction: Borrowed[Transaction], profile: str,
+        earlier: Borrowed[list[OutgoingEdge]],
         incoming: Borrowed[list[str]], writing: Borrowed[Dict[str, int]],
     ) -> Result[None, str]:
-        """Keep out each reverse edge a changed slot writes again with the bytes its earlier evaluation wrote."""
+        """
+        Keep out each locally owned reverse edge a changed slot writes again unchanged. Inherited edges stay staged:
+        the parent may retire them while the layer's replacement evaluation still needs its own reverse bindings.
+        """
+        if len(earlier) == 0:
+            return Ok(None)
+        slot = record_slot(earlier[0].reader)?
+        identity = sha256.digest(encode_reader_identity(slot, profile)?)
+        layered = layer_parent(selected) != ""
         for index in range(len(incoming)):
             key = incoming[index]
             if key not in writing:
                 continue
+            if layered:
+                location, inherited = store_result(binding_location(selected, key))?
+                if inherited:
+                    continue
+                match location:
+                    Some(found) if not found.tombstone => pass
+                    _ => continue
             edge = earlier[index]
             held = encode_incoming(
-                IncomingEdge(reader=record_slot(edge.reader)?, profile=profile, context=edge.request.key.context),
+                identity, edge.request.key.context,
             )?
-            if transaction.writes[writing[key]].as_ref().copy_payload() == held:
+            if transaction.writes[writing[key]].as_ref().payload_digest() == sha256.digest(held):
                 self.held_positions.add(writing[key])
         return Ok(None)
 
-    pub def drop_held(self, mut transaction: Transaction) -> None:
-        """Remove the held writes from `transaction` in one pass, keeping every other write in its order."""
+    pub def drop_held(self, mut transaction: Transaction) -> Result[None, str]:
+        """Remove held writes in order, preserving a shared request still referenced by a newly staged receipt."""
         if len(self.held_records) == 0 and len(self.held_positions) == 0:
-            return
+            return Ok(None)
+        needed = self.live_requests(transaction.writes)?
         mut kept: list[Rc[Write]] = []
         mut position = -1
         for staged in transaction.writes:
             position += 1
             let write: Borrowed[Write] = staged.as_ref()
-            if position in self.held_positions or (write.kind == KIND_VALUE and write.key in self.held_records):
+            held = write.kind == KIND_VALUE and write.key in self.held_records and write.key not in needed
+            if position in self.held_positions or held:
                 continue
             kept.append(staged.clone())
         transaction.writes = kept
+        return Ok(None)
+
+    def live_requests(self, writes: Borrowed[list[Rc[Write]]]) -> Result[set[str], str]:
+        """Project references only when an unchanged slot holds requests that another new receipt may share."""
+        mut shared = false
+        for key in self.held_records:
+            if key.startswith(REQUEST_PREFIX):
+                shared = true
+                break
+        mut needed: set[str] = set()
+        if not shared:
+            return Ok(needed)
+        for position in range(len(writes)):
+            let write: Borrowed[Write] = writes[position].as_ref()
+            if (
+                write.kind != KIND_VALUE or not write.key.startswith(RECEIPT_PREFIX)
+                or write.key in self.held_records or position in self.held_positions
+            ):
+                continue
+            view = match write.payload_view()?:
+                Some(found) => found
+                None => return Err("a staged compiler receipt has no complete view")
+            for key in receipt_request_keys(view)?:
+                needed.add(key)
+        return Ok(needed)
 
     def stages_digest(self, transaction: Borrowed[Transaction], key: str, digest: Borrowed[bytes]) -> bool:
         """Whether the transaction's last write of `key` is a value whose sha256 is `digest`."""
         if key not in self.positions:
             return false
         let write: Borrowed[Write] = transaction.writes[self.positions[key]].as_ref()
-        return write.kind == KIND_VALUE and sha256.digest(write.copy_payload()) == digest
+        return write.kind == KIND_VALUE and write.payload_digest() == digest
 
     def stages_bytes(self, transaction: Borrowed[Transaction], key: str, held: Borrowed[bytes]) -> bool:
         """Whether the transaction's last write of `key` is a value with exactly `held`'s bytes."""
         if key not in self.positions:
             return false
         let write: Borrowed[Write] = transaction.writes[self.positions[key]].as_ref()
-        return write.kind == KIND_VALUE and write.copy_payload() == held
+        return (
+            write.kind == KIND_VALUE and write.payload_length() == len(held)
+            and write.payload_digest() == sha256.digest(held)
+        )
 
 
 pub def prior_slot_ranges(selected: Snapshot, slots: list[str]) -> Result[Dict[str, list[Entry]], str]:

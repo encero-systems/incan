@@ -1,0 +1,67 @@
+"""Keep publication continuations free of decoded checker and namespace payload owners."""
+
+from rust::std::collections import VecDeque
+from rust::std::mem import take
+from pub::internal_models import CompiledBodyOutputs, CompiledBodyValue, CompiledNamespaceValue
+
+
+pub model CheckedOwnerName:
+    """The census identity needed after a checked owner's payload has been consumed."""
+
+    pub module: str
+    pub name: str
+    pub identity: str
+
+
+pub model CheckedOwnerCensus:
+    """Payload-free names and fallback ambiguity used to retire missing owners after lowering settles."""
+
+    pub owners: list[CheckedOwnerName] = []
+    pub ambiguous: Dict[str, set[str]] = {}
+
+    @staticmethod
+    pub def capture(outputs: Borrowed[CompiledBodyOutputs]) -> CheckedOwnerCensus:
+        """Read each checked row once and retain only names; unidentified fallbacks cannot certify retirement."""
+        mut census = CheckedOwnerCensus()
+        for value in outputs.values:
+            census.owners.append(CheckedOwnerName(module=value.module, name=value.name, identity=value.identity))
+        for fallback in outputs.fallbacks:
+            match fallback.identity:
+                Some(identity) =>
+                    census.owners.append(
+                        CheckedOwnerName(module=fallback.module, name=fallback.name, identity=identity),
+                    )
+                None =>
+                    if fallback.module not in census.ambiguous:
+                        census.ambiguous[fallback.module] = set()
+                    census.ambiguous[fallback.module].add(fallback.name)
+        return census
+
+
+pub model NamespaceLoweringInputs:
+    """The module names and member identities lowering needs after namespace payloads leave publication."""
+
+    pub files: list[str] = []
+    pub members: Dict[str, tuple[str, str]] = {}
+
+    @staticmethod
+    pub def capture(namespaces: Borrowed[list[CompiledNamespaceValue]]) -> Result[NamespaceLoweringInputs, str]:
+        """Retain the same unambiguous member mapping scalar lowering previously took from complete rows."""
+        mut inputs = NamespaceLoweringInputs()
+        for namespace in namespaces:
+            inputs.files.append(namespace.module)
+            for witness in namespace.member_witnesses:
+                if len(witness) != 3 or witness[0] in inputs.members:
+                    return Err("ambiguous compiled namespace member in the lowering request")
+                inputs.members[witness[0]] = (namespace.module, witness[1])
+        return Ok(inputs)
+
+
+pub def take_body_rows(mut rows: BorrowedMut[list[CompiledBodyValue]]) -> VecDeque[CompiledBodyValue]:
+    """Transfer decoded body custody without copying: the source empties and each popped row ends at its consumer."""
+    return VecDeque.from(take(rows))
+
+
+pub def take_namespace_rows(mut rows: BorrowedMut[list[CompiledNamespaceValue]]) -> VecDeque[CompiledNamespaceValue]:
+    """Transfer decoded namespace custody without copying; no output owner remains beside the draining queue."""
+    return VecDeque.from(take(rows))

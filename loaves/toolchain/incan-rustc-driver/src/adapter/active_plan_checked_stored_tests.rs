@@ -263,10 +263,7 @@ fn stored_operations_declare_the_calls_they_lower() -> Result<(), Box<dyn std::e
     let directory = directory.path();
     let source = write_stored_operations_fixture(directory)?;
     let description = crate::adapter::tests::describe_native_fixture(&source, "release")?;
-    let bakery = match std::env::var_os("INCAN_BAKERY") {
-        Some(configured) => std::path::PathBuf::from(configured),
-        None => crate::adapter::tests::native_fixture_home()?.join("bakery"),
-    };
+    let bakery = crate::adapter::tests::native_fixture_bakery()?;
     let (native, _staging) = crate::frontend::prepare_fixture_native(
         &source,
         &description,

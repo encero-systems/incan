@@ -1,71 +1,186 @@
 """Place one transaction's changed frames and index paths before publication."""
 
 from rust::std::rc import Rc
+from rust::std::cmp import Ordering
+from rust::std::vec import Vec
 from rust::std::mem import drop, take
 from loaf.store import Lookup, Snapshot, install_segment, read_frame
 from loaf.store.codec import KIND_REMOVE, KIND_VALUE, Write, encoded_frames, frame_digest, leaf_entries
 from loaf.store.files import StoreError, begin_work, failure, index_failure, publication_boundary, record_work
-from loaf.store.index import Entry, Location, insert
-from loaf.store.index_packs import PageWriter
+from loaf.store.index import Entry, Location, sorted_entries
+from loaf.store.frame_order import FrameOrder
+from loaf.store.collection_page_runs import VisitStream
+from loaf.store.work_budget import WorkBudget, inventory_bytes
+from loaf.store.publication_index import PUBLICATION_PACK_BYTES, PublicationIndex, removal_location, is_removal
 from std.primitives.hex import hexlify
 from loaf.store.failure_kind import StoreFailure
 from loaf.store.pending import PendingWrites, matches_payload
+from loaf.store.pending_payloads import promote_pending
 from loaf.store.record_journal import RecordObservations
-from loaf.store.segment_data import SegmentData, SegmentFrame
+from loaf.store.segment_data import PENDING_PAYLOAD_CODE, SegmentData, SegmentFrame
+from loaf.store.payload_owner import PreparedPayload
 from loaf.store.path import StorePath as Path
 from loaf.trace.schema import Operation
 
 
 pub def stage_view(
     root: Path, latest: Snapshot, mut pending: PendingWrites, observed: Borrowed[RecordObservations],
-    staged: Path, writer: PageWriter,
+    staged: Path,
 ) -> Result[str, StoreError]:
     """
     Prepare the view's additions and removals without exposing them.
 
-    1. Place the new frames, when there are any.
+    1. Order existing write handles once and place bounded new frames in increasing key order.
     2. Resolve removals and shared frames, then derive journal revisions from the staged entries.
     3. Merge payload-free index metadata in one pass; the caller retains placement and snapshot leases.
     """
-    # 1. Take the only publication-owned write list; never clear bytes under an external immutable handle.
+    # 1. Sort only the existing handles; each bounded group emits entries in that same key order.
+    work = WorkBudget.open(268435456)?
+    mut entries = ViewEntries.open(staged, observed, work)
     mut writes = take(pending.writes)
-    mut changes: list[Entry] = []
-    if root.managed_layouts or pending.removes_bindings:
-        mut frames: list[Rc[Write]] = []
-        mut bindings: list[Rc[Write]] = []
-        for write in writes:
-            let value: Borrowed[Write] = write.as_ref()
-            if value.kind == KIND_REMOVE or value.shared:
-                bindings.append(write.clone())
-            else:
-                frames.append(write.clone())
-        drop(writes)
-        changes = place_delta(root, staged, frames)?
-        # 2. Only shared bindings and payload-free removals remain after the inline segment is installed.
-        while len(bindings) > 0:
-            write = bindings.pop()
-            let value: Borrowed[Write] = write.as_ref()
-            if value.kind == KIND_REMOVE:
-                changes.append(Entry(key=value.key.clone(), location=None, child=""))
-            else:
-                changes.append(shared_entry(root, staged, write)?)
-        drop(bindings)
-    else:
-        changes = place_delta(root, staged, writes)?
-    # 3. Journal rows and the selected records become visible through the same index root.
+    order_write_handles(writes)
+    mut group: list[Rc[Write]] = []
+    mut direct_entries: list[Entry] = []
+    mut group_bytes = 0
+    mut serial = 0
+    while len(writes) > 0:
+        write = writes.pop()
+        let value: Borrowed[Write] = write.as_ref()
+        prepared = value.prepared_location()
+        if let Some(location) = value.binding:
+            direct_entries.append(Entry(key=value.key, location=Some(location.as_ref().clone()), child=""))
+        elif let Some(location) = prepared:
+            direct_entries.append(entries.prepared_entry(root, staged, value.key, location, value.prepared_owner())?)
+        elif value.kind == KIND_REMOVE:
+            entry = Entry(key=value.key, location=Some(removal_location()), child="")
+            direct_entries.append(entry)
+        elif value.shared:
+            direct_entries.append(shared_entry(root, staged, write)?)
+        else:
+            group.append(write.clone())
+            group_bytes += value.payload_length()
+        group_bytes += len(value.key) * 8 + 512
+        if len(group) + len(direct_entries) >= 2048 or group_bytes >= 8388608:
+            entries.place(root, staged.joinpath(f"delta-{serial}"), group, direct_entries)?
+            serial += 1
+            group_bytes = 0
+    if len(group) + len(direct_entries) > 0:
+        entries.place(root, staged.joinpath(f"delta-{serial}"), group, direct_entries)?
+    drop(writes)
+    # 2. Journal keys settle later and join as their own ordered input, never overlapping the main cohorts.
+    mut history_order = FrameOrder.open(staged.joinpath("journal-changes"), 8 * PUBLICATION_PACK_BYTES, work)
     if len(observed.keys) > 0:
-        journal = observed.journal_writes(latest, pending.before, changes)?
+        journal = entries.journal_writes(latest, pending.before)?
         if len(journal) > 0:
             journal_data, journal_frames = encoded_frames(journal)?
             history = install_segment(root, staged.joinpath("journal.seg"), journal_data)?
             drop(journal_data)
-            changes.extend(leaf_entries(journal_frames, history))
-        drop(journal)
+            for entry in leaf_entries(journal_frames, history):
+                history_order.append(entry)?
+    # 3. Merge sorted changes through changed paths, holding only input and output page frontiers.
     paging = begin_work()
-    index = insert(root, latest.index, writer, changes).map_err(index_failure)?
+    stream = entries.finish(work)?
+    journal_stream = VisitStream.open(history_order, work)?
+    mut merging = PublicationIndex.open(root, staged.joinpath("pages"), stream, work, Some(journal_stream))?
+    index = merging.merge(latest.index)?
     record_work(Operation.StorePagesStage, staged.value, paging)
     publication_boundary("pages-staged")
     return Ok(index)
+
+
+def order_write_handles(mut writes: BorrowedMut[list[Rc[Write]]]) -> None:
+    """Sort handles in place; descending keys let pop drain increasing logical keys without copying payloads."""
+    mut handles = Vec.as_mut_slice(writes)
+    handles.sort_unstable_by(compare_write_keys)
+
+
+def compare_write_keys(left: Borrowed[Rc[Write]], right: Borrowed[Rc[Write]]) -> Ordering:
+    """Compare keys through their borrowed owners; no value, key or shared handle is cloned."""
+    let first: Borrowed[Write] = left.as_ref()
+    let second: Borrowed[Write] = right.as_ref()
+    if first.key < second.key:
+        return Ordering.Greater
+    if first.key > second.key:
+        return Ordering.Less
+    return Ordering.Equal
+
+
+class ViewEntries:
+    """The sorter and requested journal metadata owned by one view's staging operation."""
+
+    order: FrameOrder
+    observed: RecordObservations
+    journal: list[Entry] = []
+    prepared_segments: set[str] = set()
+    prepared_bytes: int = 0
+    work: WorkBudget
+
+    @staticmethod
+    pub def open(staged: Path, observed: RecordObservations, work: WorkBudget) -> Self:
+        """Keep the observation and sorter under their staging owner rather than threading parallel state."""
+        return ViewEntries(
+            order=FrameOrder.open(staged.joinpath("changes"), 8 * PUBLICATION_PACK_BYTES, work, ordered=true),
+            observed=observed, work=work,
+        )
+
+    pub def journal_writes(self, latest: Snapshot, before: Dict[str, str]) -> Result[list[Rc[Write]], StoreError]:
+        """Derive journal writes from the observed subset after every delta has been installed."""
+        return self.observed.journal_writes(latest, before, self.journal)
+
+    pub def finish(mut self, work: WorkBudget) -> Result[VisitStream, StoreError]:
+        """Release journal and promoted-group inventories before transferring the bounded sorter to its sole reader."""
+        drop(take(self.journal))
+        drop(take(self.prepared_segments))
+        self.work.release(take(self.prepared_bytes))?
+        return VisitStream.open(self.order, work)
+
+    pub def place(
+        mut self, root: Path, staged: Path, mut group: list[Rc[Write]], mut direct: list[Entry],
+    ) -> Result[None, StoreError]:
+        """Order one bounded cohort's new frames and payload-free entries together before the monotone stream."""
+        mut rows = place_delta(root, staged, group)?
+        rows.extend(take(direct))
+        charge = sum([inventory_bytes(entry.key) + 512 for entry in rows])
+        self.work.reserve(3 * charge, "publication group key ordering")?
+        ordered = sorted_entries(rows)
+        for entry in ordered:
+            self.include(entry)?
+        drop(ordered)
+        drop(rows)
+        return self.work.release(3 * charge)
+
+    pub def include(mut self, entry: Entry) -> Result[None, StoreError]:
+        """Retain journal metadata only for requested keys; the sorter owns every other entry."""
+        if entry.key in self.observed.keys:
+            mut observed_entry = entry.clone()
+            if is_removal(entry):
+                observed_entry.location = None
+            self.journal.append(observed_entry)
+        return self.order.append(entry)
+
+    pub def prepared_entry(
+        mut self, root: Path, staged: Path, key: str, location: Location, owner: Option[PreparedPayload],
+    ) -> Result[Entry, StoreError]:
+        """Promote each prepared group once and return its entry for bounded cohort ordering."""
+        checked = match owner:
+            Some(found) => found
+            None =>
+                return Err(failure(
+                    StoreFailure.Integrity, key,
+                    f"{PENDING_PAYLOAD_CODE}: prepared segment {location.segment} lost its checked owner"
+                    + "; retain the store and retry the producer",
+                ))
+        if location.segment not in self.prepared_segments:
+            charge = inventory_bytes(location.segment)
+            self.work.reserve(charge, "pending publication segment names")?
+            placed = promote_pending(root, staged.joinpath("prepared.seg"), location.segment, checked)
+            if let Err(error) = placed:
+                self.work.release(charge)?
+                return Err(error)
+            self.prepared_segments.add(location.segment)
+            self.prepared_bytes += charge
+        return Ok(Entry(key=key, location=Some(location), child=""))
+
 
 pub def place_delta(root: Path, staged: Path, mut frames: list[Rc[Write]]) -> Result[list[Entry], StoreError]:
     """Install frames once, drain their owning list, and return only entries before the caller stages index pages."""
@@ -87,14 +202,14 @@ def shared_entry(root: Path, staged: Path, write: Borrowed[Rc[Write]]) -> Result
     let value: Borrowed[Write] = write.as_ref()
     if value.kind != KIND_VALUE:
         return Err(failure(StoreFailure.Format, value.key, "only values can share a payload"))
-    digest = frame_digest(b"", value)
+    digest = frame_digest(b"", value)?
     name = hexlify(digest)
     location = Location.shared_value(name, value.payload_length(), digest)
     target = root.joinpath("segments").joinpath(f"{name}.seg")
     if target.is_file():
         match read_frame(root, value.key, location)?:
             Lookup.Found(found) =>
-                if not matches_payload(value, found.view):
+                if not matches_payload(value, found.view)?:
                     return Err(failure(StoreFailure.Integrity, value.key, "shared payload digest collision"))
             _ => return Err(failure(StoreFailure.Integrity, value.key, "shared payload is missing"))
     else:

@@ -2,10 +2,11 @@
 
 from rust::std::mem import drop, take
 from rust::std::vec import Vec
-from loaf.store.files import StoreError, begin_work, index_failure, io_failure, record_work
+from loaf.store.files import StoreError, begin_work, failure, index_failure, io_failure, record_work
 from loaf.store.index import FANOUT, Entry, IndexCursor, cursor_page_bytes, sorted_entries
 from loaf.store.packed_index import OrderedIndex, ordered_frontier_bytes
 from loaf.store.path import StorePath as Path
+from loaf.store.failure_kind import StoreFailure
 from loaf.store.work_budget import WorkBudget, inventory_bytes
 from loaf.trace.schema import Operation
 
@@ -47,14 +48,32 @@ pub class FrameOrder:
     runs: list[FrameRun] = []
     run_bytes: int = 0
     serial: int = 0
+    ordered: bool = false
+    previous: Option[str] = None
+    previous_bytes: int = 0
 
     @staticmethod
-    pub def open(root: Path, limit: int, work: WorkBudget) -> Self:
-        """Use available sorting space for rows, reserving room for three row owners and the output/frontier."""
-        return FrameOrder(root=root, limit=limit, work=work)
+    pub def open(root: Path, limit: int, work: WorkBudget, ordered: bool = false) -> Self:
+        """Bound unsorted cohorts or validate publication order; ordered rows transfer without merge rewrites."""
+        return FrameOrder(root=root, limit=limit, work=work, ordered=ordered)
 
     pub def append(mut self, entry: Entry) -> Result[None, StoreError]:
         """Keep a row once; flush the current bounded run before admitting the row that would exceed it."""
+        if self.ordered:
+            if let Some(previous) = self.previous:
+                if entry.key <= previous:
+                    return Err(failure(
+                        StoreFailure.Format, entry.key,
+                        "INCAN-I0108: ordered publication input repeats or decreases"
+                        + "; retain the store and report the producer",
+                    ))
+            previous_bytes = inventory_bytes(entry.key)
+            self.work.reserve(previous_bytes, "ordered publication predecessor")?
+            prior = take(self.previous)
+            drop(prior)
+            self.work.release(self.previous_bytes)?
+            self.previous = Some(entry.key)
+            self.previous_bytes = previous_bytes
         charge = inventory_bytes(entry.key) + 512
         # Three row owners coexist during sorting. Keep output/frontier room before choosing the next cohort;
         # a source page still held by the caller reduces it. Tiny fixed cohorts otherwise cause avoidable merges.
@@ -79,21 +98,26 @@ pub class FrameOrder:
             return self.fold()
         return Ok(None)
 
-    def destination(mut self) -> Path:
+    def destination(mut self, kind: str = "run") -> Path:
         """Allocate one scratch directory name without registering or publishing a store view."""
         self.serial += 1
-        return self.root.joinpath(f"run-{self.serial}")
+        return self.root.joinpath(f"{kind}-{self.serial}")
 
     def flush(mut self) -> Result[None, StoreError]:
-        """Sort one bounded input buffer, write it once and release its rows before retaining the run descriptor."""
+        """Write one bounded cohort once; only general inputs need sorting before its rows are released."""
         if len(self.rows) == 0:
             return Ok(None)
-        rows = take(self.rows)
+        mut rows = take(self.rows)
         charge = self.row_bytes.clone()
         self.row_bytes = 0
         self.largest_row = 0
-        self.work.reserve(2 * charge, "selected frame sorting")?
-        ordered = sorted_entries(rows)
+        sorting = match self.ordered:
+            true => 0
+            false => 2 * charge
+        self.work.reserve(sorting, "selected frame sorting")?
+        ordered = match self.ordered:
+            true => take(rows)
+            false => sorted_entries(rows)
         destination = self.destination()
         clock = begin_work()
         mut writer = OrderedIndex.open(destination, self.limit // 8, self.work)?
@@ -104,10 +128,10 @@ pub class FrameOrder:
             root=destination, index=index, height=writer.height, pack_bytes=writer.largest_pack(),
             page_bytes=writer.largest_page(), count=writer.count,
         )
-        record_work(Operation.StorePagesStage, destination.value, clock, bytes=writer.bytes(), records=writer.files())
+        record_work(Operation.StorePagesStage, destination.value, clock, bytes=writer.bytes(), records=writer.count)
         drop(ordered)
         drop(rows)
-        self.work.release(3 * charge)?
+        self.work.release(charge + sorting)?
         owned = run.owned_bytes()
         self.work.reserve(owned, "selected frame runs")?
         self.run_bytes += owned
@@ -168,6 +192,23 @@ pub class FrameOrder:
         self.fold()?
         return self.fold_tail(true)
 
+    pub def take_ordered(
+        mut self,
+    ) -> Result[Option[tuple[list[FrameRun], int, list[Entry], int]], StoreError]:
+        """Transfer disjoint runs and the bounded final rows; the tail needs no private write or merge."""
+        if not self.ordered:
+            return Ok(None)
+        previous = take(self.previous)
+        drop(previous)
+        self.work.release(take(self.previous_bytes))?
+        runs = take(self.runs)
+        rows = take(self.rows)
+        run_bytes = take(self.run_bytes)
+        row_bytes = take(self.row_bytes)
+        self.largest_row = 0
+        return Ok(Some((runs, run_bytes, rows, row_bytes)))
+
+
     pub def take_memory(mut self) -> Result[Option[tuple[list[Entry], int]], StoreError]:
         """Transfer an unspilled sorted buffer and its reservation to a bounded stream owner."""
         if len(self.runs) > 0:
@@ -209,7 +250,7 @@ pub class FrameOrder:
 
     def merge(mut self, left: FrameRun, right: FrameRun) -> Result[FrameRun, StoreError]:
         """Own two complete cursor paths and one bounded output; release paths even when a read fails."""
-        destination = self.destination()
+        destination = self.destination("merge")
         mut writer = OrderedIndex.open(destination, self.limit // 8, self.work)?
         charge = left.cursor_bytes() + right.cursor_bytes()
         self.work.reserve(charge, "selected frame merge readers")?
