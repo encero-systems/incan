@@ -11,12 +11,19 @@ from error_text import intake_result
 pub def source_for(
     selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
 ) -> Result[Path, str]:
-    """Choose from the enrolled issuer's compatible source versions before ordinary feature activation."""
+    """
+    Choose from the enrolled issuer's compatible source versions before ordinary feature activation. A refused version
+    is passed over; when no other satisfies the requirement, or the refused version is the one the lock records for it,
+    the error names its refusal.
+    """
     requirement = match edge.version_requirement:
         Some(stated) => stated
         None => return Err(f"{parent.project}: registry dependency `{edge.alias}` has no version requirement")
     mut selected: Option[IssuedSourceCandidate] = None
     mut versions: set[str] = set()
+    mut refused = ""
+    mut locked_refusal = ""
+    mut locked = false
     mode = selection.mode
     lowest = mode == "lowest" or (mode == "lowest-direct" and parent.project == selection.project)
     for candidate in selection.candidates:
@@ -27,6 +34,12 @@ pub def source_for(
         if candidate.version in versions:
             return Err(f"{edge.package} {candidate.version}: more than one admitted source revision was offered")
         versions.add(candidate.version)
+        if candidate.refusal != "":
+            refused = f"; {candidate.refusal}"
+            if candidate.recorded:
+                locked_refusal = candidate.refusal
+            continue
+        locked = locked or candidate.recorded
         match selected:
             Some(previous) =>
                 order = compare_version_order(parse_version(candidate.version)?, parse_version(previous.version)?)
@@ -34,6 +47,8 @@ pub def source_for(
                     selected = Some(candidate)
             None =>
                 selected = Some(candidate)
+    if locked_refusal != "" and not locked:
+        return Err(f"{parent.project}: the lock records a refused version of {edge.package}: {locked_refusal}")
     match selected:
         Some(found) => return Ok(found.root)
-        None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}")
+        None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}{refused}")

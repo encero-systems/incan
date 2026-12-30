@@ -16,6 +16,8 @@ from doctor import DOCTOR_USAGE, doctor_help
 from checked_metadata import API_USAGE, MODEL_USAGE, REGISTRY_USAGE, MetadataView, metadata_help
 from library_facts_inspection import FACTS_USAGE
 from feature_inspection import FEATURES_USAGE, features_help
+from publish_command import PUBLISH_USAGE
+from yank_command import YANK_USAGE
 
 # The project commands both surfaces run follow the invoked surface's name.
 const RUN_OPERANDS: str = "run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]"
@@ -74,6 +76,8 @@ pub def usage(surface: str) -> str:
                 DEPENDENCY_USAGE,
                 UPDATE_USAGE,
                 TRUST_USAGE,
+                PUBLISH_USAGE,
+                YANK_USAGE,
                 NEW_USAGE,
                 INIT_USAGE,
                 VERSION_USAGE,
@@ -156,6 +160,22 @@ pub def command_help(surface: str, command: str, arguments: list[str]) -> Option
         )
     elif command == "trust" and requested(arguments):
         return Some(render(TRUST_USAGE, [], "oven trust add publisher acme"))
+    elif command == "publish" and requested(arguments, ["--output", "--mirror"]):
+        return Some(
+            publication_help(
+                PUBLISH_USAGE,
+                "--output DIR    Write the source Loaf here (default target/publication).",
+                "oven publish --mirror ../mirror",
+            ),
+        )
+    elif command == "yank" and requested(arguments, ["--reason", "--output", "--mirror"]):
+        return Some(
+            publication_help(
+                YANK_USAGE,
+                "--output DIR    Write the request here (default the current directory).",
+                'oven yank acme/widgets 0.4.0 --reason "panics on empty input"',
+            ),
+        )
     elif (
         command == "bakery"
         and len(arguments) > 0
@@ -387,3 +407,18 @@ def env_help_requested(arguments: list[str]) -> bool:
         if nested_help(arguments, subcommand, ["--format", "--project"]):
             return true
     return false
+
+
+def publication_help(synopsis: str, output: str, example: str) -> str:
+    """Help for `oven publish` and `oven yank`, which share their hand-off options."""
+    return render(
+        synopsis,
+        [
+            f"  {output}",
+            "  --mirror DIR    Hand it to the local registry mirror DIR (its keys/root and typed index).",
+            "  --dry-run       Prepare and verify only; nothing is sent.",
+            "  Without --mirror, it is a dry run unless the publishing workflow's OpenID Connect identity is",
+            "  available; this toolchain sends nothing to a hosted registry itself.",
+        ],
+        example,
+    )

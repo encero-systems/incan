@@ -9,6 +9,7 @@ from rust::std::str import from_utf8
 from files import json_text, make_directory, read
 from freshness_fixtures import write
 from json_fields import required_text
+from pub::incan_registry_contract import INSTALLED_REGISTRY
 from native_closure_input import NativeClosureInput, native_bindings
 from native_references import (
     NATIVE_CLOSURE_SCHEMA,
@@ -88,7 +89,7 @@ rebuild_dep = { path = "../library" }
     assert result.status.success(), diagnostics
     notices = [line for line in diagnostics.split("\n") if "Setting aside stale native closure" in line]
     assert len(notices) == 1, diagnostics
-    assert closure.0 in notices[0] and removed.joinpath("closure.json").0 in notices[0], notices[0]
+    assert closure.0 in notices[0] and removed.joinpath(INSTALLED_REGISTRY).0 in notices[0], notices[0]
     assert str(from_utf8(result.stdout).map_err((error) => str(error))?) == "17\n"
     rebuilt = native_bindings(closure, NativeClosureInput())?
     serde = [path for name, path in rebuilt if name == "serde"]

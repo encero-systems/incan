@@ -212,7 +212,11 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     scripts = '[project.scripts]\nmain = "src/main.incn"\ntoolchain-native = "src/toolchain_native.incn"\n'
     fixture_file(repo.joinpath("workspaces/oven/loaf.toml"),
         '[project]\nname = "oven"\n' + scripts + '[dependencies]\nhelper = { path = "../../loaves/helper" }\n'
-        + 'platform = { path = "../../loaves/platform" }\n')?
+        + 'platform = { path = "../../loaves/platform" }\n'
+        + 'contract = { path = "../../loaves/toolchain/incan_registry_contract" }\n')?
+    contract = repo.joinpath("loaves/toolchain/incan_registry_contract")
+    fixture_file(contract.joinpath("loaf.toml"), "# contract\n")?
+    fixture_file(contract.joinpath("src/lib.incn"), "seed contract\n")?
     fixture_file(repo.joinpath("workspaces/oven/src/toolchain_native.incn"), "def main() -> Result[None, str]:\n")?
     fixture_file(repo.joinpath("scripts/relink_bootstrap/main.incn.in"), "bootstrap entry\n")?
     fixture_file(repo.joinpath("workspaces/oven/src/registry_index_reader.incn"), "seed index reader\n")?
@@ -257,6 +261,18 @@ def test_bootstrap_projects_only_the_selected_local_support_closure() -> Result[
     own = io_result(projected.joinpath("kernel/authority").resolve())?
     through = io_result(projected.joinpath("platform").resolve())?.joinpath("../kernel/authority")
     assert io_result(through.resolve())?.0 == own.0, "the Platform reaches a second copy of a kernel Loaf"
+
+    # The scripts are the checkout's, so the registry contract they import is too, committed or not; every other Loaf
+    # still comes from the named seed commit.
+    shared = projected.joinpath("toolchain/incan_registry_contract/src")
+    fixture_file(contract.joinpath("src/lib.incn"), "later contract\n")?
+    fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "later binding\n")?
+    git(repo, ["commit", "--quiet", "-am", "later sources"])?
+    fixture_file(contract.joinpath("src/added.incn"), "live addition\n")?
+    _ = prepare_bootstrap(location, installed, "HEAD~1")?
+    assert read(shared.joinpath("lib.incn"))? == "later contract\n"
+    assert read(shared.joinpath("added.incn"))? == "live addition\n"
+    assert read(projected.joinpath("binding/src/lib.rs"))? == "binding source\n"
 
     fixture_file(repo.joinpath("loaves/binding/src/lib.rs"), "live binding\n")?
     fixture_file(repo.joinpath("loaves/helper/loaf.toml"),

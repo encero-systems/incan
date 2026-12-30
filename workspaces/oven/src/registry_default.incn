@@ -1,0 +1,21 @@
+"""The canonical registry an installed toolchain pins by itself, without any registration (RFC 125)."""
+
+from registry_units import RegistryUnit, RegistryUnits
+
+
+pub def installed_archive_writers(admitted: RegistryUnits) -> list[RegistryUnit]:
+    """The installation's own choice of the archive writer, whose recorded issuer pins the canonical registry."""
+    return [
+        unit
+        for unit in admitted.units
+        if (
+            unit.loaf == "crates-io/ar_archive_writer" and unit.version == "0.5.3" and unit.registry != ""
+            and unit.domain == "target" and unit.source_digest != "" and unit.recorded
+            and (unit.domain, unit.entry) in admitted.installation_bindings
+        )
+    ]
+
+
+pub def default_registries(admitted: RegistryUnits) -> list[str]:
+    """The ids of the registries this installation pins by itself, sorted; none for an installation without units."""
+    return sorted(list(set([unit.registry for unit in installed_archive_writers(admitted)])))

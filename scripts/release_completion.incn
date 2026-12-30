@@ -1,0 +1,91 @@
+"""The end of a passed release: what a release that publishes still requires, its cleanup and its final receipt."""
+
+from check_support import io_result
+from release_continuation import complete_step, completed_record
+from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
+from release_helpers import ReleaseTreeBytes, record_release_tree_bytes
+from release_receipt_record import ReceiptDriver, ReceiptInstallation
+from release_receipts import phase, write_receipt
+from release_run import ReleaseRun
+from release_seed import STAGE_INSTALLED
+from release_steps import has_step_records
+from release_support import Counts, ReleaseOptions, release_rust_cache_root, tree_bytes
+from release_verification import remove_passing_work_trees
+
+
+pub def publishes(options: ReleaseOptions) -> bool:
+    """Whether this run is the publishing workflow's last check: installed verification of the bundle it signed."""
+    return options.verified_bundle != "" and not options.pinned
+
+
+pub def require_staged_feed(options: ReleaseOptions, oven_tests: Option[OvenTestTotals]) -> Result[None, str]:
+    """Refuse a release that publishes unless its Oven tests read the registry's own staged feed whole."""
+    if not publishes(options):
+        return Ok(None)
+    if let Some(totals) = oven_tests:
+        if totals.staged_feed_checked:
+            return Ok(None)
+    return Err("the registry's staged feed was not checked, and a release that publishes requires it")
+
+
+pub def complete_receipt(
+    run: ReleaseRun, counts: Option[Counts], installation: ReceiptInstallation, driver: ReceiptDriver,
+) -> Result[None, str]:
+    """
+    Measure the full run, remove passing-only work trees unless retained, and publish final evidence. The receipt says
+    whether the registry's staged feed was read whole, and a release that publishes is refused when it was not.
+    """
+    mut oven_tests: Option[OvenTestTotals] = None
+    # A stage installs its archive without installed CI, so its output has no `ci` folder to read.
+    if not run.options.build_stage:
+        runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
+        if len(runs) == 1 and runs[0].joinpath(OVEN_TEST_TOTALS).is_file():
+            oven_tests = Some(OvenTestTotals.read(runs[0].joinpath(OVEN_TEST_TOTALS))?)
+            _ = io_result(
+                runs[0].joinpath(OVEN_TEST_TOTALS).copy(run.paths.output.joinpath(OVEN_TEST_TOTALS), true, true),
+            )?
+    require_staged_feed(run.options, oven_tests)?
+    before_cleanup = measure_release_tree_bytes(run)?
+    record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "before-cleanup/", before_cleanup)?
+    phase(run, "cleanup")?
+    if not run.options.keep_trees:
+        remove_passing_work_trees(run.paths, run.options.retain_verified_home or run.options.build_stage)?
+    retained = measure_release_tree_bytes(run)?
+    record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "", retained)?
+    mut reached = "complete"
+    if run.options.build_stage:
+        reached = STAGE_INSTALLED
+    elif counts.is_none():
+        reached = "packed"
+    write_receipt(run, reached, "passed", Some(0), counts, oven_tests, Some(retained), installation, driver)?
+    # A passed release that recorded its steps has nothing left to continue; a new invocation on it is refused.
+    if has_step_records(run.paths.output):
+        return complete_step(run, completed_record())
+    return Ok(None)
+
+
+def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]:
+    """Walk each release-owned output tree once and return its logical regular-file bytes."""
+    build_home = tree_bytes(run.paths.home)?
+    source = tree_bytes(run.paths.source)?
+    verification_source = tree_bytes(run.paths.output.joinpath("verification-source"))?
+    # The relocated Rust lives inside the verification home; each byte is counted once.
+    relocated_rust = tree_bytes(release_rust_cache_root(run.paths.output.joinpath("verification-home")))?
+    verification_home = tree_bytes(run.paths.output.joinpath("verification-home"))? - relocated_rust
+    lane = tree_bytes(run.paths.lane)?
+    bundle = tree_bytes(run.paths.bundle)?
+    ci = tree_bytes(run.paths.output.joinpath("ci"))?
+    total = build_home + source + verification_source + verification_home + relocated_rust + lane + bundle + ci
+    return Ok(
+        ReleaseTreeBytes(
+            build_home=build_home,
+            source=source,
+            verification_source=verification_source,
+            verification_home=verification_home,
+            relocated_rust=relocated_rust,
+            lane=lane,
+            bundle=bundle,
+            ci=ci,
+            total=total,
+        ),
+    )

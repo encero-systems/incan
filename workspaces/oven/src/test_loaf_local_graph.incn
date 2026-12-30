@@ -28,6 +28,7 @@ from toolchain import NativeCrate, Toolchain
 from toolchain_native import retain_support_facet
 from toolchain_support_plan import select_support_facets
 from error_text import intake_result, json_result
+from installed_registry_fixtures import write_receipt
 from pub::incan_platform.error_text import io_result
 from pub::incan_registry_contract.declared_supply import RegistryOffer
 from pub::incan_registry_contract.registry_offers import index_offers
@@ -549,11 +550,7 @@ def registry_product(catalog: Path, entry: str, payload: str) -> Result[Registry
     artifact = catalog.joinpath(relative)
     make_directory(artifact.parent())?
     write(artifact, payload)?
-    external = JsonValue.object(
-        {"path": JsonValue.string(relative), "payload_digest": JsonValue.string(file_digest(artifact)?)},
-    )
-    receipt = JsonValue.object({"externs": JsonValue.object({entry: external})})
-    write(catalog.joinpath("closure.json"), json_text(receipt)?)?
+    write_receipt(catalog, entry, relative, file_digest(artifact)?)?
     mut unit = registry_fixture("serde", entry, [], [])
     unit.artifact = artifact.0
     unit.directory = artifact.parent().0

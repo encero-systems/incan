@@ -24,6 +24,7 @@ from native_build import (
 )
 from release_support import digest
 from release_residents import ReleaseResidents
+from installed_registry_files import select_seed_registry
 from relink_registry import declare_tree_registry, registry_publication_context
 from release_registry_supply import publish_registry_supply
 from release_helpers import host_target
@@ -280,6 +281,8 @@ pub def publish_candidate_registry(
     context: NativeContext, seed: Path, seed_source: str, helper: Path,
 ) -> Result[None, str]:
     """Complete the retained provider home's registry supply without republishing its support or standard closure."""
+    # The pair ran on its home's own copy of the seed's registry; the candidate's is prepared from the seed's.
+    select_seed_registry(context.toolchain_directory(), seed)?
     supply, index, scratch = declare_tree_registry(context, seed, seed_source)?
     publication = registry_publication_context(context, scratch)
     if publish_registry_supply(publication, host_target()?, supply, index)?:

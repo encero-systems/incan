@@ -36,7 +36,7 @@ pub const STAGE_INSTALLATION: str = "stage"
 # A stage's receipt is written by the stage commit's scripts and read by a later commit's: the family carries its
 # version, and the version rises with every change to the receipt's fields.
 const RECEIPT_FAMILY: str = "incan.ReleaseReceipt"
-const RECEIPT_VERSION: int = 1
+const RECEIPT_VERSION: int = 2
 const RECEIPT_REBUILD: str = "release again with this commit's release scripts (a stage: rebuild the stage)"
 const FIXED_POINT_RECEIPT_TYPE: str = "incan.ReleaseFixedPointReceipt"
 const COUNTS_TYPE: str = "incan.ContractCounts"
@@ -237,6 +237,7 @@ def receipt_fields(receipt: ReleaseReceipt) -> list[tuple[str, FieldValue]]:
         ("oven_tests_passed", count_field(receipt.oven_tests.passed)),
         ("oven_tests_failed", count_field(receipt.oven_tests.failed)),
         ("oven_tests_expected", count_field(receipt.oven_tests.expected)),
+        ("staged_feed_checked", flag_field(receipt.oven_tests.staged_feed_checked)),
         ("baseline_parity", flag_field(receipt.baseline_parity)),
         ("reference_release", text_field(receipt.reference_release)),
         ("reference_source_sha", text_field(receipt.reference_source_sha)),
@@ -330,6 +331,7 @@ pub def read_release_receipt(path: Path) -> Result[ReleaseReceipt, str]:
             passed=count_of(path, fields, "oven_tests_passed")?,
             failed=count_of(path, fields, "oven_tests_failed")?,
             expected=count_of(path, fields, "oven_tests_expected")?,
+            staged_feed_checked=flag_of(path, fields, "staged_feed_checked")?,
         ),
         baseline_parity=flag_of(path, fields, "baseline_parity")?,
         reference_release=text_of(path, fields, "reference_release")?,

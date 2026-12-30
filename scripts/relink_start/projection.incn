@@ -18,6 +18,8 @@ const NATIVE_MAIN: str = "def main() -> Result[None, str]:"
 const RUST_PIN_MODULE: str = "rust_release_pin.incn"
 # One original, checked against Oven's copy; the current scripts select their own index reader.
 const INDEX_READER_MODULE: str = "registry_index_reader.incn"
+# The Loaf the release scripts share with Oven, always exported from the tree the scripts are from.
+const SCRIPT_CONTRACT: str = "loaves/toolchain/incan_registry_contract"
 pub const BOOTSTRAP_PACKAGE: str = "incan_relink_bootstrap"
 # Where a projection keeps its copies of installed Platform sources, one per installed generation.
 const INSTALLED_PLATFORMS: str = "installed-platform"
@@ -263,6 +265,9 @@ def archive_support(repo: Path, root: Path, seed: str, generation: Path) -> Resu
     """
     Export the helper's selected local Loaves and overlay any live source edits. Returns the places of the Loaves the
     installed `generation` holds, each with its installed directory, which are linked rather than exported.
+
+    A named `seed` commit gives every exported Loaf but the registry contract. The scripts are always the checkout's,
+    and a commit may add to the contract what its scripts name, so the two are exported from one tree.
     """
     closure = support_paths(repo, seed, generation)?
     paths = closure.paths
@@ -271,10 +276,14 @@ def archive_support(repo: Path, root: Path, seed: str, generation: Path) -> Resu
         projected = root.joinpath(child)
         if projected.is_dir():
             io_result(projected.remove_tree())?
-    if seed != "":
-        archive_paths(repo, root, seed, paths)?
-        return Ok(closure.installed)
     head = command_text("git", ["-C", repo.0, "rev-parse", "HEAD"])?.strip()
+    if seed != "":
+        archive_paths(repo, root, seed, [path for path in paths if path != SCRIPT_CONTRACT])?
+        if SCRIPT_CONTRACT in paths:
+            contract = LiveSources.capture(repo, head, [SCRIPT_CONTRACT])?
+            archive_paths(repo, root, head, [SCRIPT_CONTRACT])?
+            contract.place(root)?
+        return Ok(closure.installed)
     remaining = paths + [f":(exclude,literal){name}" for name in closure.live_manifests.keys()]
     live = LiveSources.capture(repo, head, remaining)?
     committed = command_text(

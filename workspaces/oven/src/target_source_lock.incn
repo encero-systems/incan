@@ -17,9 +17,9 @@ from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import OvenResolution, RecordCodec, ResolutionRoots
 from std.tempfile import TemporaryDirectory
-from registry_index_reader import IndexReader
 from pub::incan_platform.error_text import io_result
 from bootstrap_source_activation import source_for
+from closure_operator_index import selected_operator_index
 from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
 from intake import ManifestReader
 from files import read_bytes, read_json
@@ -36,11 +36,14 @@ from loaf_local_graph import (
 from lock_format import (
     LockDependency, LockLoaf, LockToolchain, OvenLock, lock_path, read_lock, write_lock,
 )
-from project_lock import LockCommand, LockResult, reconcile_source_lock, relative_path, root_project, selected_mode
+from project_lock import (
+    LockCommand, LockResult, keeps_existing, reconcile_source_lock, relative_path, root_project, selected_mode,
+)
 from publication import publish_binary
 from project_files import discover_project_file
 from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
 from registry_release_reuse import ReleaseRegistryReuse, release_registry_reuse
+from registry_units import RegistryUnits
 from rust_registry import read_registry_units
 from rust_activation import DependencyDomain, TargetConfiguration
 from rust_target import target_configuration
@@ -67,12 +70,13 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
     plan = read_json(Path(named))?
     if required_text(plan, "schema")? != PLAN_SCHEMA:
         return Err(f"{named}: expected {PLAN_SCHEMA}")
-    index = Path(required_text(plan, "index")?)
-    reader = IndexReader.open(index)?
-    root = reader.authority
-    issuer = "sha256:" + root.registry
-    if not archive_digest(issuer):
-        return Err(f"{index.0}: the index projection names no registry root identity")
+    # The projection's root is joined to a pinned registry and its feed verified before any candidate is read.
+    toolchain = load_toolchain()?
+    mut installed = RegistryUnits(units=[], search=[])
+    if toolchain.registry_units != "":
+        installed = read_registry_units(Path(toolchain.registry_units), use_project_lock=false)?
+    selected = selected_operator_index(required_text(plan, "index")?, installed)?
+    issuer = selected.issuer
     mut candidates: list[LockedSource] = []
     for row in required_items(plan, "candidates")?:
         checksum = required_text(row, "checksum")?
@@ -83,10 +87,7 @@ pub def target_sources() -> Result[Option[TargetSources], str]:
             loaf=required_text(row, "loaf")?, version=required_text(row, "version")?, issuer=issuer,
             revision=int(revision), checksum=checksum,
         ))
-    return Ok(Some(TargetSources(
-        index=SourceIndex(root=index, issuer=issuer, reader=Some(reader)), candidates=candidates,
-        upstream=plan.get("upstream"),
-    )))
+    return Ok(Some(TargetSources(index=selected, candidates=candidates, upstream=plan.get("upstream"))))
 
 
 pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result[LockResult, str]:
@@ -112,7 +113,11 @@ pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result
         previous = Some(read_lock(path)?)
     manifests = stage_issued_manifests(plan.candidates, plan.index, scratch, previous)?
     mode = selected_mode(previous, command.mode)
-    selected = activate_target_sources(root, configuration, mode, manifests)?
+    # An explicit change of mode asks for another selection; every other lock keeps what the existing one records.
+    mut keeps = false
+    if let Some(known) = previous:
+        keeps = keeps_existing(known, command.mode, mode)
+    selected = activate_target_sources(root, configuration, mode, manifests, keeps)?
     # 2. A changed lock is published with the archive demands it makes.
     mut lock = carrier_lock(root, stamp, configuration, mode, selected)?
     changed = reconcile_source_lock(path, previous, lock, stamp.identity, command.check)?
@@ -196,11 +201,17 @@ def positive_decimal(text: str) -> bool:
 
 
 def activate_target_sources(
-    root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest],
+    root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest], keeps: bool,
 ) -> Result[IssuedSourceGraph, str]:
-    """Select every registry edge from the admitted candidates and unify its feature demands once from this root."""
+    """
+    Select every registry edge from the admitted candidates and unify its feature demands once from this root. With
+    `keeps`, a version the existing lock records stays the lock's own, so its refusal is not passed over.
+    """
     candidates = [
-        IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root)
+        IssuedSourceCandidate(
+            loaf=unit.source.loaf, version=unit.source.version, root=unit.root, refusal=unit.refusal,
+            recorded=keeps and unit.recorded,
+        )
         for unit in sources.values()
     ]
     selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates)

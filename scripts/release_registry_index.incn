@@ -4,12 +4,17 @@ from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import RegistryRequest
 from registry_index_reader import IndexPackage, IndexReader, IndexRow
-from check_support import json_result, read, required_items, write
+from check_support import io_result, json_result, read, required_items, write
 from native_build import NativeContext
 from release_archive_writer import ArchiveUnit, archive_unit, read_index_root, stage_registry_index
 from release_helpers import manifest_string, read_json
 from release_support import write_json
 from release_registry_records import read_resolution
+
+# Below a release's lane: the staged index's folder, the index itself and the target source plan that names it.
+pub const STAGED_SUPPLY: str = "registry-release-supply"
+pub const STAGED_INDEX: str = "index"
+pub const STAGED_PLAN: str = "target-sources.json"
 
 
 pub model RegistryIndex:
@@ -26,7 +31,7 @@ pub model RegistryIndex:
         """Bind the ordinary lock's selected sources to committed archive pins before any fetch."""
         mut units: list[ArchiveUnit] = []
         if seed:
-            # A seed Oven, which predates typed records, wrote the earlier JSON document.
+            # The pinned seed, which predates typed records, wrote the earlier JSON document.
             for row in required_items(read_json(resolution)?, "units")?:
                 unit = archive_unit(row, self.archives, self.issuer)?
                 if manifest_string(row, "archive_digest")? != unit.checksum:
@@ -96,10 +101,14 @@ pub class RegistryIndexPins:
         ))
 
     pub def members(self) -> Result[list[str], str]:
-        """Name the files this release must authenticate in the pinned index commit."""
-        mut members: list[str] = ["keys"]
+        """
+        Name the files this release must authenticate in the pinned index commit: the root, the audit feed, and each
+        package page and version with the signed statements Oven verifies them by before reading them.
+        """
+        mut members: list[str] = ["keys", "audit/v2"]
         for loaf in self.names:
             members.append(f"index/{loaf}")
+            members.append(f"index/{loaf}.statement")
         for loaf in sorted(self.packages.keys()):
             for version in sorted(json_result(self.packages[loaf].expect_object())?.keys()):
                 members.append(f"{loaf}/{version}")
@@ -137,8 +146,8 @@ pub def prepare_index(context: NativeContext, root: Path, pins: JsonValue) -> Re
         context, root, issuer, manifest_string(snapshot, "index_commit")?, manifest_string(snapshot, "index_tree")?,
         pinned.members()?, "registry-supply",
     )?
-    index, sources = pinned.select(root.joinpath("index"), issuer, admitted_root)?
-    write_json(root.joinpath("target-sources.json"), sources)?
+    index, sources = pinned.select(root.joinpath(STAGED_INDEX), issuer, admitted_root)?
+    write_json(root.joinpath(STAGED_PLAN), sources)?
     return Ok(index)
 
 
@@ -149,9 +158,25 @@ pub def reopen_index(root: Path, pins: JsonValue) -> Result[RegistryIndex, str]:
     """
     snapshot = json_result(pins.require("archive_writer_bootstrap"))?
     issuer = manifest_string(snapshot, "registry")?
-    projection = root.joinpath("index")
+    projection = root.joinpath(STAGED_INDEX)
     index, _ = RegistryIndexPins.read(pins)?.select(projection, issuer, read_index_root(projection, issuer)?)?
     return Ok(index)
+
+
+pub def staged_feed_plan(lane: Path) -> Option[Path]:
+    """The plan of the index a release staged in its lane, which holds the registry's own feed; none without one."""
+    plan = lane.joinpath(STAGED_SUPPLY).joinpath(STAGED_PLAN)
+    if plan.is_file():
+        return Some(plan)
+    return None
+
+
+pub def stage_feed_index(context: NativeContext, pins: JsonValue) -> Result[None, str]:
+    """Stage the pinned index for a release that builds nothing, so its installed verification has the feed to read."""
+    root = context.lane.joinpath(STAGED_SUPPLY)
+    io_result(root.mkdir(true, false))?
+    _ = prepare_index(context, io_result(root.resolve())?, pins)?
+    return Ok(None)
 
 
 def declared_alternatives(

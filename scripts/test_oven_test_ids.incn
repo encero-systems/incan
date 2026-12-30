@@ -1,7 +1,8 @@
 """Verify the Oven test gate's expected ids on a host: restricted ids follow their rows, and each mismatch shows."""
 
 from oven_test_ids import expected_on_host, file_lines
-from oven_test_program import summarize
+from oven_test_permissions import STAGED_FEED_TEST, staged_feed_options, without_staged_feed
+from oven_test_program import parse_options, summarize
 
 const LISTED: str = "test_a.incn::test_any\ntest_b.incn::test_mac\ntest_c.incn::test_both\n"
 const ONLY_ON: str = "test_b.incn::test_mac\tmacos\ntest_c.incn::test_both\tlinux,macos\n"
@@ -48,6 +49,26 @@ def test_an_unlisted_id_that_does_not_run_fails_the_gate() -> Result[None, str]:
     summary = summarize(log, expected_on_host(LISTED, ONLY_ON, "linux")?)?
     assert summary.failed == 0 and summary.passed_ids == ["test_c.incn::test_both"]
     assert summary.passed_ids != summary.expected_ids
+    return Ok(None)
+
+
+def test_the_staged_feed_test_is_required_exactly_when_the_run_names_a_plan() -> Result[None, str]:
+    """
+    Without a plan the test is neither collected nor expected, so a skip is not counted as a pass. With one it is
+    collected and expected, so a run that skips it fails the gate.
+    """
+    listed = ["test_a.incn::test_any", str(STAGED_FEED_TEST)]
+    assert without_staged_feed(listed, "") == ["test_a.incn::test_any"]
+    assert without_staged_feed(listed, "/index/plan") == listed
+    assert staged_feed_options("test_registry_feed_whole.incn", "") == []
+    assert staged_feed_options("test_registry_feed_whole.incn", "/index/plan") == ["--feature", "staged-registry-feed"]
+    assert staged_feed_options("test_a.incn", "/index/plan") == []
+    skipped = summarize("test_a.incn::test_any PASSED\n", without_staged_feed(listed, "/index/plan"))?
+    assert skipped.passed_ids != skipped.expected_ids
+    assert parse_options(["oven", "evidence"], "", 1, 0)?.staged_feed == ""
+    assert parse_options(["oven", "evidence", "--staged-feed", "/"], "", 1, 0)?.staged_feed == "/"
+    assert parse_options(["oven", "evidence", "--staged-feed"], "", 1, 0).is_err()
+    assert parse_options(["oven", "evidence", "--staged-feed", "/no/such/plan"], "", 1, 0).is_err()
     return Ok(None)
 
 

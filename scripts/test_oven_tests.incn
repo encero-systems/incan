@@ -20,6 +20,7 @@ from release_gate_totals import OVEN_TEST_TOTALS, OvenTestTotals
 from release_residents import ReleaseResidents
 from release_trace import ReleaseTrace
 from oven_test_ids import list_difference
+from oven_test_permissions import STAGED_FEED_TEST
 from oven_test_program import (
     CUSTODY_INTERVAL_MS,
     HEADROOM_BYTES,
@@ -283,6 +284,11 @@ def test_summary_totals_are_a_typed_record_read_back_whole() -> Result[None, str
     summary.totals().write(path)?
     totals = OvenTestTotals.read(path)?
     assert totals.passed == 1 and totals.failed == 1 and totals.expected == 3
+    assert not totals.staged_feed_checked
+    whole = summarize(STAGED_FEED_TEST + " PASSED\n", [STAGED_FEED_TEST])?
+    assert whole.totals().staged_feed_checked
+    skipped = summarize(STAGED_FEED_TEST + " SKIPPED\n", [])?
+    assert not skipped.totals().staged_feed_checked
     write(directory.path(), OVEN_TEST_TOTALS, read(path)?.replace("\n", "\n\n"))?
     match OvenTestTotals.read(path):
         Ok(_) => return Err("a record outside its canonical text was read")

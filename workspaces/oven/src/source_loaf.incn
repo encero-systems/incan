@@ -5,8 +5,9 @@ from std.fs import Path
 from files import make_directory
 from lock_format import OvenLock, read_lock_text
 from loaf_source_manifest import archive_manifest, selection_of
-from loaf_sources import SourceArchiveKind, loaf_archive_entries, loaf_sources
+from loaf_sources import LoafSelection, SourceArchiveKind, loaf_archive_entries, loaf_sources
 from manifest_intent import decoded_manifest
+from manifest_models import ManifestSnapshot
 from publication import publish_binary
 from source_archive_codec import TarEntry, encoded_archive_digest, read_archive, write_archive
 from error_text import intake_result
@@ -23,15 +24,27 @@ pub model SourceLoaf:
     pub lock: Option[OvenLock]
 
 
-pub def create_source_loaf(
-    project: Path, workspace_lock: Path, output: Path, adopted: bool,
-) -> Result[SourceLoaf, str]:
+pub model SelectedArchive:
+    """One Loaf's checked archive entries, the manifest bytes they carry and the closure lock among them."""
+
+    pub selection: LoafSelection
+    pub snapshot: ManifestSnapshot
+    pub entries: list[TarEntry]
+    pub manifest: bytes
+    pub lock: Option[OvenLock]
+    # The canonical source selection found a Rust library or binary entry.
+    pub has_rust_crates: bool = false
+
+
+pub def select_source_loaf(
+    project: Path, workspace_lock: Option[Path], kind: SourceArchiveKind,
+) -> Result[SelectedArchive, str]:
     """
-    Publish the same files admission selects, with the selected Loaf's closure inside its archive digest.
+    Select the files admission selects, with the selected Loaf's closure lock, as checked archive entries.
 
     1. Select the manifest and facet files through admission's shared selection boundary.
-    2. Retain the checked publication closure; adopted sources resolve nothing and carry no lock.
-    3. Publish one canonical tar and return the already checked facts without decoding them again.
+    2. Retain the checked closure; adopted sources resolve nothing and carry no lock. Without a named lock file the
+       lock is the one the Loaf's workspace or project owns.
     """
     # 1. The manifest's one byte snapshot also supplies inherited identity normalization.
     root = io_result(project.resolve())?
@@ -39,12 +52,9 @@ pub def create_source_loaf(
     raw = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
     snapshot = intake_result(decoded_manifest(raw, path.0))?
     mut selection = selection_of(root, snapshot)?
-    selection.lock_source = Some(workspace_lock)
-    selection.kind = match adopted:
-        true => SourceArchiveKind.Adopted
-        false => SourceArchiveKind.Published
-    version = selection.intent.version
-    manifest = archive_manifest(snapshot, version)?
+    selection.lock_source = workspace_lock
+    selection.kind = kind
+    manifest = archive_manifest(snapshot, selection.intent.version)?
     sources = loaf_sources(selection)?
     # 2. Selection checked registry policy before erasing the selected root's original provenance.
     mut carried: Option[OvenLock] = None
@@ -54,13 +64,41 @@ pub def create_source_loaf(
         root, sources.files, manifest, sources.lock, names=Some(sources.names),
         crate_roots=sources.crate_roots, c_files=sources.c_files,
     )?
-    # 3. Both producers use the codec's canonical bytes and digest; no other archive layout is accepted.
-    archive = write_archive(entries)?
+    return Ok(SelectedArchive(
+        selection=selection, snapshot=snapshot, entries=entries, manifest=manifest, lock=carried,
+        has_rust_crates=len(sources.crate_roots.files) > 0,
+    ))
+
+
+pub def create_source_loaf(
+    project: Path, workspace_lock: Path, output: Path, adopted: bool,
+) -> Result[SourceLoaf, str]:
+    """
+    Publish the same files admission selects, with the selected Loaf's closure inside its archive digest.
+
+    1. Select the checked entries through the shared selection (`select_source_loaf`).
+    2. Publish one canonical tar and return the already checked facts without decoding them again.
+    """
+    # 1. An adopted archive carries no lock; a published one carries the named workspace lock's closure.
+    kind = match adopted:
+        true => SourceArchiveKind.Adopted
+        false => SourceArchiveKind.Published
+    selected = select_source_loaf(project, Some(workspace_lock), kind)?
+    # 2. Both producers use the codec's canonical bytes and digest; no other archive layout is accepted.
+    return write_source_loaf(
+        output, write_archive(selected.entries)?, selected.entries, selected.manifest, selected.lock,
+    )
+
+
+pub def write_source_loaf(
+    output: Path, archive: bytes, entries: list[TarEntry], manifest: bytes, lock: Option[OvenLock],
+) -> Result[SourceLoaf, str]:
+    """Write `archive`, the canonical RFC 125 tar of `entries`, at `output` and return its digest and members."""
     digest = encoded_archive_digest(archive)
     make_directory(output.parent())?
     publish_binary(output, archive)?
     return Ok(SourceLoaf(
-        digest=digest, members=sorted([entry.path for entry in entries]), manifest=manifest, lock=carried,
+        digest=digest, members=sorted([entry.path for entry in entries]), manifest=manifest, lock=lock,
     ))
 
 

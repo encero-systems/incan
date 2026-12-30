@@ -12,8 +12,10 @@ Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the 
   manifest dependency takes precedence over a support crate's ambient alias. Packed references also carry
   `unit_identity` and `payload_digest` for admission without deriving a producer identity from its bytes.
 - `search`: the directories the dependencies of those crates live in.
-- `registry_units`: the prepared registry closure (`incan.oven.closure/1`) available to this toolchain.
-- `registry_lock`: an optional producer closure whose exact entries decide registry root selection.
+- `registry_units`: the prepared registry closure available to this toolchain. It names the JSON document earlier Ovens
+  read; this Oven reads only the typed record beside it, `installed-registry.comic`.
+- `registry_lock`: an optional producer closure whose exact entries decide registry root selection, read from
+  `selected.comic` beside the document it names.
 - `c_compiler`: the optional Clang that C ABI checks use; a Linux toolchain carries it. The checks read the machine's
   own headers, those of the system libraries a binding links. Without it the driver uses the machine's Clang (Xcode's
   on macOS).
@@ -46,6 +48,7 @@ from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_director
 pub from home_paths import located
 from target_selection import cross_target, host_program
 from observation import observe
+from installed_registry_record import registry_links, registry_record_path, selection_record_path
 from json_fields import array, field, strings, text_field, required_items, required_text
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
@@ -398,11 +401,12 @@ def admit_provider(directory: Path) -> Result[list[Path], str]:
 
 def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], str]:
     """Admit payloads under the producer identities recorded in the selected toolchain's registry closure."""
-    source = Path(located(directory, required_text(document, "registry_units")?))
-    if not source.is_file():
+    named = located(directory, required_text(document, "registry_units")?)
+    source = Path(registry_record_path(named))
+    if not source.is_file() and not Path(named).is_file():
         return Ok([])
     mut paths: list[Path] = []
-    externs = json_result(read_json(source)?.require("externs"))?
+    externs = json_result(registry_links(source)?.require("externs"))?
     closure_root = source.parent()
     physical_root = io_result(closure_root.resolve())?
     for identity in externs.keys():
@@ -461,7 +465,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             rust_abi=[located(directory, item) for item in abi],
             externs=externs,
             search=[located(directory, item) for item in search],
-            registry_units=located(directory, text_field(document, "registry_units", [])?),
+            registry_units=registry_record_path(located(directory, text_field(document, "registry_units", [])?)),
             codegraph_on_request=optional_flag(document, "codegraph_on_request")?,
             closure_anchors=optional_flag(document, "closure_anchors")?,
             search_index_crumb=optional_flag(document, "search_index_crumb")?,
@@ -477,7 +481,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
             native_closures=NativeClosureInput(),
-            registry_lock=optional_path(document, "registry_lock", directory)?,
+            registry_lock=selection_record_path(optional_path(document, "registry_lock", directory)?),
             c_compiler=optional_path(document, "c_compiler", directory)?,
             target=optional_text(document, "target")?,
             default_trusted_publishers=sorted(default_trusted_publishers),

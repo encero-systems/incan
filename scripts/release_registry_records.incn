@@ -1,38 +1,42 @@
 """
 Read the conducting Oven's handoffs and project them into the existing toolchain registry.
 
-An Oven of this tree writes typed records (`closure.comic`, `source-resolution.comic`) read through the registry
-contract. A seed Oven that predates them, the published seed of a release or the home a relink starts from, writes the
-earlier JSON documents. The file the conducting Oven wrote names its form.
+Oven writes typed records (`closure.comic`, `source-resolution.comic`) read through the registry contract. The pinned
+seed predates them and writes the earlier JSON documents, whether it conducts a release's pin refresh or that of a
+relink of its own installed home; `oven_handoff` decides the form from the conducting Oven's version for both.
 """
 
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_registry_contract import ClosureResult, ClosureUnit, OvenResolution, RecordCodec
-from check_support import io_result, json_result, required_items
+from check_support import io_result
 from registry_checksums import is_sha256
-from release_helpers import read_json
+from release_git import command_text
+
+# The version of the pinned seed, whose Oven writes JSON handoffs. Remove it, `Handoff.seed` and what reads a handoff
+# marked so once the pinned seed writes typed ones, which every Oven of a later version does.
+const JSON_HANDOFF_SEED: str = "0.6.0-dev.16"
 
 
-pub def seed_handoff(directory: Path, name: str) -> Result[bool, str]:
+pub model Handoff:
+    """One document an Oven left for the scripts; `seed` marks the JSON form of the pinned seed."""
+
+    pub path: Path
+    pub seed: bool
+
+
+pub def oven_handoff(oven: Path, directory: Path, name: str) -> Result[Handoff, str]:
     """
-    Whether the Oven that ran in `directory` wrote handoff `name` in the seed's JSON form (`name.json`) rather than as
-    a typed record (`name.comic`). Exactly one of the two must be there; neither, or both, is refused.
+    The document `name` that `oven` wrote in `directory`, in the form the version `oven` reports writes. A file of the
+    other form beside it is never looked for.
+
+    The version comes from `oven` and not from its home's record, because in an installing relink the tree's new Oven
+    publishes against the same seed home.
     """
-    typed = directory.joinpath(f"{name}.comic").is_file()
-    seed = directory.joinpath(f"{name}.json").is_file()
-    if typed == seed:
-        return Err(f"{directory.0}: the conducting Oven must write exactly one of {name}.comic and {name}.json")
-    return Ok(seed)
-
-
-pub def seed_release_roots(path: Path) -> Result[Dict[str, list[str]], str]:
-    """The lock-keyed producer roots of a seed Oven's JSON closure document."""
-    document = json_result(read_json(path)?.require("release_roots"))?
-    mut roots: Dict[str, list[str]] = {}
-    for lock in json_result(document.expect_object())?.keys():
-        roots[lock] = [json_result(item.expect_str())? for item in required_items(document, lock)?]
-    return Ok(roots)
+    version = command_text(oven.0, ["--version"])?.strip().split(" ")[-1]
+    if version == JSON_HANDOFF_SEED:
+        return Ok(Handoff(path=directory.joinpath(f"{name}.json"), seed=true))
+    return Ok(Handoff(path=directory.joinpath(f"{name}.comic"), seed=false))
 
 
 pub def read_resolution(path: Path) -> Result[OvenResolution, str]:

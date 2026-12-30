@@ -13,7 +13,9 @@ from registry_supply import qualify_registry_modes
 from release_helpers import read_json
 from release_registry_supply import installed_links
 from release_registry_index import RegistryIndex
-from release_registry_records import read_resolution, reused_roots, seed_handoff, seed_release_roots
+from release_git import command_text
+from release_registry_records import oven_handoff, read_resolution, reused_roots
+from release_support import TOOLCHAIN_VERSION
 
 
 def libc_row(entry: str, profile: str, features: str) -> str:
@@ -249,15 +251,19 @@ def assert_resolution_records() -> Result[None, str]:
 
 
 def assert_handoff_forms(root: Path) -> Result[None, str]:
-    """The file the conducting Oven wrote names its handoff form; neither or both is refused."""
-    directory = root.joinpath("handoffs")
-    make_directory(directory)?
-    assert seed_handoff(directory, "closure").is_err()
-    write(directory.joinpath("closure.json"), '{"release_roots": {"sha256:1": ["a"], "sha256:2": []}}')?
-    assert seed_handoff(directory, "closure")?
-    assert seed_release_roots(directory.joinpath("closure.json"))? == {"sha256:1": ["a"], "sha256:2": []}
-    write(directory.joinpath("closure.comic"), "")?
-    assert seed_handoff(directory, "closure").is_err()
-    io_result(directory.joinpath("closure.json").unlink())?
-    assert not seed_handoff(directory, "closure")?
+    """The conducting Oven's version alone names the form: the seed's is JSON, and a later one never reads it."""
+    for name in ["source-resolution", "closure"]:
+        for form in ["json", "comic"]:
+            write(root.joinpath(f"{name}.{form}"), "")?
+    oven = root.joinpath("oven")
+    for version, form in [("0.6.0-dev.16", "json"), (str(TOOLCHAIN_VERSION), "comic"), ("0.6.0", "comic")]:
+        write(oven, f"#!/bin/sh\n[ \"$1\" = --version ] && echo 'oven {version}'\n")?
+        _ = command_text("chmod", ["755", oven.0])?
+        for name in ["source-resolution", "closure"]:
+            handoff = oven_handoff(oven, root, name)?
+            assert handoff.path.name() == f"{name}.{form}", handoff.path.0
+            assert handoff.seed == (form == "json")
+    # A document of the seed's form does not stand in for the typed one a later Oven owes.
+    io_result(root.joinpath("source-resolution.comic").unlink())?
+    assert read_resolution(oven_handoff(oven, root, "source-resolution")?.path).is_err()
     return Ok(None)

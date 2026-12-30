@@ -21,12 +21,7 @@ pub def index_root_member(members: list[str]) -> Result[str, str]:
 
 
 pub class IndexRow:
-    """
-    One immutable typed row view owned by its staged package and shared by its consumers.
-
-    Publisher and authored-version accessors remain until the relink bootstrap no longer imports seed Oven modules
-    that call them.
-    """
+    """One immutable typed row view owned by its staged package and shared by its consumers."""
 
     version_value: str
     revision_value: int

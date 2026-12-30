@@ -1,0 +1,133 @@
+"""The compiled registry a toolchain installs: one closure result with the facts its release settled beside it."""
+
+from declared_supply import RegistryOffer
+from oven_closure import ClosureResult
+from oven_unit import ClosureUnit
+from record_codec import RecordCodec
+
+# The installed names, beside the registry's `entries` and `sources`. A compiled closure's own handoff is
+# `closure.comic`, so neither can be read as the other.
+pub const INSTALLED_REGISTRY: str = "installed-registry.comic"
+pub const INSTALLED_SELECTION: str = "selected.comic"
+
+
+pub model InstalledUnit:
+    """What a release settled about one installed unit; `entry` names the unit in the closure."""
+
+    pub entry: str
+    # The resolution modes whose exact linked graph holds this unit; none when no declared offer names its version.
+    pub modes: Option[list[str]]
+    # The source archive, relative to the registry directory; empty when the unit ships without one.
+    pub source: str
+    # Whether the producer recorded the unit's dependency edges. An older unit's edges are read from its library.
+    pub recorded: bool
+
+
+pub model InstalledRegistry:
+    """
+    Every installed unit in the closure result's own form, one installed fact row for each, in the same order, and the
+    declared offers. A target's list of host units declares no offers. A registry joins the results of several
+    producers, so the closure's producer fields (profile, compiler, locks) are empty.
+    """
+
+    pub closure: ClosureResult
+    pub facts: list[InstalledUnit]
+    pub offers: Option[list[RegistryOffer]]
+
+    pub def admit(self) -> Result[None, str]:
+        """
+        Require one fact row for every unit, in the units' order, with valid resolution modes; one row for each unit
+        and extern; and payload digests that are empty or in the one spelling artifacts are compared by.
+        """
+        if len(self.facts) != len(self.closure.units):
+            return Err("the installed registry needs one fact row for every unit")
+        for index in range(len(self.facts)):
+            fact = self.facts[index]
+            if fact.entry != self.closure.units[index].entry:
+                return Err(f"the installed registry's fact row {index + 1} names another unit: {fact.entry}")
+            if let Some(modes) = fact.modes:
+                mut previous = ""
+                for mode in modes:
+                    if (mode != "lowest" and mode != "newest") or mode <= previous:
+                        return Err(f"invalid compiled registry resolution modes for {fact.entry}")
+                    previous = mode
+        mut entries: set[str] = set()
+        for unit in self.closure.units:
+            if unit.entry in entries:
+                return Err(f"the installed registry repeats unit {unit.entry}")
+            entries.add(unit.entry)
+            payload_digest(f"unit {unit.entry}", unit.payload_digest)?
+        mut attested: set[str] = set()
+        for row in self.closure.externs:
+            if row.unit in attested:
+                return Err(f"the installed registry repeats extern {row.unit}")
+            attested.add(row.unit)
+            payload_digest(f"extern {row.unit}", row.payload_digest)?
+        return Ok(None)
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[Self, str]:
+        """Read the one record of an installed registry file."""
+        registry = RecordCodec.one[InstalledRegistry](data)?
+        registry.admit()?
+        return Ok(registry)
+
+    pub def comic(self) -> Result[bytes, str]:
+        """The one record an installed registry file holds."""
+        self.admit()?
+        return RecordCodec.comic([self.clone()])
+
+
+pub model SelectedUnit:
+    """One unit the installation prefers in its compilation domain."""
+
+    pub domain: str
+    pub entry: str
+
+
+pub model InstalledSelection:
+    """The installation's producer choices, in selection order, and the note its first release recorded about them."""
+
+    pub producer: str
+    pub units: list[SelectedUnit]
+
+    pub def admit(self) -> Result[None, str]:
+        """Require every producer choice to name a compilation domain the installed registry supports."""
+        for unit in self.units:
+            if unit.domain != "target" and unit.domain != "host":
+                return Err(f"recorded registry closure names invalid domain {unit.domain}")
+        return Ok(None)
+
+    @staticmethod
+    pub def read(data: bytes) -> Result[Self, str]:
+        """Read the one record of an installed selection file, refusing an unknown domain."""
+        selection = RecordCodec.one[InstalledSelection](data)?
+        selection.admit()?
+        return Ok(selection)
+
+    pub def comic(self) -> Result[bytes, str]:
+        """Encode the admitted producer choices as the one record an installed selection file holds."""
+        self.admit()?
+        return RecordCodec.comic([self.clone()])
+
+
+pub def unit_revision(unit: ClosureUnit) -> str:
+    """The issued revision as releases compare it: decimal, or empty for a unit no registry issued."""
+    if unit.revision == 0:
+        return ""
+    return str(unit.revision)
+
+
+def payload_digest(record: str, value: str) -> Result[None, str]:
+    """Refuse a recorded payload digest that no artifact's digest could equal; an empty one was never recorded."""
+    if value == "":
+        return Ok(None)
+    mut valid = value.startswith("sha256:") and len(value) == 71
+    if valid:
+        for character in value[7:]:
+            if character not in "0123456789abcdef":
+                valid = false
+    if not valid:
+        return Err(f"the installed registry's {record} has the malformed payload_digest `{value}`; expected `sha256:` "
+            + "and 64 lowercase hexadecimal digits")
+    return Ok(None)

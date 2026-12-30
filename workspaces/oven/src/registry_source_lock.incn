@@ -26,14 +26,17 @@ pub def selected_features(facet: LocalFacet, target: str) -> LockFeatures:
 pub def issued_entry(
     facet: LocalFacet, edges: list[LockDependency], features: list[LockFeatures], sources: Dict[str, IssuedManifest],
 ) -> Result[LockLoaf, str]:
-    """Record only the actual selected issued source bytes under their pinned registry root and revision."""
+    """
+    Record only the actual selected issued source bytes under their pinned registry root and revision. Revision 0 is
+    an authored version, which index selection admitted only from a signed authored line and its signed manifest.
+    """
     if facet.project not in sources:
         return Err(f"{facet.project}: source has no admitted registry binding")
     staged = sources[facet.project]
     source = staged.source
     if (
         staged.root.0 != facet.project or source.loaf != facet.package or source.version != facet.version
-        or not archive_digest(source.issuer) or not archive_digest(source.checksum) or source.revision < 1
+        or not archive_digest(source.issuer) or not archive_digest(source.checksum) or source.revision < 0
     ):
         return Err(f"{facet.project}: selected source disagrees with its authenticated Loaf, revision or digest")
     if file_digest(staged.root.joinpath("loaf.toml"))? != staged.manifest_digest:
@@ -41,7 +44,8 @@ pub def issued_entry(
     return Ok(
         LockLoaf(
             name=source.loaf, version=source.version, origin="registry", registry=source.issuer,
-            checksum=source.checksum, revision=source.revision, adopted=true, dependencies=edges, features=features,
+            checksum=source.checksum, revision=source.revision, adopted=source.revision > 0, dependencies=edges,
+            features=features,
         ),
     )
 

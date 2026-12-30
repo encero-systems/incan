@@ -10,6 +10,7 @@ from archive_registry_generation import (
     select_registry_generation, selected_document,
 )
 from check_support import io_result, json_result, read, required_items, required_text, write
+from installed_registry_files import write_registry
 from native_build import (
     NativeContext, StandardGeneration, common_environment, readmit_build_home, require_native_step, standard_profiles,
     step,
@@ -20,22 +21,21 @@ from registry_supply import qualify_registry_modes
 from registry_resolution_screen import screen_registry
 from release_archive_writer import ArchiveUnit, oven_surface, registry_source_inputs, stage_sources
 from release_git import command_text
-from release_helpers import read_json, replace_json
+from release_helpers import read_json
 from release_paths import placed_path
-from release_registry_index import RegistryIndex, enroll_index, prepare_index, quoted
-from release_registry_records import (
-    read_closure, read_resolution, release_roots, reused_roots, seed_handoff, seed_release_roots,
+from release_registry_index import (
+    RegistryIndex, STAGED_PLAN, STAGED_SUPPLY, enroll_index, prepare_index, quoted,
 )
+from release_registry_records import oven_handoff, read_closure, read_resolution, release_roots, reused_roots
 from release_support import digest, write_json
 
-const GENERATION: str = "registry-release-supply"
 const REFRESH: str = "registry-pin-refresh"
 const PUBLISHER_VIEW: str = "registry-pin-publisher-view"
 
 
 pub def clear_relink_registry_scratch(lane: Path) -> Result[None, str]:
     """Clear the relink's transient index and publisher work, keeping the lane's authenticated source archives."""
-    scratch = lane.joinpath(GENERATION)
+    scratch = lane.joinpath(STAGED_SUPPLY)
     if not io_result(scratch.try_exists())? and not scratch.is_symlink():
         return Ok(None)
     return io_result(scratch.remove_tree())
@@ -65,7 +65,7 @@ pub def publish_registry_supply(
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     selected = selected_document(toolchain, manifest, "registry_units")?
     closure = read_json(selected)?
-    root = context.lane.joinpath(GENERATION)
+    root = context.lane.joinpath(STAGED_SUPPLY)
     io_result(root.mkdir(true, false))?
     physical = io_result(root.resolve())?
     index = match staged_index:
@@ -78,12 +78,12 @@ pub def publish_registry_supply(
         complete = checked_offer_document(qualified, supply.offers, target)?
         if json_result(closure.to_json())? == json_result(complete.to_json())?:
             return Ok(false)
-        replace_json(selected, complete)?
+        write_registry(selected, complete)?
     else:
         prepared = prepare_registry_generation(
-            toolchain, GENERATION, publication.producers, supply.pins, Some(supply.offers), Some(publication.modes),
+            toolchain, STAGED_SUPPLY, publication.producers, supply.pins, Some(supply.offers), Some(publication.modes),
         )?
-        select_registry_generation(toolchain, GENERATION, prepared)?
+        select_registry_generation(toolchain, STAGED_SUPPLY, prepared)?
         write_json(context.evidence.joinpath("registry-release-supply.json"), JsonValue.object({
             "schema": JsonValue.string("incan.release.registry-supply/1"),
             "target": JsonValue.string(target),
@@ -110,7 +110,7 @@ pub def refresh_registry_pins(
     toolchain = context.toolchain_directory()
     retired = transition.retired()
     stage = select_publisher_view(toolchain, PUBLISHER_VIEW, retired)?
-    index_root = context.lane.joinpath(GENERATION)
+    index_root = context.lane.joinpath(STAGED_SUPPLY)
     io_result(index_root.mkdir(true, false))?
     index = prepare_index(context, io_result(index_root.resolve())?, supply.pins)?
     root = context.lane.joinpath(REFRESH)
@@ -210,7 +210,7 @@ def refresh_locks(
 
 
 model RegistryLock:
-    """An authenticated source graph and profile roots; `seed` marks a resolution in the seed Oven's JSON form."""
+    """An authenticated source graph and profile roots; `seed` marks a resolution the pinned seed wrote as JSON."""
 
     path: Path
     digest: str
@@ -255,7 +255,7 @@ def resolve_and_publish(
         if len(missing) > 0:
             requested = [missing[key] for key in sorted(list(missing.keys()))]
             result = compile_profile(context, root, oven, index, requested, target, profile, rustc, environment)?
-            compiled = published_roots(result, requested)?
+            compiled = published_roots(result.closure, requested)?
             producers.append(result)
         for lock in locks:
             for entry in profile_roots(lock, profile, compiled):
@@ -298,7 +298,7 @@ pub def installed_links(toolchain: Path, manifest: JsonValue, closure: JsonValue
 def publisher_environment(context: NativeContext, index_root: Path) -> Dict[str, str]:
     """Use one pinned source plan for stage publication and shipped-Oven qualification."""
     mut environment = common_environment(context)
-    environment["INCAN_TARGET_SOURCES"] = index_root.joinpath("target-sources.json").0
+    environment["INCAN_TARGET_SOURCES"] = index_root.joinpath(STAGED_PLAN).0
     return environment
 
 
@@ -384,31 +384,25 @@ def lock_carrier(
     document = TomlValue.parse(text).map_err((error) => f"{lock.0}: {error.message()}")?
     compiler = document.get[str]("toolchain.identity").map_err((error) => f"{lock.0}: {error.message()}")?
     graph = document.get[str]("graph").map_err((error) => f"{lock.0}: {error.message()}")?
-    seed = seed_handoff(project, "source-resolution")?
-    mut resolution = project.joinpath("source-resolution.comic")
+    resolution = oven_handoff(oven, project, "source-resolution")?
     mut reused: Dict[str, list[str]] = {}
-    if seed:
-        resolution = project.joinpath("source-resolution.json")
-        roots = json_result(read_json(resolution)?.require("reused_roots"))?
+    if resolution.seed:
+        roots = json_result(read_json(resolution.path)?.require("reused_roots"))?
         reused = {
             profile: [json_result(item.expect_str())? for item in required_items(roots, profile)?]
             for profile in ["debug", "release"]
         }
     else:
-        reused = reused_roots(read_resolution(resolution)?)?
+        reused = reused_roots(read_resolution(resolution.path)?)?
     return Ok(RegistryLock(
         path=lock, digest=digest(lock)?, compiler=compiler, graph=graph, mode=mode,
-        resolution=resolution, reused=reused, seed=seed,
+        resolution=resolution.path, reused=reused, seed=resolution.seed,
     ))
 
 
-def published_roots(
-    producer: RegistryProducerSelection, locks: list[RegistryLock],
-) -> Result[Dict[str, list[str]], str]:
+def published_roots(closure: Path, locks: list[RegistryLock]) -> Result[Dict[str, list[str]], str]:
     """Bind each missing source graph to the producer's actual root identities for its exact lock bytes."""
-    document = match producer.seed:
-        true => seed_release_roots(producer.closure)?
-        false => release_roots(read_closure(producer.closure)?)?
+    document = release_roots(read_closure(closure)?)?
     mut roots: Dict[str, list[str]] = {}
     for lock in locks:
         entries = match document.get("sha256:" + lock.digest):
@@ -439,12 +433,9 @@ def compile_profile(
     for lock in locks:
         if digest(lock.path)? != lock.digest or lock.compiler != compiler:
             return Err(f"{lock.path.0}: registry locks changed or selected different compilers")
-    seed = seed_handoff(output, "closure")?
-    document = match seed:
-        true => "closure.json"
-        false => "closure.comic"
+    closure = oven_handoff(oven, output, "closure")?
     return Ok(RegistryProducerSelection(
-        closure=output.joinpath(document), seed=seed,
+        closure=closure.path, seed=closure.seed,
         lock_sha256=[lock.digest for lock in locks],
         compiler=compiler,
         rustc=rustc,

@@ -23,7 +23,7 @@ from reference_cache import CensusSnapshot
 from registry_checksums import PreparedRegistrySupply
 from release_git import command_text
 from release_helpers import reclaim_release_scratch
-from release_registry_index import RegistryIndex, reopen_index
+from release_registry_index import RegistryIndex, STAGED_SUPPLY, reopen_index
 from release_run import Candidate, ReleaseRun
 from release_source import native_context, stage_driver_context
 from release_reference import SEED_BRIDGE_SOURCE, reference_bakery
@@ -357,6 +357,9 @@ pub def restart_adoption(run: ReleaseRun) -> Result[None, str]:
     state, and the seed census, which the reference cache answers. What an earlier attempt of them left goes.
     """
     output = run.paths.output
-    left = [run.paths.source, output.joinpath("reference-contracts-scratch"), reference_bakery(output)]
+    left = [
+        run.paths.source, output.joinpath("reference-contracts-scratch"), reference_bakery(output),
+        run.paths.lane.joinpath(STAGED_SUPPLY),
+    ]
     span = run.trace.begin("reclaim/restart-adoption")?
     return run.trace.finish_result(span, reclaim_release_scratch(output, "restart-adoption", left))

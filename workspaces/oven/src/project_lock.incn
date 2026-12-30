@@ -577,7 +577,7 @@ pub def selected_mode(existing: Option[OvenLock], requested: str) -> str:
     return DEFAULT_MODE
 
 
-def keeps_existing(existing: OvenLock, requested: str, mode: str) -> bool:
+pub def keeps_existing(existing: OvenLock, requested: str, mode: str) -> bool:
     """Retain still-valid producers unless an explicit mode change requests another selection."""
     return requested == "" or existing.mode == mode
 

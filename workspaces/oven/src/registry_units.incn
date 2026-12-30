@@ -31,6 +31,8 @@ pub model RegistryUnit:
     pub name: str = ""
     pub crate_hash: str = ""
     pub refusal: str = ""
+    # Whether `refusal` is a signed revocation, which a new selection passes over. Decided at each read, never stored.
+    pub revoked: bool = false
     pub artifact: str = ""
     pub kind: str = "lib"
     # Source provenance is checked before a release reuses this producer for an issued source lock.
@@ -359,16 +361,25 @@ def candidate_groups(
         return Ok([bound])
     mut candidates: list[RegistryUnit] = []
     root_mode = demand_mode(mode, demand.direct)
-    declared_version = restricted.selected_version(root_mode)?
     dependency_mode = demand_mode(mode, false)
+    # Revocation removes a version before graph-mode qualification: even a producer qualified for no mode is revoked.
+    qualified = [unit for unit in units if restricted.qualifies(unit)?]
+    available = [unit for unit in qualified if not unit.revoked]
+    revoked = [unit for unit in qualified if unit.revoked]
+    remaining = set([unit.version for unit in available])
+    declared_version = restricted.selected_version(
+        root_mode, [unit.version for unit in revoked if unit.version not in remaining],
+    )?
     for domain in [demand.domain, "host", "target"]:
         candidates = [
-            unit for unit in units if unit.domain == domain and restricted.qualifies(unit)?
+            unit for unit in available if unit.domain == domain
             and (declared_version is None or declared_version == Some(unit.version))
             and realizes_mode(unit, dependency_mode)
         ]
         if len(candidates) > 0:
             break
+    if len(candidates) == 0 and len(revoked) > 0:
+        return Err(mode_candidates(revoked, root_mode)?[0].refusal)
     if len(candidates) == 0:
         selected = demand.selection
         published = [unit for unit in units if unit.loaf == selected.loaf]

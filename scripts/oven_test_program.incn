@@ -2,9 +2,11 @@
 Run installed CI's Oven test step through an installed Oven, with isolated projects tested concurrently.
 
 From a checkout, run `incan run scripts/relink_start/oven_tests.incn -- OVEN EVIDENCE`.
-Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, and `--keep-going`.
+Optional arguments are `--jobs N`, `--memory GIB`, `--timeout SECONDS`, `--keep-going` and `--staged-feed PLAN`.
 OVEN is the installed command; EVIDENCE is the run's evidence directory. Without `--keep-going` the first failure stops
-the step; with it every planned invocation runs, so one run names every failure. The step runs, one source per
+the step; with it every planned invocation runs, so one run names every failure. `--staged-feed` names a target source
+plan whose index holds the registry's feed, and requires the test that reads it; without it that test is skipped, is
+not expected and the outcome says so. The step runs, one source per
 invocation so a source can be excluded on its own:
 
 1. `OVEN test` for every `workspaces/oven/src/test_*.incn`, from `workspaces/oven`.
@@ -74,7 +76,9 @@ from check_support import (
 from repository_workspace import oven_copy_workspace
 from oven_test_ids import expected_on_this_host, list_difference
 from oven_test_sources import listed_tests, loaf_tests
-from oven_test_permissions import permission_test_options, tests_run_as_root
+from oven_test_permissions import (
+    STAGED_FEED_TEST, permission_test_options, staged_feed_options, tests_run_as_root, without_staged_feed,
+)
 from verification_options import TEST_DEPENDENCY_VIEW_PROJECT, disposable_verification_views, loaf_test_environment
 from release_trace import RELEASE_TRACE_DIR, RELEASE_TRACE_PARENT, ReleaseSpan, ReleaseTrace, begin_invocation_trace
 from bounded_child import ChildPoll, poll_child
@@ -109,7 +113,8 @@ const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn"
 # How long a running invocation's observed process tree stands before it is probed again: each probe starts `ps`.
 pub const CUSTODY_INTERVAL_MS: int = 1000
 # Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
-const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
+const SHARED_OPTIONS: str = "[--jobs N] [--memory GIB] [--timeout SECONDS] [--keep-going]"
+const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE " + SHARED_OPTIONS + " [--staged-feed PLAN]"
 const DEFAULT_TIMEOUT_SECONDS: int = 3600
 const TIMEOUT_LOG_PREFIX: str = "Oven invocation timed out: "
 const FAILURE_LOG_BYTES: int = 8192
@@ -132,6 +137,8 @@ pub model Options:
     pub timeout_seconds: int
     # Whether a failure leaves the remaining invocations running, so one run reports every failure.
     pub keep_going: bool = false
+    # The target source plan whose index holds the registry's own feed; empty when this run has none.
+    pub staged_feed: str = ""
 
 
 pub model Invocation:
@@ -182,7 +189,10 @@ pub model Summary:
 
     pub def totals(self) -> OvenTestTotals:
         """The totals the receipt takes in."""
-        return OvenTestTotals(passed=self.passed, failed=self.failed, expected=len(self.expected_ids))
+        return OvenTestTotals(
+            passed=self.passed, failed=self.failed, expected=len(self.expected_ids),
+            staged_feed_checked=STAGED_FEED_TEST in self.passed_ids,
+        )
 
 
 pub model PlannedOutcome:
@@ -284,9 +294,13 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
     mut memory = shared_memory(physical)
     mut timeout = DEFAULT_TIMEOUT_SECONDS
     mut keep_going = false
+    mut staged_feed = ""
     mut pending = ""
     for argument in arguments:
-        if pending != "":
+        if pending == "--staged-feed":
+            staged_feed = io_result(Path(argument).resolve())?.0
+            pending = ""
+        elif pending != "":
             if not positive(argument):
                 return Err(f"`{pending}` needs a positive number")
             if pending == "--jobs":
@@ -296,7 +310,7 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
             else:
                 timeout = int(argument)
             pending = ""
-        elif argument in ["--jobs", "--memory", "--timeout"]:
+        elif argument in ["--jobs", "--memory", "--timeout", "--staged-feed"]:
             pending = argument
         elif argument == "--keep-going":
             keep_going = true
@@ -304,6 +318,8 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
             return Err(f"unknown option `{argument}`")
         else:
             operands.append(argument)
+    if pending == "--staged-feed":
+        return Err("`--staged-feed` needs a target source plan")
     if pending != "":
         return Err(f"`{pending}` needs a positive number")
     if len(operands) != 2:
@@ -311,6 +327,7 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
     evidence = io_result(Path(operands[1]).absolute())?
     return Ok(Options(
         oven=operands[0], evidence=evidence, jobs=jobs, memory=memory, timeout_seconds=timeout, keep_going=keep_going,
+        staged_feed=staged_feed,
     ))
 
 
@@ -351,6 +368,7 @@ def run(options: Options) -> Result[str, str]:
     execution = get_or(str(EXECUTION_ROOT), "")
     planned = invocations(
         root, options.evidence, logs, options.jobs, bakery, scratch.0, options.timeout_seconds, execution,
+        options.staged_feed,
     )?
     # Once invocations can start residents, only the checked retirement path may delete the tree.
     _ = io_result(temporary.persist())?
@@ -362,8 +380,11 @@ def run(options: Options) -> Result[str, str]:
     remove_worker_projects(planned)?
     log = options.evidence.joinpath("oven-tests.log")
     joined = join_logs(outcome.started, log)?
-    summary = summarize(joined, expected_on_this_host(root)?)?
-    return report(options.evidence, summary, outcome.succeeded)
+    expected = without_staged_feed(expected_on_this_host(root)?, options.staged_feed)
+    result = report(options.evidence, summarize(joined, expected)?, outcome.succeeded)?
+    if options.staged_feed == "":
+        return Ok(f"{result}; NOT CHECKED: {STAGED_FEED_TEST}, no staged registry feed")
+    return Ok(result)
 
 
 pub def step_scratch() -> Result[TemporaryDirectory, str]:
@@ -395,6 +416,7 @@ pub def invocations(
     scratch: str = "",
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     execution: str = "",
+    staged_feed: str = "",
 ) -> Result[list[Invocation], str]:
     """
     Plan fixed-order invocations; each Oven source may run in any of one private worker project per job.
@@ -425,7 +447,8 @@ pub def invocations(
     for source in sources:
         if not source.is_file():
             return Err("Oven test sources are absent")
-        unit = ["test", f"src/{source.name()}"] + permission_test_options(source.name(), root_user)
+        feed_options = staged_feed_options(source.name(), staged_feed)
+        unit = ["test", f"src/{source.name()}"] + permission_test_options(source.name(), root_user) + feed_options
         alone = source.name() in NEEDS_SETTLED_INSTALLATION
         # The workspace smoke tests compile the actual Contracts and Oven projects from the verification checkout.
         mut directory = ""
@@ -439,6 +462,8 @@ pub def invocations(
         )
         planned_source.timeout_seconds = timeout_seconds
         planned_source.environment = invocation_environment(oven_shared, execution, len(planned))
+        if len(feed_options) != 0:
+            planned_source.environment["INCAN_TARGET_SOURCES"] = staged_feed
         planned_source.owned_execution = planned_source.environment.get(str(EXECUTION_ROOT), "")
         planned_source.private_dependency_views = private_dependencies
         planned_source.observe_timing = alone or source.name() == "test_bakery.incn"

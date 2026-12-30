@@ -16,6 +16,10 @@ incan test tests/test_main.incn
 
 `build` also accepts a project directory. Use `incan build src/lib.incn` to build a library.
 
+## Repair a refused source filename
+
+When source admission refuses a decomposed Unicode filename, rename it to its composed (NFC) spelling before retrying. Git and registry archives require printable ASCII names instead. The [source-name contract](../reference/project_configuration.md#names-of-a-sources-files) lists the accepted forms.
+
 ## Inspect selected dependencies
 
 ```bash

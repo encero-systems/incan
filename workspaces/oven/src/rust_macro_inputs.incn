@@ -4,8 +4,8 @@ from std.fs import Path
 from macro_policy import MacroAuthority, macro_authority
 from native_closure_input import native_bindings
 from native_references import closure_reference, native_anchors
-from files import read_json
-from json_fields import required_items, required_text
+from installed_registry_record import registry_links
+from json_fields import required_items, required_text, string_value
 from registry_units import is_dynamic_library
 from pub::incan_platform.path_places import joined_place
 from toolchain import Toolchain
@@ -168,18 +168,21 @@ def installed_native_edges(
     edges are keyed by each artifact's place below the selected registry.
     """
     directory = registry.parent()
-    document = read_json(registry)?
+    document = registry_links(registry)?
     anchors = native_anchors()?
     mut paths: Dict[str, str] = {}
     mut edges: Dict[str, list[str]] = {}
     for unit in required_items(document, "units")?:
         identity = required_text(unit, "entry")?
         reference = required_text(unit, "artifact")?
+        # A unit its producer refused has no library to name.
+        if reference == "":
+            continue
         artifact = registry_spelling(closure_reference(directory, reference, anchors)?, directory.0, selected_root)
         paths[identity] = artifact
         if unit.contains_key("dependencies"):
             if let Some(place) = installed_place(artifact, selected_root):
-                edges[place] = [required_text(edge, "entry")? for edge in required_items(unit, "dependencies")?]
+                edges[place] = [string_value(entry)? for entry in required_items(unit, "dependencies")?]
     return Ok((paths, edges))
 
 

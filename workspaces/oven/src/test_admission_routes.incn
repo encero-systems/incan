@@ -1,4 +1,4 @@
-"""Compare one real producer across local export and a packed compiler-record bundle (#3536)."""
+"""Compare one real producer across local export, a packed compiler-record bundle and an installed registry (#3536)."""
 
 from rust::incan_loaf_names import artifact_stem, native_crate_name
 from rust::std::process import Command
@@ -8,21 +8,28 @@ from std.fs import Path
 from std.testing import fixture
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.store import lease
+from pub::incan_registry_contract import ClosureExtern, INSTALLED_REGISTRY
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_request import RegistryRequest
 from pub::incan_platform.path_places import relative_place
 from bakery_views import read_view
 from compiler_record_admission import (
     CompilerRecordPin, compiler_record_limits, compiler_record_profile, convert, installed_records,
 )
 from files import make_directory, read_json, write
+from installed_registry_fixtures import fixture_closure, fixture_unit, write_registry
+from installed_registry_record import read_installed_registry
 from json_fields import required_text
 from home import dependency_artifact_dir
 from lowering_record_fixtures import command_proof, proof_count
+from observation import file_digest
 from payload_types import PayloadAdmission
+from rust_registry import read_registry_units
 from scratch import close_resident_scratch, open_resident_scratch, scratch_directory
 from sealed_set import SetSpec, admit_with_spec, mapped_value, verify
 from toolchain import load_toolchain
 from toolchain_archive import ToolchainStage, run_command, shipped_manifests
-from unit_publication import import_publication, record_path, source_provenance, verified_payload
+from unit_publication import import_payload, import_publication, record_path, source_provenance, verified_payload
 
 const PACKAGE: str = "example/parity"
 const VERSION: str = "1.0.0"
@@ -42,12 +49,13 @@ pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() ->
     1. Bake one dependency and retain its local producer selection and artifact proofs.
     2. Resolve its complete native closure once and compare local and packed compiler-record admissions.
     3. Compare each set's complete membership and both the index and native artifact producer facts.
+    4. Install the same bake as a compiled registry entry and compare what the registry route admits.
 
     The real packer's native closure includes the installed Rust companions the baked Loaf names. Both exports
     select that same complete closure; comparing a lone manifest with the entire closure would change the inputs.
     Builder view metadata stays local, as the packer's contract requires. Packed publication records explicitly
     carry root-relative source coordinates and an observation to be rebound. No mutable publication-document hash
-    is substituted for the removed BakedLoaf receipt; full three-route parity remains blocked by the registry adapter.
+    is substituted for the removed BakedLoaf receipt. A registry entry names the producer its closure record attests.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -91,6 +99,8 @@ pub def test_one_bake_keeps_its_producer_through_local_and_packed_admission() ->
     shipped_manifests(installation, reopened_manifests)?
     reopened = convert(driver, reopened_manifests, root.joinpath("reopened-installation"))?
     assert reopened.digest == local_pin.digest, "the unpacked producer companions exported another compiler set"
+    # 4. The packer writes the registry the reader opens, so no route has a format of its own.
+    compare_registry(root, original)?
     println(f"local and bundle: {len(expected.records)} records, compiler set {local_pin.digest}")
     println(f"builder selection (local only): {original.builder_identity}")
     println(f"index producer: {original.interface.proof.identity}")
@@ -205,6 +215,73 @@ def copy_files(source: Path, destination: Path) -> Result[None, str]:
         if child.is_file():
             io_result(child.copy(destination.joinpath(child.name()), true, true))?
     return Ok(None)
+
+
+def compare_registry(root: Path, original: OriginalBake) -> Result[None, str]:
+    """
+    Require the registry route to select the original producer and payload.
+
+    1. Record the bake as one compiled entry, then pack and unpack that registry through the toolchain's packer.
+    2. Read the unpacked record with the production reader and admit the entry it selects under its attested digest.
+    3. Refuse the entry once its library's bytes differ from the record.
+    """
+    # 1. The entry is the identity the original build gave the library, admitted under it as an installed entry is.
+    producer = original.native.proof
+    entry = registry_entry(producer.identity)
+    relative = f"entries/{entry.replace(":", "-")}/artifacts"
+    source = root.joinpath("registry-source")
+    stored = source.joinpath(relative)
+    make_directory(stored)?
+    for carried, identity in [(original.native, entry), (original.interface, original.interface.proof.identity)]:
+        placed = stored.joinpath(carried.name)
+        io_result(original.directory.joinpath(carried.name).copy(placed, true, true))?
+        import_payload(placed, identity, carried.proof.payload)?
+    artifact = f"{relative}/{original.native.name}"
+    mut unit = fixture_unit(entry, artifact)
+    unit.loaf = PACKAGE
+    unit.version = VERSION
+    unit.profile = PROFILE
+    attested = ClosureExtern(unit=entry, path=artifact, payload_digest="sha256:" + producer.payload)
+    mut toolchain = load_toolchain()?
+    # The packer ships only what a declared requirement reaches.
+    mut declared = fixture_closure([unit], [attested])
+    request = RegistryRequest(loaf=PACKAGE, requirement=VERSION, features=[])
+    declared.offers = Some([RegistryOffer(request=request, version=VERSION, defines_default=false)])
+    toolchain.registry_units = write_registry(source, declared)?.0
+    stage = root.joinpath("registry-stage")
+    mut contents = ToolchainStage(path=stage)
+    assert entry in contents.registry(toolchain)?, "the packer left the registry entry behind"
+    packed = root.joinpath("registry.tar")
+    contents.write_archive(packed, {})?
+    installation = root.joinpath("registry-installation")
+    make_directory(installation)?
+    run_command("tar", ["-xf", packed.0, "-C", installation.0])?
+    # 2. Only the typed record names what was installed.
+    record = installation.joinpath("registry").joinpath(INSTALLED_REGISTRY)
+    registry = read_registry_units(record, use_project_lock=false)?
+    assert len(registry.units) == 1 and registry.units[0].entry == entry, "the registry selected another producer"
+    assert registry.units[0].loaf == PACKAGE and registry.units[0].version == VERSION
+    installed = read_installed_registry(record)?.closure.externs[0]
+    assert installed.payload_digest == "sha256:" + producer.payload, "packing changed the attested payload"
+    library = Path(registry.units[0].artifact)
+    import_payload(library, entry, producer.payload)?
+    received = verified_payload(library)?
+    assert received.payload == producer.payload, "the registry route admitted another payload"
+    assert registry_entry(received.identity) == entry, "the registry route admitted another producer"
+    interface = library.parent().joinpath(original.interface.name)
+    assert file_digest(interface)? == original.interface.proof.payload, "the entry's interface differs from the bake"
+    # 3. The digest in the record is the only bytes the entry may hold.
+    write(library, "other bytes")?
+    assert import_payload(library, entry, producer.payload).is_err(), "changed registry bytes were admitted"
+    println(f"registry producer: {entry}")
+    return Ok(None)
+
+
+def registry_entry(identity: str) -> str:
+    """A producer identity in the prefixed form registry entries use."""
+    if identity.startswith("sha256:"):
+        return identity
+    return "sha256:" + identity
 
 
 def compare_records(store: Path, installation: Path, pin: CompilerRecordPin, expected: SetSpec) -> Result[None, str]:

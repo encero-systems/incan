@@ -107,7 +107,7 @@ vision = { provider = "vision-runtime", version = ">=2.0" }
 Every route that writes a source onto disk admits the names of its files the same way on every host, before it writes the first one: a Git dependency's tree, a path dependency's admitted copy, a registry source Loaf, a toolchain archive and a packed toolchain. A name is a relative path whose components are not empty, `.` or `..`, hold none of `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` or a control character, do not end in a dot or a space, and are not a Windows device name such as `NUL`. In addition:
 
 - No component has the form of a Windows short name: the part before its first dot ending in `~` and digits, such as `LONGFI~1.TXT`.
-- Every component is in Unicode composed form (NFC). A decomposed `é` (`e` and a combining accent) is refused; rename the file to its composed spelling. Git and registry sources admit only printable ASCII names.
+- Every component is in Unicode composed form (NFC). A decomposed `é` (`e` and a combining accent) is refused. Git and registry sources admit only printable ASCII names.
 - No two entries are one name after letter case is folded, at the whole path or at any folder above it: `Read.txt` and `read.TXT` are refused together, and so are `Lib/a` and `lib/b`.
 
 Every file is then created new, and a name the folder already holds is refused with both entries named, never written over.
@@ -302,6 +302,10 @@ An `oven build`, `run`, `test` or `check` of a unit that reaches a Clove (its ow
 A Clove compiles only with the host compiler, which `INCAN_C_COMPILER=host` selects: Xcode's Clang and `libtool` on macOS, `cc`, `c++` and `ar` elsewhere. The unit records the host compiler's identity and is not publishable.
 
 - Refused: a missing `library`, `public-headers` or `[[c.compile]]` entry; a `library` that is not a C identifier; a declared `[c.configurations]` without `default`; an `extends` that names no configuration or forms a cycle; a definition that redefines one inherited through `extends`; a source of another file kind; an absolute path, a path naming an environment variable, or a path that is not a portable relative path inside the Loaf (it leaves the Loaf root, holds a `\`, a `:`, one of `<`, `>`, `"`, `|`, `?`, `*` or a control character, has an empty, `.` or `..` component or one that ends in a dot or a space, or names a Windows device such as `NUL`), refused the same way on every host; a glob that matches nothing, spans directories, or matches a file whose name is not such a path; compiler flags (`flags`, `cflags` and other keys); a build without `INCAN_C_COMPILER=host`; and a compile that reads a file outside the Loaf root.
+
+## Publication
+
+`oven publish` publishes a Loaf as its source Loaf: the files copy admission selects (the manifest, the sources its facets select, literal and declared Rust inputs, and C files), the license file and README, and the lock of its own resolved closure. A published Loaf is named `SCOPE/NAME` with a SemVer version, depends on registry Loaves only, and carries a license file and a README at its root or at the paths `license-files` and `readme` name. When the Loaf has an Incan library, the source Loaf also carries the library's executable representation. Copy admission does not select it, and nothing in `loaf.toml` names it. A file a compile reads must be among the selected files: a Rust facet's compile-time input that [source selection](rust_in_a_loaf.md#source-inputs) does not find is listed in `[rust.source] inputs`, or the publication is refused, naming the file. See [`oven publish`](cli_reference.md#oven-publish) and [`oven yank`](cli_reference.md#oven-yank).
 
 ## Related contracts
 

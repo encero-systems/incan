@@ -1,0 +1,106 @@
+"""
+`oven yank` (RFC 118, RFC 125): write the publisher's request to withdraw one published version from new
+resolutions, as the registry contract's `YankRequest`, and hand it to a local mirror or report what would be sent.
+The registry records the signed yank event; a lock that already pins the version keeps it.
+"""
+
+from std.fs import Path
+from pub::incan_registry_contract import RecordCodec, YankRequest
+from pub::incan_registry_contract.handoffs import YankAction
+from cli_help import refused_option
+from files import make_directory
+from publication import publish_binary
+from publish_command import require_authored_name
+from registry_mirror import Mirror, PreparedPublication, PublicationKind, content_digest, hosted_handoff
+from semver_req import parse_version
+
+pub const YANK_USAGE: str = "oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]"
+
+
+pub model YankCommand:
+    """One `oven yank` invocation."""
+
+    pub name: str = ""
+    pub version: str = ""
+    pub reason: str = ""
+    pub output: str = "."
+    pub mirror: str = ""
+    pub dry_run: bool = false
+
+
+pub def parse_yank(arguments: list[str]) -> Result[YankCommand, str]:
+    """Parse `oven yank NAME VERSION --reason TEXT [--output DIR] [--mirror DIR] [--dry-run]`."""
+    mut command = YankCommand()
+    mut operands: list[str] = []
+    mut index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in ["--reason", "--output", "--mirror"]:
+            if index + 1 >= len(arguments) or arguments[index + 1].startswith("-"):
+                return Err(f"`{argument}` needs a value")
+            value = arguments[index + 1]
+            if argument == "--reason":
+                command.reason = value
+            elif argument == "--output":
+                command.output = value
+            else:
+                command.mirror = value
+            index += 2
+            continue
+        if argument == "--dry-run":
+            command.dry_run = true
+        elif argument.startswith("-"):
+            return Err(refused_option(argument))
+        else:
+            operands.append(argument)
+        index += 1
+    if len(operands) != 2:
+        return Err("give NAME and VERSION, as SCOPE/NAME and its published version")
+    if command.reason.strip() == "":
+        return Err("`--reason TEXT` is required: consumers read why a version was yanked")
+    if command.dry_run and command.mirror != "":
+        return Err("`--dry-run` sends nothing; it does not take `--mirror`")
+    command.name = operands[0]
+    command.version = operands[1]
+    return Ok(command)
+
+
+pub def yank_version(command: YankCommand) -> Result[PreparedPublication, str]:
+    """
+    Write the yank request for the caller to report before calling its separate `handoff`.
+
+    1. Check the name as a publication's, the exact version and where the request goes: a mirror must hold the version
+       unyanked, and a hosted send is refused.
+    2. Encode the contract's `YankRequest` as one COMIC document and write it beside the caller.
+    3. Retain the prepared bytes and selected destination for the later hand-off.
+    """
+    # 1. A request for a name no publisher may own, or for a version the mirror cannot yank, is never written.
+    require_authored_name(command.name)?
+    _ = parse_version(command.version).map_err((reason) => f"version `{command.version}`: {reason}")?
+    output = Path(command.output).joinpath(command.name).joinpath(f"{command.version}.yank.comic")
+    mut mirror: Option[Mirror] = None
+    mut hosted = ""
+    if command.mirror != "":
+        opened = Mirror.open(Path(command.mirror))?
+        opened.require_yankable(command.name, command.version)?
+        mirror = Some(opened)
+    else:
+        hosted = hosted_handoff(command.dry_run, output)?
+    # 2. The request is the record the publisher's workflow attests; Oven makes no signature.
+    request = YankRequest(
+        action=YankAction.Yank, package=command.name, version=command.version, reason=command.reason.strip(),
+    )
+    data = RecordCodec.comic([request])?
+    digest = content_digest(data)
+    make_directory(output.parent())?
+    publish_binary(output, data)?
+    lines = [
+        f"yank request {command.name} {command.version}",
+        f"  request: {output.0}",
+        f"  digest: {digest}",
+        "  a lock that pins this version keeps it; a new resolution skips it",
+    ]
+    # 3. The CLI reports the prepared request before the registry receives its bytes.
+    return Ok(PreparedPublication(
+        lines=lines, data=data, digest=digest, kind=PublicationKind.YankRequest, mirror=mirror, hosted=hosted,
+    ))

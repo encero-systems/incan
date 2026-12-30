@@ -32,6 +32,7 @@ from oven_test_program import (
     shared_memory,
 )
 from oven_test_sources import loaf_tests
+from oven_test_step import oven_jobs, oven_test_arguments, verification_workers
 from release_git import command_text
 from release_memory import guarded_release_memory
 from release_relocation import audit_relocation, require_pristine_relocation_inputs
@@ -71,6 +72,7 @@ from verification_bakery_storage import (
 from verification_options import (
     RETAIN_VERIFICATION_BAKERY,
     RETIRE_BUILDER_BAKERY,
+    STAGED_FEED_PLAN,
     TEST_DEPENDENCY_VIEW_PROJECT,
     disposable_verification_views,
     loaf_test_environment,
@@ -488,35 +490,6 @@ pub def census_jobs(jobs: int) -> int:
     return 2 * verification_workers(jobs) + 1
 
 
-pub def oven_jobs(jobs: int, guarded: bool = false) -> int:
-    """
-    A small Linux release admits a single Oven invocation so each one finishes before the next headroom check.
-    Otherwise the Oven step uses twice the release's jobs and its pool reserves each invocation's memory.
-    """
-    if guarded:
-        return 1
-    return 2 * verification_workers(jobs)
-
-
-pub def oven_test_arguments(
-    oven: Path, checkout: Path, run: Path, jobs: int, timeout_seconds: int, guarded: bool = false,
-) -> list[str]:
-    """Run the stable inventory at `oven_jobs` with the release's timeout applied independently to each invocation."""
-    return [
-        "run",
-        checkout.joinpath("scripts/oven_test_program.incn").0,
-        "--",
-        oven.0,
-        run.0,
-        "--jobs",
-        str(oven_jobs(jobs, guarded)),
-        "--timeout",
-        str(timeout_seconds),
-        # A release names every failing test in one run, so no later failure hides behind the first.
-        "--keep-going",
-    ]
-
-
 pub def verification_gate_width(jobs: int) -> int:
     """The gates allowed to share the home, before the final memory gate retires its workers."""
     return len(verification_phase_plans(jobs)) - 1
@@ -545,13 +518,6 @@ pub def rust_facet_reservation(relative: str) -> int:
         if project == relative:
             return reservation
     return FACET_RESERVATION_BYTES
-
-
-def verification_workers(jobs: int) -> int:
-    """Normalize an external worker count without retaining an alias to its caller-owned place."""
-    if jobs < 1:
-        return 1
-    return jobs
 
 
 def verification_phase_name(phase: VerificationPhase) -> str:
@@ -871,7 +837,7 @@ def run_oven_tests(installation: Installation) -> Result[None, str]:
         installation.oven.0,
         oven_test_arguments(
             installation.oven, installation.root, installation.run, installation.jobs, installation.timeout_seconds,
-            guarded,
+            guarded, staged_feed=get_or(str(STAGED_FEED_PLAN), ""),
         ),
         installation.root,
         installation.run.joinpath("oven-tests-command.log"),

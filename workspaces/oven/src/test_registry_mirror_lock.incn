@@ -1,0 +1,73 @@
+"""
+A fresh project locks and updates a registry dependency from a local signed mirror, and audits it (RFC 125).
+
+The mirror is a test key's registry. Its projection is selected as the operator's pin selects one, and every page and
+manifest is read only under the mirror's verified feed. `oven add` and `oven update` choose from the toolchain's
+compiled registry units, so here the requirement is written and raised in the manifest as those commands do.
+"""
+
+from pub::incan_registry_contract.audit_feed import AdvisoryAction, Envelope
+from pub::incan_registry_contract.common import Subject
+from pub::incan_platform.error_text import io_result
+from files import read_bytes
+from lock_format import lock_path, read_lock
+from project_lock import LockCommand
+from registry_audit_selection import audit_locked_registries, audit_text
+from registry_feed import FeedReader
+from test_registry_feed_fixtures import FeedFixture
+from test_registry_mirror_fixtures import PACKAGE, PAGE, fresh_project, locked_version, plan, publish_version
+from scratch import scratch_directory
+from target_source_lock import lock_target_sources
+
+
+pub def test_a_fresh_project_locks_updates_and_audits_from_a_signed_mirror() -> Result[None, str]:
+    """
+    1. The mirror publishes 1.0.0; a fresh project requiring `^1` locks it.
+    2. The mirror publishes 1.1.0 and an advisory against 1.0.0; the locked project keeps 1.0.0 and the audit shows it.
+    3. A copy that serves the page signed before that advisory is refused: the mirror cannot downgrade the project.
+    4. Raising the requirement to `^1.1` locks 1.1.0, and the audit then reports no finding.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    mirror = root.joinpath("mirror")
+    fixture = FeedFixture.create(mirror)?
+    reader = FeedReader(root=fixture.root)
+    issuer = "sha256:" + fixture.root.registry
+    # 1. Two delegations: the online key signs files and events, the replacement key signs checkpoints.
+    mut events: list[Envelope] = [fixture.delegation(1, fixture.online)?, fixture.delegation(2, fixture.replacement)?]
+    _ = fixture.publish(events, fixture.now)?
+    first = publish_version(root, mirror, fixture, ["1.0.0"], 2)?
+    audit = reader.read(mirror, None, fixture.now)?
+    project = root.joinpath("app")
+    fresh_project(project, "^1")?
+    _ = lock_target_sources(LockCommand(path=project.0), plan(mirror, issuer, reader, audit, first))?
+    assert locked_version(project)? == "1.0.0"
+    stale_page = read_bytes(mirror.joinpath(PAGE))?
+    stale = read_bytes(mirror.joinpath(PAGE + ".statement"))?
+    # 2. The advisory names the locked version; the newer version is published beside it.
+    advisory = Subject(scope="incan", name="widgets", version="1.0.0")
+    events.append(fixture.advisory(3, AdvisoryAction.Publish, "fixture vulnerability", 1, None, Some(advisory))?)
+    _ = fixture.publish(events, fixture.now)?
+    both = publish_version(root, mirror, fixture, ["1.0.0", "1.1.0"], 3)?
+    advanced = reader.read(mirror, Some(audit.observation), fixture.now)?
+    _ = lock_target_sources(LockCommand(path=project.0), plan(mirror, issuer, reader, advanced, both))?
+    assert locked_version(project)? == "1.0.0", "a newer publication moved a locked project"
+    report = audit_text(audit_locked_registries(read_lock(lock_path(project))?, [advanced])?)
+    assert f"{PACKAGE} 1.0.0: vulnerable" in report, report
+    # 3. The page signed before the advisory hides it, so it is refused against the newer feed.
+    current_page = read_bytes(mirror.joinpath(PAGE))?
+    current = read_bytes(mirror.joinpath(PAGE + ".statement"))?
+    io_result(mirror.joinpath(PAGE).write_bytes(stale_page))?
+    io_result(mirror.joinpath(PAGE + ".statement").write_bytes(stale))?
+    match lock_target_sources(LockCommand(path=project.0), plan(mirror, issuer, reader, advanced, both)):
+        Ok(_) => return Err("a mirror page signed before the latest event was read")
+        Err(reason) => assert "this copy is stale" in reason, reason
+    io_result(mirror.joinpath(PAGE).write_bytes(current_page))?
+    io_result(mirror.joinpath(PAGE + ".statement").write_bytes(current))?
+    # 4. `oven update` raises the requirement; the lock then takes the newer signed version.
+    fresh_project(project, "^1.1")?
+    _ = lock_target_sources(LockCommand(path=project.0), plan(mirror, issuer, reader, advanced, both))?
+    assert locked_version(project)? == "1.1.0"
+    updated = audit_locked_registries(read_lock(lock_path(project))?, [advanced])?
+    assert len(updated.advisories) == 0, audit_text(updated)
+    return Ok(None)

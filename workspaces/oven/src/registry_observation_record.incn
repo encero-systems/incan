@@ -13,6 +13,7 @@ from registry_feed import FeedObservation, PackagePosition
 
 const OBSERVATION: bytes = b"regaud\x00"
 const RECORD: str = "incan.oven.registry-audit-observation/3"
+const FIRST_RECORD: str = "incan.oven.registry-audit-observation/2"
 
 
 pub class ObservationRecord:
@@ -54,15 +55,42 @@ pub class ObservationRecord:
         return Ok(FeedObservation(head=head, security=security.envelopes, transition_floor=floor,
             positions=positions))
 
+    @staticmethod
+    pub def earlier_head(data: bytes) -> Option[FeedHead]:
+        """
+        Earlier heads only raise the rollback floor; none supplies an observation, and unreadable heads supply no floor.
+        """
+        for decoded in [
+            decode_graph_row(data, OBSERVATION, described(FIRST_RECORD, ""), 3),
+            decode_graph_row(data, OBSERVATION, description(), 4),
+            decode_graph_row(data, OBSERVATION, described(RECORD, "string"), 4),
+        ]:
+            match decoded:
+                Err(_) => continue
+                Ok(cells) =>
+                    for cell in cells:
+                        if cell.identity == b"head__":
+                            match typed[FeedHead](cell.value):
+                                Ok(head) => return Some(head)
+                                Err(_) => return None
+        return None
+
 
 def description() -> Description:
     """Describe the local record separately from the immutable publisher's contract models."""
-    return model_description(OBSERVATION, RECORD, [
+    return described(RECORD, "list<tuple<string,i64>>")
+
+
+def described(record: str, positions: str) -> Description:
+    """The record named `record`, whose package positions have the storage `positions`; empty when it holds none."""
+    mut fields = [
         ModelField(identity=b"floor_", name="transition_floor", storage="string"),
         ModelField(identity=b"head__", name="head", storage="binary"),
         ModelField(identity=b"secure", name="security", storage="binary"),
-        ModelField(identity=b"posits", name="positions", storage="list<tuple<string,i64>>"),
-    ])
+    ]
+    if positions != "":
+        fields.append(ModelField(identity=b"posits", name="positions", storage=positions))
+    return model_description(OBSERVATION, record, fields)
 
 
 def typed[T with Reconstruct](value: Value) -> Result[T, str]:
